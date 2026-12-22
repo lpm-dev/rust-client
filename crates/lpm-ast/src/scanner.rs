@@ -26,10 +26,10 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
-    walk_call_expression, walk_import_expression, walk_ts_import_equals_declaration,
-    walk_ts_import_type,
+    walk_call_expression, walk_expression, walk_import_expression, walk_statement,
+    walk_ts_import_equals_declaration, walk_ts_import_type,
 };
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -478,6 +478,21 @@ fn decode_source_import_cache(bytes: &[u8]) -> Option<HashMap<String, CachedFile
     Some(entries)
 }
 
+const SOURCE_SCAN_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+const OXC_STACK_RED_ZONE: usize = 256 * 1024;
+
+#[inline]
+pub(crate) fn stack_address() -> usize {
+    let marker = 0u8;
+    (&raw const marker).addr()
+}
+
+pub(crate) fn current_oxc_stack_floor() -> Option<usize> {
+    let remaining = stacker::remaining_stack()?;
+    (remaining > 2 * OXC_STACK_RED_ZONE)
+        .then(|| stack_address().saturating_sub(remaining) + OXC_STACK_RED_ZONE)
+}
+
 pub(crate) fn source_scan_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -488,6 +503,7 @@ pub(crate) fn source_scan_pool() -> Option<&'static rayon::ThreadPool> {
         }
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
+            .stack_size(SOURCE_SCAN_WORKER_STACK_BYTES)
             .thread_name(|index| format!("lpm-src-scan-{index}"))
             .build()
             .ok()
@@ -1504,7 +1520,24 @@ fn parse_imports_from_source(
     allocator: &mut Allocator,
 ) -> io::Result<(Vec<SourceImport>, Vec<CachedRawImport>, bool)> {
     allocator.reset();
-    let parsed = Parser::new(allocator, content, source_type).parse();
+    let stack_floor = current_oxc_stack_floor().unwrap_or(0);
+    let parsed = Parser::new(allocator, content, source_type)
+        .with_options(ParseOptions {
+            stack_floor,
+            ..ParseOptions::default()
+        })
+        .parse();
+    if parsed.stack_exhausted {
+        drop(parsed);
+        allocator.reset();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "source file exceeds parser nesting depth at {}",
+                display_path.display()
+            ),
+        ));
+    }
     let parse_error = parsed.diagnostics.errors().next().map(|error| {
         format!(
             "failed to parse source file {}: {error}",
@@ -1543,8 +1576,21 @@ fn parse_imports_from_source(
         let mut runtime_imports = RuntimeImportCollector {
             imports: &mut found,
             include_types: include_declarations,
+            stack_floor,
+            stopped: false,
         };
         runtime_imports.visit_program(&parsed.program);
+        if runtime_imports.stopped {
+            drop(parsed);
+            allocator.reset();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "source file exceeds AST traversal depth at {}",
+                    display_path.display()
+                ),
+            ));
+        }
     }
 
     if include_declarations && memchr::memmem::find(content_bytes, b"<reference").is_some() {
@@ -1656,7 +1702,16 @@ fn filter_external_specifier<'a>(
 /// `satisfies`), when `import` could be followed by `(` or an Annex B HTML
 /// comment, or when a `\u` identifier escape appears in source.
 pub(crate) fn needs_runtime_import_ast_walk(bytes: &[u8]) -> bool {
-    contains_require_call_candidate(bytes)
+    contains_require_call_candidate(bytes, false)
+        || contains_keyword_before_any(bytes, b"import", b"(<-")
+        || memchr::memmem::find(bytes, b"\\u").is_some()
+}
+
+/// Edge-scanner variant of `needs_runtime_import_ast_walk` that also triggers
+/// when `module.require(...)` (or any `.require(...)`) appears without a bare
+/// `require(...)` call in the same file.
+pub(crate) fn needs_edge_runtime_import_ast_walk(bytes: &[u8]) -> bool {
+    contains_require_call_candidate(bytes, true)
         || contains_keyword_before_any(bytes, b"import", b"(<-")
         || memchr::memmem::find(bytes, b"\\u").is_some()
 }
@@ -1680,7 +1735,7 @@ fn starts_with_keyword(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
             .is_none_or(|&next| next < 0x80 && !is_ascii_ident_byte(next))
 }
 
-fn contains_require_call_candidate(bytes: &[u8]) -> bool {
+fn contains_require_call_candidate(bytes: &[u8], include_member_require: bool) -> bool {
     const KEYWORD: &[u8] = b"require";
     for pos in memchr::memmem::find_iter(bytes, KEYWORD) {
         if pos > 0 {
@@ -1691,19 +1746,21 @@ fn contains_require_call_candidate(bytes: &[u8]) -> bool {
             if is_ascii_ident_byte(prev) {
                 continue;
             }
-            // Skip same-line member accesses (`obj.require(...)`), without
-            // crossing line terminators (which could hit a comment's trailing
-            // `.`) and without misclassifying spread (`...require(...)`).
-            let mut back = pos;
-            while back > 0 && matches!(bytes[back - 1], b' ' | b'\t') {
-                back -= 1;
-            }
-            if back > 0 {
-                if bytes[back - 1] >= 0x80 {
-                    return true;
+            if !include_member_require {
+                // Skip same-line member accesses (`obj.require(...)`), without
+                // crossing line terminators (which could hit a comment's trailing
+                // `.`) and without misclassifying spread (`...require(...)`).
+                let mut back = pos;
+                while back > 0 && matches!(bytes[back - 1], b' ' | b'\t') {
+                    back -= 1;
                 }
-                if bytes[back - 1] == b'.' && !(back >= 2 && bytes[back - 2] == b'.') {
-                    continue;
+                if back > 0 {
+                    if bytes[back - 1] >= 0x80 {
+                        return true;
+                    }
+                    if bytes[back - 1] == b'.' && !(back >= 2 && bytes[back - 2] == b'.') {
+                        continue;
+                    }
                 }
             }
         }
@@ -1767,9 +1824,19 @@ fn contains_keyword_before_any(bytes: &[u8], keyword: &[u8], targets: &[u8]) -> 
 struct RuntimeImportCollector<'a, 'b> {
     imports: &'b mut Vec<(u32, Cow<'a, str>, CachedImportKind)>,
     include_types: bool,
+    stack_floor: usize,
+    stopped: bool,
 }
 
 impl RuntimeImportCollector<'_, '_> {
+    #[inline]
+    fn reached_floor(&mut self) -> bool {
+        if self.stack_floor != 0 && stack_address() < self.stack_floor {
+            self.stopped = true;
+        }
+        self.stopped
+    }
+
     #[inline]
     fn record(&mut self, offset: u32, source: &str, kind: CachedImportKind) {
         if !source.starts_with('.') && !source.starts_with('/') {
@@ -1780,6 +1847,20 @@ impl RuntimeImportCollector<'_, '_> {
 }
 
 impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        if self.reached_floor() {
+            return;
+        }
+        walk_expression(self, expr);
+    }
+
+    fn visit_statement(&mut self, stmt: &oxc_ast::ast::Statement<'a>) {
+        if self.reached_floor() {
+            return;
+        }
+        walk_statement(self, stmt);
+    }
+
     fn visit_ts_import_type(&mut self, import: &TSImportType<'a>) {
         // A specifier with lone surrogates names no file or package.
         if self.include_types
@@ -3560,6 +3641,8 @@ mod tests {
             let mut collector = RuntimeImportCollector {
                 imports: &mut always_walk,
                 include_types: true,
+                stack_floor: 0,
+                stopped: false,
             };
             collector.visit_program(&parsed.program);
 

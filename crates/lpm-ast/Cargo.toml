@@ -25,6 +25,7 @@ rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+stacker = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

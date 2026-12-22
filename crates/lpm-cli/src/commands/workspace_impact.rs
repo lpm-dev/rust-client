@@ -6,8 +6,8 @@ use std::path::Path;
 
 use lpm_ast::edges::{
     EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdgeKind, WorkspaceEdgeTarget,
-    resolve_edge_targets_with_root, resolve_member_relative_to_workspace, run_in_scan_pool,
-    scan_member_edges_with_options,
+    expand_wildcard_bounded, is_unc_or_device_path, resolve_edge_targets_with_root,
+    resolve_member_relative_to_workspace, run_in_scan_pool, scan_member_edges_with_options,
 };
 use lpm_common::{LpmError, sanitize_terminal_inline};
 use lpm_task::graph::WorkspaceGraph;
@@ -159,9 +159,10 @@ pub fn compute_workspace_impact(
         })
         .collect();
 
-    // Scan workspace members in a single flat bounded scanner pool with
-    // `allow_parallel: false` per member to prevent nested rayon work-stealing
-    // and FD exhaustion on large monorepos.
+    // Scan workspace members inside LPM's single bounded scanner thread pool.
+    // `edges.rs` shares the active pool without nesting and reads files before
+    // queueing, so `allow_parallel: true` safely parallelizes both small/skewed
+    // workspaces and large multi-member workspaces without FD exhaustion.
     let member_scans: Vec<MemberEdgeScan> = if workspace.members.len() >= 4 {
         run_in_scan_pool(|| {
             workspace
@@ -172,7 +173,7 @@ pub fn compute_workspace_impact(
                     let opts = EdgeScanOptions {
                         workspace_root: Some(&canonical_root),
                         member_rel_dir: &member_rel_dirs[idx],
-                        allow_parallel: false,
+                        allow_parallel: true,
                         strict: false,
                         stop_at_nested_packages: true,
                         excluded_member_subdirs: &nested_children_by_member[idx],
@@ -199,7 +200,7 @@ pub fn compute_workspace_impact(
                 let opts = EdgeScanOptions {
                     workspace_root: Some(&canonical_root),
                     member_rel_dir: &member_rel_dirs[idx],
-                    allow_parallel: false,
+                    allow_parallel: true,
                     strict: false,
                     stop_at_nested_packages: true,
                     excluded_member_subdirs: &nested_children_by_member[idx],
@@ -218,8 +219,12 @@ pub fn compute_workspace_impact(
             .collect::<Result<Vec<_>, LpmError>>()?
     };
 
+    let mut warnings: Vec<String> = Vec::new();
+
     // Also scan workspace-root source files when the root is not itself a member
-    // (excluding all member subdirectories).
+    // (excluding all member subdirectories). Root-scan directory/budget errors
+    // degrade to a warning so unrelated root trees (e.g. unreadable dirs or huge
+    // fixture directories) never abort member impact analysis.
     let root_scan: Option<MemberEdgeScan> = if !root_is_member {
         let excluded: Vec<String> = member_rel_dirs
             .iter()
@@ -229,44 +234,53 @@ pub fn compute_workspace_impact(
         let opts = EdgeScanOptions {
             workspace_root: Some(&canonical_root),
             member_rel_dir: ".",
-            allow_parallel: false,
+            allow_parallel: true,
             strict: false,
             stop_at_nested_packages: true,
             excluded_member_subdirs: &excluded,
             collect_symlinks: false,
         };
-        Some(
-            scan_member_edges_with_options(&workspace.root, &opts).map_err(|error| {
-                LpmError::Io(std::io::Error::new(
-                    error.kind(),
-                    format!(
-                        "failed to scan root source edges in {}: {error}",
-                        workspace.root.display()
-                    ),
-                ))
-            })?,
-        )
+        match scan_member_edges_with_options(&workspace.root, &opts) {
+            Ok(scan) => Some(scan),
+            Err(error) => {
+                warnings.push(format!("skipped workspace root source scan: {error}"));
+                None
+            }
+        }
     } else {
         None
     };
 
-    let mut warnings: Vec<String> = Vec::new();
+    const MAX_SKIPPED_WARNINGS: usize = 20;
+    let mut skipped_emitted = 0usize;
+    let mut skipped_suppressed = 0usize;
+    let abs_root_prefix = format!("{}/", canonical_root.display());
+    let mut push_skipped_warning = |rel_path: String, reason: &str| {
+        if skipped_emitted < MAX_SKIPPED_WARNINGS {
+            let concise_reason = reason.replace(&abs_root_prefix, "");
+            warnings.push(format!("skipped {rel_path}: {concise_reason}"));
+            skipped_emitted += 1;
+        } else {
+            skipped_suppressed += 1;
+        }
+    };
     for (idx, scan) in member_scans.iter().enumerate() {
         for skipped in &scan.skipped_files {
-            warnings.push(format!(
-                "skipped {}: {}",
+            push_skipped_warning(
                 join_workspace_rel(&member_rel_dirs[idx], &skipped.relative_path),
-                skipped.reason
-            ));
+                &skipped.reason,
+            );
         }
     }
     if let Some(ref scan) = root_scan {
         for skipped in &scan.skipped_files {
-            warnings.push(format!(
-                "skipped {}: {}",
-                skipped.relative_path, skipped.reason
-            ));
+            push_skipped_warning(skipped.relative_path.clone(), &skipped.reason);
         }
+    }
+    if skipped_suppressed > 0 {
+        warnings.push(format!(
+            "suppressed {skipped_suppressed} additional skipped-file warning(s)"
+        ));
     }
 
     // Index all scanned source files by workspace-relative POSIX path.
@@ -298,9 +312,10 @@ pub fn compute_workspace_impact(
         member_by_dir.insert(rel_dir.as_str(), idx);
     }
 
-    // Load root catalogs (`package.json` / `pnpm-workspace.yaml`) to resolve
-    // `catalog:` dependency aliases cleanly.
-    let catalogs = load_workspace_catalogs(&workspace.root);
+    // Reuse the workspace's already-merged catalogs (`package.json` `catalog` /
+    // `catalogs` / `workspaces.catalog` / `workspaces.catalogs`,
+    // `pnpm-workspace.yaml`, and `.yarnrc.yml`).
+    let catalogs = &workspace.root_package.catalogs;
 
     // Per-member dependency alias map: local dep key -> target workspace member index.
     let member_dep_aliases: Vec<HashMap<String, usize>> = workspace
@@ -315,7 +330,7 @@ pub fn compute_workspace_impact(
                 &canonical_root,
                 &member_by_dir,
                 &members_by_name,
-                &catalogs,
+                catalogs,
             )
         })
         .collect();
@@ -326,7 +341,7 @@ pub fn compute_workspace_impact(
         &canonical_root,
         &member_by_dir,
         &members_by_name,
-        &catalogs,
+        catalogs,
     );
 
     // Build reverse file-import adjacency list + AST member reverse edges.
@@ -373,8 +388,9 @@ pub fn compute_workspace_impact(
                                 {
                                     member_ast_reverse_edges[*dst_idx].insert(s_idx);
                                 } else if let Some(s_idx) = src_idx
+                                    && !is_inside_rel_dir(&resolved_file, src_rel_dir)
                                     && let Some(dst_idx) =
-                                        find_owning_member_index(&member_rel_dirs, &resolved_file)
+                                        find_owning_member_by_map(&member_by_dir, &resolved_file)
                                     && dst_idx != s_idx
                                 {
                                     member_ast_reverse_edges[dst_idx].insert(s_idx);
@@ -392,9 +408,11 @@ pub fn compute_workspace_impact(
                                         src_member_idx: src_idx,
                                     },
                                 );
-                            } else if let Some(s_idx) = src_idx
+                            } else if via != EdgeResolutionVia::TsconfigBaseUrl
+                                && let Some(s_idx) = src_idx
+                                && !is_inside_rel_dir(&workspace_rel_path, src_rel_dir)
                                 && let Some(dst_idx) =
-                                    find_owning_member_index(&member_rel_dirs, &workspace_rel_path)
+                                    find_owning_member_by_map(&member_by_dir, &workspace_rel_path)
                                 && dst_idx != s_idx
                             {
                                 member_ast_reverse_edges[dst_idx].insert(s_idx);
@@ -648,7 +666,14 @@ pub fn compute_workspace_impact(
     };
 
     let focus_warning = if !out_of_focus.is_empty() {
-        let mut expanded_filters: Vec<String> = focus.filters.clone();
+        // Drop any `!` negation filters so newly needed members are not
+        // subtracted back out by FilterEngine.
+        let mut expanded_filters: Vec<String> = focus
+            .filters
+            .iter()
+            .filter(|f| !f.trim_start().starts_with('!'))
+            .cloned()
+            .collect();
         for missing in &out_of_focus {
             if !expanded_filters.iter().any(|f| f == missing) {
                 expanded_filters.push((*missing).to_owned());
@@ -662,6 +687,8 @@ pub fn compute_workspace_impact(
         let expand_cmd = if focus.source == crate::workspace_focus::FocusSource::Env {
             let env_val = shell_quote_simple(&expanded_filters.join(","));
             format!("LPM_FOCUS={env_val}")
+        } else if expanded_filters.iter().any(|f| f.starts_with('-')) {
+            format!("lpm workspace focus -- {quoted_args}")
         } else {
             format!("lpm workspace focus {quoted_args}")
         };
@@ -681,7 +708,14 @@ pub fn compute_workspace_impact(
     } else {
         let flags = affected_members
             .iter()
-            .map(|m| format!("--filter {}", shell_quote_simple(&m.name)))
+            .map(|m| {
+                let quoted = shell_quote_simple(&m.name);
+                if m.name.starts_with('-') {
+                    format!("--filter={quoted}")
+                } else {
+                    format!("--filter {quoted}")
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ");
         format!("lpm verify {flags} --json")
@@ -711,13 +745,50 @@ fn resolve_target_under_workspace(
     cwd: &Path,
     raw_target: &str,
 ) -> Result<(String, bool), LpmError> {
+    if is_unc_or_device_path(raw_target) {
+        return Err(LpmError::Workspace(format!(
+            "target path is outside the workspace or unreadable: {raw_target}"
+        )));
+    }
     let target_path = Path::new(raw_target);
     let candidate = if target_path.is_absolute() {
         target_path.to_path_buf()
     } else {
-        let from_cwd = cwd.join(target_path);
-        if from_cwd.symlink_metadata().is_ok() {
-            from_cwd
+        // Walk component-by-component from `cwd` using `symlink_metadata` so an
+        // ancestor symlink inside `cwd` pointing outside the workspace never
+        // falls back to `canonical_root` depending on whether the external
+        // target exists (which would create an existence oracle).
+        let mut cursor = cwd.to_path_buf();
+        let mut hit_outward_symlink = false;
+        let mut all_present_under_cwd = true;
+        for comp in target_path.components() {
+            cursor.push(comp);
+            match cursor.symlink_metadata() {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        let Ok(canon) = cursor.canonicalize() else {
+                            hit_outward_symlink = true;
+                            break;
+                        };
+                        if !canon.starts_with(canonical_root) {
+                            hit_outward_symlink = true;
+                            break;
+                        }
+                    }
+                }
+                Err(_) => {
+                    all_present_under_cwd = false;
+                    break;
+                }
+            }
+        }
+        if hit_outward_symlink {
+            return Err(LpmError::Workspace(format!(
+                "target path is outside the workspace or unreadable: {raw_target}"
+            )));
+        }
+        if all_present_under_cwd {
+            cwd.join(target_path)
         } else {
             canonical_root.join(target_path)
         }
@@ -768,6 +839,32 @@ fn join_workspace_rel(member_rel_dir: &str, file_rel: &str) -> String {
     } else {
         format!("{}/{}", member_rel_dir.trim_end_matches('/'), file_rel)
     }
+}
+
+#[inline]
+fn is_inside_rel_dir(target_rel_posix: &str, rel_dir: &str) -> bool {
+    rel_dir == "."
+        || target_rel_posix == rel_dir
+        || target_rel_posix
+            .strip_prefix(rel_dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn find_owning_member_by_map(
+    member_by_dir: &HashMap<&str, usize>,
+    target_rel_posix: &str,
+) -> Option<usize> {
+    if let Some(&idx) = member_by_dir.get(target_rel_posix) {
+        return Some(idx);
+    }
+    let mut cursor = target_rel_posix;
+    while let Some((parent, _)) = cursor.rsplit_once('/') {
+        if let Some(&idx) = member_by_dir.get(parent) {
+            return Some(idx);
+        }
+        cursor = parent;
+    }
+    member_by_dir.get(".").copied()
 }
 
 fn find_owning_member_index(member_rel_dirs: &[String], target_rel_posix: &str) -> Option<usize> {
@@ -842,6 +939,12 @@ fn probe_workspace_file(
     None
 }
 
+enum ExportsSubpathMatch {
+    Blocked,
+    Targets(Vec<String>),
+    Unmatched,
+}
+
 fn resolve_member_entrypoint_files(
     member_rel_dir: &str,
     pkg_exports: Option<&serde_json::Value>,
@@ -857,7 +960,11 @@ fn resolve_member_entrypoint_files(
     };
 
     if let Some(exports) = pkg_exports {
-        collect_exports_targets_for_subpath(exports, &subpath_key, &mut raw_targets);
+        match collect_exports_targets_for_subpath(exports, &subpath_key) {
+            ExportsSubpathMatch::Blocked => return Vec::new(),
+            ExportsSubpathMatch::Targets(targets) => raw_targets.extend(targets),
+            ExportsSubpathMatch::Unmatched => {}
+        }
     }
     if raw_targets.is_empty() && subpath.is_none() {
         raw_targets.extend(pkg_entrypoints.iter().cloned());
@@ -869,23 +976,22 @@ fn resolve_member_entrypoint_files(
     }
 
     let mut resolved = BTreeSet::new();
-    let mut try_target = |resolved: &mut BTreeSet<String>, target: &str| {
+    let mut try_target = |resolved: &mut BTreeSet<String>, target: &str| -> bool {
         if let Some(ws_path) = resolve_member_relative_to_workspace(member_rel_dir, target)
             && let Some(file) = probe_workspace_file(&ws_path, file_owner, probe_buf)
         {
             resolved.insert(file);
+            return true;
         }
+        false
     };
 
+    // Resolve each declared target; if a specific target points at skipped
+    // build output (`./dist/foo.js`, `./build/index.mjs`) that isn't indexed,
+    // immediately map THAT target to `./src/...` even when sibling targets
+    // (such as `types: "./types/index.d.ts"`) resolved directly.
     for target in &raw_targets {
-        try_target(&mut resolved, target);
-    }
-
-    // Compiled package fallback: when declared `exports`/`main` points at
-    // skipped build output (`./dist/foo.js`, `./build/index.mjs`), map to the
-    // corresponding `./src/` file and finally fall back to `./src/index` / `./index`.
-    if resolved.is_empty() {
-        for target in &raw_targets {
+        if !try_target(&mut resolved, target) {
             let trimmed = target.strip_prefix("./").unwrap_or(target);
             for build_prefix in ["dist/", "build/"] {
                 if let Some(rest) = trimmed.strip_prefix(build_prefix) {
@@ -893,18 +999,19 @@ fn resolve_member_entrypoint_files(
                 }
             }
         }
-        if resolved.is_empty() {
-            if let Some(sub) = subpath {
-                try_target(&mut resolved, &format!("./src/{sub}"));
-                try_target(&mut resolved, &format!("./{sub}"));
-            } else {
-                for ep in pkg_entrypoints {
-                    try_target(&mut resolved, ep);
-                }
-                if resolved.is_empty() {
-                    try_target(&mut resolved, "./src/index");
-                    try_target(&mut resolved, "./index");
-                }
+    }
+
+    if resolved.is_empty() {
+        if let Some(sub) = subpath {
+            try_target(&mut resolved, &format!("./src/{sub}"));
+            try_target(&mut resolved, &format!("./{sub}"));
+        } else {
+            for ep in pkg_entrypoints {
+                try_target(&mut resolved, ep);
+            }
+            if resolved.is_empty() {
+                try_target(&mut resolved, "./src/index");
+                try_target(&mut resolved, "./index");
             }
         }
     }
@@ -915,9 +1022,11 @@ fn resolve_member_entrypoint_files(
 fn collect_exports_targets_for_subpath(
     exports: &serde_json::Value,
     subpath_key: &str,
-    out: &mut Vec<String>,
-) {
+) -> ExportsSubpathMatch {
+    let mut out = Vec::new();
+    let mut saw_null = false;
     match exports {
+        serde_json::Value::Null => return ExportsSubpathMatch::Blocked,
         serde_json::Value::String(s) => {
             if subpath_key == "." {
                 out.push(s.clone());
@@ -926,7 +1035,7 @@ fn collect_exports_targets_for_subpath(
         serde_json::Value::Array(arr) => {
             if subpath_key == "." {
                 for item in arr {
-                    collect_export_leaf_strings(item, 0, out);
+                    collect_export_leaf_strings(item, 0, &mut out, &mut saw_null);
                 }
             }
         }
@@ -934,152 +1043,95 @@ fn collect_exports_targets_for_subpath(
             let is_subpath_map = map.keys().any(|k| k.starts_with('.'));
             if !is_subpath_map {
                 if subpath_key == "." {
-                    collect_export_leaf_strings(exports, 0, out);
+                    collect_export_leaf_strings(exports, 0, &mut out, &mut saw_null);
                 }
-                return;
-            }
-            if let Some(exact) = map.get(subpath_key) {
-                collect_export_leaf_strings(exact, 0, out);
-                return;
-            }
-            let mut best: Option<(&str, &str, &serde_json::Value)> = None;
-            for (pattern, val) in map {
-                let Some((prefix, suffix)) = pattern.split_once('*') else {
-                    continue;
-                };
-                if suffix.contains('*') {
-                    continue;
+            } else if let Some(exact) = map.get(subpath_key) {
+                collect_export_leaf_strings(exact, 0, &mut out, &mut saw_null);
+                if out.is_empty() && saw_null {
+                    return ExportsSubpathMatch::Blocked;
                 }
-                if subpath_key.len() < prefix.len() + suffix.len()
-                    || !subpath_key.starts_with(prefix)
-                    || !subpath_key.ends_with(suffix)
-                {
-                    continue;
+            } else {
+                let mut best: Option<(&str, &str, &serde_json::Value)> = None;
+                for (pattern, val) in map {
+                    let Some((prefix, suffix)) = pattern.split_once('*') else {
+                        continue;
+                    };
+                    if suffix.contains('*') {
+                        continue;
+                    }
+                    if subpath_key.len() < prefix.len() + suffix.len()
+                        || !subpath_key.starts_with(prefix)
+                        || !subpath_key.ends_with(suffix)
+                    {
+                        continue;
+                    }
+                    if best.is_none_or(|(bp, bs, _)| {
+                        (prefix.len(), suffix.len()) > (bp.len(), bs.len())
+                    }) {
+                        best = Some((prefix, suffix, val));
+                    }
                 }
-                if best
-                    .is_none_or(|(bp, bs, _)| (prefix.len(), suffix.len()) > (bp.len(), bs.len()))
-                {
-                    best = Some((prefix, suffix, val));
-                }
-            }
-            if let Some((prefix, suffix, val)) = best {
-                let wildcard = &subpath_key[prefix.len()..subpath_key.len() - suffix.len()];
-                let mut raw = Vec::new();
-                collect_export_leaf_strings(val, 0, &mut raw);
-                for item in raw {
-                    out.push(item.replace('*', wildcard));
+                if let Some((prefix, suffix, val)) = best {
+                    let wildcard = &subpath_key[prefix.len()..subpath_key.len() - suffix.len()];
+                    let mut raw = Vec::new();
+                    collect_export_leaf_strings(val, 0, &mut raw, &mut saw_null);
+                    if raw.is_empty() && saw_null {
+                        return ExportsSubpathMatch::Blocked;
+                    }
+                    for item in raw {
+                        if let Some(expanded) = expand_wildcard_bounded(&item, wildcard) {
+                            out.push(expanded);
+                        }
+                    }
                 }
             }
         }
         _ => {}
     }
+    if !out.is_empty() {
+        ExportsSubpathMatch::Targets(out)
+    } else if saw_null {
+        ExportsSubpathMatch::Blocked
+    } else {
+        ExportsSubpathMatch::Unmatched
+    }
 }
 
-fn collect_export_leaf_strings(value: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
+fn collect_export_leaf_strings(
+    value: &serde_json::Value,
+    depth: usize,
+    out: &mut Vec<String>,
+    saw_null: &mut bool,
+) {
     if depth > 16 || out.len() >= 64 {
         return;
     }
     match value {
+        serde_json::Value::Null => *saw_null = true,
         serde_json::Value::String(s) if !s.is_empty() => out.push(s.clone()),
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_export_leaf_strings(item, depth + 1, out);
+                collect_export_leaf_strings(item, depth + 1, out, saw_null);
             }
         }
         serde_json::Value::Object(map) => {
             for val in map.values() {
-                collect_export_leaf_strings(val, depth + 1, out);
+                collect_export_leaf_strings(val, depth + 1, out, saw_null);
             }
         }
         _ => {}
     }
-}
-
-pub(crate) type WorkspaceCatalogMaps = (
-    HashMap<String, String>,
-    HashMap<String, HashMap<String, String>>,
-);
-
-pub(crate) fn load_workspace_catalogs(workspace_root: &Path) -> WorkspaceCatalogMaps {
-    let mut default_cat: HashMap<String, String> = HashMap::new();
-    let mut named_cats: HashMap<String, HashMap<String, String>> = HashMap::new();
-
-    if let Ok(text) = lpm_common::read_text_file_capped(
-        &workspace_root.join("package.json"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) && let Ok(val) =
-        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&text))
-    {
-        if let Some(cat) = val.get("catalog").and_then(serde_json::Value::as_object) {
-            for (k, v) in cat {
-                if let Some(s) = v.as_str() {
-                    default_cat.insert(k.clone(), s.to_owned());
-                }
-            }
-        }
-        if let Some(cats) = val.get("catalogs").and_then(serde_json::Value::as_object) {
-            for (cat_name, entries) in cats {
-                if let Some(obj) = entries.as_object() {
-                    let entry = named_cats.entry(cat_name.clone()).or_default();
-                    for (k, v) in obj {
-                        if let Some(s) = v.as_str() {
-                            entry.insert(k.clone(), s.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Ok(text) = lpm_common::read_text_file_capped(
-        &workspace_root.join("pnpm-workspace.yaml"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) && let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(&text)
-    {
-        if let Some(cat) = val.get("catalog").and_then(serde_yaml::Value::as_mapping) {
-            for (k, v) in cat {
-                if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
-                    default_cat
-                        .entry(ks.to_owned())
-                        .or_insert_with(|| vs.to_owned());
-                }
-            }
-        }
-        if let Some(cats) = val.get("catalogs").and_then(serde_yaml::Value::as_mapping) {
-            for (cat_name, entries) in cats {
-                if let (Some(cn), Some(map)) = (cat_name.as_str(), entries.as_mapping()) {
-                    let entry = named_cats.entry(cn.to_owned()).or_default();
-                    for (k, v) in map {
-                        if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
-                            entry.entry(ks.to_owned()).or_insert_with(|| vs.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    (default_cat, named_cats)
 }
 
 pub(crate) fn expand_catalog_spec<'a>(
     dep_key: &str,
     spec: &'a str,
-    catalogs: &'a WorkspaceCatalogMaps,
+    catalogs: &'a HashMap<String, HashMap<String, String>>,
 ) -> &'a str {
     let trimmed = spec.trim();
-    let Some(rest) = trimmed.strip_prefix("catalog:") else {
-        return trimmed;
-    };
-    let cat_name = rest.trim();
-    if cat_name.is_empty() || cat_name == "default" {
-        catalogs.0.get(dep_key).map_or(trimmed, String::as_str)
-    } else {
-        catalogs
-            .1
-            .get(cat_name)
-            .and_then(|m| m.get(dep_key))
-            .map_or(trimmed, String::as_str)
+    match lpm_workspace::resolve_catalog_reference(dep_key, trimmed, catalogs) {
+        Ok(Some(resolved)) => resolved,
+        _ => trimmed,
     }
 }
 
@@ -1093,7 +1145,7 @@ pub(crate) fn resolve_manifest_dep_to_member(
     raw_spec: &str,
     member_by_dir: &HashMap<&str, usize>,
     members_by_name: &HashMap<&str, Vec<usize>>,
-    catalogs: &WorkspaceCatalogMaps,
+    catalogs: &HashMap<String, HashMap<String, String>>,
 ) -> Option<usize> {
     let spec = expand_catalog_spec(dep_key, raw_spec, catalogs);
 
@@ -1109,24 +1161,23 @@ pub(crate) fn resolve_manifest_dep_to_member(
             })
         });
     if let Some(rel) = local_rel {
-        let target_dir = member_dir.join(rel);
-        if let Ok(canon) = target_dir.canonicalize()
-            && canon.starts_with(canonical_root)
-        {
-            let rel_posix = relative_posix_path(canonical_root, &canon);
-            if let Some(&dst_idx) = member_by_dir.get(rel_posix.as_str()) {
-                return Some(dst_idx);
-            }
-            // Subdirectory inside a member (e.g. `file:../../apps/web/dist`).
-            let mut cursor = rel_posix.as_str();
-            while let Some((parent, _)) = cursor.rsplit_once('/') {
-                if let Some(&dst_idx) = member_by_dir.get(parent) {
-                    return Some(dst_idx);
-                }
-                cursor = parent;
-            }
+        // Reject UNC/device/network paths before touching the filesystem.
+        if is_unc_or_device_path(rel) {
+            return None;
         }
-        return None;
+        let rel_posix = if let Some(canon) = (!Path::new(rel).is_absolute())
+            .then(|| member_dir.join(rel))
+            .and_then(|p| p.canonicalize().ok())
+            .filter(|c| c.starts_with(canonical_root))
+        {
+            relative_posix_path(canonical_root, &canon)
+        } else {
+            // Fall back to lexical resolution when the target subdirectory does
+            // not exist on disk yet (e.g. `file:../../apps/web/dist`).
+            let member_rel = relative_posix_path(canonical_root, member_dir);
+            resolve_member_relative_to_workspace(&member_rel, rel)?
+        };
+        return find_owning_member_by_map(member_by_dir, &rel_posix);
     }
 
     // 2. Aliased package protocols: `workspace:<pkg>@<range>` or `npm:<pkg>@<range>`
@@ -1168,7 +1219,7 @@ fn build_member_dep_alias_map(
     canonical_root: &Path,
     member_by_dir: &HashMap<&str, usize>,
     members_by_name: &HashMap<&str, Vec<usize>>,
-    catalogs: &WorkspaceCatalogMaps,
+    catalogs: &HashMap<String, HashMap<String, String>>,
 ) -> HashMap<String, usize> {
     let mut aliases = HashMap::new();
     let all_deps = package
@@ -1478,6 +1529,158 @@ mod tests {
         assert_eq!(
             shell_quote_simple("core';touch PWNED;echo '"),
             "'core'\\'';touch PWNED;echo '\\'''"
+        );
+    }
+
+    #[test]
+    fn impact_resolves_compiled_dist_alongside_types_blocks_null_exports_and_handles_bun_catalogs()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/core/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/core/types")).unwrap();
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        // Bun-style `workspaces.catalog`
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+                "name": "bun-cat-ws",
+                "private": true,
+                "workspaces": {
+                    "packages": ["packages/*", "apps/*"],
+                    "catalog": {
+                        "core-alias": "workspace:@acme/core@*"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/package.json"),
+            r#"{
+                "name": "@acme/core",
+                "version": "1.0.0",
+                "exports": {
+                    ".": {
+                        "types": "./types/index.d.ts",
+                        "import": "./dist/start.js"
+                    },
+                    "./private": null
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/types/index.d.ts"),
+            "export declare const start: number;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/src/start.ts"),
+            "export const start = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/src/private.ts"),
+            "export const hidden = 2;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/web/package.json"),
+            r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"core-alias":"catalog:"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/web/src/index.ts"),
+            "import { start } from 'core-alias';\nimport '@acme/core/private';\nexport const v = start;\n",
+        )
+        .unwrap();
+
+        let ws = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+
+        // 1. Runtime `./dist/start.js` must still fall back to `./src/start.ts`
+        //    even though `./types/index.d.ts` resolved, AND Bun `workspaces.catalog`
+        //    must resolve `core-alias`.
+        let report = compute_workspace_impact(&ws, root, "packages/core/src/start.ts").unwrap();
+        assert!(
+            report
+                .direct_importers
+                .iter()
+                .any(|r| r.file == "apps/web/src/index.ts"),
+            "expected compiled dist fallback + Bun catalog alias importer: {:#?}",
+            report.direct_importers
+        );
+
+        // 2. Explicit `"./private": null` export must block fallback to `./src/private.ts`.
+        let priv_report =
+            compute_workspace_impact(&ws, root, "packages/core/src/private.ts").unwrap();
+        assert!(
+            priv_report.direct_importers.is_empty(),
+            "explicit null export must not resolve to src/private.ts: {:#?}",
+            priv_report.direct_importers
+        );
+    }
+
+    #[test]
+    fn impact_strips_negations_and_guards_flag_like_names_in_suggestions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/core/src")).unwrap();
+        std::fs::create_dir_all(root.join("apps/prune/src")).unwrap();
+        std::fs::create_dir_all(root.join(".lpm")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"flag-ws","private":true,"workspaces":["packages/*","apps/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/package.json"),
+            r#"{"name":"@acme/core","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/src/index.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/prune/package.json"),
+            r#"{"name":"--prune","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/prune/src/index.ts"),
+            "import { x } from '@acme/core';\nexport const y = x;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".lpm/focus.json"),
+            r#"{"version":1,"filters":["@acme/core","!--prune"]}"#,
+        )
+        .unwrap();
+
+        let ws = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+        let report = compute_workspace_impact(&ws, root, "packages/core/src/index.ts").unwrap();
+        let warning = report
+            .focus_warning
+            .as_deref()
+            .expect("expected focus_warning");
+        assert!(
+            !warning.contains("!--prune"),
+            "focus expansion must strip `!` negations: {warning}"
+        );
+        assert!(
+            warning.contains("lpm workspace focus -- "),
+            "focus expansion must insert `--` before option-like names: {warning}"
+        );
+        assert!(
+            report.recommended_verify.contains("--filter=--prune"),
+            "recommended_verify must use `--filter=` for option-like names: {}",
+            report.recommended_verify
         );
     }
 }

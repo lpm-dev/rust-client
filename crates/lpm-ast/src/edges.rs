@@ -1,5 +1,5 @@
 //! 4-edge workspace boundary & impact collector backed by OXC and a
-//! member-sharded binary cache (`LPMSIE01`).
+//! member-sharded binary cache (`LPMSIE02`).
 //!
 //! Captures every module reference in JS/TS source files without discarding
 //! relative paths, `#imports`, `tsconfig.json` aliases, or re-exports:
@@ -9,11 +9,11 @@
 //! 4. Re-exports (`export { x } from "..."`, `export * from "..."`, `export type ... from "..."`)
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -22,15 +22,15 @@ use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, OpenOptions};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, CallExpression, Expression, ImportExpression, TSImportEqualsDeclaration,
+    Argument, CallExpression, Expression, ImportExpression, Statement, TSImportEqualsDeclaration,
     TSImportType, TSModuleReference,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
-    walk_call_expression, walk_import_expression, walk_ts_import_equals_declaration,
-    walk_ts_import_type,
+    walk_call_expression, walk_expression, walk_import_expression, walk_statement,
+    walk_ts_import_equals_declaration, walk_ts_import_type,
 };
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -38,12 +38,12 @@ use sha2::{Digest, Sha256};
 use crate::scanner::{
     SOURCE_IMPORT_CACHE_MAX_BYTES, SOURCE_IMPORT_CACHE_MAX_ENTRIES,
     SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE, SOURCE_IMPORT_SCANNER_VERSION,
-    SOURCE_SCAN_BATCH_MAX_BYTES, SOURCE_SCAN_BATCH_MAX_DIRS, SOURCE_SCAN_BATCH_MAX_FILES,
-    SOURCE_SCAN_MAX_DEPTH, SOURCE_SCAN_MAX_ENTRIES, SOURCE_SCAN_MAX_FILE_BYTES,
-    SOURCE_SCAN_MAX_FILES, SOURCE_SCAN_MAX_IMPORTS, SOURCE_SCAN_MAX_TOTAL_BYTES,
-    SOURCE_SCAN_PARALLEL_THRESHOLD, SourceFileStamp, extract_package_name_str, is_source_file,
-    needs_runtime_import_ast_walk, now_unix_nanos, read_regular_config_in_dir, scan_io_error,
-    scan_limit_error, source_scan_pool, strip_jsonc_comments, strip_trailing_commas,
+    SOURCE_SCAN_BATCH_MAX_BYTES, SOURCE_SCAN_BATCH_MAX_FILES, SOURCE_SCAN_MAX_DEPTH,
+    SOURCE_SCAN_MAX_ENTRIES, SOURCE_SCAN_MAX_FILE_BYTES, SOURCE_SCAN_MAX_FILES,
+    SOURCE_SCAN_MAX_IMPORTS, SOURCE_SCAN_MAX_TOTAL_BYTES, SOURCE_SCAN_PARALLEL_THRESHOLD,
+    SourceFileStamp, current_oxc_stack_floor, extract_package_name_str, is_source_file,
+    needs_edge_runtime_import_ast_walk, now_unix_nanos, read_regular_config_in_dir, scan_io_error,
+    scan_limit_error, source_scan_pool, stack_address, strip_jsonc_comments, strip_trailing_commas,
 };
 
 const EDGE_CACHE_MAGIC: &[u8; 8] = b"LPMSIE02";
@@ -52,6 +52,7 @@ const SUBPATH_IMPORT_MAX_DEPTH: usize = 16;
 const SUBPATH_IMPORT_MAX_TARGETS_PER_KEY: usize = 256;
 const TSCONFIG_EXTENDS_MAX_DEPTH: usize = 16;
 const MAX_RETAINED_ALLOCATOR_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EXPANDED_SPECIFIER_BYTES: usize = 4_096;
 
 /// Directories always skipped at any depth (package stores, VCS, internal state).
 static ALWAYS_SKIP_DIRS: &[&str] = &["node_modules", ".lpm", ".git", ".svn", "__pycache__"];
@@ -64,15 +65,64 @@ static ROOT_ONLY_SKIP_DIRS: &[&str] = &[
 
 thread_local! {
     static EDGE_SCAN_ALLOCATOR: RefCell<Allocator> = RefCell::new(Allocator::default());
+    static IN_SCAN_POOL: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Run a multi-member parallel scan inside LPM's single bounded scanner thread
-/// pool so member-level parallelism never nests with per-file parallelism.
+/// pool so member-level parallelism and per-file parsing share one flat pool.
 pub fn run_in_scan_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+    if IN_SCAN_POOL.with(Cell::get) {
+        return op();
+    }
     match source_scan_pool() {
-        Some(pool) => pool.install(op),
+        Some(pool) => pool.install(|| {
+            struct PoolFlagGuard;
+            impl Drop for PoolFlagGuard {
+                fn drop(&mut self) {
+                    IN_SCAN_POOL.with(|f| f.set(false));
+                }
+            }
+            IN_SCAN_POOL.with(|f| f.set(true));
+            let _guard = PoolFlagGuard;
+            op()
+        }),
         None => op(),
     }
+}
+
+/// Expand `*` wildcards in `target` with `wildcard`, rejecting expansions that
+/// would exceed `MAX_EXPANDED_SPECIFIER_BYTES` before allocating.
+pub fn expand_wildcard_bounded(target: &str, wildcard: &str) -> Option<String> {
+    let star_count = target.bytes().filter(|&b| b == b'*').count();
+    if star_count == 0 {
+        return (target.len() <= MAX_EXPANDED_SPECIFIER_BYTES).then(|| target.to_owned());
+    }
+    let expanded_len = target
+        .len()
+        .checked_sub(star_count)?
+        .checked_add(star_count.checked_mul(wildcard.len())?)?;
+    if expanded_len > MAX_EXPANDED_SPECIFIER_BYTES {
+        return None;
+    }
+    let mut out = String::with_capacity(expanded_len);
+    for (idx, part) in target.split('*').enumerate() {
+        if idx > 0 {
+            out.push_str(wildcard);
+        }
+        out.push_str(part);
+    }
+    Some(out)
+}
+
+/// Returns `true` when `raw` looks like a Windows UNC share, device path, or
+/// protocol-relative network path (`//host/...`, `\\host\...`, `\\?\UNC\...`,
+/// `\\.\...`) that must never be passed to filesystem syscalls.
+pub fn is_unc_or_device_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("//")
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("/\\")
+        || trimmed.starts_with("\\/")
 }
 
 #[derive(Debug, Clone)]
@@ -353,12 +403,11 @@ fn resolve_relative_posix_path_raw(
     base_file_rel_to_workspace: &str,
     relative_specifier: &str,
 ) -> Option<String> {
-    let decoded = percent_decode_path(relative_specifier);
     normalize_relative_segments(
         base_file_rel_to_workspace
             .rsplit_once('/')
             .map_or("", |(dir, _)| dir),
-        decoded.as_ref(),
+        relative_specifier,
     )
 }
 
@@ -433,7 +482,7 @@ pub fn resolve_subpath_import(
     specifier: &str,
     subpath_imports: &HashMap<String, Option<Vec<String>>>,
 ) -> Vec<String> {
-    let clean = specifier.split('?').next().unwrap_or(specifier);
+    let clean = strip_query_and_fragment(specifier);
     if let Some(exact) = subpath_imports.get(clean) {
         return exact.clone().unwrap_or_default();
     }
@@ -469,7 +518,7 @@ pub fn resolve_subpath_import(
     let wildcard = &clean[prefix.len()..clean.len() - suffix.len()];
     targets
         .iter()
-        .map(|target| target.replace('*', wildcard))
+        .filter_map(|target| expand_wildcard_bounded(target, wildcard))
         .collect()
 }
 
@@ -506,6 +555,7 @@ pub fn resolve_tsconfig_alias(
             return mapping
                 .targets
                 .iter()
+                .filter(|target| target.len() <= MAX_EXPANDED_SPECIFIER_BYTES)
                 .map(|target| {
                     (
                         mapping.base_dir.clone(),
@@ -522,12 +572,14 @@ pub fn resolve_tsconfig_alias(
         return mapping
             .targets
             .iter()
-            .map(|target| {
-                (
-                    mapping.base_dir.clone(),
-                    target.replace('*', wildcard),
-                    EdgeResolutionVia::TsconfigPath,
-                )
+            .filter_map(|target| {
+                expand_wildcard_bounded(target, wildcard).map(|expanded| {
+                    (
+                        mapping.base_dir.clone(),
+                        expanded,
+                        EdgeResolutionVia::TsconfigPath,
+                    )
+                })
             })
             .collect();
     }
@@ -597,7 +649,7 @@ pub fn resolve_edge_targets_with_root(
             // Try stripped+decoded path (ESM) AND raw decoded path (CJS where
             // `#` or `?` can be a literal directory character).
             let stripped = resolve_relative_posix_path(&source_workspace_rel, &edge.specifier);
-            let raw = if edge.specifier.contains(['?', '#']) {
+            let raw = if edge.specifier.contains(['?', '#', '%']) {
                 resolve_relative_posix_path_raw(&source_workspace_rel, &edge.specifier)
             } else {
                 None
@@ -674,9 +726,6 @@ pub fn resolve_edge_targets_with_root(
                 &scan.tsconfig_paths,
                 scan.tsconfig_base_url.as_ref(),
             );
-            let shadowed_by_explicit_path = tsconfig_hits
-                .iter()
-                .any(|(_, _, via)| *via == EdgeResolutionVia::TsconfigPath);
             for (cfg_base_dir, target, via) in tsconfig_hits {
                 push_resolved_subtarget(
                     &cfg_base_dir,
@@ -686,23 +735,21 @@ pub fn resolve_edge_targets_with_root(
                     &mut out,
                 );
             }
-            // When `tsconfig.json` `paths` explicitly remaps a bare specifier
-            // (e.g. `"@acme/ui": ["./src/mock-ui.ts"]`), do NOT also emit the
-            // shadowed bare package target. `baseUrl` alone is non-shadowing, so
-            // keep the bare package target alongside `TsconfigBaseUrl`.
-            if !shadowed_by_explicit_path {
-                let clean_spec = strip_query_and_fragment(&edge.specifier);
-                let subpath = clean_spec
-                    .strip_prefix(package_name.as_str())
-                    .and_then(|rest| rest.strip_prefix('/'))
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                out.push(WorkspaceEdgeTarget::Package {
-                    package_name: package_name.clone(),
-                    subpath,
-                    via: EdgeResolutionVia::Direct,
-                });
-            }
+            // Always emit the bare `Package` target alongside any tsconfig
+            // `paths`/`baseUrl` candidate: TypeScript falls back to
+            // `node_modules` when mapped files do not exist, and Node.js
+            // ignores `tsconfig.json` `paths` completely at runtime.
+            let clean_spec = strip_query_and_fragment(&edge.specifier);
+            let subpath = clean_spec
+                .strip_prefix(package_name.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            out.push(WorkspaceEdgeTarget::Package {
+                package_name: package_name.clone(),
+                subpath,
+                via: EdgeResolutionVia::Direct,
+            });
         }
         SpecifierClass::AliasOrOther => {
             for (cfg_base_dir, target, via) in resolve_tsconfig_alias(
@@ -721,50 +768,206 @@ pub fn resolve_edge_targets_with_root(
         }
         SpecifierClass::Absolute => {
             if let Some(ws_root) = canonical_workspace_root {
-                let clean = strip_query_and_fragment(&edge.specifier);
-                let decoded = percent_decode_path(clean);
-                let abs_path = Path::new(decoded.as_ref());
-                if let Ok(rel) = abs_path.strip_prefix(ws_root) {
-                    out.push(WorkspaceEdgeTarget::WorkspacePath {
-                        workspace_rel_path: to_posix_rel(rel),
-                        via: EdgeResolutionVia::Direct,
-                    });
-                } else if let Ok(canon) = abs_path.canonicalize()
-                    && let Ok(rel) = canon.strip_prefix(ws_root)
-                {
-                    out.push(WorkspaceEdgeTarget::WorkspacePath {
-                        workspace_rel_path: to_posix_rel(rel),
-                        via: EdgeResolutionVia::Direct,
-                    });
-                }
+                out.push(resolve_absolute_specifier_lexically(
+                    &edge.specifier,
+                    ws_root,
+                    EdgeResolutionVia::Direct,
+                ));
             }
         }
         SpecifierClass::Protocol => {
             if let Some(ws_root) = canonical_workspace_root
-                && let Some(file_rest) = edge.specifier.strip_prefix("file://")
+                && let Some(target) =
+                    resolve_file_url_lexically(&edge.specifier, ws_root, EdgeResolutionVia::Direct)
             {
-                let clean = strip_query_and_fragment(file_rest);
-                let path_part = clean.strip_prefix("localhost").unwrap_or(clean);
-                let decoded = percent_decode_path(path_part);
-                let abs_path = Path::new(decoded.as_ref());
-                if let Ok(rel) = abs_path.strip_prefix(ws_root) {
-                    out.push(WorkspaceEdgeTarget::WorkspacePath {
-                        workspace_rel_path: to_posix_rel(rel),
-                        via: EdgeResolutionVia::Direct,
-                    });
-                } else if let Ok(canon) = abs_path.canonicalize()
-                    && let Ok(rel) = canon.strip_prefix(ws_root)
-                {
-                    out.push(WorkspaceEdgeTarget::WorkspacePath {
-                        workspace_rel_path: to_posix_rel(rel),
-                        via: EdgeResolutionVia::Direct,
-                    });
-                }
+                out.push(target);
             }
         }
     }
 
     out
+}
+
+/// Lexically normalize an absolute filesystem path, collapsing `.` and `..`
+/// without making any filesystem syscalls (avoiding Windows UNC/SMB probes).
+fn normalize_lexical_absolute_path(raw: &str) -> Option<PathBuf> {
+    if is_unc_or_device_path(raw) {
+        return None;
+    }
+    let stripped = strip_windows_verbatim_prefix(raw);
+    if is_unc_or_device_path(stripped) {
+        return None;
+    }
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in Path::new(stripped).components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => stack.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                }
+            }
+            Component::Normal(_) => stack.push(comp),
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    Some(out)
+}
+
+fn strip_windows_verbatim_prefix(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("\\\\?\\")
+        && !rest.to_ascii_uppercase().starts_with("UNC\\")
+    {
+        return rest;
+    }
+    s
+}
+
+fn resolve_absolute_specifier_lexically(
+    raw_specifier: &str,
+    ws_root: &Path,
+    via: EdgeResolutionVia,
+) -> WorkspaceEdgeTarget {
+    let clean = strip_query_and_fragment(raw_specifier);
+    let decoded = percent_decode_path(clean);
+    resolve_absolute_path_against_workspace(decoded.as_ref(), raw_specifier, ws_root, via)
+}
+
+fn resolve_file_url_lexically(
+    raw_specifier: &str,
+    ws_root: &Path,
+    via: EdgeResolutionVia,
+) -> Option<WorkspaceEdgeTarget> {
+    if raw_specifier.len() < 7 || !raw_specifier[..7].eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = strip_query_and_fragment(&raw_specifier[7..]);
+    // Accept only empty authority (`file:///...`) or `localhost` (`file://localhost/...`).
+    // Any other authority (e.g. `file://attacker/share` or `file:////attacker/share`)
+    // is rejected without touching the filesystem.
+    let path_part = if let Some(after_local) = rest
+        .get(..9)
+        .filter(|h| h.eq_ignore_ascii_case("localhost"))
+        .and_then(|_| rest.get(9..))
+        .filter(|tail| tail.starts_with('/'))
+    {
+        after_local
+    } else if rest.starts_with('/') {
+        rest
+    } else {
+        return Some(WorkspaceEdgeTarget::EscapesWorkspace {
+            raw_specifier: raw_specifier.to_owned(),
+            via,
+        });
+    };
+    if is_unc_or_device_path(path_part) {
+        return Some(WorkspaceEdgeTarget::EscapesWorkspace {
+            raw_specifier: raw_specifier.to_owned(),
+            via,
+        });
+    }
+    let decoded = percent_decode_path(path_part);
+    let normalized_path = if decoded.len() >= 3
+        && decoded.as_bytes()[0] == b'/'
+        && decoded.as_bytes()[1].is_ascii_alphabetic()
+        && decoded.as_bytes()[2] == b':'
+    {
+        &decoded[1..]
+    } else {
+        decoded.as_ref()
+    };
+    Some(resolve_absolute_path_against_workspace(
+        normalized_path,
+        raw_specifier,
+        ws_root,
+        via,
+    ))
+}
+
+fn resolve_absolute_path_against_workspace(
+    abs_str: &str,
+    raw_specifier: &str,
+    ws_root: &Path,
+    via: EdgeResolutionVia,
+) -> WorkspaceEdgeTarget {
+    let Some(norm_abs) = normalize_lexical_absolute_path(abs_str) else {
+        return WorkspaceEdgeTarget::EscapesWorkspace {
+            raw_specifier: raw_specifier.to_owned(),
+            via,
+        };
+    };
+    let ws_str = ws_root.to_string_lossy();
+    let Some(norm_ws) = normalize_lexical_absolute_path(&ws_str) else {
+        return WorkspaceEdgeTarget::EscapesWorkspace {
+            raw_specifier: raw_specifier.to_owned(),
+            via,
+        };
+    };
+
+    if let Ok(rel) = norm_abs.strip_prefix(&norm_ws) {
+        return WorkspaceEdgeTarget::WorkspacePath {
+            workspace_rel_path: to_posix_rel(rel),
+            via,
+        };
+    }
+
+    // macOS `/var/...` and `/tmp/...` lexical symlinks to `/private/...` when
+    // `ws_root` is canonicalized — handled purely lexically with zero syscalls.
+    if cfg!(target_os = "macos")
+        && let Ok(ws_after_private) = norm_ws.strip_prefix("/private")
+    {
+        let unprefixed_ws = Path::new("/").join(ws_after_private);
+        if let Ok(rel) = norm_abs.strip_prefix(&unprefixed_ws) {
+            return WorkspaceEdgeTarget::WorkspacePath {
+                workspace_rel_path: to_posix_rel(rel),
+                via,
+            };
+        }
+    }
+
+    // Windows drive-letter / path case-insensitive prefix comparison.
+    if cfg!(windows) {
+        let abs_lower = norm_abs
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let ws_lower = norm_ws
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let ws_prefix = ws_lower.trim_end_matches('/');
+        if abs_lower == ws_prefix {
+            return WorkspaceEdgeTarget::WorkspacePath {
+                workspace_rel_path: String::new(),
+                via,
+            };
+        }
+        if abs_lower.starts_with(ws_prefix)
+            && abs_lower.as_bytes().get(ws_prefix.len()) == Some(&b'/')
+        {
+            let orig_posix = norm_abs.to_string_lossy().replace('\\', "/");
+            let orig_ws_len = norm_ws
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .len();
+            if let Some(tail) = orig_posix.get(orig_ws_len + 1..) {
+                return WorkspaceEdgeTarget::WorkspacePath {
+                    workspace_rel_path: tail.to_owned(),
+                    via,
+                };
+            }
+        }
+    }
+
+    WorkspaceEdgeTarget::EscapesWorkspace {
+        raw_specifier: raw_specifier.to_owned(),
+        via,
+    }
 }
 
 fn push_resolved_subtarget(
@@ -849,16 +1052,18 @@ fn push_resolved_subtarget(
             }
         }
         SpecifierClass::Absolute => {
-            if let Some(ws_root) = canonical_workspace_root
-                && let Ok(rel) = Path::new(strip_query_and_fragment(target)).strip_prefix(ws_root)
-            {
-                out.push(WorkspaceEdgeTarget::WorkspacePath {
-                    workspace_rel_path: to_posix_rel(rel),
-                    via,
-                });
+            if let Some(ws_root) = canonical_workspace_root {
+                out.push(resolve_absolute_specifier_lexically(target, ws_root, via));
             }
         }
-        SpecifierClass::SubpathImport | SpecifierClass::Protocol => {}
+        SpecifierClass::Protocol => {
+            if let Some(ws_root) = canonical_workspace_root
+                && let Some(resolved) = resolve_file_url_lexically(target, ws_root, via)
+            {
+                out.push(resolved);
+            }
+        }
+        SpecifierClass::SubpathImport => {}
     }
 }
 
@@ -875,7 +1080,7 @@ pub fn scan_member_edges_with_options(
     member_dir: &Path,
     options: &EdgeScanOptions<'_>,
 ) -> io::Result<MemberEdgeScan> {
-    let cache = MemberEdgeCache::open_for_member(member_dir);
+    let cache = MemberEdgeCache::open_for_member(member_dir, options.stop_at_nested_packages);
     scan_member_edges_with_cache(member_dir, options, cache, now_unix_nanos())
 }
 
@@ -905,7 +1110,7 @@ struct MemberEdgeCache {
 }
 
 impl MemberEdgeCache {
-    fn open_for_member(member_dir: &Path) -> Option<Self> {
+    fn open_for_member(member_dir: &Path, stop_at_nested_packages: bool) -> Option<Self> {
         if let Ok(raw) = std::env::var("LPM_SOURCE_IMPORT_CACHE")
             && matches!(
                 raw.trim().to_ascii_lowercase().as_str(),
@@ -919,6 +1124,11 @@ impl MemberEdgeCache {
             std::fs::canonicalize(member_dir).unwrap_or_else(|_| member_dir.to_path_buf());
         let mut hasher = Sha256::new();
         hasher.update(canonical.to_string_lossy().as_bytes());
+        hasher.update(if stop_at_nested_packages {
+            b"\0nested=stop".as_slice()
+        } else {
+            b"\0nested=descend".as_slice()
+        });
         let key = hex::encode(hasher.finalize());
         let path = root
             .cache_root()
@@ -1139,11 +1349,13 @@ fn decode_edge_cache(bytes: &[u8]) -> Option<HashMap<String, CachedEdgeFileEntry
 // ─── Member Directory Walk & AST Parsing ───────────────────────────
 
 struct PendingEdgeFile {
-    dir: Arc<Dir>,
-    file_name: OsString,
     relative_path: PathBuf,
     posix_rel: String,
     display_path: PathBuf,
+    stamp: Option<SourceFileStamp>,
+    opened_bytes: u64,
+    content_bytes: u64,
+    content: String,
 }
 
 enum PendingEdgeItem {
@@ -1175,9 +1387,7 @@ struct EdgeScanState<'a> {
     symlinks: Vec<DiscoveredSymlink>,
     pending: Vec<PendingEdgeItem>,
     pending_cold: usize,
-    pending_dirs: usize,
     pending_bytes: u64,
-    batch_generation: u64,
     parser_allocator: Allocator,
     cache: Option<&'a mut MemberEdgeCache>,
     visited_keys: Option<HashSet<String>>,
@@ -1231,9 +1441,7 @@ fn scan_member_edges_with_cache(
         symlinks: Vec::new(),
         pending: Vec::with_capacity(64),
         pending_cold: 0,
-        pending_dirs: 0,
         pending_bytes: 0,
-        batch_generation: 1,
         parser_allocator: Allocator::default(),
         cache: cache.as_mut(),
         visited_keys: track_visited.then(HashSet::new),
@@ -1287,6 +1495,27 @@ fn scan_member_edges_with_cache(
     }
 }
 
+/// Well-known tool/IDE/VCS dot-directories skipped at a member root in
+/// governance mode while still scanning user dot-directories like `.internal/`.
+static GOVERNANCE_ROOT_SKIP_DOT_DIRS: &[&str] = &[
+    ".git",
+    ".lpm",
+    ".svn",
+    ".hg",
+    ".next",
+    ".nuxt",
+    ".cache",
+    ".turbo",
+    ".vscode",
+    ".idea",
+    ".github",
+    ".gitlab",
+    ".husky",
+    ".yarn",
+    ".pnpm-store",
+    ".DS_Store",
+];
+
 fn should_skip_edge_dir(name_str: &str, depth: usize, strict_governance: bool) -> bool {
     if ALWAYS_SKIP_DIRS.contains(&name_str) {
         return true;
@@ -1294,14 +1523,13 @@ fn should_skip_edge_dir(name_str: &str, depth: usize, strict_governance: bool) -
     if depth == 0 && ROOT_ONLY_SKIP_DIRS.contains(&name_str) {
         return true;
     }
-    // At member root (`depth == 0`), dot-directories like `.github` or `.vscode`
-    // are skipped; inside source trees (`depth > 0`) in governance mode,
-    // dot-directories like `src/.hidden/` are scanned so they cannot hide
-    // boundary violations.
+    if !strict_governance && depth == 0 && name_str == "target" {
+        return true;
+    }
     if !strict_governance && name_str.starts_with('.') {
         return true;
     }
-    if strict_governance && depth == 0 && name_str.starts_with('.') {
+    if strict_governance && depth == 0 && GOVERNANCE_ROOT_SKIP_DOT_DIRS.contains(&name_str) {
         return true;
     }
     false
@@ -1376,7 +1604,6 @@ fn walk_edge_dir(
     dir_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let strict_gov = !state.options.stop_at_nested_packages;
-    let mut dir_batch_gen: Option<u64> = None;
     for (name, known_type) in dir_entries {
         let path = relative_dir.join(&name);
         if let Some(ft) = known_type {
@@ -1431,15 +1658,7 @@ fn walk_edge_dir(
             })?);
             walk_edge_dir(child, &path, false, depth + 1, state)?;
         } else if metadata.is_file() && is_source_file(&path, true) {
-            queue_edge_file(
-                &directory,
-                name,
-                path,
-                display_path,
-                &metadata,
-                &mut dir_batch_gen,
-                state,
-            )?;
+            queue_edge_file(&directory, name, path, display_path, &metadata, state)?;
         }
     }
     Ok(())
@@ -1461,7 +1680,6 @@ fn queue_edge_file(
     relative_path: PathBuf,
     display_path: PathBuf,
     metadata: &cap_std::fs::Metadata,
-    dir_batch_gen: &mut Option<u64>,
     state: &mut EdgeScanState<'_>,
 ) -> io::Result<()> {
     let posix_rel = to_posix_rel(&relative_path);
@@ -1482,12 +1700,11 @@ fn queue_edge_file(
         });
         return Ok(());
     }
-    // Enforce aggregate byte budget BEFORE queueing so cold or cached batches
-    // never read or buffer past SOURCE_SCAN_MAX_TOTAL_BYTES.
+    // Enforce aggregate byte budget BEFORE reading so neither cold nor cached
+    // nor skipped files can exceed SOURCE_SCAN_MAX_TOTAL_BYTES.
     if state
         .total_bytes
-        .checked_add(state.pending_bytes)
-        .and_then(|bytes| bytes.checked_add(expected_bytes))
+        .checked_add(expected_bytes)
         .is_none_or(|bytes| bytes > SOURCE_SCAN_MAX_TOTAL_BYTES)
     {
         return Err(scan_limit_error(
@@ -1521,6 +1738,19 @@ fn queue_edge_file(
         && stamp.is_racily_clean_safe(state.now_nanos)
         && cached.stamp == stamp
     {
+        state.total_bytes = state
+            .total_bytes
+            .checked_add(cached.content_bytes)
+            .ok_or_else(|| {
+                scan_limit_error("aggregate byte", SOURCE_SCAN_MAX_TOTAL_BYTES, &display_path)
+            })?;
+        if state.total_bytes > SOURCE_SCAN_MAX_TOTAL_BYTES {
+            return Err(scan_limit_error(
+                "aggregate byte",
+                SOURCE_SCAN_MAX_TOTAL_BYTES,
+                &display_path,
+            ));
+        }
         let edges = cached
             .edges
             .iter()
@@ -1560,22 +1790,148 @@ fn queue_edge_file(
         return Ok(());
     }
 
-    if *dir_batch_gen != Some(state.batch_generation) {
-        *dir_batch_gen = Some(state.batch_generation);
-        state.pending_dirs += 1;
+    // Read the file immediately while `directory` is open and release the file
+    // handle before queueing for parsing so batches hold zero open FDs and
+    // skipped files always count toward `total_bytes`.
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    open_opts.custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let opened = match directory.open_with(&file_name, &open_opts) {
+        Ok(f) => f,
+        Err(source) => {
+            let err = scan_io_error(
+                "open source file without following links",
+                &display_path,
+                source,
+            );
+            if !state.options.strict {
+                state.skipped_files.push(SkippedSourceFile {
+                    relative_path: posix_rel,
+                    reason: err.to_string(),
+                });
+                return Ok(());
+            }
+            return Err(err);
+        }
+    };
+    let open_meta = opened
+        .metadata()
+        .map_err(|source| scan_io_error("inspect opened source file", &display_path, source))?;
+    if !open_meta.is_file() {
+        let err = io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "source path is not a safe regular file at {}",
+                display_path.display()
+            ),
+        );
+        if !state.options.strict {
+            state.skipped_files.push(SkippedSourceFile {
+                relative_path: posix_rel,
+                reason: err.to_string(),
+            });
+            return Ok(());
+        }
+        return Err(err);
     }
+    let opened_bytes = open_meta.len();
+    if opened_bytes > SOURCE_SCAN_MAX_FILE_BYTES {
+        if state.options.strict {
+            return Err(scan_limit_error(
+                "per-file byte",
+                SOURCE_SCAN_MAX_FILE_BYTES,
+                &display_path,
+            ));
+        }
+        state.skipped_files.push(SkippedSourceFile {
+            relative_path: posix_rel,
+            reason: format!(
+                "file exceeds {SOURCE_SCAN_MAX_FILE_BYTES}-byte scan limit ({opened_bytes} bytes)"
+            ),
+        });
+        return Ok(());
+    }
+    if state
+        .total_bytes
+        .checked_add(opened_bytes)
+        .is_none_or(|bytes| bytes > SOURCE_SCAN_MAX_TOTAL_BYTES)
+    {
+        return Err(scan_limit_error(
+            "aggregate byte",
+            SOURCE_SCAN_MAX_TOTAL_BYTES,
+            &display_path,
+        ));
+    }
+
+    let std_file = opened.into_std();
+    #[cfg(windows)]
+    let stamp = lpm_common::windows_regular_file_stamp_from_open_file(&std_file)
+        .and_then(SourceFileStamp::from_windows_stamp);
+    #[cfg(not(windows))]
+    let stamp = SourceFileStamp::from_cap_metadata(&open_meta);
+
+    let read_res = lpm_common::read_text_file_capped_from_open_file_with_known_size(
+        std_file,
+        &display_path,
+        SOURCE_SCAN_MAX_FILE_BYTES,
+        opened_bytes,
+    );
+    let content = match read_res {
+        Ok(text) => {
+            let content_bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
+            let charged = opened_bytes.max(content_bytes);
+            state.total_bytes = state.total_bytes.checked_add(charged).ok_or_else(|| {
+                scan_limit_error("aggregate byte", SOURCE_SCAN_MAX_TOTAL_BYTES, &display_path)
+            })?;
+            if state.total_bytes > SOURCE_SCAN_MAX_TOTAL_BYTES {
+                return Err(scan_limit_error(
+                    "aggregate byte",
+                    SOURCE_SCAN_MAX_TOTAL_BYTES,
+                    &display_path,
+                ));
+            }
+            text
+        }
+        Err(source) => {
+            // Charge opened_bytes even when UTF-8 decoding or bounded read fails
+            // so best-effort scans cannot read past the aggregate byte budget.
+            state.total_bytes = state.total_bytes.checked_add(opened_bytes).ok_or_else(|| {
+                scan_limit_error("aggregate byte", SOURCE_SCAN_MAX_TOTAL_BYTES, &display_path)
+            })?;
+            if state.total_bytes > SOURCE_SCAN_MAX_TOTAL_BYTES {
+                return Err(scan_limit_error(
+                    "aggregate byte",
+                    SOURCE_SCAN_MAX_TOTAL_BYTES,
+                    &display_path,
+                ));
+            }
+            let err = io::Error::new(io::ErrorKind::InvalidData, source);
+            if !state.options.strict {
+                state.skipped_files.push(SkippedSourceFile {
+                    relative_path: posix_rel,
+                    reason: err.to_string(),
+                });
+                return Ok(());
+            }
+            return Err(err);
+        }
+    };
+    let content_bytes = u64::try_from(content.len()).unwrap_or(u64::MAX);
+
     state.pending_cold += 1;
-    state.pending_bytes = state.pending_bytes.saturating_add(expected_bytes);
+    state.pending_bytes = state.pending_bytes.saturating_add(content_bytes);
     state.pending.push(PendingEdgeItem::Cold(PendingEdgeFile {
-        dir: Arc::clone(directory),
-        file_name,
         relative_path,
         posix_rel,
         display_path,
+        stamp,
+        opened_bytes,
+        content_bytes,
+        content,
     }));
 
     if state.pending.len() >= SOURCE_SCAN_BATCH_MAX_FILES
-        || state.pending_dirs >= SOURCE_SCAN_BATCH_MAX_DIRS
         || state.pending_bytes >= SOURCE_SCAN_BATCH_MAX_BYTES
     {
         flush_edge_batch(state)?;
@@ -1590,15 +1946,13 @@ fn flush_edge_batch(state: &mut EdgeScanState<'_>) -> io::Result<()> {
     let batch = std::mem::take(&mut state.pending);
     let cold_count = state.pending_cold;
     state.pending_cold = 0;
-    state.pending_dirs = 0;
     state.pending_bytes = 0;
-    state.batch_generation = state.batch_generation.wrapping_add(1);
     let collect_raw = state.cache.is_some();
     let strict = state.options.strict;
 
     if state.options.allow_parallel
         && cold_count >= SOURCE_SCAN_PARALLEL_THRESHOLD
-        && let Some(pool) = source_scan_pool()
+        && source_scan_pool().is_some()
     {
         let mut slots: Vec<Option<(io::Result<ParsedEdgeFile>, bool)>> =
             (0..batch.len()).map(|_| None).collect();
@@ -1611,7 +1965,7 @@ fn flush_edge_batch(state: &mut EdgeScanState<'_>) -> io::Result<()> {
         }
         let mut cold_results: Vec<(usize, String, io::Result<ParsedEdgeFile>)> =
             Vec::with_capacity(cold_jobs.len());
-        pool.install(|| {
+        let run_jobs = || {
             cold_jobs
                 .into_par_iter()
                 .map(|(idx, file)| {
@@ -1627,7 +1981,14 @@ fn flush_edge_batch(state: &mut EdgeScanState<'_>) -> io::Result<()> {
                     (idx, posix_rel, res)
                 })
                 .collect_into_vec(&mut cold_results);
-        });
+        };
+        // If already executing inside the scanner thread pool, fan out directly
+        // on the same pool (zero nested pools); otherwise enter the pool once.
+        if IN_SCAN_POOL.with(Cell::get) {
+            run_jobs();
+        } else {
+            run_in_scan_pool(run_jobs);
+        }
         let mut skipped_by_idx: HashMap<usize, SkippedSourceFile> = HashMap::new();
         for (idx, posix_rel, res) in cold_results {
             match res {
@@ -1687,34 +2048,6 @@ fn absorb_parsed_edge_file(
     state: &mut EdgeScanState<'_>,
     was_parsed: bool,
 ) -> io::Result<()> {
-    if state
-        .total_bytes
-        .checked_add(parsed.opened_bytes)
-        .is_none_or(|bytes| bytes > SOURCE_SCAN_MAX_TOTAL_BYTES)
-    {
-        return Err(scan_limit_error(
-            "aggregate byte",
-            SOURCE_SCAN_MAX_TOTAL_BYTES,
-            &parsed.display_path,
-        ));
-    }
-    state.total_bytes = state
-        .total_bytes
-        .checked_add(parsed.content_bytes)
-        .ok_or_else(|| {
-            scan_limit_error(
-                "aggregate byte",
-                SOURCE_SCAN_MAX_TOTAL_BYTES,
-                &parsed.display_path,
-            )
-        })?;
-    if state.total_bytes > SOURCE_SCAN_MAX_TOTAL_BYTES {
-        return Err(scan_limit_error(
-            "aggregate byte",
-            SOURCE_SCAN_MAX_TOTAL_BYTES,
-            &parsed.display_path,
-        ));
-    }
     state.total_edges = state
         .total_edges
         .checked_add(parsed.scanned.edges.len())
@@ -1767,60 +2100,16 @@ fn parse_pending_edge_file(
     allocator: &mut Allocator,
 ) -> io::Result<ParsedEdgeFile> {
     let PendingEdgeFile {
-        dir,
-        file_name,
         relative_path,
         posix_rel,
         display_path,
+        stamp,
+        opened_bytes,
+        content_bytes,
+        content,
     } = file;
 
-    let mut options = OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK);
-    let opened = dir.open_with(&file_name, &options).map_err(|source| {
-        scan_io_error(
-            "open source file without following links",
-            &display_path,
-            source,
-        )
-    })?;
-    let metadata = opened
-        .metadata()
-        .map_err(|source| scan_io_error("inspect opened source file", &display_path, source))?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "source path is not a safe regular file at {}",
-                display_path.display()
-            ),
-        ));
-    }
-    let opened_bytes = metadata.len();
-    if opened_bytes > SOURCE_SCAN_MAX_FILE_BYTES {
-        return Err(scan_limit_error(
-            "per-file byte",
-            SOURCE_SCAN_MAX_FILE_BYTES,
-            &display_path,
-        ));
-    }
-    let std_file = opened.into_std();
-    #[cfg(windows)]
-    let stamp = lpm_common::windows_regular_file_stamp_from_open_file(&std_file)
-        .and_then(SourceFileStamp::from_windows_stamp);
-    #[cfg(not(windows))]
-    let stamp = SourceFileStamp::from_cap_metadata(&metadata);
-    let content = lpm_common::read_text_file_capped_from_open_file_with_known_size(
-        std_file,
-        &display_path,
-        SOURCE_SCAN_MAX_FILE_BYTES,
-        opened_bytes,
-    )
-    .map_err(|source| io::Error::new(io::ErrorKind::InvalidData, source))?;
-    let content_bytes = u64::try_from(content.len()).unwrap_or(u64::MAX);
-
-    let source_type = SourceType::from_path(&relative_path).map_err(|source| {
+    let mut source_type = SourceType::from_path(&relative_path).map_err(|source| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -1829,6 +2118,11 @@ fn parse_pending_edge_file(
             ),
         )
     })?;
+    // Enable JSX for `.js`/`.mjs`/`.cjs` so React/Next.js/RN JavaScript files
+    // containing JSX parse cleanly (keep `.ts` non-JSX to avoid `<T>x` clashes).
+    if source_type.is_javascript() {
+        source_type = source_type.with_jsx(true);
+    }
 
     let (scanned, raw_edges, raw_overflowed) = parse_edges_from_source(
         &content,
@@ -1860,7 +2154,24 @@ fn parse_edges_from_source(
     allocator: &mut Allocator,
 ) -> io::Result<(ScannedSourceFile, Vec<CachedRawEdge>, bool)> {
     allocator.reset();
-    let parsed = Parser::new(allocator, content, source_type).parse();
+    let stack_floor = current_oxc_stack_floor().unwrap_or(0);
+    let parsed = Parser::new(allocator, content, source_type)
+        .with_options(ParseOptions {
+            stack_floor,
+            ..ParseOptions::default()
+        })
+        .parse();
+    if parsed.stack_exhausted {
+        drop(parsed);
+        allocator.reset();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "source file exceeds parser nesting depth at {}",
+                display_path.display()
+            ),
+        ));
+    }
     let parse_error = parsed.diagnostics.errors().next().map(|error| {
         format!(
             "failed to parse source file {}: {error}",
@@ -1891,10 +2202,25 @@ fn parse_edges_from_source(
 
     let content_bytes = content.as_bytes();
     if !parsed.module_record.dynamic_imports.is_empty()
-        || needs_runtime_import_ast_walk(content_bytes)
+        || needs_edge_runtime_import_ast_walk(content_bytes)
     {
-        let mut collector = AllEdgesRuntimeCollector { edges: &mut found };
+        let mut collector = AllEdgesRuntimeCollector {
+            edges: &mut found,
+            stack_floor,
+            stopped: false,
+        };
         collector.visit_program(&parsed.program);
+        if collector.stopped {
+            drop(parsed);
+            allocator.reset();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "source file exceeds AST traversal depth at {}",
+                    display_path.display()
+                ),
+            ));
+        }
     }
 
     let mut exported_set: BTreeSet<String> = parsed
@@ -2014,9 +2340,35 @@ fn is_require_callee(callee: &Expression<'_>) -> bool {
 
 struct AllEdgesRuntimeCollector<'a, 'b> {
     edges: &'b mut Vec<(u32, Cow<'a, str>, ModuleEdgeKind)>,
+    stack_floor: usize,
+    stopped: bool,
+}
+
+impl AllEdgesRuntimeCollector<'_, '_> {
+    #[inline]
+    fn reached_floor(&mut self) -> bool {
+        if self.stack_floor != 0 && stack_address() < self.stack_floor {
+            self.stopped = true;
+        }
+        self.stopped
+    }
 }
 
 impl<'a> Visit<'a> for AllEdgesRuntimeCollector<'_, '_> {
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        if self.reached_floor() {
+            return;
+        }
+        walk_expression(self, expr);
+    }
+
+    fn visit_statement(&mut self, stmt: &Statement<'a>) {
+        if self.reached_floor() {
+            return;
+        }
+        walk_statement(self, stmt);
+    }
+
     fn visit_ts_import_type(&mut self, import: &TSImportType<'a>) {
         if let Some(source) = import.source.value.as_str() {
             self.edges.push((
@@ -2104,7 +2456,8 @@ fn parse_package_json_edge_metadata(
             }
             let mut targets = Vec::new();
             let mut truncated = false;
-            collect_subpath_targets(target_value, 0, &mut targets, &mut truncated);
+            let mut saw_null = false;
+            collect_subpath_targets(target_value, 0, &mut targets, &mut truncated, &mut saw_null);
             if strict && truncated {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2115,6 +2468,8 @@ fn parse_package_json_edge_metadata(
             }
             if !targets.is_empty() {
                 subpath_imports.insert(key.clone(), Some(targets));
+            } else if saw_null {
+                subpath_imports.insert(key.clone(), None);
             }
         }
     }
@@ -2137,6 +2492,7 @@ fn collect_subpath_targets(
     depth: usize,
     out: &mut Vec<String>,
     truncated: &mut bool,
+    saw_null: &mut bool,
 ) {
     if depth > SUBPATH_IMPORT_MAX_DEPTH {
         *truncated = true;
@@ -2147,6 +2503,9 @@ fn collect_subpath_targets(
         return;
     }
     match value {
+        serde_json::Value::Null => {
+            *saw_null = true;
+        }
         serde_json::Value::String(s) => {
             if !s.is_empty() && !out.iter().any(|existing| existing == s) {
                 out.push(s.clone());
@@ -2154,7 +2513,7 @@ fn collect_subpath_targets(
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_subpath_targets(item, depth + 1, out, truncated);
+                collect_subpath_targets(item, depth + 1, out, truncated, saw_null);
                 if *truncated {
                     break;
                 }
@@ -2162,7 +2521,7 @@ fn collect_subpath_targets(
         }
         serde_json::Value::Object(map) => {
             for val in map.values() {
-                collect_subpath_targets(val, depth + 1, out, truncated);
+                collect_subpath_targets(val, depth + 1, out, truncated, saw_null);
                 if *truncated {
                     break;
                 }
@@ -2174,10 +2533,19 @@ fn collect_subpath_targets(
 
 type TsconfigResolution = (Option<(String, String)>, Vec<TsconfigPathMapping>);
 
+struct RawTsconfigLayer {
+    config_dir_rel: String,
+    base_url: Option<String>,
+    paths: Option<Vec<(String, Vec<String>)>>,
+}
+
 /// Load `compilerOptions.baseUrl` and `compilerOptions.paths` from the member's
-/// `tsconfig.json` / `jsconfig.json`, recursively following relative `extends`
-/// chains confined inside `workspace_root` (if provided). Each inherited `paths`
-/// entry preserves the directory of the config file that declared it.
+/// `tsconfig.json` / `jsconfig.json`, following `extends` chains confined inside
+/// `workspace_root` with TypeScript's exact inheritance rules:
+/// - Child `paths` replaces ancestor `paths` completely (no key-by-key merge).
+/// - Child inherits ancestor `baseUrl` when omitted, and the effective `baseUrl`
+///   applies to `paths` declared in any layer.
+/// - `${configDir}` expands to the leaf config's directory.
 fn load_tsconfig_chain_for_member(
     project: &Dir,
     member_dir: &Path,
@@ -2187,67 +2555,133 @@ fn load_tsconfig_chain_for_member(
 ) -> io::Result<TsconfigResolution> {
     let canonical_ws_root = workspace_root.and_then(|r| r.canonicalize().ok());
     for name in ["tsconfig.json", "jsconfig.json"] {
-        let initial_content = match read_regular_config_in_dir(project, member_dir, name) {
-            Ok(Some(content)) => content,
-            Ok(None) => continue,
-            Err(_) if !strict => continue,
-            Err(err) => {
-                // Allow a symlinked tsconfig inside the workspace when canonical
-                // target stays confined inside `workspace_root`.
-                if let Some(ws_root) = canonical_ws_root.as_deref()
-                    && let Ok(canon) = member_dir.join(name).canonicalize()
-                    && canon.starts_with(ws_root)
-                    && let Ok(text) = lpm_common::read_text_file_capped(
-                        &canon,
-                        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-                    )
-                {
-                    text
-                } else {
-                    return Err(err);
+        let (initial_content, start_file, start_config_dir_rel) =
+            match read_regular_config_in_dir(project, member_dir, name) {
+                Ok(Some(content)) => (
+                    content,
+                    member_dir
+                        .join(name)
+                        .canonicalize()
+                        .unwrap_or_else(|_| member_dir.join(name)),
+                    member_rel_dir.to_owned(),
+                ),
+                Ok(None) => continue,
+                Err(err) => {
+                    // Allow a symlinked tsconfig inside the workspace when canonical
+                    // target stays confined inside `workspace_root` (in both strict
+                    // and best-effort modes).
+                    if let Some(ws_root) = canonical_ws_root.as_deref()
+                        && let Ok(canon) = member_dir.join(name).canonicalize()
+                        && canon.starts_with(ws_root)
+                        && canon.is_file()
+                        && let Ok(text) = lpm_common::read_text_file_capped(
+                            &canon,
+                            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                        )
+                    {
+                        let rel = canon
+                            .parent()
+                            .and_then(|p| p.strip_prefix(ws_root).ok())
+                            .map(to_posix_rel)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| ".".to_string());
+                        (text, canon, rel)
+                    } else if !strict {
+                        continue;
+                    } else {
+                        return Err(err);
+                    }
                 }
-            }
-        };
+            };
 
-        let mut base_url: Option<(String, String)> = None;
-        let mut paths_by_pattern: HashMap<String, TsconfigPathMapping> = HashMap::new();
+        let mut layers: Vec<RawTsconfigLayer> = Vec::new();
         let mut visited: HashSet<PathBuf> = HashSet::new();
-        let start_file = member_dir
-            .join(name)
-            .canonicalize()
-            .unwrap_or_else(|_| member_dir.join(name));
         visited.insert(start_file.clone());
 
-        absorb_tsconfig_recursive(
+        collect_tsconfig_layers(
             &initial_content,
             &start_file,
-            member_rel_dir,
+            &start_config_dir_rel,
             canonical_ws_root.as_deref(),
             0,
             &mut visited,
-            &mut base_url,
-            &mut paths_by_pattern,
+            &mut layers,
         );
 
-        let mut paths: Vec<TsconfigPathMapping> = paths_by_pattern.into_values().collect();
-        paths.sort_by(|a, b| a.pattern.cmp(&b.pattern));
-        if base_url.is_some() || !paths.is_empty() {
-            return Ok((base_url, paths));
+        let substitute_config_dir = |raw: &str| -> String {
+            if !raw.contains("${configDir}") {
+                return raw.to_owned();
+            }
+            raw.replace("${configDir}", ".")
+        };
+
+        // Effective `baseUrl`: closest layer to child that defines `baseUrl`.
+        let effective_base_url: Option<(String, String)> = layers.iter().find_map(|layer| {
+            let bu = layer.base_url.as_deref()?;
+            if bu.contains("${configDir}") {
+                Some((member_rel_dir.to_owned(), substitute_config_dir(bu)))
+            } else {
+                Some((layer.config_dir_rel.clone(), bu.to_owned()))
+            }
+        });
+
+        let effective_base_url_dir: Option<String> =
+            effective_base_url.as_ref().map(|(dir, bu)| {
+                resolve_member_relative_to_workspace(dir, bu).unwrap_or_else(|| dir.clone())
+            });
+
+        // Effective `paths`: closest layer to child that defines `paths`
+        // completely replaces ancestor `paths` (TypeScript inheritance rule).
+        let mut paths: Vec<TsconfigPathMapping> = Vec::new();
+        if let Some(paths_layer) = layers.iter().find(|l| l.paths.is_some())
+            && let Some(raw_entries) = &paths_layer.paths
+        {
+            for (pattern, raw_targets) in raw_entries {
+                let mut per_dir_targets: Vec<String> = Vec::new();
+                let mut config_dir_targets: Vec<String> = Vec::new();
+                for target in raw_targets {
+                    if target.contains("${configDir}") {
+                        config_dir_targets.push(substitute_config_dir(target));
+                    } else {
+                        per_dir_targets.push(target.clone());
+                    }
+                }
+                if !per_dir_targets.is_empty() {
+                    let base_dir = effective_base_url_dir
+                        .clone()
+                        .unwrap_or_else(|| paths_layer.config_dir_rel.clone());
+                    paths.push(TsconfigPathMapping {
+                        pattern: pattern.clone(),
+                        targets: per_dir_targets,
+                        base_dir,
+                    });
+                }
+                if !config_dir_targets.is_empty() {
+                    paths.push(TsconfigPathMapping {
+                        pattern: pattern.clone(),
+                        targets: config_dir_targets,
+                        base_dir: member_rel_dir.to_owned(),
+                    });
+                }
+            }
+            paths.sort_by(|a, b| a.pattern.cmp(&b.pattern));
+        }
+
+        if effective_base_url.is_some() || !paths.is_empty() {
+            return Ok((effective_base_url, paths));
         }
     }
     Ok((None, Vec::new()))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn absorb_tsconfig_recursive(
+fn collect_tsconfig_layers(
     content: &str,
     config_file_path: &Path,
     config_dir_rel: &str,
     canonical_ws_root: Option<&Path>,
     depth: usize,
     visited: &mut HashSet<PathBuf>,
-    out_base_url: &mut Option<(String, String)>,
-    out_paths: &mut HashMap<String, TsconfigPathMapping>,
+    out_layers: &mut Vec<RawTsconfigLayer>,
 ) {
     if depth > TSCONFIG_EXTENDS_MAX_DEPTH {
         return;
@@ -2259,56 +2693,42 @@ fn absorb_tsconfig_recursive(
         return;
     };
 
-    // Child config takes precedence over parent (`extends`): record child's
-    // own `baseUrl` and `paths` first, then walk `extends` only for missing keys.
+    let mut base_url: Option<String> = None;
+    let mut paths: Option<Vec<(String, Vec<String>)>> = None;
     if let Some(co) = value
         .get("compilerOptions")
         .and_then(serde_json::Value::as_object)
     {
-        let local_base_url = co
+        base_url = co
             .get("baseUrl")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        if out_base_url.is_none()
-            && let Some(ref bu) = local_base_url
-        {
-            *out_base_url = Some((config_dir_rel.to_owned(), bu.clone()));
-        }
         if let Some(paths_obj) = co.get("paths").and_then(serde_json::Value::as_object) {
-            let effective_base_dir = match local_base_url.as_deref() {
-                Some(bu) => resolve_member_relative_to_workspace(config_dir_rel, bu)
-                    .unwrap_or_else(|| config_dir_rel.to_owned()),
-                None => config_dir_rel.to_owned(),
-            };
+            let mut entries = Vec::with_capacity(paths_obj.len());
             for (pattern, raw_targets) in paths_obj {
-                if out_paths.contains_key(pattern) {
-                    continue;
-                }
-                let Some(arr) = raw_targets.as_array() else {
-                    continue;
-                };
-                let targets: Vec<String> = arr
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .collect();
-                if !targets.is_empty() {
-                    out_paths.insert(
-                        pattern.clone(),
-                        TsconfigPathMapping {
-                            pattern: pattern.clone(),
-                            targets,
-                            base_dir: effective_base_dir.clone(),
-                        },
-                    );
+                if let Some(arr) = raw_targets.as_array() {
+                    let targets: Vec<String> = arr
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    if !targets.is_empty() {
+                        entries.push((pattern.clone(), targets));
+                    }
                 }
             }
+            paths = Some(entries);
         }
     }
+    out_layers.push(RawTsconfigLayer {
+        config_dir_rel: config_dir_rel.to_owned(),
+        base_url,
+        paths,
+    });
 
-    // Follow relative `extends` (string or array of strings; in TS 5.0+ array
-    // order, later entries override earlier entries, so iterate in reverse when
-    // filling in missing entries).
+    // Follow `extends` (string or array of strings; in TS 5.0+ array order,
+    // later entries override earlier entries, so visit in reverse order so
+    // closer overrides come earlier in `out_layers`).
     let Some(extends_val) = value.get("extends") else {
         return;
     };
@@ -2324,20 +2744,34 @@ fn absorb_tsconfig_recursive(
     let Some(parent_dir) = config_file_path.parent() else {
         return;
     };
+    let Some(ws_root) = canonical_ws_root else {
+        return;
+    };
     for ext in extends_list {
-        if !(ext.starts_with("./") || ext.starts_with("../") || ext == "." || ext == "..") {
+        let mut candidates = Vec::with_capacity(4);
+        if ext.starts_with("./") || ext.starts_with("../") || ext == "." || ext == ".." {
+            let direct = parent_dir.join(ext);
+            candidates.push(direct.clone());
+            if !ext.ends_with(".json") {
+                candidates.push(parent_dir.join(format!("{ext}.json")));
+            }
+            candidates.push(direct.join("tsconfig.json"));
+        } else if !ext.starts_with('/') && !ext.starts_with('\\') && !is_unc_or_device_path(ext) {
+            // Workspace-confined `node_modules` package extends (e.g. `@acme/tsconfig/base`).
+            for nm_base in [
+                parent_dir.join("node_modules"),
+                ws_root.join("node_modules"),
+            ] {
+                let direct = nm_base.join(ext);
+                candidates.push(direct.clone());
+                if !ext.ends_with(".json") {
+                    candidates.push(nm_base.join(format!("{ext}.json")));
+                }
+                candidates.push(direct.join("tsconfig.json"));
+            }
+        } else {
             continue;
         }
-        let Some(ws_root) = canonical_ws_root else {
-            continue;
-        };
-        let mut candidates = Vec::with_capacity(3);
-        let direct = parent_dir.join(ext);
-        candidates.push(direct.clone());
-        if direct.extension().is_none() {
-            candidates.push(parent_dir.join(format!("{ext}.json")));
-        }
-        candidates.push(direct.join("tsconfig.json"));
 
         for candidate in candidates {
             let Ok(canon) = candidate.canonicalize() else {
@@ -2360,15 +2794,14 @@ fn absorb_tsconfig_recursive(
                 .map(to_posix_rel)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ".".to_string());
-            absorb_tsconfig_recursive(
+            collect_tsconfig_layers(
                 &parent_text,
                 &canon,
                 &parent_dir_rel,
                 canonical_ws_root,
                 depth + 1,
                 visited,
-                out_base_url,
-                out_paths,
+                out_layers,
             );
             break;
         }
@@ -2517,10 +2950,17 @@ import { d } from "./%2e%2e/%2e%2e/%2e%2e/packages/secret/src/x";
 
         assert_eq!(
             resolve_edge_targets("apps/web", by_spec["@core/math"], &scan),
-            vec![WorkspaceEdgeTarget::WorkspacePath {
-                workspace_rel_path: "packages/core/src/math".to_string(),
-                via: EdgeResolutionVia::TsconfigPath,
-            }]
+            vec![
+                WorkspaceEdgeTarget::WorkspacePath {
+                    workspace_rel_path: "packages/core/src/math".to_string(),
+                    via: EdgeResolutionVia::TsconfigPath,
+                },
+                WorkspaceEdgeTarget::Package {
+                    package_name: "@core/math".to_string(),
+                    subpath: None,
+                    via: EdgeResolutionVia::Direct,
+                },
+            ]
         );
         assert_eq!(
             resolve_edge_targets("apps/web", by_spec["#ui/btn"], &scan),
@@ -2537,16 +2977,16 @@ import { d } from "./%2e%2e/%2e%2e/%2e%2e/packages/secret/src/x";
                 }
             )
         );
-        assert_eq!(
+        assert!(
             resolve_edge_targets(
                 "apps/web",
                 by_spec["./%2e%2e/%2e%2e/%2e%2e/packages/secret/src/x"],
                 &scan,
-            ),
-            vec![WorkspaceEdgeTarget::WorkspacePath {
+            )
+            .contains(&WorkspaceEdgeTarget::WorkspacePath {
                 workspace_rel_path: "packages/secret/src/x".to_string(),
                 via: EdgeResolutionVia::Direct,
-            }]
+            })
         );
     }
 
@@ -2604,5 +3044,210 @@ import { d } from "./%2e%2e/%2e%2e/%2e%2e/packages/secret/src/x";
         assert_eq!(file.edges.len(), 2);
         assert_eq!(file.edges[0].kind, ModuleEdgeKind::StaticImport);
         assert_eq!(file.edges[1].kind, ModuleEdgeKind::ReExport);
+    }
+
+    #[test]
+    fn bounded_wildcard_expansion_rejects_quadratic_star_explosion() {
+        let many_stars = "*".repeat(65_536);
+        let big_wildcard = "a".repeat(65_536);
+        assert!(expand_wildcard_bounded(&many_stars, &big_wildcard).is_none());
+        assert_eq!(
+            expand_wildcard_bounded("./src/*.ts", "math"),
+            Some("./src/math.ts".to_string())
+        );
+    }
+
+    #[test]
+    fn standalone_module_require_and_jsx_in_js_are_extracted_without_other_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/modreq.js"),
+            "const secret = module.require('../lib/secret');\nmodule.exports = secret;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/comp.js"),
+            "import { add } from '@acme/core';\nexport const C = () => <div>{add(1, 2)}</div>;\n",
+        )
+        .unwrap();
+        let scan = scan_member_edges_checked(dir.path()).unwrap();
+        let modreq = scan
+            .files
+            .iter()
+            .find(|f| f.relative_path == "src/modreq.js")
+            .expect("modreq.js scanned");
+        assert!(
+            modreq.edges.iter().any(|e| e.specifier == "../lib/secret"),
+            "standalone module.require must be captured: {:?}",
+            modreq.edges
+        );
+        let comp = scan
+            .files
+            .iter()
+            .find(|f| f.relative_path == "src/comp.js")
+            .expect("comp.js scanned");
+        assert!(
+            comp.edges.iter().any(|e| e.specifier == "@acme/core"),
+            "JSX inside .js must parse cleanly: {:?}",
+            comp.edges
+        );
+    }
+
+    #[test]
+    fn absolute_and_file_url_paths_normalize_parent_dirs_and_reject_unc_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().canonicalize().unwrap();
+        let scan = MemberEdgeScan::default();
+
+        let escape_edge = ModuleEdge {
+            source_file: "src/index.ts".to_string(),
+            line: 1,
+            specifier: format!("{}/../../etc/passwd", ws_root.display()),
+            kind: ModuleEdgeKind::StaticImport,
+            class: SpecifierClass::Absolute,
+        };
+        assert!(matches!(
+            resolve_edge_targets_with_root("packages/a", &escape_edge, &scan, Some(&ws_root))
+                .as_slice(),
+            [WorkspaceEdgeTarget::EscapesWorkspace { .. }]
+        ));
+
+        let sibling_edge = ModuleEdge {
+            source_file: "src/index.ts".to_string(),
+            line: 1,
+            specifier: format!(
+                "{}/packages/core/src/../../ui/src/secret",
+                ws_root.display()
+            ),
+            kind: ModuleEdgeKind::StaticImport,
+            class: SpecifierClass::Absolute,
+        };
+        assert_eq!(
+            resolve_edge_targets_with_root("packages/core", &sibling_edge, &scan, Some(&ws_root)),
+            vec![WorkspaceEdgeTarget::WorkspacePath {
+                workspace_rel_path: "packages/ui/src/secret".to_string(),
+                via: EdgeResolutionVia::Direct,
+            }]
+        );
+
+        let unc_edge = ModuleEdge {
+            source_file: "src/index.ts".to_string(),
+            line: 1,
+            specifier: "//attacker.example/share/x.js".to_string(),
+            kind: ModuleEdgeKind::StaticImport,
+            class: SpecifierClass::Absolute,
+        };
+        assert!(matches!(
+            resolve_edge_targets_with_root("packages/a", &unc_edge, &scan, Some(&ws_root))
+                .as_slice(),
+            [WorkspaceEdgeTarget::EscapesWorkspace { .. }]
+        ));
+
+        let file_unc = ModuleEdge {
+            source_file: "src/index.ts".to_string(),
+            line: 1,
+            specifier: "file:////attacker.example/share/x.js".to_string(),
+            kind: ModuleEdgeKind::StaticImport,
+            class: SpecifierClass::Protocol,
+        };
+        assert!(matches!(
+            resolve_edge_targets_with_root("packages/a", &file_unc, &scan, Some(&ws_root))
+                .as_slice(),
+            [WorkspaceEdgeTarget::EscapesWorkspace { .. }]
+        ));
+    }
+
+    #[test]
+    fn tsconfig_extends_replaces_paths_inherits_base_url_and_preserves_bare_package_targets() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.base.json"),
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@stale/*":["old/*"]}}}"#,
+        )
+        .unwrap();
+        // Child extends without `.json` suffix, inherits `baseUrl: "."`, and
+        // replaces `paths` completely (dropping `@stale/*`).
+        std::fs::write(
+            root.join("apps/web/tsconfig.json"),
+            r#"{"extends":"../../tsconfig.base","compilerOptions":{"paths":{"@core/*":["packages/core/src/*"],"*":["./types/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/web/src/index.ts"),
+            "import '@core/math';\nimport '@stale/x';\nimport '@acme/ui';\n",
+        )
+        .unwrap();
+
+        let opts = EdgeScanOptions {
+            workspace_root: Some(root),
+            member_rel_dir: "apps/web",
+            allow_parallel: false,
+            strict: false,
+            stop_at_nested_packages: true,
+            excluded_member_subdirs: &[],
+            collect_symlinks: false,
+        };
+        let scan = scan_member_edges_with_options(&root.join("apps/web"), &opts).unwrap();
+        let by_spec: HashMap<&str, &ModuleEdge> = scan.files[0]
+            .edges
+            .iter()
+            .map(|e| (e.specifier.as_str(), e))
+            .collect();
+
+        // Inherited `baseUrl: "."` applies to child's `@core/*` mapping.
+        let core_targets = resolve_edge_targets("apps/web", by_spec["@core/math"], &scan);
+        assert!(
+            core_targets.contains(&WorkspaceEdgeTarget::WorkspacePath {
+                workspace_rel_path: "packages/core/src/math".to_string(),
+                via: EdgeResolutionVia::TsconfigPath,
+            }),
+            "expected inherited baseUrl path resolution: {core_targets:?}"
+        );
+
+        // Parent's `@stale/*` must NOT survive child's `paths` override.
+        let stale_targets = resolve_edge_targets("apps/web", by_spec["@stale/x"], &scan);
+        assert!(
+            !stale_targets.iter().any(|t| matches!(
+                t,
+                WorkspaceEdgeTarget::WorkspacePath { workspace_rel_path, .. }
+                    if workspace_rel_path.contains("old/")
+            )),
+            "stale parent paths entry must be replaced by child paths: {stale_targets:?}"
+        );
+
+        // Catch-all `*` path mapping must NOT suppress the bare `Package` target.
+        let ui_targets = resolve_edge_targets("apps/web", by_spec["@acme/ui"], &scan);
+        assert!(
+            ui_targets.iter().any(|t| matches!(
+                t,
+                WorkspaceEdgeTarget::Package { package_name, .. } if package_name == "@acme/ui"
+            )),
+            "bare package target must remain alongside catch-all tsconfig paths: {ui_targets:?}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_source_fails_cleanly_without_stack_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let deep = format!("const x = {}1{};\n", "[".repeat(4_000), "]".repeat(4_000));
+        std::fs::write(dir.path().join("src/deep.js"), deep).unwrap();
+
+        let opts = EdgeScanOptions {
+            workspace_root: None,
+            member_rel_dir: ".",
+            allow_parallel: true,
+            strict: false,
+            stop_at_nested_packages: true,
+            excluded_member_subdirs: &[],
+            collect_symlinks: false,
+        };
+        // Must NOT abort with SIGABRT; under best-effort mode it either parses
+        // cleanly on the 8 MiB stack or records a skipped file.
+        let res = run_in_scan_pool(|| scan_member_edges_with_options(dir.path(), &opts));
+        assert!(res.is_ok(), "deeply nested source must not crash: {res:?}");
     }
 }
