@@ -639,7 +639,10 @@ fn prepare_publish_project_from_manifest_with_hook(
         publish_common::rewrite_workspace_deps_in_package_json_value(&mut pkg_json, workspace)?;
         pkg_json_projected = true;
     }
-    if crate::commands::manifest_projection::apply_publish_config_projection(&mut pkg_json) {
+    if crate::commands::manifest_projection::apply_publish_config_projection(
+        &mut pkg_json,
+        "publish",
+    )? {
         pkg_json_projected = true;
     }
     if pkg_json_projected {
@@ -953,7 +956,7 @@ fn ensure_optional_publish_document_unchanged(
     Ok(())
 }
 
-fn read_optional_lpm_config_from_source_root(
+pub(crate) fn read_optional_lpm_config_from_source_root(
     source_dir: &cap_std::fs::Dir,
     path: &Path,
 ) -> Result<Option<String>, LpmError> {

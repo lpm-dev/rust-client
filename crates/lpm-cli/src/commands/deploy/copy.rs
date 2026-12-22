@@ -87,6 +87,25 @@ pub(in crate::commands::deploy) struct MemberSelection {
     scanned_lpm_json: Option<[u8; 32]>,
 }
 
+impl MemberSelection {
+    pub(in crate::commands::deploy) fn src_dir(&self) -> &Path {
+        &self.src_dir
+    }
+}
+
+fn has_valid_lpm_config_in_source(
+    source: &cap_std::fs::Dir,
+    src_dir: &Path,
+) -> Result<bool, LpmError> {
+    Ok(
+        crate::commands::publish::read_optional_lpm_config_from_source_root(
+            source,
+            &src_dir.join("lpm.config.json"),
+        )?
+        .is_some(),
+    )
+}
+
 /// [`MemberSelection`] for the package in `src_dir`, writing nothing, with
 /// what it would copy run through `secrets`. A refusal names `provider`, a
 /// workspace package the deploy copies besides the member.
@@ -112,7 +131,7 @@ pub(in crate::commands::deploy) fn select_member_source(
         })?;
     let mut manifest: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&manifest))?;
-    crate::commands::manifest_projection::apply_publish_config_projection(&mut manifest);
+    crate::commands::manifest_projection::apply_publish_config_projection(&mut manifest, "deploy")?;
     let canonical = src_dir.canonicalize().map_err(|e| {
         LpmError::Io(std::io::Error::new(
             e.kind(),
@@ -126,15 +145,25 @@ pub(in crate::commands::deploy) fn select_member_source(
             || src_dir.file_name().unwrap_or_default().to_string_lossy(),
             std::borrow::Cow::Borrowed,
         );
-    if !src_dir.join("lpm.config.json").is_file() {
-        crate::commands::manifest_projection::validate_no_executable_ts_entrypoints(
-            &manifest, &package, "deploy",
-        )?;
-    }
     let select = || -> Result<_, LpmError> {
         let source = Arc::new(publish_common::open_tarball_source_root(&canonical)?);
         let identity =
             publish_common::DirectoryIdentity::from_directory(&source).map_err(LpmError::Io)?;
+        // Enforce the raw-TypeScript entrypoint gate: workspace library
+        // providers are installed inside `node_modules` (where Node refuses
+        // TS), while root targets only fail closed on library `exports`.
+        let valid_source_delivery = has_valid_lpm_config_in_source(&source, src_dir)?;
+        if !valid_source_delivery {
+            if provider.is_some() {
+                crate::commands::manifest_projection::validate_no_executable_ts_entrypoints(
+                    &manifest, &package, "deploy",
+                )?;
+            } else {
+                crate::commands::manifest_projection::validate_no_executable_ts_exports(
+                    &manifest, &package, "deploy",
+                )?;
+            }
+        }
         let files = publish_common::collect_package_files(&manifest, &source)?;
         let lpm_json = crate::commands::publish::shipped_lpm_json(&source, src_dir)?;
         let mut scanned = Vec::new();

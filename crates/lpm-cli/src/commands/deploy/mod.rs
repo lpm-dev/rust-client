@@ -250,7 +250,12 @@ pub async fn run(
     ) = write_workspace_dependency_closure(&closure, &plan.output_dir, no_optional)?;
     selection_stats.add(&workspace_selection_stats);
 
-    let pruned_lockfile = write_pruned_deploy_lockfile_if_possible(cwd, &plan.output_dir)?;
+    let provider_source_dirs = closure.provider_source_dirs();
+    let pruned_lockfile = write_pruned_deploy_lockfile_if_possible(
+        &plan.member_dir,
+        &provider_source_dirs,
+        &plan.output_dir,
+    )?;
     let pruned_lockfile_packages = pruned_lockfile
         .as_ref()
         .map_or(0, |pruned| pruned.package_count);
@@ -261,6 +266,31 @@ pub async fn run(
         crate::commands::install::FrozenLockfileMode::Always
     } else {
         crate::commands::install::FrozenLockfileMode::Never
+    };
+    let deploy_dedupe_options = if matches!(
+        deploy_frozen_mode,
+        crate::commands::install::FrozenLockfileMode::Never
+    ) {
+        pruned_lockfile
+            .as_ref()
+            .and_then(|pruned| pruned.preferred_versions.clone())
+            .map(
+                |preferred_versions| crate::commands::install::DedupeInstallOptions {
+                    bypass_lockfile_reuse: false,
+                    pin_unchanged_locked_roots: false,
+                    preferred_versions: Some(preferred_versions),
+                    output_mode: crate::commands::install::InstallOutputMode::Full,
+                    captured_lockfile: None,
+                    updated_lockfile: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                        false,
+                    )),
+                    linked_node_modules: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                        false,
+                    )),
+                },
+            )
+    } else {
+        None
     };
     output.verify()?;
 
@@ -329,7 +359,7 @@ pub async fn run(
             firewall_bypass_report: Some(std::sync::Arc::clone(&firewall_bypass_report)),
             manifest_finalizer: None,
             skip_root_lifecycle: false,
-            dedupe_options: None,
+            dedupe_options: deploy_dedupe_options,
             resolution_mode_override: Some(source_resolution_mode),
             before_cutoff_nanos: None,
         }),
@@ -339,7 +369,11 @@ pub async fn run(
     let firewall_bypassed = firewall_bypass_report.take();
 
     output.verify()?;
-    lockfile_prune::verify_deployed_registry_pins_match_source_lockfile(cwd, &plan.output_dir)?;
+    lockfile_prune::verify_deployed_registry_pins_match_source_lockfile(
+        &plan.member_dir,
+        &provider_source_dirs,
+        &plan.output_dir,
+    )?;
     let internal_symlinks_retargeted = retarget_internal_node_modules_symlinks(&plan.output_dir)?;
     output.verify()?;
     // The output's `.lpm` holds its package store and workspace sources,

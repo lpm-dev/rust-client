@@ -11,12 +11,14 @@ use lpm_common::LpmError;
 use lpm_common::paths::LpmRoot;
 use lpm_runtime::effective::{PathNodeVersionCache, RecordedNodeVersions};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const SUPPORTED_FILE_TYPES: &str = ".js, .mjs, .cjs, .ts, .tsx, .mts, .cts";
-const LPM_TS_RUNTIME_LOADER_VERSION: &str = "3";
+const LPM_TS_RUNTIME_LOADER_VERSION: &str = "4";
 const LPM_TS_RUNTIME_LOADER_SOURCE: &str = include_str!("lpm_ts_runtime_loader.cjs");
 const LPM_TS_RUNTIME_WORKER_SOURCE: &str = include_str!("lpm_ts_runtime_worker.cjs");
 const LPM_TS_RUNTIME_NODE_OPTIONS_PREFIX: &str = "--disable-warning=ExperimentalWarning";
@@ -496,6 +498,16 @@ fn lpm_ts_runtime_root(options: &ExecOptions) -> Result<PathBuf, LpmError> {
 }
 
 fn ensure_lpm_ts_runtime_loader(runtime_root: &Path) -> Result<PathBuf, LpmError> {
+    static LOADER_CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let cache = LOADER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(runtime_root)
+        && cached.is_file()
+        && runtime_root.join("lpm-ts-runtime-worker.cjs").is_file()
+    {
+        return Ok(cached.clone());
+    }
+
     fs::create_dir_all(runtime_root).map_err(|e| {
         LpmError::Exec(format!(
             "failed to create LPM TS runtime cache at {}: {e}",
@@ -515,6 +527,10 @@ fn ensure_lpm_ts_runtime_loader(runtime_root: &Path) -> Result<PathBuf, LpmError
         LPM_TS_RUNTIME_WORKER_SOURCE,
         "worker",
     )?;
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(runtime_root.to_path_buf(), loader_path.clone());
+    }
 
     Ok(loader_path)
 }
@@ -562,10 +578,148 @@ fn lpm_ts_runtime_node_options(loader: &Path) -> String {
     )
 }
 
+struct WorkspaceTsRuntimeInfo {
+    workspace_root: PathBuf,
+    eligible_dirs: HashSet<PathBuf>,
+    has_ts_bin_member: bool,
+}
+
+fn plain_canonical_path(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    lpm_common::symlink::windows_plain_path(&resolved)
+}
+
+fn cached_workspace_ts_runtime_info(project_dir: &Path) -> Option<Arc<WorkspaceTsRuntimeInfo>> {
+    static WORKSPACE_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<WorkspaceTsRuntimeInfo>>>> =
+        OnceLock::new();
+    let canonical_project = plain_canonical_path(project_dir);
+    let cache = WORKSPACE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        // Pick the deepest matching cached workspace root to support nested workspaces.
+        let best = guard
+            .iter()
+            .filter(|(root, _)| canonical_project.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+            .map(|(_, info)| Arc::clone(info));
+        if best.is_some() {
+            return best;
+        }
+    }
+
+    let workspace = lpm_workspace::discover_workspace(project_dir).ok()??;
+    let workspace_root = plain_canonical_path(&workspace.root);
+    let info = Arc::new(build_workspace_ts_runtime_info(
+        &workspace,
+        workspace_root.clone(),
+    ));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(workspace_root, Arc::clone(&info));
+    }
+    Some(info)
+}
+
+fn build_workspace_ts_runtime_info(
+    workspace: &lpm_workspace::Workspace,
+    workspace_root: PathBuf,
+) -> WorkspaceTsRuntimeInfo {
+    let mut name_to_dir: HashMap<String, PathBuf> = HashMap::new();
+    let mut reverse_deps: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut ts_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut has_ts_bin_member = false;
+
+    let mut nodes: Vec<(PathBuf, Option<String>, Vec<String>)> =
+        Vec::with_capacity(workspace.members.len() + 1);
+
+    let inspect_dir = |dir: &Path,
+                       pkg: &lpm_workspace::PackageJson,
+                       ts_dirs: &mut HashSet<PathBuf>,
+                       has_ts_bin: &mut bool|
+     -> (PathBuf, Option<String>, Vec<String>) {
+        let canonical_dir = plain_canonical_path(dir);
+        let manifest_path = dir.join("package.json");
+        if let Ok(raw) = lpm_common::read_text_file_capped(
+            &manifest_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) && let Ok(doc) =
+            serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
+        {
+            if manifest_declares_executable_ts_entrypoint(&doc) {
+                ts_dirs.insert(canonical_dir.clone());
+            }
+            if manifest_declares_executable_ts_bin(&doc) {
+                ts_dirs.insert(canonical_dir.clone());
+                *has_ts_bin = true;
+            }
+        }
+        let dep_names: Vec<String> = pkg
+            .dependencies
+            .keys()
+            .chain(pkg.dev_dependencies.keys())
+            .chain(pkg.optional_dependencies.keys())
+            .chain(pkg.peer_dependencies.keys())
+            .cloned()
+            .collect();
+        (canonical_dir, pkg.name.clone(), dep_names)
+    };
+
+    nodes.push(inspect_dir(
+        &workspace.root,
+        &workspace.root_package,
+        &mut ts_dirs,
+        &mut has_ts_bin_member,
+    ));
+    for member in &workspace.members {
+        nodes.push(inspect_dir(
+            &member.path,
+            &member.package,
+            &mut ts_dirs,
+            &mut has_ts_bin_member,
+        ));
+    }
+
+    for (dir, name, _) in &nodes {
+        if let Some(name) = name {
+            name_to_dir.insert(name.clone(), dir.clone());
+        }
+    }
+    for (dir, _, dep_names) in &nodes {
+        for dep_name in dep_names {
+            if let Some(provider_dir) = name_to_dir.get(dep_name) {
+                reverse_deps
+                    .entry(provider_dir.clone())
+                    .or_default()
+                    .push(dir.clone());
+            }
+        }
+    }
+
+    let mut eligible_dirs = HashSet::new();
+    let mut queue: VecDeque<PathBuf> = ts_dirs.into_iter().collect();
+    while let Some(dir) = queue.pop_front() {
+        if !eligible_dirs.insert(dir.clone()) {
+            continue;
+        }
+        if let Some(dependents) = reverse_deps.get(&dir) {
+            for dependent in dependents {
+                if !eligible_dirs.contains(dependent) {
+                    queue.push_back(dependent.clone());
+                }
+            }
+        }
+    }
+
+    WorkspaceTsRuntimeInfo {
+        workspace_root,
+        eligible_dirs,
+        has_ts_bin_member,
+    }
+}
+
 /// Build trusted environment variables to preload LPM's embedded OXC
 /// TypeScript runtime loader for workspace scripts (`lpm run`, `lpm dev`,
-/// `lpm test`) when the workspace contains source-first internal packages
-/// exporting executable `.ts`/`.tsx`/`.mts`/`.cts` files.
+/// `lpm test`) when `project_dir` itself or a workspace member in its
+/// transitive dependency closure exports executable `.ts`/`.tsx`/`.mts`/`.cts`
+/// entrypoints.
 ///
 /// Security invariants:
 /// - Never derives `NODE_OPTIONS` from repository text; only uses LPM's own
@@ -575,13 +729,16 @@ fn lpm_ts_runtime_node_options(loader: &Path) -> String {
 /// - Sets `LPM_TS_RUNTIME_OPTIONAL=1` and omits `--disable-warning` so child
 ///   processes on older Node versions keep working.
 pub(crate) fn workspace_ts_runtime_trusted_env(project_dir: &Path) -> Vec<(String, String)> {
-    if std::env::var_os("LPM_TS_RUNTIME_TRANSFORMER").is_some() {
-        return Vec::new();
-    }
-    let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir) else {
+    let Some(info) = cached_workspace_ts_runtime_info(project_dir) else {
         return Vec::new();
     };
-    if !workspace_has_source_first_ts_member(&workspace) {
+    let canonical_project = plain_canonical_path(project_dir);
+    let project_is_eligible = info.has_ts_bin_member
+        || info
+            .eligible_dirs
+            .iter()
+            .any(|dir| canonical_project == *dir || canonical_project.starts_with(dir));
+    if !project_is_eligible {
         return Vec::new();
     }
     let Ok(lpm_root) = LpmRoot::from_env() else {
@@ -598,10 +755,6 @@ pub(crate) fn workspace_ts_runtime_trusted_env(project_dir: &Path) -> Vec<(Strin
         return Vec::new();
     };
     let cache_dir = runtime_root.join("transform-cache");
-    let workspace_root = workspace
-        .root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.root.clone());
     vec![
         (
             "NODE_OPTIONS".to_string(),
@@ -609,11 +762,11 @@ pub(crate) fn workspace_ts_runtime_trusted_env(project_dir: &Path) -> Vec<(Strin
         ),
         (
             "LPM_TS_RUNTIME_PROJECT_DIR".to_string(),
-            project_dir.to_string_lossy().into_owned(),
+            canonical_project.to_string_lossy().into_owned(),
         ),
         (
             "LPM_TS_RUNTIME_WORKSPACE_ROOT".to_string(),
-            workspace_root.to_string_lossy().into_owned(),
+            info.workspace_root.to_string_lossy().into_owned(),
         ),
         (
             "LPM_TS_RUNTIME_CACHE_DIR".to_string(),
@@ -631,22 +784,15 @@ pub(crate) fn workspace_ts_runtime_trusted_env(project_dir: &Path) -> Vec<(Strin
     ]
 }
 
-fn workspace_has_source_first_ts_member(workspace: &lpm_workspace::Workspace) -> bool {
-    workspace.members.iter().any(|member| {
-        let manifest_path = member.path.join("package.json");
-        let Ok(raw) = lpm_common::read_text_file_capped(
-            &manifest_path,
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        ) else {
-            return false;
-        };
-        let Ok(doc) =
-            serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
-        else {
-            return false;
-        };
-        manifest_declares_executable_ts_entrypoint(&doc)
-    })
+fn manifest_declares_executable_ts_bin(doc: &serde_json::Value) -> bool {
+    match doc.get("bin") {
+        Some(serde_json::Value::String(s)) => is_executable_ts_path(s),
+        Some(serde_json::Value::Object(map)) => map
+            .values()
+            .filter_map(serde_json::Value::as_str)
+            .any(is_executable_ts_path),
+        _ => false,
+    }
 }
 
 fn manifest_declares_executable_ts_entrypoint(doc: &serde_json::Value) -> bool {
@@ -760,7 +906,7 @@ fn build_command_plan(
             transformer,
         } => {
             let node_options = lpm_ts_runtime_node_options(loader);
-            let mut env_overrides = Vec::with_capacity(7);
+            let mut env_overrides = Vec::with_capacity(9);
             env_overrides.extend([
                 (
                     "LPM_TS_RUNTIME_PROJECT_DIR".to_string(),
@@ -778,6 +924,8 @@ fn build_command_plan(
                     "LPM_TS_RUNTIME_PROTOCOL_VERSION".to_string(),
                     crate::ts_transform::TRANSFORM_PROTOCOL_VERSION.to_string(),
                 ),
+                ("LPM_TS_RUNTIME_WORKSPACE_ROOT".to_string(), String::new()),
+                ("LPM_TS_RUNTIME_OPTIONAL".to_string(), String::new()),
                 ("NODE_OPTIONS".to_string(), node_options),
             ]);
             env_overrides.extend(lpm_ts_runtime_trace_env_overrides());

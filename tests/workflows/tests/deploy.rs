@@ -1527,3 +1527,136 @@ fn source_first_library_runs_ts_in_workspace_refuses_raw_ts_deploy_and_ships_pro
     assert!(shipped_lib.join("dist/index.d.ts").is_file());
     assert!(!shipped_lib.join("src/index.ts").exists());
 }
+
+#[test]
+fn source_first_workspace_ts_loader_preserves_plain_cjs_nested_runs_and_nodenext_imports() {
+    let project = TempProject::without_package_json();
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "sf-loader-root",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{
+            "name": "@sf/lib",
+            "version": "1.0.0",
+            "type": "module",
+            "exports": { ".": "./src/index.ts" }
+        }"#,
+    );
+    project.write_file(
+        "packages/lib/src/helper.ts",
+        "export const label: string = 'nodenext-ok';\n",
+    );
+    project.write_file(
+        "packages/lib/src/index.ts",
+        "import { label } from './helper.js';\nexport function value(): string { return label; }\n",
+    );
+
+    let bin_path = lpm(&project).get_program().to_string_lossy().into_owned();
+    project.write_file(
+        "apps/web/package.json",
+        &format!(
+            r#"{{
+                "name": "@sf/web",
+                "version": "1.0.0",
+                "dependencies": {{ "@sf/lib": "workspace:*" }},
+                "scripts": {{
+                    "inner": "node check.mjs",
+                    "outer": "\"{bin}\" run inner",
+                    "cjs": "node cjs-check.cjs"
+                }}
+            }}"#,
+            bin = bin_path.replace('\\', "\\\\")
+        ),
+    );
+    project.write_file(
+        "apps/web/check.mjs",
+        "import { value } from '@sf/lib';\nconsole.log('VAL=' + value());\nconsole.log('TRACE=' + (process.env.LPM_TS_RUNTIME_TRACE || 'none'));\n",
+    );
+    project.write_file("apps/web/sib.js", "module.exports = 'from-js';\n");
+    project.write_file("apps/web/sib.ts", "export default 'from-ts';\n");
+    project.write_file(
+        "apps/web/cjs-check.cjs",
+        "console.log('SIB=' + require('./sib'));\n",
+    );
+    // Untrusted .env must not be able to turn on LPM_TS_RUNTIME_TRACE.
+    project.write_file(
+        "apps/web/.env",
+        "LPM_TS_RUNTIME_TRACE=1\nLPM_TS_RUNTIME_TRACE_FILE=/tmp/should-never-be-written\n",
+    );
+
+    // Plain JS member that does NOT depend on @sf/lib must not get workspace loader env at all.
+    project.write_file(
+        "apps/plain/package.json",
+        r#"{
+            "name": "@sf/plain",
+            "version": "1.0.0",
+            "scripts": { "envcheck": "node -e \"console.log('WSROOT=' + (process.env.LPM_TS_RUNTIME_WORKSPACE_ROOT || 'none'))\"" }
+        }"#,
+    );
+
+    let install = lpm(&project).args(["install"]).output().expect("install");
+    assert!(
+        install.status.success(),
+        "install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr),
+    );
+
+    let outer = lpm(&project)
+        .args(["run", "--filter", "@sf/web", "outer"])
+        .output()
+        .expect("nested lpm run");
+    assert!(
+        outer.status.success(),
+        "nested lpm run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&outer.stdout),
+        String::from_utf8_lossy(&outer.stderr),
+    );
+    let outer_out = String::from_utf8_lossy(&outer.stdout);
+    assert!(
+        outer_out.contains("VAL=nodenext-ok"),
+        "expected NodeNext .js->.ts across nested lpm run, got: {outer_out}"
+    );
+    assert!(
+        outer_out.contains("TRACE=none"),
+        "untrusted .env must not set LPM_TS_RUNTIME_TRACE, got: {outer_out}"
+    );
+
+    let cjs = lpm(&project)
+        .args(["run", "--filter", "@sf/web", "cjs"])
+        .output()
+        .expect("cjs check");
+    assert!(
+        cjs.status.success(),
+        "cjs check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cjs.stdout),
+        String::from_utf8_lossy(&cjs.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&cjs.stdout).contains("SIB=from-js"),
+        "workspace TS loader must not hijack plain CJS require('./sib') when sib.js exists, got: {}",
+        String::from_utf8_lossy(&cjs.stdout)
+    );
+
+    let plain = lpm(&project)
+        .args(["run", "--filter", "@sf/plain", "envcheck"])
+        .output()
+        .expect("plain envcheck");
+    assert!(
+        plain.status.success(),
+        "plain envcheck failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&plain.stdout),
+        String::from_utf8_lossy(&plain.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&plain.stdout).contains("WSROOT=none"),
+        "plain JS member outside TS dependency closure must not preload workspace TS loader, got: {}",
+        String::from_utf8_lossy(&plain.stdout)
+    );
+}

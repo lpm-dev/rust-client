@@ -177,6 +177,7 @@ const CODE_RUNNING_ENV_PREFIXES: &[&str] = &[
     "COR_PROFILER_PATH_",
     "DOTNET_NOTIFICATION_PROFILERS_",
     "CORECLR_NOTIFICATION_PROFILERS_",
+    "LPM_TS_RUNTIME_",
 ];
 
 /// Names that describe the process's own environment, which project env

@@ -8,11 +8,15 @@ const { pathToFileURL, fileURLToPath } = require("node:url");
 let childProcessModule = null;
 let workerThreadsModule = null;
 function childProcess() {
-  childProcessModule ??= require("node:child_process");
+  if (childProcessModule === null) {
+    childProcessModule = require("node:child_process");
+  }
   return childProcessModule;
 }
 function workerThreads() {
-  workerThreadsModule ??= require("node:worker_threads");
+  if (workerThreadsModule === null) {
+    workerThreadsModule = require("node:worker_threads");
+  }
   return workerThreadsModule;
 }
 
@@ -31,11 +35,11 @@ const STAT_CACHE_ENABLED = process.env.LPM_TS_RUNTIME_STAT_CACHE !== "0";
 const TS_EXT_RE = /\.(?:ts|tsx|mts|cts)$/;
 const TS_URL_EXT_RE = /\.(?:ts|tsx|mts|cts)(?:[?#]|$)/;
 const JS_EXTS = [".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json"];
+const WORKSPACE_TS_EXTS = [".ts", ".tsx", ".mts", ".cts"];
 const PROJECT_DIR = path.resolve(process.env.LPM_TS_RUNTIME_PROJECT_DIR || process.cwd());
 const WORKSPACE_ROOT_RAW = process.env.LPM_TS_RUNTIME_WORKSPACE_ROOT || "";
 const OPTIONAL_LOADER = process.env.LPM_TS_RUNTIME_OPTIONAL === "1";
 const WORKSPACE_ROOT = WORKSPACE_ROOT_RAW ? safeRealpath(WORKSPACE_ROOT_RAW) : null;
-const WORKSPACE_NODE_MODULES_SEG = `${path.sep}node_modules${path.sep}`;
 const CACHE_DIR =
   process.env.LPM_TS_RUNTIME_CACHE_DIR ||
   path.join(PROJECT_DIR, ".lpm", "exec-ts-runtime-cache");
@@ -66,11 +70,24 @@ let persistentTransformClient = null;
 let persistentTransformUnavailable = false;
 let traceFd = null;
 
+function stripWindowsExtendedPrefix(p) {
+  if (typeof p !== "string") {
+    return p;
+  }
+  if (p.startsWith("\\\\?\\UNC\\")) {
+    return `\\\\${p.slice(8)}`;
+  }
+  if (p.startsWith("\\\\?\\") && /^[A-Za-z]:/.test(p.slice(4, 6))) {
+    return p.slice(4);
+  }
+  return p;
+}
+
 function safeRealpath(p) {
   try {
-    return fs.realpathSync(p);
+    return stripWindowsExtendedPrefix(fs.realpathSync(p));
   } catch (_error) {
-    return path.resolve(p);
+    return stripWindowsExtendedPrefix(path.resolve(p));
   }
 }
 
@@ -79,13 +96,106 @@ function isInsideWorkspaceSource(filePath) {
     return true;
   }
   const real = safeRealpath(filePath);
-  if (real !== WORKSPACE_ROOT && !real.startsWith(WORKSPACE_ROOT + path.sep)) {
+  const rel = path.relative(WORKSPACE_ROOT, real);
+  if (rel === "") {
+    return true;
+  }
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
     return false;
   }
-  if (real.includes(WORKSPACE_NODE_MODULES_SEG)) {
-    return false;
+  const segments = rel.split(/[\\/]/);
+  for (let i = 0; i < segments.length; i += 1) {
+    if (segments[i].toLowerCase() === "node_modules") {
+      return false;
+    }
   }
   return true;
+}
+
+function isExternalTsRunner() {
+  const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
+  for (let i = 0; i < execArgv.length; i += 1) {
+    const arg = String(execArgv[i]).toLowerCase();
+    if (
+      arg.includes("tsx") ||
+      arg.includes("ts-node") ||
+      arg.includes("@swc-node/register")
+    ) {
+      return true;
+    }
+  }
+  const entry = typeof process.argv[1] === "string" ? process.argv[1].toLowerCase() : "";
+  if (
+    /(?:^|[\\/])(?:tsx|ts-node)(?:\.(?:mjs|cjs|js|cmd|exe))?$/.test(entry) ||
+    entry.includes(`${path.sep}tsx${path.sep}`) ||
+    entry.includes(`${path.sep}ts-node${path.sep}`)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveWorkspaceTsFallback(specifier, parentURL) {
+  if (!parentURL || !parentURL.startsWith("file:")) {
+    return null;
+  }
+  const parentFile = fileURLToPath(parentURL);
+  if (!TS_EXT_RE.test(parentFile) || !isInsideWorkspaceSource(parentFile)) {
+    return null;
+  }
+  if (
+    !(
+      specifier.startsWith("./") ||
+      specifier.startsWith("../") ||
+      specifier === "." ||
+      specifier === ".."
+    )
+  ) {
+    return null;
+  }
+  let clean = specifier;
+  let suffix = "";
+  const queryIdx = clean.indexOf("?");
+  const hashIdx = clean.indexOf("#");
+  const cutIdx =
+    queryIdx === -1 ? hashIdx : hashIdx === -1 ? queryIdx : Math.min(queryIdx, hashIdx);
+  if (cutIdx !== -1) {
+    suffix = clean.slice(cutIdx);
+    clean = clean.slice(0, cutIdx);
+  }
+  const base = path.resolve(path.dirname(parentFile), clean);
+  const candidates = [];
+  const lower = base.toLowerCase();
+  if (lower.endsWith(".js")) {
+    const stem = base.slice(0, -3);
+    candidates.push(`${stem}.ts`, `${stem}.tsx`);
+  } else if (lower.endsWith(".mjs")) {
+    candidates.push(`${base.slice(0, -4)}.mts`);
+  } else if (lower.endsWith(".cjs")) {
+    candidates.push(`${base.slice(0, -4)}.cts`);
+  } else if (lower.endsWith(".jsx")) {
+    candidates.push(`${base.slice(0, -4)}.tsx`);
+  } else {
+    for (let i = 0; i < WORKSPACE_TS_EXTS.length; i += 1) {
+      candidates.push(`${base}${WORKSPACE_TS_EXTS[i]}`);
+    }
+    for (let i = 0; i < WORKSPACE_TS_EXTS.length; i += 1) {
+      candidates.push(path.join(base, `index${WORKSPACE_TS_EXTS[i]}`));
+    }
+  }
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    const st = statNoThrow(candidate);
+    if (st && st.isFile() && isInsideWorkspaceSource(candidate)) {
+      return `${pathToFileURL(candidate).href}${suffix}`;
+    }
+  }
+  return null;
+}
+
+if (OPTIONAL_LOADER && WORKSPACE_ROOT && isExternalTsRunner()) {
+  module.exports = {};
+  return;
 }
 
 if (typeof moduleApi.registerHooks !== "function") {
@@ -512,6 +622,17 @@ function compileTsconfigPaths(paths) {
 moduleApi.registerHooks({
   resolve(specifier, context, nextResolve) {
     const parentURL = context.parentURL;
+    if (WORKSPACE_ROOT) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        const fallbackUrl = resolveWorkspaceTsFallback(specifier, parentURL);
+        if (fallbackUrl) {
+          return { url: fallbackUrl, shortCircuit: true };
+        }
+        throw err;
+      }
+    }
     const isNodeModulesParent = Boolean(
       parentURL &&
         (parentURL.includes("/node_modules/") || parentURL.includes("%5Cnode_modules%5C"))
@@ -540,10 +661,6 @@ moduleApi.registerHooks({
       });
     }
     if (mapped) {
-      const mappedPath = mapped.filePath || (typeof mapped === "string" ? mapped : null);
-      if (WORKSPACE_ROOT && mappedPath && !isInsideWorkspaceSource(mappedPath)) {
-        return nextResolve(specifier, context);
-      }
       return { url: mapped.fileUrl || pathToFileURL(mapped).href, shortCircuit: true };
     }
     return nextResolve(specifier, context);
