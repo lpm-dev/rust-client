@@ -383,9 +383,7 @@ pub async fn run(
             if rosetta_status == RosettaMigrationStatus::MigrateToArm64 {
                 eprintln!(
                     "    {}",
-                    install_ui::dim(
-                        "Migrating from Rosetta (x64) to native Apple Silicon (arm64)"
-                    )
+                    install_ui::dim("Migrating from Rosetta (x64) to native Apple Silicon (arm64)")
                 );
             }
         }
@@ -4283,8 +4281,10 @@ fn detect_rosetta_migration_status(account_home: &Path) -> RosettaMigrationStatu
     if !lpm_common::platform::translated_by_rosetta() {
         return RosettaMigrationStatus::NotRosetta;
     }
-    let lpm_root = lpm_common::LpmRoot::from_env()
-        .map_or_else(|_| account_home.join(".lpm"), |root| root.root().to_path_buf());
+    let lpm_root = lpm_common::LpmRoot::from_env().map_or_else(
+        |_| account_home.join(".lpm"),
+        |root| root.root().to_path_buf(),
+    );
     let has_x64_managed = has_x64_managed_node_runtime(&lpm_root);
     let path_node_arch = if has_x64_managed {
         None
@@ -4322,11 +4322,9 @@ fn print_rosetta_stay_x64_note(
 /// Detect the current platform for GitHub Release binary names.
 fn detect_platform() -> Result<(&'static str, &'static str), LpmError> {
     let migrate_rosetta = if lpm_common::platform::translated_by_rosetta() {
-        canonical_account_home().map_or(
-            RosettaMigrationStatus::BlockedByX64Node,
-            |home| detect_rosetta_migration_status(&home),
-        )
-            == RosettaMigrationStatus::MigrateToArm64
+        canonical_account_home().map_or(RosettaMigrationStatus::BlockedByX64Node, |home| {
+            detect_rosetta_migration_status(&home)
+        }) == RosettaMigrationStatus::MigrateToArm64
     } else {
         false
     };
@@ -4530,7 +4528,12 @@ mod tests {
     #[test]
     fn managed_node_macho_architecture_detector_flags_only_x86_64_binaries() {
         let dir = tempdir().unwrap();
-        let node_bin_dir = dir.path().join("runtimes").join("node").join("22.24.0").join("bin");
+        let node_bin_dir = dir
+            .path()
+            .join("runtimes")
+            .join("node")
+            .join("22.24.0")
+            .join("bin");
         std::fs::create_dir_all(&node_bin_dir).unwrap();
         let node_bin = node_bin_dir.join("node");
 
