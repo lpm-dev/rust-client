@@ -135,6 +135,27 @@ if (process.platform !== 'darwin' || process.arch !== 'arm64' || !(version >= 27
   process.exit(0);
 }
 
+// A program the check can't read must never count as safe.
+function refusesUnreadablePrograms(safe) {
+  const check = (program) => spawnSync(process.execPath, [CHECK, program], { encoding: 'utf8' });
+  assert.equal(check(safe).status, 0);
+  const stripped = `${safe}-stripped`;
+  assert.equal(spawnSync('strip', ['-o', stripped, safe]).status, 0);
+  assert.match(check(stripped).stderr, /check the program before its symbols are stripped/);
+  assert.equal(check(stripped).status, 1);
+  const damaged = `${safe}-damaged`;
+  fs.writeFileSync(damaged, 'not a program');
+  assert.notEqual(check(damaged).status, 0);
+  assert.notEqual(check(`${safe}-missing`).status, 0);
+
+  const source = `${safe}.s`;
+  fs.writeFileSync(source, '.section __TEXT,__cold,regular,pure_instructions\n.globl _main\n.p2align 2\n_main:\n adrp x8, _kSecClass@GOTPAGE\n ldr x8, [x8, _kSecClass@GOTPAGEOFF]\n mov w0, #0\n ret\n');
+  const elsewhere = `${safe}-elsewhere`;
+  const options = ['-arch', 'arm64', '-mmacosx-version-min=15.0', '-framework', 'Security', '-Wl,-delay_framework,Security'];
+  assert.equal(spawnSync('clang', [source, '-o', elsewhere, ...options]).status, 0);
+  assert.match(check(elsewhere).stderr, /__cold: code outside the sections this reads/);
+}
+
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'lpm-delay-load-'));
 try {
   for (const [index, [description, source]] of Object.entries(PROGRAMS).entries()) {
@@ -169,6 +190,9 @@ try {
       }
     }
     console.log(`${broken} of 4 builds break when ${description}`);
+    if (description === ALWAYS_SAFE) {
+      refusesUnreadablePrograms(path.join(work, `${index}-Oz-delayed`));
+    }
     assert.ok(!ALWAYS_BREAK.has(description) || broken === 4, description);
     assert.ok(description !== ALWAYS_SAFE || broken === 0, description);
   }

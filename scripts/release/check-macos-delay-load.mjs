@@ -104,31 +104,23 @@ function returnAddressProblem(body, indexByAddress) {
 }
 
 function controlFlow(body, indexByAddress) {
-  const blocks = new Set([0]);
   let restored = false;
-  const jumps = [];
-  const successors = body.map((instruction, index) => {
+  return body.map((instruction, index) => {
     const { op } = instruction;
     const leaves = LEAVES.test(op) && !callsHelper(instruction);
+    // After the frame is gone, a jump through a register is a tail call. Any
+    // other is a jump table, whose targets aren't known, so assume all of them.
     if (op === 'br' && !restored) {
-      jumps.push(index);
+      return [...body.keys()];
     }
     restored = !leaves && (restored || restoresReturnAddress(instruction));
     const target = targetIndex(instruction, indexByAddress);
     const next = target === undefined ? [] : [target];
-    next.forEach((block) => blocks.add(block));
-    if (leaves) {
-      blocks.add(index + 1);
-    } else {
+    if (!leaves && index + 1 < body.length) {
       next.push(index + 1);
     }
-    return next.filter((block) => block < body.length);
+    return next;
   });
-  // Where a jump table leads isn't known, so assume every block.
-  for (const index of jumps) {
-    successors[index] = [...blocks].filter((block) => block < body.length);
-  }
-  return successors;
 }
 
 // What `instruction` reads of the lost values, or the values still lost after it.
@@ -415,6 +407,7 @@ async function selfTest() {
     ['a jump table and an indirect tail call inside the frame', [save, 'br x9', load, 'b 0x100000010', restore, 'br x2']],
     ['a branch before the frame', ['cbz w0, 0x100000014', save, 'bl _g', restore, 'ret', load, 'ret'], notSaved],
     ['a jump table before the frame', ['br x9', save, 'bl _g', restore, 'ret', load, 'ret'], notSaved],
+    ['a load before the frame', [load, save, 'bl _g', restore, 'ret'], notSaved],
     ['no frame at all', [load, 'ret'], notSaved],
     ['a load after the frame is gone', [save, 'bl _g', restore, load, 'ret'], restored],
     ['a branch after the frame is gone', [save, load, restore, 'cbz x0, 0x100000004', 'ret'], restored],
@@ -423,6 +416,9 @@ async function selfTest() {
     ['a comparison read after the load', ['cmp w0, #0x3', frameless, 'csel x0, x8, x1, gt', 'ret'], flags],
     ['a loop that compares before the load and branches after it', [save, 'cmp x20, x21', load, 'b.ne 0x100000004', restore, 'ret'], flags],
     ['a comparison read on the branch taken after the load', [save, 'cmp x20, x21', load, 'cbz x8, 0x100000014', 'b 0x100000018', 'cset w0, eq', restore, 'ret'], flags],
+    ['a comparison read when the branch after the load is not taken', [save, 'cmp x20, x21', load, 'cbz x8, 0x100000014', 'cset w0, eq', restore, 'ret'], flags],
+    ['a comparison read after jumping back from the load', [save, 'cset w0, eq', 'cmp x20, x21', load, 'cbnz x8, 0x100000004', restore, 'ret'], flags],
+    ['a vector that a jump table keeps for a case the one above falls into', [save, load, 'br x9', 'ldr q16, [x0]', 'str q16, [x1]', restore, 'ret'], v16],
     ['a comparison read behind a jump table', [save, load, 'br x9', 'cset w0, eq', restore, 'ret'], flags],
     ['a comparison made after the load', [frameless, 'cmp w0, #0x3', 'csel x0, x8, x1, gt', 'ret']],
     ['flags copied to a register', [frameless, 'mrs x0, NZCV', 'ret'], flags],
@@ -441,6 +437,8 @@ async function selfTest() {
     ['a value below the stack pointer', ['stur x0, [sp, #-0x8]', frameless, 'ldur x0, [sp, #-0x8]', 'ret'], /below the stack pointer/],
     ['a comparison kept across an outlined load', [save, 'cmp x0, #0x2b', 'bl _OUTLINED_FUNCTION_0', 'cset w0, eq', restore, 'ret'], flags, { _OUTLINED_FUNCTION_0: [frameless, 'ldr x8, [x8]', 'ret'] }],
     ['a comparison kept across a load outlined twice', [save, 'cmp x0, #0x2b', 'bl _OUTLINED_FUNCTION_0', 'cset w0, eq', restore, 'ret'], flags, { _OUTLINED_FUNCTION_0: [save, 'bl _OUTLINED_FUNCTION_1', restore, 'ret'], _OUTLINED_FUNCTION_1: [frameless, 'ret'] }],
+    ['outlined code that branches', [save, load, 'bl _OUTLINED_FUNCTION_0', restore, 'ret'], /values in an outlined function/, { _OUTLINED_FUNCTION_0: ['cbz x0, 0x100001000', 'ret'] }],
+    ['outlined code that is missing', [save, load, 'bl _OUTLINED_FUNCTION_9', restore, 'ret'], /values in an outlined function/],
     ['a kept vector that outlined code reads', [save, load, 'bl _OUTLINED_FUNCTION_0', restore, 'ret'], v16, { _OUTLINED_FUNCTION_0: ['fmov x0, d16', 'ret'] }],
     ['a kept vector that a second outlined function with the same name reads', [save, load, 'bl _OUTLINED_FUNCTION_0~', restore, 'ret'], v16, { _OUTLINED_FUNCTION_0: ['ret'], '_OUTLINED_FUNCTION_0~': ['fmov x0, d16', 'ret'] }],
     ['an unrelated outlined function that shares its name with one that reads vectors', [save, load, 'bl _OUTLINED_FUNCTION_0~', restore, 'ret'], undefined, { _OUTLINED_FUNCTION_0: ['fmov x0, d16', 'ret'], '_OUTLINED_FUNCTION_0~': ['ret'] }],
