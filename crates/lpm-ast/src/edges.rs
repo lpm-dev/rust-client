@@ -3329,6 +3329,21 @@ pub fn scan_single_file_edges_in_dir(
     member_dir: &Path,
     relative_file: &str,
 ) -> io::Result<Option<ScannedSourceFile>> {
+    scan_single_file_edges_in_dir_with_max_bytes(
+        member_dir,
+        relative_file,
+        SOURCE_SCAN_MAX_FILE_BYTES,
+    )
+}
+
+/// Same as `scan_single_file_edges_in_dir`, with a caller-specified per-file
+/// byte cap (for example, allowing larger compiled JS bundles inside `dist/`
+/// under an aggregate bridge byte budget).
+pub fn scan_single_file_edges_in_dir_with_max_bytes(
+    member_dir: &Path,
+    relative_file: &str,
+    max_file_bytes: u64,
+) -> io::Result<Option<ScannedSourceFile>> {
     if relative_file.is_empty()
         || relative_file.starts_with('/')
         || relative_file.contains('\\')
@@ -3424,17 +3439,17 @@ pub fn scan_single_file_edges_in_dir(
         return Ok(None);
     }
     let opened_bytes = metadata.len();
-    if opened_bytes > SOURCE_SCAN_MAX_FILE_BYTES {
+    if opened_bytes > max_file_bytes {
         return Err(scan_limit_error(
             "per-file byte",
-            SOURCE_SCAN_MAX_FILE_BYTES,
+            max_file_bytes,
             &display_path,
         ));
     }
     let content = lpm_common::read_text_file_capped_from_open_file_with_known_size(
         opened.into_std(),
         &display_path,
-        SOURCE_SCAN_MAX_FILE_BYTES,
+        max_file_bytes,
         opened_bytes,
     )
     .map_err(|source| io::Error::new(io::ErrorKind::InvalidData, source))?;

@@ -3797,14 +3797,17 @@ pub fn compute_importer_override_snapshots(
         false,
     )?;
     let resolutions_filtered: Cow<'_, HashMap<String, String>> =
-        match filter_unsupported_yarn_resolutions_for_context(resolutions_map.as_ref(), true, true)
+        match filter_unsupported_yarn_resolutions_for_context(resolutions_map.as_ref(), true, false)
         {
             Some(filtered) => Cow::Owned(filtered),
             None => resolutions_map,
         };
     let pnpm_filtered: Cow<'_, HashMap<String, String>> =
-        match filter_unsupported_pnpm_overrides_for_context(pnpm_overrides_map.as_ref(), true, true)
-        {
+        match filter_unsupported_pnpm_overrides_for_context(
+            pnpm_overrides_map.as_ref(),
+            true,
+            false,
+        ) {
             Some(filtered) => Cow::Owned(filtered),
             None => pnpm_overrides_map,
         };

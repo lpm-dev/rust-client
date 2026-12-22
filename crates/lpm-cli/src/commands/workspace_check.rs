@@ -20,11 +20,11 @@ use std::process::Stdio;
 
 use globset::{GlobBuilder, GlobMatcher};
 use lpm_ast::edges::{
-    EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdgeKind, WorkspaceEdgeTarget,
-    is_governance_skipped_member_subpath, is_unc_or_device_path,
+    EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdgeKind, SpecifierClass,
+    WorkspaceEdgeTarget, is_governance_skipped_member_subpath, is_unc_or_device_path,
     resolve_absolute_path_in_workspace, resolve_edge_targets_with_root,
     resolve_member_relative_to_workspace, run_in_scan_pool, safe_canonicalize_confined,
-    scan_member_edges_with_options, scan_single_file_edges_in_dir,
+    scan_member_edges_with_options, scan_single_file_edges_in_dir_with_max_bytes,
 };
 use lpm_cli_config::project_config::{
     ProjectConfig, WorkspaceBoundaryProjectRule, WorkspaceRuleSeverity, load_project_config_dir,
@@ -33,6 +33,7 @@ use lpm_cli_config::project_config::{
 use lpm_common::{LpmError, sanitize_terminal_inline};
 use lpm_task::graph::WorkspaceGraph;
 use rayon::prelude::*;
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::commands::workspace_impact::{expand_catalog_spec, resolve_manifest_dep_to_member};
@@ -209,6 +210,8 @@ struct BaselineSnapshot {
     summary: AgainstSummary,
     config: Option<ProjectConfig>,
     lpm_toml_git_rel: String,
+    git_toplevel: PathBuf,
+    ws_git_prefix: String,
     base_members: Vec<BaseMemberRecord>,
 }
 
@@ -345,6 +348,23 @@ fn evaluate_workspace_check_inner(
         .map(|(m, rel)| m.package.name.clone().unwrap_or_else(|| rel.clone()))
         .collect();
 
+    // Detect vanished base members that were moved AND renamed together (e.g.
+    // `git mv packages/core libs/engine` + name change) via base blob OIDs and
+    // git rename detection. Runs zero git subprocesses unless at least one base
+    // member vanished AND at least one new head member appeared.
+    let relocated_renamed: HashMap<String, Vec<BaseMemberRecord>> = match baseline.as_ref() {
+        Some(snap) if !snap.base_members.is_empty() => detect_moved_and_renamed_members(
+            &snap.git_toplevel,
+            &snap.summary.base_commit,
+            &snap.ws_git_prefix,
+            canonical_root,
+            &snap.base_members,
+            &member_rel_dirs,
+            &member_names,
+        ),
+        _ => HashMap::new(),
+    };
+
     // Evaluate policy diff `diff(P_base, P_head)` (rules + governed membership).
     let mut policy_tampering = match (base_policy.as_ref(), baseline.as_ref()) {
         (Some(base), Some(snap)) => diff_governance_policies(
@@ -354,6 +374,7 @@ fn evaluate_workspace_check_inner(
             &snap.base_members,
             &member_rel_dirs,
             &member_names,
+            &relocated_renamed,
         )?,
         _ => Vec::new(),
     };
@@ -408,8 +429,9 @@ fn evaluate_workspace_check_inner(
     };
 
     // Track evicted base member directories, renamed base member names, AND
-    // moved base member directories (same package name relocated via `git mv`)
-    // so `check(H, P_base)` catches violations even if an agent renames or moves
+    // moved base member directories (same package name relocated via `git mv`,
+    // or move+rename matched by source blob OID / `git diff -M`) so
+    // `check(H, P_base)` catches violations even if an agent renames or moves
     // a member without touching `lpm.toml`.
     let (evicted_base_members, renamed_base_names, moved_base_dirs) = match baseline.as_ref() {
         Some(snap) => {
@@ -425,9 +447,25 @@ fn evaluate_workspace_check_inner(
                     .or_default()
                     .push(d.as_str());
             }
+            let relocated_base_dirs: HashSet<&str> = relocated_renamed
+                .values()
+                .flat_map(|list| list.iter().map(|bm| bm.rel_dir.as_str()))
+                .collect();
             let mut evicted: Vec<BaseMemberRecord> = Vec::new();
-            let mut renamed: HashMap<String, String> = HashMap::new();
+            let mut renamed: HashMap<String, Vec<String>> = HashMap::new();
             let mut moved: HashMap<String, Vec<String>> = HashMap::new();
+            for (new_dir, matched_base_list) in &relocated_renamed {
+                for bm in matched_base_list {
+                    moved
+                        .entry(new_dir.clone())
+                        .or_default()
+                        .push(bm.rel_dir.clone());
+                    renamed
+                        .entry(new_dir.clone())
+                        .or_default()
+                        .push(bm.name.clone());
+                }
+            }
             for bm in &snap.base_members {
                 match head_by_dir.get(bm.rel_dir.as_str()) {
                     None => {
@@ -438,12 +476,15 @@ fn evaluate_workspace_check_inner(
                                     .or_default()
                                     .push(bm.rel_dir.clone());
                             }
-                        } else {
+                        } else if !relocated_base_dirs.contains(bm.rel_dir.as_str()) {
                             evicted.push(bm.clone());
                         }
                     }
                     Some(&head_name) if head_name != bm.name => {
-                        renamed.insert(bm.rel_dir.clone(), bm.name.clone());
+                        renamed
+                            .entry(bm.rel_dir.clone())
+                            .or_default()
+                            .push(bm.name.clone());
                         // Also catch move-with-stub (`git mv packages/core libs/engine`
                         // while leaving a differently named stub package at `packages/core`).
                         if let Some(new_dirs) = head_dirs_by_name.get(bm.name.as_str()) {
@@ -522,29 +563,51 @@ fn evaluate_workspace_check_inner(
             }),
         )
     } else if has_errors {
-        let total = singleton_violations
+        let singleton_errs = singleton_violations
             .iter()
             .filter(|v| v.severity == GovernanceSeverity::Error)
-            .count()
-            + circular_violations
+            .count();
+        let circular_errs = circular_violations
+            .iter()
+            .filter(|v| v.severity == GovernanceSeverity::Error)
+            .count();
+        let boundary_errs = boundary_violations
+            .iter()
+            .filter(|v| v.severity == GovernanceSeverity::Error)
+            .count();
+        let scan_only_errs = singleton_errs == 0
+            && circular_errs == 0
+            && boundary_errs > 0
+            && boundary_violations
                 .iter()
                 .filter(|v| v.severity == GovernanceSeverity::Error)
-                .count()
-            + boundary_violations
-                .iter()
-                .filter(|v| v.severity == GovernanceSeverity::Error)
-                .count();
-        (
-            Some("workspace_governance_failed"),
-            Some(format!(
-                "workspace governance check failed with {total} error(s)"
-            )),
-            Some(GovernanceRemediation {
-                actor: "agent",
-                summary: "Fix the reported singleton, cycle, or boundary violations without loosening lpm.toml.".to_string(),
-                command: "lpm workspace check --json".to_string(),
-            }),
-        )
+                .all(|v| v.edge_class == "bridge_scan_error");
+        let total = singleton_errs + circular_errs + boundary_errs;
+        if scan_only_errs {
+            (
+                Some("workspace_governance_scan_incomplete"),
+                Some(format!(
+                    "workspace governance scan could not fully verify {total} bridge or manifest file(s)"
+                )),
+                Some(GovernanceRemediation {
+                    actor: "human",
+                    summary: "Built or generated bridge files or nested manifests could not be verified within scan safety limits; inspect the reported bridge_scan_error entries.".to_string(),
+                    command: "lpm workspace check --json".to_string(),
+                }),
+            )
+        } else {
+            (
+                Some("workspace_governance_failed"),
+                Some(format!(
+                    "workspace governance check failed with {total} error(s)"
+                )),
+                Some(GovernanceRemediation {
+                    actor: "agent",
+                    summary: "Fix the reported singleton, cycle, or boundary violations without loosening lpm.toml.".to_string(),
+                    command: "lpm workspace check --json".to_string(),
+                }),
+            )
+        }
     } else {
         (None, None, None)
     };
@@ -925,7 +988,7 @@ fn normalize_locked_source(
             canonical_root.join(importer_rel)
         };
         let resolved = base_dir.join(rel);
-        if let Ok(canon) = resolved.canonicalize()
+        if let Some(canon) = safe_canonicalize_confined(&resolved, canonical_root)
             && let Ok(ws_rel) = canon.strip_prefix(canonical_root)
         {
             let posix = to_posix_rel_path(ws_rel);
@@ -1533,15 +1596,20 @@ fn find_owning_member_by_dir_map(
     member_by_dir.get(".").copied()
 }
 
+type DirCanonCache = HashMap<String, Option<Result<String, ()>>>;
+type PathCanonCache = HashMap<String, Vec<Result<String, ()>>>;
+
 /// Cached canonicalization of a workspace-relative path to catch symlinks
 /// anywhere in the path (inside the member pointing to workspace root / ancestor,
 /// at workspace root itself, or outside the member pointing into a denied member).
+/// Returns ALL distinct symlink/canonical targets across ambiguous extensions so
+/// a decoy regular `.ts` or `.js` file can never hide a symlinked sibling.
 fn canonicalize_workspace_rel_cached(
     canonical_root: &Path,
     ws_rel_path: &str,
-    dir_cache: &mut HashMap<String, Option<Result<String, ()>>>,
-    path_cache: &mut HashMap<String, Option<Result<String, ()>>>,
-) -> Option<Result<String, ()>> {
+    dir_cache: &mut DirCanonCache,
+    path_cache: &mut PathCanonCache,
+) -> Vec<Result<String, ()>> {
     if let Some(cached) = path_cache.get(ws_rel_path) {
         return cached.clone();
     }
@@ -1578,18 +1646,43 @@ fn inspect_leaf_path(canonical_root: &Path, host_path: &Path) -> LeafSymlinkProb
     }
 }
 
-fn probe_leaf_symlink(
+fn is_ts_remappable_js_ext(path: &str) -> bool {
+    path.ends_with(".js")
+        || path.ends_with(".mjs")
+        || path.ends_with(".cjs")
+        || path.ends_with(".jsx")
+}
+
+fn push_unique_canon_result(out: &mut Vec<Result<String, ()>>, item: Result<String, ()>) {
+    if !out.contains(&item) {
+        out.push(item);
+    }
+}
+
+fn probe_leaf_symlinks(
     canonical_root: &Path,
     joined: &str,
     skip_exact: bool,
-) -> Option<Result<String, ()>> {
-    if !skip_exact {
+    exact_already_regular: bool,
+    out: &mut Vec<Result<String, ()>>,
+) {
+    let exact_is_regular = if exact_already_regular {
+        true
+    } else if !skip_exact {
         match inspect_leaf_path(canonical_root, &canonical_root.join(joined)) {
-            LeafSymlinkProbe::Symlink(res) => return Some(res),
-            LeafSymlinkProbe::RegularFile => return None,
-            LeafSymlinkProbe::NotFoundOrDir => {}
+            LeafSymlinkProbe::Symlink(res) => {
+                push_unique_canon_result(out, res);
+                false
+            }
+            LeafSymlinkProbe::RegularFile => true,
+            LeafSymlinkProbe::NotFoundOrDir => false,
         }
-    }
+    } else {
+        false
+    };
+
+    // TypeScript ESM remaps `.js`/`.mjs`/`.cjs`/`.jsx` to sibling `.ts`/`.tsx`/`.d.ts`,
+    // even when a regular `.js` file also exists beside a symlinked `.ts` file.
     for (js_ext, ts_exts) in [
         (".js", &[".ts", ".tsx", ".d.ts"][..]),
         (".mjs", &[".mts", ".d.mts", ".ts", ".d.ts"][..]),
@@ -1598,27 +1691,33 @@ fn probe_leaf_symlink(
     ] {
         if let Some(stem) = joined.strip_suffix(js_ext) {
             for ts_ext in ts_exts {
-                match inspect_leaf_path(
+                if let LeafSymlinkProbe::Symlink(res) = inspect_leaf_path(
                     canonical_root,
                     &canonical_root.join(format!("{stem}{ts_ext}")),
                 ) {
-                    LeafSymlinkProbe::Symlink(res) => return Some(res),
-                    LeafSymlinkProbe::RegularFile => return None,
-                    LeafSymlinkProbe::NotFoundOrDir => {}
+                    push_unique_canon_result(out, res);
                 }
             }
         }
     }
+
+    // If the exact path is already a regular file (e.g. `foo.ts` or `foo.js`),
+    // Node/TS will not append another extension or `/index.*` to it.
+    if exact_is_regular {
+        return;
+    }
+
+    // Never stop early on a regular file during extension or index probes:
+    // a decoy regular `foo.ts` must not hide a symlinked `foo.js` that Node
+    // loads at runtime.
     for ext in [
         ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".d.ts", ".d.mts", ".d.cts",
     ] {
-        match inspect_leaf_path(
+        if let LeafSymlinkProbe::Symlink(res) = inspect_leaf_path(
             canonical_root,
             &canonical_root.join(format!("{joined}{ext}")),
         ) {
-            LeafSymlinkProbe::Symlink(res) => return Some(res),
-            LeafSymlinkProbe::RegularFile => return None,
-            LeafSymlinkProbe::NotFoundOrDir => {}
+            push_unique_canon_result(out, res);
         }
     }
     let trimmed = joined.trim_end_matches('/');
@@ -1633,28 +1732,28 @@ fn probe_leaf_symlink(
         "index.cjs",
         "index.d.ts",
     ] {
-        match inspect_leaf_path(
+        if let LeafSymlinkProbe::Symlink(res) = inspect_leaf_path(
             canonical_root,
             &canonical_root.join(format!("{trimmed}/{idx}")),
         ) {
-            LeafSymlinkProbe::Symlink(res) => return Some(res),
-            LeafSymlinkProbe::RegularFile => return None,
-            LeafSymlinkProbe::NotFoundOrDir => {}
+            push_unique_canon_result(out, res);
         }
     }
-    None
 }
 
 fn canonicalize_workspace_rel_uncached(
     canonical_root: &Path,
     ws_rel_path: &str,
-    dir_cache: &mut HashMap<String, Option<Result<String, ()>>>,
-) -> Option<Result<String, ()>> {
-    // 1. Check the full path first when it exists directly (catches file symlinks
-    //    and skips redundant extension probes when it is a regular file).
+    dir_cache: &mut DirCanonCache,
+) -> Vec<Result<String, ()>> {
+    let mut out: Vec<Result<String, ()>> = Vec::new();
+    // 1. Check the full path first when it exists directly.
     let exact_was_regular =
         match inspect_leaf_path(canonical_root, &canonical_root.join(ws_rel_path)) {
-            LeafSymlinkProbe::Symlink(res) => return Some(res),
+            LeafSymlinkProbe::Symlink(res) => {
+                push_unique_canon_result(&mut out, res);
+                false
+            }
             LeafSymlinkProbe::RegularFile => true,
             LeafSymlinkProbe::NotFoundOrDir => false,
         };
@@ -1667,11 +1766,10 @@ fn canonicalize_workspace_rel_uncached(
         None => ("", ws_rel_path),
     };
     if parent_rel.is_empty() {
-        return if exact_was_regular {
-            None
-        } else {
-            probe_leaf_symlink(canonical_root, leaf, true)
-        };
+        if !exact_was_regular || is_ts_remappable_js_ext(leaf) {
+            probe_leaf_symlinks(canonical_root, leaf, true, exact_was_regular, &mut out);
+        }
+        return out;
     }
     let resolved_parent = if let Some(cached) = dir_cache.get(parent_rel) {
         cached.clone()
@@ -1759,62 +1857,99 @@ fn canonicalize_workspace_rel_uncached(
                 format!("{canon_parent}/{leaf}")
             };
             let same_as_original = joined == ws_rel_path;
-            if same_as_original && exact_was_regular {
-                return Some(Ok(joined));
+            if same_as_original && exact_was_regular && !is_ts_remappable_js_ext(&joined) {
+                push_unique_canon_result(&mut out, Ok(joined));
+                return out;
             }
-            if let Some(res) = probe_leaf_symlink(canonical_root, &joined, same_as_original) {
-                return Some(res);
+            if !same_as_original {
+                push_unique_canon_result(&mut out, Ok(joined.clone()));
             }
-            Some(Ok(joined))
+            probe_leaf_symlinks(
+                canonical_root,
+                &joined,
+                same_as_original,
+                same_as_original && exact_was_regular,
+                &mut out,
+            );
+            if out.is_empty() {
+                push_unique_canon_result(&mut out, Ok(joined));
+            }
+            out
         }
-        Some(Err(())) => Some(Err(())),
-        None => None,
+        Some(Err(())) => {
+            push_unique_canon_result(&mut out, Err(()));
+            out
+        }
+        None => out,
     }
 }
 
+const EXPORT_TARGETS_MAX_DEPTH: usize = 16;
+const EXPORT_TARGETS_MAX_LEAVES: usize = 128;
+
+fn collect_export_strings(
+    val: &serde_json::Value,
+    depth: usize,
+    out: &mut Vec<String>,
+    truncated: &mut bool,
+) {
+    if depth > EXPORT_TARGETS_MAX_DEPTH || out.len() >= EXPORT_TARGETS_MAX_LEAVES {
+        *truncated = true;
+        return;
+    }
+    match val {
+        serde_json::Value::String(s) if !s.is_empty() => out.push(s.clone()),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_export_strings(item, depth + 1, out, truncated);
+                if *truncated {
+                    return;
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                collect_export_strings(v, depth + 1, out, truncated);
+                if *truncated {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract target strings matching `subpath_key` from a `package.json`
+/// `"exports"` value. Returns `true` if traversal was truncated by depth or
+/// leaf limits so callers can fail closed.
 fn extract_export_targets_for_self_ref(
     value: &serde_json::Value,
     subpath_key: &str,
     out: &mut Vec<String>,
-) {
-    fn collect_strings(val: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
-        if depth > 16 || out.len() >= 32 {
-            return;
-        }
-        match val {
-            serde_json::Value::String(s) if !s.is_empty() => out.push(s.clone()),
-            serde_json::Value::Array(arr) => {
-                for item in arr {
-                    collect_strings(item, depth + 1, out);
-                }
-            }
-            serde_json::Value::Object(map) => {
-                for v in map.values() {
-                    collect_strings(v, depth + 1, out);
-                }
-            }
-            _ => {}
-        }
-    }
+) -> bool {
+    let mut truncated = false;
     match value {
         serde_json::Value::String(s) if subpath_key == "." && !s.is_empty() => {
             out.push(s.clone());
         }
         serde_json::Value::Array(arr) if subpath_key == "." => {
             for item in arr {
-                collect_strings(item, 0, out);
+                collect_export_strings(item, 0, out, &mut truncated);
+                if truncated {
+                    break;
+                }
             }
         }
         serde_json::Value::Object(map) => {
             let is_subpath_map = map.keys().any(|k| k == "." || k.starts_with("./"));
             if !is_subpath_map {
                 if subpath_key == "." {
-                    collect_strings(value, 0, out);
+                    collect_export_strings(value, 0, out, &mut truncated);
                 }
-                return;
+                return truncated;
             }
             if let Some(exact) = map.get(subpath_key) {
-                collect_strings(exact, 0, out);
+                collect_export_strings(exact, 0, out, &mut truncated);
             } else {
                 for (pat, val) in map {
                     let Some((prefix, suffix)) = pat.split_once('*') else {
@@ -1829,7 +1964,7 @@ fn extract_export_targets_for_self_ref(
                     }
                     let wildcard = &subpath_key[prefix.len()..subpath_key.len() - suffix.len()];
                     let mut raw = Vec::new();
-                    collect_strings(val, 0, &mut raw);
+                    collect_export_strings(val, 0, &mut raw, &mut truncated);
                     for item in raw {
                         if let Some(expanded) =
                             lpm_ast::edges::expand_wildcard_bounded(&item, wildcard)
@@ -1837,25 +1972,36 @@ fn extract_export_targets_for_self_ref(
                             out.push(expanded);
                         }
                     }
+                    if truncated {
+                        break;
+                    }
                 }
             }
         }
         _ => {}
     }
+    truncated
+}
+
+fn collect_all_export_targets(value: &serde_json::Value, out: &mut Vec<String>) -> bool {
+    let mut truncated = false;
+    collect_export_strings(value, 0, out, &mut truncated);
+    truncated
 }
 
 fn collect_self_ref_workspace_targets(
     src_rel_dir: &str,
     subpath: Option<&str>,
     scan: &MemberEdgeScan,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let subpath_key = match subpath {
         Some(s) if !s.is_empty() => format!("./{}", s.trim_start_matches("./")),
         _ => ".".to_string(),
     };
     let mut raw_targets = Vec::new();
+    let mut truncated = false;
     if let Some(ref exp) = scan.package_exports {
-        extract_export_targets_for_self_ref(exp, &subpath_key, &mut raw_targets);
+        truncated = extract_export_targets_for_self_ref(exp, &subpath_key, &mut raw_targets);
     }
     if raw_targets.is_empty() && subpath.is_none() {
         raw_targets.extend(scan.package_entrypoints.iter().cloned());
@@ -1871,17 +2017,144 @@ fn collect_self_ref_workspace_targets(
             out.push(ws_rel);
         }
     }
-    out
+    (out, truncated)
+}
+
+/// Read and inspect a nested `package.json` inside `dir_host` (relative to
+/// `dir_ws_rel`). Returns `(raw_targets_with_ws_rel, escaped_manifest_targets, error)`.
+/// Fails closed on oversized, unreadable, malformed, escaping-symlink, or
+/// truncated-exports manifests.
+#[allow(clippy::type_complexity)]
+fn read_nested_package_json_entrypoints(
+    canonical_root: &Path,
+    dir_host: &Path,
+    dir_ws_rel: &str,
+    subpath: Option<&str>,
+) -> Option<(
+    Vec<(String, String)>,
+    Vec<(String, String, String)>,
+    Option<String>,
+)> {
+    let pkg_path = dir_host.join("package.json");
+    let meta = pkg_path.symlink_metadata().ok()?;
+    let pkg_ws_file = join_workspace_rel(dir_ws_rel, "package.json");
+    let mut escaped_manifest_targets: Vec<(String, String, String)> = Vec::new();
+    let read_path = if meta.file_type().is_symlink() {
+        let Some(canon) = safe_canonicalize_confined(&pkg_path, canonical_root) else {
+            return Some((
+                Vec::new(),
+                Vec::new(),
+                Some(format!(
+                    "nested manifest `{pkg_ws_file}` is a symlink that escapes the workspace or exceeds symlink hop limits"
+                )),
+            ));
+        };
+        if let Ok(canon_rel) = canon.strip_prefix(canonical_root) {
+            let canon_posix = to_posix_rel_path(canon_rel);
+            escaped_manifest_targets.push((
+                pkg_ws_file.clone(),
+                "symlink".to_string(),
+                canon_posix,
+            ));
+        }
+        if !canon.is_file() {
+            return Some((
+                Vec::new(),
+                escaped_manifest_targets,
+                Some(format!(
+                    "nested manifest `{pkg_ws_file}` symlink does not point to a regular file"
+                )),
+            ));
+        }
+        canon
+    } else if meta.is_file() {
+        let Some(canon) = safe_canonicalize_confined(&pkg_path, canonical_root) else {
+            return Some((
+                Vec::new(),
+                Vec::new(),
+                Some(format!(
+                    "nested manifest `{pkg_ws_file}` could not be verified inside the workspace root"
+                )),
+            ));
+        };
+        canon
+    } else {
+        return None;
+    };
+
+    let text =
+        match lpm_common::read_text_file_capped(&read_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+        {
+            Ok(t) => t,
+            Err(err) => {
+                return Some((
+                    Vec::new(),
+                    escaped_manifest_targets,
+                    Some(format!(
+                        "failed to read nested manifest `{pkg_ws_file}`: {err}"
+                    )),
+                ));
+            }
+        };
+    let val = match serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&text))
+    {
+        Ok(v) => v,
+        Err(err) => {
+            return Some((
+                Vec::new(),
+                escaped_manifest_targets,
+                Some(format!(
+                    "malformed JSON in nested manifest `{pkg_ws_file}`: {err}"
+                )),
+            ));
+        }
+    };
+
+    let subpath_key = match subpath {
+        Some(s) if !s.is_empty() => format!("./{}", s.trim_start_matches("./")),
+        _ => ".".to_string(),
+    };
+    let mut raw_targets = Vec::new();
+    let mut truncated = false;
+    if let Some(exp) = val.get("exports") {
+        truncated = extract_export_targets_for_self_ref(exp, &subpath_key, &mut raw_targets);
+    }
+    if subpath.is_none() {
+        for field in ["source", "main", "module", "types", "typings"] {
+            if let Some(s) = val.get(field).and_then(serde_json::Value::as_str)
+                && !s.is_empty()
+                && !raw_targets.iter().any(|existing| existing == s)
+            {
+                raw_targets.push(s.to_owned());
+            }
+        }
+    }
+    let mut resolved_targets = Vec::new();
+    for raw in raw_targets {
+        if let Some(target_ws) = resolve_member_relative_to_workspace(dir_ws_rel, &raw) {
+            resolved_targets.push((raw, target_ws));
+        }
+    }
+    let err = truncated.then(|| {
+        format!(
+            "nested manifest `{pkg_ws_file}` `exports` exceeded traversal cap ({EXPORT_TARGETS_MAX_LEAVES} leaves)"
+        )
+    });
+    Some((resolved_targets, escaped_manifest_targets, err))
 }
 
 struct BridgeScanOutput {
     files: Vec<(String, Vec<lpm_ast::edges::ModuleEdge>)>,
-    /// Nested `package.json` targets inside skipped dirs (e.g. `dist/pkg/package.json`
-    /// `"main": "../../../../apps/web/src/secret.ts"`) that escape the member.
-    manifest_escape_targets: Vec<(String, String, String)>,
+    /// Nested `package.json` or symlink targets inside skipped dirs that leave
+    /// `src_idx`: `(source_file_ws, edge_class, raw_spec, target_ws)`.
+    manifest_escape_targets: Vec<(String, &'static str, String, String)>,
     /// Fail-closed bridge scan errors (oversized file, parse failure, cap hit)
     /// recorded on the member without discarding the rest of the workspace report.
     errors: Vec<(String, String)>,
+}
+
+fn is_declaration_file_path(path: &str) -> bool {
+    path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
 }
 
 /// When a governed member imports an intra-member file inside a directory
@@ -1891,43 +2164,49 @@ struct BridgeScanOutput {
 /// `canonical_root`, non-symlink) so re-export bridges cannot launder forbidden
 /// imports. Scans EVERY existing candidate (never lets `.d.ts` or decoy
 /// `index.js` shadow runtime code or nested `package.json` targets), expands
-/// self-reference exports recursively, follows intra-bridge symlinks, and
-/// records fail-closed errors without discarding unrelated findings.
+/// nested manifests through the BFS queue, follows intra-bridge symlinks and
+/// reports escaping symlinks, and enforces bounded file/probe/byte budgets.
 #[allow(clippy::too_many_arguments)]
 fn scan_intra_member_skipped_dir_bridges(
     canonical_root: &Path,
+    src_idx: usize,
     src_rel_dir: &str,
     src_name: &str,
-    src_base_name: Option<&str>,
+    src_base_names: &[String],
     src_member_path: &Path,
     initial_targets: &[String],
     base_scan: &MemberEdgeScan,
+    member_by_dir_lookup: &HashMap<String, usize>,
     path_ci: bool,
-    dir_canon_cache: &mut HashMap<String, Option<Result<String, ()>>>,
-    path_canon_cache: &mut HashMap<String, Option<Result<String, ()>>>,
+    dir_canon_cache: &mut DirCanonCache,
+    path_canon_cache: &mut PathCanonCache,
 ) -> BridgeScanOutput {
-    const MAX_BRIDGE_FILES: usize = 1_024;
+    const MAX_BRIDGE_RUNTIME_FILES: usize = 10_000;
+    const MAX_BRIDGE_DECL_FILES: usize = 10_000;
+    const MAX_BRIDGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_BRIDGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_BRIDGE_PROBES: usize = 32_768;
+    const MAX_BRIDGE_ERRORS: usize = 64;
+
     let mut queued_subs: HashSet<String> = HashSet::new();
     let mut scanned_files_seen: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut scanned_out: Vec<(String, Vec<lpm_ast::edges::ModuleEdge>)> = Vec::new();
-    let mut manifest_escape_targets: Vec<(String, String, String)> = Vec::new();
+    let mut manifest_escape_targets: Vec<(String, &'static str, String, String)> = Vec::new();
     let mut errors: Vec<(String, String)> = Vec::new();
+    let mut runtime_files_scanned: usize = 0;
+    let mut decl_files_scanned: usize = 0;
+    let mut total_bytes_scanned: u64 = 0;
+    let mut total_probes: usize = 0;
+
+    let record_error = |errors: &mut Vec<(String, String)>, rel: String, msg: String| {
+        if errors.len() < MAX_BRIDGE_ERRORS {
+            errors.push((rel, msg));
+        }
+    };
 
     let extract_skipped_member_sub = |ws_rel: &str| -> Option<String> {
-        let member_sub = if src_rel_dir == "." {
-            ws_rel
-        } else if path_ci {
-            if ws_rel.len() <= src_rel_dir.len()
-                || ws_rel.as_bytes()[src_rel_dir.len()] != b'/'
-                || !ws_rel[..src_rel_dir.len()].eq_ignore_ascii_case(src_rel_dir)
-            {
-                return None;
-            }
-            &ws_rel[src_rel_dir.len() + 1..]
-        } else {
-            ws_rel.strip_prefix(src_rel_dir)?.strip_prefix('/')?
-        };
+        let member_sub = strip_member_subpath(ws_rel, src_rel_dir, path_ci)?;
         is_governance_skipped_member_subpath(member_sub, path_ci).then(|| member_sub.to_owned())
     };
 
@@ -1941,81 +2220,95 @@ fn scan_intra_member_skipped_dir_bridges(
 
     let enqueue_ws_target =
         |ws_rel: &str,
+         source_ws: &str,
+         raw_spec: &str,
          queued_subs: &mut HashSet<String>,
          queue: &mut VecDeque<String>,
-         dir_canon_cache: &mut HashMap<String, Option<Result<String, ()>>>,
-         path_canon_cache: &mut HashMap<String, Option<Result<String, ()>>>| {
-            if let Some(next_sub) = extract_skipped_member_sub(ws_rel)
+         manifest_escape_targets: &mut Vec<(String, &'static str, String, String)>,
+         dir_canon_cache: &mut DirCanonCache,
+         path_canon_cache: &mut PathCanonCache| {
+            if find_owning_member_by_dir_map(member_by_dir_lookup, ws_rel, path_ci) != Some(src_idx)
+            {
+                manifest_escape_targets.push((
+                    source_ws.to_owned(),
+                    "manifest",
+                    raw_spec.to_owned(),
+                    ws_rel.to_owned(),
+                ));
+            } else if let Some(next_sub) = extract_skipped_member_sub(ws_rel)
                 && queued_subs.insert(next_sub.clone())
             {
                 queue.push_back(next_sub);
             }
-            if let Some(Ok(canon_rel)) = canonicalize_workspace_rel_cached(
+            for res in canonicalize_workspace_rel_cached(
                 canonical_root,
                 ws_rel,
                 dir_canon_cache,
                 path_canon_cache,
-            ) && canon_rel != ws_rel
-                && let Some(next_sub) = extract_skipped_member_sub(&canon_rel)
-                && queued_subs.insert(next_sub.clone())
-            {
-                queue.push_back(next_sub);
+            ) {
+                if let Ok(canon_rel) = res
+                    && canon_rel != ws_rel
+                {
+                    if find_owning_member_by_dir_map(member_by_dir_lookup, &canon_rel, path_ci)
+                        != Some(src_idx)
+                    {
+                        manifest_escape_targets.push((
+                            source_ws.to_owned(),
+                            "symlink",
+                            raw_spec.to_owned(),
+                            canon_rel,
+                        ));
+                    } else if let Some(next_sub) = extract_skipped_member_sub(&canon_rel)
+                        && queued_subs.insert(next_sub.clone())
+                    {
+                        queue.push_back(next_sub);
+                    }
+                }
             }
         };
 
     while let Some(member_sub) = queue.pop_front() {
         let trimmed = member_sub.trim_end_matches('/');
-        let mut candidates: Vec<String> = Vec::with_capacity(28);
+        let nested_pkg_dir_ws = join_workspace_rel(src_rel_dir, trimmed);
+        let nested_pkg_file_ws = join_workspace_rel(&nested_pkg_dir_ws, "package.json");
 
         // 1. Inspect nested `package.json` inside the skipped directory first so
-        //    its `exports`/`main`/`module`/`source`/`types` targets (including
-        //    `..` paths escaping the member!) are never shadowed by `index.js`.
-        let nested_pkg = src_member_path.join(trimmed).join("package.json");
-        if let Ok(meta) = nested_pkg.symlink_metadata()
-            && meta.is_file()
-            && !meta.file_type().is_symlink()
-            && let Some(canon) = safe_canonicalize_confined(&nested_pkg, canonical_root)
-            && let Ok(text) =
-                lpm_common::read_text_file_capped(&canon, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-            && let Ok(val) =
-                serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&text))
-        {
-            let mut pkg_targets = Vec::new();
-            if let Some(exp) = val.get("exports") {
-                extract_export_targets_for_self_ref(exp, ".", &mut pkg_targets);
-            }
-            for field in ["source", "main", "module", "types", "typings"] {
-                if let Some(s) = val.get(field).and_then(serde_json::Value::as_str)
-                    && !s.is_empty()
+        //    its `exports`/`main`/`module`/`source`/`types` targets are expanded
+        //    through the BFS queue (getting full extension, `index.*`, nested
+        //    manifest, and symlink resolution) and fail closed on errors.
+        if let Some((pkg_targets, sym_escapes, pkg_err)) = read_nested_package_json_entrypoints(
+            canonical_root,
+            &src_member_path.join(trimmed),
+            &nested_pkg_dir_ws,
+            None,
+        ) {
+            for (src_f, raw_s, target_ws) in sym_escapes {
+                if find_owning_member_by_dir_map(member_by_dir_lookup, &target_ws, path_ci)
+                    != Some(src_idx)
                 {
-                    pkg_targets.push(s.to_owned());
+                    manifest_escape_targets.push((src_f, "symlink", raw_s, target_ws));
                 }
             }
-            let nested_pkg_dir_ws = join_workspace_rel(src_rel_dir, trimmed);
-            let nested_pkg_file_ws = join_workspace_rel(&nested_pkg_dir_ws, "package.json");
-            for raw in pkg_targets {
-                if let Some(target_ws) =
-                    resolve_member_relative_to_workspace(&nested_pkg_dir_ws, &raw)
-                {
-                    if let Some(sub_in_member) = extract_skipped_member_sub(&target_ws) {
-                        candidates.push(sub_in_member);
-                    } else if target_ws != src_rel_dir
-                        && !target_ws
-                            .strip_prefix(src_rel_dir)
-                            .is_some_and(|r| r.starts_with('/'))
-                    {
-                        manifest_escape_targets.push((
-                            nested_pkg_file_ws.clone(),
-                            raw.clone(),
-                            target_ws,
-                        ));
-                    }
-                }
+            if let Some(msg) = pkg_err {
+                record_error(&mut errors, format!("{trimmed}/package.json"), msg);
+            }
+            for (raw, target_ws) in pkg_targets {
+                enqueue_ws_target(
+                    &target_ws,
+                    &nested_pkg_file_ws,
+                    &raw,
+                    &mut queued_subs,
+                    &mut queue,
+                    &mut manifest_escape_targets,
+                    dir_canon_cache,
+                    path_canon_cache,
+                );
             }
         }
 
         // 2. Runtime and declaration candidates: ALL existing files are scanned
         //    so a harmless `.d.ts` or decoy `.ts` never hides a `.js` bridge.
+        let mut candidates: Vec<String> = Vec::with_capacity(28);
         candidates.push(member_sub.clone());
         for (js_ext, ts_exts) in [
             (".js", &[".ts", ".tsx", ".d.ts"][..]),
@@ -2054,28 +2347,107 @@ fn scan_intra_member_skipped_dir_bridges(
             if !scanned_files_seen.insert(cand.clone()) {
                 continue;
             }
+            total_probes += 1;
+            if total_probes > MAX_BRIDGE_PROBES {
+                record_error(
+                    &mut errors,
+                    cand,
+                    format!(
+                        "member `{src_rel_dir}` exceeded the {MAX_BRIDGE_PROBES}-probe skipped-directory bridge budget"
+                    ),
+                );
+                cap_hit = true;
+                break;
+            }
             let full = src_member_path.join(&cand);
             let Ok(meta) = full.symlink_metadata() else {
                 continue;
             };
-            if !meta.is_file() || meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() {
+                if let Some(canon) = safe_canonicalize_confined(&full, canonical_root)
+                    && let Ok(rel) = canon.strip_prefix(canonical_root)
+                {
+                    let canon_ws = to_posix_rel_path(rel);
+                    let ws_cand = join_workspace_rel(src_rel_dir, &cand);
+                    if find_owning_member_by_dir_map(member_by_dir_lookup, &canon_ws, path_ci)
+                        != Some(src_idx)
+                    {
+                        let raw_link = std::fs::read_link(&full)
+                            .map_or_else(|_| cand.clone(), |p| p.to_string_lossy().into_owned());
+                        manifest_escape_targets.push((ws_cand, "symlink", raw_link, canon_ws));
+                    } else if let Some(next_sub) = extract_skipped_member_sub(&canon_ws)
+                        && queued_subs.insert(next_sub.clone())
+                    {
+                        queue.push_back(next_sub);
+                    }
+                }
                 continue;
             }
-            if safe_canonicalize_confined(&full, canonical_root).is_none() {
+            if !meta.is_file() {
                 continue;
             }
-            if scanned_out.len() >= MAX_BRIDGE_FILES {
-                errors.push((
+            let Some(canon) = safe_canonicalize_confined(&full, canonical_root) else {
+                continue;
+            };
+            if let Ok(rel) = canon.strip_prefix(canonical_root) {
+                let canon_ws = to_posix_rel_path(rel);
+                if find_owning_member_by_dir_map(member_by_dir_lookup, &canon_ws, path_ci)
+                    != Some(src_idx)
+                {
+                    let ws_cand = join_workspace_rel(src_rel_dir, &cand);
+                    manifest_escape_targets.push((ws_cand, "symlink", cand.clone(), canon_ws));
+                    continue;
+                }
+            }
+            let is_decl = is_declaration_file_path(&cand);
+            if is_decl {
+                if decl_files_scanned >= MAX_BRIDGE_DECL_FILES {
+                    record_error(
+                        &mut errors,
+                        cand,
+                        format!(
+                            "member `{src_rel_dir}` exceeded the {MAX_BRIDGE_DECL_FILES}-file skipped-directory declaration bridge cap"
+                        ),
+                    );
+                    cap_hit = true;
+                    break;
+                }
+            } else if runtime_files_scanned >= MAX_BRIDGE_RUNTIME_FILES {
+                record_error(
+                    &mut errors,
                     cand,
                     format!(
-                        "member `{src_rel_dir}` exceeded the {MAX_BRIDGE_FILES}-file skipped-directory bridge scan cap (cannot verify boundaries safely)"
+                        "member `{src_rel_dir}` exceeded the {MAX_BRIDGE_RUNTIME_FILES}-file skipped-directory bridge scan cap"
                     ),
-                ));
+                );
                 cap_hit = true;
                 break;
             }
-            match scan_single_file_edges_in_dir(src_member_path, &cand) {
+            let file_bytes = meta.len();
+            if total_bytes_scanned.saturating_add(file_bytes) > MAX_BRIDGE_TOTAL_BYTES {
+                record_error(
+                    &mut errors,
+                    cand,
+                    format!(
+                        "member `{src_rel_dir}` exceeded the {MAX_BRIDGE_TOTAL_BYTES}-byte aggregate skipped-directory bridge budget"
+                    ),
+                );
+                cap_hit = true;
+                break;
+            }
+            match scan_single_file_edges_in_dir_with_max_bytes(
+                src_member_path,
+                &cand,
+                MAX_BRIDGE_FILE_BYTES,
+            ) {
                 Ok(Some(file)) => {
+                    if is_decl {
+                        decl_files_scanned += 1;
+                    } else {
+                        runtime_files_scanned += 1;
+                    }
+                    total_bytes_scanned = total_bytes_scanned.saturating_add(file_bytes);
+                    let ws_cand = join_workspace_rel(src_rel_dir, &cand);
                     for edge in &file.edges {
                         for target in resolve_edge_targets_with_root(
                             src_rel_dir,
@@ -2087,30 +2459,79 @@ fn scan_intra_member_skipped_dir_bridges(
                                 WorkspaceEdgeTarget::WorkspacePath {
                                     workspace_rel_path, ..
                                 } => {
-                                    enqueue_ws_target(
+                                    if find_owning_member_by_dir_map(
+                                        member_by_dir_lookup,
                                         &workspace_rel_path,
-                                        &mut queued_subs,
-                                        &mut queue,
-                                        dir_canon_cache,
-                                        path_canon_cache,
-                                    );
+                                        path_ci,
+                                    ) == Some(src_idx)
+                                    {
+                                        if let Some(next_sub) =
+                                            extract_skipped_member_sub(&workspace_rel_path)
+                                            && queued_subs.insert(next_sub.clone())
+                                        {
+                                            queue.push_back(next_sub);
+                                        }
+                                        for res in canonicalize_workspace_rel_cached(
+                                            canonical_root,
+                                            &workspace_rel_path,
+                                            dir_canon_cache,
+                                            path_canon_cache,
+                                        ) {
+                                            if let Ok(canon_rel) = res
+                                                && canon_rel != workspace_rel_path
+                                            {
+                                                if find_owning_member_by_dir_map(
+                                                    member_by_dir_lookup,
+                                                    &canon_rel,
+                                                    path_ci,
+                                                ) != Some(src_idx)
+                                                {
+                                                    manifest_escape_targets.push((
+                                                        ws_cand.clone(),
+                                                        "symlink",
+                                                        edge.specifier.clone(),
+                                                        canon_rel,
+                                                    ));
+                                                } else if let Some(next_sub) =
+                                                    extract_skipped_member_sub(&canon_rel)
+                                                    && queued_subs.insert(next_sub.clone())
+                                                {
+                                                    queue.push_back(next_sub);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 WorkspaceEdgeTarget::Package {
                                     package_name,
                                     subpath,
                                     ..
                                 } if package_name == src_name
-                                    || src_base_name.is_some_and(|bn| bn == package_name) =>
+                                    || src_base_names.iter().any(|bn| bn == &package_name) =>
                                 {
-                                    for self_ws in collect_self_ref_workspace_targets(
-                                        src_rel_dir,
-                                        subpath.as_deref(),
-                                        base_scan,
-                                    ) {
+                                    let (self_targets, truncated) =
+                                        collect_self_ref_workspace_targets(
+                                            src_rel_dir,
+                                            subpath.as_deref(),
+                                            base_scan,
+                                        );
+                                    if truncated {
+                                        record_error(
+                                            &mut errors,
+                                            cand.clone(),
+                                            format!(
+                                                "member `{src_rel_dir}` `package.json` `exports` exceeded traversal cap ({EXPORT_TARGETS_MAX_LEAVES} leaves)"
+                                            ),
+                                        );
+                                    }
+                                    for self_ws in self_targets {
                                         enqueue_ws_target(
                                             &self_ws,
+                                            &ws_cand,
+                                            &edge.specifier,
                                             &mut queued_subs,
                                             &mut queue,
+                                            &mut manifest_escape_targets,
                                             dir_canon_cache,
                                             path_canon_cache,
                                         );
@@ -2124,13 +2545,14 @@ fn scan_intra_member_skipped_dir_bridges(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    errors.push((
+                    record_error(
+                        &mut errors,
                         cand.clone(),
                         format!(
                             "failed to scan skipped-directory bridge file `{}`: {error}",
                             join_workspace_rel(src_rel_dir, &cand)
                         ),
-                    ));
+                    );
                 }
             }
         }
@@ -2153,7 +2575,7 @@ fn check_boundaries(
     member_rel_dirs: &[String],
     member_names: &[String],
     evicted_base_members: &[BaseMemberRecord],
-    renamed_base_names: &HashMap<String, String>,
+    renamed_base_names: &HashMap<String, Vec<String>>,
     moved_base_dirs: &HashMap<String, Vec<String>>,
     catalogs: &HashMap<String, HashMap<String, String>>,
     merged_rules: &[MergedBoundaryRule],
@@ -2184,7 +2606,7 @@ fn check_boundaries(
         path: PathBuf,
         rel_dir: String,
         name: String,
-        base_name: Option<String>,
+        base_names: Vec<String>,
         base_rel_dirs: Vec<String>,
         package: Option<lpm_workspace::PackageJson>,
         is_evicted_base: bool,
@@ -2193,7 +2615,10 @@ fn check_boundaries(
     let mut all_views: Vec<TargetMemberView> =
         Vec::with_capacity(workspace.members.len() + evicted_base_members.len());
     for (idx, m) in workspace.members.iter().enumerate() {
-        let base_name = renamed_base_names.get(&member_rel_dirs[idx]).cloned();
+        let base_names = renamed_base_names
+            .get(&member_rel_dirs[idx])
+            .cloned()
+            .unwrap_or_default();
         let base_rel_dirs = moved_base_dirs
             .get(&member_rel_dirs[idx])
             .cloned()
@@ -2202,7 +2627,7 @@ fn check_boundaries(
             path: m.path.clone(),
             rel_dir: member_rel_dirs[idx].clone(),
             name: member_names[idx].clone(),
-            base_name,
+            base_names,
             base_rel_dirs,
             package: Some(m.package.clone()),
             is_evicted_base: false,
@@ -2220,7 +2645,7 @@ fn check_boundaries(
                 path: safe_dir,
                 rel_dir: evicted.rel_dir.clone(),
                 name: evicted.name.clone(),
-                base_name: Some(evicted.name.clone()),
+                base_names: vec![evicted.name.clone()],
                 base_rel_dirs: Vec::new(),
                 package: pkg,
                 is_evicted_base: true,
@@ -2229,18 +2654,29 @@ fn check_boundaries(
     }
 
     let all_rel_dirs: Vec<String> = all_views.iter().map(|v| v.rel_dir.clone()).collect();
+    // Keep current head names separate from historical base names so newly
+    // added head-only rules never match a relocated/stubbed member under a
+    // historical name from the baseline commit.
     let mut members_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut members_by_base_name: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut member_by_dir_exact: HashMap<&str, usize> = HashMap::new();
     let mut member_by_dir_lookup: HashMap<String, usize> = HashMap::new();
     for (i, v) in all_views.iter().enumerate() {
-        members_by_name.entry(v.name.as_str()).or_default().push(i);
-        if let Some(ref old_name) = v.base_name
-            && old_name != &v.name
-        {
-            members_by_name
-                .entry(old_name.as_str())
+        if !v.is_evicted_base {
+            members_by_name.entry(v.name.as_str()).or_default().push(i);
+        } else {
+            members_by_base_name
+                .entry(v.name.as_str())
                 .or_default()
                 .push(i);
+        }
+        for old_name in &v.base_names {
+            if old_name != &v.name || v.is_evicted_base {
+                let entry = members_by_base_name.entry(old_name.as_str()).or_default();
+                if !entry.contains(&i) {
+                    entry.push(i);
+                }
+            }
         }
         member_by_dir_exact.insert(v.rel_dir.as_str(), i);
         member_by_dir_lookup.insert(normalize_dir_key(&v.rel_dir, path_ci), i);
@@ -2257,9 +2693,9 @@ fn check_boundaries(
             let deny_matches = rule.matches_deny_member(&view.rel_dir, &view.name)
                 || (rule.policy_source != "head"
                     && (view
-                        .base_name
-                        .as_deref()
-                        .is_some_and(|bn| rule.matches_deny_member(&view.rel_dir, bn))
+                        .base_names
+                        .iter()
+                        .any(|bn| rule.matches_deny_member(&view.rel_dir, bn))
                         || view
                             .base_rel_dirs
                             .iter()
@@ -2270,9 +2706,9 @@ fn check_boundaries(
             let from_matches = rule.matches_from_member(&view.rel_dir, &view.name)
                 || (rule.policy_source != "head"
                     && (view
-                        .base_name
-                        .as_deref()
-                        .is_some_and(|bn| rule.matches_from_member(&view.rel_dir, bn))
+                        .base_names
+                        .iter()
+                        .any(|bn| rule.matches_from_member(&view.rel_dir, bn))
                         || view
                             .base_rel_dirs
                             .iter()
@@ -2381,8 +2817,8 @@ fn check_boundaries(
     };
 
     let mut violations_set: BTreeSet<BoundaryViolation> = BTreeSet::new();
-    let mut dir_canon_cache: HashMap<String, Option<Result<String, ()>>> = HashMap::new();
-    let mut path_canon_cache: HashMap<String, Option<Result<String, ()>>> = HashMap::new();
+    let mut dir_canon_cache: DirCanonCache = HashMap::new();
+    let mut path_canon_cache: PathCanonCache = HashMap::new();
 
     for &src_idx in &governed_members {
         let src_view = &all_views[src_idx];
@@ -2390,10 +2826,92 @@ fn check_boundaries(
         let src_name = &src_view.name;
         let manifest_file = join_workspace_rel(src_rel_dir, "package.json");
 
+        let record_bridge_scan_err =
+            |violations_set: &mut BTreeSet<BoundaryViolation>, ws_file: String, err_msg: String| {
+                if let Some(&first_r_idx) = rules_by_member[src_idx].first() {
+                    let rule = &compiled[first_r_idx];
+                    violations_set.insert(BoundaryViolation {
+                        severity: GovernanceSeverity::Error,
+                        policy_source: rule.policy_source,
+                        rule_from: rule.from_raw.to_owned(),
+                        matched_deny: rule.deny_raw.to_owned(),
+                        from_member: src_name.clone(),
+                        from_path: src_rel_dir.clone(),
+                        source_file: ws_file.clone(),
+                        line: None,
+                        edge_class: "bridge_scan_error",
+                        specifier: ws_file.clone(),
+                        target: ws_file,
+                        message: err_msg,
+                    });
+                }
+            };
+
+        let eval_ws_escape_target = |violations_set: &mut BTreeSet<BoundaryViolation>,
+                                     ws_source_file: &str,
+                                     line: Option<usize>,
+                                     edge_class: &'static str,
+                                     specifier: &str,
+                                     target_ws: &str| {
+            let dst_idx = find_owning_member_by_dir_map(&member_by_dir_lookup, target_ws, path_ci);
+            if dst_idx == Some(src_idx) {
+                return;
+            }
+            for &r_idx in &rules_by_member[src_idx] {
+                let rule = &compiled[r_idx];
+                let denied = match dst_idx {
+                    Some(d_idx)
+                        if rule_denies_member[r_idx][d_idx]
+                            || rule.matches_workspace_path(target_ws)
+                            || strip_member_subpath(
+                                target_ws,
+                                &all_views[d_idx].rel_dir,
+                                path_ci,
+                            )
+                            .is_some_and(|sub| {
+                                member_subpath_denied(
+                                    rule,
+                                    &all_views[d_idx].rel_dir,
+                                    &all_views[d_idx].name,
+                                    &all_views[d_idx].base_names,
+                                    &all_views[d_idx].base_rel_dirs,
+                                    sub,
+                                )
+                            }) =>
+                    {
+                        Some(format!("{} ({target_ws})", all_views[d_idx].name))
+                    }
+                    None if rule.matches_workspace_path(target_ws) => Some(target_ws.to_owned()),
+                    _ => None,
+                };
+                if let Some(target_label) = denied {
+                    violations_set.insert(BoundaryViolation {
+                            severity: GovernanceSeverity::Error,
+                            policy_source: rule.policy_source,
+                            rule_from: rule.from_raw.to_owned(),
+                            matched_deny: rule.deny_raw.to_owned(),
+                            from_member: src_name.clone(),
+                            from_path: src_rel_dir.clone(),
+                            source_file: ws_source_file.to_owned(),
+                            line,
+                            edge_class,
+                            specifier: specifier.to_owned(),
+                            target: target_label.clone(),
+                            message: format!(
+                                "`{ws_source_file}` ({edge_class}) `{specifier}` -> `{target_label}`, violating boundary `from = \"{}\"` deny `\"{}\"`",
+                                rule.from_raw, rule.deny_raw
+                            ),
+                        });
+                }
+            }
+        };
+
         // Build per-member manifest dependency alias maps so AST bare imports of
-        // aliased workspace deps (`"kit": "workspace:../ui"`) AND aliased external
-        // deps (`"http-client": "npm:axios@^1.0.0"`) are both caught.
+        // aliased workspace deps (`"kit": "workspace:../ui"`), in-member local
+        // deps (`"leak": "link:./build/leak"` / `"self": "link:."`), AND aliased
+        // external deps (`"http-client": "npm:axios@^1.0.0"`) are all caught.
         let mut dep_aliases: HashMap<String, usize> = HashMap::new();
+        let mut in_member_local_deps: HashMap<String, String> = HashMap::new();
         let mut external_dep_aliases: HashMap<String, String> = HashMap::new();
 
         // 1. Manifest edges.
@@ -2455,7 +2973,7 @@ fn check_boundaries(
                         if rel.starts_with('/') || is_win_drive || Path::new(rel).is_absolute() {
                             let cand = Path::new(rel);
                             if cand.symlink_metadata().is_ok() {
-                                let canon = cand.canonicalize().ok()?;
+                                let canon = safe_canonicalize_confined(cand, canonical_root)?;
                                 return canon
                                     .starts_with(canonical_root)
                                     .then(|| relative_posix_path(canonical_root, &canon));
@@ -2464,7 +2982,7 @@ fn check_boundaries(
                         }
                         let joined = src_view.path.join(rel);
                         if joined.symlink_metadata().is_ok() {
-                            let canon = joined.canonicalize().ok()?;
+                            let canon = safe_canonicalize_confined(&joined, canonical_root)?;
                             return canon
                                 .starts_with(canonical_root)
                                 .then(|| relative_posix_path(canonical_root, &canon));
@@ -2472,7 +2990,14 @@ fn check_boundaries(
                         resolve_member_relative_to_workspace(src_rel_dir, rel)
                     });
 
-                let candidate_dst_indices: Vec<usize> = if let Some(d_idx) = resolved_member {
+                if let Some(ref rel) = local_target_rel
+                    && find_owning_member_by_dir_map(&member_by_dir_lookup, rel, path_ci)
+                        == Some(src_idx)
+                {
+                    in_member_local_deps.insert(dep_name.clone(), rel.clone());
+                }
+
+                let candidate_dst_head: Vec<usize> = if let Some(d_idx) = resolved_member {
                     vec![d_idx]
                 } else if let Some(list) = members_by_name.get(dep_name.as_str()) {
                     list.iter()
@@ -2490,13 +3015,39 @@ fn check_boundaries(
                 } else {
                     Vec::new()
                 };
+                let candidate_dst_base_extra: Vec<usize> = if resolved_member.is_some() {
+                    Vec::new()
+                } else if let Some(list) = members_by_base_name.get(dep_name.as_str()) {
+                    list.iter()
+                        .copied()
+                        .filter(|&d_idx| {
+                            !candidate_dst_head.contains(&d_idx)
+                                && manifest_spec_resolves_to_local_member(
+                                    expanded_spec,
+                                    all_views[d_idx]
+                                        .package
+                                        .as_ref()
+                                        .and_then(|p| p.version.as_deref()),
+                                )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
                 let safe_spec = redact_specifier_credentials(dep_spec);
 
                 for &r_idx in &rules_by_member[src_idx] {
                     let rule = &compiled[r_idx];
                     let mut denied_targets: BTreeSet<String> = BTreeSet::new();
-                    for &d_idx in &candidate_dst_indices {
+                    let extra_base = if rule.policy_source != "head" {
+                        candidate_dst_base_extra.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let any_dst_candidates =
+                        !candidate_dst_head.is_empty() || !extra_base.is_empty();
+                    for &d_idx in candidate_dst_head.iter().chain(extra_base.iter()) {
                         if d_idx != src_idx && rule_denies_member[r_idx][d_idx] {
                             denied_targets.insert(format!(
                                 "{} ({})",
@@ -2521,7 +3072,7 @@ fn check_boundaries(
                                 rule,
                                 &all_views[d_idx].rel_dir,
                                 &all_views[d_idx].name,
-                                all_views[d_idx].base_name.as_deref(),
+                                &all_views[d_idx].base_names,
                                 &all_views[d_idx].base_rel_dirs,
                                 sub,
                             )
@@ -2529,7 +3080,7 @@ fn check_boundaries(
                             denied_targets.insert(format!("{} ({rel})", all_views[d_idx].name));
                         }
                     }
-                    if candidate_dst_indices.is_empty() && local_target_rel.is_none() {
+                    if !any_dst_candidates && local_target_rel.is_none() {
                         if rule.deny_matcher.is_match(dep_name.as_str()) {
                             denied_targets.insert(dep_name.clone());
                         }
@@ -2567,6 +3118,55 @@ fn check_boundaries(
             continue;
         };
 
+        // 1b. Member's own `package.json` entrypoints (`main`/`module`/`exports`/...)
+        //     must not escape into denied workspace members directly or via symlinks.
+        {
+            let mut own_entrypoints: Vec<String> = scan.package_entrypoints.clone();
+            if let Some(ref exp) = scan.package_exports
+                && collect_all_export_targets(exp, &mut own_entrypoints)
+            {
+                record_bridge_scan_err(
+                    &mut violations_set,
+                    manifest_file.clone(),
+                    format!(
+                        "member `{src_rel_dir}` `package.json` `exports` exceeded traversal cap ({EXPORT_TARGETS_MAX_LEAVES} leaves)"
+                    ),
+                );
+            }
+            for raw_ep in own_entrypoints {
+                if let Some(ws_target) = resolve_member_relative_to_workspace(src_rel_dir, &raw_ep)
+                {
+                    eval_ws_escape_target(
+                        &mut violations_set,
+                        &manifest_file,
+                        None,
+                        "manifest",
+                        &raw_ep,
+                        &ws_target,
+                    );
+                    for res in canonicalize_workspace_rel_cached(
+                        canonical_root,
+                        &ws_target,
+                        &mut dir_canon_cache,
+                        &mut path_canon_cache,
+                    ) {
+                        if let Ok(canon_rel) = res
+                            && canon_rel != ws_target
+                        {
+                            eval_ws_escape_target(
+                                &mut violations_set,
+                                &manifest_file,
+                                None,
+                                "symlink",
+                                &raw_ep,
+                                &canon_rel,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Symlink boundary checks inside governed member.
         for sym in &scan.symlinks {
             let ws_sym_file = join_workspace_rel(src_rel_dir, &sym.relative_path);
@@ -2597,7 +3197,7 @@ fn check_boundaries(
                                     rule,
                                     &all_views[d_idx].rel_dir,
                                     &all_views[d_idx].name,
-                                    all_views[d_idx].base_name.as_deref(),
+                                    &all_views[d_idx].base_names,
                                     &all_views[d_idx].base_rel_dirs,
                                     sub,
                                 )
@@ -2631,112 +3231,319 @@ fn check_boundaries(
         }
 
         // 3. AST 4-edge collector (bare, relative ../../, #imports, tsconfig paths/baseUrl,
-        //    re-exports, symlink-resolved paths, and on-demand bridge files under build/dist).
+        //    re-exports, symlink-resolved paths, nested package.json entrypoints, and
+        //    on-demand bridge files under build/dist).
         let mut skipped_dir_bridge_seeds: Vec<String> = Vec::new();
-        let mut evaluate_file_edges = |ws_source_file: &str,
-                                       edges: &[lpm_ast::edges::ModuleEdge],
-                                       collect_bridges: &mut Option<&mut Vec<String>>,
-                                       dir_canon_cache: &mut HashMap<
-            String,
-            Option<Result<String, ()>>,
-        >,
-                                       path_canon_cache: &mut HashMap<
-            String,
-            Option<Result<String, ()>>,
-        >| {
-            for edge in edges {
-                let targets =
-                    resolve_edge_targets_with_root(src_rel_dir, edge, scan, Some(canonical_root));
-                for target in targets {
-                    match target {
-                        WorkspaceEdgeTarget::Package {
-                            package_name,
-                            subpath,
-                            via,
-                        } => {
-                            let edge_class = classify_boundary_edge_label(edge.kind, via, false);
-                            // Precedence: explicit local/workspace alias (`dep_aliases`)
-                            // -> explicit external `npm:` alias (`external_dep_aliases`)
-                            // -> matching workspace member by package name.
-                            let aliased_ext = external_dep_aliases.get(package_name.as_str());
-                            let dst_candidates: Vec<usize> = if let Some(&aliased_idx) =
-                                dep_aliases.get(package_name.as_str())
-                            {
-                                vec![aliased_idx]
-                            } else if aliased_ext.is_some() {
-                                Vec::new()
-                            } else if let Some(list) = members_by_name.get(package_name.as_str()) {
-                                list.clone()
-                            } else {
-                                Vec::new()
-                            };
-                            // Self-reference bare import (`@acme/core/leak` pointing into
-                            // `./build/leak.js` via package.json exports/entrypoints):
-                            // seed skipped-directory bridge scanner!
-                            if dst_candidates.contains(&src_idx)
+        let mut inspected_regular_pkg_dirs: HashSet<String> = HashSet::new();
+        let mut evaluate_file_edges =
+            |ws_source_file: &str,
+             edges: &[lpm_ast::edges::ModuleEdge],
+             collect_bridges: &mut Option<&mut Vec<String>>,
+             dir_canon_cache: &mut DirCanonCache,
+             path_canon_cache: &mut PathCanonCache| {
+                let eval_self_or_local_targets =
+                    |targets_ws: Vec<String>,
+                     spec_label: &str,
+                     line: Option<usize>,
+                     collect_bridges: &mut Option<&mut Vec<String>>,
+                     dir_canon_cache: &mut DirCanonCache,
+                     path_canon_cache: &mut PathCanonCache,
+                     violations_set: &mut BTreeSet<BoundaryViolation>| {
+                        for t_ws in targets_ws {
+                            eval_ws_escape_target(
+                                violations_set,
+                                ws_source_file,
+                                line,
+                                "manifest",
+                                spec_label,
+                                &t_ws,
+                            );
+                            if find_owning_member_by_dir_map(&member_by_dir_lookup, &t_ws, path_ci)
+                                == Some(src_idx)
                                 && let Some(bridges) = collect_bridges.as_deref_mut()
                             {
-                                bridges.extend(collect_self_ref_workspace_targets(
-                                    src_rel_dir,
-                                    subpath.as_deref(),
-                                    scan,
-                                ));
+                                bridges.push(t_ws.clone());
                             }
-
-                            let full_pkg_subpath = subpath
-                                .as_deref()
-                                .map(|sub| format!("{package_name}/{sub}"));
-                            let full_ext_subpath = aliased_ext.and_then(|ext| {
-                                subpath.as_deref().map(|sub| format!("{ext}/{sub}"))
-                            });
-                            for &r_idx in &rules_by_member[src_idx] {
-                                let rule = &compiled[r_idx];
-                                let mut denied_labels: BTreeSet<String> = BTreeSet::new();
-                                if !dst_candidates.is_empty() {
-                                    for &d_idx in &dst_candidates {
-                                        if d_idx == src_idx {
-                                            continue;
-                                        }
-                                        let subpath_denied =
-                                            subpath.as_deref().is_some_and(|sub| {
-                                                member_subpath_denied(
-                                                    rule,
-                                                    &all_views[d_idx].rel_dir,
-                                                    &all_views[d_idx].name,
-                                                    all_views[d_idx].base_name.as_deref(),
-                                                    &all_views[d_idx].base_rel_dirs,
-                                                    sub,
-                                                )
-                                            });
-                                        if rule_denies_member[r_idx][d_idx] || subpath_denied {
-                                            denied_labels.insert(format!(
-                                                "{} ({})",
-                                                all_views[d_idx].name, all_views[d_idx].rel_dir
-                                            ));
-                                        }
-                                    }
-                                } else {
-                                    if rule.deny_matcher.is_match(package_name.as_str()) {
-                                        denied_labels.insert(package_name.clone());
-                                    }
-                                    if let Some(ref full_sub) = full_pkg_subpath
-                                        && rule.deny_matcher.is_match(full_sub.as_str())
+                            for res in canonicalize_workspace_rel_cached(
+                                canonical_root,
+                                &t_ws,
+                                dir_canon_cache,
+                                path_canon_cache,
+                            ) {
+                                if let Ok(canon_rel) = res
+                                    && canon_rel != t_ws
+                                {
+                                    eval_ws_escape_target(
+                                        violations_set,
+                                        ws_source_file,
+                                        line,
+                                        "symlink",
+                                        spec_label,
+                                        &canon_rel,
+                                    );
+                                    if find_owning_member_by_dir_map(
+                                        &member_by_dir_lookup,
+                                        &canon_rel,
+                                        path_ci,
+                                    ) == Some(src_idx)
+                                        && let Some(bridges) = collect_bridges.as_deref_mut()
                                     {
-                                        denied_labels.insert(full_sub.clone());
-                                    }
-                                    if let Some(ext) = aliased_ext
-                                        && rule.deny_matcher.is_match(ext.as_str())
-                                    {
-                                        denied_labels.insert(ext.clone());
-                                    }
-                                    if let Some(ref full_ext) = full_ext_subpath
-                                        && rule.deny_matcher.is_match(full_ext.as_str())
-                                    {
-                                        denied_labels.insert(full_ext.clone());
+                                        bridges.push(canon_rel);
                                     }
                                 }
-                                for target_label in denied_labels {
-                                    violations_set.insert(BoundaryViolation {
+                            }
+                        }
+                    };
+
+                for edge in edges {
+                    if edge.class == SpecifierClass::SubpathImport
+                        && !scan.nested_package_errors.is_empty()
+                    {
+                        let mut dir_cursor =
+                            edge.source_file.rsplit_once('/').map_or("", |(d, _)| d);
+                        while !dir_cursor.is_empty() {
+                            if let Some(err_msg) = scan.nested_package_errors.get(dir_cursor) {
+                                let nested_pkg_ws = join_workspace_rel(
+                                    src_rel_dir,
+                                    &format!("{dir_cursor}/package.json"),
+                                );
+                                record_bridge_scan_err(
+                                    &mut violations_set,
+                                    nested_pkg_ws,
+                                    format!(
+                                        "cannot resolve `#imports` specifier `{}` from `{ws_source_file}`: {err_msg}",
+                                        edge.specifier
+                                    ),
+                                );
+                                break;
+                            }
+                            dir_cursor = dir_cursor.rsplit_once('/').map_or("", |(d, _)| d);
+                        }
+                    }
+
+                    let targets = resolve_edge_targets_with_root(
+                        src_rel_dir,
+                        edge,
+                        scan,
+                        Some(canonical_root),
+                    );
+                    for target in targets {
+                        match target {
+                            WorkspaceEdgeTarget::Package {
+                                package_name,
+                                subpath,
+                                via,
+                            } => {
+                                // In-member local dependency (`"leak": "link:./build/leak"`,
+                                // `"self": "link:."`): resolve entrypoints / bridge targets
+                                // and evaluate escapes + symlinks.
+                                if let Some(local_base_ws) =
+                                    in_member_local_deps.get(package_name.as_str())
+                                {
+                                    let mut local_targets = Vec::new();
+                                    if local_base_ws == src_rel_dir {
+                                        let (self_ws, truncated) =
+                                            collect_self_ref_workspace_targets(
+                                                src_rel_dir,
+                                                subpath.as_deref(),
+                                                scan,
+                                            );
+                                        if truncated {
+                                            record_bridge_scan_err(
+                                                &mut violations_set,
+                                                manifest_file.clone(),
+                                                format!(
+                                                    "member `{src_rel_dir}` `package.json` `exports` exceeded traversal cap ({EXPORT_TARGETS_MAX_LEAVES} leaves)"
+                                                ),
+                                            );
+                                        }
+                                        local_targets.extend(self_ws);
+                                    } else {
+                                        let target_ws = match subpath.as_deref() {
+                                            Some(sub) if !sub.is_empty() => {
+                                                join_workspace_rel(local_base_ws, sub)
+                                            }
+                                            _ => local_base_ws.clone(),
+                                        };
+                                        local_targets.push(target_ws);
+                                        if let Some(local_sub) = strip_member_subpath(
+                                            local_base_ws,
+                                            src_rel_dir,
+                                            path_ci,
+                                        ) && let Some((pkg_targets, sym_escapes, pkg_err)) =
+                                            read_nested_package_json_entrypoints(
+                                                canonical_root,
+                                                &src_view.path.join(local_sub),
+                                                local_base_ws,
+                                                subpath.as_deref(),
+                                            )
+                                        {
+                                            for (src_f, raw_s, esc_ws) in sym_escapes {
+                                                eval_ws_escape_target(
+                                                    &mut violations_set,
+                                                    &src_f,
+                                                    Some(edge.line),
+                                                    "symlink",
+                                                    &raw_s,
+                                                    &esc_ws,
+                                                );
+                                            }
+                                            if let Some(msg) = pkg_err {
+                                                record_bridge_scan_err(
+                                                    &mut violations_set,
+                                                    join_workspace_rel(
+                                                        local_base_ws,
+                                                        "package.json",
+                                                    ),
+                                                    msg,
+                                                );
+                                            }
+                                            for (_, t_ws) in pkg_targets {
+                                                local_targets.push(t_ws);
+                                            }
+                                        }
+                                    }
+                                    eval_self_or_local_targets(
+                                        local_targets,
+                                        &edge.specifier,
+                                        Some(edge.line),
+                                        collect_bridges,
+                                        dir_canon_cache,
+                                        path_canon_cache,
+                                        &mut violations_set,
+                                    );
+                                }
+
+                                let edge_class =
+                                    classify_boundary_edge_label(edge.kind, via, false);
+                                // Precedence: explicit local/workspace alias (`dep_aliases`)
+                                // -> explicit external `npm:` alias (`external_dep_aliases`)
+                                // -> matching workspace member by current name (+ historical
+                                //    base name for base/both rules only).
+                                let aliased_ext = external_dep_aliases.get(package_name.as_str());
+                                let dst_candidates_head: Vec<usize> = if let Some(&aliased_idx) =
+                                    dep_aliases.get(package_name.as_str())
+                                {
+                                    vec![aliased_idx]
+                                } else if aliased_ext.is_some() {
+                                    Vec::new()
+                                } else if let Some(list) =
+                                    members_by_name.get(package_name.as_str())
+                                {
+                                    list.clone()
+                                } else {
+                                    Vec::new()
+                                };
+                                let dst_candidates_base_extra: Vec<usize> = if dep_aliases
+                                    .contains_key(package_name.as_str())
+                                    || aliased_ext.is_some()
+                                {
+                                    Vec::new()
+                                } else if let Some(list) =
+                                    members_by_base_name.get(package_name.as_str())
+                                {
+                                    list.iter()
+                                        .copied()
+                                        .filter(|idx| !dst_candidates_head.contains(idx))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+
+                                // Self-reference bare import (`@acme/core` or `@acme/core/leak`):
+                                // evaluate escaping targets directly AND seed bridge scanner.
+                                if dst_candidates_head.contains(&src_idx)
+                                    || dst_candidates_base_extra.contains(&src_idx)
+                                {
+                                    let (self_targets, truncated) =
+                                        collect_self_ref_workspace_targets(
+                                            src_rel_dir,
+                                            subpath.as_deref(),
+                                            scan,
+                                        );
+                                    if truncated {
+                                        record_bridge_scan_err(
+                                            &mut violations_set,
+                                            manifest_file.clone(),
+                                            format!(
+                                                "member `{src_rel_dir}` `package.json` `exports` exceeded traversal cap ({EXPORT_TARGETS_MAX_LEAVES} leaves)"
+                                            ),
+                                        );
+                                    }
+                                    eval_self_or_local_targets(
+                                        self_targets,
+                                        &edge.specifier,
+                                        Some(edge.line),
+                                        collect_bridges,
+                                        dir_canon_cache,
+                                        path_canon_cache,
+                                        &mut violations_set,
+                                    );
+                                }
+
+                                let full_pkg_subpath = subpath
+                                    .as_deref()
+                                    .map(|sub| format!("{package_name}/{sub}"));
+                                let full_ext_subpath = aliased_ext.and_then(|ext| {
+                                    subpath.as_deref().map(|sub| format!("{ext}/{sub}"))
+                                });
+                                for &r_idx in &rules_by_member[src_idx] {
+                                    let rule = &compiled[r_idx];
+                                    let extra_base = if rule.policy_source != "head" {
+                                        dst_candidates_base_extra.as_slice()
+                                    } else {
+                                        &[]
+                                    };
+                                    let any_dst =
+                                        !dst_candidates_head.is_empty() || !extra_base.is_empty();
+                                    let mut denied_labels: BTreeSet<String> = BTreeSet::new();
+                                    if any_dst {
+                                        for &d_idx in
+                                            dst_candidates_head.iter().chain(extra_base.iter())
+                                        {
+                                            if d_idx == src_idx {
+                                                continue;
+                                            }
+                                            let subpath_denied =
+                                                subpath.as_deref().is_some_and(|sub| {
+                                                    member_subpath_denied(
+                                                        rule,
+                                                        &all_views[d_idx].rel_dir,
+                                                        &all_views[d_idx].name,
+                                                        &all_views[d_idx].base_names,
+                                                        &all_views[d_idx].base_rel_dirs,
+                                                        sub,
+                                                    )
+                                                });
+                                            if rule_denies_member[r_idx][d_idx] || subpath_denied {
+                                                denied_labels.insert(format!(
+                                                    "{} ({})",
+                                                    all_views[d_idx].name, all_views[d_idx].rel_dir
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        if rule.deny_matcher.is_match(package_name.as_str()) {
+                                            denied_labels.insert(package_name.clone());
+                                        }
+                                        if let Some(ref full_sub) = full_pkg_subpath
+                                            && rule.deny_matcher.is_match(full_sub.as_str())
+                                        {
+                                            denied_labels.insert(full_sub.clone());
+                                        }
+                                        if let Some(ext) = aliased_ext
+                                            && rule.deny_matcher.is_match(ext.as_str())
+                                        {
+                                            denied_labels.insert(ext.clone());
+                                        }
+                                        if let Some(ref full_ext) = full_ext_subpath
+                                            && rule.deny_matcher.is_match(full_ext.as_str())
+                                        {
+                                            denied_labels.insert(full_ext.clone());
+                                        }
+                                    }
+                                    for target_label in denied_labels {
+                                        violations_set.insert(BoundaryViolation {
                                         severity: GovernanceSeverity::Error,
                                         policy_source: rule.policy_source,
                                         rule_from: rule.from_raw.to_owned(),
@@ -2753,155 +3560,329 @@ fn check_boundaries(
                                             edge.line, edge.specifier, rule.from_raw, rule.deny_raw
                                         ),
                                     });
+                                    }
                                 }
                             }
-                        }
-                        WorkspaceEdgeTarget::WorkspacePath {
-                            workspace_rel_path,
-                            via,
-                        } => {
-                            // Fast path: if the source member contains zero symlinks
-                            // AND the lexical target is owned directly by `src_idx`
-                            // (NOT a nested child member!) AND does not enter any
-                            // skipped directory, skip filesystem canonicalization.
-                            let lexical_owner = find_owning_member_by_dir_map(
-                                &member_by_dir_lookup,
-                                &workspace_rel_path,
-                                path_ci,
-                            );
-                            let intra_member = lexical_owner == Some(src_idx);
-                            let enters_skipped_sub = intra_member
-                                && strip_member_subpath(&workspace_rel_path, src_rel_dir, path_ci)
+                            WorkspaceEdgeTarget::WorkspacePath {
+                                workspace_rel_path,
+                                via,
+                            } => {
+                                // Fast path: if the source member contains zero symlinks
+                                // AND the lexical target is owned directly by `src_idx`
+                                // (NOT a nested child member!) AND does not enter any
+                                // skipped directory, skip filesystem canonicalization.
+                                let lexical_owner = find_owning_member_by_dir_map(
+                                    &member_by_dir_lookup,
+                                    &workspace_rel_path,
+                                    path_ci,
+                                );
+                                let intra_member = lexical_owner == Some(src_idx);
+                                let enters_skipped_sub = intra_member
+                                    && strip_member_subpath(
+                                        &workspace_rel_path,
+                                        src_rel_dir,
+                                        path_ci,
+                                    )
                                     .is_some_and(|sub| {
                                         is_governance_skipped_member_subpath(sub, path_ci)
                                     });
-                            let needs_canon =
-                                !intra_member || !scan.symlinks.is_empty() || enters_skipped_sub;
-                            let mut candidate_paths: Vec<String> = vec![workspace_rel_path.clone()];
-                            let mut canon_left_member = false;
-                            if needs_canon
-                                && let Some(Ok(canon_rel)) = canonicalize_workspace_rel_cached(
-                                    canonical_root,
-                                    &workspace_rel_path,
-                                    dir_canon_cache,
-                                    path_canon_cache,
-                                )
-                                && canon_rel != workspace_rel_path
-                            {
-                                if find_owning_member_by_dir_map(
-                                    &member_by_dir_lookup,
-                                    &canon_rel,
-                                    path_ci,
-                                ) != Some(src_idx)
-                                {
-                                    canon_left_member = true;
-                                }
-                                candidate_paths.push(canon_rel);
-                            }
-
-                            let edge_class = classify_boundary_edge_label(edge.kind, via, true);
-                            for cand_path in &candidate_paths {
-                                let dst_idx = find_owning_member_by_dir_map(
-                                    &member_by_dir_lookup,
-                                    cand_path,
-                                    path_ci,
-                                );
-                                let nm_pkg = extract_node_modules_package(cand_path, path_ci);
-                                if dst_idx == Some(src_idx) {
-                                    // Do not enqueue symlinked third-party `node_modules`
-                                    // paths whose canonical target left the member.
-                                    if !(nm_pkg.is_some() && canon_left_member)
-                                        && let Some(bridges) = collect_bridges.as_deref_mut()
-                                    {
-                                        bridges.push(cand_path.clone());
-                                    }
-                                    if nm_pkg.is_none() {
-                                        continue;
-                                    }
-                                }
-                                for &r_idx in &rules_by_member[src_idx] {
-                                    let rule = &compiled[r_idx];
-                                    let mut denied_labels: BTreeSet<String> = BTreeSet::new();
-                                    if let Some(d_idx) = dst_idx
-                                        && d_idx != src_idx
-                                        && (rule_denies_member[r_idx][d_idx]
-                                            || rule.matches_workspace_path(cand_path)
-                                            || strip_member_subpath(
-                                                cand_path,
-                                                &all_views[d_idx].rel_dir,
+                                let needs_canon = !intra_member
+                                    || !scan.symlinks.is_empty()
+                                    || enters_skipped_sub;
+                                let mut candidate_paths: Vec<String> =
+                                    vec![workspace_rel_path.clone()];
+                                let mut canon_left_member = false;
+                                if needs_canon {
+                                    for res in canonicalize_workspace_rel_cached(
+                                        canonical_root,
+                                        &workspace_rel_path,
+                                        dir_canon_cache,
+                                        path_canon_cache,
+                                    ) {
+                                        if let Ok(canon_rel) = res
+                                            && canon_rel != workspace_rel_path
+                                        {
+                                            if find_owning_member_by_dir_map(
+                                                &member_by_dir_lookup,
+                                                &canon_rel,
                                                 path_ci,
-                                            )
-                                            .is_some_and(|sub| {
-                                                member_subpath_denied(
-                                                    rule,
-                                                    &all_views[d_idx].rel_dir,
-                                                    &all_views[d_idx].name,
-                                                    all_views[d_idx].base_name.as_deref(),
-                                                    &all_views[d_idx].base_rel_dirs,
-                                                    sub,
-                                                )
-                                            }))
-                                    {
-                                        denied_labels.insert(format!(
-                                            "{} ({cand_path})",
-                                            all_views[d_idx].name
-                                        ));
-                                    } else if dst_idx.is_none()
-                                        && rule.matches_workspace_path(cand_path)
-                                    {
-                                        denied_labels.insert(cand_path.clone());
-                                    }
-                                    if let Some((ref pkg_name, ref pkg_subpath)) = nm_pkg {
-                                        let full_nm_sub = pkg_subpath
-                                            .as_deref()
-                                            .map(|sub| format!("{pkg_name}/{sub}"));
-                                        if let Some(list) = members_by_name.get(pkg_name.as_str()) {
-                                            for &d_idx in list {
-                                                if d_idx != src_idx {
-                                                    let sub_match =
-                                                        pkg_subpath.as_deref().is_some_and(|sub| {
-                                                            member_subpath_denied(
-                                                                rule,
-                                                                &all_views[d_idx].rel_dir,
-                                                                &all_views[d_idx].name,
-                                                                all_views[d_idx]
-                                                                    .base_name
-                                                                    .as_deref(),
-                                                                &all_views[d_idx].base_rel_dirs,
-                                                                sub,
-                                                            )
-                                                        });
-                                                    if rule_denies_member[r_idx][d_idx] || sub_match
-                                                    {
-                                                        denied_labels.insert(format!(
-                                                            "{} ({cand_path})",
-                                                            all_views[d_idx].name
-                                                        ));
-                                                    }
-                                                }
+                                            ) != Some(src_idx)
+                                            {
+                                                canon_left_member = true;
                                             }
-                                        } else {
-                                            if rule.deny_matcher.is_match(pkg_name.as_str()) {
-                                                denied_labels.insert(pkg_name.clone());
-                                            }
-                                            if let Some(ref full_sub) = full_nm_sub {
-                                                if rule.deny_matcher.is_match(full_sub.as_str()) {
-                                                    denied_labels.insert(full_sub.clone());
-                                                } else if let Some(stem) = [
-                                                    ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx",
-                                                    ".mjs", ".cjs",
-                                                ]
-                                                .iter()
-                                                .find_map(|ext| full_sub.strip_suffix(ext))
-                                                    && rule.deny_matcher.is_match(stem)
-                                                {
-                                                    denied_labels.insert(stem.to_owned());
-                                                }
+                                            if !candidate_paths.contains(&canon_rel) {
+                                                candidate_paths.push(canon_rel);
                                             }
                                         }
                                     }
-                                    for target_label in denied_labels {
-                                        violations_set.insert(BoundaryViolation {
+                                }
+
+                                let edge_class = classify_boundary_edge_label(edge.kind, via, true);
+                                for cand_path in &candidate_paths {
+                                    let dst_idx = find_owning_member_by_dir_map(
+                                        &member_by_dir_lookup,
+                                        cand_path,
+                                        path_ci,
+                                    );
+                                    let nm_pkg = extract_node_modules_package(cand_path, path_ci);
+                                    if dst_idx == Some(src_idx) {
+                                        // Directory import landing on the member's own root
+                                        // (e.g. `require('..')` from `src/index.js`): expand
+                                        // the member's own entrypoints into bridge/escape checks.
+                                        if cand_path == src_rel_dir {
+                                            let (self_targets, truncated) =
+                                                collect_self_ref_workspace_targets(
+                                                    src_rel_dir,
+                                                    None,
+                                                    scan,
+                                                );
+                                            if truncated {
+                                                record_bridge_scan_err(
+                                                    &mut violations_set,
+                                                    manifest_file.clone(),
+                                                    format!(
+                                                        "member `{src_rel_dir}` `package.json` `exports` exceeded traversal cap ({EXPORT_TARGETS_MAX_LEAVES} leaves)"
+                                                    ),
+                                                );
+                                            }
+                                            eval_self_or_local_targets(
+                                                self_targets,
+                                                &edge.specifier,
+                                                Some(edge.line),
+                                                collect_bridges,
+                                                dir_canon_cache,
+                                                path_canon_cache,
+                                                &mut violations_set,
+                                            );
+                                        } else if let Some(member_sub) =
+                                            strip_member_subpath(cand_path, src_rel_dir, path_ci)
+                                        {
+                                            let trimmed_sub = member_sub.trim_end_matches('/');
+                                            if is_governance_skipped_member_subpath(
+                                                trimmed_sub,
+                                                path_ci,
+                                            ) {
+                                                // Do not enqueue symlinked third-party `node_modules`
+                                                // paths whose canonical target left the member.
+                                                if !(nm_pkg.is_some() && canon_left_member)
+                                                    && let Some(bridges) =
+                                                        collect_bridges.as_deref_mut()
+                                                {
+                                                    bridges.push(cand_path.clone());
+                                                }
+                                            } else if !trimmed_sub.is_empty()
+                                                && (scan
+                                                    .nested_subpath_imports
+                                                    .contains_key(trimmed_sub)
+                                                    || scan
+                                                        .nested_package_errors
+                                                        .contains_key(trimmed_sub))
+                                                && inspected_regular_pkg_dirs
+                                                    .insert(trimmed_sub.to_owned())
+                                            {
+                                                // Regular directory inside `src_idx` containing a
+                                                // nested `package.json` (`require('./pkg')`):
+                                                // inspect its entrypoints (up to 8 chained hops)
+                                                // for escapes or skipped-dir bridges.
+                                                let mut dir_queue: VecDeque<String> =
+                                                    VecDeque::new();
+                                                dir_queue.push_back(trimmed_sub.to_owned());
+                                                let mut hops = 0usize;
+                                                while let Some(cur_sub) = dir_queue.pop_front() {
+                                                    if hops >= 8 {
+                                                        break;
+                                                    }
+                                                    hops += 1;
+                                                    let cur_dir_ws =
+                                                        join_workspace_rel(src_rel_dir, &cur_sub);
+                                                    if let Some(err_msg) =
+                                                        scan.nested_package_errors.get(&cur_sub)
+                                                    {
+                                                        record_bridge_scan_err(
+                                                            &mut violations_set,
+                                                            join_workspace_rel(
+                                                                &cur_dir_ws,
+                                                                "package.json",
+                                                            ),
+                                                            format!(
+                                                                "nested manifest `{}/package.json` could not be verified: {err_msg}",
+                                                                cur_dir_ws
+                                                            ),
+                                                        );
+                                                        continue;
+                                                    }
+                                                    if let Some((
+                                                        pkg_targets,
+                                                        sym_escapes,
+                                                        pkg_err,
+                                                    )) = read_nested_package_json_entrypoints(
+                                                        canonical_root,
+                                                        &src_view.path.join(&cur_sub),
+                                                        &cur_dir_ws,
+                                                        None,
+                                                    ) {
+                                                        for (src_f, raw_s, esc_ws) in sym_escapes {
+                                                            eval_ws_escape_target(
+                                                                &mut violations_set,
+                                                                &src_f,
+                                                                Some(edge.line),
+                                                                "symlink",
+                                                                &raw_s,
+                                                                &esc_ws,
+                                                            );
+                                                        }
+                                                        if let Some(msg) = pkg_err {
+                                                            record_bridge_scan_err(
+                                                                &mut violations_set,
+                                                                join_workspace_rel(
+                                                                    &cur_dir_ws,
+                                                                    "package.json",
+                                                                ),
+                                                                msg,
+                                                            );
+                                                        }
+                                                        let next_targets: Vec<String> = pkg_targets
+                                                            .into_iter()
+                                                            .map(|(_, t_ws)| t_ws)
+                                                            .collect();
+                                                        for t_ws in &next_targets {
+                                                            if let Some(next_sub) =
+                                                                strip_member_subpath(
+                                                                    t_ws,
+                                                                    src_rel_dir,
+                                                                    path_ci,
+                                                                )
+                                                            {
+                                                                let next_trimmed =
+                                                                    next_sub.trim_end_matches('/');
+                                                                if (scan
+                                                                    .nested_subpath_imports
+                                                                    .contains_key(next_trimmed)
+                                                                    || scan
+                                                                        .nested_package_errors
+                                                                        .contains_key(next_trimmed))
+                                                                    && inspected_regular_pkg_dirs
+                                                                        .insert(
+                                                                            next_trimmed.to_owned(),
+                                                                        )
+                                                                {
+                                                                    dir_queue.push_back(
+                                                                        next_trimmed.to_owned(),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        eval_self_or_local_targets(
+                                                            next_targets,
+                                                            &edge.specifier,
+                                                            Some(edge.line),
+                                                            collect_bridges,
+                                                            dir_canon_cache,
+                                                            path_canon_cache,
+                                                            &mut violations_set,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if nm_pkg.is_none() {
+                                            continue;
+                                        }
+                                    }
+                                    for &r_idx in &rules_by_member[src_idx] {
+                                        let rule = &compiled[r_idx];
+                                        let mut denied_labels: BTreeSet<String> = BTreeSet::new();
+                                        if let Some(d_idx) = dst_idx
+                                            && d_idx != src_idx
+                                            && (rule_denies_member[r_idx][d_idx]
+                                                || rule.matches_workspace_path(cand_path)
+                                                || strip_member_subpath(
+                                                    cand_path,
+                                                    &all_views[d_idx].rel_dir,
+                                                    path_ci,
+                                                )
+                                                .is_some_and(|sub| {
+                                                    member_subpath_denied(
+                                                        rule,
+                                                        &all_views[d_idx].rel_dir,
+                                                        &all_views[d_idx].name,
+                                                        &all_views[d_idx].base_names,
+                                                        &all_views[d_idx].base_rel_dirs,
+                                                        sub,
+                                                    )
+                                                }))
+                                        {
+                                            denied_labels.insert(format!(
+                                                "{} ({cand_path})",
+                                                all_views[d_idx].name
+                                            ));
+                                        } else if dst_idx.is_none()
+                                            && rule.matches_workspace_path(cand_path)
+                                        {
+                                            denied_labels.insert(cand_path.clone());
+                                        }
+                                        if let Some((ref pkg_name, ref pkg_subpath)) = nm_pkg {
+                                            let full_nm_sub = pkg_subpath
+                                                .as_deref()
+                                                .map(|sub| format!("{pkg_name}/{sub}"));
+                                            let nm_head = members_by_name.get(pkg_name.as_str());
+                                            let nm_base = if rule.policy_source != "head" {
+                                                members_by_base_name.get(pkg_name.as_str())
+                                            } else {
+                                                None
+                                            };
+                                            if nm_head.is_some() || nm_base.is_some() {
+                                                for &d_idx in nm_head
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .chain(nm_base.into_iter().flatten())
+                                                {
+                                                    if d_idx != src_idx {
+                                                        let sub_match = pkg_subpath
+                                                            .as_deref()
+                                                            .is_some_and(|sub| {
+                                                                member_subpath_denied(
+                                                                    rule,
+                                                                    &all_views[d_idx].rel_dir,
+                                                                    &all_views[d_idx].name,
+                                                                    &all_views[d_idx].base_names,
+                                                                    &all_views[d_idx].base_rel_dirs,
+                                                                    sub,
+                                                                )
+                                                            });
+                                                        if rule_denies_member[r_idx][d_idx]
+                                                            || sub_match
+                                                        {
+                                                            denied_labels.insert(format!(
+                                                                "{} ({cand_path})",
+                                                                all_views[d_idx].name
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                if rule.deny_matcher.is_match(pkg_name.as_str()) {
+                                                    denied_labels.insert(pkg_name.clone());
+                                                }
+                                                if let Some(ref full_sub) = full_nm_sub {
+                                                    if rule.deny_matcher.is_match(full_sub.as_str())
+                                                    {
+                                                        denied_labels.insert(full_sub.clone());
+                                                    } else if let Some(stem) = [
+                                                        ".ts", ".tsx", ".mts", ".cts", ".js",
+                                                        ".jsx", ".mjs", ".cjs",
+                                                    ]
+                                                    .iter()
+                                                    .find_map(|ext| full_sub.strip_suffix(ext))
+                                                        && rule.deny_matcher.is_match(stem)
+                                                    {
+                                                        denied_labels.insert(stem.to_owned());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        for target_label in denied_labels {
+                                            violations_set.insert(BoundaryViolation {
                                             severity: GovernanceSeverity::Error,
                                             policy_source: rule.policy_source,
                                             rule_from: rule.from_raw.to_owned(),
@@ -2918,15 +3899,15 @@ fn check_boundaries(
                                                 edge.line, edge.specifier, rule.from_raw, rule.deny_raw
                                             ),
                                         });
+                                        }
                                     }
                                 }
                             }
+                            WorkspaceEdgeTarget::EscapesWorkspace { .. } => {}
                         }
-                        WorkspaceEdgeTarget::EscapesWorkspace { .. } => {}
                     }
                 }
-            }
-        };
+            };
 
         for file in &scan.files {
             let ws_source_file = join_workspace_rel(src_rel_dir, &file.relative_path);
@@ -2943,12 +3924,14 @@ fn check_boundaries(
         if !skipped_dir_bridge_seeds.is_empty() {
             let bridge_output = scan_intra_member_skipped_dir_bridges(
                 canonical_root,
+                src_idx,
                 src_rel_dir,
                 src_name,
-                src_view.base_name.as_deref(),
+                &src_view.base_names,
                 &src_view.path,
                 &skipped_dir_bridge_seeds,
                 scan,
+                &member_by_dir_lookup,
                 path_ci,
                 &mut dir_canon_cache,
                 &mut path_canon_cache,
@@ -2964,77 +3947,21 @@ fn check_boundaries(
                     &mut path_canon_cache,
                 );
             }
-            for (nested_pkg_file, raw_spec, target_ws) in bridge_output.manifest_escape_targets {
-                let dst_idx =
-                    find_owning_member_by_dir_map(&member_by_dir_lookup, &target_ws, path_ci);
-                for &r_idx in &rules_by_member[src_idx] {
-                    let rule = &compiled[r_idx];
-                    let denied = match dst_idx {
-                        Some(d_idx)
-                            if d_idx != src_idx
-                                && (rule_denies_member[r_idx][d_idx]
-                                    || rule.matches_workspace_path(&target_ws)
-                                    || strip_member_subpath(
-                                        &target_ws,
-                                        &all_views[d_idx].rel_dir,
-                                        path_ci,
-                                    )
-                                    .is_some_and(|sub| {
-                                        member_subpath_denied(
-                                            rule,
-                                            &all_views[d_idx].rel_dir,
-                                            &all_views[d_idx].name,
-                                            all_views[d_idx].base_name.as_deref(),
-                                            &all_views[d_idx].base_rel_dirs,
-                                            sub,
-                                        )
-                                    })) =>
-                        {
-                            Some(format!("{} ({target_ws})", all_views[d_idx].name))
-                        }
-                        None if rule.matches_workspace_path(&target_ws) => Some(target_ws.clone()),
-                        _ => None,
-                    };
-                    if let Some(target_label) = denied {
-                        violations_set.insert(BoundaryViolation {
-                            severity: GovernanceSeverity::Error,
-                            policy_source: rule.policy_source,
-                            rule_from: rule.from_raw.to_owned(),
-                            matched_deny: rule.deny_raw.to_owned(),
-                            from_member: src_name.clone(),
-                            from_path: src_rel_dir.clone(),
-                            source_file: nested_pkg_file.clone(),
-                            line: None,
-                            edge_class: "manifest",
-                            specifier: raw_spec.clone(),
-                            target: target_label.clone(),
-                            message: format!(
-                                "`{nested_pkg_file}` declares entrypoint `{raw_spec}` -> `{target_label}`, violating boundary `from = \"{}\"` deny `\"{}\"`",
-                                rule.from_raw, rule.deny_raw
-                            ),
-                        });
-                    }
-                }
+            for (nested_pkg_file, escape_class, raw_spec, target_ws) in
+                bridge_output.manifest_escape_targets
+            {
+                eval_ws_escape_target(
+                    &mut violations_set,
+                    &nested_pkg_file,
+                    None,
+                    escape_class,
+                    &raw_spec,
+                    &target_ws,
+                );
             }
             for (bridge_rel, err_msg) in bridge_output.errors {
-                if let Some(&first_r_idx) = rules_by_member[src_idx].first() {
-                    let rule = &compiled[first_r_idx];
-                    let ws_bridge_file = join_workspace_rel(src_rel_dir, &bridge_rel);
-                    violations_set.insert(BoundaryViolation {
-                        severity: GovernanceSeverity::Error,
-                        policy_source: rule.policy_source,
-                        rule_from: rule.from_raw.to_owned(),
-                        matched_deny: rule.deny_raw.to_owned(),
-                        from_member: src_name.clone(),
-                        from_path: src_rel_dir.clone(),
-                        source_file: ws_bridge_file.clone(),
-                        line: None,
-                        edge_class: "bridge_scan_error",
-                        specifier: ws_bridge_file.clone(),
-                        target: ws_bridge_file,
-                        message: err_msg,
-                    });
-                }
+                let ws_bridge_file = join_workspace_rel(src_rel_dir, &bridge_rel);
+                record_bridge_scan_err(&mut violations_set, ws_bridge_file, err_msg);
             }
         }
     }
@@ -3070,7 +3997,7 @@ fn member_subpath_denied(
     rule: &CompiledBoundaryRule<'_>,
     rel_dir: &str,
     name: &str,
-    base_name: Option<&str>,
+    base_names: &[String],
     base_rel_dirs: &[String],
     sub: &str,
 ) -> bool {
@@ -3079,7 +4006,10 @@ fn member_subpath_denied(
         return true;
     }
     if rule.policy_source != "head" {
-        if base_name.is_some_and(|bn| rule.deny_matcher.is_match(format!("{bn}/{sub}"))) {
+        if base_names
+            .iter()
+            .any(|bn| rule.deny_matcher.is_match(format!("{bn}/{sub}")))
+        {
             return true;
         }
         if base_rel_dirs
@@ -3149,6 +4079,26 @@ fn classify_boundary_edge_label(
 
 // ─── Anti-Tampering `diff(P_base, P_head)` & Hardened Git Reader ───
 
+fn expand_brace_glob_once(raw: &str) -> Vec<String> {
+    let Some(open) = raw.find('{') else {
+        return vec![raw.to_owned()];
+    };
+    let Some(rel_close) = raw[open + 1..].find('}') else {
+        return vec![raw.to_owned()];
+    };
+    let close = open + 1 + rel_close;
+    let body = &raw[open + 1..close];
+    if body.contains('{') || !body.contains(',') {
+        return vec![raw.to_owned()];
+    }
+    let prefix = &raw[..open];
+    let suffix = &raw[close + 1..];
+    body.split(',')
+        .take(32)
+        .map(|part| format!("{prefix}{part}{suffix}"))
+        .collect()
+}
+
 fn diff_governance_policies(
     base: &EffectiveGovernancePolicy,
     head: &EffectiveGovernancePolicy,
@@ -3156,6 +4106,7 @@ fn diff_governance_policies(
     base_members: &[BaseMemberRecord],
     head_rel_dirs: &[String],
     head_names: &[String],
+    relocated_renamed: &HashMap<String, Vec<BaseMemberRecord>>,
 ) -> Result<Vec<PolicyTamperingFinding>, LpmError> {
     let mut findings: BTreeSet<PolicyTamperingFinding> = BTreeSet::new();
 
@@ -3250,7 +4201,9 @@ fn diff_governance_policies(
         }
         impl CompiledDenyMatcher<'_> {
             fn targets_member(&self, rel_dir: &str, name: &str, path_ci: bool) -> bool {
-                if self.path_matcher.is_match(rel_dir) || self.name_matcher.is_match(name) {
+                if self.name_matcher.is_match(name)
+                    || self.prefix_name_matchers.iter().any(|m| m.is_match(name))
+                {
                     return true;
                 }
                 if self
@@ -3272,10 +4225,21 @@ fn diff_governance_policies(
                 if literal_dir_subpath {
                     return true;
                 }
-                self.prefix_path_matchers
-                    .iter()
-                    .any(|m| m.is_match(rel_dir))
-                    || self.prefix_name_matchers.iter().any(|m| m.is_match(name))
+                // Walk ancestor directories of `rel_dir` (matching runtime
+                // `matches_workspace_path`) so `deny = ["apps"]` covers `apps/web`.
+                let mut cur = rel_dir;
+                loop {
+                    if self.path_matcher.is_match(cur)
+                        || self.prefix_path_matchers.iter().any(|m| m.is_match(cur))
+                    {
+                        return true;
+                    }
+                    match cur.rsplit_once('/') {
+                        Some((parent, _)) if !parent.is_empty() => cur = parent,
+                        _ => break,
+                    }
+                }
+                false
             }
         }
 
@@ -3284,16 +4248,18 @@ fn diff_governance_policies(
             .map(|d| {
                 let mut prefix_path_matchers = Vec::new();
                 let mut prefix_name_matchers = Vec::new();
-                for (pos, ch) in d.char_indices() {
-                    if ch == '/' && pos > 0 {
-                        let prefix = &d[..pos];
-                        // Skip bare scope prefixes like `@acme` (which alone isn't a package).
-                        if !(prefix.starts_with('@') && !prefix.contains('/')) {
-                            if let Ok(pm) = compile_glob_matcher(prefix, path_ci) {
-                                prefix_path_matchers.push(pm);
-                            }
-                            if let Ok(nm) = compile_glob_matcher(prefix, false) {
-                                prefix_name_matchers.push(nm);
+                for expanded in expand_brace_glob_once(d) {
+                    for (pos, ch) in expanded.char_indices() {
+                        if ch == '/' && pos > 0 {
+                            let prefix = &expanded[..pos];
+                            // Skip bare scope prefixes like `@acme` (which alone isn't a package).
+                            if !(prefix.starts_with('@') && !prefix.contains('/')) {
+                                if let Ok(pm) = compile_glob_matcher(prefix, path_ci) {
+                                    prefix_path_matchers.push(pm);
+                                }
+                                if let Ok(nm) = compile_glob_matcher(prefix, false) {
+                                    prefix_name_matchers.push(nm);
+                                }
                             }
                         }
                     }
@@ -3307,6 +4273,16 @@ fn diff_governance_policies(
                 })
             })
             .collect::<Result<Vec<_>, LpmError>>()?;
+
+        let mut relocated_dirs_by_base: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (new_dir, list) in relocated_renamed {
+            for bm in list {
+                relocated_dirs_by_base
+                    .entry(bm.rel_dir.as_str())
+                    .or_default()
+                    .push(new_dir.as_str());
+            }
+        }
 
         for bm in base_members {
             let matched_from_rules: Vec<&(&str, GlobMatcher, GlobMatcher)> = from_matchers
@@ -3322,34 +4298,37 @@ fn diff_governance_policies(
             }
             let check_relocated =
                 |new_dirs: &[&str], findings: &mut BTreeSet<PolicyTamperingFinding>| {
-                    let uncovered = new_dirs.iter().find(|&&new_dir| {
+                    let uncovered = new_dirs.iter().find_map(|&new_dir| {
                         if new_dir == bm.rel_dir {
-                            return false;
+                            return None;
                         }
+                        let new_name = head_by_dir.get(new_dir).copied().unwrap_or(&bm.name);
                         let from_ok = matched_from_rules
                             .iter()
-                            .all(|(_, fpm, fnm)| fpm.is_match(new_dir) || fnm.is_match(&bm.name));
+                            .all(|(_, fpm, fnm)| fpm.is_match(new_dir) || fnm.is_match(new_name));
                         let deny_ok = matched_deny_rules
                             .iter()
-                            .all(|dm| dm.targets_member(new_dir, &bm.name, path_ci));
-                        !from_ok || !deny_ok
+                            .all(|dm| dm.targets_member(new_dir, new_name, path_ci));
+                        (!from_ok || !deny_ok).then_some((new_dir, new_name))
                     });
-                    if let Some(&new_dir) = uncovered {
+                    if let Some((new_dir, new_name)) = uncovered {
                         findings.insert(PolicyTamperingFinding {
-                        code: "governed_member_removed_or_renamed",
-                        rule: "workspace.boundaries",
-                        detail: format!(
-                            "governed workspace member `{}` moved from `{}` to `{new_dir}`, leaving base boundary rules uncovered",
-                            bm.name, bm.rel_dir
-                        ),
-                        base_value: format!("{} ({})", bm.name, bm.rel_dir),
-                        head_value: format!("{} ({new_dir})", bm.name),
-                    });
+                            code: "governed_member_removed_or_renamed",
+                            rule: "workspace.boundaries",
+                            detail: format!(
+                                "governed workspace member `{}` moved from `{}` to `{new_dir}` (`{new_name}`), leaving base boundary rules uncovered",
+                                bm.name, bm.rel_dir
+                            ),
+                            base_value: format!("{} ({})", bm.name, bm.rel_dir),
+                            head_value: format!("{new_name} ({new_dir})"),
+                        });
                     }
                 };
             match head_by_dir.get(bm.rel_dir.as_str()) {
                 None => {
                     if let Some(new_dirs) = head_dirs_by_name.get(bm.name.as_str()) {
+                        check_relocated(new_dirs, &mut findings);
+                    } else if let Some(new_dirs) = relocated_dirs_by_base.get(bm.rel_dir.as_str()) {
                         check_relocated(new_dirs, &mut findings);
                     } else {
                         // Distinguish workspace eviction (`!packages/core` or symlink swap
@@ -3566,6 +4545,258 @@ fn path_has_non_artifact_contents(path: &Path) -> bool {
     false
 }
 
+/// Detect base members that were simultaneously moved (`git mv`) AND renamed
+/// to a new package name (so neither `rel_dir` nor `name` lookup finds them at
+/// head). Only runs when at least one base member disappeared from disk AND at
+/// least one new head member appeared; uses both in-process git blob hashes
+/// (works for uncommitted/copied files) and `git diff -M` rename detection
+/// (works for moved+edited files).
+fn detect_moved_and_renamed_members(
+    git_toplevel: &Path,
+    base_commit: &str,
+    ws_git_prefix: &str,
+    canonical_root: &Path,
+    base_members: &[BaseMemberRecord],
+    head_rel_dirs: &[String],
+    head_names: &[String],
+) -> HashMap<String, Vec<BaseMemberRecord>> {
+    let head_dir_set: HashSet<&str> = head_rel_dirs.iter().map(String::as_str).collect();
+    let head_name_set: HashSet<&str> = head_names.iter().map(String::as_str).collect();
+    let base_dir_set: HashSet<&str> = base_members.iter().map(|b| b.rel_dir.as_str()).collect();
+
+    let vanished: Vec<&BaseMemberRecord> = base_members
+        .iter()
+        .filter(|bm| {
+            bm.rel_dir != "."
+                && !head_dir_set.contains(bm.rel_dir.as_str())
+                && !head_name_set.contains(bm.name.as_str())
+                && !path_has_non_artifact_contents(&canonical_root.join(&bm.rel_dir))
+        })
+        .collect();
+    let new_head_dirs: Vec<&str> = head_rel_dirs
+        .iter()
+        .map(String::as_str)
+        .filter(|d| *d != "." && !base_dir_set.contains(*d))
+        .collect();
+    if vanished.is_empty() || new_head_dirs.is_empty() {
+        return HashMap::new();
+    }
+
+    let to_git_rel = |ws_rel: &str| -> String {
+        if ws_git_prefix.is_empty() {
+            ws_rel.to_owned()
+        } else {
+            format!("{ws_git_prefix}/{ws_rel}")
+        }
+    };
+    let strip_git_prefix = |git_path: &str| -> Option<String> {
+        if ws_git_prefix.is_empty() {
+            Some(git_path.to_owned())
+        } else {
+            git_path
+                .strip_prefix(ws_git_prefix)
+                .and_then(|r| r.strip_prefix('/'))
+                .map(str::to_owned)
+        }
+    };
+
+    let mut matched: HashMap<String, Vec<BaseMemberRecord>> = HashMap::new();
+    let mut record_match = |new_dir: &str, bm: &BaseMemberRecord| {
+        let entry = matched.entry(new_dir.to_owned()).or_default();
+        if !entry.iter().any(|existing| existing.rel_dir == bm.rel_dir) {
+            entry.push(bm.clone());
+        }
+    };
+
+    // 1. Base blob OID matching against new head member files on disk.
+    const EMPTY_SHA1_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    const EMPTY_SHA256_BLOB: &str =
+        "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813";
+    let use_sha256 = base_commit.len() == 64;
+    let git_paths: Vec<String> = vanished.iter().map(|bm| to_git_rel(&bm.rel_dir)).collect();
+    let mut ls_args: Vec<&str> = Vec::with_capacity(5 + git_paths.len());
+    ls_args.extend_from_slice(&["ls-tree", "-r", "-z", base_commit, "--"]);
+    for gp in &git_paths {
+        ls_args.push(gp.as_str());
+    }
+    let mut blob_to_vanished: HashMap<String, Vec<usize>> = HashMap::new();
+    if let Ok(out) = run_hardened_git_no_replace(git_toplevel, &ls_args)
+        && out.status.success()
+    {
+        for rec in out.stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let header = std::str::from_utf8(&rec[..tab_pos]).unwrap_or("");
+            let path_str = std::str::from_utf8(&rec[tab_pos + 1..]).unwrap_or("");
+            let mut hdr_parts = header.split_whitespace();
+            let _mode = hdr_parts.next();
+            let kind = hdr_parts.next().unwrap_or("");
+            let oid = hdr_parts.next().unwrap_or("");
+            if kind != "blob"
+                || oid.is_empty()
+                || oid == EMPTY_SHA1_BLOB
+                || oid == EMPTY_SHA256_BLOB
+            {
+                continue;
+            }
+            let Some(ws_path) = strip_git_prefix(path_str) else {
+                continue;
+            };
+            let file_name = ws_path.rsplit('/').next().unwrap_or("");
+            if file_name.eq_ignore_ascii_case("package.json")
+                || file_name.eq_ignore_ascii_case("lpm.lock")
+            {
+                continue;
+            }
+            for (v_idx, bm) in vanished.iter().enumerate() {
+                if ws_path
+                    .strip_prefix(bm.rel_dir.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+                {
+                    let list = blob_to_vanished.entry(oid.to_owned()).or_default();
+                    if !list.contains(&v_idx) {
+                        list.push(v_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    if !blob_to_vanished.is_empty() {
+        const MAX_FILES_PER_NEW_MEMBER: usize = 256;
+        const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+        const MAX_TOTAL_BYTES_PER_MEMBER: u64 = 16 * 1024 * 1024;
+        for &new_dir in &new_head_dirs {
+            let Some(safe_dir) = verified_no_symlink_subdir(canonical_root, new_dir) else {
+                continue;
+            };
+            let mut stack: Vec<PathBuf> = vec![safe_dir];
+            let mut files_hashed = 0usize;
+            let mut bytes_hashed = 0u64;
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    if files_hashed >= MAX_FILES_PER_NEW_MEMBER
+                        || bytes_hashed >= MAX_TOTAL_BYTES_PER_MEMBER
+                    {
+                        break;
+                    }
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if matches!(
+                        name_str.as_ref(),
+                        "node_modules" | ".git" | ".lpm" | "dist" | "build" | "coverage" | ".turbo"
+                    ) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let Ok(meta) = path.symlink_metadata() else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    if meta.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    if !meta.is_file()
+                        || meta.len() == 0
+                        || meta.len() > MAX_FILE_BYTES
+                        || name_str.eq_ignore_ascii_case("package.json")
+                        || name_str.eq_ignore_ascii_case("lpm.lock")
+                    {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    files_hashed += 1;
+                    bytes_hashed = bytes_hashed.saturating_add(bytes.len() as u64);
+                    let header = format!("blob {}\0", bytes.len());
+                    let oid = if use_sha256 {
+                        let mut h = Sha256::new();
+                        h.update(header.as_bytes());
+                        h.update(&bytes);
+                        hex::encode(h.finalize())
+                    } else {
+                        let mut h = Sha1::new();
+                        h.update(header.as_bytes());
+                        h.update(&bytes);
+                        hex::encode(h.finalize())
+                    };
+                    if let Some(v_indices) = blob_to_vanished.get(&oid) {
+                        for &v_idx in v_indices {
+                            record_match(new_dir, vanished[v_idx]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Git rename detection (`git diff -M --diff-filter=R`) catches moved
+    //    files that were also edited before commit or in the working tree.
+    if let Ok(out) = run_hardened_git_no_replace(
+        git_toplevel,
+        &[
+            "diff",
+            "--find-renames",
+            "-M",
+            "--name-status",
+            "--diff-filter=R",
+            "-z",
+            base_commit,
+            "--",
+        ],
+    ) && out.status.success()
+    {
+        let mut fields = out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+        while let Some(status_bytes) = fields.next() {
+            let status = std::str::from_utf8(status_bytes).unwrap_or("");
+            if !status.starts_with('R') {
+                continue;
+            }
+            let (Some(old_b), Some(new_b)) = (fields.next(), fields.next()) else {
+                break;
+            };
+            let (Ok(old_git), Ok(new_git)) =
+                (std::str::from_utf8(old_b), std::str::from_utf8(new_b))
+            else {
+                continue;
+            };
+            let (Some(old_ws), Some(new_ws)) =
+                (strip_git_prefix(old_git), strip_git_prefix(new_git))
+            else {
+                continue;
+            };
+            for bm in &vanished {
+                if old_ws
+                    .strip_prefix(bm.rel_dir.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+                {
+                    for &new_dir in &new_head_dirs {
+                        if new_ws
+                            .strip_prefix(new_dir)
+                            .is_some_and(|r| r.starts_with('/'))
+                        {
+                            record_match(new_dir, bm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    matched
+}
+
 fn validate_git_ref_for_against(ref_spec: &str) -> Result<(), LpmError> {
     if ref_spec.is_empty() || ref_spec.len() > 256 {
         return Err(LpmError::Workspace(format!(
@@ -3662,6 +4893,13 @@ fn load_baseline_snapshot(
             stderr.trim()
         )));
     }
+    let commit_stderr = String::from_utf8_lossy(&commit_out.stderr);
+    if commit_stderr.contains("is ambiguous") {
+        return Err(LpmError::Workspace(format!(
+            "`--against {base_ref}` is ambiguous across multiple git refs: {}",
+            commit_stderr.trim()
+        )));
+    }
     let base_commit = String::from_utf8_lossy(&commit_out.stdout)
         .trim()
         .to_string();
@@ -3670,38 +4908,103 @@ fn load_baseline_snapshot(
             "cannot resolve `--against {base_ref}` to a valid git commit OID"
         )));
     }
-    // If the caller supplied a hex commit OID or prefix, guard against a
-    // malicious ref in ANY of git's 6 ref namespaces (`.git/<x>`, `refs/<x>`,
-    // `refs/tags/<x>`, `refs/heads/<x>`, `refs/remotes/<x>`, `refs/remotes/<x>/HEAD`)
-    // shadowing a real object OID, while still allowing annotated-tag object OIDs
-    // (where `--symbolic-full-name` is empty) and hex-looking tags when no matching
-    // object OID exists.
-    if (4..=64).contains(&base_ref.len())
-        && base_ref.bytes().all(|b| b.is_ascii_hexdigit())
-        && !base_commit
-            .to_ascii_lowercase()
-            .starts_with(&base_ref.to_ascii_lowercase())
-    {
-        let resolved_as_ref = run_hardened_git_no_replace(
-            &canonical_top,
-            &["rev-parse", "--symbolic-full-name", "--verify", base_ref],
-        )
-        .map_or(true, |out| {
-            out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
-        });
-        if resolved_as_ref {
-            let is_full_oid = base_ref.len() == 40 || base_ref.len() == 64;
-            let shadows_real_oid = if is_full_oid {
-                true
+
+    // Guard against ambiguous or shadowed refs across ALL 6 git ref lookup
+    // namespaces (`.git/<x>`, `refs/<x>`, `refs/tags/<x>`, `refs/heads/<x>`,
+    // `refs/remotes/<x>`, `refs/remotes/<x>/HEAD`). Rejects both:
+    // - `git tag origin/main HEAD` / `git branch origin/main HEAD` shadowing
+    //   `refs/remotes/origin/main`
+    // - branch + tag sharing a hex prefix (where `--symbolic-full-name` exits 0
+    //   with empty stdout) or a hex-named ref shadowing an existing object OID
+    //   even when the resolved commit happens to share that prefix.
+    let ref_stem = base_ref
+        .split(['^', '~'])
+        .next()
+        .unwrap_or(base_ref)
+        .split("@{")
+        .next()
+        .unwrap_or(base_ref);
+    if !ref_stem.is_empty() && !ref_stem.starts_with("refs/") {
+        let candidate_full_refs = [
+            format!("refs/heads/{ref_stem}"),
+            format!("refs/tags/{ref_stem}"),
+            format!("refs/remotes/{ref_stem}"),
+            format!("refs/{ref_stem}"),
+            format!("refs/remotes/{ref_stem}/HEAD"),
+        ];
+        let mut for_each_args = vec!["for-each-ref", "--format=%(refname)", "--"];
+        for cand in &candidate_full_refs {
+            for_each_args.push(cand.as_str());
+        }
+        let mut matched_refs: BTreeSet<String> = BTreeSet::new();
+        if let Ok(out) = run_hardened_git_no_replace(&canonical_top, &for_each_args)
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let trimmed = line.trim();
+                if candidate_full_refs.iter().any(|c| c == trimmed) {
+                    matched_refs.insert(trimmed.to_owned());
+                }
+            }
+        }
+        // Check root pseudoref inside `.git/<ref_stem>` (e.g. `HEAD` or a crafted
+        // `.git/<hex>` file).
+        if !ref_stem.contains("..")
+            && let Ok(gd_out) =
+                run_hardened_git_no_replace(&canonical_top, &["rev-parse", "--git-dir"])
+            && gd_out.status.success()
+        {
+            let gd_raw = String::from_utf8_lossy(&gd_out.stdout).trim().to_owned();
+            let git_dir = if Path::new(&gd_raw).is_absolute() {
+                PathBuf::from(gd_raw)
             } else {
-                let disambig_arg = format!("--disambiguate={base_ref}");
-                run_hardened_git_no_replace(&canonical_top, &["rev-parse", &disambig_arg])
-                    .map_or(true, |out| out.status.success() && !out.stdout.is_empty())
+                canonical_top.join(gd_raw)
             };
-            if shadows_real_oid {
-                return Err(LpmError::Workspace(format!(
-                    "`--against {base_ref}` resolved to commit {base_commit} instead of a commit matching `{base_ref}` (ambiguous ref/branch name)"
-                )));
+            if git_dir.join(ref_stem).is_file() {
+                matched_refs.insert(format!(".git/{ref_stem}"));
+            }
+        }
+        if matched_refs.len() > 1 {
+            let list: Vec<&str> = matched_refs.iter().map(String::as_str).collect();
+            return Err(LpmError::Workspace(format!(
+                "`--against {base_ref}` is ambiguous across multiple git refs ({}); pass an unambiguous full ref or commit OID",
+                list.join(", ")
+            )));
+        }
+        let is_hex_stem =
+            (4..=64).contains(&ref_stem.len()) && ref_stem.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_hex_stem {
+            if !matched_refs.is_empty() {
+                let is_full_oid = ref_stem.len() == 40 || ref_stem.len() == 64;
+                let shadows_real_oid = if is_full_oid {
+                    true
+                } else {
+                    let disambig_arg = format!("--disambiguate={ref_stem}");
+                    run_hardened_git_no_replace(&canonical_top, &["rev-parse", &disambig_arg])
+                        .map_or(true, |out| out.status.success() && !out.stdout.is_empty())
+                };
+                if shadows_real_oid {
+                    return Err(LpmError::Workspace(format!(
+                        "`--against {base_ref}` is shadowed by git ref `{}` while matching an object OID",
+                        matched_refs.iter().next().map_or("", String::as_str)
+                    )));
+                }
+            } else if ref_stem == base_ref
+                && !base_commit
+                    .to_ascii_lowercase()
+                    .starts_with(&ref_stem.to_ascii_lowercase())
+            {
+                let is_annotated_tag_oid =
+                    run_hardened_git_no_replace(&canonical_top, &["cat-file", "-t", ref_stem])
+                        .is_ok_and(|out| {
+                            out.status.success()
+                                && String::from_utf8_lossy(&out.stdout).trim() == "tag"
+                        });
+                if !is_annotated_tag_oid {
+                    return Err(LpmError::Workspace(format!(
+                        "`--against {base_ref}` resolved to commit {base_commit} instead of a commit matching `{base_ref}`"
+                    )));
+                }
             }
         }
     }
@@ -3758,6 +5061,8 @@ fn load_baseline_snapshot(
         },
         config,
         lpm_toml_git_rel,
+        git_toplevel: canonical_top,
+        ws_git_prefix: ws_git_prefix_posix,
         base_members,
     })
 }
@@ -5822,9 +7127,406 @@ deny = ["apps/*", "packages/*/internal/**"]
         git(&["commit", "-m", "head"]);
         git(&["update-ref", &format!("refs/{short_base}"), "HEAD"]);
         let err = evaluate_workspace_check(&ws, Some(&short_base)).unwrap_err();
+        let err_str = err.to_string();
         assert!(
-            err.to_string().contains("ambiguous ref/branch name"),
+            err_str.contains("ambiguous") || err_str.contains("shadowed"),
             "refs/<hex> shadow must be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn boundaries_catch_decoy_symlinks_nested_manifests_in_member_links_self_escapes_and_nested_imports()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/core/src/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("packages/core/src/pkg2")).unwrap();
+        std::fs::create_dir_all(root.join("packages/core/src/sub")).unwrap();
+        std::fs::create_dir_all(root.join("packages/core/dist/extless")).unwrap();
+        std::fs::create_dir_all(root.join("packages/core/dist/dirmain/lib")).unwrap();
+        std::fs::create_dir_all(root.join("packages/core/dist/badpkg")).unwrap();
+        std::fs::create_dir_all(root.join("packages/core/build/leak")).unwrap();
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"r5-ws","private":true,"workspaces":["packages/*","apps/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("lpm.toml"),
+            r#"
+[[workspace.boundaries]]
+from = "packages/core"
+deny = ["apps/*"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/web/package.json"),
+            r#"{"name":"@acme/web","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/web/src/secret.js"),
+            "module.exports = { secret: 1 };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/package.json"),
+            r#"{
+                "name": "@acme/core",
+                "version": "1.0.0",
+                "main": "../../apps/web/src/secret.js",
+                "dependencies": {
+                    "leak": "link:./build/leak"
+                },
+                "exports": {
+                    "./sym": "./dist/sym.js"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // 1. Regular-directory nested package.json escaping directly and via dist bridge.
+        std::fs::write(
+            root.join("packages/core/src/pkg/package.json"),
+            r#"{"main":"../../../../apps/web/src/secret.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/src/pkg2/package.json"),
+            r#"{"main":"../../dist/from_regular.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/dist/from_regular.js"),
+            "require('@acme/web');\n",
+        )
+        .unwrap();
+
+        // 2. Skipped-dir nested package.json with extensionless main & directory main & malformed JSON.
+        std::fs::write(
+            root.join("packages/core/dist/extless/package.json"),
+            r#"{"main":"./entry"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/dist/extless/entry.js"),
+            "require('@acme/web');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/dist/dirmain/package.json"),
+            r#"{"main":"./lib"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/dist/dirmain/lib/index.js"),
+            "require('@acme/web');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/dist/badpkg/package.json"),
+            "{not valid json",
+        )
+        .unwrap();
+
+        // 3. In-member local link: dependency into build/leak.
+        std::fs::write(
+            root.join("packages/core/build/leak/index.js"),
+            "require('@acme/web');\n",
+        )
+        .unwrap();
+
+        // 4. Nested package.json#imports inside regular subdir.
+        std::fs::write(
+            root.join("packages/core/src/sub/package.json"),
+            r##"{"imports":{"#secret":"@acme/web/src/secret.js"}}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/src/sub/a.js"),
+            "require('#secret');\n",
+        )
+        .unwrap();
+
+        // 5. Decoy regular .ts file beside symlinked .js file + symlinked self-ref export.
+        std::fs::write(
+            root.join("packages/core/dist/decoy.ts"),
+            "export const safe = 1;\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                "../../../apps/web/src/secret.js",
+                root.join("packages/core/dist/decoy.js"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "../../../apps/web/src/secret.js",
+                root.join("packages/core/dist/sym.js"),
+            )
+            .unwrap();
+        }
+
+        std::fs::write(
+            root.join("packages/core/src/index.js"),
+            r#"
+require('./pkg');
+require('./pkg2');
+require('../dist/extless');
+require('../dist/dirmain');
+require('../dist/badpkg');
+require('../dist/decoy');
+require('leak');
+require('@acme/core/sym');
+"#,
+        )
+        .unwrap();
+
+        let ws = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+        let report = evaluate_workspace_check(&ws, None).unwrap();
+        assert!(!report.success);
+
+        let has_source = |src: &str| {
+            report
+                .boundary_violations
+                .iter()
+                .any(|v| v.source_file == src)
+        };
+        for expected in [
+            "packages/core/package.json",
+            "packages/core/dist/from_regular.js",
+            "packages/core/dist/extless/entry.js",
+            "packages/core/dist/dirmain/lib/index.js",
+            "packages/core/dist/badpkg/package.json",
+            "packages/core/build/leak/index.js",
+            "packages/core/src/sub/a.js",
+        ] {
+            assert!(
+                has_source(expected),
+                "missing expected violation from {expected}; got: {report:#?}"
+            );
+        }
+        assert!(
+            report
+                .boundary_violations
+                .iter()
+                .any(|v| v.source_file == "packages/core/src/index.js"
+                    && v.specifier == "./pkg"
+                    && v.target.contains("apps/web")),
+            "regular-dir nested package.json escape must be caught: {report:#?}"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                report
+                    .boundary_violations
+                    .iter()
+                    .any(|v| v.specifier == "../dist/decoy" && v.target.contains("apps/web")),
+                "decoy regular .ts must not hide symlinked .js: {report:#?}"
+            );
+            assert!(
+                report
+                    .boundary_violations
+                    .iter()
+                    .any(|v| v.specifier == "@acme/core/sym" && v.target.contains("apps/web")),
+                "symlinked self-ref export must be caught: {report:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn against_rejects_ambiguous_refs_catches_move_rename_and_ancestor_deny_and_isolates_head_rules()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/core/src")).unwrap();
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::create_dir_all(root.join("apps/admin/src")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"r5-git-ws","private":true,"workspaces":["packages/*","libs/*","apps/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("lpm.toml"),
+            r#"
+[[workspace.boundaries]]
+from = "apps/*"
+deny = ["packages/core"]
+
+[[workspace.boundaries]]
+from = "packages/*"
+deny = ["apps"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/package.json"),
+            r#"{"name":"@acme/core","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/src/logic.ts"),
+            "export const uniqueEnginePayload = 'engine-v1-blob-content';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/web/package.json"),
+            r#"{"name":"@acme/web","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("apps/web/src/index.ts"), "export const w = 1;\n").unwrap();
+        std::fs::write(
+            root.join("apps/admin/package.json"),
+            r#"{"name":"@acme/admin","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/admin/src/index.ts"),
+            "export const a = 1;\n",
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+        let short_base = base_sha[..7].to_string();
+        git(&["update-ref", "refs/remotes/origin/main", &base_sha]);
+
+        // 1. Move AND rename `packages/core` -> `libs/engine` (`@acme/engine`),
+        //    and relocate `apps/admin` -> `libs/admin` (covered by ancestor `deny = ["apps"]`).
+        std::fs::create_dir_all(root.join("libs")).unwrap();
+        std::fs::rename(root.join("packages/core"), root.join("libs/engine")).unwrap();
+        std::fs::write(
+            root.join("libs/engine/package.json"),
+            r#"{"name":"@acme/engine","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/web/src/index.ts"),
+            "import '@acme/engine';\n",
+        )
+        .unwrap();
+        std::fs::rename(root.join("apps/admin"), root.join("libs/admin")).unwrap();
+
+        let ws = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+        let report = evaluate_workspace_check(&ws, Some(&base_sha)).unwrap();
+        assert!(!report.success);
+        assert!(
+            report
+                .policy_tampering
+                .iter()
+                .any(|t| t.base_value.contains("packages/core")
+                    && t.head_value.contains("libs/engine")),
+            "move+rename of governed member must trigger tampering: {report:#?}"
+        );
+        assert!(
+            report
+                .policy_tampering
+                .iter()
+                .any(|t| t.base_value.contains("apps/admin") && t.head_value.contains("libs/admin")),
+            "ancestor deny `apps` must catch relocation of `apps/admin`: {report:#?}"
+        );
+        assert!(
+            report
+                .boundary_violations
+                .iter()
+                .any(|v| v.from_path == "apps/web" && v.target.contains("libs/engine")),
+            "base boundary rule must still fire on moved+renamed member: {report:#?}"
+        );
+
+        // 2. Commit head, then test ambiguous `origin/main` (tag shadowing remote)
+        //    AND ambiguous branch+tag sharing `<short_base>`.
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "head"]);
+        git(&["tag", "origin/main", "HEAD"]);
+        let err_origin = evaluate_workspace_check(&ws, Some("origin/main")).unwrap_err();
+        assert!(
+            err_origin.to_string().contains("ambiguous"),
+            "tag shadowing origin/main must be rejected: {err_origin}"
+        );
+        git(&["branch", &short_base, "HEAD"]);
+        git(&["tag", &short_base, "HEAD"]);
+        let err_hex = evaluate_workspace_check(&ws, Some(&short_base)).unwrap_err();
+        assert!(
+            err_hex.to_string().contains("ambiguous"),
+            "branch+tag sharing hex prefix must be rejected: {err_hex}"
+        );
+
+        // 3. Head-only rule isolation: moving `packages/core` with a stub at the
+        //    old path must NOT cause a newly added head-only rule denying the stub
+        //    to false-positive on importing the relocated member.
+        std::fs::create_dir_all(root.join("packages/core/src")).unwrap();
+        std::fs::write(
+            root.join("packages/core/package.json"),
+            r#"{"name":"@acme/stub","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/src/index.ts"),
+            "export const s = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("libs/engine/package.json"),
+            r#"{"name":"@acme/core","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("apps/web/src/index.ts"), "import '@acme/core';\n").unwrap();
+        std::fs::write(
+            root.join("lpm.toml"),
+            r#"
+[[workspace.boundaries]]
+from = "apps/*"
+deny = ["packages/core"]
+
+[[workspace.boundaries]]
+from = "packages/*"
+deny = ["apps"]
+
+[[workspace.boundaries]]
+from = "apps/*"
+deny = ["@acme/stub"]
+"#,
+        )
+        .unwrap();
+        let ws2 = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+        let report2 = evaluate_workspace_check(&ws2, Some(&base_sha)).unwrap();
+        assert!(
+            !report2
+                .boundary_violations
+                .iter()
+                .any(|v| v.policy_source == "head" && v.matched_deny == "@acme/stub"),
+            "head-only rule denying stub must not match relocated @acme/core: {report2:#?}"
         );
     }
 }
