@@ -3744,20 +3744,34 @@ pub struct RootOverrideSnapshots {
 pub fn compute_root_override_snapshots(
     workspace: &lpm_workspace::Workspace,
 ) -> Result<RootOverrideSnapshots, LpmError> {
+    compute_importer_override_snapshots(workspace, &workspace.root_package)
+}
+
+/// Compute the effective merged override maps (`root` + `package`) for a
+/// specific workspace importer using the installer's exact reference expansion
+/// and unsupported-value filtering.
+pub fn compute_importer_override_snapshots(
+    workspace: &lpm_workspace::Workspace,
+    package: &lpm_workspace::PackageJson,
+) -> Result<RootOverrideSnapshots, LpmError> {
     let root = &workspace.root_package;
     let catalogs = &root.catalogs;
     let empty_map = HashMap::new();
-    let root_lpm_overrides = root.lpm.as_ref().map_or(&empty_map, |lpm| &lpm.overrides);
+    let pkg_lpm_overrides = package
+        .lpm
+        .as_ref()
+        .map_or(&empty_map, |lpm| &lpm.overrides);
+    let root_lpm_overrides = root.lpm.as_ref().map(|lpm| &lpm.overrides);
     let (lpm_overrides_map, _) = resolve_effective_override_map(
+        pkg_lpm_overrides,
         root_lpm_overrides,
-        Some(root_lpm_overrides),
         root,
         catalogs,
         Some(workspace),
         false,
     )?;
     let (overrides_map, _) = resolve_effective_override_map(
-        &root.overrides,
+        &package.overrides,
         Some(&root.overrides),
         root,
         catalogs,
@@ -3765,16 +3779,17 @@ pub fn compute_root_override_snapshots(
         false,
     )?;
     let (resolutions_map, _) = resolve_effective_override_map(
-        &root.resolutions,
+        &package.resolutions,
         Some(&root.resolutions),
         root,
         catalogs,
         Some(workspace),
         false,
     )?;
+    let pkg_pnpm = package.pnpm_overrides_map();
     let root_pnpm = root.pnpm_overrides_map();
     let (pnpm_overrides_map, _) = resolve_effective_override_map(
-        root_pnpm,
+        pkg_pnpm,
         Some(root_pnpm),
         root,
         catalogs,

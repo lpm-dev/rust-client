@@ -41,7 +41,8 @@ pub use linking::security_policy_with_workspace_denials;
 mod locked_integrity;
 mod lockfile;
 pub use lockfile::{
-    RootOverrideSnapshots, compile_package_extensions, compute_root_override_snapshots,
+    RootOverrideSnapshots, compile_package_extensions, compute_importer_override_snapshots,
+    compute_root_override_snapshots,
 };
 mod lockfile_libc;
 mod manifest;
