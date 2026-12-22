@@ -14,6 +14,7 @@ use crate::lpm_json;
 use lpm_common::{BoundedReadError, CONFIG_FILE_SIZE_CAP_BYTES, LpmError, read_text_file_capped};
 use lpm_env::{EnvName, is_denied_env_var};
 pub use lpm_vault::PersonalOverrides;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -319,6 +320,9 @@ pub struct ProjectEnvLayers {
     /// `None` means open all bindings for the environment; `Some(vec![])`
     /// means `vaultEnv` excluded every brokered key for this task.
     broker_binding_ids: Option<Vec<String>>,
+    /// Whether nothing chose an environment, so that a tool reading `.env`
+    /// files itself still picks its own mode.
+    environment_unchosen: bool,
 }
 
 /// Cached classification `(hidden_keys, pattern_set)` reused across
@@ -342,6 +346,7 @@ impl Default for ProjectEnvLayers {
             has_brokered_credentials: false,
             requested_environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
             raw_vault_read: None,
+            environment_unchosen: false,
             cached_classification: None,
             stripped_vault_keys: Vec::new(),
             vault_env_allowlist: None,
@@ -414,6 +419,10 @@ pub struct ChildEnv {
     taint_patterns: Option<Arc<lpm_common::secret_mask::PatternSet>>,
     /// Sorted key names loaded from LPM Vault for this child environment.
     vault_keys: Vec<String>,
+    /// See [`ProjectEnvLayers::environment_unchosen`].
+    environment_unchosen: bool,
+    /// The names a service's static values and LPM's runtime values set.
+    set_for_child: BTreeSet<String>,
 }
 
 impl Default for ChildEnv {
@@ -435,6 +444,8 @@ impl Default for ChildEnv {
             hidden_keys: None,
             taint_patterns: None,
             vault_keys: Vec::new(),
+            environment_unchosen: false,
+            set_for_child: BTreeSet::new(),
         }
     }
 }
@@ -485,6 +496,50 @@ impl ChildEnv {
 
     pub fn into_vars(self) -> HashMap<String, String> {
         self.vars
+    }
+
+    /// The variables for `command`, run in `cwd`. When nothing chose an
+    /// environment and the command starts a tool that loads `.env` files
+    /// itself, the names it would read another value for are left out, since
+    /// it never replaces a variable it is given. Stored values, personal
+    /// overrides, a service's own values and LPM's stay.
+    pub(crate) fn vars_for(
+        &self,
+        project_dir: &Path,
+        cwd: &Path,
+        command: &str,
+    ) -> Cow<'_, HashMap<String, String>> {
+        if !self.environment_unchosen {
+            return Cow::Borrowed(&self.vars);
+        }
+        let vault_keys = build_vault_key_set(&self.vault_keys);
+        let candidates: HashMap<&str, &str> = self
+            .vars
+            .iter()
+            .filter(|(key, _)| {
+                !env_key_in_set(&self.set_for_child, key)
+                    && !key_in_vault_key_set(key, &vault_keys)
+                    && self.origins.decides(key).is_none()
+            })
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        if candidates.is_empty() {
+            return Cow::Borrowed(&self.vars);
+        }
+        let left =
+            crate::env_file_tools::names_left_to_tools(&candidates, project_dir, cwd, command);
+        if left.is_empty() {
+            return Cow::Borrowed(&self.vars);
+        }
+        tracing::debug!(
+            "leaving {} to the tool that reads .env files itself",
+            left.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+        let mut vars = self.vars.clone();
+        for key in &left {
+            remove_project_env(&mut vars, key);
+        }
+        Cow::Owned(vars)
     }
 
     /// Vault/override keys excluded by `tasks.<name>.vaultEnv` so child
@@ -628,6 +683,9 @@ impl ChildEnv {
     /// Layer 5: one of LPM's runtime values.
     pub fn insert_runtime(&mut self, key: String, value: String) {
         self.origins.release(&key);
+        if self.environment_unchosen {
+            self.set_for_child.insert(key.clone());
+        }
         insert_project_env(&mut self.vars, key, value);
     }
 
@@ -639,6 +697,9 @@ impl ChildEnv {
     ) -> Result<(), LpmError> {
         for key in values.keys() {
             self.origins.release(key);
+        }
+        if self.environment_unchosen {
+            self.set_for_child.extend(values.keys().cloned());
         }
         merge_project_env(&mut self.vars, values)
     }
@@ -728,6 +789,7 @@ impl ProjectEnvLayers {
             has_brokered_credentials,
             requested_environment,
             raw_vault_read: None,
+            environment_unchosen: false,
             cached_classification: None,
             stripped_vault_keys,
             vault_env_allowlist,
@@ -1064,6 +1126,7 @@ impl ProjectEnvLayers {
         let mut vault_keys: Vec<String> = self.vault_values.into_keys().collect();
         vault_keys.sort();
         let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
+        child.environment_unchosen = self.environment_unchosen;
         child.stripped_vault_keys = self.stripped_vault_keys;
         child.vault_env_allowlist = self.vault_env_allowlist;
         child.protection = self.protection;
@@ -1123,6 +1186,8 @@ impl ProjectEnvLayers {
         let mut vault_keys: Vec<String> = self.vault_values.keys().cloned().collect();
         vault_keys.sort();
         let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
+        child.environment_unchosen = self.environment_unchosen;
+        child.set_for_child = service_env.keys().cloned().collect();
         child.stripped_vault_keys = self.stripped_vault_keys.clone();
         child.vault_env_allowlist = self.vault_env_allowlist.clone();
         child.protection = self.protection.clone();
@@ -1181,6 +1246,8 @@ fn apply_layer_four(
         hidden_keys: None,
         taint_patterns: None,
         vault_keys: Vec::new(),
+        environment_unchosen: false,
+        set_for_child: BTreeSet::new(),
     }
 }
 
@@ -2123,6 +2190,7 @@ fn load_project_env_layers_with_vault_env_cached(
         raw_vault_read,
         stripped_vault_keys,
         vault_env_allowlist: effective_vault_env.map(|allowed| allowed.to_vec()),
+        environment_unchosen: env_name.is_none() && configured_file_path.is_none(),
         broker_binding_ids,
         cached_classification: None,
     })
@@ -3678,24 +3746,29 @@ mod tests {
     }
 
     #[test]
-    fn parse_multiline_unterminated_quote_takes_rest() {
-        // Unterminated double-quote consumes everything until EOF
-        let input = "KEY=\"unterminated\nrest of file";
-        let vars = parse_env_str(input);
-        assert_eq!(vars.get("KEY").unwrap(), "unterminated\nrest of file");
+    fn a_quote_nothing_closes_leaves_the_next_variable_its_own_line() {
+        let vars = parse_env_str("KEY=\"unterminated\nSECRET=other");
+        assert_eq!(vars.get("KEY").unwrap(), "\"unterminated");
+        assert_eq!(vars.get("SECRET").unwrap(), "other");
     }
 
     #[test]
-    fn inline_comment_included_in_unquoted_value() {
-        // Matches Node.js `dotenv` behavior: inline comments are NOT stripped
-        // from unquoted values. This is intentional — values like URLs often
-        // contain `#` (fragment identifiers).
-        let vars = parse_env_str("KEY=value # this is a comment");
-        assert_eq!(
-            vars.get("KEY").unwrap(),
-            "value # this is a comment",
-            "inline comment should be part of the value (matches dotenv convention)"
-        );
+    fn a_comment_after_an_unquoted_value_is_not_part_of_it() {
+        for (line, value) in [
+            ("KEY=3000 # dev port", "3000"),
+            ("KEY=a b\t# note", "a b"),
+            ("KEY= # nothing set", ""),
+            ("KEY=#fff", "#fff"),
+            ("KEY=ab#cd # note", "ab#cd"),
+            (
+                "KEY=`back 'tick' \"quoted\"` # note",
+                "back 'tick' \"quoted\"",
+            ),
+            ("KEY=`first\nsecond`", "first\nsecond"),
+            ("KEY=`unclosed` text", "`unclosed` text"),
+        ] {
+            assert_eq!(parse_env_str(line)["KEY"], value, "{line}");
+        }
     }
 
     #[test]
@@ -4285,6 +4358,7 @@ mod tests {
             stripped_vault_keys: Vec::new(),
             vault_env_allowlist: None,
             broker_binding_ids: None,
+            environment_unchosen: false,
             cached_classification: None,
         };
         layers.cache_classification(&classified);

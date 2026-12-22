@@ -3,14 +3,62 @@
 //! This reads quotes and operators, not variables or substitutions, so it
 //! shows what a script names rather than what it does.
 
-/// The words of each command in `script`, without their quotes. Redirections
-/// are left out.
+/// One part of a script, in order.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The words of a command, without their quotes, the keywords before it
+    /// and its redirections.
+    Command(Vec<String>),
+    /// The start and the end of a subshell, whose working directory is its
+    /// own.
+    Open,
+    Close,
+}
+
+/// The words of each command in `script`. See [`Part::Command`].
 pub fn commands(script: &str) -> Vec<Vec<String>> {
-    let mut commands = Vec::new();
+    parts(script)
+        .into_iter()
+        .filter_map(|part| match part {
+            Part::Command(words) => Some(words),
+            Part::Open | Part::Close => None,
+        })
+        .collect()
+}
+
+/// Words that a shell reads as its own where a command would start.
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "!" | "{"
+            | "}"
+            | "do"
+            | "done"
+            | "elif"
+            | "else"
+            | "esac"
+            | "fi"
+            | "if"
+            | "then"
+            | "until"
+            | "while"
+    )
+}
+
+pub fn parts(script: &str) -> Vec<Part> {
+    let mut parts = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word: Option<String> = None;
     let mut is_target = false;
     let mut chars = script.chars().peekable();
+    let end_command = |words: &mut Vec<String>, parts: &mut Vec<Part>| {
+        let keywords = words.iter().take_while(|word| is_keyword(word)).count();
+        let command = words.split_off(keywords);
+        words.clear();
+        if !command.is_empty() {
+            parts.push(Part::Command(command));
+        }
+    };
     let end_word = |word: &mut Option<String>, words: &mut Vec<String>, is_target: &mut bool| {
         if let Some(word) = word.take()
             && !std::mem::take(is_target)
@@ -63,19 +111,21 @@ pub fn commands(script: &str) -> Vec<Vec<String>> {
             '&' | '|' | ';' | '\n' | '(' | ')' => {
                 end_word(&mut word, &mut words, &mut is_target);
                 is_target = false;
-                if !words.is_empty() {
-                    commands.push(std::mem::take(&mut words));
+                end_command(&mut words, &mut parts);
+                match char {
+                    '(' => parts.push(Part::Open),
+                    ')' => parts.push(Part::Close),
+                    _ => {}
                 }
             }
+            '#' if word.is_none() => while chars.next_if(|next| *next != '\n').is_some() {},
             _ if char.is_whitespace() => end_word(&mut word, &mut words, &mut is_target),
             _ => word.get_or_insert_default().push(char),
         }
     }
     end_word(&mut word, &mut words, &mut is_target);
-    if !words.is_empty() {
-        commands.push(words);
-    }
-    commands
+    end_command(&mut words, &mut parts);
+    parts
 }
 
 /// [`commands`], and those that one of them is given as text to run, as in
@@ -196,6 +246,11 @@ mod tests {
             ("(a) && $(b c)", vec!["a", "$", "b c"]),
             ("a --x='y z' ''", vec!["a --x=y z "]),
             ("a 'unclosed && b", vec!["a unclosed && b"]),
+            ("a b#c # && d\ne '#' f", vec!["a b#c", "e # f"]),
+            (
+                "if ! a; then b; else { c; } fi; while d; do e if; done",
+                vec!["a", "b", "c", "d", "e if"],
+            ),
             ("", vec![]),
         ] {
             let joined: Vec<String> = commands(script)
@@ -204,6 +259,21 @@ mod tests {
                 .collect();
             assert_eq!(joined, expected, "{script}");
         }
+    }
+
+    #[test]
+    fn a_subshell_opens_and_closes_around_its_commands() {
+        let command = |word: &str| Part::Command(vec![word.to_string()]);
+        assert_eq!(
+            parts("(a; b) && c"),
+            [
+                Part::Open,
+                command("a"),
+                command("b"),
+                Part::Close,
+                command("c")
+            ]
+        );
     }
 
     #[test]

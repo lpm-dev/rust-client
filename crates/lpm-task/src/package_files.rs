@@ -22,6 +22,10 @@ pub struct TaskInputs {
     /// files the ones beside them, which Git usually ignores and build tools
     /// read themselves.
     pub dotenv_files: bool,
+    /// Other files that decide the variables of the task's tools, relative to
+    /// the package. They can be outside it, and needn't exist. They may hold
+    /// secrets under any name, so no digest of them is kept on disk.
+    pub env_files: Vec<PathBuf>,
 }
 
 impl From<&[String]> for TaskInputs {
@@ -30,6 +34,7 @@ impl From<&[String]> for TaskInputs {
             globs: globs.to_vec(),
             package_files_except: None,
             dotenv_files: false,
+            env_files: Vec::new(),
         }
     }
 }
@@ -131,9 +136,24 @@ pub fn has_private_dotenv_files(root: &Path, dotenv: &[PathBuf]) -> bool {
     let Some(tracked) = TrackedFiles::of(&repo_root) else {
         return true;
     };
-    !dotenv
-        .iter()
-        .all(|relative| tracked.has_contents_of(&package.join(relative)))
+    !dotenv.iter().all(|relative| {
+        in_repository(&package, relative).is_some_and(|path| tracked.has_contents_of(&path))
+    })
+}
+
+/// Where `relative`, a path from `package` that may leave it, is in the
+/// repository.
+fn in_repository(package: &Path, relative: &Path) -> Option<PathBuf> {
+    let mut path = package.to_path_buf();
+    for part in relative.components() {
+        match part {
+            std::path::Component::Normal(name) => path.push(name),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if path.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(path)
 }
 
 /// Outer ignore rules (above the package, `info/exclude`, and global excludes)
@@ -1732,6 +1752,35 @@ mod tests {
         found.retain(|file| file != ".git");
 
         assert_eq!(found, ["package.json"]);
+    }
+
+    #[test]
+    fn env_files_outside_the_package_are_private_unless_git_has_them() {
+        let (_guard, root) = package();
+        std::fs::remove_dir(root.join(".git")).unwrap();
+        write(&root, "apps/web/package.json", "{}");
+        write(&root, "common/.env", "A=1");
+        write(&root, "common/.env.local", "A=1");
+        for args in [&["init", "-q"][..], &["add", "common/.env"][..]] {
+            let status = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let web = root.join("apps/web");
+        for (file, private) in [
+            ("../../common/.env", false),
+            ("../../common/.env.local", true),
+            ("../../../elsewhere/.env", true),
+        ] {
+            assert_eq!(
+                has_private_dotenv_files(&web, &[file.into()]),
+                private,
+                "{file}"
+            );
+        }
     }
 
     #[test]

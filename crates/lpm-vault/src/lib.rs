@@ -4441,68 +4441,56 @@ fn import_parsed(
 /// Serialize a secret map into sorted dotenv lines, applying the
 /// same quoting rules both export paths share.
 pub fn format_env_file_content(secrets: &HashMap<String, String>) -> String {
-    let mut entries: Vec<(&str, &str, bool, usize)> = secrets
+    use lpm_env::DotenvQuotes;
+
+    let mut entries: Vec<(&str, &str, DotenvQuotes)> = secrets
         .iter()
-        .map(|(key, value)| {
-            let (requires_quotes, escape_expansion) = env_value_layout(value);
-            (
-                key.as_str(),
-                value.as_str(),
-                requires_quotes,
-                escape_expansion,
-            )
-        })
+        .map(|(key, value)| (key.as_str(), value.as_str(), DotenvQuotes::of(value)))
         .collect();
     entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
 
-    let capacity = entries.iter().fold(
-        0usize,
-        |size, (key, value, requires_quotes, escape_expansion)| {
-            size.saturating_add(key.len())
-                .saturating_add(value.len())
-                .saturating_add(*escape_expansion)
-                .saturating_add(if *requires_quotes { 4 } else { 2 })
-        },
-    );
+    // Reserved at once, so no block the text outgrows keeps a copy of a value.
+    let capacity = entries.iter().fold(0usize, |size, (key, value, quotes)| {
+        let escapes = match quotes {
+            DotenvQuotes::Double => value
+                .chars()
+                .filter(|character| matches!(character, '\\' | '"' | '\r' | '\t'))
+                .count(),
+            DotenvQuotes::None | DotenvQuotes::Single => 0,
+        };
+        size.saturating_add(key.len())
+            .saturating_add(value.len())
+            .saturating_add(escapes)
+            .saturating_add(if *quotes == DotenvQuotes::None { 2 } else { 4 })
+    });
     let mut output = String::with_capacity(capacity);
-    for (key, value, requires_quotes, _) in entries {
+    for (key, value, quotes) in entries {
         output.push_str(key);
         output.push('=');
-        if requires_quotes {
-            output.push('"');
-            for character in value.chars() {
-                match character {
-                    '\\' => output.push_str("\\\\"),
-                    '"' => output.push_str("\\\""),
-                    '\r' => output.push_str("\\r"),
-                    '\t' => output.push_str("\\t"),
-                    other => output.push(other),
-                }
+        match quotes {
+            DotenvQuotes::None => output.push_str(value),
+            DotenvQuotes::Single => {
+                output.push('\'');
+                output.push_str(value);
+                output.push('\'');
             }
-            output.push('"');
-        } else {
-            output.push_str(value);
+            DotenvQuotes::Double => {
+                output.push('"');
+                for character in value.chars() {
+                    match character {
+                        '\\' => output.push_str("\\\\"),
+                        '"' => output.push_str("\\\""),
+                        '\r' => output.push_str("\\r"),
+                        '\t' => output.push_str("\\t"),
+                        other => output.push(other),
+                    }
+                }
+                output.push('"');
+            }
         }
         output.push('\n');
     }
     output
-}
-
-fn env_value_layout(value: &str) -> (bool, usize) {
-    let (requires_quotes, escape_expansion) = value.chars().fold(
-        (false, 0usize),
-        |(requires_quotes, escape_expansion), character| {
-            let requires_quotes =
-                requires_quotes || character.is_whitespace() || matches!(character, '"' | '\'');
-            let escape_expansion =
-                escape_expansion + usize::from(matches!(character, '\\' | '"' | '\r' | '\t'));
-            (requires_quotes, escape_expansion)
-        },
-    );
-    (
-        requires_quotes,
-        if requires_quotes { escape_expansion } else { 0 },
-    )
 }
 
 /// The default environment's secrets as dotenv lines and their count, or
@@ -4775,7 +4763,7 @@ pub fn parse_env_entries(content: &str) -> Vec<(String, String)> {
 
         if let Some((key, value)) = line.split_once('=') {
             let key = trim_dotenv_blanks(key).to_string();
-            let mut value = parse_env_value(value.trim_start_matches(is_dotenv_blank), &mut lines);
+            let mut value = parse_env_value(value, &mut lines);
 
             if key.is_empty() {
                 zeroize::Zeroize::zeroize(&mut value);
@@ -4788,19 +4776,35 @@ pub fn parse_env_entries(content: &str) -> Vec<(String, String)> {
     entries
 }
 
+/// Reads the value after a key's `=`, quotes and comment included. A quote
+/// that nothing closes is part of the value, which then ends with its line, so
+/// it can't take the lines after it with it.
 fn parse_env_value<'content>(
-    value: &'content str,
+    written: &'content str,
     lines: &mut std::str::Lines<'content>,
 ) -> String {
-    if let Some(rest) = value.strip_prefix('"') {
-        return parse_double_quoted_env_value(rest, lines);
-    }
+    let value = written.trim_start_matches(is_dotenv_blank);
+    let quoted = if let Some(rest) = value.strip_prefix('"') {
+        parse_double_quoted_env_value(rest, lines)
+    } else {
+        ['\'', '`'].into_iter().find_map(|quote| {
+            parse_literal_quoted_env_value(value.strip_prefix(quote)?, quote, lines)
+        })
+    };
+    quoted.unwrap_or_else(|| trim_dotenv_blanks(without_dotenv_comment(written)).to_string())
+}
 
-    if let Some(rest) = value.strip_prefix('\'') {
-        return parse_single_quoted_env_value(rest, lines);
+/// `written` up to its comment. One starts at a `#` after a blank: a `#`
+/// anywhere else belongs to the value, as in a color, a URL or a password.
+fn without_dotenv_comment(written: &str) -> &str {
+    let mut after_blank = false;
+    for (index, character) in written.char_indices() {
+        if character == '#' && after_blank {
+            return &written[..index];
+        }
+        after_blank = is_dotenv_blank(character);
     }
-
-    trim_dotenv_blanks(value).to_string()
+    written
 }
 
 /// Whether `character` is a blank of dotenv syntax, which separates a key and
@@ -4864,11 +4868,12 @@ fn merge_imported_secrets(
 
 /// Decode a dotenv value after its opening double quote, consuming continuation lines.
 /// Escaped quotes and backslashes remain part of the value; the first unescaped quote closes it.
-pub fn parse_double_quoted_env_value<'content>(
+/// `None`, with `lines` left where it was, when none does.
+fn parse_double_quoted_env_value<'content>(
     value: &'content str,
     lines: &mut std::str::Lines<'content>,
-) -> String {
-    let fragments = quoted_fragments(value, lines, |fragment| find_closing_quote(fragment, '"'));
+) -> Option<String> {
+    let fragments = quoted_fragments(value, lines, |fragment| find_closing_quote(fragment, '"'))?;
     // Decoding never lengthens a line, so the value never outgrows its block.
     let mut decoded = String::with_capacity(spanned_length(&fragments));
     for (index, fragment) in fragments.iter().enumerate() {
@@ -4881,32 +4886,44 @@ pub fn parse_double_quoted_env_value<'content>(
             decoded.push('\\');
         }
     }
-    decoded
+    Some(decoded)
 }
 
 /// The lines a quoted value spans, from the text after its opening quote:
 /// each line `closes` finds no closing quote in, then the one it does, up to
-/// that quote, or every line left when none has one. `lines` moves past the
-/// lines the value takes. Finding them first lets the value be given its
-/// whole block at once, so no block it outgrows keeps a copy of it.
+/// that quote. A quote after the first line closes the value only when blanks
+/// or a comment follow it; any other belongs to a later value, whose lines a
+/// quote left open must not take. `lines` moves past the lines the value
+/// takes, or stays where it is when nothing closes it. Finding them first lets
+/// the value be given its whole block at once, so no block it outgrows keeps a
+/// copy of it.
 fn quoted_fragments<'content>(
     first: &'content str,
     lines: &mut std::str::Lines<'content>,
     closes: impl Fn(&str) -> Option<usize>,
-) -> smallvec::SmallVec<[&'content str; 1]> {
+) -> Option<smallvec::SmallVec<[&'content str; 1]>> {
+    let mut ahead = lines.clone();
     let mut fragments = smallvec::SmallVec::new();
     let mut fragment = first;
     loop {
         if let Some(close) = closes(fragment) {
+            if !fragments.is_empty() && !ends_a_dotenv_line(&fragment[close + 1..]) {
+                return None;
+            }
             fragments.push(&fragment[..close]);
-            return fragments;
+            *lines = ahead;
+            return Some(fragments);
         }
         fragments.push(fragment);
-        match lines.next() {
-            Some(next) => fragment = next,
-            None => return fragments,
-        }
+        fragment = ahead.next()?;
     }
+}
+
+/// Whether only blanks or a comment are in `rest`, what follows a value's
+/// closing quote on its line.
+fn ends_a_dotenv_line(rest: &str) -> bool {
+    let rest = rest.trim_start_matches(is_dotenv_blank);
+    rest.is_empty() || rest.starts_with('#')
 }
 
 /// The length of `fragments` joined by line breaks.
@@ -4944,28 +4961,29 @@ fn append_unescaped_double_quoted(output: &mut String, value: &str, pending_esca
     }
 }
 
-/// Reads a value after its opening single quote. The value ends at the next
-/// single quote when only blanks or a comment follow it. Other text after it
-/// on the same line makes that quote part of the value, which then reads as
-/// written, without its outer quotes when it ends with one, as dotenv reads
-/// `'Tolga's App'`.
-fn parse_single_quoted_env_value<'content>(
+/// Reads a value after its opening single quote or backtick, between which
+/// every character stands for itself. The value ends at the next such quote
+/// when only blanks or a comment follow it. Other text after it on the same
+/// line makes that quote part of the value, which then reads as written,
+/// without its outer quotes when it ends with one, as dotenv reads
+/// `'Tolga's App'`. `None` when no such quote follows at all.
+fn parse_literal_quoted_env_value<'content>(
     value: &'content str,
+    quote: char,
     lines: &mut std::str::Lines<'content>,
-) -> String {
-    if let Some(close_idx) = value.find('\'') {
-        let after = value[close_idx + 1..].trim_start_matches(is_dotenv_blank);
-        if after.is_empty() || after.starts_with('#') {
-            return value[..close_idx].to_owned();
+) -> Option<String> {
+    if let Some(close_idx) = value.find(quote) {
+        if ends_a_dotenv_line(&value[close_idx + 1..]) {
+            return Some(value[..close_idx].to_owned());
         }
-        let written = value.trim_end_matches(is_dotenv_blank);
-        return match written.strip_suffix('\'') {
+        let written = without_dotenv_comment(value).trim_end_matches(is_dotenv_blank);
+        return Some(match written.strip_suffix(quote) {
             Some(inner) => inner.to_owned(),
-            None => format!("'{written}"),
-        };
+            None => format!("{quote}{written}"),
+        });
     }
 
-    let fragments = quoted_fragments(value, lines, |fragment| fragment.find('\''));
+    let fragments = quoted_fragments(value, lines, |fragment| fragment.find(quote))?;
     let mut collected = String::with_capacity(spanned_length(&fragments));
     for (index, fragment) in fragments.iter().enumerate() {
         if index > 0 {
@@ -4973,7 +4991,7 @@ fn parse_single_quoted_env_value<'content>(
         }
         collected.push_str(fragment);
     }
-    collected
+    Some(collected)
 }
 
 fn find_closing_quote(value: &str, quote: char) -> Option<usize> {
@@ -5004,6 +5022,66 @@ fn find_closing_quote(value: &str, quote: char) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quote_on_a_later_line_closes_a_value_only_where_the_line_ends_with_it() {
+        for quote in ['`', '\'', '"'] {
+            let content = format!(
+                "A={quote}hello\nKEY=secret\nCMD={quote}date{quote}\nB={quote}one\ntwo{quote} # note\nC=x\n"
+            );
+
+            let entries = parse_env_entries(&content);
+
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("A", format!("{quote}hello").as_str()),
+                    ("KEY", "secret"),
+                    ("CMD", "date"),
+                    ("B", "one\ntwo"),
+                    ("C", "x")
+                ],
+                "{quote}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_ends_a_value_with_text_after_its_quote() {
+        for (written, value) in [
+            ("`a` b # c", "`a` b"),
+            ("'Tolga's App' # c", "Tolga's App"),
+            ("'a'b#c'", "a'b#c"),
+        ] {
+            let entries = parse_env_entries(&format!("A={written}\n"));
+            assert_eq!(entries, [("A".to_string(), value.to_string())], "{written}");
+        }
+    }
+
+    #[test]
+    fn a_quote_that_nothing_closes_takes_only_its_own_line() {
+        for (quote, name) in [('`', "backtick"), ('\'', "single"), ('"', "double")] {
+            let content = format!("A={quote}unclosed # note\nB=secret\n\nC=x\n");
+
+            let entries = parse_env_entries(&content);
+
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("A", format!("{quote}unclosed").as_str()),
+                    ("B", "secret"),
+                    ("C", "x")
+                ],
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn a_folder_has_no_env_project_only_when_its_lpm_json_is_missing_or_a_command_finds_no_vault_in_it()
@@ -5510,6 +5588,28 @@ mod tests {
         assert_eq!(vars["DB_HOST"], "localhost");
         assert_eq!(vars["API_KEY"], "sk-123");
         assert_eq!(vars["PORT"], "3000");
+    }
+
+    #[test]
+    fn an_exported_value_imports_unchanged() {
+        for value in [
+            "`command`",
+            "ab #cd",
+            "ab#cd",
+            "#fff",
+            "'quoted'",
+            "a\nb # c",
+            " padded ",
+            "C:\\x",
+        ] {
+            let secrets = HashMap::from([("KEY".to_string(), value.to_string())]);
+
+            assert_eq!(
+                parse_env_content(&format_env_file_content(&secrets)),
+                secrets,
+                "{value:?}"
+            );
+        }
     }
 
     #[test]
