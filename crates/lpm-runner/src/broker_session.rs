@@ -686,8 +686,9 @@ pub fn open_broker_session_if_needed(
     let canonical_project_root = project_dir
         .canonicalize()
         .unwrap_or_else(|_| project_dir.to_path_buf());
+    let worktree_scope_root = broker_worktree_scope_root(&canonical_project_root);
     let shared_key = SharedSessionKey {
-        worktree_root: broker_worktree_scope_root(&canonical_project_root),
+        worktree_root: worktree_scope_root.clone(),
         vault_id: vault_id.clone(),
         environment: effective_env.to_owned(),
         binding_ids: normalized_binding_ids.clone(),
@@ -804,7 +805,7 @@ pub fn open_broker_session_if_needed(
             home,
             vault_id,
             environment: effective_env.to_owned(),
-            project_root: Some(canonical_project_root.to_string_lossy().into_owned()),
+            project_root: Some(worktree_scope_root.to_string_lossy().into_owned()),
             command_label: safe_label,
             binding_ids: normalized_binding_ids,
             requested_lifetime_secs: None,

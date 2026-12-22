@@ -335,12 +335,15 @@ fn canonical_schema_fingerprint(
     struct CanonicalSchema<'a> {
         client_prefixes: &'a [String],
         groups: std::collections::BTreeMap<&'a String, &'a lpm_env::VarGroup>,
+        #[serde(rename = "strictClosure", skip_serializing_if = "std::ops::Not::not")]
+        strict_closure: bool,
         vars: std::collections::BTreeMap<&'a String, &'a lpm_env::EnvVarRule>,
     }
 
     let canonical = CanonicalSchema {
         client_prefixes: &schema.client_prefixes,
         groups: schema.groups.iter().collect(),
+        strict_closure: schema.strict_closure,
         vars: schema.vars.iter().collect(),
     };
     let mut hasher = Sha256::new();
@@ -4307,6 +4310,52 @@ mod tests {
         assert!(
             read_lpm_json_with_workspace_env_contract(&root.join("apps/web")).is_err(),
             "missing workspace:* target must be rejected"
+        );
+    }
+
+    #[test]
+    fn toggling_dependency_strict_closure_changes_composed_schema_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::create_dir_all(root.join("packages/db")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["apps/*","packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/db/package.json"),
+            r#"{"name":"@acme/db","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/web/package.json"),
+            r#"{"name":"@acme/web","dependencies":{"@acme/db":"workspace:*"}}"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("packages/db/lpm.json"),
+            r#"{"envSchema":{"strictClosure":false,"vars":{"DATABASE_URL":{"required":true}}}}"#,
+        )
+        .unwrap();
+        let fp_false = resolve_effective_schema_definition(&root.join("apps/web"))
+            .unwrap()
+            .fingerprint;
+
+        std::fs::write(
+            root.join("packages/db/lpm.json"),
+            r#"{"envSchema":{"strictClosure":true,"vars":{"DATABASE_URL":{"required":true}}}}"#,
+        )
+        .unwrap();
+        let fp_true = resolve_effective_schema_definition(&root.join("apps/web"))
+            .unwrap()
+            .fingerprint;
+
+        assert_ne!(
+            fp_false, fp_true,
+            "toggling strictClosure on a dependency must change composed fingerprint"
         );
     }
 }

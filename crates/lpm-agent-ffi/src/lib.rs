@@ -355,6 +355,14 @@ pub unsafe extern "C" fn lpm_agent_request_window(
         if input.key.home.validate().is_err()
             || input.waiter_id.is_empty()
             || input.key.desktop_session_id.is_empty()
+            || input
+                .key
+                .worktree_scope
+                .as_deref()
+                .is_some_and(|scope| !lpm_broker_core::windows::is_valid_worktree_scope(scope))
+            || input.key.allowed_binding_ids.as_ref().is_some_and(|ids| {
+                ids.len() > 256 || ids.iter().any(|id| id.is_empty() || id.len() > 256)
+            })
         {
             return failure(STATUS_INVALID_INPUT, "invalid_window_key");
         }

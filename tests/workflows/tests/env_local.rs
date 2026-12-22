@@ -5762,4 +5762,42 @@ fn strict_closure_narrows_vault_injection_to_composed_workspace_env_contract() {
         inspect_json["vault_env_allowlist"],
         serde_json::json!(["DATABASE_URL"])
     );
+    assert_eq!(inspect_json["vault_env_filter_source"], "strict_closure");
+
+    let inspect_text = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "inspect", "UNRELATED_ADMIN_SECRET"])
+        .output()
+        .unwrap();
+    assert!(inspect_text.status.success());
+    let inspect_stdout = String::from_utf8_lossy(&inspect_text.stdout);
+    assert!(
+        inspect_stdout.contains("envSchema.strictClosure")
+            && inspect_stdout.contains("Strict closure:"),
+        "text inspect must attribute strictClosure rather than tasks.<name>.vaultEnv:\n{inspect_stdout}"
+    );
+
+    // Empty `vars: {}` with `strictClosure: true` must be accepted by `env check`.
+    let empty_closure_dir = project.path().join("apps/empty-closure");
+    std::fs::create_dir_all(&empty_closure_dir).unwrap();
+    std::fs::write(
+        empty_closure_dir.join("package.json"),
+        r#"{"name":"@acme/empty-closure","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        empty_closure_dir.join("lpm.json"),
+        r#"{"envSchema":{"strictClosure":true,"vars":{}}}"#,
+    )
+    .unwrap();
+    let empty_check = lpm(&project)
+        .current_dir(&empty_closure_dir)
+        .args(["env", "check", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        empty_check.status.success(),
+        "strictClosure with empty vars must pass env check: {}",
+        String::from_utf8_lossy(&empty_check.stderr)
+    );
 }

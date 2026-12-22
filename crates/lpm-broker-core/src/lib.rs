@@ -1359,14 +1359,16 @@ mod tests {
         )
         .expect("matching worktree and closure subset must succeed");
 
-        let member = make_req(
-            Some("/repo/worktrees/agent-a/apps/web"),
+        let nested_worktree = make_req(
+            Some("/repo/worktrees/agent-a/.claude/worktrees/agent-b"),
             Some(vec![pg_id.as_str()]),
         );
-        core.open_session(&member, &meta, &[pg], &[], None, now_ms + 50)
-            .expect("workspace member inside approved worktree must succeed");
+        let err = core
+            .open_session(&nested_worktree, &meta, &[pg], &[], None, now_ms + 50)
+            .expect_err("nested worktree must not match parent worktree scope");
+        assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
 
-        // 5) Scoped window still passes window_copy verification via base identity.
+        // 5) Scoped window fails closed on unscoped whole-account level-2 cache paths.
         let home_scope = sample_home();
         let cache_scope = LockedCacheCallerScope {
             home: &home_scope,
@@ -1378,7 +1380,7 @@ mod tests {
             generation: 1,
         };
         assert!(
-            core.window_copy_put(
+            !core.window_copy_put(
                 &cache_scope,
                 meta.window_id.as_deref().unwrap(),
                 "development",
@@ -1386,7 +1388,7 @@ mod tests {
                 b"secret-payload",
                 now_ms + 60,
             ),
-            "scoped approval window must work with window_copy_put"
+            "scoped approval window must fail closed for unscoped level-2 window_copy_put"
         );
 
         // 6) Decline cooldown applies across base identity (cannot be bypassed by changing worktree).

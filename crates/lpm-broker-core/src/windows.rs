@@ -79,42 +79,63 @@ impl WindowKey {
     }
 }
 
-/// Returns true when `candidate` equals `approved_root` or is a strict descendant
-/// path of `approved_root`, rejecting `..` traversal and control characters.
-fn path_within_worktree_scope(approved_root: &str, candidate: &str) -> bool {
-    use std::path::{Component, Path};
+/// Validates that a worktree scope string is an absolute, non-root path
+/// without `..` traversal or control characters.
+pub fn is_valid_worktree_scope(raw: &str) -> bool {
+    normalize_worktree_path(raw).is_some()
+}
 
-    if approved_root.is_empty()
-        || candidate.is_empty()
-        || approved_root.len() > 4096
-        || candidate.len() > 4096
-        || approved_root.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || candidate.bytes().any(|b| b < 0x20 || b == 0x7f)
+fn normalize_worktree_path(raw: &str) -> Option<Vec<String>> {
+    use std::path::{Component, Path, Prefix};
+
+    if raw.is_empty()
+        || raw.len() > 4096
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
-        return false;
+        return None;
     }
-    let root_path = Path::new(approved_root);
-    let cand_path = Path::new(candidate);
-    if root_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-        || cand_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return false;
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return None;
     }
-    let root_parts: Vec<Component<'_>> = root_path
-        .components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .collect();
-    let cand_parts: Vec<Component<'_>> = cand_path
-        .components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .collect();
-    !root_parts.is_empty()
-        && cand_parts.len() >= root_parts.len()
-        && cand_parts[..root_parts.len()] == root_parts[..]
+    let mut parts = Vec::new();
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::ParentDir => return None,
+            Component::RootDir => parts.push("/".to_owned()),
+            Component::Prefix(prefix) => {
+                // Normalize Windows verbatim disk prefixes (`\\?\C:`) to match
+                // ordinary drive prefixes (`C:`) cleanly across callers.
+                let normalized = match prefix.kind() {
+                    Prefix::VerbatimDisk(d) | Prefix::Disk(d) => {
+                        format!("{}:", (d as char).to_ascii_uppercase())
+                    }
+                    _ => prefix.as_os_str().to_string_lossy().into_owned(),
+                };
+                parts.push(normalized);
+            }
+            Component::Normal(seg) => {
+                has_normal = true;
+                parts.push(seg.to_string_lossy().into_owned());
+            }
+        }
+    }
+    has_normal.then_some(parts)
+}
+
+/// Returns true when `candidate` and `approved_root` represent the exact same
+/// normalized absolute non-root worktree path (so nested worktrees such as
+/// `/repo/.claude/worktrees/agent-b` never match an approval for `/repo`).
+fn worktree_paths_equal(approved_root: &str, candidate: &str) -> bool {
+    match (
+        normalize_worktree_path(approved_root),
+        normalize_worktree_path(candidate),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Decision returned by [`WindowManager::request_access`].
@@ -262,9 +283,10 @@ impl WindowManager {
     }
 
     /// Verifies that `window_id` is live at `now_ms` AND matches the full caller
-    /// scope (`home`, `vault_id`, `desktop_session_id`, `environment_class`,
-    /// `app_label`, `agent_qualifier`) AND `expected_generation`.
-    /// Returns `Some(effective_expires_at_ms)` on match, plus any reaped IDs.
+    /// key (`home`, `vault_id`, `desktop_session_id`, `environment_class`,
+    /// `app_label`, `agent_qualifier`, `worktree_scope`, `allowed_binding_ids`)
+    /// AND `expected_generation`. Narrowed/scoped windows fail closed for
+    /// unscoped whole-account level-2 cache requests.
     pub fn verify_window_for_scope(
         &mut self,
         window_id: &str,
@@ -275,8 +297,7 @@ impl WindowManager {
         let removal = self.reap_expired(now_ms);
         let expiry = self.key_by_window_id.get(window_id).and_then(|key| {
             let win = self.windows_by_key.get(key)?;
-            if win.key.matches_base_identity(expected_key) && win.generation == expected_generation
-            {
+            if win.key == *expected_key && win.generation == expected_generation {
                 Some(win.effective_expires_at_ms())
             } else {
                 None
@@ -317,7 +338,7 @@ impl WindowManager {
             Some(win) => {
                 if let Some(approved_wt) = win.key.worktree_scope.as_deref()
                     && !requested_project_root
-                        .is_some_and(|req| path_within_worktree_scope(approved_wt, req))
+                        .is_some_and(|req| worktree_paths_equal(approved_wt, req))
                 {
                     Err("approval window is scoped to a different worktree")
                 } else if let Some(approved_bindings) = win.key.allowed_binding_ids.as_ref() {
@@ -387,7 +408,30 @@ impl WindowManager {
             return (WindowAccessDecision::ScreenLocked, removal);
         }
 
-        if let Some(&until) = self.cooldowns.get(&key.base_key())
+        let stale_pending = self
+            .pending_by_key
+            .get(&key)
+            .is_some_and(|p| p.generation != current_generation);
+        if stale_pending && let Some(old_prompt) = self.pending_by_key.remove(&key) {
+            self.key_by_prompt_id.remove(&old_prompt.prompt_id);
+            removal.dismissed_prompt_ids.push(old_prompt.prompt_id);
+        }
+
+        // Join an already-open prompt for the exact same key before checking
+        // cooldowns so coalesced waiters are not falsely rejected.
+        if let Some(pending) = self.pending_by_key.get_mut(&key) {
+            pending.waiter_ids.insert(waiter_id);
+            return (
+                WindowAccessDecision::NeedsPrompt {
+                    prompt_id: pending.prompt_id.clone(),
+                    coalesced_waiter: true,
+                },
+                removal,
+            );
+        }
+
+        let base = key.base_key();
+        if let Some(&until) = self.cooldowns.get(&base)
             && now_ms < until
         {
             return (
@@ -398,24 +442,21 @@ impl WindowManager {
             );
         }
 
-        let stale_pending = self
+        // Allow at most one pending prompt per base identity so varying
+        // `worktree_scope` or `allowed_binding_ids` cannot multiply prompts,
+        // evict unrelated apps' dialogs, or leave sibling prompts alive across
+        // a decline cooldown.
+        let sibling_keys: Vec<WindowKey> = self
             .pending_by_key
-            .get(&key)
-            .is_some_and(|p| p.generation != current_generation);
-        if stale_pending && let Some(old_prompt) = self.pending_by_key.remove(&key) {
-            self.key_by_prompt_id.remove(&old_prompt.prompt_id);
-            removal.dismissed_prompt_ids.push(old_prompt.prompt_id);
-        }
-
-        if let Some(pending) = self.pending_by_key.get_mut(&key) {
-            pending.waiter_ids.insert(waiter_id);
-            return (
-                WindowAccessDecision::NeedsPrompt {
-                    prompt_id: pending.prompt_id.clone(),
-                    coalesced_waiter: true,
-                },
-                removal,
-            );
+            .keys()
+            .filter(|existing| existing.matches_base_identity(&key))
+            .cloned()
+            .collect();
+        for sibling_key in sibling_keys {
+            if let Some(evicted) = self.pending_by_key.remove(&sibling_key) {
+                self.key_by_prompt_id.remove(&evicted.prompt_id);
+                removal.dismissed_prompt_ids.push(evicted.prompt_id);
+            }
         }
 
         // Bound total pending prompts so orphaned waiters cannot grow unbounded.
@@ -515,11 +556,25 @@ impl WindowManager {
     ) -> Option<ResolvedPrompt> {
         let key = self.key_by_prompt_id.remove(prompt_id)?;
         let pending = self.pending_by_key.remove(&key)?;
+        let base = key.base_key();
         let cooldown_until = now_ms.saturating_add(DECLINE_COOLDOWN_MS);
-        self.cooldowns.insert(key.base_key(), cooldown_until);
+        self.cooldowns.insert(base, cooldown_until);
+        let mut waiter_ids = pending.waiter_ids;
+        let sibling_keys: Vec<WindowKey> = self
+            .pending_by_key
+            .keys()
+            .filter(|existing| existing.matches_base_identity(&key))
+            .cloned()
+            .collect();
+        for sibling_key in sibling_keys {
+            if let Some(evicted) = self.pending_by_key.remove(&sibling_key) {
+                self.key_by_prompt_id.remove(&evicted.prompt_id);
+                waiter_ids.extend(evicted.waiter_ids);
+            }
+        }
         Some(ResolvedPrompt {
             prompt_id: pending.prompt_id,
-            waiter_ids: pending.waiter_ids.into_iter().collect(),
+            waiter_ids: waiter_ids.into_iter().collect(),
             window_id: None,
             expires_at_ms: None,
             cooldown_until_ms: Some(cooldown_until),
@@ -963,5 +1018,48 @@ mod tests {
             mgr.resolve_prompt_approved(&prompt_id, 10_000 + PENDING_PROMPT_TTL_MS + 1);
         assert!(resolved.is_none());
         assert_eq!(removal.dismissed_prompt_ids, vec![prompt_id]);
+    }
+
+    #[test]
+    fn single_pending_prompt_per_base_identity_prevents_prompt_eviction_and_cooldown_bypass() {
+        let mut mgr = WindowManager::new();
+        assert!(!is_valid_worktree_scope(""));
+        assert!(!is_valid_worktree_scope("/"));
+        assert!(!is_valid_worktree_scope("relative/path"));
+        assert!(!is_valid_worktree_scope("/repo/../escape"));
+        assert!(is_valid_worktree_scope("/repo/worktrees/agent-a"));
+
+        let mut key_a = sample_key(EnvironmentClass::Development);
+        key_a.worktree_scope = Some("/repo/worktrees/agent-a".to_owned());
+        let mut key_b = key_a.clone();
+        key_b.worktree_scope = Some("/repo/worktrees/agent-b".to_owned());
+
+        let (WindowAccessDecision::NeedsPrompt { prompt_id: pa, .. }, _) =
+            mgr.request_access(key_a.clone(), "w1".into(), 1, false, 1_000)
+        else {
+            panic!("expected prompt A");
+        };
+        let (
+            WindowAccessDecision::NeedsPrompt { prompt_id: pb, .. },
+            removal_b,
+        ) = mgr.request_access(key_b, "w2".into(), 1, false, 1_001)
+        else {
+            panic!("expected prompt B");
+        };
+        assert_eq!(
+            removal_b.dismissed_prompt_ids,
+            vec![pa.clone()],
+            "sibling scope prompt for same base identity must replace prior pending prompt"
+        );
+        // Declining B arms the base-key cooldown; A cannot be approved or re-prompted.
+        mgr.resolve_prompt_declined(&pb, 1_002)
+            .expect("prompt B must decline");
+        let (approve_stale, _) = mgr.resolve_prompt_approved(&pa, 1_003);
+        assert!(approve_stale.is_none(), "dismissed prompt A must not approve");
+        let (retry_a, _) = mgr.request_access(key_a, "w3".into(), 1, false, 1_004);
+        assert!(
+            matches!(retry_a, WindowAccessDecision::CooldownActive { .. }),
+            "base-key cooldown must remain active after decline"
+        );
     }
 }

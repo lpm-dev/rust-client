@@ -1815,21 +1815,22 @@ pub fn classify_protected_env(
     classify_run_environment(environment, &raw, schema, true)
 }
 
-fn build_vault_key_set(keys: &[String]) -> std::collections::HashSet<String> {
+fn build_vault_key_set<'a>(keys: &'a [String]) -> std::collections::HashSet<std::borrow::Cow<'a, str>> {
     keys.iter()
         .map(|k| {
             if cfg!(windows) {
-                k.to_ascii_lowercase()
+                std::borrow::Cow::Owned(k.to_ascii_lowercase())
             } else {
-                k.clone()
+                std::borrow::Cow::Borrowed(k.as_str())
             }
         })
         .collect()
 }
 
-fn key_in_vault_key_set(key: &str, allowed: &std::collections::HashSet<String>) -> bool {
+fn key_in_vault_key_set(key: &str, allowed: &std::collections::HashSet<std::borrow::Cow<'_, str>>) -> bool {
     if cfg!(windows) {
-        allowed.contains(&key.to_ascii_lowercase())
+        let lower = key.to_ascii_lowercase();
+        allowed.contains(lower.as_str())
     } else {
         allowed.contains(key)
     }
@@ -1844,7 +1845,7 @@ fn key_in_vault_key_set(key: &str, allowed: &std::collections::HashSet<String>) 
 fn filter_vault_env(
     vault_vars: &mut HashMap<String, String>,
     overrides: &mut PersonalOverrides,
-    allowed_set: &std::collections::HashSet<String>,
+    allowed_set: &std::collections::HashSet<std::borrow::Cow<'_, str>>,
 ) -> Vec<String> {
     let mut stripped = Vec::new();
     vault_vars.retain(|key, _| {
@@ -2581,14 +2582,40 @@ fn evaluate_child_env_with_case_policy(
         } else {
             std::collections::BTreeMap::new()
         };
+        let stripped_set: std::collections::HashSet<std::borrow::Cow<'_, str>> =
+            stripped_vault_keys
+                .iter()
+                .map(|k| {
+                    if case_insensitive {
+                        std::borrow::Cow::Owned(k.to_ascii_lowercase())
+                    } else {
+                        std::borrow::Cow::Borrowed(k.as_str())
+                    }
+                })
+                .collect();
+        let allowlist_set: Option<std::collections::HashSet<std::borrow::Cow<'_, str>>> =
+            vault_env_allowlist.as_ref().map(|allowed| {
+                allowed
+                    .iter()
+                    .map(|k| {
+                        if case_insensitive {
+                            std::borrow::Cow::Owned(k.to_ascii_lowercase())
+                        } else {
+                            std::borrow::Cow::Borrowed(k.as_str())
+                        }
+                    })
+                    .collect()
+            });
         let is_stripped_key = |key: &str| {
-            stripped_vault_keys.iter().any(|k| {
-                if case_insensitive {
-                    k.eq_ignore_ascii_case(key)
-                } else {
-                    k == key
-                }
-            })
+            if stripped_set.is_empty() {
+                return false;
+            }
+            if case_insensitive {
+                let lower = key.to_ascii_lowercase();
+                stripped_set.contains(lower.as_str())
+            } else {
+                stripped_set.contains(key)
+            }
         };
         let mut inherited_values = Vec::with_capacity(schema.vars.len().min(32));
         // The marker an outer lpm passed this one is LPM's, never a value the
@@ -2664,14 +2691,13 @@ fn evaluate_child_env_with_case_policy(
             if is_stripped_key(key) {
                 return false;
             }
-            vault_env_allowlist.as_ref().is_none_or(|allowed| {
-                allowed.iter().any(|candidate| {
-                    if case_insensitive {
-                        candidate.eq_ignore_ascii_case(key)
-                    } else {
-                        candidate == key
-                    }
-                })
+            allowlist_set.as_ref().is_none_or(|allowed| {
+                if case_insensitive {
+                    let lower = key.to_ascii_lowercase();
+                    allowed.contains(lower.as_str())
+                } else {
+                    allowed.contains(key)
+                }
             })
         };
         let mut errors = validator.validate_with_policies(
@@ -4008,7 +4034,8 @@ mod tests {
             unset: vec!["DOTENV_ONLY".into(), "PUBLIC_URL".into()],
         };
 
-        let allowed = build_vault_key_set(&["PUBLIC_URL".into()]);
+        let allowed_keys = ["PUBLIC_URL".to_owned()];
+        let allowed = build_vault_key_set(&allowed_keys);
         let stripped = filter_vault_env(&mut vault_vars, &mut overrides, &allowed);
 
         assert_eq!(vault_vars.len(), 1);
@@ -4620,6 +4647,37 @@ mod tests {
             validated.broker_binding_ids(),
             Some(&["bind_custom_http".to_owned()][..]),
             "into_validated must preserve broker_binding_ids"
+        );
+    }
+
+    #[test]
+    fn unfiltered_platform_loader_retains_undeclared_dotenv_and_vault_keys_under_strict_closure() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "DECLARED_KEY=ok\nUNDECLARED_KEY=keep-for-platform-sync\n",
+        )
+        .unwrap();
+        let cfg = lpm_json::parse_lpm_json(
+            r#"{"envSchema":{"strictClosure":true,"vars":{"DECLARED_KEY":{"required":true}}}}"#,
+        )
+        .unwrap();
+        let resolved = resolve_project_environment(None, Some(&cfg)).unwrap();
+
+        let unfiltered = load_project_env_for_resolved_with_config_unfiltered(
+            dir.path(),
+            &resolved,
+            Some(&cfg),
+            OverridePolicy::Exclude,
+        )
+        .expect("unfiltered platform loader must succeed");
+        assert_eq!(
+            unfiltered.get("DECLARED_KEY").map(String::as_str),
+            Some("ok")
+        );
+        assert_eq!(
+            unfiltered.get("UNDECLARED_KEY").map(String::as_str),
+            Some("keep-for-platform-sync")
         );
     }
 }
