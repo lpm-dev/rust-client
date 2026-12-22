@@ -534,6 +534,9 @@ jobs:
             binary: lpm-linux-x64
             timeout_minutes: 180
             portable_glibc: true
+            # BOLT ships a second copy of the code it moves, about 20 MiB. On
+            # arm64 it made installs neither faster nor lighter.
+            bolt: true
             build_image: quay.io/pypa/manylinux_2_28_x86_64@sha256:d5f19b5957cf25df7ac15465924cafe2358754a187e510af386bf9596598a372
             runtime_image: rockylinux/rockylinux:8.10-minimal@sha256:af5fbd460188a87059557422b2c00978f488ac6bc6b78d63a02e2fad040d7733
             train_image: node:22-bookworm-slim@sha256:7d44e1134e45410e9d513b5b0ca605e0d5b2140eee40fcf77e85f3dded87e4ce
@@ -612,7 +615,7 @@ jobs:
           echo 'CC_x86_64_unknown_linux_musl=musl-gcc' >> "$GITHUB_ENV"
 
       - name: Install LLVM BOLT for Linux post-link optimization
-        if: matrix.portable_glibc == true
+        if: matrix.bolt == true
         env:
           LPM_CI_APT_INSTALL_TIMEOUT_SECONDS: "180"
         run: |
@@ -759,6 +762,7 @@ jobs:
         if: matrix.portable_glibc == true
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/docker-public
+          MATRIX_BOLT: ${{ matrix.bolt }}
           MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
           MATRIX_TARGET: ${{ matrix.target }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
@@ -827,9 +831,12 @@ jobs:
           "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
           rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw" "$PGO_DIR/train-work"
 
-          # Keep symbols via -Cstrip=none in RUSTFLAGS (not CARGO_PROFILE_RELEASE_STRIP)
-          # so Cargo's -C metadata hashes still match Pass 1.
-          PASS2_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-use=/pgo/merged.profdata -Cstrip=none -C link-arg=-Wl,--emit-relocs"
+          PASS2_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-use=/pgo/merged.profdata"
+          if [ "$MATRIX_BOLT" = true ]; then
+            # Keep symbols via -Cstrip=none in RUSTFLAGS (not CARGO_PROFILE_RELEASE_STRIP)
+            # so Cargo's -C metadata hashes still match Pass 1.
+            PASS2_RUSTFLAGS="$PASS2_RUSTFLAGS -Cstrip=none -C link-arg=-Wl,--emit-relocs"
+          fi
           RUSTFLAGS="$PASS2_RUSTFLAGS" docker run --rm \
             --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work" \
@@ -858,7 +865,7 @@ jobs:
             '
 
       - name: Optimize GNU Linux binary with BOLT
-        if: matrix.portable_glibc == true
+        if: matrix.bolt == true
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_TARGET: ${{ matrix.target }}
@@ -871,13 +878,10 @@ jobs:
           HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
           # BOLT runs on the host, outside the build container. Reserve RAM
           # for the runner so it can keep reporting while BOLT uses swap.
-          launcher=(env)
-          if [ "$RUNNER_ARCH" = X64 ]; then
-            launcher=(sudo systemd-run --wait --pipe --collect
-              --uid="$(id -un)" --working-directory="$PWD"
-              --property=MemoryMax=13G --property=MemorySwapMax=12G env)
-          fi
-          "${launcher[@]}" DOCKER_CONFIG="$DOCKER_CONFIG" \
+          sudo systemd-run --wait --pipe --collect \
+            --uid="$(id -un)" --working-directory="$PWD" \
+            --property=MemoryMax=13G --property=MemorySwapMax=12G env \
+            DOCKER_CONFIG="$DOCKER_CONFIG" \
             LLVM_BOLT=llvm-bolt-20 \
             MERGE_FDATA=merge-fdata-20 \
             LLVM_STRIP="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-strip" \
@@ -939,6 +943,12 @@ jobs:
         run: |
           cp "target/${MATRIX_TARGET}/release/lpm-rs" "$MATRIX_BINARY"
           chmod +x "$MATRIX_BINARY"
+
+      - name: Verify the GNU Linux binary is hardened and stripped
+        if: matrix.portable_glibc == true
+        env:
+          MATRIX_BINARY: ${{ matrix.binary }}
+        run: bash scripts/release/check-release-elf.sh "$MATRIX_BINARY"
 
       - name: Verify GNU Linux ABI ceiling
         if: matrix.portable_glibc == true

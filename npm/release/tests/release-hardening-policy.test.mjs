@@ -323,21 +323,130 @@ test("public container pulls in CI and release use a clean Docker client configu
   }
 });
 
+test("only the GNU Linux x64 release build runs BOLT", () => {
+  const build = new Map(jobsOf(read(".github/workflows/release.yml"))).get("build");
+  const targets = build.slice(build.indexOf("        include:\n"), build.indexOf("\n    steps:\n"))
+    .split(/\n          - target: /)
+    .slice(1)
+    .map((entry) => ({ target: entry.split("\n")[0], bolt: /\n            bolt: true$/m.test(entry) }));
+  assert.equal(targets.length, 5);
+  assert.deepEqual(
+    targets.filter((entry) => entry.bolt).map((entry) => entry.target),
+    ["x86_64-unknown-linux-gnu"],
+  );
+  const steps = stepsOf(build).filter((step) => /llvm-bolt-20/.test(step));
+  assert.equal(steps.length, 2);
+  for (const step of steps) assert.match(step, /\n        if: matrix\.bolt == true\n/);
+});
+
+test("a GNU Linux build without BOLT links a stripped binary without BOLT's relocations", {
+  skip: process.platform === "win32" && "exercises the Linux workflow step with bash",
+}, () => {
+  const build = new Map(jobsOf(read(".github/workflows/release.yml"))).get("build");
+  const step = stepsOf(build).find((candidate) => candidate.startsWith("name: Build portable GNU Linux binary\n"));
+  assert.ok(step.includes("\n          MATRIX_BOLT: ${{ matrix.bolt }}\n"), "the script must see the matrix setting");
+  const { script } = runScripts(build).find(({ script }) => script.includes("--features portable-linux") &&
+    script.includes("-Cprofile-use=/pgo/merged.profdata"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-portable-link-"));
+  const write = (name, body) => {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), "#!/bin/bash\nset -eu\n" + body + "\n", { mode: 0o755 });
+  };
+  try {
+    write("bin/rustc", `if [ "$1" = --print ]; then echo "${root}/sysroot"; else echo "host: triple"; fi`);
+    write("sysroot/lib/rustlib/triple/bin/llvm-profdata", "exit 0");
+    write("bin/docker", 'echo "${RUSTFLAGS:-}" >> "$FLAGS_LOG"');
+    for (const [bolt, target] of [["true", "x86_64-unknown-linux-gnu"], ["", "aarch64-unknown-linux-gnu"]]) {
+      const log = path.join(root, `flags-${target}`);
+      const run = spawnSync("bash", ["-c", script], {
+        cwd: root,
+        encoding: "utf8",
+        env: { PATH: `${root}/bin:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root, FLAGS_LOG: log,
+          RUSTFLAGS: "-D warnings", MATRIX_BOLT: bolt, MATRIX_TARGET: target,
+          MATRIX_BUILD_IMAGE: "build", MATRIX_TRAIN_IMAGE: "node", RUST_TOOLCHAIN: "1" },
+      });
+      assert.equal(run.status, 0, run.stderr);
+      const flags = fs.readFileSync(log, "utf8").trim().split("\n").at(-1);
+      assert.match(flags, /^-D warnings -Cprofile-use=\/pgo\/merged\.profdata/);
+      assert.equal(/-Cstrip=none/.test(flags), bolt === "true", target);
+      assert.equal(/--emit-relocs/.test(flags), bolt === "true", target);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("both GNU Linux binaries are checked for hardening after they are staged", () => {
+  const steps = stepsOf(new Map(jobsOf(read(".github/workflows/release.yml"))).get("build"));
+  const stage = steps.findIndex((step) => step.startsWith("name: Stage non-macOS binary\n"));
+  const check = steps.findIndex((step) => step.includes('scripts/release/check-release-elf.sh "$MATRIX_BINARY"'));
+  assert.ok(stage >= 0 && stage < check, "the staged binary must be checked");
+  assert.match(steps[check], /\n        if: matrix\.portable_glibc == true\n/);
+});
+
+test("a Linux release binary without hardening or with symbols is refused", {
+  skip: process.platform === "win32" && "runs the check with bash",
+}, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-release-elf-"));
+  const headers = {
+    l: [
+      "  LOAD           0x000000 0x0 0x0 0x100 0x100 R   0x1000",
+      "  LOAD           0x001000 0x1000 0x1000 0x100 0x100 R E 0x1000",
+      "  LOAD           0x002000 0x2000 0x2000 0x100 0x100 RW  0x1000",
+      "  GNU_RELRO      0x002000 0x2000 0x2000 0x100 0x100 R   0x1",
+      "  GNU_STACK      0x000000 0x0 0x0 0x000000 0x000000 RW  0x10",
+    ],
+    d: [" 0x000000000000001e (FLAGS)              BIND_NOW"],
+    S: ["  [ 1] .text             PROGBITS        0000000000001000 001000 000100 00  AX  0   0 16"],
+  };
+  const check = (changes = {}) => {
+    const tables = { ...headers, ...changes };
+    fs.writeFileSync(
+      path.join(root, "readelf"),
+      `#!/bin/bash\ncase "$1" in ${Object.entries(tables).map(([flag, lines]) =>
+        `-${flag}W) cat <<'EOF'\n${lines.join("\n")}\nEOF\n;;`).join("\n")}\nesac\n`,
+      { mode: 0o755 },
+    );
+    return spawnSync("bash", [path.join(repoRoot, "scripts/release/check-release-elf.sh"), "lpm"], {
+      encoding: "utf8",
+      env: { PATH: `${root}:/usr/bin:/bin` },
+    });
+  };
+  const without = (name) => headers.l.filter((line) => !line.includes(name));
+  try {
+    const accepted = check();
+    assert.equal(accepted.status, 0, accepted.stderr);
+    for (const [change, reason] of [
+      [{ l: without("GNU_RELRO") }, /missing GNU_RELRO/],
+      [{ d: [" 0x0000000000000001 (NEEDED)  Shared library: [libc.so.6]"] }, /missing BIND_NOW/],
+      [{ l: headers.l.map((line) => line.replace("RW  0x10", "RWE 0x10")) }, /missing non-executable GNU_STACK/],
+      [{ l: without("GNU_STACK") }, /missing non-executable GNU_STACK/],
+      [{ l: headers.l.map((line) => line.replace("RW  0x1000", "RWE 0x1000")) }, /writable and executable/],
+      [{ S: [...headers.S, "  [30] .symtab           SYMTAB          0000000000000000 003000 000100 18     31   2  8"] },
+        /symbol table was not stripped/],
+    ]) {
+      const refused = check(change);
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, reason);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Linux x64 runs BOLT separately as the runner user with memory left for GitHub Actions", () => {
   const steps = stepsOf(new Map(jobsOf(read(".github/workflows/release.yml"))).get("build"));
   const link = steps.findIndex((step) => step.startsWith("name: Build portable GNU Linux binary\n"));
   const bolt = steps.findIndex((step) => step.includes("bash scripts/release/bolt-optimize.sh"));
   const stage = steps.findIndex((step) => step.startsWith("name: Stage non-macOS binary\n"));
   assert.ok(link >= 0 && link < bolt && bolt < stage);
-  assert.match(steps[bolt], /if: matrix\.portable_glibc == true/);
-  assert.match(steps[bolt], /if \[ "\$RUNNER_ARCH" = X64 \]; then/);
   assert.match(steps[bolt], /sudo systemd-run --wait --pipe --collect/);
   assert.ok(steps[bolt].includes('--uid="$(id -un)"'));
   assert.ok(steps[bolt].includes("--property=MemoryMax=13G --property=MemorySwapMax=12G"));
   assert.ok(steps[bolt].includes('mv -f "$BOLT_DIR/lpm-rs-bolt" "target/${MATRIX_TARGET}/release/lpm-rs"'));
 });
 
-test("the GNU Linux build limits only x64 and stages the optimized binary only on success", {
+test("BOLT runs under its memory limit and stages the optimized binary only on success", {
   skip: process.platform === "win32" && "exercises the Linux workflow step with bash",
 }, () => {
   const build = new Map(jobsOf(read(".github/workflows/release.yml"))).get("build");
@@ -354,7 +463,7 @@ test("the GNU Linux build limits only x64 and stages the optimized binary only o
       'exec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$PWD" "$@"',
     ].join("\n"));
     write("scripts/release/bolt-optimize.sh", [
-      'if [ -f wrapped ]; then test -z "${RUNNER_TEMP:-}"; fi',
+      'test -z "${RUNNER_TEMP:-}"',
       'test "$DOCKER_CONFIG" = /runner/temp/docker-public',
       'test "$LLVM_BOLT" = llvm-bolt-20',
       'test "$MERGE_FDATA" = merge-fdata-20',
@@ -363,26 +472,22 @@ test("the GNU Linux build limits only x64 and stages the optimized binary only o
       'echo optimized > "$4"',
       'exit "$(cat result)"',
     ].join("\n"));
-    for (const arch of ["ARM64", "X64"]) {
-      const target = path.join(root, "target", arch, "release");
-      fs.mkdirSync(target, { recursive: true });
-      const binary = path.join(target, "lpm-rs");
-      fs.writeFileSync(binary, "input");
-      for (const code of [7, 0]) {
-        fs.writeFileSync(path.join(root, "result"), String(code));
-        const run = spawnSync("bash", ["-c", script], {
-          cwd: root,
-          encoding: "utf8",
-          env: { PATH: root + ":/usr/bin:/bin", RUNNER_TEMP: root, RUNNER_ARCH: arch,
-            DOCKER_CONFIG: "/runner/temp/docker-public", MATRIX_TARGET: arch, MATRIX_TRAIN_IMAGE: "node" },
-        });
-        assert.equal(run.status, code, run.stderr);
-        assert.equal(fs.readFileSync(binary, "utf8").trim(), code ? "input" : "optimized");
-      }
-      const wrapped = path.join(root, "wrapped");
-      if (arch === "ARM64") assert.ok(!fs.existsSync(wrapped));
-      else assert.equal(fs.readFileSync(wrapped, "utf8").match(/MemoryMax=13G/g)?.length, 2);
+    const target = path.join(root, "target/x64/release");
+    fs.mkdirSync(target, { recursive: true });
+    const binary = path.join(target, "lpm-rs");
+    fs.writeFileSync(binary, "input");
+    for (const code of [7, 0]) {
+      fs.writeFileSync(path.join(root, "result"), String(code));
+      const run = spawnSync("bash", ["-c", script], {
+        cwd: root,
+        encoding: "utf8",
+        env: { PATH: root + ":/usr/bin:/bin", RUNNER_TEMP: root,
+          DOCKER_CONFIG: "/runner/temp/docker-public", MATRIX_TARGET: "x64", MATRIX_TRAIN_IMAGE: "node" },
+      });
+      assert.equal(run.status, code, run.stderr);
+      assert.equal(fs.readFileSync(binary, "utf8").trim(), code ? "input" : "optimized");
     }
+    assert.equal(fs.readFileSync(path.join(root, "wrapped"), "utf8").match(/MemoryMax=13G/g)?.length, 2);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

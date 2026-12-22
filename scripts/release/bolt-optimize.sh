@@ -117,22 +117,7 @@ check_elf_hardening() {
 		return 0
 	fi
 
-	local phdrs dynamic
-	phdrs="$(readelf -lW "$bin")"
-	dynamic="$(readelf -dW "$bin")"
-
-	if ! printf '%s\n' "$phdrs" | awk '$1 == "GNU_RELRO" { found = 1 } END { exit(found ? 0 : 1) }'; then
-		fail "BOLT output missing GNU_RELRO program header: $bin"
-	fi
-	if ! printf '%s\n' "$dynamic" | grep -Eq '\(BIND_NOW\)|\(FLAGS\).*BIND_NOW|\(FLAGS_1\).*\bNOW\b'; then
-		fail "BOLT output missing BIND_NOW dynamic flag: $bin"
-	fi
-	if ! printf '%s\n' "$phdrs" | awk '$1 == "GNU_STACK" && index($0, "RWE") == 0 && index($0, " E ") == 0 { found = 1 } END { exit(found ? 0 : 1) }'; then
-		fail "BOLT output missing non-executable GNU_STACK header: $bin"
-	fi
-	if printf '%s\n' "$phdrs" | awk '$1 == "LOAD" && index($0, "RWE") > 0 { found = 1 } END { exit(found ? 0 : 1) }'; then
-		fail "BOLT output contains writable+executable (RWE) LOAD segment: $bin"
-	fi
+	bash "$REPO_ROOT/scripts/release/check-release-elf.sh" "$bin"
 }
 
 LLVM_BOLT="$(resolve_tool "${LLVM_BOLT:-}" llvm-bolt-20 llvm-bolt-19 llvm-bolt)"
