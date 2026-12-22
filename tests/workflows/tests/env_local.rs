@@ -5631,3 +5631,83 @@ fn workspace_env_contract_generate_succeeds_with_schema_less_consumer_lpm_json()
         String::from_utf8_lossy(&check.stderr),
     );
 }
+
+#[test]
+fn strict_closure_narrows_vault_injection_to_composed_workspace_env_contract() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "strict-closure-ws",
+            "private": true,
+            "workspaces": ["apps/*", "packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/db/package.json",
+        r#"{"name": "@acme/db", "version": "1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/db/lpm.json",
+        r#"{
+            "envSchema": {
+                "strictClosure": true,
+                "vars": {
+                    "DATABASE_URL": { "required": true, "format": "url", "secret": true }
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{
+            "name": "@acme/web",
+            "version": "1.0.0",
+            "dependencies": { "@acme/db": "workspace:*" },
+            "scripts": {
+                "dump": "node -e \"console.log(JSON.stringify({ db: Boolean(process.env.DATABASE_URL), admin: process.env.UNRELATED_ADMIN_SECRET ?? null }))\""
+            }
+        }"#,
+    );
+
+    let web_dir = project.path().join("apps/web");
+
+    // Store both DATABASE_URL and an unrelated Vault secret in apps/web's vault.
+    lpm(&project)
+        .current_dir(&web_dir)
+        .args([
+            "env",
+            "set",
+            "DATABASE_URL=postgres://user:pass@localhost:5432/web",
+            "UNRELATED_ADMIN_SECRET=super-sensitive-admin-secret",
+        ])
+        .assert()
+        .success();
+
+    // Because @acme/db sets strictClosure: true, apps/web inherits strictClosure
+    // monotonically: DATABASE_URL is injected, while UNRELATED_ADMIN_SECRET is stripped.
+    let run_out = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["run", "dump"])
+        .output()
+        .expect("run dump under strictClosure");
+    assert!(
+        run_out.status.success(),
+        "lpm run dump failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let parsed: serde_json::Value = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line.trim()).ok())
+        .unwrap_or_else(|| panic!("expected JSON dump line in stdout:\n{stdout}"));
+    assert_eq!(
+        parsed["db"], true,
+        "declared dependency secret must be injected"
+    );
+    assert_eq!(
+        parsed["admin"],
+        serde_json::Value::Null,
+        "undeclared Vault secret must be stripped under strictClosure"
+    );
+}

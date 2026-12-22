@@ -1955,7 +1955,24 @@ fn load_project_env_layers_with_vault_env_cached(
     let has_brokered_credentials = read.has_brokered_credentials;
     let requested_environment = env_name.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT).to_owned();
 
-    let (stripped_vault_keys, broker_binding_ids) = if let Some(allowed) = vault_env {
+    let contract_closure_allowlist: Option<Vec<String>> = lpm_config
+        .and_then(|config| config.env_schema.as_ref())
+        .filter(|schema| schema.strict_closure)
+        .map(|schema| {
+            let mut keys: Vec<String> = schema.vars.keys().cloned().collect();
+            keys.sort();
+            match vault_env {
+                Some(task_allowed) => keys
+                    .into_iter()
+                    .filter(|key| key_in_vault_env(key, task_allowed))
+                    .collect(),
+                None => keys,
+            }
+        });
+    let effective_vault_env: Option<&[String]> =
+        contract_closure_allowlist.as_deref().or(vault_env);
+
+    let (stripped_vault_keys, broker_binding_ids) = if let Some(allowed) = effective_vault_env {
         let mut stripped = filter_vault_env(&mut vault_vars, &mut overrides, allowed);
         let binding_ids = match &brokered {
             lpm_vault::EffectiveBrokered::Mirror(mirror) => {
@@ -2015,7 +2032,7 @@ fn load_project_env_layers_with_vault_env_cached(
         requested_environment,
         raw_vault_read,
         stripped_vault_keys,
-        vault_env_allowlist: vault_env.map(|allowed| allowed.to_vec()),
+        vault_env_allowlist: effective_vault_env.map(|allowed| allowed.to_vec()),
         broker_binding_ids,
         cached_classification: None,
     })

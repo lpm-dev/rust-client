@@ -86,6 +86,7 @@ pub enum BrokerPolicy {
 /// and port allocation until the last task exits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SharedSessionKey {
+    project_root: PathBuf,
     vault_id: String,
     environment: String,
     binding_ids: Option<Vec<String>>,
@@ -653,7 +654,11 @@ pub fn open_broker_session_if_needed(
     normalized_domains.sort();
     normalized_domains.dedup();
 
+    let canonical_project_root = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
     let shared_key = SharedSessionKey {
+        project_root: canonical_project_root,
         vault_id: vault_id.clone(),
         environment: effective_env.to_owned(),
         binding_ids: normalized_binding_ids.clone(),

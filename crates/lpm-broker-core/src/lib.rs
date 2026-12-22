@@ -71,6 +71,8 @@ impl LockedCacheCallerScope<'_> {
             environment_class: self.environment_class,
             app_label: self.app_label.to_owned(),
             agent_qualifier: self.agent_qualifier.map(str::to_owned),
+            worktree_scope: None,
+            allowed_binding_ids: None,
         }
     }
 }
@@ -287,19 +289,20 @@ impl BrokerCore {
                     environment_class: env_class,
                     app_label: metadata.app_label.clone(),
                     agent_qualifier: metadata.agent_qualifier.clone(),
+                    worktree_scope: None,
+                    allowed_binding_ids: None,
                 };
-                let (expiry, removal) = self.windows.verify_window_for_scope(
+                let (scope_check, removal) = self.windows.verify_window_for_session_scope(
                     wid,
                     &expected_key,
                     metadata.bindings_generation,
+                    request.project_root.as_deref(),
+                    request.binding_ids.as_deref(),
                     now_ms,
                 );
                 self.apply_window_removal(&removal);
-                if expiry.is_none() {
-                    return Err(BrokerError::new(
-                        BrokerErrorCode::ScopeDenied,
-                        "approval window is missing, expired, or does not match caller scope and policy generation",
-                    ));
+                if let Err(reason) = scope_check {
+                    return Err(BrokerError::new(BrokerErrorCode::ScopeDenied, reason));
                 }
             }
             (None, SessionApprovalMode::RequireWindow) => {
@@ -589,6 +592,8 @@ impl BrokerCore {
                     environment_class,
                     app_label,
                     agent_qualifier,
+                    worktree_scope: None,
+                    allowed_binding_ids: None,
                 };
                 let (summary, resolved, removal) =
                     self.windows
@@ -792,6 +797,8 @@ mod tests {
                 environment_class: EnvironmentClass::Development,
                 app_label: "Terminal".to_owned(),
                 agent_qualifier: None,
+                worktree_scope: None,
+                allowed_binding_ids: None,
             },
             "w1".to_owned(),
             2,
@@ -1136,6 +1143,8 @@ mod tests {
             environment_class: EnvironmentClass::Production,
             app_label: "Terminal".to_owned(),
             agent_qualifier: None,
+            worktree_scope: None,
+            allowed_binding_ids: None,
         };
         let (decision, _) = core.request_window(key, "w1".to_owned(), 1, now_ms);
         let prompt_id = match decision {
@@ -1232,5 +1241,108 @@ mod tests {
         // Renewing right after wake must succeed.
         let renew = core.sessions.renew_session(&sid, wake_ms + 100);
         assert!(renew.ok, "renew after wake must succeed: {renew:?}");
+    }
+
+    #[test]
+    fn scoped_approval_window_enforces_worktree_and_closure_binding_ceiling() {
+        let mut core = BrokerCore::new();
+        let now_ms = 1_800_000_000_000u64;
+        let vault_id = "0123456789abcdef0123456789abcdef".to_owned();
+        let pg = sample_pg();
+        let pg_id = pg.binding_id.clone();
+        let mut allowed = BTreeSet::new();
+        allowed.insert(pg_id.clone());
+
+        let scoped_key = WindowKey {
+            home: sample_home(),
+            vault_id: vault_id.clone(),
+            desktop_session_id: "501-aqua".to_owned(),
+            environment_class: EnvironmentClass::Development,
+            app_label: "Terminal".to_owned(),
+            agent_qualifier: Some("agent-a".to_owned()),
+            worktree_scope: Some("/repo/worktrees/agent-a".to_owned()),
+            allowed_binding_ids: Some(allowed),
+        };
+        let (summary, _, _) = core.windows.pre_approve(scoped_key, 1, Some(600), now_ms);
+        let wid = summary.window_id;
+
+        let meta = SessionOpenMetadata {
+            desktop_session_id: "501-aqua".to_owned(),
+            app_label: "Terminal".to_owned(),
+            agent_qualifier: Some("agent-a".to_owned()),
+            window_id: Some(wid),
+            approval_mode: SessionApprovalMode::RequireWindow,
+            bindings_generation: 1,
+            sensitive_environments: BTreeSet::new(),
+            preload_enabled: true,
+        };
+
+        let make_req =
+            |project_root: Option<&str>, binding_ids: Option<Vec<&str>>| OpenSessionRequest {
+                home: sample_home(),
+                vault_id: vault_id.clone(),
+                environment: "development".to_owned(),
+                project_root: project_root.map(str::to_owned),
+                command_label: Some("lpm run dev".to_owned()),
+                binding_ids: binding_ids.map(|ids| ids.into_iter().map(str::to_owned).collect()),
+                requested_lifetime_secs: Some(600),
+                resume_ports: BTreeMap::new(),
+                resume_pg_tokens: BTreeMap::new(),
+                resume_session_id: None,
+                resume_had_https: false,
+                mode: RequestMode::Normal,
+            };
+
+        // 1) Sibling worktree is refused.
+        let wrong_wt = make_req(Some("/repo/worktrees/agent-b"), Some(vec![pg_id.as_str()]));
+        let err = core
+            .open_session(
+                &wrong_wt,
+                &meta,
+                std::slice::from_ref(&pg),
+                &[],
+                None,
+                now_ms + 10,
+            )
+            .expect_err("sibling worktree must be refused");
+        assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
+        assert!(err.message.contains("different worktree"));
+
+        // 2) Wildcard binding_ids (None) is refused when window has a binding ceiling.
+        let wildcard = make_req(Some("/repo/worktrees/agent-a"), None);
+        let err = core
+            .open_session(
+                &wildcard,
+                &meta,
+                std::slice::from_ref(&pg),
+                &[],
+                None,
+                now_ms + 20,
+            )
+            .expect_err("wildcard binding_ids must be refused");
+        assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
+        assert!(err.message.contains("contract closure"));
+
+        // 3) Widened binding subset exceeding closure is refused.
+        let widened = make_req(
+            Some("/repo/worktrees/agent-a"),
+            Some(vec![pg_id.as_str(), "pg-admin"]),
+        );
+        let err = core
+            .open_session(
+                &widened,
+                &meta,
+                std::slice::from_ref(&pg),
+                &[],
+                None,
+                now_ms + 30,
+            )
+            .expect_err("widened binding subset must be refused");
+        assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
+
+        // 4) Matching worktree and binding subset inside closure succeeds.
+        let exact = make_req(Some("/repo/worktrees/agent-a"), Some(vec![pg_id.as_str()]));
+        core.open_session(&exact, &meta, &[pg], &[], None, now_ms + 40)
+            .expect("matching worktree and closure subset must succeed");
     }
 }

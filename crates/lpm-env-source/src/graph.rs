@@ -51,6 +51,7 @@ struct Node {
     groups: HashMap<String, Declaration<VarGroup>>,
     /// Each prefix with the first schema, in resolution order, that lists it.
     prefixes: BTreeMap<String, Arc<SourceLocation>>,
+    strict_closure: bool,
 }
 
 struct Graph {
@@ -263,6 +264,7 @@ impl Graph {
                     .entry(prefix.clone())
                     .or_insert_with(|| Arc::clone(origin));
             }
+            node.strict_closure |= inherited.strict_closure;
             check_counts(&node, source)?;
         }
         self.visit_cost(
@@ -297,6 +299,7 @@ impl Graph {
             self.root_replaced = replaced;
             self.root_replaced_groups = replaced_groups;
         }
+        node.strict_closure |= definition.strict_closure;
         for (index, prefix) in definition.client_prefixes.into_iter().enumerate() {
             node.prefixes.entry(prefix).or_insert_with(|| {
                 Arc::new(SourceLocation {
@@ -442,6 +445,7 @@ impl Graph {
                 .collect(),
             client_prefixes: node.prefixes.into_keys().collect(),
             inherited_client_keys: std::collections::BTreeSet::new(),
+            strict_closure: node.strict_closure,
         };
 
         if let Some(error) = lpm_env::validate_schema(&schema).into_iter().next() {

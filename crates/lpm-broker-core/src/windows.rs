@@ -41,6 +41,27 @@ pub struct WindowKey {
     pub app_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_qualifier: Option<String>,
+    /// Optional canonical worktree or project root scope. When set, sessions
+    /// opened under this approval window must present the exact same path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_scope: Option<String>,
+    /// Optional closure ceiling of broker binding IDs. When set, sessions
+    /// opened under this window must request an explicit subset of these IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_binding_ids: Option<BTreeSet<String>>,
+}
+
+impl WindowKey {
+    /// Returns true when the base caller identity matches regardless of any
+    /// optional worktree or binding-closure narrowing attached to the window.
+    pub fn matches_base_identity(&self, other: &Self) -> bool {
+        self.home == other.home
+            && self.vault_id == other.vault_id
+            && self.desktop_session_id == other.desktop_session_id
+            && self.environment_class == other.environment_class
+            && self.app_label == other.app_label
+            && self.agent_qualifier == other.agent_qualifier
+    }
 }
 
 /// Decision returned by [`WindowManager::request_access`].
@@ -208,6 +229,57 @@ impl WindowManager {
             }
         });
         (expiry, removal)
+    }
+
+    /// Verifies an approval window for opening a Level-3 broker session,
+    /// enforcing both base caller identity/generation AND any optional
+    /// worktree or binding-closure ceiling bound to the approval window.
+    pub fn verify_window_for_session_scope(
+        &mut self,
+        window_id: &str,
+        expected_base_key: &WindowKey,
+        expected_generation: u64,
+        requested_project_root: Option<&str>,
+        requested_binding_ids: Option<&[String]>,
+        now_ms: u64,
+    ) -> (Result<u64, &'static str>, WindowRemoval) {
+        let removal = self.reap_expired(now_ms);
+        let outcome = match self
+            .key_by_window_id
+            .get(window_id)
+            .and_then(|key| self.windows_by_key.get(key))
+        {
+            None => Err(
+                "approval window is missing, expired, or does not match caller scope and policy generation",
+            ),
+            Some(win)
+                if !win.key.matches_base_identity(expected_base_key)
+                    || win.generation != expected_generation =>
+            {
+                Err(
+                    "approval window is missing, expired, or does not match caller scope and policy generation",
+                )
+            }
+            Some(win) => {
+                if let Some(approved_wt) = win.key.worktree_scope.as_deref()
+                    && requested_project_root != Some(approved_wt)
+                {
+                    Err("approval window is scoped to a different worktree")
+                } else if let Some(approved_bindings) = win.key.allowed_binding_ids.as_ref() {
+                    match requested_binding_ids {
+                        Some(req_ids)
+                            if req_ids.iter().all(|id| approved_bindings.contains(id)) =>
+                        {
+                            Ok(win.effective_expires_at_ms())
+                        }
+                        _ => Err("requested broker bindings exceed the approved contract closure"),
+                    }
+                } else {
+                    Ok(win.effective_expires_at_ms())
+                }
+            }
+        };
+        (outcome, removal)
     }
 
     /// Evaluates access for `key` at `now_ms`.
@@ -695,6 +767,8 @@ mod tests {
             environment_class: class,
             app_label: "Terminal".to_owned(),
             agent_qualifier: Some("claude".to_owned()),
+            worktree_scope: None,
+            allowed_binding_ids: None,
         }
     }
 

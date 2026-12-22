@@ -103,14 +103,17 @@ pub fn compose_env_contracts(
     let mut seen_prefixes: BTreeSet<String> = BTreeSet::new();
     let mut inherited_client_keys: BTreeSet<String> = BTreeSet::new();
     let mut contributing_packages: BTreeSet<String> = BTreeSet::new();
+    let mut strict_closure = false;
 
     for contributor in &ordered {
         if contributor.schema.is_empty()
             && contributor.schema.client_prefixes.is_empty()
             && contributor.schema.groups.is_empty()
+            && !contributor.schema.strict_closure
         {
             continue;
         }
+        strict_closure |= contributor.schema.strict_closure;
         if !contributor.is_consumer {
             contributing_packages.insert(contributor.package_name.to_owned());
         }
@@ -215,6 +218,7 @@ pub fn compose_env_contracts(
         client_prefixes,
         groups,
         inherited_client_keys,
+        strict_closure,
     };
 
     let validation_errors = validate_schema(&schema);

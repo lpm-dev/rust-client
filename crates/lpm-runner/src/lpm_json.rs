@@ -1003,7 +1003,10 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
                     lpm_json_digest: Some(loaded.lpm_json_digest),
                     snapshot: Some(loaded.snapshot),
                 });
-                if !loaded.schema.is_empty() || !loaded.schema.groups.is_empty() {
+                if !loaded.schema.is_empty()
+                    || !loaded.schema.groups.is_empty()
+                    || loaded.schema.strict_closure
+                {
                     dep_loaded.push((name, rel, loaded.schema));
                 }
             } else {
