@@ -21,6 +21,7 @@
 
 mod characters;
 mod constraints;
+pub mod contract;
 mod definition;
 mod example;
 mod inheritance;
@@ -64,4 +65,7 @@ pub use unknown_fields::{
 };
 pub use validate::{EnvValidator, ValidationError, ValidationErrorKind, validate, validate_schema};
 
+pub use contract::{
+    ComposedEnvContract, EnvContractConflict, EnvContractContributor, compose_env_contracts,
+};
 pub use definition::{EnvSchemaDefinition, env_schema_preset};

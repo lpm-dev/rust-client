@@ -258,7 +258,8 @@ pub fn inspect_project_env_key(
             "invalid environment variable name '{safe_key}'"
         )));
     }
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+        .map_err(LpmError::EnvValidation)?;
     let ResolvedScriptEnv {
         resolved,
         source: resolution_source,

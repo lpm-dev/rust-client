@@ -144,7 +144,11 @@ struct VerifyPlan {
 }
 
 impl VerifyPlan {
-    fn ensure_target_config_loaded(&mut self, idx: usize) -> Result<(), LpmError> {
+    fn ensure_target_config_loaded(
+        &mut self,
+        idx: usize,
+        workspace: Option<&lpm_workspace::Workspace>,
+    ) -> Result<(), LpmError> {
         if self.targets[idx].loaded_lpm_config.is_some() {
             return Ok(());
         }
@@ -166,6 +170,9 @@ impl VerifyPlan {
             }
             _ => member_lpm,
         };
+        let effective =
+            lpm_runner::lpm_json::apply_workspace_env_contract(dir, effective, workspace)
+                .map_err(LpmError::EnvValidation)?;
         self.targets[idx].loaded_lpm_config = Some(effective);
         Ok(())
     }
@@ -333,7 +340,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
     for &(stage_name, candidate_scripts) in &stage_specs {
         stage_expansions.push((
             stage_name,
-            expand_stage_plan(stage_name, candidate_scripts, &mut plan)?,
+            expand_stage_plan(stage_name, candidate_scripts, &mut plan, workspace.as_ref())?,
         ));
     }
 
@@ -1066,6 +1073,7 @@ fn expand_stage_plan(
     stage_name: &str,
     candidate_scripts: &[&str],
     plan: &mut VerifyPlan,
+    workspace: Option<&lpm_workspace::Workspace>,
 ) -> Result<StageExpansion, LpmError> {
     let n = plan.targets.len();
     let mut primary_scripts: Vec<Option<String>> = vec![None; n];
@@ -1082,7 +1090,7 @@ fn expand_stage_plan(
     let selected_indices = plan.selected_indices.clone();
     let skip_root_delegation = plan.has_selected_workspace_members;
     for idx in selected_indices {
-        plan.ensure_target_config_loaded(idx)?;
+        plan.ensure_target_config_loaded(idx, workspace)?;
         if let Some(script) = pick_stage_task(
             &plan.targets[idx],
             stage_name,
@@ -1105,7 +1113,7 @@ fn expand_stage_plan(
         if !expanded.insert((member_idx, task_name.clone())) {
             continue;
         }
-        plan.ensure_target_config_loaded(member_idx)?;
+        plan.ensure_target_config_loaded(member_idx, workspace)?;
         let (target_name, is_workspace_member, dependencies, inherited_depends_on) = {
             let target = &plan.targets[member_idx];
             let (deps, inherited) = target
@@ -1155,8 +1163,8 @@ fn expand_stage_plan(
                     .collect();
 
                 while let Some((dep_idx, dep_task, up_idx, lenient)) = upstream_edges.pop_front() {
-                    plan.ensure_target_config_loaded(dep_idx)?;
-                    plan.ensure_target_config_loaded(up_idx)?;
+                    plan.ensure_target_config_loaded(dep_idx, workspace)?;
+                    plan.ensure_target_config_loaded(up_idx, workspace)?;
                     let edge_lenient = lenient
                         || plan.targets[dep_idx]
                             .task_config(&dep_task)

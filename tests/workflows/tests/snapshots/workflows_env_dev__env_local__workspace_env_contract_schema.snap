@@ -1,0 +1,29 @@
+---
+source: tests/workflows/tests/harnesses/../env_local.rs
+expression: schema_env
+---
+{
+  "command": "env.schema",
+  "success": true,
+  "context": {
+    "kind": "definition"
+  },
+  "variables": 2,
+  "origins": {},
+  "groupOrigins": {},
+  "dependencies": [],
+  "fingerprint": "[fingerprint]",
+  "diagnostics": [],
+  "workspaceDependencies": [
+    "@acme/auth",
+    "@acme/db"
+  ],
+  "declaredBy": {
+    "DATABASE_URL": [
+      "@acme/db"
+    ],
+    "JWT_SECRET": [
+      "@acme/auth"
+    ]
+  }
+}

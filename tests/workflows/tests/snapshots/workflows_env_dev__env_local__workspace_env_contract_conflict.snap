@@ -1,0 +1,25 @@
+---
+source: tests/workflows/tests/harnesses/../env_local.rs
+expression: env
+---
+{
+  "command": "env.schema",
+  "success": false,
+  "context": {
+    "kind": "definition"
+  },
+  "diagnostics": [
+    {
+      "code": "env.contract_conflict",
+      "phase": "compose",
+      "source": "lpm.json",
+      "pointer": "/envSchema",
+      "key": "JWT_SECRET",
+      "message": "secret variable cannot declare literal defaults or enum values",
+      "packages": [
+        "@acme/auth",
+        "@acme/web"
+      ]
+    }
+  ]
+}

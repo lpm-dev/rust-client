@@ -85,7 +85,8 @@ pub fn load_project_env_with_schema_validation(
     validate_schema: bool,
     policy: OverridePolicy,
 ) -> Result<HashMap<String, String>, LpmError> {
-    let lpm_config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::EnvValidation)?;
+    let lpm_config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+        .map_err(LpmError::EnvValidation)?;
     load_project_env_from_snapshot(
         project_dir,
         env_name,
