@@ -6,7 +6,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::error::LockfileError;
-use crate::fixed_point::{verify_artifact_consistency, verify_frozen_fixed_point_for_layout};
+use crate::fixed_point::{
+    standalone_top_level_sections, verify_artifact_consistency,
+    verify_frozen_fixed_point_for_layout,
+};
 use crate::model::{
     ImporterSnapshot, LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS, LockedPackage, Lockfile,
     ValidatedLockfile, validate_importer_path, workspace_package_id_matches_for_version,
@@ -25,10 +28,19 @@ pub struct SplitConflictedLockfile {
     pub conflicted_package_keys: std::collections::HashSet<String>,
 }
 
-fn parse_workspace_package_table_key(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let rest = trimmed.strip_prefix("[workspace-packages.")?;
-    let rest = rest.strip_suffix(']')?;
+fn strip_toml_table_brackets(line: &str) -> Option<&str> {
+    let clean = strip_toml_inline_comment(line);
+    if let Some(inner) = clean.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+        Some(inner.trim())
+    } else if let Some(inner) = clean.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(inner.trim())
+    } else {
+        None
+    }
+}
+
+fn parse_first_toml_key_segment(rest: &str) -> Option<String> {
+    let rest = rest.trim_start();
     if let Some(after_quote) = rest.strip_prefix('"') {
         let mut key = String::new();
         let mut escaped = false;
@@ -45,15 +57,54 @@ fn parse_workspace_package_table_key(line: &str) -> Option<String> {
             }
         }
         None
+    } else if let Some(after_quote) = rest.strip_prefix('\'') {
+        let end = after_quote.find('\'')?;
+        let key = &after_quote[..end];
+        (!key.is_empty()).then(|| key.to_string())
     } else {
         let key = rest.split('.').next()?.trim();
         (!key.is_empty()).then(|| key.to_string())
     }
 }
 
+fn parse_workspace_package_table_key(line: &str) -> Option<String> {
+    let inner = strip_toml_table_brackets(line)?;
+    let rest = inner.strip_prefix("workspace-packages.")?;
+    parse_first_toml_key_segment(rest)
+}
+
+fn parse_importer_table_key(line: &str) -> Option<String> {
+    let inner = strip_toml_table_brackets(line)?;
+    let rest = inner.strip_prefix("importers.")?;
+    parse_first_toml_key_segment(rest)
+}
+
+fn collect_importer_keys_from_text(content: &str) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for line in content.lines() {
+        if let Some(key) = parse_importer_table_key(line)
+            && validate_importer_path(&key).is_ok()
+        {
+            keys.insert(key);
+        }
+    }
+    keys
+}
+
 fn is_any_toml_table_header(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with('[') && trimmed.ends_with(']')
+    strip_toml_table_brackets(line).is_some()
+}
+
+fn is_non_empty_toml_body_line(line: &str) -> bool {
+    let clean = strip_toml_inline_comment(line);
+    !clean.is_empty() && !is_any_toml_table_header(clean)
+}
+
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -208,8 +259,16 @@ pub fn split_git_conflict_sides(content: &str) -> Result<SplitConflictedLockfile
     let mut hunk_count = 0usize;
     let mut conflicted_package_keys = std::collections::HashSet::new();
     let mut active_ws_pkg_key: Option<String> = None;
+    let mut active_ws_pkg_conflicted = false;
     let mut ours_tail_ws_pkg_key: Option<String> = None;
+    let mut ours_tail_marked = false;
     let mut theirs_tail_ws_pkg_key: Option<String> = None;
+    let mut theirs_tail_marked = false;
+    let mut hunk_candidate_keys: Vec<String> = Vec::new();
+    let mut hunk_ours_hash: u64 = 0;
+    let mut hunk_ours_len: usize = 0;
+    let mut hunk_theirs_hash: u64 = 0;
+    let mut hunk_theirs_len: usize = 0;
 
     for segment in content.split_inclusive('\n') {
         let line = segment
@@ -221,11 +280,15 @@ pub fn split_git_conflict_sides(content: &str) -> Result<SplitConflictedLockfile
         match state {
             ConflictState::Outside => {
                 if let Some(marker_len) = is_ours_marker(line) {
-                    if let Some(key) = &active_ws_pkg_key {
-                        conflicted_package_keys.insert(key.clone());
-                    }
                     ours_tail_ws_pkg_key = active_ws_pkg_key.clone();
                     theirs_tail_ws_pkg_key = active_ws_pkg_key.clone();
+                    ours_tail_marked = active_ws_pkg_conflicted;
+                    theirs_tail_marked = active_ws_pkg_conflicted;
+                    hunk_candidate_keys.clear();
+                    hunk_ours_hash = 0xcbf29ce484222325;
+                    hunk_ours_len = 0;
+                    hunk_theirs_hash = 0xcbf29ce484222325;
+                    hunk_theirs_len = 0;
                     state = ConflictState::InOurs { marker_len };
                     hunk_count += 1;
                 } else if is_base_marker(line).is_some()
@@ -237,9 +300,13 @@ pub fn split_git_conflict_sides(content: &str) -> Result<SplitConflictedLockfile
                     ));
                 } else {
                     if let Some(key) = parse_workspace_package_table_key(line) {
-                        active_ws_pkg_key = Some(key);
+                        if active_ws_pkg_key.as_deref() != Some(key.as_str()) {
+                            active_ws_pkg_conflicted = conflicted_package_keys.contains(&key);
+                            active_ws_pkg_key = Some(key);
+                        }
                     } else if is_any_toml_table_header(line) {
                         active_ws_pkg_key = None;
+                        active_ws_pkg_conflicted = false;
                     }
                     if ours.len().saturating_add(segment.len()) > cap
                         || theirs.len().saturating_add(segment.len()) > cap
@@ -264,11 +331,23 @@ pub fn split_git_conflict_sides(content: &str) -> Result<SplitConflictedLockfile
                         "malformed git conflict markers in lpm.lock (nested or out-of-order marker)".to_string(),
                     ));
                 } else {
+                    fnv1a_update(&mut hunk_ours_hash, segment.as_bytes());
+                    hunk_ours_len = hunk_ours_len.saturating_add(segment.len());
                     if let Some(key) = parse_workspace_package_table_key(line) {
-                        conflicted_package_keys.insert(key.clone());
+                        if !conflicted_package_keys.contains(&key) {
+                            hunk_candidate_keys.push(key.clone());
+                        }
                         ours_tail_ws_pkg_key = Some(key);
+                        ours_tail_marked = true;
                     } else if is_any_toml_table_header(line) {
                         ours_tail_ws_pkg_key = None;
+                        ours_tail_marked = false;
+                    } else if !ours_tail_marked
+                        && is_non_empty_toml_body_line(line)
+                        && let Some(key) = &ours_tail_ws_pkg_key
+                    {
+                        hunk_candidate_keys.push(key.clone());
+                        ours_tail_marked = true;
                     }
                     if ours.len().saturating_add(segment.len()) > cap {
                         return Err(LockfileError::Deserialize(format!(
@@ -292,15 +371,29 @@ pub fn split_git_conflict_sides(content: &str) -> Result<SplitConflictedLockfile
             }
             ConflictState::InTheirs { marker_len } => {
                 if is_theirs_marker(line) == Some(marker_len) {
-                    if let Some(key) = &ours_tail_ws_pkg_key {
-                        conflicted_package_keys.insert(key.clone());
-                    }
-                    if let Some(key) = &theirs_tail_ws_pkg_key {
-                        conflicted_package_keys.insert(key.clone());
+                    let hunk_differs =
+                        hunk_ours_len != hunk_theirs_len || hunk_ours_hash != hunk_theirs_hash;
+                    if hunk_differs {
+                        for key in hunk_candidate_keys.drain(..) {
+                            conflicted_package_keys.insert(key);
+                        }
+                        if ours_tail_ws_pkg_key != theirs_tail_ws_pkg_key {
+                            if let Some(key) = &ours_tail_ws_pkg_key {
+                                conflicted_package_keys.insert(key.clone());
+                            }
+                            if let Some(key) = &theirs_tail_ws_pkg_key {
+                                conflicted_package_keys.insert(key.clone());
+                            }
+                        }
+                    } else {
+                        hunk_candidate_keys.clear();
                     }
                     active_ws_pkg_key = theirs_tail_ws_pkg_key
-                        .clone()
-                        .or_else(|| ours_tail_ws_pkg_key.clone());
+                        .take()
+                        .or_else(|| ours_tail_ws_pkg_key.take());
+                    active_ws_pkg_conflicted = active_ws_pkg_key
+                        .as_deref()
+                        .is_some_and(|k| conflicted_package_keys.contains(k));
                     state = ConflictState::Outside;
                 } else if is_ours_marker(line) == Some(marker_len)
                     || is_base_marker(line) == Some(marker_len)
@@ -310,11 +403,23 @@ pub fn split_git_conflict_sides(content: &str) -> Result<SplitConflictedLockfile
                         "malformed git conflict markers in lpm.lock (nested marker in theirs section)".to_string(),
                     ));
                 } else {
+                    fnv1a_update(&mut hunk_theirs_hash, segment.as_bytes());
+                    hunk_theirs_len = hunk_theirs_len.saturating_add(segment.len());
                     if let Some(key) = parse_workspace_package_table_key(line) {
-                        conflicted_package_keys.insert(key.clone());
+                        if !conflicted_package_keys.contains(&key) {
+                            hunk_candidate_keys.push(key.clone());
+                        }
                         theirs_tail_ws_pkg_key = Some(key);
+                        theirs_tail_marked = true;
                     } else if is_any_toml_table_header(line) {
                         theirs_tail_ws_pkg_key = None;
+                        theirs_tail_marked = false;
+                    } else if !theirs_tail_marked
+                        && is_non_empty_toml_body_line(line)
+                        && let Some(key) = &theirs_tail_ws_pkg_key
+                    {
+                        hunk_candidate_keys.push(key.clone());
+                        theirs_tail_marked = true;
                     }
                     if theirs.len().saturating_add(segment.len()) > cap {
                         return Err(LockfileError::Deserialize(format!(
@@ -468,10 +573,22 @@ where
     }
 
     // Parse each side structurally and drop the raw TOML strings immediately
-    // to avoid holding raw buffers + parsed graphs concurrently.
+    // to avoid holding raw buffers + parsed graphs concurrently. If one side
+    // fails to parse, scan its importer headers before dropping so any importer
+    // unique to the damaged side is recorded in `omitted_importers`.
     let ours_raw = crate::toml_reader::deserialize_lockfile_from_toml(&ours_text);
+    let ours_fallback_importers = if ours_raw.is_err() {
+        collect_importer_keys_from_text(&ours_text)
+    } else {
+        BTreeSet::new()
+    };
     drop(ours_text);
     let theirs_raw = crate::toml_reader::deserialize_lockfile_from_toml(&theirs_text);
+    let theirs_fallback_importers = if theirs_raw.is_err() {
+        collect_importer_keys_from_text(&theirs_text)
+    } else {
+        BTreeSet::new()
+    };
     drop(theirs_text);
 
     match (ours_raw, theirs_raw) {
@@ -499,11 +616,18 @@ where
                     "cannot automatically repair a conflicted migrated lockfile (`resolved-with = \"migrate\"`); resolve the conflict manually".to_string(),
                 ));
             }
-            let (validated, omitted_importers) = if ours.has_workspace_projections() {
+            let (validated, mut omitted_importers) = if ours.has_workspace_projections() {
                 repair_single_workspace_side(ours, &conflicted_package_keys)?
             } else {
                 (validate_single_side(ours)?, Vec::new())
             };
+            let mut omitted_set: BTreeSet<String> = omitted_importers.drain(..).collect();
+            for importer in theirs_fallback_importers {
+                if !validated.as_lockfile().importers.contains_key(&importer) {
+                    omitted_set.insert(importer);
+                }
+            }
+            omitted_importers.extend(omitted_set);
             Ok(ConflictedLockfileRepair {
                 hunk_count,
                 parsed_sides: 1,
@@ -518,11 +642,18 @@ where
                     "cannot automatically repair a conflicted migrated lockfile (`resolved-with = \"migrate\"`); resolve the conflict manually".to_string(),
                 ));
             }
-            let (validated, omitted_importers) = if theirs.has_workspace_projections() {
+            let (validated, mut omitted_importers) = if theirs.has_workspace_projections() {
                 repair_single_workspace_side(theirs, &conflicted_package_keys)?
             } else {
                 (validate_single_side(theirs)?, Vec::new())
             };
+            let mut omitted_set: BTreeSet<String> = omitted_importers.drain(..).collect();
+            for importer in ours_fallback_importers {
+                if !validated.as_lockfile().importers.contains_key(&importer) {
+                    omitted_set.insert(importer);
+                }
+            }
+            omitted_importers.extend(omitted_set);
             Ok(ConflictedLockfileRepair {
                 hunk_count,
                 parsed_sides: 1,
@@ -563,7 +694,7 @@ pub fn repair_clean_merged_lockfile(
         return Ok(None);
     };
     if !raw.has_workspace_projections()
-        || !raw.packages.is_empty()
+        || !standalone_top_level_sections(&raw).is_empty()
         || raw.importers.is_empty()
         || raw.metadata.resolved_with.as_deref() == Some(MIGRATED_LOCKFILE_RESOLVER)
         || raw.metadata.lockfile_version > crate::LOCKFILE_VERSION
@@ -627,21 +758,32 @@ fn remap_snapshot_ids(
     remap: &std::collections::HashMap<String, String>,
     combined_packages: &BTreeMap<String, LockedPackage>,
 ) -> Option<ImporterSnapshot> {
-    if remap.is_empty() {
-        return Some(snap.clone());
+    if snap.locked_packages.len() > combined_packages.len() {
+        return None;
     }
-    let mut cloned = snap.clone();
-    let mut remapped = Vec::with_capacity(snap.locked_packages.len());
+    // Validate existence and deduplicate borrowed canonical IDs BEFORE
+    // cloning `snap` or allocating owned replacement ID strings so repeated
+    // short legacy references cannot amplify into large readable IDs.
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(snap.locked_packages.len());
+    let mut resolved: Vec<&str> = Vec::with_capacity(snap.locked_packages.len());
     for id in &snap.locked_packages {
-        if let Some(next) = remap.get(id) {
-            remapped.push(next.clone());
+        let canonical = if let Some(next) = remap.get(id) {
+            next.as_str()
         } else if combined_packages.contains_key(id) {
-            remapped.push(id.clone());
+            id.as_str()
         } else {
             return None;
+        };
+        if !seen.insert(canonical) {
+            return None;
         }
+        resolved.push(canonical);
     }
-    cloned.locked_packages = remapped;
+    let mut cloned = snap.clone();
+    if !remap.is_empty() {
+        cloned.locked_packages = resolved.into_iter().map(str::to_string).collect();
+    }
     Some(cloned)
 }
 
@@ -723,6 +865,9 @@ fn candidate_snapshot_is_valid(
     version: u32,
     resolver: &str,
 ) -> bool {
+    if snap.locked_packages.len() > combined_packages.len() {
+        return false;
+    }
     let mut single = Lockfile::new_with_resolver(resolver);
     single.metadata.lockfile_version = version;
     let mut seen_ids = std::collections::HashSet::with_capacity(snap.locked_packages.len());
@@ -859,10 +1004,12 @@ fn repair_single_workspace_side(
             max_supported: crate::LOCKFILE_VERSION,
         });
     }
-    if !raw.packages.is_empty() {
-        return Err(LockfileError::Deserialize(
-            "workspace union lockfile cannot contain standalone [[packages]] rows".to_string(),
-        ));
+    let mixed_sections = standalone_top_level_sections(&raw);
+    if !mixed_sections.is_empty() {
+        return Err(LockfileError::Deserialize(format!(
+            "workspace union lockfile cannot contain standalone top-level section(s) {}",
+            mixed_sections.join(", ")
+        )));
     }
 
     let target_version = raw
@@ -1021,10 +1168,16 @@ where
         };
     }
 
-    if (ours_ws && !ours.packages.is_empty()) || (theirs_ws && !theirs.packages.is_empty()) {
-        return Err(LockfileError::Deserialize(
-            "workspace union lockfile cannot contain standalone [[packages]] rows".to_string(),
-        ));
+    for (is_ws, side) in [(ours_ws, &ours), (theirs_ws, &theirs)] {
+        if is_ws {
+            let mixed_sections = standalone_top_level_sections(side);
+            if !mixed_sections.is_empty() {
+                return Err(LockfileError::Deserialize(format!(
+                    "workspace union lockfile cannot contain standalone top-level section(s) {}",
+                    mixed_sections.join(", ")
+                )));
+            }
+        }
     }
 
     // Normalize any standalone side into a workspace union so mixed
@@ -1695,9 +1848,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_repair_handles_reverse_v17_to_v16_rejects_standalone_packages_and_hunk_mangled_rows_omit_only_affected_importers()
-     {
-        // 1. Reverse v17 -> v16 clean merge preserves v17 importer via reverse alias.
+    fn clean_repair_maps_reverse_v17_references_into_v16_workspace_union() {
         let mut v16_union = Lockfile::new();
         v16_union
             .set_lockfile_version(crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES)
@@ -1712,8 +1863,6 @@ mod tests {
             .unwrap();
         let v16_alpha_id = v16_union.workspace_packages.keys().next().unwrap().clone();
         let v17_alpha_id = v17_union.workspace_packages.keys().next().unwrap().clone();
-        // Inject a v17-referencing importer `packages/z` into the v16 union text,
-        // mirroring a clean 3-way git merge where one branch downgraded to v16.
         let mut z_union = v16_union.clone();
         let z_snap = v16_union.importers["packages/a"].clone();
         z_union.importers.insert("packages/z".to_string(), z_snap);
@@ -1737,38 +1886,77 @@ mod tests {
                 .importers
                 .contains_key("packages/z")
         );
+    }
 
-        // 2. Standalone [[packages]] row inside a workspace union must be refused.
+    #[test]
+    fn workspace_repair_rejects_standalone_top_level_sections_on_clean_and_single_side_paths() {
+        let mut v17_union = Lockfile::new();
+        v17_union
+            .absorb_importer("packages/a", standalone_with(&[("alpha", "1.0.0", 'A')]))
+            .unwrap();
+        let base = v17_union.to_toml().unwrap();
+
         let standalone_poison = format!(
-            "{}\n[[packages]]\nname = \"alpha\"\nversion = \"1.0.0\"\nintegrity = \"sha512-{}\"\n",
-            v17_union.to_toml().unwrap(),
+            "{base}\n[[packages]]\nname = \"alpha\"\nversion = \"1.0.0\"\nintegrity = \"sha512-{}\"\n",
             "B".repeat(86)
         );
         assert!(
             repair_clean_merged_lockfile(&standalone_poison)
                 .unwrap()
-                .is_none(),
-            "workspace union with standalone [[packages]] must not be accepted by clean repair"
+                .is_none()
         );
 
-        // 3. Duplicate locked-packages reference rejects snapshot cleanly.
+        let root_aliases_poison = format!("{base}\n[root-aliases]\nfoo = \"alpha\"\n");
+        assert!(
+            repair_clean_merged_lockfile(&root_aliases_poison)
+                .unwrap()
+                .is_none()
+        );
+
+        // Single-side conflict fallback must also reject stray standalone sections.
+        let single_side_poison = format!(
+            "{base}\n<<<<<<< HEAD\n[root-aliases]\nfoo = \"alpha\"\n=======\n[importers.\"packages/b\"\n>>>>>>> feature\n"
+        );
+        let err = repair_conflicted_lockfile(&single_side_poison)
+            .expect_err("single-side workspace repair must reject [root-aliases]");
+        assert!(err.to_string().contains("[root-aliases]"), "err: {err}");
+    }
+
+    #[test]
+    fn duplicate_locked_package_references_are_rejected_before_remap_cloning() {
+        let mut v17_union = Lockfile::new();
+        v17_union
+            .absorb_importer("packages/a", standalone_with(&[("alpha", "1.0.0", 'A')]))
+            .unwrap();
+        let v17_alpha_id = v17_union.workspace_packages.keys().next().unwrap().clone();
         let dup_base_toml = v17_union.to_toml().unwrap();
         let dup_toml = dup_base_toml.replacen(
             &format!("locked-packages = [\n    \"{v17_alpha_id}\","),
             &format!("locked-packages = [\n    \"{v17_alpha_id}\",\n    \"{v17_alpha_id}\","),
             1,
         );
-        assert!(
-            repair_clean_merged_lockfile(&dup_toml).unwrap().is_none(),
-            "importer with duplicate locked-packages references must be omitted"
-        );
+        assert!(repair_clean_merged_lockfile(&dup_toml).unwrap().is_none());
 
-        // 4. A workspace package row corrupted inside a git conflict hunk omits only
-        // the importer referencing it while surviving importers stay intact.
+        // Direct remap_snapshot_ids check with many repeated short legacy IDs.
+        let mut snap = v17_union.importers["packages/a"].clone();
+        snap.locked_packages = vec!["sha256:short".to_string(); 500];
+        let mut remap = std::collections::HashMap::new();
+        remap.insert("sha256:short".to_string(), v17_alpha_id);
+        assert!(remap_snapshot_ids(&snap, &remap, &v17_union.workspace_packages).is_none());
+    }
+
+    #[test]
+    fn hunk_mangled_package_row_and_array_subtable_omit_only_affected_importer_while_clean_tampering_stays_fatal()
+     {
         let mut two_importers = Lockfile::new();
-        two_importers
-            .absorb_importer("packages/a", standalone_with(&[("alpha", "1.0.0", 'A')]))
-            .unwrap();
+        let mut a = standalone_with(&[("alpha", "1.0.0", 'A')]);
+        a.packages[0]
+            .registry_signatures
+            .push(crate::model::LockedRegistrySignature {
+                keyid: Some("SHA256:test-key".to_string()),
+                sig: Some("sig-original".to_string()),
+            });
+        two_importers.absorb_importer("packages/a", a).unwrap();
         two_importers
             .absorb_importer("packages/b", standalone_with(&[("bravo", "1.0.0", 'B')]))
             .unwrap();
@@ -1779,21 +1967,22 @@ mod tests {
             .find(|k| k.starts_with("alpha@"))
             .unwrap()
             .clone();
-        let alpha_header = format!("[workspace-packages.\"{alpha_key}\"]");
-        let alpha_pos = two_toml.find(&alpha_header).unwrap();
-        let (before_alpha, from_alpha) = two_toml.split_at(alpha_pos);
-        // Wrap alpha's version line in a conflict hunk that alters the row so its hash mismatches.
-        let conflicted = format!(
-            "{before_alpha}{}",
-            from_alpha.replacen(
-                "version = \"1.0.0\"",
-                "<<<<<<< HEAD\nversion = \"1.0.1\"\n=======\nversion = \"1.0.2\"\n>>>>>>> feature",
-                1,
-            )
+        let bravo_key = two_importers
+            .workspace_packages
+            .keys()
+            .find(|k| k.starts_with("bravo@"))
+            .unwrap()
+            .clone();
+
+        // 1. Hunk inside `[[workspace-packages."alpha".registry-signatures]]` drops only packages/a.
+        let sig_conflicted = two_toml.replacen(
+            "sig = \"sig-original\"",
+            "<<<<<<< HEAD\nsig = \"sig-ours\"\n=======\nsig = \"sig-theirs\"\n>>>>>>> feature",
+            1,
         );
-        assert!(has_git_conflict_markers(&conflicted));
-        let repaired = repair_conflicted_lockfile(&conflicted)
-            .expect("hunk-mangled package row must drop only affected importer");
+        assert!(has_git_conflict_markers(&sig_conflicted));
+        let repaired = repair_conflicted_lockfile(&sig_conflicted)
+            .expect("hunk inside [[workspace-packages...registry-signatures]] must drop only affected importer");
         assert_eq!(repaired.omitted_importers, vec!["packages/a".to_string()]);
         assert!(
             repaired
@@ -1802,5 +1991,53 @@ mod tests {
                 .importers
                 .contains_key("packages/b")
         );
+
+        // 2. Clean-text tampering in `alpha` followed by an unrelated differing conflict
+        // starting at `[workspace-packages."bravo"]` must remain fatal.
+        let alpha_header = format!("[workspace-packages.\"{alpha_key}\"]");
+        let bravo_header = format!("[workspace-packages.\"{bravo_key}\"]");
+        let alpha_pos = two_toml.find(&alpha_header).unwrap();
+        let (before_alpha, from_alpha) = two_toml.split_at(alpha_pos);
+        let tampered_then_bravo_conflict = format!(
+            "{before_alpha}{}",
+            from_alpha
+                .replacen("version = \"1.0.0\"", "version = \"1.0.9\"", 1)
+                .replacen(
+                    &bravo_header,
+                    &format!(
+                        "<<<<<<< HEAD\n{bravo_header}\n=======\n{bravo_header} # branch\n>>>>>>> feature"
+                    ),
+                    1,
+                )
+        );
+        let err = repair_conflicted_lockfile(&tampered_then_bravo_conflict)
+            .expect_err("clean-text tampering before unrelated conflict must stay fatal");
+        assert!(is_fatal_conflict_repair_error(&err), "err: {err}");
+    }
+
+    #[test]
+    fn single_side_fallback_records_importers_unique_to_unparseable_side_as_omitted() {
+        let mut union = Lockfile::new();
+        union
+            .absorb_importer("packages/a", standalone_with(&[("alpha", "1.0.0", 'A')]))
+            .unwrap();
+        let base = union.to_toml().unwrap();
+        let conflicted = format!(
+            "{base}\n<<<<<<< HEAD\n=======\n[importers.\"packages/new-member\"]\nlocked-packages = [broken\n>>>>>>> feature\n"
+        );
+        let repaired = repair_conflicted_lockfile(&conflicted)
+            .expect("single-side fallback should succeed from valid ours side");
+        assert_eq!(repaired.parsed_sides, 1);
+        assert!(repaired.dropped_side_note.is_some());
+        assert_eq!(
+            repaired.omitted_importers,
+            vec!["packages/new-member".to_string()]
+        );
+    }
+
+    #[test]
+    fn clean_repair_refuses_inputs_exceeding_lockfile_size_cap() {
+        let oversized = " ".repeat(crate::TOML_LOCKFILE_SIZE_CAP_BYTES as usize + 1);
+        assert!(repair_clean_merged_lockfile(&oversized).unwrap().is_none());
     }
 }

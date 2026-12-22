@@ -246,21 +246,37 @@ impl WorkspaceLockfileCoordinator {
                             },
                         )
                         .map_err(|repair_err| {
-                            LpmError::Lockfile(format!(
-                                "failed to repair git merge conflicts in {}: {repair_err}\n  hint: run `git checkout --ours lpm.lock && lpm install` (or `--theirs`) to regenerate a clean lockfile",
-                                path.display()
-                            ))
+                            if lpm_lockfile::is_fatal_conflict_repair_error(&repair_err) {
+                                LpmError::Lockfile(format!(
+                                    "failed to repair git merge conflicts in {}: {repair_err}",
+                                    path.display()
+                                ))
+                            } else {
+                                LpmError::Lockfile(format!(
+                                    "failed to repair git merge conflicts in {}: {repair_err}\n  hint: run `git checkout --ours lpm.lock && lpm install` (or `--theirs`) to regenerate a clean lockfile",
+                                    path.display()
+                                ))
+                            }
                         })?;
                         repaired_conflict = true;
                         conflict_omitted_importers
                             .extend(repaired.omitted_importers.iter().cloned());
                         if !json_output {
                             if let Some(note) = &repaired.dropped_side_note {
-                                crate::output::warn(&format!(
-                                    "Detected {} git merge conflict hunk(s) in {}; repaired from one surviving side ({note}) and re-resolving.",
-                                    repaired.hunk_count,
-                                    path.display()
-                                ));
+                                if repaired.omitted_importers.is_empty() {
+                                    crate::output::warn(&format!(
+                                        "Detected {} git merge conflict hunk(s) in {}; repaired from one surviving side ({note}) and re-resolving.",
+                                        repaired.hunk_count,
+                                        path.display()
+                                    ));
+                                } else {
+                                    crate::output::warn(&format!(
+                                        "Detected {} git merge conflict hunk(s) in {}; repaired from one surviving side ({note}) and re-resolving omitted importer(s): {}.",
+                                        repaired.hunk_count,
+                                        path.display(),
+                                        repaired.omitted_importers.join(", ")
+                                    ));
+                                }
                             } else if !repaired.omitted_importers.is_empty() {
                                 crate::output::warn(&format!(
                                     "Detected {} git merge conflict hunk(s) in {}; repaired surviving importers and re-resolving damaged importer(s): {}.",
