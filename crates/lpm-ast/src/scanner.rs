@@ -20,19 +20,22 @@ use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, OpenOptions};
 use dashmap::DashMap;
 use oxc_allocator::Allocator;
+use oxc_ast::AstKind;
 use oxc_ast::ast::{
     CallExpression, Expression, ImportExpression, TSImportEqualsDeclaration, TSImportType,
     TSModuleReference,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
-    walk_call_expression, walk_expression, walk_import_expression, walk_statement,
-    walk_ts_import_equals_declaration, walk_ts_import_type,
+    walk_call_expression, walk_expression, walk_import_expression, walk_jsx_member_expression,
+    walk_statement, walk_ts_import_equals_declaration, walk_ts_import_type, walk_ts_type,
+    walk_ts_type_name,
 };
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::panic::AssertUnwindSafe;
 
 // ─── Source Scanner ────────────────────────────────────────────────
 
@@ -480,6 +483,11 @@ fn decode_source_import_cache(bytes: &[u8]) -> Option<HashMap<String, CachedFile
 
 const SOURCE_SCAN_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 const OXC_STACK_RED_ZONE: usize = 256 * 1024;
+pub(crate) const OXC_UNWIND_BELOW_FLOOR: usize = 64 * 1024;
+const PARSE_SPECULATION_PER_BYTE: u64 = 2;
+const PARSE_SPECULATION_FLOOR: u64 = 64 * 1024;
+
+pub(crate) struct VisitorStackExhausted;
 
 #[inline]
 pub(crate) fn stack_address() -> usize {
@@ -491,6 +499,13 @@ pub(crate) fn current_oxc_stack_floor() -> Option<usize> {
     let remaining = stacker::remaining_stack()?;
     (remaining > 2 * OXC_STACK_RED_ZONE)
         .then(|| stack_address().saturating_sub(remaining) + OXC_STACK_RED_ZONE)
+}
+
+#[inline]
+pub(crate) fn parse_speculation_budget(source: &str) -> u64 {
+    (source.len() as u64)
+        .saturating_mul(PARSE_SPECULATION_PER_BYTE)
+        .max(PARSE_SPECULATION_FLOOR)
 }
 
 pub(crate) fn source_scan_pool() -> Option<&'static rayon::ThreadPool> {
@@ -1520,13 +1535,33 @@ fn parse_imports_from_source(
     allocator: &mut Allocator,
 ) -> io::Result<(Vec<SourceImport>, Vec<CachedRawImport>, bool)> {
     allocator.reset();
-    let stack_floor = current_oxc_stack_floor().unwrap_or(0);
+    let Some(stack_floor) = current_oxc_stack_floor() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "insufficient stack space to safely parse source file at {}",
+                display_path.display()
+            ),
+        ));
+    };
     let parsed = Parser::new(allocator, content, source_type)
         .with_options(ParseOptions {
             stack_floor,
+            speculation_budget: parse_speculation_budget(content),
             ..ParseOptions::default()
         })
         .parse();
+    if parsed.speculation_budget_exhausted {
+        drop(parsed);
+        allocator.reset();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "source file exceeds parser speculation budget at {}",
+                display_path.display()
+            ),
+        ));
+    }
     if parsed.stack_exhausted {
         drop(parsed);
         allocator.reset();
@@ -1579,8 +1614,20 @@ fn parse_imports_from_source(
             stack_floor,
             stopped: false,
         };
-        runtime_imports.visit_program(&parsed.program);
-        if runtime_imports.stopped {
+        let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            runtime_imports.visit_program(&parsed.program);
+        }));
+        let hit_depth_limit = match unwound {
+            Ok(()) => runtime_imports.stopped,
+            Err(payload) => {
+                if payload.is::<VisitorStackExhausted>() {
+                    true
+                } else {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        };
+        if hit_depth_limit {
             drop(parsed);
             allocator.reset();
             return Err(io::Error::new(
@@ -1847,6 +1894,14 @@ impl RuntimeImportCollector<'_, '_> {
 }
 
 impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
+    fn enter_node(&mut self, _kind: AstKind<'a>) {
+        if self.stack_floor != 0
+            && stack_address() < self.stack_floor.saturating_sub(OXC_UNWIND_BELOW_FLOOR)
+        {
+            std::panic::resume_unwind(Box::new(VisitorStackExhausted));
+        }
+    }
+
     fn visit_expression(&mut self, expr: &Expression<'a>) {
         if self.reached_floor() {
             return;
@@ -1859,6 +1914,27 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
             return;
         }
         walk_statement(self, stmt);
+    }
+
+    fn visit_ts_type(&mut self, ty: &oxc_ast::ast::TSType<'a>) {
+        if self.reached_floor() {
+            return;
+        }
+        walk_ts_type(self, ty);
+    }
+
+    fn visit_ts_type_name(&mut self, name: &oxc_ast::ast::TSTypeName<'a>) {
+        if self.reached_floor() {
+            return;
+        }
+        walk_ts_type_name(self, name);
+    }
+
+    fn visit_jsx_member_expression(&mut self, expr: &oxc_ast::ast::JSXMemberExpression<'a>) {
+        if self.reached_floor() {
+            return;
+        }
+        walk_jsx_member_expression(self, expr);
     }
 
     fn visit_ts_import_type(&mut self, import: &TSImportType<'a>) {

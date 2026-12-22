@@ -9,10 +9,11 @@ pub mod scanner;
 pub use edges::{
     DiscoveredSymlink, EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdge,
     ModuleEdgeKind, ScannedSourceFile, SkippedSourceFile, SpecifierClass, TsconfigPathMapping,
-    WorkspaceEdgeTarget, classify_specifier, expand_wildcard_bounded, is_unc_or_device_path,
+    WorkspaceEdgeTarget, classify_specifier, expand_wildcard_bounded,
+    is_governance_skipped_root_dir, is_unc_or_device_path, resolve_absolute_path_in_workspace,
     resolve_edge_targets, resolve_edge_targets_with_root, resolve_member_relative_to_workspace,
     resolve_relative_posix_path, resolve_subpath_import, resolve_tsconfig_alias, run_in_scan_pool,
-    scan_member_edges_checked, scan_member_edges_with_options,
+    scan_member_edges_checked, scan_member_edges_with_options, scan_single_file_edges_in_dir,
 };
 pub use phantom::{
     ImportVerification, PhantomDepResult, PhantomImport, UnresolvedImport,
