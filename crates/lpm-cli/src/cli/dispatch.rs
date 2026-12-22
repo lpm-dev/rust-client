@@ -3571,7 +3571,7 @@ async fn async_main(
             } else {
                 if grouped && !cli.json {
                     crate::install_ui::warn_untrusted(
-                        "`--grouped` requires a workspace selector (`--all`, `--filter`, or `--affected`); running single-project check",
+                        "`--grouped` requires a workspace selector (`--all`, `--filter`, `--filter-prod`, or `--affected`); running single-project check",
                     );
                 }
                 commands::tools::check(&cwd, &args, engine, cli.json).await

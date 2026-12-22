@@ -39,6 +39,8 @@ impl TurboMigrationPlan {
     }
 }
 
+const MAX_PACKAGE_LEVEL_TURBO_OVERRIDE_ENTRIES: usize = 10_000;
+
 /// Build a translation plan from `<project_dir>/turbo.json` into root and/or
 /// member `lpm.json` files without mutating disk.
 pub fn build_plan(
@@ -49,13 +51,12 @@ pub fn build_plan(
     let turbo_path = project_dir.join("turbo.json");
     let turbo_jsonc_path = project_dir.join("turbo.jsonc");
 
-    let mut members_with_own_turbo: Vec<PathBuf> = Vec::new();
+    let mut members_with_own_turbo: BTreeMap<PathBuf, String> = BTreeMap::new();
     for (member_name, member_dir) in workspace_members {
         if member_dir.join("turbo.json").exists() || member_dir.join("turbo.jsonc").exists() {
-            members_with_own_turbo.push(member_dir.clone());
-            plan.warnings.push(format!(
-                "workspace member `{member_name}` defines its own `turbo.json`/`turbo.jsonc`; disabled inherited root caching on that member until its package-level Turbo config is migrated manually"
-            ));
+            members_with_own_turbo
+                .entry(member_dir.clone())
+                .or_insert_with(|| member_name.clone());
         }
     }
 
@@ -250,33 +251,77 @@ pub fn build_plan(
     }
 
     // Any workspace member that defines its own package-level `turbo.json` or
-    // `turbo.jsonc` may disable caching or exclude private outputs; do not let
-    // migrated root cached tasks silently inherit into that member.
-    if !members_with_own_turbo.is_empty()
-        && let Some(root_tasks) = per_dir_tasks.get(project_dir)
-    {
-        let root_cached_names: Vec<String> = root_tasks
-            .iter()
-            .filter_map(|(name, val)| {
-                val.get("cache")
-                    .and_then(Value::as_bool)
-                    .filter(|&c| c)
-                    .map(|_| name.clone())
+    // `turbo.jsonc` may disable caching or exclude private outputs; force
+    // caching off on BOTH inherited root cached tasks AND any root `member#task`
+    // entries targeting that member so private outputs never enter the cache.
+    let root_cached_names: Vec<String> = per_dir_tasks
+        .get(project_dir)
+        .map(|root_tasks| {
+            root_tasks
+                .iter()
+                .filter_map(|(name, val)| {
+                    val.get("cache")
+                        .and_then(Value::as_bool)
+                        .filter(|&c| c)
+                        .map(|_| name.clone())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !members_with_own_turbo.is_empty() {
+        let expansion_count = members_with_own_turbo
+            .len()
+            .saturating_mul(root_cached_names.len());
+        if expansion_count > MAX_PACKAGE_LEVEL_TURBO_OVERRIDE_ENTRIES {
+            plan.errors.push(format!(
+                "package-level Turbo safeguard expansion ({} members x {} cached root tasks = {} entries) exceeds limit of {MAX_PACKAGE_LEVEL_TURBO_OVERRIDE_ENTRIES}; migrate package-level `turbo.json` files manually",
+                members_with_own_turbo.len(),
+                root_cached_names.len(),
+                expansion_count
+            ));
+            return plan;
+        }
+        let disabled_override = || {
+            serde_json::json!({
+                "cache": false,
+                "outputs": [],
+                "inputs": [],
+                "cacheEnv": null
             })
-            .collect();
-        if !root_cached_names.is_empty() {
-            for member_dir in &members_with_own_turbo {
+        };
+        for (member_dir, member_name) in &members_with_own_turbo {
+            let mut disabled_any = false;
+            if let Some(member_tasks) = per_dir_tasks.get_mut(member_dir) {
+                for task_val in member_tasks.values_mut() {
+                    if let Some(obj) = task_val.as_object_mut()
+                        && obj.get("cache").and_then(Value::as_bool) != Some(false)
+                    {
+                        obj.insert("cache".to_string(), Value::Bool(false));
+                        obj.insert("outputs".to_string(), Value::Array(Vec::new()));
+                        obj.insert("inputs".to_string(), Value::Array(Vec::new()));
+                        obj.insert("cacheEnv".to_string(), Value::Null);
+                        disabled_any = true;
+                    }
+                }
+            }
+            if !root_cached_names.is_empty() {
                 let entry = per_dir_tasks.entry(member_dir.clone()).or_default();
                 for task_name in &root_cached_names {
                     entry.entry(task_name.clone()).or_insert_with(|| {
-                        serde_json::json!({
-                            "cache": false,
-                            "outputs": [],
-                            "inputs": [],
-                            "cacheEnv": null
-                        })
+                        disabled_any = true;
+                        disabled_override()
                     });
                 }
+            }
+            if disabled_any {
+                plan.warnings.push(format!(
+                    "workspace member `{member_name}` defines its own `turbo.json`/`turbo.jsonc`; disabled caching on migrated tasks for that member until its package-level Turbo config is migrated manually"
+                ));
+            } else {
+                plan.warnings.push(format!(
+                    "workspace member `{member_name}` defines its own `turbo.json`/`turbo.jsonc`; package-level Turbo configs are not migrated automatically"
+                ));
             }
         }
     }
@@ -342,9 +387,22 @@ pub fn build_plan(
 
         let mut merged_tasks = existing_tasks;
         let mut tasks_added = Vec::new();
+        let member_has_own_turbo = members_with_own_turbo.contains_key(&dir);
 
         for (task_name, task_val) in tasks {
             if let Some(existing_val) = merged_tasks.get(&task_name) {
+                let existing_disables_cache =
+                    existing_val.get("cache").and_then(Value::as_bool) == Some(false);
+                if member_has_own_turbo
+                    && !existing_disables_cache
+                    && root_cached_names.iter().any(|n| n == &task_name)
+                {
+                    plan.errors.push(format!(
+                        "{} already defines `tasks.{task_name}` without `\"cache\": false` while also having its own `turbo.json`/`turbo.jsonc`; it would inherit root caching unless `\"cache\": false` is set explicitly",
+                        target_path.display()
+                    ));
+                    continue;
+                }
                 if existing_val != &task_val {
                     plan.warnings.push(format!(
                         "{} already defines `tasks.{task_name}` with different settings; kept existing definition and skipped `turbo.json` translation",
@@ -554,19 +612,28 @@ fn translate_task(
                         ));
                         continue;
                     }
-                    if let Err(reason) = lpm_common::validate_project_glob(pattern) {
+                    // Turbo treats trailing-slash directory patterns (e.g. `src/`)
+                    // as recursive; expand to `src/**` so LPM's glob walker hashes
+                    // directory contents instead of only the directory entry.
+                    let normalized = if pattern.ends_with('/') {
+                        format!("{pattern}**")
+                    } else {
+                        pattern.to_string()
+                    };
+                    if let Err(reason) = lpm_common::validate_project_glob(&normalized) {
                         saw_unsafe_input = true;
                         warnings.push(format!(
                             "turbo.json task `{raw_key}.inputs` glob `{pattern}` was skipped ({reason}); disabled caching on `{raw_key}` to avoid stale cache hits"
                         ));
                         continue;
                     }
-                    custom_inputs.push(pattern.to_string());
+                    custom_inputs.push(normalized);
                 }
                 if saw_turbo_default {
                     if !custom_inputs.is_empty() {
+                        saw_unsafe_input = true;
                         warnings.push(format!(
-                            "turbo.json task `{raw_key}.inputs` combines `$TURBO_DEFAULT$` with extra patterns; omitted `inputs` so LPM keeps its built-in output-excluding defaults (review custom inputs: {})",
+                            "turbo.json task `{raw_key}.inputs` combines `$TURBO_DEFAULT$` with extra patterns ({}); disabled caching on `{raw_key}` so edits to extra inputs cannot produce stale cache hits",
                             custom_inputs.join(", ")
                         ));
                     }
@@ -1086,5 +1153,105 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("package-level Turbo config"))
         );
+    }
+
+    #[test]
+    fn package_level_turbo_config_forces_cache_false_on_scoped_root_overrides_and_blocks_inheriting_lpm_json()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let web_dir = root.join("apps/web");
+        let existing_dir = root.join("apps/existing");
+        for p in [&web_dir, &existing_dir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(
+            web_dir.join("turbo.json"),
+            r#"{"tasks":{"build":{"cache":false}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            existing_dir.join("turbo.json"),
+            r#"{"tasks":{"build":{"cache":false}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            existing_dir.join("lpm.json"),
+            r#"{"tasks":{"build":{"dependsOn":["codegen"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("turbo.json"),
+            r#"{
+                "tasks": {
+                    "build": { "outputs": ["dist/**"] },
+                    "@acme/web#build": { "outputs": ["dist/**", "private/**"] }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // 1. Scoped root override targeting a member with its own turbo.json must
+        // be forced to `cache: false` with empty outputs.
+        let web_plan = build_plan(root, &[("@acme/web".to_string(), web_dir.clone())]);
+        assert!(
+            !web_plan.has_blocking_errors(),
+            "errors: {:?}",
+            web_plan.errors
+        );
+        let web_write = web_plan
+            .files_to_write
+            .iter()
+            .find(|w| w.path == web_dir.join("lpm.json"))
+            .unwrap();
+        let web_json: Value = serde_json::from_str(&web_write.rendered_json).unwrap();
+        assert_eq!(web_json["tasks"]["build"]["cache"], Value::Bool(false));
+        assert_eq!(web_json["tasks"]["build"]["outputs"], serde_json::json!([]));
+
+        // 2. Existing member `lpm.json` omitting `"cache": false` while also having
+        // its own `turbo.json` must fail with a blocking error rather than inherit root caching.
+        let existing_plan = build_plan(root, &[("@acme/existing".to_string(), existing_dir)]);
+        assert!(
+            existing_plan.has_blocking_errors(),
+            "expected blocking error for existing lpm.json inheriting root cache"
+        );
+    }
+
+    #[test]
+    fn turbo_inputs_expand_trailing_slash_dirs_recursively_and_disable_cache_on_mixed_turbo_default()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("turbo.json"),
+            r#"{
+                "tasks": {
+                    "build": {
+                        "inputs": ["src/", "!src/generated/**"],
+                        "outputs": ["dist/**"]
+                    },
+                    "schema": {
+                        "inputs": ["$TURBO_DEFAULT$", "schemas/**/*.graphql"],
+                        "outputs": ["gen/**"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let plan = build_plan(root, &[]);
+        assert!(!plan.has_blocking_errors(), "errors: {:?}", plan.errors);
+        let root_write = plan
+            .files_to_write
+            .iter()
+            .find(|w| w.path == root.join("lpm.json"))
+            .unwrap();
+        let root_json: Value = serde_json::from_str(&root_write.rendered_json).unwrap();
+        assert_eq!(root_json["tasks"]["build"]["cache"], Value::Bool(true));
+        assert_eq!(
+            root_json["tasks"]["build"]["inputs"],
+            serde_json::json!(["src/**"])
+        );
+        assert_eq!(root_json["tasks"]["schema"]["cache"], Value::Bool(false));
     }
 }

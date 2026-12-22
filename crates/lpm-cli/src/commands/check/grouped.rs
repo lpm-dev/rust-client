@@ -1236,17 +1236,20 @@ mod tests {
         let pkg_plain = root.join("packages/plain");
         let pkg_empty_files = root.join("packages/empty-files");
         let pkg_local_types = root.join("packages/local-types");
+        let pkg_nested_types = root.join("packages/group/nested-types");
         let pkg_explicit_excl = root.join("packages/explicit-excl");
         for p in [
             &pkg_excl,
             &pkg_plain,
             &pkg_empty_files,
             &pkg_local_types,
+            &pkg_nested_types,
             &pkg_explicit_excl,
         ] {
             std::fs::create_dir_all(p).unwrap();
         }
         std::fs::create_dir_all(pkg_local_types.join("node_modules/@types")).unwrap();
+        std::fs::create_dir_all(root.join("packages/group/node_modules/@types")).unwrap();
 
         std::fs::write(
             pkg_excl.join("tsconfig.json"),
@@ -1265,6 +1268,11 @@ mod tests {
         .unwrap();
         std::fs::write(
             pkg_local_types.join("tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true},"include":["src/**/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_nested_types.join("tsconfig.json"),
             r#"{"compilerOptions":{"strict":true},"include":["src/**/*"]}"#,
         )
         .unwrap();
@@ -1302,12 +1310,18 @@ mod tests {
                     path: pkg_explicit_excl,
                     tsgo_pin: None,
                 },
+                GroupedMemberInput {
+                    index: 5,
+                    path: pkg_nested_types,
+                    tsgo_pin: None,
+                },
             ],
         );
 
         // pkg_plain (1) and pkg_explicit_excl (4) group together; pkg_excl (0)
         // has external exclude `**/fixtures/**` so it must NOT group with them;
-        // pkg_empty_files (2) and pkg_local_types (3) must be rejected.
+        // pkg_empty_files (2), pkg_local_types (3), and pkg_nested_types (5,
+        // which has an intermediate ancestor `node_modules/@types`) must be rejected.
         assert_eq!(groups.len(), 1, "groups: {groups:?}");
         assert_eq!(groups[0].member_indices, vec![1, 4]);
         assert!(
