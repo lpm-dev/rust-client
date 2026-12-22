@@ -333,7 +333,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
     for &(stage_name, candidate_scripts) in &stage_specs {
         stage_expansions.push((
             stage_name,
-            expand_stage_plan(stage_name, candidate_scripts, &mut plan, workspace.as_ref())?,
+            expand_stage_plan(stage_name, candidate_scripts, &mut plan)?,
         ));
     }
 
@@ -343,6 +343,20 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
             if !tasks.is_empty() {
                 scheduled_members[idx] = true;
             }
+        }
+    }
+
+    if let Some(ws) = workspace.as_ref() {
+        let resolver = lpm_runner::lpm_json::WorkspaceEnvContractResolver::new(ws);
+        for (idx, &scheduled) in scheduled_members.iter().enumerate() {
+            if !scheduled {
+                continue;
+            }
+            let current = plan.targets[idx].loaded_lpm_config.take().flatten();
+            let composed = resolver
+                .apply(&plan.targets[idx].dir, current)
+                .map_err(LpmError::EnvValidation)?;
+            plan.targets[idx].loaded_lpm_config = Some(composed);
         }
     }
 
@@ -1066,7 +1080,6 @@ fn expand_stage_plan(
     stage_name: &str,
     candidate_scripts: &[&str],
     plan: &mut VerifyPlan,
-    workspace: Option<&lpm_workspace::Workspace>,
 ) -> Result<StageExpansion, LpmError> {
     let n = plan.targets.len();
     let mut primary_scripts: Vec<Option<String>> = vec![None; n];
@@ -1233,28 +1246,6 @@ fn expand_stage_plan(
                 }
                 pending.push_back((member_idx, dep));
             }
-        }
-    }
-
-    if let Some(ws) = workspace {
-        let resolver = lpm_runner::lpm_json::WorkspaceEnvContractResolver::new(ws);
-        for (idx, tasks) in scheduled_tasks.iter().enumerate() {
-            if tasks.is_empty() {
-                continue;
-            }
-            let already_composed = plan.targets[idx]
-                .loaded_lpm_config
-                .as_ref()
-                .and_then(|cfg| cfg.as_ref())
-                .is_some_and(|cfg| cfg.env_contract_origins.is_some());
-            if already_composed {
-                continue;
-            }
-            let current = plan.targets[idx].loaded_lpm_config.take().flatten();
-            let composed = resolver
-                .apply(&plan.targets[idx].dir, current)
-                .map_err(LpmError::EnvValidation)?;
-            plan.targets[idx].loaded_lpm_config = Some(composed);
         }
     }
 

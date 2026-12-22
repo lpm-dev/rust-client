@@ -1388,8 +1388,8 @@ pub async fn run(
         lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, Some(cfg), None)
             .map_err(LpmError::EnvValidation)?
     } else {
-        lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-            .map_err(LpmError::EnvValidation)?
+        lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+            .map_err(lpm_runner::lpm_json::LpmJsonContractError::into_lpm_error)?
     };
     let lpm_config = lpm_config
         .map(|mut config| {

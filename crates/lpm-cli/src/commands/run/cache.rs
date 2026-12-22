@@ -466,7 +466,12 @@ fn build_task_context(
             }
             (None, None) => !project_dir.join("lpm.json").exists(),
         };
-        let captured_sources_unchanged = root_lpm_unchanged && member_lpm_unchanged;
+        let dep_schemas_unchanged = provided_config
+            .env_contract_origins
+            .as_ref()
+            .is_none_or(|meta| meta.verify_dependency_schemas().is_ok());
+        let captured_sources_unchanged =
+            root_lpm_unchanged && member_lpm_unchanged && dep_schemas_unchanged;
         if !captured_sources_unchanged {
             let ws_root = provided_config
                 .inherited_from_workspace_root
@@ -481,6 +486,14 @@ fn build_task_context(
                     .env_schema_resolution
                     .as_ref()
                     .map(|snapshot| snapshot.fingerprint)
+                || current_config
+                    .as_ref()
+                    .and_then(|config| config.env_contract_origins.as_ref())
+                    .map(|meta| meta.composed_fingerprint)
+                    != provided_config
+                        .env_contract_origins
+                        .as_ref()
+                        .map(|meta| meta.composed_fingerprint)
             {
                 return Ok(None);
             }
@@ -768,6 +781,10 @@ fn build_task_context(
         snapshot
             .verify_dependencies()
             .map_err(|error| LpmError::EnvValidation(error.to_string()))?;
+    }
+    if let Some(meta) = config_ref.and_then(|config| config.env_contract_origins.as_ref()) {
+        meta.verify_dependency_schemas()
+            .map_err(LpmError::EnvValidation)?;
     }
     let mut dependency_pairs = dependency_identity_pairs(dependency_identities);
     // A command the task starts can read any environment's overrides, so

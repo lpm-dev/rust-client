@@ -1403,8 +1403,8 @@ pub fn run_services(
     services: &HashMap<String, ServiceConfig>,
     options: OrchestratorOptions,
 ) -> Result<(), LpmError> {
-    let config = crate::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = crate::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(crate::lpm_json::LpmJsonContractError::into_lpm_error)?;
     run_services_with_config(project_dir, services, config.as_ref(), options)
 }
 

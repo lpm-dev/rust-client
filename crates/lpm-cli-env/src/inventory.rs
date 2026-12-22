@@ -401,7 +401,9 @@ pub(super) fn vars_ls(project_dir: &std::path::Path, json_output: bool) -> Resul
         .map_err(LpmError::Env)?
         .map(str::to_owned);
     let sync_summary = manifest.vault.sync_summary();
-    let config = manifest.config;
+    let config =
+        lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, manifest.config, None)
+            .map_err(LpmError::Env)?;
 
     let empty_env_map = HashMap::new();
     let env_map = config.as_ref().map_or(&empty_env_map, |c| &c.env);

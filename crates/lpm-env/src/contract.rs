@@ -95,11 +95,8 @@ pub fn compose_env_contracts(
             .then_with(|| a.member_path.cmp(b.member_path))
     });
 
-    let mut vars: HashMap<String, EnvVarRule> = HashMap::new();
+    let mut var_entries: BTreeMap<String, Vec<(&str, bool, &EnvVarRule)>> = BTreeMap::new();
     let mut var_origins: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    // Tracks whether a variable was declared `required: true` without a local default
-    // so another package's default cannot silently satisfy that requirement.
-    let mut var_strictly_required: BTreeSet<String> = BTreeSet::new();
     let mut groups: HashMap<String, VarGroup> = HashMap::new();
     let mut group_origins: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut client_prefixes: Vec<String> = Vec::new();
@@ -149,56 +146,21 @@ pub fn compose_env_contracts(
             {
                 inherited_client_keys.insert(key.clone());
             }
-            let incoming_strict_req =
-                incoming.required && incoming.default.is_none() && incoming.defaults_in.is_empty();
-            if let Some(existing) = vars.get(key) {
-                let origins = var_origins.entry(key.clone()).or_default();
-                let mut packages = origins.clone();
-                if !packages.iter().any(|p| p == contributor.package_name) {
-                    packages.push(contributor.package_name.to_owned());
-                }
-                let lhs_strict_req = var_strictly_required.contains(key);
-                let merged = merge_var_rule(
-                    key,
-                    existing,
-                    incoming,
-                    lhs_strict_req,
-                    incoming_strict_req,
-                    contributor.is_consumer,
-                    &packages,
-                )?;
-                if merged.default.is_none()
-                    && merged.defaults_in.is_empty()
-                    && (lhs_strict_req || incoming_strict_req)
-                {
-                    var_strictly_required.insert(key.clone());
-                } else if contributor.is_consumer
-                    && (incoming.default.is_some() || !incoming.defaults_in.is_empty())
-                {
-                    var_strictly_required.remove(key);
-                }
-                vars.insert(key.clone(), merged);
-                if !origins.iter().any(|p| p == contributor.package_name) {
-                    origins.push(contributor.package_name.to_owned());
-                }
-            } else {
-                if vars.len() >= MAX_COMPOSED_VARS {
-                    return Err(EnvContractConflict::new(
-                        key.clone(),
-                        format!(
-                            "composed envSchema exceeds maximum of {MAX_COMPOSED_VARS} variables"
-                        ),
-                        vec![contributor.package_name.to_owned()],
-                    ));
-                }
-                if incoming_strict_req {
-                    var_strictly_required.insert(key.clone());
-                }
-                vars.insert(key.clone(), incoming.clone());
-                var_origins
-                    .entry(key.clone())
-                    .or_default()
-                    .push(contributor.package_name.to_owned());
+            if !var_entries.contains_key(key) && var_entries.len() >= MAX_COMPOSED_VARS {
+                return Err(EnvContractConflict::new(
+                    key.clone(),
+                    format!("composed envSchema exceeds maximum of {MAX_COMPOSED_VARS} variables"),
+                    vec![contributor.package_name.to_owned()],
+                ));
+            }
+            var_entries.entry(key.clone()).or_default().push((
+                contributor.package_name,
+                contributor.is_consumer,
+                incoming,
+            ));
+            let origins = var_origins.entry(key.clone()).or_default();
+            if !origins.iter().any(|p| p == contributor.package_name) {
+                origins.push(contributor.package_name.to_owned());
             }
         }
 
@@ -239,6 +201,13 @@ pub fn compose_env_contracts(
                     .push(contributor.package_name.to_owned());
             }
         }
+    }
+
+    let mut vars: HashMap<String, EnvVarRule> = HashMap::with_capacity(var_entries.len());
+    for (key, entries) in var_entries {
+        let packages = var_origins.get(&key).cloned().unwrap_or_default();
+        let merged = merge_var_entries(&key, &entries, &packages)?;
+        vars.insert(key, merged);
     }
 
     let schema = EnvSchema {
@@ -304,24 +273,30 @@ fn scope_selectors_equivalent(lhs: &ScopeSelector, rhs: &ScopeSelector) -> bool 
         && sorted_strings(&lhs.service) == sorted_strings(&rhs.service)
 }
 
-fn merge_var_rule(
+fn is_strict_without_global_default(rule: &EnvVarRule) -> bool {
+    rule.default.is_none()
+        && (rule.required || !rule.required_in.is_empty() || rule.required_when.is_some())
+}
+
+fn merge_var_entries(
     key: &str,
-    lhs: &EnvVarRule,
-    rhs: &EnvVarRule,
-    lhs_strictly_required: bool,
-    rhs_strictly_required: bool,
-    rhs_is_consumer: bool,
+    entries: &[(&str, bool, &EnvVarRule)],
     packages: &[String],
 ) -> Result<EnvVarRule, EnvContractConflict> {
-    let secret = lhs.secret || rhs.secret;
-    if lhs.client != rhs.client {
+    if entries.len() == 1 {
+        return Ok(entries[0].2.clone());
+    }
+
+    let first_client = entries[0].2.client;
+    if entries.iter().any(|(_, _, r)| r.client != first_client) {
         return Err(EnvContractConflict::new(
             key,
             "conflicting client visibility across workspace contracts",
             packages.to_vec(),
         ));
     }
-    let client = lhs.client;
+    let client = first_client;
+    let secret = entries.iter().any(|(_, _, r)| r.secret);
     if secret && client {
         return Err(EnvContractConflict::new(
             key,
@@ -330,16 +305,22 @@ fn merge_var_rule(
         ));
     }
 
-    let ci = match (lhs.ci, rhs.ci) {
-        (Some(a), Some(b)) if a != b => {
-            return Err(EnvContractConflict::new(
-                key,
-                "conflicting CI storage classification across workspace contracts",
-                packages.to_vec(),
-            ));
+    let mut ci: Option<CiStorage> = None;
+    for (_, _, r) in entries {
+        if let Some(c) = r.ci {
+            if let Some(existing) = ci {
+                if existing != c {
+                    return Err(EnvContractConflict::new(
+                        key,
+                        "conflicting CI storage classification across workspace contracts",
+                        packages.to_vec(),
+                    ));
+                }
+            } else {
+                ci = Some(c);
+            }
         }
-        (a, b) => a.or(b),
-    };
+    }
     if secret && ci == Some(CiStorage::Variable) {
         return Err(EnvContractConflict::new(
             key,
@@ -348,36 +329,42 @@ fn merge_var_rule(
         ));
     }
 
-    let format = match (&lhs.format, &rhs.format) {
-        (Some(a), Some(b)) if a != b => {
-            return Err(EnvContractConflict::new(
-                key,
-                format!("conflicting formats ({a} vs {b})"),
-                packages.to_vec(),
-            ));
+    let mut format = None;
+    for (_, _, r) in entries {
+        if let Some(f) = &r.format {
+            if let Some(existing) = &format {
+                if existing != f {
+                    return Err(EnvContractConflict::new(
+                        key,
+                        format!("conflicting formats ({existing} vs {f})"),
+                        packages.to_vec(),
+                    ));
+                }
+            } else {
+                format = Some(f.clone());
+            }
         }
-        (a, b) => a.clone().or_else(|| b.clone()),
-    };
+    }
 
-    let pattern = match (&lhs.pattern, &rhs.pattern) {
-        (Some(a), Some(b)) if a != b => {
-            return Err(EnvContractConflict::new(
-                key,
-                "conflicting regex patterns across workspace contracts",
-                packages.to_vec(),
-            ));
+    let mut pattern: Option<String> = None;
+    for (_, _, r) in entries {
+        if let Some(p) = &r.pattern {
+            if let Some(existing) = &pattern {
+                if existing != p {
+                    return Err(EnvContractConflict::new(
+                        key,
+                        "conflicting regex patterns across workspace contracts",
+                        packages.to_vec(),
+                    ));
+                }
+            } else {
+                pattern = Some(p.clone());
+            }
         }
-        (a, b) => a.clone().or_else(|| b.clone()),
-    };
+    }
 
-    let min = match (lhs.min, rhs.min) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
-    let max = match (lhs.max, rhs.max) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let min = entries.iter().filter_map(|(_, _, r)| r.min).max();
+    let max = entries.iter().filter_map(|(_, _, r)| r.max).min();
     if let (Some(lo), Some(hi)) = (min, max)
         && lo > hi
     {
@@ -388,14 +375,8 @@ fn merge_var_rule(
         ));
     }
 
-    let min_length = match (lhs.min_length, rhs.min_length) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
-    let max_length = match (lhs.max_length, rhs.max_length) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let min_length = entries.iter().filter_map(|(_, _, r)| r.min_length).max();
+    let max_length = entries.iter().filter_map(|(_, _, r)| r.max_length).min();
     if let (Some(lo), Some(hi)) = (min_length, max_length)
         && lo > hi
     {
@@ -406,131 +387,209 @@ fn merge_var_rule(
         ));
     }
 
-    let protocols = match (&lhs.protocols, &rhs.protocols) {
-        (Some(a), Some(b)) => {
-            let rhs_set: BTreeSet<&str> = b.iter().map(String::as_str).collect();
-            let intersection: Vec<String> = a
-                .iter()
-                .filter(|proto| rhs_set.contains(proto.as_str()))
-                .cloned()
-                .collect();
-            if intersection.is_empty() {
-                return Err(EnvContractConflict::new(
-                    key,
-                    "disjoint allowed URL protocols across workspace contracts",
-                    packages.to_vec(),
-                ));
-            }
-            Some(intersection)
-        }
-        (a, b) => a.clone().or_else(|| b.clone()),
-    };
-
-    let enum_values = match (&lhs.enum_values, &rhs.enum_values) {
-        (Some(a), Some(b)) => {
-            let rhs_set: BTreeSet<&str> = b.iter().map(String::as_str).collect();
-            let intersection: Vec<String> = a
-                .iter()
-                .filter(|val| rhs_set.contains(val.as_str()))
-                .cloned()
-                .collect();
-            if intersection.is_empty() {
-                return Err(EnvContractConflict::new(
-                    key,
-                    "disjoint allowed enum values across workspace contracts",
-                    packages.to_vec(),
-                ));
-            }
-            Some(intersection)
-        }
-        (a, b) => a.clone().or_else(|| b.clone()),
-    };
-
-    // Consumer defaults override dependency defaults (unless secret).
-    // A dependency's default never silently satisfies another package's strict
-    // `required: true` declaration.
-    let mut default = match (&lhs.default, &rhs.default) {
-        (Some(a), Some(b)) if a != b => {
-            if rhs_is_consumer {
-                Some(b.clone())
-            } else {
-                return Err(EnvContractConflict::new(
-                    key,
-                    "conflicting default values across workspace contracts",
-                    packages.to_vec(),
-                ));
-            }
-        }
-        (Some(a), None) => {
-            if rhs_strictly_required {
-                None
-            } else {
-                Some(a.clone())
-            }
-        }
-        (None, Some(b)) => {
-            if lhs_strictly_required && !rhs_is_consumer {
-                None
-            } else {
-                Some(b.clone())
-            }
-        }
-        (Some(a), Some(_)) => Some(a.clone()),
-        (None, None) => None,
-    };
-
-    let required_when = match (&lhs.required_when, &rhs.required_when) {
-        (Some(a), Some(b)) if a != b => {
-            return Err(EnvContractConflict::new(
-                key,
-                "conflicting requiredWhen conditions across workspace contracts",
-                packages.to_vec(),
-            ));
-        }
-        (a, b) => a.clone().or_else(|| b.clone()),
-    };
-
-    let mut required_in = lhs.required_in.clone();
-    for selector in &rhs.required_in {
-        if !required_in
-            .iter()
-            .any(|existing| scope_selectors_equivalent(existing, selector))
-        {
-            if required_in.len() >= MAX_REQUIRED_IN_SELECTORS {
-                return Err(EnvContractConflict::new(
-                    key,
-                    format!(
-                        "composed requiredIn exceeds maximum of {MAX_REQUIRED_IN_SELECTORS} selectors"
-                    ),
-                    packages.to_vec(),
-                ));
-            }
-            required_in.push(selector.clone());
-        }
-    }
-
-    let mut defaults_in: Vec<ScopedDefault> = if rhs_strictly_required {
-        Vec::new()
-    } else {
-        lhs.defaults_in.clone()
-    };
-    if !lhs_strictly_required || rhs_is_consumer {
-        for entry in &rhs.defaults_in {
-            if let Some(existing) = defaults_in
-                .iter_mut()
-                .find(|other| scope_selectors_equivalent(&other.when, &entry.when))
-            {
-                if existing.value != entry.value {
-                    if rhs_is_consumer {
-                        existing.value = entry.value.clone();
-                    } else {
+    let mut protocols: Option<Vec<String>> = None;
+    for (_, _, r) in entries {
+        if let Some(incoming) = &r.protocols {
+            match &mut protocols {
+                Some(existing) => {
+                    let incoming_set: BTreeSet<&str> =
+                        incoming.iter().map(String::as_str).collect();
+                    existing.retain(|proto| incoming_set.contains(proto.as_str()));
+                    if existing.is_empty() {
                         return Err(EnvContractConflict::new(
                             key,
-                            "conflicting scoped defaults across workspace contracts",
+                            "disjoint allowed URL protocols across workspace contracts",
                             packages.to_vec(),
                         ));
                     }
                 }
+                None => protocols = Some(incoming.clone()),
+            }
+        }
+    }
+
+    let mut enum_values: Option<Vec<String>> = None;
+    for (_, _, r) in entries {
+        if let Some(incoming) = &r.enum_values {
+            match &mut enum_values {
+                Some(existing) => {
+                    let incoming_set: BTreeSet<&str> =
+                        incoming.iter().map(String::as_str).collect();
+                    existing.retain(|val| incoming_set.contains(val.as_str()));
+                    if existing.is_empty() {
+                        return Err(EnvContractConflict::new(
+                            key,
+                            "disjoint allowed enum values across workspace contracts",
+                            packages.to_vec(),
+                        ));
+                    }
+                }
+                None => enum_values = Some(incoming.clone()),
+            }
+        }
+    }
+
+    let any_default = entries.iter().any(|(_, _, r)| r.default.is_some());
+    let any_defaults_in = entries.iter().any(|(_, _, r)| !r.defaults_in.is_empty());
+    if secret && (any_default || any_defaults_in || enum_values.is_some()) {
+        return Err(EnvContractConflict::new(
+            key,
+            "secret variable cannot declare literal defaults or enum values",
+            packages.to_vec(),
+        ));
+    }
+
+    let mut required_when = None;
+    for (_, _, r) in entries {
+        if let Some(w) = &r.required_when {
+            if let Some(existing) = &required_when {
+                if existing != w {
+                    return Err(EnvContractConflict::new(
+                        key,
+                        "conflicting requiredWhen conditions across workspace contracts",
+                        packages.to_vec(),
+                    ));
+                }
+            } else {
+                required_when = Some(w.clone());
+            }
+        }
+    }
+
+    let mut required_in: Vec<ScopeSelector> = Vec::new();
+    for (_, _, r) in entries {
+        for selector in &r.required_in {
+            if !required_in
+                .iter()
+                .any(|existing| scope_selectors_equivalent(existing, selector))
+            {
+                if required_in.len() >= MAX_REQUIRED_IN_SELECTORS {
+                    return Err(EnvContractConflict::new(
+                        key,
+                        format!(
+                            "composed requiredIn exceeds maximum of {MAX_REQUIRED_IN_SELECTORS} selectors"
+                        ),
+                        packages.to_vec(),
+                    ));
+                }
+                required_in.push(selector.clone());
+            }
+        }
+    }
+
+    let consumer_rule = entries.iter().find(|(_, is_c, _)| *is_c).map(|(_, _, r)| *r);
+
+    // Order-independent default resolution:
+    // - Consumer explicit `default` overrides any dependency defaults.
+    // - Without a consumer override, conflicting dependency defaults always fail
+    //   independently of package sort order.
+    // - A foreign global default never silently satisfies another package's
+    //   `required`, `requiredIn`, or `requiredWhen` declaration without its own
+    //   global default.
+    let any_strict_global = entries
+        .iter()
+        .any(|(_, _, r)| is_strict_without_global_default(r));
+    let default = if let Some(c_def) = consumer_rule.and_then(|r| r.default.as_ref()) {
+        Some(c_def.clone())
+    } else {
+        let mut dep_defaults: BTreeSet<&str> = BTreeSet::new();
+        for (_, is_c, r) in entries {
+            if !*is_c
+                && let Some(d) = r.default.as_deref()
+            {
+                dep_defaults.insert(d);
+            }
+        }
+        if dep_defaults.len() > 1 {
+            return Err(EnvContractConflict::new(
+                key,
+                "conflicting default values across workspace contracts",
+                packages.to_vec(),
+            ));
+        }
+        if any_strict_global {
+            None
+        } else {
+            dep_defaults.into_iter().next().map(str::to_owned)
+        }
+    };
+
+    // Order-independent scoped defaults:
+    // - Detect conflicting dependency scoped defaults for any selector not
+    //   explicitly overridden by the consumer.
+    // - Keep a dependency's scoped default only when no other contributor is
+    //   strict without a global default (so a foreign scoped default cannot
+    //   silently satisfy another package's required scope). Always keep the
+    //   consumer's own scoped defaults.
+    let mut dep_scoped: Vec<(usize, &ScopedDefault)> = Vec::new();
+    for (idx, (_, is_c, r)) in entries.iter().enumerate() {
+        if *is_c {
+            continue;
+        }
+        for entry in &r.defaults_in {
+            dep_scoped.push((idx, entry));
+        }
+    }
+    let consumer_overrides_selector = |selector: &ScopeSelector| {
+        consumer_rule.is_some_and(|c| {
+            c.defaults_in
+                .iter()
+                .any(|entry| scope_selectors_equivalent(&entry.when, selector))
+        })
+    };
+    let mut merged_dep_scoped: Vec<(Vec<usize>, ScopedDefault)> = Vec::new();
+    for (owner_idx, entry) in dep_scoped {
+        if let Some((owners, existing)) = merged_dep_scoped
+            .iter_mut()
+            .find(|(_, other)| scope_selectors_equivalent(&other.when, &entry.when))
+        {
+            if existing.value != entry.value && !consumer_overrides_selector(&entry.when) {
+                return Err(EnvContractConflict::new(
+                    key,
+                    "conflicting scoped defaults across workspace contracts",
+                    packages.to_vec(),
+                ));
+            }
+            if !owners.contains(&owner_idx) {
+                owners.push(owner_idx);
+            }
+        } else {
+            merged_dep_scoped.push((vec![owner_idx], entry.clone()));
+        }
+    }
+
+    let strict_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (_, _, r))| is_strict_without_global_default(r).then_some(idx))
+        .collect();
+
+    let mut defaults_in: Vec<ScopedDefault> = Vec::new();
+    for (owners, entry) in merged_dep_scoped {
+        let blocked_by_other_strict = strict_indices
+            .iter()
+            .any(|strict_idx| !owners.contains(strict_idx));
+        if blocked_by_other_strict {
+            continue;
+        }
+        if defaults_in.len() >= MAX_DEFAULTS_IN_SELECTORS {
+            return Err(EnvContractConflict::new(
+                key,
+                format!(
+                    "composed defaultsIn exceeds maximum of {MAX_DEFAULTS_IN_SELECTORS} entries"
+                ),
+                packages.to_vec(),
+            ));
+        }
+        defaults_in.push(entry);
+    }
+    if let Some(consumer) = consumer_rule {
+        for entry in &consumer.defaults_in {
+            if let Some(existing) = defaults_in
+                .iter_mut()
+                .find(|other| scope_selectors_equivalent(&other.when, &entry.when))
+            {
+                existing.value = entry.value.clone();
             } else {
                 if defaults_in.len() >= MAX_DEFAULTS_IN_SELECTORS {
                     return Err(EnvContractConflict::new(
@@ -546,37 +605,23 @@ fn merge_var_rule(
         }
     }
 
-    if secret
-        && (default.is_some()
-            || !defaults_in.is_empty()
-            || enum_values.is_some()
-            || lhs.default.is_some()
-            || rhs.default.is_some())
-    {
-        return Err(EnvContractConflict::new(
-            key,
-            "secret variable cannot declare literal defaults or enum values",
-            packages.to_vec(),
-        ));
-    }
-    if secret {
-        default = None;
-    }
+    let empty = entries
+        .iter()
+        .map(|(_, _, r)| r.empty)
+        .max_by_key(|p| empty_policy_strictness(*p))
+        .unwrap_or_default();
 
-    let empty = if empty_policy_strictness(rhs.empty) > empty_policy_strictness(lhs.empty) {
-        rhs.empty
-    } else {
-        lhs.empty
-    };
-
-    let description = if rhs_is_consumer {
-        rhs.description.clone().or_else(|| lhs.description.clone())
-    } else {
-        lhs.description.clone().or_else(|| rhs.description.clone())
-    };
+    let description = consumer_rule
+        .and_then(|r| r.description.clone())
+        .or_else(|| {
+            entries
+                .iter()
+                .filter(|(_, is_c, _)| !*is_c)
+                .find_map(|(_, _, r)| r.description.clone())
+        });
 
     Ok(EnvVarRule {
-        required: lhs.required || rhs.required,
+        required: entries.iter().any(|(_, _, r)| r.required),
         format,
         pattern,
         enum_values,
@@ -990,5 +1035,222 @@ mod tests {
         ])
         .expect("reordered identical selectors must deduplicate cleanly");
         assert_eq!(composed.schema.vars["API_KEY"].required_in.len(), 1);
+    }
+
+    #[test]
+    fn secret_conflicts_with_scoped_defaults_even_when_strictly_required() {
+        let secret_req = schema_with_var(
+            "JWT_SECRET",
+            EnvVarRule {
+                required: true,
+                secret: true,
+                ..Default::default()
+            },
+        );
+        let scoped_default = schema_with_var(
+            "JWT_SECRET",
+            EnvVarRule {
+                defaults_in: vec![ScopedDefault {
+                    when: ScopeSelector {
+                        environment: Some(vec!["development".into()]),
+                        stage: None,
+                        service: None,
+                    },
+                    value: "dev-jwt".into(),
+                }],
+                ..Default::default()
+            },
+        );
+        let err = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@acme/a",
+                member_path: "packages/a",
+                is_consumer: false,
+                schema: &secret_req,
+            },
+            EnvContractContributor {
+                package_name: "@acme/b",
+                member_path: "packages/b",
+                is_consumer: false,
+                schema: &scoped_default,
+            },
+        ])
+        .expect_err("secret + defaultsIn must fail regardless of strict requirement");
+        assert_eq!(err.code, "env.contract_conflict");
+    }
+
+    #[test]
+    fn foreign_global_default_does_not_satisfy_required_in_or_scoped_default_requirement() {
+        let dep_global = schema_with_var(
+            "REGION",
+            EnvVarRule {
+                default: Some("us-dev".into()),
+                ..Default::default()
+            },
+        );
+        let dep_req_in = schema_with_var(
+            "REGION",
+            EnvVarRule {
+                required_in: vec![ScopeSelector {
+                    environment: Some(vec!["production".into()]),
+                    stage: None,
+                    service: None,
+                }],
+                ..Default::default()
+            },
+        );
+        let composed_req_in = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@acme/a",
+                member_path: "packages/a",
+                is_consumer: false,
+                schema: &dep_global,
+            },
+            EnvContractContributor {
+                package_name: "@acme/b",
+                member_path: "packages/b",
+                is_consumer: false,
+                schema: &dep_req_in,
+            },
+        ])
+        .unwrap();
+        assert_eq!(composed_req_in.schema.vars["REGION"].default, None);
+
+        let consumer_scoped = schema_with_var(
+            "REGION",
+            EnvVarRule {
+                required: true,
+                defaults_in: vec![ScopedDefault {
+                    when: ScopeSelector {
+                        environment: Some(vec!["development".into()]),
+                        stage: None,
+                        service: None,
+                    },
+                    value: "local".into(),
+                }],
+                ..Default::default()
+            },
+        );
+        let composed_scoped = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@acme/a",
+                member_path: "packages/a",
+                is_consumer: false,
+                schema: &dep_global,
+            },
+            EnvContractContributor {
+                package_name: "@acme/web",
+                member_path: "apps/web",
+                is_consumer: true,
+                schema: &consumer_scoped,
+            },
+        ])
+        .unwrap();
+        assert_eq!(composed_scoped.schema.vars["REGION"].default, None);
+        assert_eq!(composed_scoped.schema.vars["REGION"].defaults_in.len(), 1);
+    }
+
+    #[test]
+    fn conflicting_dependency_defaults_are_order_independent_and_overridable_by_consumer() {
+        let d1 = schema_with_var(
+            "LOG_LEVEL",
+            EnvVarRule {
+                default: Some("info".into()),
+                ..Default::default()
+            },
+        );
+        let d2 = schema_with_var(
+            "LOG_LEVEL",
+            EnvVarRule {
+                default: Some("debug".into()),
+                ..Default::default()
+            },
+        );
+        let strict = schema_with_var(
+            "LOG_LEVEL",
+            EnvVarRule {
+                required: true,
+                ..Default::default()
+            },
+        );
+        let consumer_override = schema_with_var(
+            "LOG_LEVEL",
+            EnvVarRule {
+                default: Some("warn".into()),
+                ..Default::default()
+            },
+        );
+
+        let err_strict_last = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@acme/a",
+                member_path: "packages/a",
+                is_consumer: false,
+                schema: &d1,
+            },
+            EnvContractContributor {
+                package_name: "@acme/b",
+                member_path: "packages/b",
+                is_consumer: false,
+                schema: &d2,
+            },
+            EnvContractContributor {
+                package_name: "@acme/c",
+                member_path: "packages/c",
+                is_consumer: false,
+                schema: &strict,
+            },
+        ])
+        .expect_err("conflicting dependency defaults must fail when strict sorts last");
+        assert_eq!(err_strict_last.code, "env.contract_conflict");
+
+        let err_strict_first = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@acme/0",
+                member_path: "packages/0",
+                is_consumer: false,
+                schema: &strict,
+            },
+            EnvContractContributor {
+                package_name: "@acme/a",
+                member_path: "packages/a",
+                is_consumer: false,
+                schema: &d1,
+            },
+            EnvContractContributor {
+                package_name: "@acme/b",
+                member_path: "packages/b",
+                is_consumer: false,
+                schema: &d2,
+            },
+        ])
+        .expect_err("conflicting dependency defaults must also fail when strict sorts first");
+        assert_eq!(err_strict_first.code, "env.contract_conflict");
+
+        let resolved = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@acme/a",
+                member_path: "packages/a",
+                is_consumer: false,
+                schema: &d1,
+            },
+            EnvContractContributor {
+                package_name: "@acme/b",
+                member_path: "packages/b",
+                is_consumer: false,
+                schema: &d2,
+            },
+            EnvContractContributor {
+                package_name: "@acme/web",
+                member_path: "apps/web",
+                is_consumer: true,
+                schema: &consumer_override,
+            },
+        ])
+        .expect("consumer default must resolve conflicting dependency defaults");
+        assert_eq!(
+            resolved.schema.vars["LOG_LEVEL"].default.as_deref(),
+            Some("warn")
+        );
     }
 }

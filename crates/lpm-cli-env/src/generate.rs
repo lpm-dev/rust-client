@@ -182,30 +182,43 @@ fn generate(
     adapter: lpm_env_codegen::Adapter,
     check: bool,
 ) -> Result<(String, String), Error> {
-    let (snapshot, canonical, artifacts) = {
-        let config = {
-            let root = read_root(project)?;
-            lpm_runner::lpm_json::parse_lpm_json_in_detailed(project, &root).map_err(|error| {
-                match error {
-                    lpm_runner::lpm_json::ConfigReadError::Configuration(message) => {
-                        Error::Configuration(message)
-                    }
-                    lpm_runner::lpm_json::ConfigReadError::Schema { error, .. } => {
-                        Error::Schema(error)
-                    }
-                }
-            })?
+    let (snapshot, contract_meta, canonical, artifacts) = {
+        let local_config = match read_root(project) {
+            Ok(root) => Some(
+                lpm_runner::lpm_json::parse_lpm_json_in_detailed(project, &root).map_err(
+                    |error| match error {
+                        lpm_runner::lpm_json::ConfigReadError::Configuration(message) => {
+                            Error::Configuration(message)
+                        }
+                        lpm_runner::lpm_json::ConfigReadError::Schema { error, .. } => {
+                            Error::Schema(error)
+                        }
+                    },
+                )?,
+            ),
+            Err(Error::Code("env.root_unreadable"))
+                if matches!(
+                    std::fs::symlink_metadata(project.join("lpm.json")),
+                    Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+                ) =>
+            {
+                None
+            }
+            Err(err) => return Err(err),
         };
+        let config =
+            lpm_runner::lpm_json::apply_workspace_env_contract(project, local_config, None)
+                .map_err(Error::Configuration)?
+                .ok_or(Error::Code("env.schema_missing"))?;
         let schema = config
             .env_schema
             .as_ref()
             .ok_or(Error::Code("env.schema_missing"))?;
-        let snapshot = std::sync::Arc::clone(
-            config
-                .env_schema_resolution
-                .as_ref()
-                .ok_or(Error::Code("env.schema_missing"))?,
-        );
+        let snapshot = config.env_schema_resolution.clone();
+        let contract_meta = config.env_contract_origins.clone();
+        if snapshot.is_none() && contract_meta.is_none() {
+            return Err(Error::Code("env.schema_missing"));
+        }
         if let Some(service) = &scope.service
             && !config.services.is_empty()
             && !config.services.contains_key(service)
@@ -227,16 +240,25 @@ fn generate(
                 },
             },
         )?;
-        (snapshot, selected.canonical, artifacts)
+        (snapshot, contract_meta, selected.canonical, artifacts)
     };
     let fresh = || {
-        let root = read_root(project).map_err(|_| Error::Code("env.source_changed"))?;
-        if !snapshot.matches_root_content(root.as_bytes()) {
+        if let Some(snapshot) = &snapshot {
+            let root = read_root(project).map_err(|_| Error::Code("env.source_changed"))?;
+            if !snapshot.matches_root_content(root.as_bytes()) {
+                return Err(Error::Code("env.source_changed"));
+            }
+            snapshot
+                .verify_dependencies()
+                .map_err(|_| Error::Code("env.source_changed"))?;
+        } else if project.join("lpm.json").exists() {
             return Err(Error::Code("env.source_changed"));
         }
-        snapshot
-            .verify_dependencies()
-            .map_err(|_| Error::Code("env.source_changed"))
+        if let Some(meta) = &contract_meta {
+            meta.verify_dependency_schemas()
+                .map_err(|_| Error::Code("env.source_changed"))?;
+        }
+        Ok(())
     };
     publication::write(project, output, &artifacts, check, fresh)?;
     Ok((artifacts.identity, canonical))

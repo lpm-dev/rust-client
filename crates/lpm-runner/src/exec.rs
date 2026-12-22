@@ -239,8 +239,8 @@ pub fn execute_exec_plan_with_signals(
     plan: &ExecPlan,
     signals: &crate::execution::ExecutionSignals,
 ) -> Result<(), LpmError> {
-    let config = crate::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = crate::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(crate::lpm_json::LpmJsonContractError::into_lpm_error)?;
     execute_exec_plan_with_config_and_signals(project_dir, plan, config.as_ref(), signals)
 }
 

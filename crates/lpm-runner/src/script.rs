@@ -1018,8 +1018,8 @@ pub fn run_script_with_envs(
     extra_envs: &[(String, String)],
     bin_hint: &ManagedRuntimeHint,
 ) -> Result<(), LpmError> {
-    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
     run_script_with_envs_and_config(
         project_dir,
         script_name,
@@ -1268,8 +1268,8 @@ pub fn run_dev_script_with_envs(
     bin_hint: &ManagedRuntimeHint,
     endpoint_options: DevScriptEndpointOptions,
 ) -> Result<(), LpmError> {
-    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
     run_dev_script_with_envs_and_config(
         project_dir,
         extra_args,
@@ -1650,8 +1650,8 @@ fn run_script_with_output_at_path(
         Option<crate::passive_session::PassiveSessionConfig>,
     ) -> Result<shell::CapturedOutput, LpmError>,
 ) -> Result<ScriptOutput, LpmError> {
-    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
     run_script_with_output_at_path_and_config(
         project_dir,
         script_name,
@@ -1898,8 +1898,8 @@ fn run_command_buffered_named(
     extra_envs: &[(String, String)],
     bin_hint: &ManagedRuntimeHint,
 ) -> Result<ScriptOutput, LpmError> {
-    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
     run_command_buffered_named_with_config(
         project_dir,
         task_name,
@@ -2106,8 +2106,8 @@ fn run_command_prefixed_named(
     color: &str,
     bin_hint: &ManagedRuntimeHint,
 ) -> Result<ScriptOutput, LpmError> {
-    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
     run_command_prefixed_named_with_config(
         project_dir,
         task_name,
@@ -2304,8 +2304,8 @@ fn run_command_named_with_envs(
     extra_envs: &[(String, String)],
     bin_hint: &ManagedRuntimeHint,
 ) -> Result<(), LpmError> {
-    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
     run_command_named_with_envs_and_config(
         project_dir,
         task_name,
@@ -2665,8 +2665,8 @@ fn build_configured_local_bin_command(
     stage: lpm_env::EnvStage,
     script_name: Option<&str>,
 ) -> Result<BuiltLocalBinCommand, LpmError> {
-    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
     let explicit_mode = env_mode.or_else(|| {
         config
             .as_ref()?
@@ -3015,8 +3015,8 @@ fn run_command_captured_named(
     bin_hint: &ManagedRuntimeHint,
     reserve_stdout: bool,
 ) -> Result<ScriptOutput, LpmError> {
-    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
     run_command_captured_named_with_config(
         project_dir,
         task_name,
@@ -3146,8 +3146,7 @@ fn run_command_captured_named_with_config(
 
 /// Resolve a development command, preferring an explicit lpm.json task command.
 pub fn script_command(project_dir: &Path, script_name: &str) -> Result<String, LpmError> {
-    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     script_command_with_config(project_dir, script_name, config.as_ref())
 }
 
@@ -3337,8 +3336,7 @@ pub fn list_scripts(project_dir: &Path) -> Result<Vec<ListedScript>, LpmError> {
             )));
         }
     };
-    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     let tasks = config.as_ref().map(|config| &config.tasks);
 
     let mut listed: HashMap<String, ListedScript> =

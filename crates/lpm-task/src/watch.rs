@@ -443,6 +443,19 @@ pub fn watch_and_run_until(
     filter: WatchFilterHandle,
     should_stop: impl Fn() -> bool,
 ) -> Result<(), String> {
+    watch_and_run_until_with_extra_dirs(watch_dir, &[], on_change, filter, should_stop)
+}
+
+/// Keep observing changes in `watch_dir` plus any external directories (such
+/// as sibling workspace dependencies contributing env contracts) until the
+/// caller requests a stop.
+pub fn watch_and_run_until_with_extra_dirs(
+    watch_dir: &Path,
+    extra_dirs: &[PathBuf],
+    on_change: OnChange,
+    filter: WatchFilterHandle,
+    should_stop: impl Fn() -> bool,
+) -> Result<(), String> {
     let watch_dir = std::fs::canonicalize(watch_dir).map_err(|error| error.to_string())?;
     let (notifications, receiver) = WatchNotifications::new(filter.clone());
     let notifications = notifications.below_recursive_root(watch_dir.clone());
@@ -455,6 +468,20 @@ pub fn watch_and_run_until(
                 .with_user_data(RECURSIVE_ROOT_WATCH),
         )
         .map_err(|error| format!("failed to watch directory: {error}"))?;
+    let mut watched_extra: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for extra in extra_dirs {
+        let Ok(canon) = std::fs::canonicalize(extra) else {
+            continue;
+        };
+        if canon.starts_with(&watch_dir) || !watched_extra.insert(canon.clone()) {
+            continue;
+        }
+        let _ = watcher.watch_with(
+            &canon,
+            notify::WatchPathConfig::new(RecursiveMode::Recursive)
+                .with_user_data(RECURSIVE_ROOT_WATCH),
+        );
+    }
     run_watch_loop(
         receiver,
         on_change,

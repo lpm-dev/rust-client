@@ -163,6 +163,57 @@ pub struct LpmJsonConfig {
     pub cert: Option<CertBlock>,
 }
 
+/// Freshness record for one reachable workspace dependency's `lpm.json` and
+/// any `$extends` fragments it imported during contract composition.
+#[derive(Debug, Clone)]
+pub struct DependencySchemaFreshness {
+    pub dir: PathBuf,
+    pub lpm_json_digest: Option<[u8; 32]>,
+    pub snapshot: Option<std::sync::Arc<lpm_env_source::SchemaSnapshot>>,
+}
+
+impl PartialEq for DependencySchemaFreshness {
+    fn eq(&self, other: &Self) -> bool {
+        self.dir == other.dir
+            && self.lpm_json_digest == other.lpm_json_digest
+            && self.snapshot.as_ref().map(|s| s.fingerprint)
+                == other.snapshot.as_ref().map(|s| s.fingerprint)
+    }
+}
+
+impl Eq for DependencySchemaFreshness {}
+
+impl DependencySchemaFreshness {
+    pub fn verify(&self) -> Result<(), String> {
+        use sha2::{Digest as _, Sha256};
+        let path = self.dir.join("lpm.json");
+        match lpm_common::read_text_file_capped_nofollow(&path, CONFIG_FILE_SIZE_CAP_BYTES) {
+            Ok(content) => {
+                let actual: [u8; 32] = Sha256::digest(content.as_bytes()).into();
+                if self.lpm_json_digest != Some(actual) {
+                    return Err(format!("env.source_changed at {}", path.display()));
+                }
+                if let Some(snapshot) = &self.snapshot {
+                    if !snapshot.matches_root_content(content.as_bytes()) {
+                        return Err(format!("env.source_changed at {}", path.display()));
+                    }
+                    snapshot
+                        .verify_dependencies()
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            }
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+                if self.lpm_json_digest.is_some() || self.snapshot.is_some() {
+                    return Err(format!("env.source_changed at {}", path.display()));
+                }
+                Ok(())
+            }
+            Err(_) => Err(format!("env.source_changed at {}", path.display())),
+        }
+    }
+}
+
 /// Attribution metadata when a package's effective `envSchema` incorporates
 /// requirements from internal workspace dependencies.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -171,7 +222,47 @@ pub struct WorkspaceEnvContractMeta {
     pub group_origins: std::collections::BTreeMap<String, Vec<String>>,
     pub contributing_packages: Vec<String>,
     pub dependency_schema_paths: Vec<String>,
+    pub dependency_watch_dirs: Vec<PathBuf>,
+    pub dependency_freshness: Vec<DependencySchemaFreshness>,
     pub composed_fingerprint: [u8; 32],
+}
+
+impl WorkspaceEnvContractMeta {
+    /// Verify that every reachable workspace dependency's `lpm.json` and
+    /// imported schema fragments still match what was composed.
+    pub fn verify_dependency_schemas(&self) -> Result<(), String> {
+        for dep in &self.dependency_freshness {
+            dep.verify()?;
+        }
+        Ok(())
+    }
+}
+
+/// Typed error separating local `lpm.json` read/parse failures from workspace
+/// `envSchema` contract composition failures so callers preserve stable error codes.
+#[derive(Debug, Clone)]
+pub enum LpmJsonContractError {
+    Read(String),
+    Contract(String),
+}
+
+impl std::fmt::Display for LpmJsonContractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(msg) | Self::Contract(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for LpmJsonContractError {}
+
+impl LpmJsonContractError {
+    pub fn into_lpm_error(self) -> lpm_common::LpmError {
+        match self {
+            Self::Read(msg) => lpm_common::LpmError::Task(msg),
+            Self::Contract(msg) => lpm_common::LpmError::EnvValidation(msg),
+        }
+    }
 }
 
 /// Result of resolving `lpm env schema` with optional workspace dependency composition.
@@ -247,69 +338,144 @@ fn canonical_schema_fingerprint(
     hasher.finalize().into()
 }
 
-fn package_has_runtime_deps(project_dir: &Path) -> bool {
-    let pkg_path = project_dir.join("package.json");
-    let Ok(pkg) = lpm_workspace::read_package_json(&pkg_path) else {
-        return false;
-    };
-    !pkg.dependencies.is_empty()
-        || !pkg.optional_dependencies.is_empty()
-        || !pkg.peer_dependencies.is_empty()
+fn has_runtime_deps(pkg: &lpm_workspace::PackageJson) -> bool {
+    if !pkg.dependencies.is_empty() || !pkg.optional_dependencies.is_empty() {
+        return true;
+    }
+    pkg.peer_dependencies.keys().any(|key| {
+        !pkg.peer_dependencies_meta
+            .get(key)
+            .is_some_and(|meta| meta.optional)
+    })
 }
 
-fn read_dependency_env_schema(dir: &Path) -> Result<Option<(EnvSchema, Vec<String>)>, String> {
+fn package_has_runtime_deps(project_dir: &Path) -> Result<bool, String> {
+    let pkg_path = project_dir.join("package.json");
+    match lpm_workspace::read_package_json(&pkg_path) {
+        Ok(pkg) => Ok(has_runtime_deps(&pkg)),
+        Err(lpm_workspace::WorkspaceError::NotFound(_)) => Ok(false),
+        Err(err) => Err(format!(
+            "failed to read {} while composing workspace envSchema: {err}",
+            pkg_path.display()
+        )),
+    }
+}
+
+#[derive(Clone)]
+struct LoadedDepSchema {
+    schema: std::sync::Arc<EnvSchema>,
+    snapshot: std::sync::Arc<lpm_env_source::SchemaSnapshot>,
+    lpm_json_digest: [u8; 32],
+    fragment_paths: Vec<String>,
+}
+
+fn read_dependency_env_schema(
+    dir: &Path,
+) -> Result<(Option<LoadedDepSchema>, Option<[u8; 32]>), String> {
+    use sha2::{Digest as _, Sha256};
+
+    #[derive(Deserialize)]
+    struct Projection {
+        #[serde(rename = "envSchema")]
+        schema: Option<lpm_env::EnvSchemaDefinition>,
+    }
+
     let lpm_json_path = dir.join("lpm.json");
-    match std::fs::symlink_metadata(&lpm_json_path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("failed to stat {}: {err}", lpm_json_path.display())),
-        Ok(meta) if meta.file_type().is_symlink() => {
+    let content = match lpm_common::read_text_file_capped_nofollow(
+        &lpm_json_path,
+        CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(content) => content,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok((None, None)),
+        Err(err) => {
             return Err(format!(
-                "refusing symlinked lpm.json at {} while composing workspace envSchema",
+                "failed to read {} while composing workspace envSchema: {err}",
                 lpm_json_path.display()
             ));
         }
-        Ok(_) => {}
-    }
+    };
 
-    match resolve_schema_definition(dir) {
-        Ok(resolved) => {
-            let paths = resolved
-                .dependencies
-                .iter()
-                .map(|dep| dir.join(&dep.path).to_string_lossy().into_owned())
-                .collect();
-            Ok(Some((resolved.schema, paths)))
-        }
-        Err(err) if err.diagnostic.code == "env.schema_missing" => Ok(None),
-        Err(err) => Err(err.to_string()),
-    }
+    let digest: [u8; 32] = Sha256::digest(content.as_bytes()).into();
+    let projection: Projection = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
+        .map_err(|_| {
+            unknown_env_schema_field_in(&content).map_or_else(
+                || {
+                    lpm_env_source::SourceError::new(
+                        "env.invalid_definition",
+                        "parse",
+                        "lpm.json",
+                        "/envSchema",
+                    )
+                    .to_string()
+                },
+                |unknown| lpm_env_source::unknown_field_error("lpm.json", &unknown).to_string(),
+            )
+        })?;
+    let Some(definition) = projection.schema else {
+        return Ok((None, Some(digest)));
+    };
+    let resolved = lpm_env_source::resolve_schema(dir, content.as_bytes(), definition)
+        .map_err(|err| err.to_string())?;
+    resolved
+        .verify_dependencies()
+        .map_err(|err| err.to_string())?;
+    let canon_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let fragment_paths = resolved
+        .dependencies
+        .iter()
+        .map(|dep| canon_dir.join(&dep.path).to_string_lossy().into_owned())
+        .collect();
+    Ok((
+        Some(LoadedDepSchema {
+            schema: std::sync::Arc::new(resolved.schema),
+            snapshot: resolved.snapshot,
+            lpm_json_digest: digest,
+            fragment_paths,
+        }),
+        Some(digest),
+    ))
 }
 
-type CachedDepSchema = Option<(EnvSchema, Vec<String>)>;
+type CachedDepSchema = (Option<LoadedDepSchema>, Option<[u8; 32]>);
+
+struct ComposedContractOutput {
+    composed: lpm_env::ComposedEnvContract,
+    dependency_schema_paths: Vec<String>,
+    dependency_watch_dirs: Vec<PathBuf>,
+    dependency_freshness: Vec<DependencySchemaFreshness>,
+}
 
 /// Reusable workspace-scoped resolver for transitive `envSchema` contract
-/// composition. Pre-indexes member names/paths once and memoizes each
-/// dependency's parsed `envSchema` so workspace-wide commands stay linear.
+/// composition. Pre-indexes member names/paths once without eager `canonicalize`
+/// syscalls and memoizes each dependency's parsed `envSchema` via `Arc`.
 pub struct WorkspaceEnvContractResolver<'a> {
     workspace: &'a lpm_workspace::Workspace,
-    root_canon: PathBuf,
-    home_canon: Option<PathBuf>,
+    unreadable_members: &'a HashMap<PathBuf, String>,
+    root_canon: std::cell::OnceCell<PathBuf>,
+    home_canon: std::cell::OnceCell<Option<PathBuf>>,
     node_by_name: HashMap<&'a str, Option<WorkspaceNodeId>>,
-    node_by_canon_path: HashMap<PathBuf, WorkspaceNodeId>,
+    node_by_path: HashMap<&'a Path, WorkspaceNodeId>,
+    node_by_canon_path: std::cell::OnceCell<HashMap<PathBuf, WorkspaceNodeId>>,
+    unreadable_by_canon_path: std::cell::OnceCell<HashMap<PathBuf, &'a str>>,
     schema_cache: std::cell::RefCell<HashMap<WorkspaceNodeId, CachedDepSchema>>,
 }
 
+static EMPTY_UNREADABLE_MEMBERS: std::sync::OnceLock<HashMap<PathBuf, String>> =
+    std::sync::OnceLock::new();
+
 impl<'a> WorkspaceEnvContractResolver<'a> {
     pub fn new(workspace: &'a lpm_workspace::Workspace) -> Self {
-        let root_canon = workspace
-            .root
-            .canonicalize()
-            .unwrap_or_else(|_| workspace.root.clone());
-        let home_canon = lpm_common::npm_home_dir().map(|h| h.canonicalize().unwrap_or(h));
+        let empty = EMPTY_UNREADABLE_MEMBERS.get_or_init(HashMap::new);
+        Self::with_unreadable_members(workspace, empty)
+    }
 
+    pub fn with_unreadable_members(
+        workspace: &'a lpm_workspace::Workspace,
+        unreadable_members: &'a HashMap<PathBuf, String>,
+    ) -> Self {
         let mut node_by_name: HashMap<&'a str, Option<WorkspaceNodeId>> =
             HashMap::with_capacity(workspace.members.len() + 1);
-        let mut node_by_canon_path: HashMap<PathBuf, WorkspaceNodeId> =
+        let mut node_by_path: HashMap<&'a Path, WorkspaceNodeId> =
             HashMap::with_capacity(workspace.members.len() + 1);
 
         let mut register_name = |name: &'a str, node: WorkspaceNodeId| {
@@ -328,18 +494,14 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
 
         for (idx, member) in workspace.members.iter().enumerate() {
             let node = WorkspaceNodeId::Member(idx);
-            let canon = member
-                .path
-                .canonicalize()
-                .unwrap_or_else(|_| member.path.clone());
-            node_by_canon_path.insert(canon, node);
+            node_by_path.insert(member.path.as_path(), node);
             if let Some(name) = member.package.name.as_deref() {
                 register_name(name, node);
             }
         }
-        let root_is_member = node_by_canon_path.contains_key(&root_canon);
+        let root_is_member = node_by_path.contains_key(workspace.root.as_path());
         if !root_is_member {
-            node_by_canon_path.insert(root_canon.clone(), WorkspaceNodeId::Root);
+            node_by_path.insert(workspace.root.as_path(), WorkspaceNodeId::Root);
             if let Some(name) = workspace.root_package.name.as_deref() {
                 register_name(name, WorkspaceNodeId::Root);
             }
@@ -347,22 +509,71 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
 
         Self {
             workspace,
-            root_canon,
-            home_canon,
+            unreadable_members,
+            root_canon: std::cell::OnceCell::new(),
+            home_canon: std::cell::OnceCell::new(),
             node_by_name,
-            node_by_canon_path,
+            node_by_path,
+            node_by_canon_path: std::cell::OnceCell::new(),
+            unreadable_by_canon_path: std::cell::OnceCell::new(),
             schema_cache: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
+    fn root_canon(&self) -> &Path {
+        self.root_canon
+            .get_or_init(|| {
+                self.workspace
+                    .root
+                    .canonicalize()
+                    .unwrap_or_else(|_| self.workspace.root.clone())
+            })
+            .as_path()
+    }
+
+    fn home_canon(&self) -> Option<&Path> {
+        self.home_canon
+            .get_or_init(|| lpm_common::npm_home_dir().map(|h| h.canonicalize().unwrap_or(h)))
+            .as_deref()
+    }
+
+    fn canon_path_index(&self) -> &HashMap<PathBuf, WorkspaceNodeId> {
+        self.node_by_canon_path.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.workspace.members.len() + 1);
+            for (idx, member) in self.workspace.members.iter().enumerate() {
+                let canon = member
+                    .path
+                    .canonicalize()
+                    .unwrap_or_else(|_| member.path.clone());
+                map.insert(canon, WorkspaceNodeId::Member(idx));
+            }
+            let root_canon = self.root_canon().to_path_buf();
+            map.entry(root_canon).or_insert(WorkspaceNodeId::Root);
+            map
+        })
+    }
+
+    fn unreadable_canon_index(&self) -> &HashMap<PathBuf, &'a str> {
+        self.unreadable_by_canon_path.get_or_init(|| {
+            self.unreadable_members
+                .iter()
+                .map(|(path, msg)| {
+                    let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    (canon, msg.as_str())
+                })
+                .collect()
+        })
+    }
+
     fn crosses_home_boundary(&self, project_canon: &Path) -> bool {
-        if project_canon == self.root_canon {
+        let root_canon = self.root_canon();
+        if project_canon == root_canon {
             return false;
         }
-        let Some(ref home_canon) = self.home_canon else {
+        let Some(home_canon) = self.home_canon() else {
             return false;
         };
-        project_canon.starts_with(home_canon) && home_canon.starts_with(&self.root_canon)
+        project_canon.starts_with(home_canon) && home_canon.starts_with(root_canon)
     }
 
     fn node_package(&self, node: WorkspaceNodeId) -> &'a lpm_workspace::PackageJson {
@@ -409,8 +620,20 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
         declarer_dir: &Path,
         dep_key: &str,
         spec: &str,
-    ) -> Option<WorkspaceNodeId> {
-        let trimmed = spec.trim();
+    ) -> Result<Option<WorkspaceNodeId>, String> {
+        let mut trimmed = spec.trim();
+        if trimmed.starts_with("catalog:") {
+            let resolved = lpm_workspace::resolve_catalog_reference(
+                dep_key,
+                trimmed,
+                &self.workspace.root_package.catalogs,
+            )
+            .map_err(|err| format!("failed to resolve catalog dependency '{dep_key}': {err}"))?;
+            let Some(resolved_spec) = resolved else {
+                return Ok(None);
+            };
+            trimmed = resolved_spec.trim();
+        }
 
         // Explicit relative-path specifiers: `workspace:./...`, `file:...`, `link:...`
         let rel_path = lpm_workspace::workspace_relative_path(trimmed)
@@ -418,8 +641,16 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
             .or_else(|| trimmed.strip_prefix("link:"));
         if let Some(rel) = rel_path {
             let candidate = declarer_dir.join(rel);
-            let canon = candidate.canonicalize().ok()?;
-            return self.node_by_canon_path.get(&canon).copied();
+            let Ok(canon) = candidate.canonicalize() else {
+                return Ok(None);
+            };
+            if let Some(err) = self.unreadable_canon_index().get(&canon) {
+                return Err(format!(
+                    "failed to read workspace dependency '{dep_key}' at {}: {err}",
+                    candidate.display()
+                ));
+            }
+            return Ok(self.canon_path_index().get(&canon).copied());
         }
 
         if let Some(ws_rest) = trimmed.strip_prefix("workspace:") {
@@ -444,17 +675,37 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
                 (dep_key, ws_rest)
             };
 
-            let node = self.node_by_name.get(target_name).copied().flatten()?;
+            let node = match self.node_by_name.get(target_name) {
+                Some(Some(node)) => *node,
+                Some(None) => {
+                    return Err(format!(
+                        "ambiguous workspace dependency '{target_name}' matches multiple workspace members"
+                    ));
+                }
+                None => {
+                    if let Some((path, err)) = self.unreadable_members.iter().next() {
+                        return Err(format!(
+                            "cannot resolve workspace dependency '{target_name}' while {} is unreadable: {err}",
+                            path.display()
+                        ));
+                    }
+                    return Ok(None);
+                }
+            };
             if matches!(version_part, "" | "*" | "^" | "~") {
-                return Some(node);
+                return Ok(Some(node));
             }
             let member_ver = self
                 .node_package(node)
                 .version
                 .as_deref()
                 .unwrap_or("0.0.0");
-            return lpm_workspace::version_satisfies_range(member_ver, version_part)
-                .then_some(node);
+            if lpm_workspace::version_satisfies_range(member_ver, version_part) {
+                return Ok(Some(node));
+            }
+            return Err(format!(
+                "workspace dependency '{dep_key}' ({trimmed}) does not match workspace member '{target_name}@{member_ver}'"
+            ));
         }
 
         if trimmed.starts_with("npm:")
@@ -465,30 +716,53 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
             || trimmed.starts_with("http:")
             || trimmed.starts_with("https:")
             || trimmed.starts_with("github:")
-            || trimmed.starts_with("catalog:")
         {
-            return None;
+            return Ok(None);
         }
 
-        // Plain version range: only link a workspace member when its declared
-        // version actually satisfies the range (matching the installer).
-        let node = self.node_by_name.get(dep_key).copied().flatten()?;
-        let member_ver = self.node_package(node).version.as_deref()?;
-        lpm_workspace::version_satisfies_range(member_ver, trimmed).then_some(node)
+        // Plain version range: match local workspace members using the same
+        // semver/wildcard/0.0.0-default semantics as the workspace installer.
+        let node = match self.node_by_name.get(dep_key) {
+            Some(Some(node)) => *node,
+            Some(None) => {
+                return Err(format!(
+                    "ambiguous workspace dependency '{dep_key}' matches multiple workspace members"
+                ));
+            }
+            None => return Ok(None),
+        };
+        let member_ver = self
+            .node_package(node)
+            .version
+            .as_deref()
+            .unwrap_or("0.0.0");
+        Ok(lpm_workspace::version_satisfies_range(member_ver, trimmed).then_some(node))
+    }
+
+    fn locate_self_node(&self, project_dir: &Path) -> Option<WorkspaceNodeId> {
+        if let Some(&node) = self.node_by_path.get(project_dir) {
+            return Some(node);
+        }
+        let project_canon = project_dir
+            .canonicalize()
+            .unwrap_or_else(|_| project_dir.to_path_buf());
+        self.canon_path_index().get(&project_canon).copied()
     }
 
     fn collect_transitive_deps(
         &self,
         project_dir: &Path,
-    ) -> Option<(String, String, Vec<WorkspaceNodeId>)> {
+    ) -> Result<Option<(String, String, Vec<WorkspaceNodeId>)>, EffectiveSchemaError> {
+        let Some(self_node) = self.locate_self_node(project_dir) else {
+            return Ok(None);
+        };
         let project_canon = project_dir
             .canonicalize()
             .unwrap_or_else(|_| project_dir.to_path_buf());
         if self.crosses_home_boundary(&project_canon) {
-            return None;
+            return Ok(None);
         }
 
-        let self_node = *self.node_by_canon_path.get(&project_canon)?;
         let (consumer_name, consumer_rel_path) = self.node_name_and_rel(self_node);
 
         let mut visited: std::collections::HashSet<WorkspaceNodeId> =
@@ -499,30 +773,50 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
         let enqueue_runtime_deps =
             |from_node: WorkspaceNodeId,
              visited: &mut std::collections::HashSet<WorkspaceNodeId>,
-             queue: &mut std::collections::VecDeque<WorkspaceNodeId>| {
+             queue: &mut std::collections::VecDeque<WorkspaceNodeId>|
+             -> Result<(), EffectiveSchemaError> {
                 let pkg = self.node_package(from_node);
                 let dir = self.node_path(from_node);
+                let (from_name, _) = self.node_name_and_rel(from_node);
                 // Traverse runtime dependency edges (`dependencies`,
-                // `optionalDependencies`, `peerDependencies`); `devDependencies`
-                // are intentionally excluded from runtime env contracts.
-                for (dep_key, spec) in pkg
+                // `optionalDependencies`, and required `peerDependencies`);
+                // `devDependencies` and optional `peerDependencies` are excluded.
+                let mut edges: Vec<(&str, &str)> = pkg
                     .dependencies
                     .iter()
                     .chain(pkg.optional_dependencies.iter())
-                    .chain(pkg.peer_dependencies.iter())
-                {
-                    if let Some(target) = self.resolve_dep_edge(dir, dep_key, spec)
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                for (k, v) in &pkg.peer_dependencies {
+                    let is_optional_peer = pkg
+                        .peer_dependencies_meta
+                        .get(k)
+                        .is_some_and(|meta| meta.optional);
+                    if !is_optional_peer {
+                        edges.push((k.as_str(), v.as_str()));
+                    }
+                }
+                edges.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+                for (dep_key, spec) in edges {
+                    let target =
+                        self.resolve_dep_edge(dir, dep_key, spec)
+                            .map_err(|message| EffectiveSchemaError::DependencyRead {
+                                package: from_name.clone(),
+                                message,
+                            })?;
+                    if let Some(target) = target
                         && target != self_node
                         && visited.insert(target)
                     {
                         queue.push_back(target);
                     }
                 }
+                Ok(())
             };
 
-        enqueue_runtime_deps(self_node, &mut visited, &mut queue);
+        enqueue_runtime_deps(self_node, &mut visited, &mut queue)?;
         while let Some(current) = queue.pop_front() {
-            enqueue_runtime_deps(current, &mut visited, &mut queue);
+            enqueue_runtime_deps(current, &mut visited, &mut queue)?;
         }
 
         let mut dep_nodes: Vec<WorkspaceNodeId> = visited.into_iter().collect();
@@ -532,18 +826,34 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
                 .cmp(&self.node_package(b).name)
                 .then_with(|| self.node_path(a).cmp(self.node_path(b)))
         });
-        Some((consumer_name, consumer_rel_path, dep_nodes))
+        Ok(Some((consumer_name, consumer_rel_path, dep_nodes)))
     }
 
     fn cached_dep_schema(
         &self,
         node: WorkspaceNodeId,
-    ) -> Result<Option<(EnvSchema, Vec<String>)>, EffectiveSchemaError> {
+    ) -> Result<CachedDepSchema, EffectiveSchemaError> {
         if let Some(cached) = self.schema_cache.borrow().get(&node) {
             return Ok(cached.clone());
         }
         let (name, _) = self.node_name_and_rel(node);
-        let loaded = read_dependency_env_schema(self.node_path(node)).map_err(|message| {
+        let dep_path = self.node_path(node);
+        let dep_canon = dep_path.canonicalize().map_err(|err| {
+            EffectiveSchemaError::DependencyRead {
+                package: name.clone(),
+                message: format!("failed to canonicalize {}: {err}", dep_path.display()),
+            }
+        })?;
+        if !dep_canon.starts_with(self.root_canon()) {
+            return Err(EffectiveSchemaError::DependencyRead {
+                package: name,
+                message: format!(
+                    "refusing workspace dependency outside workspace root: {}",
+                    dep_path.display()
+                ),
+            });
+        }
+        let loaded = read_dependency_env_schema(&dep_canon).map_err(|message| {
             EffectiveSchemaError::DependencyRead {
                 package: name,
                 message,
@@ -557,9 +867,9 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
         &self,
         project_dir: &Path,
         local_schema: Option<&EnvSchema>,
-    ) -> Result<Option<(lpm_env::ComposedEnvContract, Vec<String>)>, EffectiveSchemaError> {
+    ) -> Result<Option<ComposedContractOutput>, EffectiveSchemaError> {
         let Some((consumer_name, consumer_rel_path, dep_nodes)) =
-            self.collect_transitive_deps(project_dir)
+            self.collect_transitive_deps(project_dir)?
         else {
             return Ok(None);
         };
@@ -567,15 +877,43 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
             return Ok(None);
         }
 
-        let mut dep_loaded: Vec<(String, String, EnvSchema)> = Vec::new();
+        let mut dep_loaded: Vec<(String, String, std::sync::Arc<EnvSchema>)> = Vec::new();
         let mut dep_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut dep_watch_dirs: std::collections::BTreeSet<PathBuf> =
+            std::collections::BTreeSet::new();
+        let mut dep_freshness: Vec<DependencySchemaFreshness> = Vec::with_capacity(dep_nodes.len());
+
         for node in dep_nodes {
             let (name, rel) = self.node_name_and_rel(node);
-            if let Some((schema, paths)) = self.cached_dep_schema(node)?
-                && (!schema.is_empty() || !schema.groups.is_empty())
-            {
-                dep_paths.extend(paths);
-                dep_loaded.push((name, rel, schema));
+            let dep_dir = self.node_path(node);
+            let dep_canon = dep_dir
+                .canonicalize()
+                .unwrap_or_else(|_| dep_dir.to_path_buf());
+            dep_watch_dirs.insert(dep_canon.clone());
+            dep_paths.insert(dep_canon.join("lpm.json").to_string_lossy().into_owned());
+            dep_paths.insert(
+                dep_canon
+                    .join("package.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            let (loaded, lpm_json_digest) = self.cached_dep_schema(node)?;
+            if let Some(loaded) = loaded {
+                dep_paths.extend(loaded.fragment_paths.iter().cloned());
+                dep_freshness.push(DependencySchemaFreshness {
+                    dir: dep_canon,
+                    lpm_json_digest: Some(loaded.lpm_json_digest),
+                    snapshot: Some(loaded.snapshot),
+                });
+                if !loaded.schema.is_empty() || !loaded.schema.groups.is_empty() {
+                    dep_loaded.push((name, rel, loaded.schema));
+                }
+            } else {
+                dep_freshness.push(DependencySchemaFreshness {
+                    dir: dep_canon,
+                    lpm_json_digest,
+                    snapshot: None,
+                });
             }
         }
 
@@ -590,7 +928,7 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
                 package_name: name,
                 member_path: rel,
                 is_consumer: false,
-                schema,
+                schema: schema.as_ref(),
             });
         }
         if let Some(local) = local_schema {
@@ -604,7 +942,12 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
 
         let composed = lpm_env::compose_env_contracts(&contributors)
             .map_err(EffectiveSchemaError::ContractConflict)?;
-        Ok(Some((composed, dep_paths.into_iter().collect())))
+        Ok(Some(ComposedContractOutput {
+            composed,
+            dependency_schema_paths: dep_paths.into_iter().collect(),
+            dependency_watch_dirs: dep_watch_dirs.into_iter().collect(),
+            dependency_freshness: dep_freshness,
+        }))
     }
 
     /// Compose any internal workspace dependency `envSchema` contracts onto
@@ -619,7 +962,7 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
             .as_ref()
             .and_then(|cfg| cfg.env_schema_resolution.as_ref())
             .map(|res| res.fingerprint);
-        let Some((composed, dependency_schema_paths)) = self
+        let Some(output) = self
             .compose(project_dir, local_schema)
             .map_err(|err| err.to_string())?
         else {
@@ -627,21 +970,70 @@ impl<'a> WorkspaceEnvContractResolver<'a> {
         };
 
         let composed_fingerprint = canonical_schema_fingerprint(
-            &composed.schema,
-            &composed.contributing_packages,
+            &output.composed.schema,
+            &output.composed.contributing_packages,
             local_fp,
         );
         let mut effective = local.unwrap_or_default();
-        effective.env_schema = Some(composed.schema);
+        effective.env_schema = Some(output.composed.schema);
         effective.env_contract_origins = Some(WorkspaceEnvContractMeta {
-            var_origins: composed.var_origins,
-            group_origins: composed.group_origins,
-            contributing_packages: composed.contributing_packages,
-            dependency_schema_paths,
+            var_origins: output.composed.var_origins,
+            group_origins: output.composed.group_origins,
+            contributing_packages: output.composed.contributing_packages,
+            dependency_schema_paths: output.dependency_schema_paths,
+            dependency_watch_dirs: output.dependency_watch_dirs,
+            dependency_freshness: output.dependency_freshness,
             composed_fingerprint,
         });
         Ok(Some(effective))
     }
+
+    /// Collect dependency watch paths and directories for `project_dir` even
+    /// when a dependency schema is currently invalid, so `--watch` can recover
+    /// once the user edits the broken dependency file.
+    pub fn watch_targets_for_project(&self, project_dir: &Path) -> (Vec<String>, Vec<PathBuf>) {
+        let Ok(Some((_, _, dep_nodes))) = self.collect_transitive_deps(project_dir) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut paths = std::collections::BTreeSet::new();
+        let mut dirs = std::collections::BTreeSet::new();
+        for node in dep_nodes {
+            let dep_dir = self.node_path(node);
+            let dep_canon = dep_dir
+                .canonicalize()
+                .unwrap_or_else(|_| dep_dir.to_path_buf());
+            dirs.insert(dep_canon.clone());
+            paths.insert(dep_canon.join("lpm.json").to_string_lossy().into_owned());
+            paths.insert(
+                dep_canon
+                    .join("package.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            if let Ok((Some(loaded), _)) = self.cached_dep_schema(node) {
+                paths.extend(loaded.fragment_paths);
+            }
+        }
+        (paths.into_iter().collect(), dirs.into_iter().collect())
+    }
+}
+
+/// Discover dependency watch paths and directories for `project_dir` on a
+/// best-effort basis so `--watch` still observes sibling contract fixes after
+/// an error.
+pub fn workspace_env_contract_watch_targets(project_dir: &Path) -> (Vec<String>, Vec<PathBuf>) {
+    let Ok(true) = package_has_runtime_deps(project_dir) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(Some(discovered)) = lpm_workspace::discover_workspace_for_env_contracts(project_dir)
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    WorkspaceEnvContractResolver::with_unreadable_members(
+        &discovered.workspace,
+        &discovered.unreadable_members,
+    )
+    .watch_targets_for_project(project_dir)
 }
 
 /// Apply monotonic workspace dependency `envSchema` composition onto a loaded
@@ -651,23 +1043,34 @@ pub fn apply_workspace_env_contract(
     local: Option<LpmJsonConfig>,
     workspace: Option<&lpm_workspace::Workspace>,
 ) -> Result<Option<LpmJsonConfig>, String> {
-    let owned_ws;
-    let ws = match workspace {
-        Some(ws) => ws,
+    match workspace {
+        Some(ws) => WorkspaceEnvContractResolver::new(ws).apply(project_dir, local),
         None => {
-            if !package_has_runtime_deps(project_dir) {
+            if !package_has_runtime_deps(project_dir)? {
                 return Ok(local);
             }
-            owned_ws = lpm_workspace::discover_workspace(project_dir)
+            let discovered = lpm_workspace::discover_workspace_for_env_contracts(project_dir)
                 .map_err(|err| format!("failed to discover workspace: {err}"))?;
-            match owned_ws.as_ref() {
-                Some(ws) => ws,
-                None => return Ok(local),
+            match discovered {
+                Some(discovered) => WorkspaceEnvContractResolver::with_unreadable_members(
+                    &discovered.workspace,
+                    &discovered.unreadable_members,
+                )
+                .apply(project_dir, local),
+                None => Ok(local),
             }
         }
-    };
+    }
+}
 
-    WorkspaceEnvContractResolver::new(ws).apply(project_dir, local)
+/// Read `lpm.json` for `project_dir` and compose any internal workspace
+/// dependency `envSchema` contracts monotonically, preserving whether any
+/// failure came from reading `lpm.json` vs composing workspace contracts.
+pub fn read_lpm_json_with_workspace_env_contract_typed(
+    project_dir: &Path,
+) -> Result<Option<LpmJsonConfig>, LpmJsonContractError> {
+    let local = read_lpm_json(project_dir).map_err(LpmJsonContractError::Read)?;
+    apply_workspace_env_contract(project_dir, local, None).map_err(LpmJsonContractError::Contract)
 }
 
 /// Read `lpm.json` for `project_dir` and compose any internal workspace
@@ -675,8 +1078,7 @@ pub fn apply_workspace_env_contract(
 pub fn read_lpm_json_with_workspace_env_contract(
     project_dir: &Path,
 ) -> Result<Option<LpmJsonConfig>, String> {
-    let local = read_lpm_json(project_dir)?;
-    apply_workspace_env_contract(project_dir, local, None)
+    read_lpm_json_with_workspace_env_contract_typed(project_dir).map_err(|err| err.to_string())
 }
 
 /// Resolve `envSchema` definitions for `lpm env schema`, composing internal
@@ -695,30 +1097,40 @@ pub fn resolve_effective_schema_definition(
             if err.diagnostic.code == "env.schema_missing"
                 || (err.diagnostic.code == "env.root_unreadable" && local_lpm_missing) =>
         {
-            if package_has_runtime_deps(project_dir) {
-                let ws = lpm_workspace::discover_workspace(project_dir).map_err(|ws_err| {
-                    EffectiveSchemaError::DependencyRead {
+            let has_deps = package_has_runtime_deps(project_dir).map_err(|message| {
+                EffectiveSchemaError::DependencyRead {
+                    package: "package.json".to_string(),
+                    message,
+                }
+            })?;
+            if has_deps {
+                let discovered = lpm_workspace::discover_workspace_for_env_contracts(project_dir)
+                    .map_err(|ws_err| EffectiveSchemaError::DependencyRead {
                         package: "workspace".to_string(),
                         message: format!("failed to discover workspace: {ws_err}"),
-                    }
-                })?;
-                if let Some(ws) = ws
-                    && let Some((composed, dependency_schema_paths)) =
-                        WorkspaceEnvContractResolver::new(&ws).compose(project_dir, None)?
+                    })?;
+                if let Some(discovered) = discovered
+                    && let Some(output) = WorkspaceEnvContractResolver::with_unreadable_members(
+                        &discovered.workspace,
+                        &discovered.unreadable_members,
+                    )
+                    .compose(project_dir, None)?
                 {
                     let fingerprint = canonical_schema_fingerprint(
-                        &composed.schema,
-                        &composed.contributing_packages,
+                        &output.composed.schema,
+                        &output.composed.contributing_packages,
                         None,
                     );
                     return Ok(EffectiveSchemaDefinition {
-                        schema: composed.schema,
+                        schema: output.composed.schema,
                         local: None,
                         contract_origins: Some(WorkspaceEnvContractMeta {
-                            var_origins: composed.var_origins,
-                            group_origins: composed.group_origins,
-                            contributing_packages: composed.contributing_packages,
-                            dependency_schema_paths,
+                            var_origins: output.composed.var_origins,
+                            group_origins: output.composed.group_origins,
+                            contributing_packages: output.composed.contributing_packages,
+                            dependency_schema_paths: output.dependency_schema_paths,
+                            dependency_watch_dirs: output.dependency_watch_dirs,
+                            dependency_freshness: output.dependency_freshness,
                             composed_fingerprint: fingerprint,
                         }),
                         fingerprint,
@@ -731,30 +1143,41 @@ pub fn resolve_effective_schema_definition(
     };
 
     let local = local.expect("local resolved");
-    if package_has_runtime_deps(project_dir) {
-        let ws = lpm_workspace::discover_workspace(project_dir).map_err(|ws_err| {
-            EffectiveSchemaError::DependencyRead {
+    let has_deps = package_has_runtime_deps(project_dir).map_err(|message| {
+        EffectiveSchemaError::DependencyRead {
+            package: "package.json".to_string(),
+            message,
+        }
+    })?;
+    if has_deps {
+        let discovered = lpm_workspace::discover_workspace_for_env_contracts(project_dir).map_err(
+            |ws_err| EffectiveSchemaError::DependencyRead {
                 package: "workspace".to_string(),
                 message: format!("failed to discover workspace: {ws_err}"),
-            }
-        })?;
-        if let Some(ws) = ws
-            && let Some((composed, dependency_schema_paths)) =
-                WorkspaceEnvContractResolver::new(&ws).compose(project_dir, Some(&local.schema))?
+            },
+        )?;
+        if let Some(discovered) = discovered
+            && let Some(output) = WorkspaceEnvContractResolver::with_unreadable_members(
+                &discovered.workspace,
+                &discovered.unreadable_members,
+            )
+            .compose(project_dir, Some(&local.schema))?
         {
             let fingerprint = canonical_schema_fingerprint(
-                &composed.schema,
-                &composed.contributing_packages,
+                &output.composed.schema,
+                &output.composed.contributing_packages,
                 Some(local.fingerprint),
             );
             return Ok(EffectiveSchemaDefinition {
-                schema: composed.schema,
+                schema: output.composed.schema,
                 local: Some(local),
                 contract_origins: Some(WorkspaceEnvContractMeta {
-                    var_origins: composed.var_origins,
-                    group_origins: composed.group_origins,
-                    contributing_packages: composed.contributing_packages,
-                    dependency_schema_paths,
+                    var_origins: output.composed.var_origins,
+                    group_origins: output.composed.group_origins,
+                    contributing_packages: output.composed.contributing_packages,
+                    dependency_schema_paths: output.dependency_schema_paths,
+                    dependency_watch_dirs: output.dependency_watch_dirs,
+                    dependency_freshness: output.dependency_freshness,
                     composed_fingerprint: fingerprint,
                 }),
                 fingerprint,
@@ -3502,5 +3925,155 @@ mod tests {
             !disabled.tasks["build"].cache,
             "explicit member cache=false must override root cache=true"
         );
+    }
+
+    #[test]
+    fn workspace_env_contract_matches_catalog_missing_version_prerelease_and_skips_optional_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::create_dir_all(root.join("packages/cat")).unwrap();
+        std::fs::create_dir_all(root.join("packages/nover")).unwrap();
+        std::fs::create_dir_all(root.join("packages/pre")).unwrap();
+        std::fs::create_dir_all(root.join("packages/optpeer")).unwrap();
+        std::fs::create_dir_all(root.join("packages/broken-sibling")).unwrap();
+
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+                "name": "root",
+                "private": true,
+                "workspaces": ["apps/*", "packages/*"],
+                "catalogs": { "default": { "@acme/cat": "^1.0.0" } }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("packages/cat/package.json"),
+            r#"{"name":"@acme/cat","version":"1.2.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/cat/lpm.json"),
+            r#"{"envSchema":{"vars":{"CAT_KEY":{"required":true}}}}"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("packages/nover/package.json"),
+            r#"{"name":"@acme/nover"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/nover/lpm.json"),
+            r#"{"envSchema":{"vars":{"NOVER_KEY":{"required":true}}}}"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("packages/pre/package.json"),
+            r#"{"name":"@acme/pre","version":"1.0.0-beta.1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/pre/lpm.json"),
+            r#"{"envSchema":{"vars":{"PRE_KEY":{"required":true}}}}"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("packages/optpeer/package.json"),
+            r#"{"name":"@acme/optpeer","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/optpeer/lpm.json"),
+            r#"{"envSchema":{"vars":{"OPTPEER_KEY":{"required":true}}}}"#,
+        )
+        .unwrap();
+
+        // Unrelated broken sibling must not break apps/web composition.
+        std::fs::write(
+            root.join("packages/broken-sibling/package.json"),
+            "<<<<<<< HEAD\n{ invalid json",
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("apps/web/package.json"),
+            r#"{
+                "name": "@acme/web",
+                "dependencies": {
+                    "@acme/cat": "catalog:",
+                    "@acme/nover": "*",
+                    "@acme/pre": "*"
+                },
+                "peerDependencies": {
+                    "@acme/optpeer": "^1.0.0"
+                },
+                "peerDependenciesMeta": {
+                    "@acme/optpeer": { "optional": true }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = read_lpm_json_with_workspace_env_contract(&root.join("apps/web"))
+            .expect("composition must succeed despite unrelated broken sibling")
+            .expect("effective config must be synthesized");
+        let schema = cfg.env_schema.as_ref().expect("composed schema");
+        assert!(schema.vars.contains_key("CAT_KEY"), "catalog dep must match");
+        assert!(
+            schema.vars.contains_key("NOVER_KEY"),
+            "versionless member must match *"
+        );
+        assert!(
+            schema.vars.contains_key("PRE_KEY"),
+            "prerelease member must match *"
+        );
+        assert!(
+            !schema.vars.contains_key("OPTPEER_KEY"),
+            "optional peer must not impose required env vars"
+        );
+
+        let meta = cfg.env_contract_origins.as_ref().expect("contract origins");
+        meta.verify_dependency_schemas()
+            .expect("freshness must pass before edits");
+        std::fs::write(
+            root.join("packages/cat/lpm.json"),
+            r#"{"envSchema":{"vars":{"CAT_KEY":{"required":true,"secret":true}}}}"#,
+        )
+        .unwrap();
+        assert!(
+            meta.verify_dependency_schemas().is_err(),
+            "inline dependency lpm.json edit must invalidate freshness"
+        );
+    }
+
+    #[test]
+    fn workspace_env_contract_fails_closed_on_malformed_consumer_manifest_and_preserves_error_class()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["apps/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{ invalid json").unwrap();
+        std::fs::write(root.join("apps/web/lpm.json"), r#"{"envSchema":{"vars":{}}}"#).unwrap();
+
+        let err = read_lpm_json_with_workspace_env_contract_typed(&root.join("apps/web"))
+            .expect_err("malformed consumer package.json must fail closed");
+        assert!(matches!(err, LpmJsonContractError::Contract(_)));
+
+        // Malformed local lpm.json must remain LpmJsonContractError::Read (maps to Task).
+        std::fs::write(root.join("apps/web/package.json"), r#"{"name":"@acme/web"}"#).unwrap();
+        std::fs::write(root.join("apps/web/lpm.json"), "{ bad lpm json").unwrap();
+        let read_err = read_lpm_json_with_workspace_env_contract_typed(&root.join("apps/web"))
+            .expect_err("malformed lpm.json must fail");
+        assert!(matches!(read_err, LpmJsonContractError::Read(_)));
     }
 }
