@@ -6,6 +6,7 @@ use lpm_common::{LpmError, LpmRoot};
 use lpm_runner::dev_session::worktree_scope_root;
 use lpm_sessions::{CacheBadge, LanAccess, SessionState, SessionView, Snapshot};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 pub const SESSIONS_SCHEMA_VERSION: u32 = 1;
 
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_WAIT_TIMEOUT_SECS: u64 = 86_400;
 
 /// Options for `lpm sessions wait`.
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +87,16 @@ fn filter_snapshot_to_worktree(snapshot: &mut Snapshot, scope_root: &Path) {
     snapshot
         .sessions
         .retain(|session| worktree_scope_root(&session.project_dir) == scope_root);
+    lpm_sessions::recompute_titles(snapshot);
+}
+
+fn sanitize_selector_echo(raw: &str) -> String {
+    let cleaned = lpm_sessions::sanitize_label(raw);
+    let mut out: String = cleaned.chars().take(40).collect();
+    if cleaned.chars().count() > 40 {
+        out.push('…');
+    }
+    out
 }
 
 fn validate_session_selector(raw: &str) -> Result<String, LpmError> {
@@ -93,10 +105,11 @@ fn validate_session_selector(raw: &str) -> Result<String, LpmError> {
         || normalized.len() > 32
         || !normalized.bytes().all(|b| b.is_ascii_hexdigit())
     {
+        let echo = sanitize_selector_echo(raw);
         return Err(LpmError::Usage {
             kind: lpm_common::UsageKind::InvalidValue,
             message: format!(
-                "`{raw}` is not a valid session ID; give at least {} hexadecimal characters",
+                "`{echo}` is not a valid session ID; give between {} and 32 hexadecimal characters",
                 lpm_sessions::open::MIN_ID_PREFIX
             ),
         });
@@ -110,16 +123,18 @@ fn session_matches_service(session: &SessionView, service: &str) -> bool {
 }
 
 fn session_is_ready_for_service(session: &SessionView, service: Option<&str>) -> bool {
-    if session.state != SessionState::Ready {
-        return false;
-    }
     match service {
-        None => true,
+        None => {
+            session.state == SessionState::Ready
+                && session.preview.as_ref().is_none_or(|p| p.listening)
+        }
         Some(name) => {
             if let Some(ep) = session.services.iter().find(|ep| ep.name == name) {
                 ep.ready
             } else {
-                session.service.as_deref() == Some(name)
+                session.state == SessionState::Ready
+                    && session.service.as_deref() == Some(name)
+                    && session.preview.as_ref().is_none_or(|p| p.listening)
             }
         }
     }
@@ -127,7 +142,10 @@ fn session_is_ready_for_service(session: &SessionView, service: Option<&str>) ->
 
 enum WaitPollOutcome<'a> {
     Ready(&'a SessionView),
-    Waiting { matched_states: Vec<SessionState> },
+    Waiting {
+        matched_states: Vec<String>,
+        discovery_incomplete: bool,
+    },
 }
 
 fn evaluate_wait_snapshot<'a>(
@@ -135,16 +153,12 @@ fn evaluate_wait_snapshot<'a>(
     scope_root: Option<&Path>,
     service: Option<&str>,
     session_prefix: Option<&str>,
+    scope_cache: &mut HashMap<PathBuf, PathBuf>,
 ) -> Result<WaitPollOutcome<'a>, LpmError> {
     let mut matched: Vec<&SessionView> = snapshot
         .sessions
         .iter()
         .filter(|session| {
-            if let Some(root) = scope_root
-                && worktree_scope_root(&session.project_dir) != root
-            {
-                return false;
-            }
             if let Some(prefix) = session_prefix {
                 let Some(id) = session.id.as_ref() else {
                     return false;
@@ -152,28 +166,59 @@ fn evaluate_wait_snapshot<'a>(
                 if !id.as_str().starts_with(prefix) {
                     return false;
                 }
+            } else if session.script.is_some() {
+                return false;
             }
             if let Some(svc) = service
                 && !session_matches_service(session, svc)
             {
                 return false;
             }
+            if let Some(root) = scope_root {
+                let session_root = scope_cache
+                    .entry(session.project_dir.clone())
+                    .or_insert_with(|| worktree_scope_root(&session.project_dir));
+                if session_root.as_path() != root {
+                    return false;
+                }
+            }
             true
         })
         .collect();
 
-    if let Some(prefix) = session_prefix
-        && matched.len() > 1
-    {
-        let ids: Vec<String> = matched
-            .iter()
-            .filter_map(|s| s.short_id().map(str::to_owned))
-            .collect();
-        return Err(LpmError::Ambiguous(format!(
-            "`{prefix}` matches {} sessions ({}); give more of the ID",
-            matched.len(),
-            ids.join(", ")
-        )));
+    if let Some(prefix) = session_prefix {
+        if matched.len() > 1 {
+            if prefix.len() == 32
+                && matched
+                    .iter()
+                    .all(|s| s.id.as_ref().is_some_and(|id| id.as_str() == prefix))
+            {
+                return Err(LpmError::Ambiguous(format!(
+                    "more than one session record carries the ID `{prefix}`"
+                )));
+            }
+            let ids: Vec<String> = matched
+                .iter()
+                .filter_map(|s| {
+                    s.id.as_ref()
+                        .map(|id| id.as_str().chars().take(12).collect::<String>())
+                })
+                .collect();
+            return Err(LpmError::Ambiguous(format!(
+                "`{prefix}` matches {} sessions ({}); give more of the ID",
+                matched.len(),
+                ids.join(", ")
+            )));
+        }
+        if matched.len() == 1
+            && prefix.len() < 32
+            && (snapshot.discovery.skipped_records > 0 || snapshot.discovery.truncated)
+        {
+            return Ok(WaitPollOutcome::Waiting {
+                matched_states: vec!["unproven_prefix".to_string()],
+                discovery_incomplete: true,
+            });
+        }
     }
 
     matched.sort_by(|a, b| {
@@ -195,8 +240,27 @@ fn evaluate_wait_snapshot<'a>(
         return Ok(WaitPollOutcome::Ready(ready));
     }
 
+    let matched_states: Vec<String> = matched
+        .into_iter()
+        .map(|s| {
+            if let Some(svc) = service
+                && let Some(ep) = s.services.iter().find(|ep| ep.name == svc)
+                && !ep.ready
+            {
+                format!("service:{svc}=not_ready")
+            } else if s.state == SessionState::Ready
+                && s.preview.as_ref().is_some_and(|p| !p.listening)
+            {
+                "preview_not_listening".to_string()
+            } else {
+                s.state.as_str().to_string()
+            }
+        })
+        .collect();
+
     Ok(WaitPollOutcome::Waiting {
-        matched_states: matched.into_iter().map(|s| s.state).collect(),
+        matched_states,
+        discovery_incomplete: !snapshot.discovery.complete(),
     })
 }
 
@@ -205,7 +269,8 @@ fn format_wait_timeout(
     worktree_root: Option<&Path>,
     service: Option<&str>,
     session_prefix: Option<&str>,
-    last_matched_states: &[SessionState],
+    last_matched_states: &[String],
+    discovery_incomplete: bool,
 ) -> String {
     let mut filters = Vec::new();
     if let Some(root) = worktree_root {
@@ -222,19 +287,29 @@ fn format_wait_timeout(
     } else {
         filters.join(", ")
     };
-    let state_note = if last_matched_states.is_empty() {
+    let mut state_note = if last_matched_states.is_empty() {
         "no matching session was found".to_string()
     } else {
-        let states: Vec<&str> = last_matched_states.iter().map(|s| s.as_str()).collect();
         format!(
             "matching session(s) remained not ready (state: {})",
-            states.join(", ")
+            last_matched_states.join(", ")
         )
     };
+    if discovery_incomplete {
+        state_note.push_str(
+            "; session discovery was incomplete (some records were unreadable or truncated)",
+        );
+    }
     format!("timed out after {timeout_secs}s waiting for {scope}: {state_note}")
 }
 
 fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmError> {
+    if options.timeout_secs > MAX_WAIT_TIMEOUT_SECS {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!("`--timeout` must be between 0 and {MAX_WAIT_TIMEOUT_SECS} seconds"),
+        });
+    }
     let service = match options.service {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -256,12 +331,20 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
         .map_err(LpmError::Io)?;
 
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(options.timeout_secs);
+    let deadline = started
+        .checked_add(Duration::from_secs(options.timeout_secs))
+        .ok_or_else(|| LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "`--timeout` exceeds supported timer range".to_string(),
+        })?;
     let mut labels = lpm_sessions::LabelCache::default();
+    let mut scope_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut first_poll = true;
 
     loop {
-        let snapshot = if first_poll {
+        let snapshot = if let Some(prefix) = session_prefix.as_deref() {
+            lpm_sessions::snapshot_of(root, prefix)?
+        } else if first_poll {
             first_poll = false;
             lpm_sessions::snapshot_and_prune(root, &mut labels)?
         } else {
@@ -273,6 +356,7 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
             worktree_root.as_deref(),
             service,
             session_prefix.as_deref(),
+            &mut scope_cache,
         )? {
             WaitPollOutcome::Ready(session) => {
                 let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -305,7 +389,10 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
                 }
                 return Ok(());
             }
-            WaitPollOutcome::Waiting { matched_states } => {
+            WaitPollOutcome::Waiting {
+                matched_states,
+                discovery_incomplete,
+            } => {
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(LpmError::SessionsWaitTimeout(format_wait_timeout(
@@ -314,6 +401,7 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
                         service,
                         session_prefix.as_deref(),
                         &matched_states,
+                        discovery_incomplete,
                     )));
                 }
                 std::thread::sleep(WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
@@ -854,16 +942,16 @@ mod tests {
     fn wait_snapshot_evaluator_matches_service_and_detects_ambiguous_prefix() {
         let mut s1 = session('a', BranchLabel::Branch("main".to_string()));
         s1.services = vec![
-            lpm_sessions::DevServiceEndpoint {
+            lpm_sessions::ServiceView {
                 name: "web".to_string(),
-                url: "http://localhost:3000".to_string(),
+                url: "http://localhost:3000/".to_string(),
                 port: 3000,
                 ready: true,
                 primary: true,
             },
-            lpm_sessions::DevServiceEndpoint {
+            lpm_sessions::ServiceView {
                 name: "api".to_string(),
-                url: "http://localhost:4000".to_string(),
+                url: "http://localhost:4000/".to_string(),
                 port: 4000,
                 ready: true,
                 primary: false,
@@ -877,10 +965,11 @@ mod tests {
             observed_at_ms: 0,
         };
 
-        let found = evaluate_wait_snapshot(&snap, None, Some("api"), None).unwrap();
+        let mut cache = HashMap::new();
+        let found = evaluate_wait_snapshot(&snap, None, Some("api"), None, &mut cache).unwrap();
         assert!(matches!(found, WaitPollOutcome::Ready(s) if s.services.len() == 2));
 
-        let err = evaluate_wait_snapshot(&snap, None, None, Some("aaaa"));
+        let err = evaluate_wait_snapshot(&snap, None, None, Some("aaaa"), &mut cache);
         assert!(matches!(err, Err(LpmError::Ambiguous(_))));
     }
 }

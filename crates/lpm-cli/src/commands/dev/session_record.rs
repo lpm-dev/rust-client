@@ -31,6 +31,7 @@ pub(super) struct PublishedEndpoint {
     pub network: Option<NetworkExposure>,
     pub tunnel: Option<TunnelExposure>,
     pub services: Vec<DevServiceEndpoint>,
+    pub no_primary: bool,
 }
 
 impl LaunchRecorder {
@@ -99,6 +100,7 @@ impl LaunchRecorder {
             }),
             script: None,
             services: endpoint.services,
+            no_primary: endpoint.no_primary,
         })
     }
 }
@@ -427,6 +429,7 @@ mod tests {
             network: None,
             tunnel: None,
             services: Vec::new(),
+            no_primary: false,
         }
     }
 

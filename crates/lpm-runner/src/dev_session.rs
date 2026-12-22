@@ -280,15 +280,50 @@ pub struct DevSessionLaunch {
         deserialize_with = "deserialize_lenient_vec"
     )]
     pub services: Vec<DevServiceEndpoint>,
+    /// True when a multi-service `lpm dev` launch has no primary service;
+    /// excluded from standalone `lpm tunnel` auto-selection while remaining
+    /// visible to `lpm sessions list` and `lpm sessions wait --service`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_primary: bool,
+}
+
+#[inline]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+const fn default_http_scheme() -> lpm_common::LocalScheme {
+    lpm_common::LocalScheme::Http
+}
+
+fn default_localhost() -> String {
+    "localhost".to_string()
+}
+
+fn default_base_path() -> String {
+    "/".to_string()
 }
 
 /// One service endpoint published by a multi-service `lpm dev` launch.
+///
+/// Stores structured endpoint parts rather than a raw URL string so viewers
+/// rebuild and validate URLs the same way as [`PreviewUrl`], plus process
+/// ownership so observers verify live listener readiness independently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevServiceEndpoint {
     pub name: String,
-    pub url: String,
+    #[serde(default = "default_http_scheme")]
+    pub scheme: lpm_common::LocalScheme,
+    #[serde(default = "default_localhost")]
+    pub host: String,
     pub port: u16,
+    #[serde(default = "default_base_path")]
+    pub base_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_identity: Option<ProcessIdentity>,
     pub ready: bool,
     pub primary: bool,
 }
@@ -482,6 +517,7 @@ impl DevLaunchIdentity {
             task_cache: details.task_cache,
             script: details.script,
             services: details.services,
+            no_primary: details.no_primary,
         }
     }
 }
@@ -544,6 +580,7 @@ pub struct DevLaunchDetails {
     pub task_cache: Option<TaskCachePolicy>,
     pub script: Option<String>,
     pub services: Vec<DevServiceEndpoint>,
+    pub no_primary: bool,
 }
 
 impl DevLaunchDetails {
@@ -560,6 +597,7 @@ impl DevLaunchDetails {
             task_cache: None,
             script: None,
             services: Vec::new(),
+            no_primary: false,
         }
     }
 }
@@ -569,11 +607,19 @@ impl DevLaunchDetails {
 /// Prefers the nearest ancestor containing `.git` (stopping at both main
 /// checkouts and linked worktrees, including worktrees nested inside a repo)
 /// without crossing the user's home directory boundary; falls back to an
-/// enclosing workspace root if non-git, or the canonicalized directory itself.
+/// enclosing workspace root or nearest project root (`lpm.json`/`package.json`)
+/// if non-git, or the canonicalized directory itself.
+///
+/// If `dir` no longer exists on disk (e.g. a deleted nested worktree), never
+/// walks up into an enclosing repository.
 pub fn worktree_scope_root(dir: &Path) -> PathBuf {
     const MAX_ANCESTORS: usize = 64;
 
-    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canonical = match std::fs::canonicalize(dir) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return dir.to_path_buf(),
+        Err(_) => dir.to_path_buf(),
+    };
     let home = lpm_common::npm_home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
 
     for ancestor in canonical.ancestors().take(MAX_ANCESTORS) {
@@ -588,22 +634,27 @@ pub fn worktree_scope_root(dir: &Path) -> PathBuf {
         }
     }
 
-    if let Ok(Some(ws)) = lpm_workspace::discover_workspace(&canonical) {
-        let ws_root = std::fs::canonicalize(&ws.root).unwrap_or(ws.root);
+    if let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(&canonical) {
+        let ws_canon = std::fs::canonicalize(&ws_root).unwrap_or(ws_root);
         let crosses_home = home.as_ref().is_some_and(|home_dir| {
             canonical.starts_with(home_dir)
                 && canonical != *home_dir
-                && (ws_root == *home_dir || !ws_root.starts_with(home_dir))
+                && (ws_canon == *home_dir || !ws_canon.starts_with(home_dir))
         });
-        if !crosses_home {
-            let is_member_or_root = lpm_workspace::is_same_directory(&canonical, &ws_root)
-                || ws
-                    .members
-                    .iter()
-                    .any(|m| lpm_workspace::is_same_directory(&canonical, &m.path));
-            if is_member_or_root {
-                return ws_root;
-            }
+        if !crosses_home && canonical.starts_with(&ws_canon) {
+            return ws_canon;
+        }
+    }
+
+    for ancestor in canonical.ancestors().take(MAX_ANCESTORS) {
+        if let Some(ref home_dir) = home
+            && ancestor == home_dir.as_path()
+            && canonical != *home_dir
+        {
+            break;
+        }
+        if ancestor.join("lpm.json").is_file() || ancestor.join("package.json").is_file() {
+            return ancestor.to_path_buf();
         }
     }
 
@@ -642,6 +693,10 @@ impl PersistedDevSession {
                 .as_ref()
                 .and_then(|launch| launch.script.as_deref())
                 .is_some()
+    }
+
+    fn is_no_primary(&self) -> bool {
+        self.launch.as_ref().is_some_and(|launch| launch.no_primary)
     }
 
     fn origin(&self) -> RecordOrigin {
@@ -1208,6 +1263,7 @@ fn discover_active_sessions_with(
         && observation.sessions.iter().all(|observed| {
             if observed.record.origin() == RecordOrigin::Elsewhere
                 || observed.record.is_passive_script()
+                || observed.record.is_no_primary()
             {
                 return true;
             }
@@ -1228,6 +1284,7 @@ fn discover_active_sessions_with(
             .filter(|observed| {
                 observed.state == DevSessionState::Active
                     && !observed.record.is_passive_script()
+                    && !observed.record.is_no_primary()
                     && !observed.record.unreadable_launch
             })
             .map(|observed| observed.record.session)
@@ -1897,6 +1954,13 @@ fn observe_sessions_filtered(
         if let Some(owner_pid) = read.record.session.owner_pid {
             pids.insert(owner_pid);
         }
+        if let Some(launch) = read.record.launch.as_ref() {
+            for svc in &launch.services {
+                if let Some(pid) = svc.owner_pid {
+                    pids.insert(pid);
+                }
+            }
+        }
     }
     let identities = system.identities(&pids);
 
@@ -1923,14 +1987,23 @@ fn observe_sessions_filtered(
     // that reused one of its PIDs needn't be read at all.
     let mut listener_pids = HashSet::with_capacity(live.len() * 2);
     for (record, _) in live.iter().filter(|(_, verified)| *verified) {
-        let (Some(owner_pid), Some(owner)) =
+        if let (Some(owner_pid), Some(owner)) =
             (record.session.owner_pid, record.owner_identity.as_ref())
-        else {
-            continue;
-        };
-        if record.session.target.is_loopback() && identities.get(&owner_pid) == Some(owner) {
+            && record.session.target.is_loopback()
+            && identities.get(&owner_pid) == Some(owner)
+        {
             listener_pids.insert(record.session.lpm_pid);
             listener_pids.insert(owner_pid);
+        }
+        if let Some(launch) = record.launch.as_ref() {
+            for svc in &launch.services {
+                if let (Some(pid), Some(owner)) = (svc.owner_pid, svc.owner_identity.as_ref())
+                    && identities.get(&pid) == Some(owner)
+                {
+                    listener_pids.insert(record.session.lpm_pid);
+                    listener_pids.insert(pid);
+                }
+            }
         }
     }
     let listeners = system.listeners(&listener_pids).map(ListenersByPid::new);
@@ -1939,7 +2012,7 @@ fn observe_sessions_filtered(
     let probes_until = std::time::Instant::now() + CONNECT_PROBE_BUDGET;
     observation.sessions = live
         .into_iter()
-        .map(|(record, lpm_verified)| {
+        .map(|(mut record, lpm_verified)| {
             let state = if lpm_verified {
                 endpoint_state(
                     &record,
@@ -1952,6 +2025,32 @@ fn observe_sessions_filtered(
             } else {
                 DevSessionState::Unverified
             };
+            // Independently verify every multi-service endpoint against the
+            // live process identities and listener table so crashed/stopped
+            // secondary services are never reported ready.
+            if let Some(launch) = record.launch.as_mut() {
+                let lpm_pid = record.session.lpm_pid;
+                for svc in &mut launch.services {
+                    if !svc.ready || !lpm_verified {
+                        svc.ready = false;
+                        continue;
+                    }
+                    let Some(listeners) = listeners.as_ref() else {
+                        svc.ready = false;
+                        continue;
+                    };
+                    let owner_live = match (svc.owner_pid, svc.owner_identity.as_ref()) {
+                        (Some(pid), Some(expected)) => identities.get(&pid) == Some(expected),
+                        _ => false,
+                    };
+                    let owner_holds_port = svc.owner_pid.is_some_and(|pid| {
+                        owner_live && listeners.of(pid).iter().any(|l| l.port == svc.port)
+                    });
+                    let lpm_holds_port =
+                        owner_live && listeners.of(lpm_pid).iter().any(|l| l.port == svc.port);
+                    svc.ready = owner_holds_port || lpm_holds_port;
+                }
+            }
             let session_listeners = match (state, listeners.as_ref()) {
                 (DevSessionState::Active, Some(listeners)) => session_listeners(&record, listeners),
                 _ => SessionListeners::default(),
@@ -5463,6 +5562,24 @@ mod tests {
         let sibling_root = worktree_scope_root(&sibling_wt);
         assert_ne!(sibling_root, repo_root);
         assert_ne!(sibling_root, nested_root);
+
+        // Removing the nested worktree must not cause its old path to resolve to `repo_root`.
+        std::fs::remove_dir_all(&nested_wt).unwrap();
+        assert_ne!(
+            worktree_scope_root(&nested_wt),
+            repo_root,
+            "removed nested worktree path must not leak into parent repo scope"
+        );
+
+        // Non-git project subdirectory resolves to its package root.
+        let nongit = temp.path().join("nongit");
+        let nongit_src = nongit.join("src");
+        std::fs::create_dir_all(&nongit_src).unwrap();
+        std::fs::write(nongit.join("package.json"), r#"{"name":"nongit"}"#).unwrap();
+        assert_eq!(
+            worktree_scope_root(&nongit_src),
+            worktree_scope_root(&nongit)
+        );
     }
 
     #[test]
@@ -5471,9 +5588,9 @@ mod tests {
             "sessionId": "0123456789abcdef0123456789abcdef",
             "generation": 1,
             "services": [
-                {"name": "web", "url": "http://localhost:3000", "port": 3000, "ready": true, "primary": true},
+                {"name": "web", "scheme": "http", "host": "localhost", "port": 3000, "basePath": "/", "ready": true, "primary": true},
                 {"malformed": true},
-                {"name": "api", "url": "http://localhost:4000", "port": 4000, "ready": true, "primary": false}
+                {"name": "api", "scheme": "http", "host": "::1", "port": 4000, "basePath": "/v1", "ready": true, "primary": false}
             ]
         });
         let launch: DevSessionLaunch = serde_json::from_value(raw).unwrap();
@@ -5481,6 +5598,7 @@ mod tests {
         assert_eq!(launch.services[0].name, "web");
         assert!(launch.services[0].primary);
         assert_eq!(launch.services[1].name, "api");
+        assert_eq!(launch.services[1].host, "::1");
         assert!(!launch.services[1].primary);
     }
 }

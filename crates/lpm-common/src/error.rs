@@ -1656,6 +1656,7 @@ impl LpmError {
                 Hosts,
                 Ports,
                 Sessions,
+                SessionsWaitTimeout,
                 Query,
                 Ambiguous,
                 ReviewRequired,

@@ -1218,32 +1218,35 @@ fn primary_readiness_evidence(
 fn build_service_endpoints(
     endpoints: &std::collections::HashMap<String, lpm_runner::dev_endpoint::DevEndpoint>,
     primary_service: Option<&str>,
-    primary_override: Option<(&str, u16)>,
+    primary_override: Option<(LocalScheme, &str, u16, &str)>,
     local_display_host: &str,
 ) -> Vec<lpm_runner::dev_session::DevServiceEndpoint> {
+    if endpoints.len() <= 1 && primary_service.is_some() {
+        return Vec::new();
+    }
     let mut services: Vec<lpm_runner::dev_session::DevServiceEndpoint> = endpoints
         .iter()
         .map(|(name, endpoint)| {
             let primary = primary_service == Some(name.as_str());
-            let (url, port) =
-                if primary && let Some((override_url, override_port)) = primary_override {
-                    (override_url.to_string(), override_port)
+            let (scheme, host, port, base_path) =
+                if primary && let Some((scheme, host, port, base_path)) = primary_override {
+                    (scheme, host.to_string(), port, base_path.to_string())
                 } else {
                     (
-                        format!(
-                            "{}://{}:{}{}",
-                            endpoint.target.scheme,
-                            local_display_host,
-                            endpoint.target.port,
-                            endpoint.target.base_path
-                        ),
+                        endpoint.target.scheme,
+                        local_display_host.to_string(),
                         endpoint.target.port,
+                        endpoint.target.base_path.clone(),
                     )
                 };
             lpm_runner::dev_session::DevServiceEndpoint {
                 name: name.clone(),
-                url,
+                scheme,
+                host,
                 port,
+                base_path,
+                owner_pid: endpoint.owner_pid,
+                owner_identity: endpoint.owner_identity.clone(),
                 ready: true,
                 primary,
             }
@@ -2338,7 +2341,7 @@ pub async fn run(
 
         let manage_primary_endpoint = primary_service.is_some();
         let register_local_proxy = !local_domain_hostnames.is_empty();
-        let on_all_ready = (manage_primary_endpoint || register_local_proxy).then(|| {
+        let on_all_ready = Some({
             let primary_service = primary_service.clone();
             let project_dir = project_dir.to_path_buf();
             let proxy_config = config.clone();
@@ -2358,25 +2361,22 @@ pub async fn run(
             let tls_material = tls_material.clone();
             let launch_recorder = Arc::clone(&launch_recorder);
             let confirmed_tunnel = confirmed_tunnel.clone();
-            Box::new(
-                move |ready: lpm_runner::orchestrator::ReadyServices| {
-                    let lpm_runner::orchestrator::ReadyServices {
-                        endpoints,
-                        ready_at: services_ready_at,
-                    } = ready;
-                    // Ready since its primary service passed its check, which
-                    // services started after it don't move.
-                    let ready_at = primary_service
-                        .as_ref()
-                        .and_then(|service| services_ready_at.get(service).copied())
-                        .unwrap_or_else(std::time::SystemTime::now);
-                    let publication_result = (|| -> Result<(), LpmError> {
+            Box::new(move |ready: lpm_runner::orchestrator::ReadyServices| {
+                let lpm_runner::orchestrator::ReadyServices {
+                    endpoints,
+                    ready_at: services_ready_at,
+                } = ready;
+                // Ready since its primary service passed its check, which
+                // services started after it don't move.
+                let ready_at = primary_service
+                    .as_ref()
+                    .and_then(|service| services_ready_at.get(service).copied())
+                    .unwrap_or_else(std::time::SystemTime::now);
+                let publication_result = (|| -> Result<(), LpmError> {
                     let (prepared_proxy_plan, registered_proxy_routes) = if register_local_proxy {
                         let final_targets = endpoints
                             .iter()
-                            .map(|(service, endpoint)| {
-                                (service.clone(), endpoint.target.clone())
-                            })
+                            .map(|(service, endpoint)| (service.clone(), endpoint.target.clone()))
                             .collect();
                         let plan = lpm_runner::local_domains::plan_multi_service_routes(
                             &proxy_config,
@@ -2384,11 +2384,12 @@ pub async fn run(
                         )
                         .map_err(LpmError::Dev)?;
                         let routes = plan.routes;
-                        let prepared = runtime_handle.block_on(prepare_initial_proxy_route_plan(
-                            &project_dir,
-                            routes.clone(),
-                            Arc::clone(&proxy_lease),
-                        ))?;
+                        let prepared =
+                            runtime_handle.block_on(prepare_initial_proxy_route_plan(
+                                &project_dir,
+                                routes.clone(),
+                                Arc::clone(&proxy_lease),
+                            ))?;
                         (Some(prepared), Some(routes))
                     } else {
                         (None, None)
@@ -2398,11 +2399,47 @@ pub async fn run(
                         if let Some(proxy_plan) = prepared_proxy_plan {
                             runtime_handle.block_on(proxy_plan.finalize())?;
                         }
-                        *service_endpoint_slot
-                            .lock()
-                            .map_err(|_| {
-                                LpmError::Internal("service endpoint state is poisoned".into())
-                            })? = endpoints;
+                        let anchor = endpoints
+                            .iter()
+                            .min_by(|(a, _), (b, _)| a.cmp(b))
+                            .map(|(_, ep)| ep.clone());
+                        if let Some(anchor) = anchor {
+                            let services = build_service_endpoints(
+                                &endpoints,
+                                None,
+                                None,
+                                &local_display_host,
+                            );
+                            let launch =
+                                launch_recorder.launch(session_record::PublishedEndpoint {
+                                    ready_at,
+                                    readiness: lpm_runner::dev_session::ReadinessEvidence::Listener,
+                                    preview: None,
+                                    proxy_hosts: Vec::new(),
+                                    network: None,
+                                    tunnel: None,
+                                    services,
+                                    no_primary: true,
+                                });
+                            if let Ok(prepared) = launch_recorder.prepare(
+                                lpm_runner::dev_session::DevSessionEndpoint {
+                                    project_dir: &project_dir,
+                                    target: anchor.target,
+                                    owner_pid: anchor.owner_pid,
+                                    owner_identity: anchor.owner_identity,
+                                    service: None,
+                                    https_active: false,
+                                },
+                                launch,
+                            ) && let Ok(lease) = prepared.commit()
+                                && let Ok(mut slot) = dev_session_slot.lock()
+                            {
+                                *slot = Some(lease);
+                            }
+                        }
+                        *service_endpoint_slot.lock().map_err(|_| {
+                            LpmError::Internal("service endpoint state is poisoned".into())
+                        })? = endpoints;
                         if let Some(routes) = registered_proxy_routes.as_deref() {
                             print_registered_proxy_routes(routes);
                         }
@@ -2414,8 +2451,8 @@ pub async fn run(
                         ))
                     })?;
                     let child_target = endpoint.target.clone();
-                    let active_frontends = runtime_handle.block_on(
-                        start_single_service_frontends(
+                    let active_frontends =
+                        runtime_handle.block_on(start_single_service_frontends(
                             &project_dir,
                             child_target.clone(),
                             endpoint.owner_pid,
@@ -2423,13 +2460,14 @@ pub async fn run(
                             network,
                             requested_port,
                             tls_material.as_ref(),
-                        ),
-                    )?;
+                        ))?;
                     let local_target = active_frontends.local_target.clone();
 
                     if let Some(network_port) = active_frontends.network_port {
-                        let network_info =
-                            lpm_network::get_network_info(network_port, local_target.scheme == LocalScheme::Https)?;
+                        let network_info = lpm_network::get_network_info(
+                            network_port,
+                            local_target.scheme == LocalScheme::Https,
+                        )?;
                         runtime_handle.block_on(display_network_access(
                             &network_info,
                             network_port,
@@ -2451,8 +2489,8 @@ pub async fn run(
                         && let Err(_target) = sender.send(child_target.clone())
                     {
                         return Err(LpmError::Tunnel(
-                                "tunnel stopped before the primary service became ready".to_string(),
-                            ));
+                            "tunnel stopped before the primary service became ready".to_string(),
+                        ));
                     }
                     let tunnel_publication = tunnel_ready_rx
                         .map(|receiver| {
@@ -2465,7 +2503,12 @@ pub async fn run(
                     let services = build_service_endpoints(
                         &endpoints,
                         Some(&primary_service),
-                        Some((&local_url, local_target.port)),
+                        Some((
+                            local_target.scheme,
+                            &local_display_host,
+                            local_target.port,
+                            &local_target.base_path,
+                        )),
                         &local_display_host,
                     );
                     let launch = launch_recorder.launch(session_record::PublishedEndpoint {
@@ -2490,6 +2533,7 @@ pub async fn run(
                             )
                         }),
                         services,
+                        no_primary: false,
                     });
                     let prepared_session = launch_recorder.prepare(
                         lpm_runner::dev_session::DevSessionEndpoint {
@@ -2521,9 +2565,7 @@ pub async fn run(
                     // A reconnect before the first record found no record to update.
                     confirmed_tunnel.sync(&launch_recorder, &dev_session_slot);
                     let terminal_free = !lpm_runner::orchestrator::dashboard_owns_terminal();
-                    if terminal_free
-                        && let Some(routes) = registered_proxy_routes.as_deref()
-                    {
+                    if terminal_free && let Some(routes) = registered_proxy_routes.as_deref() {
                         print_registered_proxy_routes(routes);
                     }
                     if let Some(controller) = tunnel_forwarding_controller.as_ref() {
@@ -2538,33 +2580,30 @@ pub async fn run(
                         let _ = lpm_common::browser::open(local_url);
                     }
                     Ok(())
-                    })();
-                    if let Err(error) = publication_result {
-                        if let Some(controller) = tunnel_forwarding_controller.as_ref() {
-                            controller.reject();
-                        }
-                        if let Some(handle) = tunnel_abort_handle.as_ref() {
-                            handle.abort();
-                        }
-                        if register_local_proxy
-                            && let Err(cleanup_error) =
-                                runtime_handle.block_on(release_proxy_lease(&proxy_lease))
-                        {
-                            return Err(with_cleanup_note(
-                                error,
-                                format!(
-                                    "local proxy route cleanup also failed: {cleanup_error}"
-                                ),
-                            ));
-                        }
-                        return Err(error);
+                })();
+                if let Err(error) = publication_result {
+                    if let Some(controller) = tunnel_forwarding_controller.as_ref() {
+                        controller.reject();
                     }
-                    Ok(())
-                },
-            ) as lpm_runner::orchestrator::AllReadyCallback
+                    if let Some(handle) = tunnel_abort_handle.as_ref() {
+                        handle.abort();
+                    }
+                    if register_local_proxy
+                        && let Err(cleanup_error) =
+                            runtime_handle.block_on(release_proxy_lease(&proxy_lease))
+                    {
+                        return Err(with_cleanup_note(
+                            error,
+                            format!("local proxy route cleanup also failed: {cleanup_error}"),
+                        ));
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            }) as lpm_runner::orchestrator::AllReadyCallback
         });
 
-        let on_endpoint_changed = (manage_primary_endpoint || register_local_proxy).then(|| {
+        let on_endpoint_changed = Some({
             let primary_service = primary_service.clone();
             let project_dir = project_dir.to_path_buf();
             let proxy_config = config.clone();
@@ -2655,22 +2694,18 @@ pub async fn run(
                                 .and_then(|l| l.preview.as_ref())
                                 .map(|preview| {
                                     (
-                                        format!(
-                                            "{}://{}:{}{}",
-                                            preview.scheme,
-                                            preview.host,
-                                            preview.port,
-                                            preview.base_path
-                                        ),
+                                        preview.scheme,
+                                        preview.host.clone(),
                                         preview.port,
+                                        preview.base_path.clone(),
                                     )
                                 });
                             let services = build_service_endpoints(
                                 &snapshot_endpoints,
                                 primary_service.as_deref(),
-                                primary_override
-                                    .as_ref()
-                                    .map(|(url, port)| (url.as_str(), *port)),
+                                primary_override.as_ref().map(|(scheme, host, port, path)| {
+                                    (*scheme, host.as_str(), *port, path.as_str())
+                                }),
                                 &local_display_host,
                             );
                             launch_recorder.publish_services(lease, services);
@@ -2691,17 +2726,15 @@ pub async fn run(
                     let record_target = endpoint.target.clone();
                     let record_owner_pid = endpoint.owner_pid;
                     let record_owner_identity = endpoint.owner_identity.clone();
-                    let primary_url = format!(
-                        "{}://{}:{}{}",
-                        local_target.scheme,
-                        local_display_host,
-                        local_target.port,
-                        local_target.base_path
-                    );
                     let updated_services = build_service_endpoints(
                         &candidate_endpoints,
                         Some(&record_service),
-                        Some((&primary_url, local_target.port)),
+                        Some((
+                            local_target.scheme,
+                            &local_display_host,
+                            local_target.port,
+                            &local_target.base_path,
+                        )),
                         &local_display_host,
                     );
                     let prepare_session = || {
@@ -2722,6 +2755,7 @@ pub async fn run(
                             ),
                             tunnel: confirmed_tunnel.latest(),
                             services: updated_services.clone(),
+                            no_primary: false,
                         });
                         launch_recorder.prepare(
                             lpm_runner::dev_session::DevSessionEndpoint {
@@ -3117,6 +3151,7 @@ pub async fn run(
                     network: session_record::network_exposure(active_frontends.lan_port(), https),
                     tunnel: None,
                     services: Vec::new(),
+                    no_primary: false,
                 },
             )?;
             if should_open_browser(true, no_open, is_ci()) {

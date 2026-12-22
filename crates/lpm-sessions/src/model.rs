@@ -5,8 +5,8 @@ use crate::cache_check::{self, CheckOutcome, RemoteCacheCheck, ServiceStatus};
 use crate::label::{BranchLabel, LabelCache, ProjectLabel, sanitize_label};
 use lpm_common::{LocalScheme, LpmError, LpmRoot};
 use lpm_runner::dev_session::{
-    DevServiceEndpoint, DevSessionId, DevSessionObservation, DevSessionState, ObservedDevSession,
-    ReadinessEvidence, RemoteTaskCachePolicy, TaskCachePolicy, TunnelAccess,
+    DevSessionId, DevSessionObservation, DevSessionState, ObservedDevSession, ReadinessEvidence,
+    RemoteTaskCachePolicy, TaskCachePolicy, TunnelAccess,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -117,6 +117,16 @@ impl SessionState {
     }
 }
 
+/// Validated service endpoint view rebuilt from structured endpoint parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceView {
+    pub name: String,
+    pub url: String,
+    pub port: u16,
+    pub ready: bool,
+    pub primary: bool,
+}
+
 /// One running `lpm dev` session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionView {
@@ -132,7 +142,7 @@ pub struct SessionView {
     /// session's folder of the same name, when the name alone doesn't.
     pub distinct_folder: Option<String>,
     pub service: Option<String>,
-    pub services: Vec<DevServiceEndpoint>,
+    pub services: Vec<ServiceView>,
     pub script: Option<String>,
     pub state: SessionState,
     pub readiness: Option<ReadinessEvidence>,
@@ -476,6 +486,16 @@ pub fn snapshot(root: &LpmRoot) -> Result<Snapshot, LpmError> {
     snapshot_with_labels(root, &mut labels)
 }
 
+/// Recomputes disambiguating folder suffixes after filtering `snapshot.sessions`
+/// (e.g. for `--worktree`), so excluded checkouts never pollute titles.
+pub fn recompute_titles(snapshot: &mut Snapshot) {
+    for session in &mut snapshot.sessions {
+        session.show_folder = false;
+        session.distinct_folder = None;
+    }
+    mark_ambiguous_titles(&mut snapshot.sessions);
+}
+
 /// Takes a snapshot of the sessions under `root`, reusing `labels` across
 /// repeated polls without acquiring the prune lock.
 pub fn snapshot_with_labels(root: &LpmRoot, labels: &mut LabelCache) -> Result<Snapshot, LpmError> {
@@ -667,9 +687,14 @@ fn session_view(
                     .iter()
                     .filter_map(|svc| {
                         let name = sanitize_label(&svc.name);
-                        (!name.is_empty()).then(|| DevServiceEndpoint {
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let host = browser_host(&svc.host);
+                        let url = preview_url(svc.scheme, host, svc.port, &svc.base_path)?;
+                        Some(ServiceView {
                             name,
-                            url: svc.url.clone(),
+                            url,
                             port: svc.port,
                             ready: svc.ready,
                             primary: svc.primary,

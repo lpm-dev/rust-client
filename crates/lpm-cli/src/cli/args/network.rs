@@ -270,8 +270,8 @@ pub(crate) enum SessionsAction {
         /// Wait for a specific session ID, or at least its first 4 characters.
         #[arg(long)]
         session: Option<String>,
-        /// Maximum seconds to wait before timing out.
-        #[arg(long, default_value_t = 30)]
+        /// Maximum seconds to wait before timing out (0..=86400).
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(0..=86_400))]
         timeout: u64,
     },
     /// Check a session again and open its local preview in the browser.
