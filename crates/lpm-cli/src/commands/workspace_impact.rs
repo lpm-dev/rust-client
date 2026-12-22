@@ -8,7 +8,7 @@ use lpm_ast::edges::{
     EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdgeKind, WorkspaceEdgeTarget,
     expand_wildcard_bounded, is_unc_or_device_path, resolve_absolute_path_in_workspace,
     resolve_edge_targets_with_root, resolve_member_relative_to_workspace, run_in_scan_pool,
-    safe_canonicalize_confined, scan_member_edges_with_options,
+    safe_canonicalize_confined, safe_canonicalize_unc_checked, scan_member_edges_with_options,
     strip_windows_drive_verbatim_prefix,
 };
 use lpm_common::{LpmError, sanitize_terminal_inline};
@@ -256,11 +256,20 @@ pub fn compute_workspace_impact(
     const MAX_SKIPPED_WARNINGS: usize = 20;
     let mut skipped_emitted = 0usize;
     let mut skipped_suppressed = 0usize;
+    let mut seen_warnings: HashSet<String> = HashSet::new();
     let abs_root_prefix = format!("{}/", canonical_root.display());
-    let mut push_skipped_warning = |rel_path: String, reason: &str| {
+    let mut push_skipped_warning = |rel_path: String, reason: &str, is_config: bool| {
+        let concise_reason = reason.replace(&abs_root_prefix, "");
+        let formatted = if is_config {
+            format!("incomplete config {rel_path}: {concise_reason}")
+        } else {
+            format!("skipped {rel_path}: {concise_reason}")
+        };
+        if !seen_warnings.insert(formatted.clone()) {
+            return;
+        }
         if skipped_emitted < MAX_SKIPPED_WARNINGS {
-            let concise_reason = reason.replace(&abs_root_prefix, "");
-            warnings.push(format!("skipped {rel_path}: {concise_reason}"));
+            warnings.push(formatted);
             skipped_emitted += 1;
         } else {
             skipped_suppressed += 1;
@@ -268,15 +277,19 @@ pub fn compute_workspace_impact(
     };
     for (idx, scan) in member_scans.iter().enumerate() {
         for skipped in &scan.skipped_files {
-            push_skipped_warning(
-                join_workspace_rel(&member_rel_dirs[idx], &skipped.relative_path),
-                &skipped.reason,
-            );
+            let is_config = skipped.relative_path.ends_with(".json");
+            let label = if is_config && canonical_root.join(&skipped.relative_path).exists() {
+                skipped.relative_path.clone()
+            } else {
+                join_workspace_rel(&member_rel_dirs[idx], &skipped.relative_path)
+            };
+            push_skipped_warning(label, &skipped.reason, is_config);
         }
     }
     if let Some(ref scan) = root_scan {
         for skipped in &scan.skipped_files {
-            push_skipped_warning(skipped.relative_path.clone(), &skipped.reason);
+            let is_config = skipped.relative_path.ends_with(".json");
+            push_skipped_warning(skipped.relative_path.clone(), &skipped.reason, is_config);
         }
     }
     if skipped_suppressed > 0 {
@@ -374,14 +387,20 @@ pub fn compute_workspace_impact(
                             workspace_rel_path,
                             via,
                         } => {
-                            let resolved_file = probe_workspace_file(
+                            let mut matched_files: Vec<String> = Vec::new();
+                            if let Some(found) = probe_workspace_file(
                                 &workspace_rel_path,
                                 &file_owner,
                                 &mut probe_buf,
-                            )
-                            .or_else(|| {
-                                // Map compiled `dist/` / `build/` targets from `#imports`
-                                // back to `src/` just like bare package entrypoints do.
+                            ) {
+                                matched_files.push(found);
+                            } else {
+                                // Preserve direct match on the explicitly requested non-JS/TS
+                                // or compiled file target (e.g. `dist/feature.js` or `data.json`)
+                                // BEFORE and alongside any `#imports` `dist/` -> `src/` fallback.
+                                if !target_is_dir && workspace_rel_path == target_rel_posix {
+                                    matched_files.push(workspace_rel_path.clone());
+                                }
                                 if via == EdgeResolutionVia::SubpathImports {
                                     let member_sub = if src_rel_dir == "." {
                                         Some(workspace_rel_path.as_str())
@@ -401,55 +420,53 @@ pub fn compute_workspace_impact(
                                                     &src_candidate,
                                                     &file_owner,
                                                     &mut probe_buf,
-                                                ) {
-                                                    return Some(found);
+                                                ) && !matched_files.contains(&found)
+                                                {
+                                                    matched_files.push(found);
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                None
-                            })
-                            .or_else(|| {
-                                // Allow direct non-JS/TS asset targets (e.g. `data.json`).
-                                (!target_is_dir && workspace_rel_path == target_rel_posix)
-                                    .then(|| workspace_rel_path.clone())
-                            });
-                            if let Some(resolved_file) = resolved_file {
-                                if resolved_file == src_ws_file {
-                                    continue;
-                                }
-                                if let Some(s_idx) = src_idx
-                                    && let Some(Some(dst_idx)) = file_owner.get(&resolved_file)
-                                    && *dst_idx != s_idx
-                                {
-                                    member_ast_reverse_edges[*dst_idx].insert(s_idx);
-                                } else if let Some(s_idx) = src_idx
-                                    && !is_inside_rel_dir(&resolved_file, src_rel_dir)
-                                    && let Some(dst_idx) = find_owning_member_by_lookup(
-                                        &member_by_dir_lookup,
-                                        &resolved_file,
-                                    )
-                                    && dst_idx != s_idx
-                                {
-                                    member_ast_reverse_edges[dst_idx].insert(s_idx);
-                                }
-                                let bucket = reverse_file_edges.entry(resolved_file).or_default();
-                                if bucket
-                                    .last()
-                                    .is_none_or(|prev| prev.reference.file != src_ws_file)
-                                {
-                                    bucket.push(InternalFileEdge {
-                                        reference: ImpactFileReference {
-                                            file: src_ws_file.clone(),
-                                            member: src_member_name.to_owned(),
-                                            line: edge.line,
-                                            specifier: edge.specifier.clone(),
-                                            edge_kind: edge.kind,
-                                            via,
-                                        },
-                                        src_member_idx: src_idx,
-                                    });
+                            }
+                            if !matched_files.is_empty() {
+                                for resolved_file in matched_files {
+                                    if resolved_file == src_ws_file {
+                                        continue;
+                                    }
+                                    if let Some(s_idx) = src_idx
+                                        && let Some(Some(dst_idx)) = file_owner.get(&resolved_file)
+                                        && *dst_idx != s_idx
+                                    {
+                                        member_ast_reverse_edges[*dst_idx].insert(s_idx);
+                                    } else if let Some(s_idx) = src_idx
+                                        && !is_inside_rel_dir(&resolved_file, src_rel_dir)
+                                        && let Some(dst_idx) = find_owning_member_by_lookup(
+                                            &member_by_dir_lookup,
+                                            &resolved_file,
+                                        )
+                                        && dst_idx != s_idx
+                                    {
+                                        member_ast_reverse_edges[dst_idx].insert(s_idx);
+                                    }
+                                    let bucket =
+                                        reverse_file_edges.entry(resolved_file).or_default();
+                                    if bucket
+                                        .last()
+                                        .is_none_or(|prev| prev.reference.file != src_ws_file)
+                                    {
+                                        bucket.push(InternalFileEdge {
+                                            reference: ImpactFileReference {
+                                                file: src_ws_file.clone(),
+                                                member: src_member_name.to_owned(),
+                                                line: edge.line,
+                                                specifier: edge.specifier.clone(),
+                                                edge_kind: edge.kind,
+                                                via,
+                                            },
+                                            src_member_idx: src_idx,
+                                        });
+                                    }
                                 }
                             } else if via != EdgeResolutionVia::TsconfigBaseUrl
                                 && let Some(s_idx) = src_idx
@@ -804,26 +821,38 @@ fn resolve_target_under_workspace(
     let candidate = if target_path.is_absolute() {
         target_path.to_path_buf()
     } else {
-        // Walk component-by-component from `cwd` using `symlink_metadata` so an
-        // ancestor symlink inside `cwd` pointing outside the workspace never
-        // falls back to `canonical_root` depending on whether the external
-        // target exists (which would create an existence oracle).
-        let mut cursor = cwd.to_path_buf();
+        // Walk component-by-component from `cwd` using `symlink_metadata` and
+        // hop-by-hop UNC-safe confinement so an ancestor symlink inside `cwd`
+        // pointing outside the workspace or to a UNC share never falls back to
+        // `canonical_root` (existence oracle) or triggers an outbound SMB probe.
+        let cwd_str = cwd.to_string_lossy();
+        let mut cursor = std::path::PathBuf::from(strip_windows_drive_verbatim_prefix(&cwd_str));
         let mut hit_outward_symlink = false;
         let mut all_present_under_cwd = true;
         for comp in target_path.components() {
-            cursor.push(comp);
+            if matches!(comp, std::path::Component::ParentDir) {
+                cursor.pop();
+            } else if !matches!(comp, std::path::Component::CurDir) {
+                cursor.push(comp);
+            }
+            if matches!(
+                comp,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            ) {
+                continue;
+            }
             match cursor.symlink_metadata() {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
-                        let Ok(canon) = cursor.canonicalize() else {
+                        let Some(canon) = safe_canonicalize_confined(&cursor, canonical_root)
+                        else {
                             hit_outward_symlink = true;
                             break;
                         };
-                        if !canon.starts_with(canonical_root) {
-                            hit_outward_symlink = true;
-                            break;
-                        }
+                        let canon_str = canon.to_string_lossy();
+                        cursor = std::path::PathBuf::from(strip_windows_drive_verbatim_prefix(
+                            &canon_str,
+                        ));
                     }
                 }
                 Err(_) => {
@@ -838,7 +867,7 @@ fn resolve_target_under_workspace(
             )));
         }
         if all_present_under_cwd {
-            cwd.join(target_path)
+            cursor
         } else {
             canonical_root.join(target_path)
         }
@@ -846,16 +875,11 @@ fn resolve_target_under_workspace(
 
     // Uniform error for missing paths, dangling symlinks, and symlinks pointing
     // outside the workspace so we never expose an external-path existence oracle.
-    let Ok(canonical_target) = candidate.canonicalize() else {
+    let Some(canonical_target) = safe_canonicalize_confined(&candidate, canonical_root) else {
         return Err(LpmError::Workspace(format!(
             "target path is outside the workspace or unreadable: {raw_target}"
         )));
     };
-    if !canonical_target.starts_with(canonical_root) {
-        return Err(LpmError::Workspace(format!(
-            "target path is outside the workspace or unreadable: {raw_target}"
-        )));
-    }
 
     let rel = relative_posix_path(canonical_root, &canonical_target);
     let is_dir = canonical_target.is_dir();
@@ -1303,10 +1327,11 @@ fn resolve_absolute_manifest_dep(raw: &str, canonical_root: &Path) -> Option<Str
         return Some(relative_posix_path(canonical_root, &canon));
     }
 
-    // Walk forward through existing prefix components, checking every symlink
-    // target against UNC/device paths BEFORE allowing subsequent components to
-    // traverse it, so dangling/outward/UNC symlinks fail closed while unbuilt
-    // subdirectories (including macOS `/var` -> `/private/var`) resolve.
+    // Walk forward through existing prefix components, expanding every symlink
+    // hop-by-hop via `safe_canonicalize_unc_checked` BEFORE allowing subsequent
+    // components to traverse it, so multi-hop UNC chains and dangling/outward
+    // symlinks fail closed while unbuilt subdirectories (and macOS `/var` ->
+    // `/private/var`) resolve safely.
     let mut cursor = std::path::PathBuf::new();
     let mut deepest_existing: Option<std::path::PathBuf> = None;
     let mut tail_components: Vec<String> = Vec::new();
@@ -1316,15 +1341,24 @@ fn resolve_absolute_manifest_dep(raw: &str, canonical_root: &Path) -> Option<Str
             tail_components.push(comp.as_os_str().to_string_lossy().into_owned());
             continue;
         }
-        cursor.push(comp);
+        if matches!(comp, std::path::Component::ParentDir) {
+            cursor.pop();
+        } else if !matches!(comp, std::path::Component::CurDir) {
+            cursor.push(comp);
+        }
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
         match cursor.symlink_metadata() {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    let target = std::fs::read_link(&cursor).ok()?;
-                    let target_str = target.to_string_lossy();
-                    if is_unc_or_device_path(strip_windows_drive_verbatim_prefix(&target_str)) {
-                        return None;
-                    }
+                    let canon = safe_canonicalize_unc_checked(&cursor, Some(canonical_root))?;
+                    let canon_str = canon.to_string_lossy();
+                    cursor =
+                        std::path::PathBuf::from(strip_windows_drive_verbatim_prefix(&canon_str));
                 }
                 deepest_existing = Some(cursor.clone());
             }
@@ -1348,7 +1382,10 @@ fn resolve_relative_manifest_dep(
     rel: &str,
     canonical_root: &Path,
 ) -> Option<String> {
-    let mut cursor = member_dir.to_path_buf();
+    // Strip any Windows verbatim drive prefix (`\\?\C:\...`) before walking so
+    // `Component::ParentDir` (`..`) never encounters verbatim non-normalization.
+    let member_str = member_dir.to_string_lossy();
+    let mut cursor = std::path::PathBuf::from(strip_windows_drive_verbatim_prefix(&member_str));
     let mut deepest_existing: Option<std::path::PathBuf> = None;
     let mut tail_components: Vec<String> = Vec::new();
     let mut missing_started = false;
@@ -1357,14 +1394,28 @@ fn resolve_relative_manifest_dep(
             tail_components.push(comp.as_os_str().to_string_lossy().into_owned());
             continue;
         }
-        cursor.push(comp);
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                cursor.pop();
+            }
+            other => cursor.push(other),
+        }
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
         match cursor.symlink_metadata() {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     // Verify symlink hop-by-hop BEFORE allowing the next
                     // component's `symlink_metadata()` to traverse it.
                     let canon = safe_canonicalize_confined(&cursor, canonical_root)?;
-                    cursor = canon;
+                    let canon_str = canon.to_string_lossy();
+                    cursor =
+                        std::path::PathBuf::from(strip_windows_drive_verbatim_prefix(&canon_str));
                 }
                 deepest_existing = Some(cursor.clone());
             }

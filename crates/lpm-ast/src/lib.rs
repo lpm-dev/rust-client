@@ -14,8 +14,8 @@ pub use edges::{
     resolve_absolute_path_in_workspace, resolve_edge_targets, resolve_edge_targets_with_root,
     resolve_member_relative_to_workspace, resolve_relative_posix_path, resolve_subpath_import,
     resolve_tsconfig_alias, run_in_scan_pool, safe_canonicalize_confined,
-    scan_member_edges_checked, scan_member_edges_with_options, scan_single_file_edges_in_dir,
-    strip_windows_drive_verbatim_prefix,
+    safe_canonicalize_unc_checked, scan_member_edges_checked, scan_member_edges_with_options,
+    scan_single_file_edges_in_dir, strip_windows_drive_verbatim_prefix,
 };
 pub use phantom::{
     ImportVerification, PhantomDepResult, PhantomImport, UnresolvedImport,
