@@ -362,10 +362,12 @@ fn read_effective_lpm_json_with_workspace_root(
 ) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
     let member_cfg = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     let Some(ws_root) = workspace_root else {
-        return Ok(member_cfg);
+        return lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, member_cfg, None)
+            .map_err(LpmError::EnvValidation);
     };
     if lpm_workspace::is_same_directory(ws_root, project_dir) {
-        return Ok(member_cfg);
+        return lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, member_cfg, None)
+            .map_err(LpmError::EnvValidation);
     }
     let Some(location) = lpm_workspace::find_workspace_location(project_dir)
         .map_err(|error| LpmError::Workspace(error.to_string()))?
@@ -380,7 +382,8 @@ fn read_effective_lpm_json_with_workspace_root(
         return Ok(member_cfg);
     }
     let Some(root_cfg) = super::read_workspace_root_tasks_config(ws_root)? else {
-        return Ok(member_cfg);
+        return lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, member_cfg, None)
+            .map_err(LpmError::EnvValidation);
     };
     let member_scripts = project_dir
         .join("package.json")
@@ -389,12 +392,14 @@ fn read_effective_lpm_json_with_workspace_root(
         .flatten()
         .map(|pkg| pkg.scripts)
         .unwrap_or_default();
-    Ok(lpm_runner::lpm_json::inherit_workspace_root_tasks(
+    let merged = lpm_runner::lpm_json::inherit_workspace_root_tasks(
         ws_root,
         &root_cfg,
         member_cfg,
         &member_scripts,
-    ))
+    );
+    lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, merged, None)
+        .map_err(LpmError::EnvValidation)
 }
 
 #[expect(
@@ -806,7 +811,12 @@ fn build_task_context(
             }
         }
     }
-    if let Some(snapshot) = &schema_snapshot {
+    if let Some(meta) = config_ref.and_then(|config| config.env_contract_origins.as_ref()) {
+        dependency_pairs.push((
+            "lpm-env-schema-closure:v1".into(),
+            hex::encode(meta.composed_fingerprint),
+        ));
+    } else if let Some(snapshot) = &schema_snapshot {
         dependency_pairs.push((
             "lpm-env-schema-closure:v1".into(),
             hex::encode(snapshot.fingerprint),

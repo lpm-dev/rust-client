@@ -221,7 +221,8 @@ pub(super) fn vars_print(
     } else {
         lpm_env::PrintFormat::Dotenv
     });
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+        .map_err(LpmError::Env)?;
     if (schema_only || client_only)
         && config
             .as_ref()
@@ -529,9 +530,13 @@ pub(super) fn vars_check(
                             diagnostic["personalOverride"] = serde_json::json!(true);
                         }
                         if let Some(origins) = contract_origins.and_then(|meta| {
-                            meta.var_origins
-                                .get(&e.key)
-                                .or_else(|| meta.group_origins.get(&e.key))
+                            if let lpm_env::ValidationErrorKind::GroupViolation { group, .. } = &e.kind {
+                                meta.group_origins.get(group)
+                            } else {
+                                meta.var_origins
+                                    .get(&e.key)
+                                    .or_else(|| meta.group_origins.get(&e.key))
+                            }
                         }) {
                             diagnostic["declaredBy"] = serde_json::json!(origins);
                         }
@@ -593,12 +598,24 @@ pub(super) fn vars_check(
             for (error, caused) in errors.iter().zip(from_overrides) {
                 let origin_suffix = contract_origins
                     .and_then(|meta| {
-                        meta.var_origins
-                            .get(&error.key)
-                            .or_else(|| meta.group_origins.get(&error.key))
+                        if let lpm_env::ValidationErrorKind::GroupViolation { group, .. } =
+                            &error.kind
+                        {
+                            meta.group_origins.get(group)
+                        } else {
+                            meta.var_origins
+                                .get(&error.key)
+                                .or_else(|| meta.group_origins.get(&error.key))
+                        }
                     })
                     .filter(|pkgs| !pkgs.is_empty())
-                    .map(|pkgs| format!(" (declared by {})", pkgs.join(", ")))
+                    .map(|pkgs| {
+                        let safe: Vec<String> = pkgs
+                            .iter()
+                            .map(|p| lpm_common::sanitize_terminal_inline(p).into_owned())
+                            .collect();
+                        format!(" (declared by {})", safe.join(", "))
+                    })
                     .unwrap_or_default();
                 if *caused {
                     println!(

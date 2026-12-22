@@ -705,7 +705,8 @@ pub(super) fn vars_copy(
     overwrite: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+        .map_err(LpmError::Env)?;
     let empty = HashMap::new();
     let env_map = config.as_ref().map_or(&empty, |c| &c.env);
     let environments = config.as_ref().and_then(|c| c.environments.as_ref());

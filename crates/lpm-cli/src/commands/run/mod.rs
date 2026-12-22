@@ -370,14 +370,6 @@ pub(super) fn merge_effective_lpm_json_for_project(
     else {
         return Ok(member_config);
     };
-    let Some(member_dir) = location.member else {
-        return Ok(member_config);
-    };
-    if location.undeclared_project.is_some()
-        || !lpm_workspace::is_same_directory(member_dir, project_dir)
-    {
-        return Ok(member_config);
-    }
     if lpm_workspace::is_same_directory(&location.root, project_dir) {
         return lpm_runner::lpm_json::apply_workspace_env_contract(
             project_dir,
@@ -386,13 +378,21 @@ pub(super) fn merge_effective_lpm_json_for_project(
         )
         .map_err(LpmError::EnvValidation);
     }
+    let Some(member_dir) = location.member else {
+        return Ok(member_config);
+    };
+    if location.undeclared_project.is_some()
+        || !lpm_workspace::is_same_directory(member_dir, project_dir)
+    {
+        return Ok(member_config);
+    }
     let Some(root_config) = read_workspace_root_tasks_config(&location.root)? else {
         return lpm_runner::lpm_json::apply_workspace_env_contract(
             project_dir,
             member_config,
             None,
         )
-        .map_err(LpmError::Task);
+        .map_err(LpmError::EnvValidation);
     };
     let empty_scripts = HashMap::new();
     let scripts = package.map_or(&empty_scripts, |pkg| &pkg.scripts);
@@ -403,7 +403,7 @@ pub(super) fn merge_effective_lpm_json_for_project(
         scripts,
     );
     lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, merged, None)
-        .map_err(LpmError::Task)
+        .map_err(LpmError::EnvValidation)
 }
 
 fn prepare_single_package_task_plan(

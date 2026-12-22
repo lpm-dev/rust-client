@@ -10,7 +10,8 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::{
-    CiStorage, EmptyPolicy, EnvSchema, EnvVarRule, ScopedDefault, VarGroup, validate_schema,
+    CiStorage, EmptyPolicy, EnvSchema, EnvVarRule, ScopeSelector, ScopedDefault, VarGroup,
+    validate_schema,
 };
 
 const MAX_COMPOSED_VARS: usize = 4096;
@@ -96,10 +97,14 @@ pub fn compose_env_contracts(
 
     let mut vars: HashMap<String, EnvVarRule> = HashMap::new();
     let mut var_origins: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Tracks whether a variable was declared `required: true` without a local default
+    // so another package's default cannot silently satisfy that requirement.
+    let mut var_strictly_required: BTreeSet<String> = BTreeSet::new();
     let mut groups: HashMap<String, VarGroup> = HashMap::new();
     let mut group_origins: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut client_prefixes: Vec<String> = Vec::new();
     let mut seen_prefixes: BTreeSet<String> = BTreeSet::new();
+    let mut inherited_client_keys: BTreeSet<String> = BTreeSet::new();
     let mut contributing_packages: BTreeSet<String> = BTreeSet::new();
 
     for contributor in &ordered {
@@ -113,18 +118,23 @@ pub fn compose_env_contracts(
             contributing_packages.insert(contributor.package_name.to_owned());
         }
 
-        for prefix in &contributor.schema.client_prefixes {
-            if seen_prefixes.insert(prefix.clone()) {
-                if client_prefixes.len() >= MAX_COMPOSED_CLIENT_PREFIXES {
-                    return Err(EnvContractConflict::new(
-                        prefix.clone(),
-                        format!(
-                            "composed clientPrefixes exceeds maximum of {MAX_COMPOSED_CLIENT_PREFIXES}"
-                        ),
-                        vec![contributor.package_name.to_owned()],
-                    ));
+        // Keep only the consumer's `clientPrefixes` on the composed schema so a
+        // dependency's prefix never reclassifies undeclared consumer env vars as
+        // public or conflicts with unrelated consumer secret keys.
+        if contributor.is_consumer {
+            for prefix in &contributor.schema.client_prefixes {
+                if seen_prefixes.insert(prefix.clone()) {
+                    if client_prefixes.len() >= MAX_COMPOSED_CLIENT_PREFIXES {
+                        return Err(EnvContractConflict::new(
+                            prefix.clone(),
+                            format!(
+                                "composed clientPrefixes exceeds maximum of {MAX_COMPOSED_CLIENT_PREFIXES}"
+                            ),
+                            vec![contributor.package_name.to_owned()],
+                        ));
+                    }
+                    client_prefixes.push(prefix.clone());
                 }
-                client_prefixes.push(prefix.clone());
             }
         }
 
@@ -132,14 +142,41 @@ pub fn compose_env_contracts(
         sorted_var_keys.sort();
         for key in sorted_var_keys {
             let incoming = &contributor.schema.vars[key];
+            if !contributor.is_consumer
+                && incoming.client
+                && (contributor.schema.has_client_prefix(key)
+                    || contributor.schema.inherited_client_keys.contains(key))
+            {
+                inherited_client_keys.insert(key.clone());
+            }
+            let incoming_strict_req =
+                incoming.required && incoming.default.is_none() && incoming.defaults_in.is_empty();
             if let Some(existing) = vars.get(key) {
                 let origins = var_origins.entry(key.clone()).or_default();
                 let mut packages = origins.clone();
                 if !packages.iter().any(|p| p == contributor.package_name) {
                     packages.push(contributor.package_name.to_owned());
                 }
-                let merged =
-                    merge_var_rule(key, existing, incoming, contributor.is_consumer, &packages)?;
+                let lhs_strict_req = var_strictly_required.contains(key);
+                let merged = merge_var_rule(
+                    key,
+                    existing,
+                    incoming,
+                    lhs_strict_req,
+                    incoming_strict_req,
+                    contributor.is_consumer,
+                    &packages,
+                )?;
+                if merged.default.is_none()
+                    && merged.defaults_in.is_empty()
+                    && (lhs_strict_req || incoming_strict_req)
+                {
+                    var_strictly_required.insert(key.clone());
+                } else if contributor.is_consumer
+                    && (incoming.default.is_some() || !incoming.defaults_in.is_empty())
+                {
+                    var_strictly_required.remove(key);
+                }
                 vars.insert(key.clone(), merged);
                 if !origins.iter().any(|p| p == contributor.package_name) {
                     origins.push(contributor.package_name.to_owned());
@@ -153,6 +190,9 @@ pub fn compose_env_contracts(
                         ),
                         vec![contributor.package_name.to_owned()],
                     ));
+                }
+                if incoming_strict_req {
+                    var_strictly_required.insert(key.clone());
                 }
                 vars.insert(key.clone(), incoming.clone());
                 var_origins
@@ -205,13 +245,18 @@ pub fn compose_env_contracts(
         vars,
         client_prefixes,
         groups,
+        inherited_client_keys,
     };
 
     let validation_errors = validate_schema(&schema);
     if let Some(first) = validation_errors.into_iter().next() {
+        let group_key = first
+            .key
+            .strip_prefix("envSchema.groups.")
+            .unwrap_or(&first.key);
         let packages = var_origins
             .get(&first.key)
-            .or_else(|| group_origins.get(&first.key))
+            .or_else(|| group_origins.get(group_key))
             .cloned()
             .unwrap_or_else(|| contributing_packages.iter().cloned().collect());
         let reason = first.to_string();
@@ -236,17 +281,35 @@ fn groups_equivalent(lhs: &VarGroup, rhs: &VarGroup) -> bool {
 }
 
 fn empty_policy_strictness(policy: EmptyPolicy) -> u8 {
+    // `Missing` is the serde default; `Allow` explicitly passes empty strings
+    // through to format/pattern/length validators; `Reject` always rejects empty.
     match policy {
-        EmptyPolicy::Allow => 0,
-        EmptyPolicy::Missing => 1,
+        EmptyPolicy::Missing => 0,
+        EmptyPolicy::Allow => 1,
         EmptyPolicy::Reject => 2,
     }
+}
+
+fn scope_selectors_equivalent(lhs: &ScopeSelector, rhs: &ScopeSelector) -> bool {
+    fn sorted_strings(opt: &Option<Vec<String>>) -> Option<BTreeSet<&str>> {
+        opt.as_ref()
+            .map(|items| items.iter().map(String::as_str).collect())
+    }
+    fn sorted_stages(opt: &Option<Vec<crate::EnvStage>>) -> Option<BTreeSet<&'static str>> {
+        opt.as_ref()
+            .map(|items| items.iter().map(|s| s.as_str()).collect())
+    }
+    sorted_strings(&lhs.environment) == sorted_strings(&rhs.environment)
+        && sorted_stages(&lhs.stage) == sorted_stages(&rhs.stage)
+        && sorted_strings(&lhs.service) == sorted_strings(&rhs.service)
 }
 
 fn merge_var_rule(
     key: &str,
     lhs: &EnvVarRule,
     rhs: &EnvVarRule,
+    lhs_strictly_required: bool,
+    rhs_strictly_required: bool,
     rhs_is_consumer: bool,
     packages: &[String],
 ) -> Result<EnvVarRule, EnvContractConflict> {
@@ -289,7 +352,7 @@ fn merge_var_rule(
         (Some(a), Some(b)) if a != b => {
             return Err(EnvContractConflict::new(
                 key,
-                format!("conflicting formats ({a:?} vs {b:?})"),
+                format!("conflicting formats ({a} vs {b})"),
                 packages.to_vec(),
             ));
         }
@@ -383,15 +446,37 @@ fn merge_var_rule(
         (a, b) => a.clone().or_else(|| b.clone()),
     };
 
-    let default = match (&lhs.default, &rhs.default) {
+    // Consumer defaults override dependency defaults (unless secret).
+    // A dependency's default never silently satisfies another package's strict
+    // `required: true` declaration.
+    let mut default = match (&lhs.default, &rhs.default) {
         (Some(a), Some(b)) if a != b => {
-            return Err(EnvContractConflict::new(
-                key,
-                "conflicting default values across workspace contracts",
-                packages.to_vec(),
-            ));
+            if rhs_is_consumer {
+                Some(b.clone())
+            } else {
+                return Err(EnvContractConflict::new(
+                    key,
+                    "conflicting default values across workspace contracts",
+                    packages.to_vec(),
+                ));
+            }
         }
-        (a, b) => a.clone().or_else(|| b.clone()),
+        (Some(a), None) => {
+            if rhs_strictly_required {
+                None
+            } else {
+                Some(a.clone())
+            }
+        }
+        (None, Some(b)) => {
+            if lhs_strictly_required && !rhs_is_consumer {
+                None
+            } else {
+                Some(b.clone())
+            }
+        }
+        (Some(a), Some(_)) => Some(a.clone()),
+        (None, None) => None,
     };
 
     let required_when = match (&lhs.required_when, &rhs.required_when) {
@@ -407,7 +492,10 @@ fn merge_var_rule(
 
     let mut required_in = lhs.required_in.clone();
     for selector in &rhs.required_in {
-        if !required_in.contains(selector) {
+        if !required_in
+            .iter()
+            .any(|existing| scope_selectors_equivalent(existing, selector))
+        {
             if required_in.len() >= MAX_REQUIRED_IN_SELECTORS {
                 return Err(EnvContractConflict::new(
                     key,
@@ -421,36 +509,58 @@ fn merge_var_rule(
         }
     }
 
-    let mut defaults_in: Vec<ScopedDefault> = lhs.defaults_in.clone();
-    for entry in &rhs.defaults_in {
-        if let Some(existing) = defaults_in.iter().find(|other| other.when == entry.when) {
-            if existing.value != entry.value {
-                return Err(EnvContractConflict::new(
-                    key,
-                    "conflicting scoped defaults across workspace contracts",
-                    packages.to_vec(),
-                ));
+    let mut defaults_in: Vec<ScopedDefault> = if rhs_strictly_required {
+        Vec::new()
+    } else {
+        lhs.defaults_in.clone()
+    };
+    if !lhs_strictly_required || rhs_is_consumer {
+        for entry in &rhs.defaults_in {
+            if let Some(existing) = defaults_in
+                .iter_mut()
+                .find(|other| scope_selectors_equivalent(&other.when, &entry.when))
+            {
+                if existing.value != entry.value {
+                    if rhs_is_consumer {
+                        existing.value = entry.value.clone();
+                    } else {
+                        return Err(EnvContractConflict::new(
+                            key,
+                            "conflicting scoped defaults across workspace contracts",
+                            packages.to_vec(),
+                        ));
+                    }
+                }
+            } else {
+                if defaults_in.len() >= MAX_DEFAULTS_IN_SELECTORS {
+                    return Err(EnvContractConflict::new(
+                        key,
+                        format!(
+                            "composed defaultsIn exceeds maximum of {MAX_DEFAULTS_IN_SELECTORS} entries"
+                        ),
+                        packages.to_vec(),
+                    ));
+                }
+                defaults_in.push(entry.clone());
             }
-        } else {
-            if defaults_in.len() >= MAX_DEFAULTS_IN_SELECTORS {
-                return Err(EnvContractConflict::new(
-                    key,
-                    format!(
-                        "composed defaultsIn exceeds maximum of {MAX_DEFAULTS_IN_SELECTORS} entries"
-                    ),
-                    packages.to_vec(),
-                ));
-            }
-            defaults_in.push(entry.clone());
         }
     }
 
-    if secret && (default.is_some() || !defaults_in.is_empty() || enum_values.is_some()) {
+    if secret
+        && (default.is_some()
+            || !defaults_in.is_empty()
+            || enum_values.is_some()
+            || lhs.default.is_some()
+            || rhs.default.is_some())
+    {
         return Err(EnvContractConflict::new(
             key,
             "secret variable cannot declare literal defaults or enum values",
             packages.to_vec(),
         ));
+    }
+    if secret {
+        default = None;
     }
 
     let empty = if empty_policy_strictness(rhs.empty) > empty_policy_strictness(lhs.empty) {
@@ -712,5 +822,173 @@ mod tests {
         .expect_err("conflicting group mode must fail");
         assert_eq!(err.code, "env.contract_conflict");
         assert_eq!(err.key, "auth");
+    }
+
+    #[test]
+    fn composition_keeps_only_consumer_client_prefixes_and_lets_consumer_override_default() {
+        let mut dep = schema_with_var(
+            "PORT",
+            EnvVarRule {
+                format: Some(VarFormat::Port),
+                default: Some("4000".into()),
+                ..Default::default()
+            },
+        );
+        dep.client_prefixes = vec!["APP_".into()];
+
+        let mut consumer = schema_with_var(
+            "PORT",
+            EnvVarRule {
+                format: Some(VarFormat::Port),
+                default: Some("3000".into()),
+                ..Default::default()
+            },
+        );
+        consumer.vars.insert(
+            "APP_SIGNING_KEY".into(),
+            EnvVarRule {
+                required: true,
+                secret: true,
+                ..Default::default()
+            },
+        );
+
+        let composed = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@acme/ui",
+                member_path: "packages/ui",
+                is_consumer: false,
+                schema: &dep,
+            },
+            EnvContractContributor {
+                package_name: "@acme/web",
+                member_path: "apps/web",
+                is_consumer: true,
+                schema: &consumer,
+            },
+        ])
+        .expect("consumer default and secret APP_ key must compose cleanly");
+
+        assert!(
+            composed.schema.client_prefixes.is_empty(),
+            "dependency clientPrefixes must not leak onto consumer schema"
+        );
+        assert_eq!(
+            composed.schema.vars["PORT"].default.as_deref(),
+            Some("3000")
+        );
+        assert!(composed.schema.vars["APP_SIGNING_KEY"].secret);
+    }
+
+    #[test]
+    fn dependency_default_never_silently_satisfies_strict_required_and_empty_allow_survives() {
+        let dep_default = schema_with_var(
+            "REGION",
+            EnvVarRule {
+                default: Some("us-dev".into()),
+                ..Default::default()
+            },
+        );
+        let consumer_req = schema_with_var(
+            "REGION",
+            EnvVarRule {
+                required: true,
+                ..Default::default()
+            },
+        );
+        let composed = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@acme/lib",
+                member_path: "packages/lib",
+                is_consumer: false,
+                schema: &dep_default,
+            },
+            EnvContractContributor {
+                package_name: "@acme/web",
+                member_path: "apps/web",
+                is_consumer: true,
+                schema: &consumer_req,
+            },
+        ])
+        .unwrap();
+        assert!(composed.schema.vars["REGION"].required);
+        assert_eq!(composed.schema.vars["REGION"].default, None);
+
+        let dep_allow = schema_with_var(
+            "COUNT",
+            EnvVarRule {
+                format: Some(VarFormat::Integer),
+                empty: EmptyPolicy::Allow,
+                ..Default::default()
+            },
+        );
+        let consumer_desc = schema_with_var(
+            "COUNT",
+            EnvVarRule {
+                description: Some("item count".into()),
+                ..Default::default()
+            },
+        );
+        let composed_empty = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@acme/lib",
+                member_path: "packages/lib",
+                is_consumer: false,
+                schema: &dep_allow,
+            },
+            EnvContractContributor {
+                package_name: "@acme/web",
+                member_path: "apps/web",
+                is_consumer: true,
+                schema: &consumer_desc,
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            composed_empty.schema.vars["COUNT"].empty,
+            EmptyPolicy::Allow
+        );
+    }
+
+    #[test]
+    fn reordered_scope_selectors_deduplicate_without_conflict() {
+        let a = schema_with_var(
+            "API_KEY",
+            EnvVarRule {
+                required_in: vec![ScopeSelector {
+                    environment: Some(vec!["production".into(), "staging".into()]),
+                    stage: None,
+                    service: None,
+                }],
+                ..Default::default()
+            },
+        );
+        let b = schema_with_var(
+            "API_KEY",
+            EnvVarRule {
+                required_in: vec![ScopeSelector {
+                    environment: Some(vec!["staging".into(), "production".into()]),
+                    stage: None,
+                    service: None,
+                }],
+                ..Default::default()
+            },
+        );
+        let composed = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@acme/a",
+                member_path: "packages/a",
+                is_consumer: false,
+                schema: &a,
+            },
+            EnvContractContributor {
+                package_name: "@acme/b",
+                member_path: "packages/b",
+                is_consumer: false,
+                schema: &b,
+            },
+        ])
+        .expect("reordered identical selectors must deduplicate cleanly");
+        assert_eq!(composed.schema.vars["API_KEY"].required_in.len(), 1);
     }
 }

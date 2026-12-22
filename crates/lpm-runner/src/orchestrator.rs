@@ -1404,7 +1404,7 @@ pub fn run_services(
     options: OrchestratorOptions,
 ) -> Result<(), LpmError> {
     let config = crate::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::Task)?;
+        .map_err(LpmError::EnvValidation)?;
     run_services_with_config(project_dir, services, config.as_ref(), options)
 }
 

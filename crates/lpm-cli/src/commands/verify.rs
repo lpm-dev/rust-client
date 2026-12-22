@@ -144,11 +144,7 @@ struct VerifyPlan {
 }
 
 impl VerifyPlan {
-    fn ensure_target_config_loaded(
-        &mut self,
-        idx: usize,
-        workspace: Option<&lpm_workspace::Workspace>,
-    ) -> Result<(), LpmError> {
+    fn ensure_target_config_loaded(&mut self, idx: usize) -> Result<(), LpmError> {
         if self.targets[idx].loaded_lpm_config.is_some() {
             return Ok(());
         }
@@ -170,9 +166,6 @@ impl VerifyPlan {
             }
             _ => member_lpm,
         };
-        let effective =
-            lpm_runner::lpm_json::apply_workspace_env_contract(dir, effective, workspace)
-                .map_err(LpmError::EnvValidation)?;
         self.targets[idx].loaded_lpm_config = Some(effective);
         Ok(())
     }
@@ -1090,7 +1083,7 @@ fn expand_stage_plan(
     let selected_indices = plan.selected_indices.clone();
     let skip_root_delegation = plan.has_selected_workspace_members;
     for idx in selected_indices {
-        plan.ensure_target_config_loaded(idx, workspace)?;
+        plan.ensure_target_config_loaded(idx)?;
         if let Some(script) = pick_stage_task(
             &plan.targets[idx],
             stage_name,
@@ -1113,7 +1106,7 @@ fn expand_stage_plan(
         if !expanded.insert((member_idx, task_name.clone())) {
             continue;
         }
-        plan.ensure_target_config_loaded(member_idx, workspace)?;
+        plan.ensure_target_config_loaded(member_idx)?;
         let (target_name, is_workspace_member, dependencies, inherited_depends_on) = {
             let target = &plan.targets[member_idx];
             let (deps, inherited) = target
@@ -1163,8 +1156,8 @@ fn expand_stage_plan(
                     .collect();
 
                 while let Some((dep_idx, dep_task, up_idx, lenient)) = upstream_edges.pop_front() {
-                    plan.ensure_target_config_loaded(dep_idx, workspace)?;
-                    plan.ensure_target_config_loaded(up_idx, workspace)?;
+                    plan.ensure_target_config_loaded(dep_idx)?;
+                    plan.ensure_target_config_loaded(up_idx)?;
                     let edge_lenient = lenient
                         || plan.targets[dep_idx]
                             .task_config(&dep_task)
@@ -1240,6 +1233,28 @@ fn expand_stage_plan(
                 }
                 pending.push_back((member_idx, dep));
             }
+        }
+    }
+
+    if let Some(ws) = workspace {
+        let resolver = lpm_runner::lpm_json::WorkspaceEnvContractResolver::new(ws);
+        for (idx, tasks) in scheduled_tasks.iter().enumerate() {
+            if tasks.is_empty() {
+                continue;
+            }
+            let already_composed = plan.targets[idx]
+                .loaded_lpm_config
+                .as_ref()
+                .and_then(|cfg| cfg.as_ref())
+                .is_some_and(|cfg| cfg.env_contract_origins.is_some());
+            if already_composed {
+                continue;
+            }
+            let current = plan.targets[idx].loaded_lpm_config.take().flatten();
+            let composed = resolver
+                .apply(&plan.targets[idx].dir, current)
+                .map_err(LpmError::EnvValidation)?;
+            plan.targets[idx].loaded_lpm_config = Some(composed);
         }
     }
 

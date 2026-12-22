@@ -497,7 +497,8 @@ impl<'a> EnvValidator<'a> {
             } else if rule.secret && rule.ci == Some(crate::CiStorage::Variable) {
                 Some("secret rules cannot use readable CI variable storage")
             } else if (EnvSchema::has_framework_client_prefix(key)
-                || !prefixes_invalid && self.schema.has_client_prefix(key))
+                || !prefixes_invalid && self.schema.has_client_prefix(key)
+                || (rule.client && self.schema.inherited_client_keys.contains(key)))
                 != rule.client
             {
                 Some(if rule.client {
@@ -2239,6 +2240,7 @@ mod tests {
             vars: (0..4096)
                 .map(|index| (format!("KEY_{index}"), EnvVarRule::default()))
                 .collect(),
+            inherited_client_keys: std::collections::BTreeSet::new(),
         };
         let errors = validate_schema(&schema);
         assert_eq!(errors.len(), 1);

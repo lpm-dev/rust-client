@@ -38,6 +38,12 @@ pub struct EnvSchema {
     )]
     #[schemars(extend("propertyNames" = {"pattern":"^[A-Za-z_][A-Za-z0-9_]{0,255}$"}, "maxProperties" = 128))]
     pub groups: HashMap<String, VarGroup>,
+    /// Client-visible keys inherited from workspace dependencies whose own
+    /// `clientPrefixes` authorized them. Kept separate from `client_prefixes`
+    /// so dependency prefixes never reclassify undeclared consumer variables.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub inherited_client_keys: std::collections::BTreeSet<String>,
 }
 
 /// Validation rules for a single environment variable.

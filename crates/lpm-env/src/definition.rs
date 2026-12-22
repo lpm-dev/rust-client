@@ -71,6 +71,7 @@ impl EnvSchemaDefinition {
             vars: self.vars.clone(),
             client_prefixes: self.client_prefixes.clone(),
             groups: self.groups.clone(),
+            inherited_client_keys: std::collections::BTreeSet::new(),
         }
     }
 }

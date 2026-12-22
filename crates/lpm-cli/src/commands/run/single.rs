@@ -62,19 +62,36 @@ impl FileWatchConfig {
                             };
                             (error.to_string(), paths)
                         })
+                        .and_then(|local| {
+                            lpm_runner::lpm_json::apply_workspace_env_contract(
+                                project_dir,
+                                local,
+                                None,
+                            )
+                            .map_err(|error| (error, Vec::new()))
+                        })
                 });
             self.paths = match &config {
-                Ok(config) => config
-                    .as_ref()
-                    .and_then(|config| config.env_schema_resolution.as_ref())
-                    .map(|snapshot| {
-                        snapshot
-                            .dependencies
-                            .iter()
-                            .map(|dependency| dependency.path.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                Ok(config) => {
+                    let mut paths: Vec<_> = config
+                        .as_ref()
+                        .and_then(|config| config.env_schema_resolution.as_ref())
+                        .map(|snapshot| {
+                            snapshot
+                                .dependencies
+                                .iter()
+                                .map(|dependency| dependency.path.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Some(meta) = config
+                        .as_ref()
+                        .and_then(|config| config.env_contract_origins.as_ref())
+                    {
+                        paths.extend(meta.dependency_schema_paths.iter().cloned());
+                    }
+                    paths
+                }
                 Err((_, paths)) => paths.clone(),
             };
             let config = config.map_err(|(message, _)| message);
@@ -518,7 +535,7 @@ fn task_watch_filter(
         &outputs.into_iter().collect::<Vec<_>>(),
     )
     .map(|filter| {
-        let paths: Vec<_> = plan
+        let mut paths: Vec<_> = plan
             .config
             .as_ref()
             .and_then(|config| config.env_schema_resolution.as_ref())
@@ -530,6 +547,13 @@ fn task_watch_filter(
                     .collect()
             })
             .unwrap_or_default();
+        if let Some(meta) = plan
+            .config
+            .as_ref()
+            .and_then(|config| config.env_contract_origins.as_ref())
+        {
+            paths.extend(meta.dependency_schema_paths.iter().cloned());
+        }
         filter.with_config_files().with_config_dependencies(&paths)
     })
     .map_err(LpmError::Task)

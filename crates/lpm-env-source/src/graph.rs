@@ -441,6 +441,7 @@ impl Graph {
                 })
                 .collect(),
             client_prefixes: node.prefixes.into_keys().collect(),
+            inherited_client_keys: std::collections::BTreeSet::new(),
         };
 
         if let Some(error) = lpm_env::validate_schema(&schema).into_iter().next() {

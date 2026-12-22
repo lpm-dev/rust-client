@@ -42,8 +42,8 @@ pub(crate) fn resolve_unattended_env(
     project_dir: &Path,
     env_profile: Option<&str>,
 ) -> Result<ResolvedCronEnv, LpmError> {
-    let config =
-        lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(|message| LpmError::Cron {
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+        .map_err(|message| LpmError::Cron {
             code: "cron.env_unresolvable",
             message: format!("failed to parse lpm.json: {message}"),
         })?;

@@ -14,6 +14,17 @@ pub fn workspace_relative_path(raw_specifier: &str) -> Option<&str> {
     }
 }
 
+/// Returns `true` when `member_version` is valid semver and satisfies `range`.
+pub fn version_satisfies_range(member_version: &str, range: &str) -> bool {
+    let Ok(req) = lpm_semver::VersionReq::parse(range.trim()) else {
+        return false;
+    };
+    let Ok(ver) = lpm_semver::Version::parse(member_version.trim()) else {
+        return false;
+    };
+    req.matches(&ver)
+}
+
 pub fn validate_workspace_protocol_version(
     package_name: &str,
     raw_specifier: &str,

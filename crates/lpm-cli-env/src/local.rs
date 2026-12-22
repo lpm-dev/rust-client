@@ -688,7 +688,7 @@ pub(super) fn resolve_env_from_flag(
     env_input: Option<&str>,
     project_dir: &std::path::Path,
 ) -> Result<(Option<String>, Option<lpm_runner::lpm_json::LpmJsonConfig>), LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir)
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
         .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
     let empty = std::collections::HashMap::new();
     match env_input {

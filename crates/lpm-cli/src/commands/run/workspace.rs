@@ -87,9 +87,6 @@ fn load_workspace_member_task_config(
     } else {
         member_lpm_config
     };
-    let lpm_config =
-        lpm_runner::lpm_json::apply_workspace_env_contract(member_dir, lpm_config, Some(workspace))
-            .map_err(LpmError::EnvValidation)?;
     Ok(WorkspaceMemberTaskConfig {
         package_scripts,
         lpm_config,
@@ -344,18 +341,25 @@ fn build_workspace_task_schedule(
         }
     }
 
+    let env_contract_resolver = lpm_runner::lpm_json::WorkspaceEnvContractResolver::new(workspace);
     let mut plans = Vec::with_capacity(member_count);
     for (member_idx, requested_tasks) in scheduled_tasks.into_iter().enumerate() {
         if requested_tasks.is_empty() {
             plans.push(None);
             continue;
         }
-        let config = configs[member_idx].take().ok_or_else(|| {
+        let mut config = configs[member_idx].take().ok_or_else(|| {
             LpmError::Internal(format!(
                 "internal task config missing for workspace member '{}'",
                 workspace_graph.members[member_idx].name
             ))
         })?;
+        config.lpm_config = env_contract_resolver
+            .apply(
+                &workspace_graph.members[member_idx].path,
+                config.lpm_config.take(),
+            )
+            .map_err(LpmError::EnvValidation)?;
         let lpm_runner::task_graph::TaskSchedule {
             levels: task_levels,
             sequential: sequential_tasks,
