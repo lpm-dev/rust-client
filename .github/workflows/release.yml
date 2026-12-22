@@ -383,6 +383,7 @@ jobs:
         run: |
           node scripts/release/pgo-train.mjs --self-test
           node scripts/release/macos-order-linker.mjs --self-test
+          node scripts/release/check-macos-delay-load.mjs --self-test
           bash scripts/release/test-bolt-optimize.sh
 
       - name: Portable env decoder regression
@@ -524,8 +525,9 @@ jobs:
             binary: lpm-darwin-x64
             bundle_platform: darwin-x64
             timeout_minutes: 240
+          # Only Xcode 27 and later can delay the frameworks this build uses.
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: xcode-27
             binary: lpm-darwin-arm64
             bundle_platform: darwin-arm64
             timeout_minutes: 300
@@ -690,9 +692,9 @@ jobs:
             printf '{"vault":"delay-load-probe-00000000"}\n' > "$SMOKE_DIR/proj/lpm.json"
             printf '{"version":1,"credentials":{"41c1b09ae272839b0a1fd749b7a4aa267af0170297f6b5b887c2b1157efb9c93":{"state":"active","backend":"shared_keychain","credential_digest":"0000000000000000000000000000000000000000000000000000000000000000","stale_file_cleanup_pending":false,"legacy_keychain_cleanup_pending":false}}}\n' > "$SMOKE_DIR/home/.credential-authority.json"
 
-            # Verify --version keeps CoreFoundation deferred.
+            # Verify --version keeps CoreFoundation deferred, which only the Apple silicon build does.
             VERSION_OUT="$(env -i PATH="$PATH" DYLD_PRINT_INITIALIZERS=1 "$SMOKE_BIN" --version 2>&1)"
-            if [[ "$VERSION_OUT" == *"CoreFoundation.framework"* ]]; then
+            if [[ "$MATRIX_TARGET" == aarch64-* && "$VERSION_OUT" == *"CoreFoundation.framework"* ]]; then
               echo "error: --version eagerly initialized CoreFoundation.framework" >&2
               printf '%s\n' "$VERSION_OUT" >&2
               rm -rf "$SMOKE_DIR"

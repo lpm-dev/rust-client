@@ -5,6 +5,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const DELAY_LOAD_CHECK = fileURLToPath(new URL('check-macos-delay-load.mjs', import.meta.url));
 
 function parseResponseFile(text) {
   const tokens = [];
@@ -280,7 +283,12 @@ function run(argv) {
     if (process.env.LPM_ORDER_FILE_STATS === '1') {
       linkArgs.push('-Xlinker', '-order_file_statistics');
     }
-    return invokeLinker(realLinker, linkArgs);
+    const status = invokeLinker(realLinker, linkArgs);
+    // rustc strips the names this check needs as soon as the linker returns.
+    if (status === 0 && expanded.some((arg) => arg.startsWith('-Wl,-delay_framework,'))) {
+      return invokeLinker(process.execPath, [DELAY_LOAD_CHECK, outPath]);
+    }
+    return status;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -410,6 +418,33 @@ exit "\${FAKE_LINKER_EXIT:-0}"
       [],
       'temporary order-file directory must be cleaned up when linker fails',
     );
+
+    const fakeOtool = path.join(rootTmp, 'fake-otool.sh');
+    const linkWithDelayedFramework = (disassembly) => {
+      fs.writeFileSync(fakeOtool, `#!/usr/bin/env bash\nprintf '%b' '${disassembly}'\n`, { mode: 0o755 });
+      return spawnSync(
+        process.execPath,
+        [selfScript, `@${outerRsp}`, '-Wl,-delay_framework,Security'],
+        {
+          env: {
+            ...process.env,
+            LPM_REAL_LINKER: fakeLinker,
+            LPM_NM_BIN: fakeNm,
+            LPM_OTOOL_BIN: fakeOtool,
+            LPM_MACOS_RAW_ORDER_FILE: rawOrder,
+          },
+          encoding: 'utf8',
+        },
+      );
+    };
+    const load = '\\tbl\\t_kSecClass$loadHelper_x8\\n';
+    const unsafeRes = linkWithDelayedFramework(`_f:\\n0000000100000000${load}`);
+    assert.equal(unsafeRes.status, 1, 'a delayed value that breaks its function must fail the link');
+    assert.match(unsafeRes.stderr, /_f at 0x100000000 \(_kSecClass\) never returns/);
+    const safeRes = linkWithDelayedFramework(
+      `_f:\\n0000000100000000\\tstp\\tx29, x30, [sp, #-0x10]!\\n0000000100000004${load}`,
+    );
+    assert.equal(safeRes.status, 0, safeRes.stderr);
 
     const missingOrderRes = spawnSync(process.execPath, [selfScript, `@${outerRsp}`], {
       env: {

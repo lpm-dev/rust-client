@@ -36,6 +36,21 @@ fn macos_deployment_target_major() -> Option<u32> {
         .ok()
 }
 
+/// The linker's own version, such as 27200 for `ld-27200`.
+fn apple_linker_version() -> Option<u32> {
+    let output = std::process::Command::new("/usr/bin/ld")
+        .arg("-v")
+        .output()
+        .ok()?;
+    let version = String::from_utf8_lossy(&output.stderr);
+    let (_, version) = version.split_once("PROJECT:ld-")?;
+    version
+        .split(|character: char| !character.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     compress_embedded_asset(
@@ -68,6 +83,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
         println!("cargo:rerun-if-env-changed=LPM_DISABLE_MACOS_DELAY_LOAD");
+        println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
         // Drop unused system dylib load commands (such as libiconv.2.dylib);
         // our LocalAuthentication loader holds a direct `LAErrorDomain` symbol
         // reference so LocalAuthentication stays linked across Apple linkers.
@@ -82,6 +98,11 @@ fn main() {
         if !delay_load_disabled
             && std::env::var("PROFILE").as_deref() == Ok("release")
             && targets_macos_15_or_newer
+            // On Intel the linker's helper changes the condition flags and the
+            // red zone, which compiled code still reads after loading a value.
+            && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
+            // Linkers before Xcode 27 refuse small functions that load a value.
+            && apple_linker_version().is_some_and(|version| version >= 27000)
         {
             println!("cargo:rustc-cfg=lpm_macos_delay_load");
             // Defer Apple frameworks that trigger ~380 dyld initializers (including

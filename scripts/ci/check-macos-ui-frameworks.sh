@@ -41,6 +41,17 @@ if ! printf '%s\n' "$load_commands" | awk '
 	exit 1
 fi
 
+# The linker's helper for delayed values breaks Intel code, so an Intel
+# executable must load every framework normally.
+if [ "$(lipo -archs "$1")" = x86_64 ]; then
+	if printf '%s\n' "$load_commands" | grep -q 'options delay-init'; then
+		echo "error: $1 delays a framework, which is unsafe on Intel" >&2
+		exit 1
+	fi
+	echo "No framework is delayed in the Intel executable $1"
+	exit 0
+fi
+
 # Every linked Apple system or private framework (normal, weak, reexport, or
 # upward) must use delay-init, and all four expected frameworks must be present
 # as validated delay-init load commands so no dependency can pull CoreFoundation

@@ -600,6 +600,14 @@ test("macOS signing checks the release executable for UI frameworks before assem
   assert.ok(check >= 0 && check < assemble);
 });
 
+test("the Apple silicon release links with Xcode 27 and runs on macOS 15 before it is published", () => {
+  const jobs = new Map(jobsOf(read(".github/workflows/release.yml")));
+  // The oldest macOS that LPM supports, with an SDK newer than its own.
+  assert.match(jobs.get("smoke-npm-packages"), /- platform: darwin-arm64\n {12}os: macos-15\n/);
+  // An older linker can't delay the frameworks, which only the release build finds out.
+  assert.match(jobs.get("build"), /- target: aarch64-apple-darwin\n {12}os: xcode-27\n/);
+});
+
 test("macOS signing and ticket checks outlast transient Apple service failures", () => {
   const workflow = read(".github/workflows/release.yml");
   const preflight = read(".github/workflows/release-preflight.yml");
