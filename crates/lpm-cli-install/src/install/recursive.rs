@@ -1079,7 +1079,7 @@ async fn run_selected_workspace_install(
             || {
                 maybe_spawn_workspace_replay_prefetch(
                     lockfile_replay_ready,
-                    effective_selection.selects_everything(),
+                    effective_selection.is_focused(),
                     &targets,
                     &workspace_root,
                     &lpm_root,
@@ -2026,7 +2026,7 @@ async fn run_workspace_target_install(
 #[allow(clippy::too_many_arguments)]
 fn maybe_spawn_workspace_replay_prefetch(
     lockfile_replay_ready: bool,
-    selects_everything: bool,
+    is_focused: bool,
     targets: &[WorkspaceInstallTarget],
     workspace_root: &Path,
     lpm_root: &lpm_common::LpmRoot,
@@ -2137,7 +2137,7 @@ fn maybe_spawn_workspace_replay_prefetch(
         &route_table,
         &gate_stats,
         &dependency_engine_policy,
-        (!selects_everything).then_some(scoped_importer_names.as_slice()),
+        is_focused.then_some(scoped_importer_names.as_slice()),
     );
     if prefetch_packages.is_empty()
         || super::lockfile::locked_packages_violate_before_cutoff(
