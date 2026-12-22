@@ -1106,20 +1106,26 @@ fn validate_positive_int_or_string(
 fn validate_singleton_package_name(path: &Path, key: &str, name: &str) -> Result<(), LpmError> {
     let valid_segment = |seg: &str| {
         !seg.is_empty()
-            && seg != "."
-            && seg != ".."
+            && !seg.starts_with('.')
+            && !seg.starts_with('_')
             && seg
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
     };
-    let valid = if let Some(rest) = name.strip_prefix('@') {
-        match rest.split_once('/') {
-            Some((scope, pkg)) => !pkg.contains('/') && valid_segment(scope) && valid_segment(pkg),
-            None => false,
-        }
-    } else {
-        !name.contains('/') && !name.contains('@') && valid_segment(name)
-    };
+    let valid = !name.is_empty()
+        && name.len() <= 214
+        && !name.eq_ignore_ascii_case("node_modules")
+        && !name.eq_ignore_ascii_case("favicon.ico")
+        && if let Some(rest) = name.strip_prefix('@') {
+            match rest.split_once('/') {
+                Some((scope, pkg)) => {
+                    !pkg.contains('/') && valid_segment(scope) && valid_segment(pkg)
+                }
+                None => false,
+            }
+        } else {
+            !name.contains('/') && !name.contains('@') && valid_segment(name)
+        };
     if !valid {
         return Err(LpmError::Config(format!(
             "{}: invalid package name `{}` in `{key}`; expected a bare npm package name (e.g. `react` or `@scope/pkg`)",
@@ -1737,5 +1743,15 @@ similar-to = "axios"
             parse_and_validate_project_toml_str("[workspace]\nconcurrency = \" 4 \"\n", p).is_err(),
             "padded concurrency string must be rejected to match parse_workspace_concurrency"
         );
+        for bad_pkg in [".invalid", "_invalid", "node_modules", "favicon.ico"] {
+            assert!(
+                parse_and_validate_project_toml_str(
+                    &format!("[workspace.rules]\nsingletons = [\"{bad_pkg}\"]\n"),
+                    p
+                )
+                .is_err(),
+                "invalid singleton package name `{bad_pkg}` must be rejected"
+            );
+        }
     }
 }

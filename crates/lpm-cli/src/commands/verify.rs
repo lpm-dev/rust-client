@@ -344,20 +344,41 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
             .and_then(|w| w.rules.as_ref())
             .and_then(|r| r.no_circular_workspace_deps)
             == Some(lpm_cli_config::project_config::WorkspaceRuleSeverity::Warn);
-        let against_ref = (scope.mode == "affected")
-            .then_some(scope.base_ref.as_deref())
-            .flatten();
-        if crate::commands::workspace_check::workspace_has_governance_with_baseline(
-            ws,
-            head_cfg.as_ref(),
-            against_ref,
-        )? {
-            let gov_start = Instant::now();
-            match crate::commands::workspace_check::evaluate_workspace_check_with_config(
+        // Honor `scope.base_ref` for BOTH `"affected"` and `"affected+filter"`
+        // so adding `--filter` never disables baseline anti-tampering checks.
+        let against_ref = scope.base_ref.as_deref();
+        let gov_start = Instant::now();
+        let make_gov_rerun_argv = |base: Option<&str>| {
+            let mut argv = vec![
+                "lpm".to_string(),
+                "workspace".to_string(),
+                "check".to_string(),
+            ];
+            if let Some(base_ref) = base {
+                argv.push("--against".to_string());
+                argv.push(base_ref.to_string());
+            }
+            argv.push("--json".to_string());
+            argv
+        };
+        let gov_outcome =
+            match crate::commands::workspace_check::prepare_workspace_governance_for_verify(
                 ws,
                 head_cfg.as_ref(),
                 against_ref,
             ) {
+                Ok(Some(prepared)) => Some(
+                    crate::commands::workspace_check::evaluate_prepared_workspace_check(
+                        ws,
+                        head_cfg.as_ref(),
+                        prepared,
+                    ),
+                ),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            };
+        if let Some(result) = gov_outcome {
+            match result {
                 Ok(gov_report) if gov_report.success => {
                     let warn_reason =
                         crate::commands::workspace_check::format_governance_warnings(&gov_report);
@@ -377,16 +398,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                     let reason = gov_report
                         .error
                         .unwrap_or_else(|| "workspace governance check failed".to_string());
-                    let mut rerun_argv = vec![
-                        "lpm".to_string(),
-                        "workspace".to_string(),
-                        "check".to_string(),
-                    ];
-                    if let Some(base) = against_ref {
-                        rerun_argv.push("--against".to_string());
-                        rerun_argv.push(base.to_string());
-                    }
-                    rerun_argv.push("--json".to_string());
+                    let rerun_argv = make_gov_rerun_argv(against_ref);
                     let rerun_command = format_rerun_command(&rerun_argv);
                     log_writer.write_entry("workspace_governance", &tail);
                     failures.push(VerifyFailure {
@@ -418,12 +430,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                 }
                 Err(err) => {
                     let reason = err.to_string();
-                    let rerun_argv = vec![
-                        "lpm".to_string(),
-                        "workspace".to_string(),
-                        "check".to_string(),
-                        "--json".to_string(),
-                    ];
+                    let rerun_argv = make_gov_rerun_argv(against_ref);
                     let rerun_command = format_rerun_command(&rerun_argv);
                     log_writer.write_entry("workspace_governance", &reason);
                     failures.push(VerifyFailure {
@@ -850,7 +857,7 @@ fn resolve_verify_plan(
     let (raw_topo_levels, topo_cycle_error) = match graph.topological_levels() {
         Ok(levels) => (levels, None),
         Err(error) => (
-            vec![(0..graph.members.len()).collect()],
+            graph.condensation_topological_levels(),
             Some(error.to_string()),
         ),
     };

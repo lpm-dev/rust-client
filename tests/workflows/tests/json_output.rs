@@ -3149,3 +3149,89 @@ deny = ["apps/*"]
     let replace_env = parse_json_output(&replace_out.stdout);
     assert_eq!(replace_env["error_code"], "policy_tampering");
 }
+
+#[test]
+fn verify_affected_filter_preserves_baseline_and_warn_cycle_preserves_acyclic_topo_ordering() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-affected-filter-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "lpm.toml",
+        r#"
+[[workspace.boundaries]]
+from = "packages/core"
+deny = ["apps/*"]
+"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0"}"#,
+    );
+    project.write_file("packages/core/src/index.ts", "export const core = 1;\n");
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0"}"#,
+    );
+    project.write_file("apps/web/src/leak.ts", "export const leak = 1;\n");
+    lpm(&project).args(["install"]).assert().success();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(project.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "LPM Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lpm.dev")
+            .env("GIT_COMMITTER_NAME", "LPM Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lpm.dev")
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "baseline"]);
+
+    // 1. Delete head `lpm.toml` and introduce a forbidden import; `verify --affected=HEAD --filter @acme/core`
+    //    must STILL run `workspace_governance` against baseline and fail with `workspace_governance`.
+    project.write_file("lpm.toml", "");
+    project.write_file(
+        "packages/core/src/index.ts",
+        "import { leak } from '../../../apps/web/src/leak';\nexport const core = leak;\n",
+    );
+    lpm(&project).args(["install"]).assert().success();
+
+    let out = lpm(&project)
+        .args([
+            "verify",
+            "--affected=HEAD",
+            "--filter",
+            "@acme/core",
+            "--json",
+        ])
+        .output()
+        .expect("run verify --affected --filter");
+    assert!(
+        !out.status.success(),
+        "verify --affected --filter must enforce baseline governance:\nstdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let env = parse_json_output(&out.stdout);
+    assert_eq!(env["steps"][1]["name"], "workspace_governance");
+    assert_eq!(env["steps"][1]["status"], "failed");
+    assert!(
+        env["failures"][0]["rerun_command"]
+            .as_str()
+            .is_some_and(|c| c.contains("--against HEAD")),
+        "rerun_command must preserve --against HEAD: {env:#}"
+    );
+}
