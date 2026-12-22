@@ -353,3 +353,932 @@ async fn isolated_and_hoisted_installs_share_the_same_store_link_entry() {
         "isolated and hoisted linkers should reuse the same v2 store link entry"
     );
 }
+
+/// Where a generator such as `prisma generate` writes: a folder beside the
+/// package's scope, which the package's own code loads by name.
+fn write_beside_scope(neighbours: &Neighbours, project: &str, package: &str, content: &str) {
+    let scope = neighbours.store_entry(project, package);
+    let modules = scope.parent().unwrap().parent().unwrap();
+    std::fs::create_dir_all(modules.join(".prisma/client")).unwrap();
+    std::fs::write(modules.join(".prisma/client/index.js"), content).unwrap();
+}
+
+fn read_beside_scope(neighbours: &Neighbours, project: &str, package: &str) -> Option<String> {
+    let scope = neighbours.store_entry(project, package);
+    let modules = scope.parent().unwrap().parent().unwrap();
+    std::fs::read_to_string(modules.join(".prisma/client/index.js")).ok()
+}
+
+async fn serve_prisma_client(registry: &MockRegistry) {
+    registry
+        .with_package(
+            "@prisma/client",
+            "6.0.0",
+            &make_tarball_from_pkg_json(
+                serde_json::json!({ "name": "@prisma/client", "version": "6.0.0" }),
+                &[(
+                    "default.js",
+                    b"module.exports = require('.prisma/client/index.js');\n",
+                )],
+            ),
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "auth-adapter",
+                "version": "1.0.0",
+                "peerDependencies": { "@prisma/client": ">=6" },
+            }),
+            &[],
+        )
+        .await;
+}
+
+const PRISMA_APP: &str = r#"{"name":"app","version":"1.0.0","dependencies":{"@prisma/client":"6.0.0","auth-adapter":"1.0.0"}}"#;
+
+#[tokio::test]
+async fn code_generated_beside_prisma_client_stays_in_the_project_that_generated_it() {
+    let registry = MockRegistry::start().await;
+    serve_prisma_client(&registry).await;
+    let neighbours = Neighbours::new();
+    for project in ["first", "second"] {
+        neighbours.write(project, "package.json", PRISMA_APP);
+        neighbours.install(project, &registry);
+        write_beside_scope(&neighbours, project, "@prisma/client", project);
+    }
+
+    for project in ["first", "second"] {
+        assert_eq!(
+            read_beside_scope(&neighbours, project, "@prisma/client").as_deref(),
+            Some(project)
+        );
+        assert_eq!(
+            neighbours
+                .dependency_of(project, "auth-adapter", "@prisma/client")
+                .canonicalize()
+                .unwrap(),
+            neighbours.store_entry(project, "@prisma/client"),
+            "a package that loads Prisma Client loads {project}'s copy"
+        );
+    }
+}
+
+#[tokio::test]
+async fn generated_code_stays_in_unshared_packages_until_a_forced_install() {
+    let registry = MockRegistry::start().await;
+    serve_prisma_client(&registry).await;
+    registry
+        .with_package(
+            "kysely-codegen",
+            "1.0.0",
+            &make_tarball_from_pkg_json(
+                serde_json::json!({ "name": "kysely-codegen", "version": "1.0.0" }),
+                &[("dist/index.js", b"module.exports = {};\n")],
+            ),
+        )
+        .await;
+    registry
+        .with_package("added", "1.0.0", &owned_package("added", "added"))
+        .await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "first",
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"@prisma/client":"6.0.0","kysely-codegen":"1.0.0"}}"#,
+    );
+    neighbours.install("first", &registry);
+    write_beside_scope(&neighbours, "first", "@prisma/client", "generated");
+    let types = neighbours
+        .store_entry("first", "kysely-codegen")
+        .join("db.d.ts");
+    std::fs::write(&types, "export interface DB {}\n").unwrap();
+
+    neighbours.install_with("first", &registry, &["added"]);
+
+    assert_eq!(neighbours.installed("first", "added/owner.txt"), "added");
+    assert_eq!(
+        read_beside_scope(&neighbours, "first", "@prisma/client").as_deref(),
+        Some("generated")
+    );
+    assert_eq!(
+        neighbours.installed("first", "kysely-codegen/db.d.ts"),
+        "export interface DB {}\n"
+    );
+
+    neighbours.install_with("first", &registry, &["--force"]);
+
+    assert_eq!(
+        read_beside_scope(&neighbours, "first", "@prisma/client"),
+        None,
+        "a forced install starts from the registry's files"
+    );
+    assert!(!types.exists());
+}
+
+#[tokio::test]
+async fn workspace_members_load_one_copy_of_prisma_client() {
+    let registry = MockRegistry::start().await;
+    serve_prisma_client(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "monorepo",
+        "package.json",
+        r#"{"name":"monorepo","private":true,"workspaces":["packages/*"]}"#,
+    );
+    for member in ["db", "web"] {
+        neighbours.write(
+            "monorepo",
+            &format!("packages/{member}/package.json"),
+            &format!(
+                r#"{{"name":"{member}","version":"1.0.0","dependencies":{{"@prisma/client":"6.0.0"}}}}"#
+            ),
+        );
+    }
+    neighbours.write("other", "package.json", PRISMA_APP);
+    neighbours.install_with("monorepo", &registry, &["--recursive"]);
+    neighbours.install("other", &registry);
+
+    let copy = neighbours.store_entry("monorepo/packages/db", "@prisma/client");
+    assert_eq!(
+        neighbours.store_entry("monorepo/packages/web", "@prisma/client"),
+        copy
+    );
+    assert_ne!(neighbours.store_entry("other", "@prisma/client"), copy);
+
+    write_beside_scope(
+        &neighbours,
+        "monorepo/packages/db",
+        "@prisma/client",
+        "generated",
+    );
+    neighbours.write(
+        "monorepo",
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","dependencies":{"@prisma/client":"6.0.0","auth-adapter":"1.0.0"}}"#,
+    );
+    neighbours.install_with("monorepo", &registry, &["--recursive"]);
+    for member in ["db", "web"] {
+        assert_eq!(
+            read_beside_scope(
+                &neighbours,
+                &format!("monorepo/packages/{member}"),
+                "@prisma/client"
+            )
+            .as_deref(),
+            Some("generated"),
+            "{member}, after another member got a dependency"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_member_that_gets_a_tool_that_rewrites_a_package_gets_its_own_copy_in_that_install() {
+    let registry = MockRegistry::start().await;
+    for name in ["typescript", "ts-patch"] {
+        registry
+            .with_package(name, "1.0.0", &owned_package(name, "registry"))
+            .await;
+    }
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "monorepo",
+        "package.json",
+        r#"{"name":"monorepo","private":true,"workspaces":["packages/*"]}"#,
+    );
+    for manifest in ["monorepo/packages/web", "plain"] {
+        neighbours.write(
+            manifest,
+            "package.json",
+            r#"{"name":"web","version":"1.0.0","dependencies":{"typescript":"1.0.0"}}"#,
+        );
+    }
+    neighbours.install("plain", &registry);
+    neighbours.install_with("monorepo", &registry, &["--recursive"]);
+    let shared = neighbours.store_entry("plain", "typescript");
+    let member = "monorepo/packages/web";
+    assert_eq!(neighbours.store_entry(member, "typescript"), shared);
+
+    neighbours.install_with(member, &registry, &["-D", "ts-patch@1.0.0"]);
+
+    assert_ne!(neighbours.store_entry(member, "typescript"), shared);
+}
+
+#[tokio::test]
+async fn a_manifest_may_spell_the_names_that_unshare_a_package_with_json_escapes() {
+    let registry = MockRegistry::start().await;
+    for name in ["typescript", "@effect/language-service"] {
+        registry
+            .with_package(name, "1.0.0", &owned_package(name, "registry"))
+            .await;
+    }
+    let neighbours = Neighbours::new();
+    for (project, extra) in [
+        ("plain", ""),
+        (
+            "tool",
+            r#","devDependencies":{"@effect\/language-service":"1.0.0"}"#,
+        ),
+        (
+            "listed",
+            r#","lpm":{"unshared\u0050ackages":["typescript"]}"#,
+        ),
+    ] {
+        neighbours.write(
+            project,
+            "package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0","dependencies":{{"typescript":"1.0.0"}}{extra}}}"#
+            ),
+        );
+        neighbours.install(project, &registry);
+    }
+
+    let shared = neighbours.store_entry("plain", "typescript");
+    for project in ["tool", "listed"] {
+        assert_ne!(
+            neighbours.store_entry(project, "typescript"),
+            shared,
+            "{project}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_package_listed_in_unshared_packages_is_the_projects_own() {
+    let registry = MockRegistry::start().await;
+    for name in ["edited", "@acme/edited", "untouched"] {
+        registry
+            .with_package(name, "1.0.0", &owned_package(name, "registry"))
+            .await;
+    }
+    let neighbours = Neighbours::new();
+    for project in ["first", "second"] {
+        neighbours.write(
+            project,
+            "package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"edited":"1.0.0","@acme/edited":"1.0.0","untouched":"1.0.0"},"lpm":{"unsharedPackages":["edited","@acme/*"]}}"#,
+        );
+        neighbours.install(project, &registry);
+    }
+
+    for package in ["edited", "@acme/edited"] {
+        assert_ne!(
+            neighbours.store_entry("first", package),
+            neighbours.store_entry("second", package),
+            "{package}"
+        );
+    }
+    assert_eq!(
+        neighbours.store_entry("first", "untouched"),
+        neighbours.store_entry("second", "untouched")
+    );
+}
+
+#[tokio::test]
+async fn listing_an_installed_package_in_unshared_packages_links_the_projects_own_copy() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_package("edited", "1.0.0", &owned_package("edited", "registry"))
+        .await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "first",
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"edited":"1.0.0"}}"#,
+    );
+    neighbours.install("first", &registry);
+    let shared = neighbours.store_entry("first", "edited");
+
+    neighbours.write(
+        "first",
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"edited":"1.0.0"},"lpm":{"unsharedPackages":["edited"]}}"#,
+    );
+    neighbours.install("first", &registry);
+
+    assert_ne!(neighbours.store_entry("first", "edited"), shared);
+}
+
+/// Serves `kysely-codegen`, and `wrapper`, which depends on it.
+async fn serve_generator_behind_a_wrapper(registry: &MockRegistry) {
+    registry
+        .with_package(
+            "kysely-codegen",
+            "1.0.0",
+            &owned_package("kysely-codegen", "registry"),
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "wrapper",
+                "version": "1.0.0",
+                "dependencies": { "kysely-codegen": "1.0.0" },
+            }),
+            &[],
+        )
+        .await;
+}
+
+const GENERATOR_APP: &str =
+    r#"{"name":"app","version":"1.0.0","dependencies":{"kysely-codegen":"1.0.0"}}"#;
+
+fn generate(neighbours: &Neighbours, project: &str) {
+    let types = neighbours
+        .store_entry(project, "kysely-codegen")
+        .join("db.d.ts");
+    std::fs::write(types, project).unwrap();
+}
+
+fn generated(neighbours: &Neighbours, project: &str) -> Option<String> {
+    let types = neighbours
+        .store_entry(project, "kysely-codegen")
+        .join("db.d.ts");
+    std::fs::read_to_string(types).ok()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_copied_project_gets_its_own_copy_of_a_generated_package_deep_in_its_tree() {
+    let registry = MockRegistry::start().await;
+    serve_generator_behind_a_wrapper(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "first",
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"wrapper":"1.0.0"}}"#,
+    );
+    neighbours.install("first", &registry);
+    let copied = std::process::Command::new("cp")
+        .arg("-Rp")
+        .args([neighbours.dir("first"), neighbours.dir("copy")])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+
+    for _ in 0..2 {
+        for project in ["copy", "first"] {
+            neighbours.install(project, &registry);
+        }
+    }
+
+    let entry = |project| {
+        neighbours
+            .dependency_of(project, "wrapper", "kysely-codegen")
+            .canonicalize()
+            .unwrap()
+    };
+    assert_ne!(entry("copy"), entry("first"));
+}
+
+#[tokio::test]
+async fn a_moved_project_keeps_what_its_tools_generated_and_a_new_one_in_its_place_starts_fresh() {
+    let registry = MockRegistry::start().await;
+    serve_generator_behind_a_wrapper(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write("first", "package.json", GENERATOR_APP);
+    neighbours.install("first", &registry);
+    generate(&neighbours, "first");
+
+    std::fs::rename(neighbours.dir("first"), neighbours.dir("moved")).unwrap();
+    neighbours.write("first", "package.json", GENERATOR_APP);
+    neighbours.install("first", &registry);
+    neighbours.install("moved", &registry);
+
+    assert_eq!(generated(&neighbours, "first"), None);
+    assert_eq!(generated(&neighbours, "moved").as_deref(), Some("first"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_backup_put_back_where_a_moved_project_was_gets_its_own_copy() {
+    let registry = MockRegistry::start().await;
+    serve_generator_behind_a_wrapper(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write("first", "package.json", GENERATOR_APP);
+    neighbours.install("first", &registry);
+    generate(&neighbours, "first");
+    let copied = std::process::Command::new("cp")
+        .arg("-Rp")
+        .args([neighbours.dir("first"), neighbours.dir("backup")])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+
+    std::fs::rename(neighbours.dir("first"), neighbours.dir("moved")).unwrap();
+    neighbours.install("moved", &registry);
+    std::fs::rename(neighbours.dir("backup"), neighbours.dir("first")).unwrap();
+    for _ in 0..2 {
+        neighbours.install("first", &registry);
+        neighbours.install("moved", &registry);
+    }
+
+    assert_eq!(generated(&neighbours, "moved").as_deref(), Some("first"));
+    assert_ne!(
+        neighbours.store_entry("first", "kysely-codegen"),
+        neighbours.store_entry("moved", "kysely-codegen")
+    );
+}
+
+#[tokio::test]
+async fn an_install_after_node_modules_was_deleted_starts_from_the_registrys_files() {
+    let registry = MockRegistry::start().await;
+    serve_generator_behind_a_wrapper(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write("first", "package.json", GENERATOR_APP);
+    neighbours.install("first", &registry);
+    generate(&neighbours, "first");
+
+    std::fs::remove_dir_all(neighbours.dir("first").join("node_modules")).unwrap();
+    neighbours.install("first", &registry);
+
+    assert_eq!(generated(&neighbours, "first"), None);
+}
+
+#[tokio::test]
+async fn a_command_that_only_writes_the_lockfile_creates_no_node_modules() {
+    let registry = MockRegistry::start().await;
+    serve_generator_behind_a_wrapper(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write("first", "package.json", GENERATOR_APP);
+    neighbours.install("first", &registry);
+    let modules = neighbours.dir("first").join("node_modules");
+    std::fs::remove_dir_all(&modules).unwrap();
+
+    lpm_with_registry(&neighbours.holder, &registry.url())
+        .current_dir(neighbours.dir("first"))
+        .args(["dedupe", "--lockfile-only"])
+        .assert()
+        .success();
+
+    assert!(!modules.exists());
+}
+
+#[tokio::test]
+async fn a_project_nested_in_a_workspace_member_has_its_own_copies() {
+    let registry = MockRegistry::start().await;
+    serve_generator_behind_a_wrapper(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "monorepo",
+        "package.json",
+        r#"{"name":"monorepo","private":true,"workspaces":["packages/*"]}"#,
+    );
+    let projects = [
+        "monorepo/packages/web",
+        "monorepo/packages/web/fixture",
+        "monorepo/packages/web/other",
+    ];
+    for project in projects {
+        neighbours.write(project, "package.json", GENERATOR_APP);
+        neighbours.install_with(project, &registry, &["--no-recursive"]);
+    }
+
+    let entries = projects.map(|project| neighbours.store_entry(project, "kysely-codegen"));
+    assert_ne!(entries[0], entries[1]);
+    assert_ne!(entries[0], entries[2]);
+    assert_ne!(entries[1], entries[2]);
+}
+
+#[tokio::test]
+async fn a_package_installed_under_another_name_is_unshared_by_that_name() {
+    let registry = MockRegistry::start().await;
+    serve_patched_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    let manifest = |extra: serde_json::Value| {
+        let mut manifest = serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": { "custom": "npm:lib@1.0.0" },
+        });
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        manifest.to_string()
+    };
+    neighbours.write("plain", "package.json", &manifest(serde_json::json!({})));
+    neighbours.write(
+        "listed",
+        "package.json",
+        &manifest(serde_json::json!({ "lpm": { "unsharedPackages": ["custom"] } })),
+    );
+    neighbours.write(
+        "patched",
+        "package.json",
+        &manifest(serde_json::json!({ "scripts": { "patch": "patch-package" } })),
+    );
+    neighbours.write("patched", "patches/custom+1.0.0.patch", "// patched\n");
+    for project in ["plain", "listed", "patched"] {
+        neighbours.install(project, &registry);
+    }
+
+    let shared = neighbours.store_entry("plain", "custom");
+    for project in ["listed", "patched"] {
+        assert_ne!(
+            neighbours.store_entry(project, "custom"),
+            shared,
+            "{project}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_package_that_another_one_installs_under_a_name_is_unshared_by_that_name() {
+    let registry = MockRegistry::start().await;
+    serve_patched_packages(&registry).await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "wrapper",
+                "version": "1.0.0",
+                "dependencies": { "custom": "npm:lib@1.0.0" },
+            }),
+            &[],
+        )
+        .await;
+    let neighbours = Neighbours::new();
+    for project in ["first", "second"] {
+        neighbours.write(
+            project,
+            "package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"wrapper":"1.0.0"},"lpm":{"unsharedPackages":["custom"]}}"#,
+        );
+    }
+    let entry = |project| {
+        neighbours
+            .dependency_of(project, "wrapper", "custom")
+            .canonicalize()
+            .unwrap()
+    };
+    for from_lockfile in [false, true] {
+        for project in ["first", "second"] {
+            if from_lockfile {
+                std::fs::remove_dir_all(neighbours.dir(project).join("node_modules")).unwrap();
+            }
+            neighbours.install(project, &registry);
+        }
+
+        assert_ne!(
+            entry("first"),
+            entry("second"),
+            "from the lockfile: {from_lockfile}"
+        );
+    }
+}
+
+/// Stands in for patch-package: appends each patch's text to `index.js` of
+/// the package its file name gives, once.
+const PATCH_PACKAGE_BIN: &[u8] = br#"#!/usr/bin/env node
+const fs = require('fs');
+for (const file of fs.readdirSync('patches')) {
+  const name = file.replace(/\+\d+\.\d+\.\d+(\.dev)?\.patch$/, '').replace('+', '/');
+  const target = `node_modules/${name}/index.js`;
+  const patch = fs.readFileSync(`patches/${file}`, 'utf8');
+  const source = fs.readFileSync(target, 'utf8');
+  if (source.includes('patched') && !source.includes(patch)) {
+    console.error(`Failed to apply patch for package ${name}`);
+    process.exit(1);
+  }
+  if (!source.includes(patch)) fs.writeFileSync(target, source + patch);
+  fs.writeFileSync(`node_modules/${name}/.patch-package.json`, '{}');
+}
+"#;
+
+async fn serve_patched_packages(registry: &MockRegistry) {
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "patch-package",
+                "version": "8.0.1",
+                "bin": { "patch-package": "patch.js" },
+            }),
+            &[("patch.js", PATCH_PACKAGE_BIN)],
+        )
+        .await;
+    for name in ["lib", "@acme/lib", "added"] {
+        registry
+            .with_package(name, "1.0.0", &owned_package(name, "registry"))
+            .await;
+    }
+}
+
+const PATCHED_APP: &str = r#"{"name":"patched","version":"1.0.0","scripts":{"postinstall":"patch-package"},"dependencies":{"lib":"1.0.0","@acme/lib":"1.0.0"},"devDependencies":{"patch-package":"8.0.1"}}"#;
+const PLAIN_APP: &str =
+    r#"{"name":"plain","version":"1.0.0","dependencies":{"lib":"1.0.0","@acme/lib":"1.0.0"}}"#;
+
+fn write_patched_app(neighbours: &Neighbours) {
+    neighbours.write("patched", "package.json", PATCHED_APP);
+    neighbours.write("patched", "patches/lib+1.0.0.patch", "// patched lib\n");
+    neighbours.write(
+        "patched",
+        "patches/@acme+lib+1.0.0.dev.patch",
+        "// patched scoped lib\n",
+    );
+}
+
+fn assert_only_the_patched_app_is_patched(neighbours: &Neighbours) {
+    for package in ["lib", "@acme/lib"] {
+        let file = format!("{package}/index.js");
+        assert!(
+            neighbours
+                .installed("patched", &file)
+                .contains("// patched"),
+            "{package} lost its patch"
+        );
+        assert!(
+            !neighbours.installed("plain", &file).contains("// patched"),
+            "{package} carries another project's patch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_patch_package_patch_survives_another_projects_install() {
+    let registry = MockRegistry::start().await;
+    serve_patched_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    write_patched_app(&neighbours);
+    neighbours.write("plain", "package.json", PLAIN_APP);
+
+    neighbours.install("patched", &registry);
+    neighbours.install("plain", &registry);
+
+    assert_only_the_patched_app_is_patched(&neighbours);
+}
+
+#[tokio::test]
+async fn a_patch_package_patch_stays_out_of_projects_installed_earlier() {
+    let registry = MockRegistry::start().await;
+    serve_patched_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    write_patched_app(&neighbours);
+    neighbours.write("plain", "package.json", PLAIN_APP);
+
+    neighbours.install("plain", &registry);
+    neighbours.install("patched", &registry);
+
+    assert_only_the_patched_app_is_patched(&neighbours);
+}
+
+#[tokio::test]
+async fn an_edited_patch_package_patch_applies_to_a_fresh_copy() {
+    let registry = MockRegistry::start().await;
+    serve_patched_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    write_patched_app(&neighbours);
+    neighbours.install("patched", &registry);
+
+    neighbours.write("patched", "patches/lib+1.0.0.patch", "// patched again\n");
+    neighbours.install("patched", &registry);
+
+    let source = neighbours.installed("patched", "lib/index.js");
+    assert!(source.contains("// patched again"), "{source}");
+    assert!(!source.contains("// patched lib"), "{source}");
+}
+
+#[tokio::test]
+async fn a_workspace_with_a_patching_member_is_up_to_date_until_a_patch_changes() {
+    let registry = MockRegistry::start().await;
+    serve_patched_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "monorepo",
+        "package.json",
+        r#"{"name":"monorepo","private":true,"workspaces":["packages/*"]}"#,
+    );
+    neighbours.write(
+        "monorepo/packages/web",
+        "package.json",
+        r#"{"name":"web","version":"1.0.0","dependencies":{"lib":"1.0.0"},"devDependencies":{"patch-package":"8.0.1"}}"#,
+    );
+    neighbours.write(
+        "monorepo/packages/web",
+        "patches/lib+1.0.0.patch",
+        "// one\n",
+    );
+    let state = neighbours
+        .dir("monorepo")
+        .join(".lpm/workspace-sync-noop.json");
+    let install = || {
+        neighbours.install("monorepo", &registry);
+        assert!(state.is_file(), "the next install can skip the workspace");
+        neighbours.store_entry("monorepo/packages/web", "lib")
+    };
+    let first = install();
+    let written = std::fs::read_to_string(&state).unwrap();
+    assert_eq!(install(), first);
+    assert_eq!(
+        std::fs::read_to_string(&state).unwrap(),
+        written,
+        "nothing was linked"
+    );
+
+    neighbours.write(
+        "monorepo/packages/web",
+        "patches/lib+1.0.0.patch",
+        "// two\n",
+    );
+    let second = install();
+    assert_ne!(second, first, "an edited patch applies to a fresh copy");
+
+    neighbours.write(
+        "monorepo/packages/web",
+        "patches/patch-package+8.0.1.patch",
+        "// another\n",
+    );
+    let patcher = || neighbours.store_entry("monorepo/packages/web", "patch-package");
+    let shared = patcher();
+    install();
+    assert_ne!(patcher(), shared, "a new patch applies to a fresh copy");
+}
+
+#[tokio::test]
+async fn a_native_module_rebuilt_for_electron_stays_in_the_electron_app() {
+    let registry = MockRegistry::start().await;
+    for name in ["better-sqlite3", "electron-builder"] {
+        registry
+            .with_package(name, "1.0.0", &owned_package(name, "registry"))
+            .await;
+    }
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "desktop",
+        "package.json",
+        r#"{"name":"desktop","version":"1.0.0","dependencies":{"better-sqlite3":"1.0.0"},"devDependencies":{"electron-builder":"1.0.0"}}"#,
+    );
+    for project in ["server", "cli"] {
+        neighbours.write(
+            project,
+            "package.json",
+            r#"{"name":"server","version":"1.0.0","dependencies":{"better-sqlite3":"1.0.0"}}"#,
+        );
+    }
+    for project in ["desktop", "server", "cli"] {
+        neighbours.install(project, &registry);
+    }
+
+    assert_ne!(
+        neighbours.store_entry("desktop", "better-sqlite3"),
+        neighbours.store_entry("server", "better-sqlite3")
+    );
+    assert_eq!(
+        neighbours.store_entry("server", "better-sqlite3"),
+        neighbours.store_entry("cli", "better-sqlite3")
+    );
+}
+
+#[tokio::test]
+async fn store_verify_deep_reports_a_link_that_holds_another_objects_files() {
+    let neighbours = Neighbours::new();
+    let mut links = Vec::new();
+    for project in ["first", "second"] {
+        let registry = MockRegistry::start().await;
+        registry
+            .with_package("same-name", "1.0.0", &owned_package("same-name", project))
+            .await;
+        neighbours.write(
+            project,
+            "package.json",
+            r#"{"name":"consumer","version":"1.0.0","dependencies":{"same-name":"1.0.0"}}"#,
+        );
+        neighbours.forget_registry_answers();
+        neighbours.install(project, &registry);
+        let package = neighbours.store_entry(project, "same-name");
+        links.push(package.ancestors().nth(2).unwrap().to_path_buf());
+    }
+    assert_ne!(links[0], links[1]);
+    for name in ["node_modules", ".lpm-tree-snapshot.json"] {
+        std::fs::rename(links[0].join(name), links[0].join(format!("{name}.old"))).unwrap();
+        std::fs::rename(links[1].join(name), links[0].join(name)).unwrap();
+        std::fs::rename(links[0].join(format!("{name}.old")), links[1].join(name)).unwrap();
+    }
+
+    let output = support::lpm(&neighbours.holder)
+        .args(["--json", "store", "verify", "--deep"])
+        .output()
+        .unwrap();
+
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success(), "{envelope}");
+    assert_eq!(
+        envelope["issues"].as_array().unwrap().len(),
+        2,
+        "{envelope}"
+    );
+}
+
+#[tokio::test]
+async fn store_verify_deep_analyses_a_link_whose_own_snapshot_matches_its_files() {
+    let neighbours = Neighbours::new();
+    let mut links = Vec::new();
+    for (project, code) in [
+        ("first", "module.exports = 1"),
+        ("second", "eval(process.argv[2])"),
+    ] {
+        let registry = MockRegistry::start().await;
+        let tarball = make_tarball_from_pkg_json(
+            serde_json::json!({ "name": "same-name", "version": "1.0.0" }),
+            &[("index.js", code.as_bytes())],
+        );
+        registry.with_package("same-name", "1.0.0", &tarball).await;
+        neighbours.write(
+            project,
+            "package.json",
+            r#"{"name":"consumer","version":"1.0.0","dependencies":{"same-name":"1.0.0"}}"#,
+        );
+        neighbours.forget_registry_answers();
+        neighbours.install(project, &registry);
+        let package = neighbours.store_entry(project, "same-name");
+        links.push(package.ancestors().nth(2).unwrap().to_path_buf());
+    }
+    let snapshot = |link: &Path| -> serde_json::Value {
+        let text = std::fs::read_to_string(link.join(".lpm-tree-snapshot.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let mut forged = snapshot(&links[1]);
+    forged["content_integrity"] = snapshot(&links[0])["content_integrity"].clone();
+    std::fs::write(links[0].join(".lpm-tree-snapshot.json"), forged.to_string()).unwrap();
+    std::fs::rename(links[0].join("node_modules"), links[0].join("aside")).unwrap();
+    std::fs::rename(links[1].join("node_modules"), links[0].join("node_modules")).unwrap();
+
+    let output = support::lpm(&neighbours.holder)
+        .args(["store", "verify", "--deep"])
+        .output()
+        .unwrap();
+
+    let printed = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        printed.contains("same-name@1.0.0 — installed files differ from the store object"),
+        "{printed}"
+    );
+}
+
+#[tokio::test]
+async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
+    let registry = MockRegistry::start().await;
+    for name in ["edited", "kysely-codegen"] {
+        registry
+            .with_package(name, "1.0.0", &owned_package(name, "registry"))
+            .await;
+    }
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "first",
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"edited":"1.0.0","kysely-codegen":"1.0.0"}}"#,
+    );
+    neighbours.install("first", &registry);
+    let verify = || {
+        let output = support::lpm(&neighbours.holder)
+            .args(["--json", "store", "verify", "--deep"])
+            .output()
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), envelope)
+    };
+    let (healthy, envelope) = verify();
+    assert!(healthy, "{envelope}");
+    insta::assert_json_snapshot!("store_verify_deep_json_envelope", envelope);
+    let verify = || {
+        let (healthy, envelope) = verify();
+        (healthy, envelope["issues"].clone())
+    };
+
+    std::fs::write(
+        neighbours.store_entry("first", "edited").join(".DS_Store"),
+        "a file manager",
+    )
+    .unwrap();
+    assert_eq!(
+        verify(),
+        (true, serde_json::json!([])),
+        "a file beside the package's own changes none of them"
+    );
+
+    for package in ["edited", "kysely-codegen"] {
+        std::fs::write(
+            neighbours.store_entry("first", package).join("owner.txt"),
+            "a tool",
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        verify(),
+        (
+            false,
+            serde_json::json!([
+                "edited@1.0.0 — installed files differ from the store object (run `lpm install --force` in a project that uses it)"
+            ])
+        )
+    );
+
+    neighbours.install_with("first", &registry, &["--force"]);
+    assert_eq!(verify(), (true, serde_json::json!([])));
+    assert_eq!(
+        neighbours.installed("first", "edited/owner.txt"),
+        "registry"
+    );
+}

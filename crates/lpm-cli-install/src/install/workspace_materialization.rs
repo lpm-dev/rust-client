@@ -1647,6 +1647,7 @@ mod tests {
             dependency_targets: HashMap::new(),
             peer_targets: HashMap::new(),
             source_sri: first_sri,
+            project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
         };
@@ -1724,6 +1725,7 @@ mod tests {
             dependency_targets: HashMap::new(),
             peer_targets: HashMap::new(),
             source_sri: sri,
+            project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
         });
@@ -1806,6 +1808,7 @@ mod tests {
                 dependency_targets: HashMap::new(),
                 peer_targets: HashMap::new(),
                 source_sri: sri,
+                project_scope: None,
                 verified_object_integrity: None,
                 fresh_object: None,
             }));
@@ -1910,6 +1913,7 @@ mod tests {
             dependency_targets: HashMap::new(),
             peer_targets: HashMap::new(),
             source_sri,
+            project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
         };
@@ -1995,6 +1999,7 @@ mod tests {
             dependency_targets: HashMap::new(),
             peer_targets: HashMap::new(),
             source_sri: first_sri,
+            project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
         };
@@ -2105,6 +2110,7 @@ mod tests {
             dependency_targets: HashMap::new(),
             peer_targets: HashMap::new(),
             source_sri: sri.clone(),
+            project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
         };

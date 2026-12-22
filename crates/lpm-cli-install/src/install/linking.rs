@@ -1,6 +1,7 @@
 use lpm_linker::{LinkResult, MaterializedPackage};
 
 use super::*;
+use crate::unshared_packages::UnsharedPackages;
 
 #[derive(Debug, Clone)]
 pub(super) struct LinkDependencyTarget {
@@ -253,7 +254,56 @@ pub(super) fn checked_pins_in_store(
     stored
 }
 
+/// Which of a project's packages have a link entry of its own.
+pub(super) struct ProjectScopes<'a> {
+    unshared: UnsharedPackages,
+    /// The other names packages are installed under by those that depend on
+    /// them.
+    aliases: HashMap<lpm_common::PackageInstanceId, Vec<&'a str>>,
+}
+
+impl<'a> ProjectScopes<'a> {
+    pub(super) fn new(project_dir: &Path, packages: &'a [InstallPackage]) -> Self {
+        let mut aliases: HashMap<_, Vec<&str>> = HashMap::new();
+        for package in packages {
+            for alias in package.aliases.keys() {
+                let target = package
+                    .dependency_targets
+                    .get(alias)
+                    .or_else(|| package.peer_targets.get(alias));
+                if let Some(target) = target {
+                    aliases.entry(*target).or_default().push(alias);
+                }
+            }
+        }
+        Self {
+            unshared: UnsharedPackages::for_project(project_dir),
+            aliases,
+        }
+    }
+
+    /// The project that owns a package's link entry, or `None` for a package
+    /// whose entry is shared. A local folder's entry is the project's already.
+    pub(super) fn scope(
+        &self,
+        instance_id: &lpm_common::PackageInstanceId,
+        target: &LinkTarget,
+    ) -> Result<Option<Arc<str>>, LpmError> {
+        if target.materialization != lpm_linker::Materialization::CasBacked {
+            return Ok(None);
+        }
+        let from_root = target.root_link_names.iter().flatten().map(String::as_str);
+        let from_dependents = self.aliases.get(instance_id).into_iter().flatten().copied();
+        self.unshared.scope(
+            std::iter::once(target.name.as_str())
+                .chain(from_root)
+                .chain(from_dependents),
+        )
+    }
+}
+
 pub(super) fn build_v2_targets(
+    project_dir: &Path,
     packages: &[InstallPackage],
     link_targets: &[Arc<LinkTarget>],
 ) -> Result<Vec<lpm_linker::v2::V2Target>, LpmError> {
@@ -265,6 +315,7 @@ pub(super) fn build_v2_targets(
         )));
     }
 
+    let scopes = ProjectScopes::new(project_dir, packages);
     let mut v2_targets: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
     for (package, target) in packages.iter().zip(link_targets) {
         if package.name != target.name || package.version != target.version {
@@ -298,6 +349,7 @@ pub(super) fn build_v2_targets(
             dependency_targets: package.dependency_targets.clone(),
             peer_targets: package.peer_targets.clone(),
             source_sri: sri,
+            project_scope: scopes.scope(&instance_id, target)?,
             verified_object_integrity: None,
             fresh_object: None,
         });
@@ -457,7 +509,7 @@ pub(super) fn refresh_links_after_patches(
         prepared = if authoritative_peer_context {
             lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
                 project_dir,
-                build_v2_targets(packages, targets)?,
+                build_v2_targets(project_dir, packages, targets)?,
                 store,
                 linker_mode,
                 compatibility_bin_names,
@@ -465,7 +517,7 @@ pub(super) fn refresh_links_after_patches(
         } else {
             lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
                 project_dir,
-                build_v2_targets(packages, targets)?,
+                build_v2_targets(project_dir, packages, targets)?,
                 store,
                 linker_mode,
                 compatibility_bin_names,
@@ -495,7 +547,7 @@ pub(super) fn relink_bins_after_lifecycle_build(
             store_version,
             object_integrity_policy,
         );
-        let v2_targets = build_v2_targets(packages, link_targets)?;
+        let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
         if authoritative_peer_context {
             lpm_linker::v2::finalize_existing_link_entries_with_authoritative_peer_context_and_compatibility_bin_names(
                 project_dir,
@@ -533,7 +585,7 @@ pub(super) fn relink_bins_after_lifecycle_build(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pnpm_hoist_glob_matches(pattern: &str, name: &str) -> bool {
+pub(crate) fn package_name_glob_matches(pattern: &str, name: &str) -> bool {
     if pattern == "*" {
         return true;
     }
@@ -570,13 +622,13 @@ fn matches_pnpm_public_hoist_patterns(positives: &[&str], negatives: &[&str], na
     }
     let positive_matched = positives
         .iter()
-        .any(|pat| *pat == "*" || pnpm_hoist_glob_matches(pat, name));
+        .any(|pat| *pat == "*" || package_name_glob_matches(pat, name));
     if !positive_matched {
         return false;
     }
     !negatives
         .iter()
-        .any(|pat| *pat == "*" || pnpm_hoist_glob_matches(pat, name))
+        .any(|pat| *pat == "*" || package_name_glob_matches(pat, name))
 }
 
 struct PublicHoistPatterns(Vec<String>);
@@ -1130,7 +1182,7 @@ pub(super) async fn run_online_link_phase(
                 materialized: prepared.materialized,
             }
         } else {
-            let v2_targets = build_v2_targets(packages, link_targets)?;
+            let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
             let store_for_link = store_v2.clone().with_warm_link_index_bypassed(force);
             let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
                 project_dir,
@@ -1336,7 +1388,7 @@ pub(super) async fn run_link_and_finish(
         // A replay links copies of local folders as the folders are now,
         // and makes a copy no earlier install left in the store.
         populate_local_folder_objects(project_dir, &link_targets, store_v2).await?;
-        let v2_targets = build_v2_targets(&packages, &link_targets)?;
+        let v2_targets = build_v2_targets(project_dir, &packages, &link_targets)?;
         let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
             project_dir,
             v2_targets,

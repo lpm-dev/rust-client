@@ -7,6 +7,7 @@ use lpm_common::{
     LpmError, LpmRoot, format_bytes, sanitize_for_terminal, with_exclusive_lock, with_shared_lock,
 };
 use lpm_store::PackageStore;
+use lpm_store::v2::LinkEntryFiles;
 use std::collections::HashSet;
 
 #[derive(Debug, clap::Subcommand)]
@@ -125,6 +126,8 @@ fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
     let v1_bytes = remove(&v1, v1_existed)?;
     let v2_bytes = remove(&v2, v2_existed)?;
     let v3_bytes = remove(&v3, v3_existed)?;
+    let owners = root.store_root().join("owners");
+    remove(&owners, maintenance::entry_exists(&owners)?)?;
 
     let bytes_before = v1_bytes + v2_bytes + v3_bytes;
 
@@ -188,6 +191,8 @@ struct StoreVerifyEntry {
     object_path: Option<String>,
     store_version: Option<lpm_store::StoreVersion>,
     tree_digest: Option<String>,
+    /// See [`lpm_store::v2::LinkMeta::unshared`].
+    unshared: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -213,6 +218,7 @@ impl StoreVerifyCounts {
 
 const MAX_STAGE_ONE_VERIFY_THREADS: usize = 8;
 const MAX_DEEP_SECURITY_VERIFY_THREADS: usize = 4;
+const MAX_COMPARE_FILES_THREADS: usize = 4;
 
 fn stage_one_verify_threads(job_count: usize) -> usize {
     lpm_common::resources::effective_cpu_count()
@@ -230,6 +236,13 @@ fn deep_security_verify_threads(job_count: usize) -> usize {
     };
     lpm_common::resources::effective_cpu_count()
         .min(mem_cap)
+        .min(job_count.max(1))
+}
+
+/// Comparing files runs beside the analysis, which has the other threads.
+fn compare_files_threads(job_count: usize) -> usize {
+    lpm_common::resources::effective_cpu_count()
+        .min(MAX_COMPARE_FILES_THREADS)
         .min(job_count.max(1))
 }
 
@@ -441,7 +454,8 @@ impl<'de> serde::Deserialize<'de> for PackageIdentityParseResult {
 /// hash.
 ///
 /// Deep mode also re-hashes every v3 CAS blob and validates its content-plus-
-/// mode key. Legacy v1/v2 extracted directories retain marker-consistency
+/// mode key, and compares the files v2 link entries were given with their
+/// store objects. v1 directories and v2 objects retain marker-consistency
 /// verification because they do not have file-level CAS identities.
 ///
 /// Fix mode (`--fix`): auto-repair stale `.lpm-security.json`
@@ -471,6 +485,8 @@ fn run_verify(
         lpm_root,
         lpm_store::StoreVersion::V3,
     )?);
+    let v2_store =
+        lpm_store::v2::Store::from_lpm_root_for_version(lpm_root, lpm_store::StoreVersion::V2);
     let v3_store =
         lpm_store::v2::Store::from_lpm_root_for_version(lpm_root, lpm_store::StoreVersion::V3);
     let cas_verification = v3_store.verify_file_cas(deep)?.unwrap_or_default();
@@ -501,6 +517,9 @@ fn run_verify(
     if packages.is_empty() && corrupted.is_empty() && verify_counts.is_empty() {
         if json_output {
             let mut result = build_verify_envelope(true, deep, 0, 0, 0, &[], 0, 0);
+            if deep {
+                result["linked_packages_compared"] = serde_json::json!(0);
+            }
             attach_cas_verification(&mut result, &cas_verification, deep);
             lockfile_verification.attach(&mut result, deep);
             println!("{}", serde_json::to_string_pretty(&result).unwrap());
@@ -512,6 +531,7 @@ fn run_verify(
     }
 
     let mut verified = 0u32;
+    let mut compared_links = 0u32;
     let mut security_mismatches = 0u32;
     let mut security_reanalyzed = 0u32;
     let mut security_fix_failures = 0u32;
@@ -540,6 +560,7 @@ fn run_verify(
             object_path,
             store_version,
             tree_digest,
+            unshared: _,
         } = entry;
         let safe_name = sanitize_for_terminal(name);
         let safe_version = sanitize_for_terminal(version);
@@ -849,8 +870,37 @@ fn run_verify(
         });
     }
 
+    // What became of each link's files, `None` where that isn't checked.
+    let compare_files = |outcome: &EntryStageOneOutcome| {
+        let entry = &packages[outcome.entry_index];
+        let is_checked = deep
+            && outcome.passed
+            && !entry.unshared
+            && entry.store_version == Some(lpm_store::StoreVersion::V2);
+        let source_sri = entry.inline_integrity.as_deref().filter(|_| is_checked)?;
+        let link_dir = entry
+            .dir
+            .ancestors()
+            .nth(entry.name.split('/').count() + 1)?;
+        v2_store
+            .link_entry_files(link_dir, &entry.name, source_sri)
+            .transpose()
+    };
+    let compare_all_files = || {
+        run_bounded_verify_pool(
+            compare_files_threads(stage_one_outcomes.len()),
+            "lpm-store-verify-files",
+            stage_one_outcomes.as_slice(),
+            |outcomes| {
+                use rayon::prelude::*;
+                outcomes.par_iter().map(compare_files).collect::<Vec<_>>()
+            },
+            |outcomes| outcomes.iter().map(compare_files).collect(),
+        )
+    };
     let mut security_outcomes_by_entry: std::collections::HashMap<usize, SecurityVerifyOutcome> =
         std::collections::HashMap::with_capacity(security_jobs.len());
+    let mut linked_files = Vec::new();
     if deep && !security_jobs.is_empty() {
         let run_security_job = |job: SecurityVerifyJob| -> (usize, SecurityVerifyOutcome) {
             // The cache describes the directory that holds it (the shared
@@ -888,8 +938,9 @@ fn run_verify(
             // A link's own files are only compared, never written into the
             // object's cache: a link edited to look clean must not make its
             // object look clean.
-            let link_path = &packages[job.entry_index].dir;
-            let link_differs = if job.security_cache_dir == *link_path {
+            let entry = &packages[job.entry_index];
+            let link_path = &entry.dir;
+            let link_differs = if entry.unshared || job.security_cache_dir == *link_path {
                 false
             } else {
                 match maintenance::open_verified_directory_chain(&store_root, link_path) {
@@ -956,25 +1007,36 @@ fn run_verify(
             )
         };
 
-        let results: Vec<_> = if security_jobs.len() >= 2 {
-            let threads = deep_security_verify_threads(security_jobs.len());
-            run_bounded_verify_pool(
-                threads,
-                "lpm-store-verify-deep",
-                security_jobs,
-                |jobs| {
-                    use rayon::prelude::*;
-                    jobs.into_par_iter().map(run_security_job).collect()
-                },
-                |jobs| jobs.into_iter().map(run_security_job).collect(),
-            )
-        } else {
-            security_jobs.into_iter().map(run_security_job).collect()
+        let analyze_all = || -> Vec<_> {
+            if security_jobs.len() >= 2 {
+                let threads = deep_security_verify_threads(security_jobs.len());
+                run_bounded_verify_pool(
+                    threads,
+                    "lpm-store-verify-deep",
+                    security_jobs,
+                    |jobs| {
+                        use rayon::prelude::*;
+                        jobs.into_par_iter().map(run_security_job).collect()
+                    },
+                    |jobs| jobs.into_iter().map(run_security_job).collect(),
+                )
+            } else {
+                security_jobs.into_iter().map(run_security_job).collect()
+            }
         };
-        security_outcomes_by_entry.extend(results);
+        std::thread::scope(|scope| {
+            let comparing = std::thread::Builder::new().spawn_scoped(scope, compare_all_files);
+            security_outcomes_by_entry.extend(analyze_all());
+            linked_files = match comparing.map(std::thread::ScopedJoinHandle::join) {
+                Ok(Ok(compared)) => compared,
+                Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                Err(_) => compare_all_files(),
+            };
+        });
     }
+    linked_files.resize_with(stage_one_outcomes.len(), || None);
 
-    for mut outcome in stage_one_outcomes {
+    for (mut outcome, linked_files) in stage_one_outcomes.into_iter().zip(linked_files) {
         if outcome.referenced_object_failed {
             referenced_objects_ok = false;
         }
@@ -984,6 +1046,26 @@ fn run_verify(
         corrupted.append(&mut outcome.corrupted);
         if !outcome.passed {
             continue;
+        }
+        let linked_files = match linked_files.transpose() {
+            Ok(files) => files,
+            Err(error) => {
+                corrupted.push(format!(
+                    "{}@{} — unreadable files: {}",
+                    outcome.safe_name,
+                    outcome.safe_version,
+                    sanitize_for_terminal(&error.to_string())
+                ));
+                continue;
+            }
+        };
+        compared_links += u32::from(linked_files.is_some());
+        let files_changed = linked_files == Some(LinkEntryFiles::Changed);
+        if files_changed {
+            corrupted.push(format!(
+                "{}@{} — installed files differ from the store object (run `lpm install --force` in a project that uses it)",
+                outcome.safe_name, outcome.safe_version
+            ));
         }
         if let Some(sec_outcome) = security_outcomes_by_entry.remove(&outcome.entry_index) {
             let entry = &packages[outcome.entry_index];
@@ -999,11 +1081,11 @@ fn run_verify(
                     cache,
                     link_differs,
                 } => {
-                    verified += 1;
+                    verified += u32::from(!files_changed);
                     if cache.is_some() || link_differs {
                         security_mismatches += 1;
                     }
-                    if link_differs && !json_output {
+                    if link_differs && !files_changed && !json_output {
                         install_ui::warn_untrusted(&format!(
                             "{safe_name}@{safe_version} — installed files differ from the store object (reinstall to repair)"
                         ));
@@ -1051,7 +1133,7 @@ fn run_verify(
                 }
             }
         } else {
-            verified += 1;
+            verified += u32::from(!files_changed);
         }
     }
 
@@ -1100,6 +1182,9 @@ fn run_verify(
             security_mismatches,
             security_reanalyzed,
         );
+        if deep {
+            result["linked_packages_compared"] = serde_json::json!(compared_links);
+        }
         attach_cas_verification(&mut result, &cas_verification, deep);
         lockfile_verification.attach(&mut result, deep);
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
@@ -1138,12 +1223,11 @@ fn run_verify(
             install_ui::done_untrusted(&format!("Store verified · {msg}"));
         }
         if deep {
-            // Make the scope explicit so users don't assume a clean
-            // exit attests to bytes-on-disk integrity.
+            // A clean exit doesn't attest to every byte on disk.
             eprintln!(
                 "  {}",
                 install_ui::dim(
-                    "Note: --deep re-hashes v3 CAS blobs; legacy v1/v2 extracted directories retain marker-consistency verification."
+                    "Note: --deep compares linked v2 files with their store objects and re-hashes v3 CAS blobs; v1 directories and v2 objects themselves are checked by their markers only."
                 )
             );
         }
@@ -1169,7 +1253,7 @@ fn run_verify(
         eprintln!(
             "    Fix: {} && {}",
             "lpm cache prune --apply".bold(),
-            "lpm install".bold()
+            "lpm install --force".bold()
         );
     }
 
@@ -1345,6 +1429,7 @@ fn list_v1_verify_entries(store: &PackageStore) -> Result<Vec<StoreVerifyEntry>,
             object_path: None,
             store_version: None,
             tree_digest: None,
+            unshared: false,
         });
     }
 
@@ -1420,6 +1505,7 @@ fn list_virtual_verify_entries(
                     object_path: Some(meta.object_path),
                     store_version: Some(store_version),
                     tree_digest: meta.tree_digest,
+                    unshared: meta.unshared,
                 });
             }
             Err(e) => {
@@ -1571,6 +1657,7 @@ mod tests {
             object_path: object_path.clone(),
             tree_digest: None,
             linked_directory: false,
+            unshared: false,
             deps: vec![],
             platform: std::sync::Arc::new(LinkMetaPlatform {
                 os: "darwin".to_string(),
@@ -2112,6 +2199,7 @@ mod tests {
             object_path: None,
             store_version: None,
             tree_digest: None,
+            unshared: false,
         }
     }
 

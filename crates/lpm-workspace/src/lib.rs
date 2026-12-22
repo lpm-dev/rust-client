@@ -36,10 +36,10 @@ pub use compat::{
 };
 pub use discovery::{
     DirectoryIdentity, EnvContractWorkspace, LpmHomeAtProjectState, OpenWorkspaceRoot,
-    PnpmWorkspacePatchSettings, PublishProjectionContext, PublishWorkspaceGeneration, Workspace,
-    WorkspaceLocation, WorkspaceMember, WorkspaceMemberMatcher,
-    capture_publish_workspace_generation_from_open_root, collect_all_dependencies,
-    directory_identity, discover_release_workspace_from_open_root,
+    PnpmReleaseAge, PnpmWorkspacePatchSettings, PublishProjectionContext,
+    PublishWorkspaceGeneration, Workspace, WorkspaceLocation, WorkspaceMember,
+    WorkspaceMemberMatcher, capture_publish_workspace_generation_from_open_root,
+    collect_all_dependencies, directory_identity, discover_release_workspace_from_open_root,
     discover_release_workspace_with_generation_from_open_root, discover_workspace,
     discover_workspace_for_env_contracts, discover_workspace_from_open_root, find_package_root,
     find_project_config_root, find_project_root, find_workspace_location,
@@ -49,10 +49,10 @@ pub use discovery::{
     merge_standalone_pnpm_workspace_package_extensions, pnpm_workspace_defines_catalogs,
     pnpm_workspace_has_packages, read_pnpm_workspace_denied_builds,
     read_pnpm_workspace_patch_settings, read_pnpm_workspace_public_hoist_patterns,
-    read_pnpm_workspace_resolution_mode, read_pnpm_workspace_verify_deps_before_run,
-    read_publish_projection_from_open_root, read_workspace_root_package, workspace_declares_member,
-    workspace_discovery_watch_dirs, workspace_manifest_paths_from_open_root,
-    yarnrc_defines_catalogs,
+    read_pnpm_workspace_release_age, read_pnpm_workspace_resolution_mode,
+    read_pnpm_workspace_verify_deps_before_run, read_publish_projection_from_open_root,
+    read_workspace_root_package, workspace_declares_member, workspace_discovery_watch_dirs,
+    workspace_manifest_paths_from_open_root, yarnrc_defines_catalogs,
 };
 pub use error::WorkspaceError;
 pub use package_extensions::{

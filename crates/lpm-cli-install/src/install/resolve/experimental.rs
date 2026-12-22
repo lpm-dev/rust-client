@@ -652,7 +652,7 @@ pub(in crate::install) async fn run(
                 && stored_integrities_known(&install_packages, &link_targets) =>
         {
             let v2_targets_start = Instant::now();
-            let v2_targets = build_v2_targets(&install_packages, &link_targets)?;
+            let v2_targets = build_v2_targets(project_dir, &install_packages, &link_targets)?;
             stage_timings.v2_targets_ms = v2_targets_start.elapsed().as_millis();
             let v2_prepare_start = Instant::now();
             let plan =
@@ -1232,7 +1232,7 @@ fn link_experimental_targets(
     require_locked_applied_patches: bool,
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
     if let Some(store_v2) = store_v2 {
-        let v2_targets = build_v2_targets(packages, link_targets)?;
+        let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
         let store_for_link = store_v2.clone().with_warm_link_index_bypassed(force);
         return link_v2_packages_with_patched_entries_sealed(
             project_dir,

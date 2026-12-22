@@ -39,6 +39,9 @@ pub(super) struct InstallSetupContext {
     pub(super) effective_min_age_secs: u64,
     pub(super) resolver_min_age_secs: u64,
     pub(super) release_age_policy: crate::release_age_config::ReleaseAgePolicy,
+    /// See [`crate::release_age_config::ReleaseAgeConfig`].
+    pub(super) release_age_checks_locked_versions: bool,
+    pub(super) release_age_setting: Option<&'static str>,
     pub(super) resolver_trust_policy: lpm_resolver::TrustPolicyMode,
     pub(super) trust_policy_exclude: Vec<lpm_resolver::TrustPolicyExclusion>,
     pub(super) trust_policy_ignore_after_secs: Option<u64>,
@@ -190,15 +193,19 @@ pub(super) fn prepare_install_setup_context(
         input.json_output,
     )?;
 
-    let release_age_config =
-        crate::release_age_config::ReleaseAgeResolver::resolve_config_with_context(
-            &global_config,
-            (input.policy_project_dir == input.project_dir).then_some(&pkg),
-            input.policy_project_dir,
-            input.min_release_age_override,
-            input.min_release_age_exclude,
-            input.json_output,
-        )?;
+    let resolve_release_age = if frozen_lockfile_active {
+        crate::release_age_config::ReleaseAgeResolver::resolve_config_for_locked_versions
+    } else {
+        crate::release_age_config::ReleaseAgeResolver::resolve_config_with_context
+    };
+    let release_age_config = resolve_release_age(
+        &global_config,
+        (input.policy_project_dir == input.project_dir).then_some(&pkg),
+        input.policy_project_dir,
+        input.min_release_age_override,
+        input.min_release_age_exclude,
+        input.json_output,
+    )?;
     let effective_min_age_secs = release_age_config.minimum_release_age_secs;
     if input.allow_new && effective_min_age_secs > 0 {
         crate::security_approval::approve_project_runtime_override(
@@ -216,6 +223,8 @@ pub(super) fn prepare_install_setup_context(
         effective_min_age_secs
     };
     let release_age_policy = release_age_config.minimum_release_age_policy;
+    let release_age_checks_locked_versions = release_age_config.checks_locked_versions;
+    let release_age_setting = release_age_config.package_manager_setting;
     let effective_posture = crate::security_approval::load_effective_authorized_posture()?;
     let trust_policy_config =
         crate::trust_policy_config::resolve_runtime_trust_policy_config_with_effective(
@@ -324,6 +333,8 @@ pub(super) fn prepare_install_setup_context(
         effective_min_age_secs,
         resolver_min_age_secs,
         release_age_policy,
+        release_age_checks_locked_versions,
+        release_age_setting,
         resolver_trust_policy,
         trust_policy_exclude,
         trust_policy_ignore_after_secs,

@@ -294,6 +294,8 @@ pub struct ResolverPolicy {
     before_cutoff_secs: Option<i64>,
     minimum_release_age_exclude: HashSet<ReleaseAgeExclusion>,
     minimum_release_age_packages: Option<HashSet<CanonicalKey>>,
+    /// Versions the release age doesn't hold back, however new they are.
+    release_age_kept_versions: Option<Arc<PreferredVersionSet>>,
     /// Packages whose release times the resolver loads although the release
     /// age doesn't apply to them, so a caller can judge their versions
     /// against another policy afterwards. Shared, since the resolver clones
@@ -322,6 +324,7 @@ impl Default for ResolverPolicy {
             before_cutoff_secs: None,
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: None,
+            release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy: TrustPolicyMode::Off,
@@ -364,8 +367,12 @@ impl ResolverPolicy {
         };
         let package_extensions_key = self.package_extensions_fingerprint().unwrap_or("");
         let preferred_versions_key = self.preferred_versions_fingerprint().unwrap_or("");
+        let kept_versions_key = self
+            .release_age_kept_versions
+            .as_deref()
+            .map_or("", PreferredVersionSet::fingerprint);
         format!(
-            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}",
+            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{kept_versions_key}",
             self.minimum_release_age_secs,
             self.cutoff_unix,
             self.before_cutoff_nanos,
@@ -497,6 +504,7 @@ impl ResolverPolicy {
             before_cutoff_secs: None,
             minimum_release_age_exclude: excludes.into_iter().collect(),
             minimum_release_age_packages: packages,
+            release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
@@ -600,6 +608,13 @@ impl ResolverPolicy {
             .and_then(crate::package_extensions::PackageExtensionSet::fingerprint)
     }
 
+    /// This policy with its release age holding none of `versions` back.
+    #[must_use]
+    pub fn with_release_age_kept_versions(mut self, versions: Arc<PreferredVersionSet>) -> Self {
+        self.release_age_kept_versions = (!versions.is_empty()).then_some(versions);
+        self
+    }
+
     #[must_use]
     pub fn with_preferred_versions(mut self, versions: Arc<PreferredVersionSet>) -> Self {
         self.preferred_versions = (!versions.is_empty()).then_some(versions);
@@ -638,6 +653,7 @@ impl ResolverPolicy {
             before_cutoff_secs: None,
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: None,
+            release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
@@ -667,6 +683,7 @@ impl ResolverPolicy {
             before_cutoff_secs: None,
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: Some(packages.into_iter().collect()),
+            release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
@@ -696,6 +713,7 @@ impl ResolverPolicy {
             before_cutoff_secs: None,
             minimum_release_age_exclude: excludes.into_iter().map(Into::into).collect(),
             minimum_release_age_packages: None,
+            release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
@@ -755,11 +773,13 @@ impl ResolverPolicy {
         match (before_worker_unix, self.cutoff_unix) {
             (Some(before), Some(release_age))
                 if self.minimum_release_age_packages.is_none()
-                    && self.minimum_release_age_exclude.is_empty() =>
+                    && self.minimum_release_age_exclude.is_empty()
+                    && self.release_age_kept_versions.is_none() =>
             {
                 Some(before.min(release_age))
             }
             (Some(before), _) => Some(before),
+            (None, Some(_)) if self.release_age_kept_versions.is_some() => None,
             (None, Some(release_age)) => Some(release_age),
             (None, None) => None,
         }
@@ -799,9 +819,20 @@ impl ResolverPolicy {
         package: &CanonicalKey,
         version: &NpmVersion,
     ) -> bool {
-        self.minimum_release_age_exclude
-            .iter()
-            .any(|exclude| exclude.matches(package, Some(version)))
+        self.release_age_keeps(package, version)
+            || self
+                .minimum_release_age_exclude
+                .iter()
+                .any(|exclude| exclude.matches(package, Some(version)))
+    }
+
+    /// Whether `version` was named to [`Self::with_release_age_kept_versions`].
+    #[inline]
+    pub fn release_age_keeps(&self, package: &CanonicalKey, version: &NpmVersion) -> bool {
+        self.release_age_kept_versions
+            .as_deref()
+            .and_then(|kept| kept.get(package))
+            .is_some_and(|versions| versions.contains(version))
     }
 
     #[inline]
@@ -830,7 +861,11 @@ impl ResolverPolicy {
         let version_excluded = self.minimum_release_age_exclude.iter().any(|exclusion| {
             matches!(exclusion, ReleaseAgeExclusion::Version { package: excluded, .. } if excluded == package)
         });
-        if version_excluded {
+        let is_kept = self
+            .release_age_kept_versions
+            .as_deref()
+            .is_some_and(|kept| kept.get(package).is_some());
+        if version_excluded || is_kept {
             return None;
         }
         let since_cutoff = OffsetDateTime::now_utc()

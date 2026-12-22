@@ -1849,6 +1849,7 @@ mod tests {
                     .into_owned(),
                 tree_digest: None,
                 linked_directory: false,
+                unshared: false,
                 deps: vec![],
                 platform: std::sync::Arc::new(LinkMetaPlatform {
                     os: "darwin".into(),
@@ -1955,6 +1956,7 @@ mod tests {
                     .into_owned(),
                 tree_digest: None,
                 linked_directory: false,
+                unshared: false,
                 deps: vec![],
                 platform: std::sync::Arc::new(LinkMetaPlatform {
                     os: "darwin".into(),
@@ -2060,6 +2062,7 @@ mod tests {
                 .into_owned(),
             tree_digest: None,
             linked_directory: false,
+            unshared: false,
             deps: vec![],
             platform: std::sync::Arc::new(LinkMetaPlatform {
                 os: "darwin".into(),
@@ -2154,6 +2157,7 @@ mod tests {
                 .into_owned(),
             tree_digest: None,
             linked_directory: false,
+            unshared: false,
             deps: vec![],
             platform: std::sync::Arc::new(LinkMetaPlatform {
                 os: "darwin".into(),
@@ -2201,6 +2205,7 @@ mod tests {
                 .into_owned(),
             tree_digest: None,
             linked_directory: false,
+            unshared: false,
             deps: vec![LinkMetaDep {
                 local: "tslib".into(),
                 target_graph_key: tslib_full,
@@ -2296,6 +2301,7 @@ mod tests {
                 .into_owned(),
             tree_digest: None,
             linked_directory: false,
+            unshared: false,
             deps: vec![],
             platform: std::sync::Arc::new(LinkMetaPlatform {
                 os: "darwin".into(),
@@ -2577,6 +2583,7 @@ mod tests {
                 .into_owned(),
             tree_digest: None,
             linked_directory: false,
+            unshared: false,
             deps: deps
                 .iter()
                 .map(|(dep, dep_digest)| LinkMetaDep {

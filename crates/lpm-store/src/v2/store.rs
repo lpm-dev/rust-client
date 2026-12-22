@@ -984,6 +984,15 @@ struct CloneTrust {
     guard: bool,
 }
 
+/// What became of the package files a link entry was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEntryFiles {
+    /// They are all there as they were, perhaps among others.
+    Kept,
+    /// One of them was changed or removed.
+    Changed,
+}
+
 impl Store {
     /// Starts copying each object this store publishes, in the background, so
     /// link entries populated later in the install take a ready copy by
@@ -1310,6 +1319,8 @@ impl Store {
         })
     }
 
+    /// Checks each reused link entry against its files instead of the warm
+    /// index, and replaces an unshared one that its project's tools changed.
     pub fn with_warm_link_index_bypassed(mut self, bypass: bool) -> Self {
         self.bypass_warm_index = bypass;
         self
@@ -3731,6 +3742,7 @@ impl Store {
             .map(|cas| cas.source_tree_digest(&object_dir, &source_sri))
             .transpose()?;
         let require_layout_snapshot = post_stage.is_some();
+        let keeps_tool_output = graph_key.is_unshared() && !self.bypass_warm_index;
 
         if force_restage {
             self.invalidate_warm_link_entry(&graph_key);
@@ -3757,6 +3769,7 @@ impl Store {
                 policy,
                 lock_held,
                 self.clone_trust(),
+                keeps_tool_output,
                 require_layout_snapshot,
             );
             match check_result {
@@ -3845,6 +3858,7 @@ impl Store {
                                 policy,
                                 true,
                                 self.clone_trust(),
+                                keeps_tool_output,
                                 require_layout_snapshot,
                             )?
                         {
@@ -3894,6 +3908,7 @@ impl Store {
                             policy,
                             true,
                             self.clone_trust(),
+                            keeps_tool_output,
                             require_layout_snapshot,
                         )?
                     {
@@ -3941,6 +3956,7 @@ impl Store {
                     policy,
                     true,
                     self.clone_trust(),
+                    keeps_tool_output,
                     require_layout_snapshot,
                 )? {
                     let sidecar_mtime = hit.sidecar_mtime;
@@ -4157,6 +4173,7 @@ impl Store {
                         policy,
                         true,
                         self.clone_trust(),
+                        keeps_tool_output,
                         require_layout_snapshot,
                     )?
                 {
@@ -4423,6 +4440,72 @@ impl Store {
     /// Return the current content digest for a populated link entry.
     pub fn link_entry_content_integrity(&self, key: &GraphKey) -> Result<String, LpmError> {
         self.link_entry_content_integrity_with_policy(key, self.object_integrity_policy)
+    }
+
+    /// What became of the package files a link entry was given: its object's,
+    /// or the ones `lpm patch` left. `None` for an entry whose files are meant
+    /// to change: one an install script built in, and a local folder's.
+    pub fn link_entry_files(
+        &self,
+        link_dir: &Path,
+        name: &str,
+        source_sri: &str,
+    ) -> Result<Option<LinkEntryFiles>, LpmError> {
+        let kept_or_changed = |kept| {
+            if kept {
+                LinkEntryFiles::Kept
+            } else {
+                LinkEntryFiles::Changed
+            }
+        };
+        let package_dir = link_dir.join(LINK_NODE_MODULES).join(name);
+        let object_dir = self.paths.object_dir(source_sri)?;
+        let built = package_dir.join(LINK_BUILD_MARKER);
+        if built.symlink_metadata().is_ok() || has_local_source_sentinel(&object_dir) {
+            return Ok(None);
+        }
+        let snapshot = read_tree_snapshot(link_dir);
+        if let Some(snapshot) = &snapshot {
+            // Any change to a file or folder shows in their metadata, which
+            // costs far less to read than what they hold.
+            let unchanged = match snapshot.metadata_basis {
+                MetadataBasis::Strict => {
+                    compute_tree_metadata_integrity(&package_dir)? == snapshot.metadata_integrity
+                }
+                MetadataBasis::ClonePreserved => clone_preserved_link_reuse(
+                    link_dir,
+                    &package_dir,
+                    snapshot,
+                    false,
+                    false,
+                    self.clone_trust(),
+                    read_shallow_package_guard_with_pkg_json_meta(&package_dir, None),
+                    None,
+                )?
+                .is_some(),
+            };
+            // The snapshot of another object says nothing about these files.
+            let is_of_object = || {
+                snapshot.content_integrity == source_object_integrity(source_sri)
+                    || read_object_integrity(&object_dir)
+                        .is_ok_and(|integrity| integrity == snapshot.content_integrity)
+            };
+            if unchanged && (snapshot.layout_content_integrity.is_some() || is_of_object()) {
+                return Ok(Some(LinkEntryFiles::Kept));
+            }
+            if let Some(patched) = &snapshot.layout_content_integrity {
+                let actual = compute_object_tree_integrities_for_schema(
+                    &package_dir,
+                    snapshot.content_schema(),
+                )?;
+                return Ok(Some(kept_or_changed(actual.content == *patched)));
+            }
+        }
+        Ok(Some(kept_or_changed(holds_files_of(
+            &package_dir,
+            &object_dir,
+            true,
+        )?)))
     }
 
     /// Return a metadata digest for a cached compatibility-island entry.
@@ -6082,7 +6165,7 @@ fn apply_deferred_link_snapshot_heal(
     if sidecar.graph_key_digest_hex != key.digest_hex()
         || sidecar.source_sri != source_sri
         || sidecar.tree_digest.as_deref() != tree_digest
-        || !dependency_links_match(dir, key, deps, &sidecar.deps)?
+        || !dependency_links_match(dir, key, deps, &sidecar.deps, key.is_unshared())?
     {
         return Ok(None);
     }
@@ -6218,6 +6301,7 @@ fn link_entry_is_reusable(
     policy: ObjectIntegrityPolicy,
     allow_snapshot_writes: bool,
     clone_trust: CloneTrust,
+    keeps_tool_output: bool,
     require_layout_snapshot: bool,
 ) -> Result<Option<LinkEntryReuseHit>, LpmError> {
     harden_tier_of(dir, "links")?;
@@ -6241,9 +6325,17 @@ fn link_entry_is_reusable(
     if sidecar.graph_key_digest_hex != key.digest_hex()
         || sidecar.source_sri != source_sri
         || sidecar.tree_digest.as_deref() != tree_digest
-        || !dependency_links_match(dir, key, deps, &sidecar.deps)?
+        || !dependency_links_match(dir, key, deps, &sidecar.deps, keeps_tool_output)?
     {
         return Ok(None);
+    }
+    // The tools that write into the entry change what it holds, so its files
+    // say nothing about its state. The tree policy compares them anyway.
+    if keeps_tool_output && policy == ObjectIntegrityPolicy::Source && !require_layout_snapshot {
+        return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
+            sidecar_mtime,
+            false,
+        )));
     }
     let expected = match verified_object_digest {
         Some(digest) => Cow::Borrowed(digest.as_str()),
@@ -6626,6 +6718,7 @@ fn dependency_links_match(
     key: &GraphKey,
     deps: &[DepLink],
     recorded: &[LinkMetaDep],
+    allow_others: bool,
 ) -> Result<bool, LpmError> {
     if deps.len() != recorded.len() {
         return Ok(false);
@@ -6698,7 +6791,7 @@ fn dependency_links_match(
         ExpectedWrapperSlots::Set(set)
     };
     if !is_real_link_directory(dir)?
-        || !wrapper_slots_match(&node_modules, key.name(), &expected_slots)?
+        || !wrapper_slots_match(&node_modules, key.name(), &expected_slots, allow_others)?
     {
         return Ok(false);
     }
@@ -6802,9 +6895,17 @@ fn wrapper_slots_match(
     node_modules: &Path,
     own_name: &str,
     expected: &ExpectedWrapperSlots<'_>,
+    allow_others: bool,
 ) -> Result<bool, LpmError> {
     if !is_real_link_directory(node_modules)? {
         return Ok(false);
+    }
+    if allow_others {
+        let own_scope_is_real = match own_name.split_once('/') {
+            Some((scope, _)) => is_real_link_directory(&node_modules.join(scope))?,
+            None => true,
+        };
+        return Ok(own_scope_is_real && is_real_link_directory(&node_modules.join(own_name))?);
     }
     let mut found = 0;
     let mut scoped_local = String::new();
@@ -6882,6 +6983,58 @@ pub(super) fn link_entry_package_dir(dir: &Path, key: &GraphKey) -> PathBuf {
     path.push(LINK_NODE_MODULES);
     path.push(key.name());
     path
+}
+
+/// Whether `dir` holds every file, folder and link of an object's `folder`
+/// with the same contents, among any others.
+fn holds_files_of(dir: &Path, folder: &Path, is_object_root: bool) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if is_object_root
+            && crate::v2::tree_hash::is_object_metadata_sidecar_file_name(&entry.file_name())
+        {
+            continue;
+        }
+        let (original, held) = (entry.path(), dir.join(entry.file_name()));
+        let expected = std::fs::symlink_metadata(&original)?;
+        let actual = match std::fs::symlink_metadata(&held) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let same = if expected.is_dir() {
+            actual.is_dir() && holds_files_of(&held, &original, false)?
+        } else if expected.is_file() {
+            actual.is_file() && actual.len() == expected.len() && same_contents(&held, &original)?
+        } else {
+            actual.file_type() == expected.file_type()
+                && std::fs::read_link(&held)? == std::fs::read_link(&original)?
+        };
+        if !same {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn same_contents(one: &Path, other: &Path) -> std::io::Result<bool> {
+    use std::io::BufRead as _;
+    let open = |path| {
+        std::fs::File::open(path).map(|file| std::io::BufReader::with_capacity(64 * 1024, file))
+    };
+    let (mut one, mut other) = (open(one)?, open(other)?);
+    loop {
+        let (left, right) = (one.fill_buf()?, other.fill_buf()?);
+        let length = left.len().min(right.len());
+        if length == 0 {
+            return Ok(left.len() == right.len());
+        }
+        if left[..length] != right[..length] {
+            return Ok(false);
+        }
+        one.consume(length);
+        other.consume(length);
+    }
 }
 
 fn link_tree_matches_object_tree(

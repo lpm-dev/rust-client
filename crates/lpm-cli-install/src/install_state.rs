@@ -1835,6 +1835,9 @@ fn check_recorded_install_state(
         || !store_keys_current(cached_hash_file)
         || !install_script_rules_current(cached_hash_file)
         || !workspace_links_current(cached_hash_file, project_dir)
+        || !unshared_packages_current(cached_hash_file, project_dir, pkg_content, || {
+            project_dir.join(lpm_lockfile::LOCKFILE_NAME).exists()
+        })
     {
         return InstallState {
             up_to_date: false,
@@ -1922,6 +1925,23 @@ fn workspace_links_current(install_hash: &str, project_dir: &Path) -> bool {
             crate::workspace_discovery_cache::find_workspace_root(project_dir),
             Ok(None)
         )
+}
+
+/// Whether the install recorded in `install_hash` gave the project the
+/// package copies its manifests and patches ask for now (see
+/// [`crate::unshared_packages`]). A copied project's record describes the
+/// original's copies, and one an earlier release wrote describes none, so
+/// either project is linked again.
+fn unshared_packages_current(
+    install_hash: &str,
+    project_dir: &Path,
+    manifest: &str,
+    has_own_lockfile: impl FnOnce() -> bool,
+) -> bool {
+    let recorded = install_hash
+        .lines()
+        .find_map(|line| line.strip_prefix("u:"));
+    crate::unshared_packages::record_is_current(recorded, project_dir, manifest, has_own_lockfile)
 }
 
 fn project_uses_other_virtual_store(project_dir: &Path, selected: lpm_store::StoreVersion) -> bool {
@@ -2684,6 +2704,9 @@ fn try_mtime_fast_path_with_options(
         || !store_keys_current(content)
         || !install_script_rules_current(content)
         || !workspace_links_current(content, project_dir)
+        || !unshared_packages_current(content, project_dir, pkg_content, || {
+            lock_path.parent() == Some(project_dir)
+        })
     {
         return None;
     }
@@ -2965,13 +2988,13 @@ pub fn write_install_hash_with_integrity_and_platform(
 
 pub fn release_age_freshness_key(
     min_age_secs: u64,
-    policy: crate::release_age_config::ReleaseAgePolicy,
+    checks_locked_versions: bool,
     excludes: &[String],
     allow_new: bool,
     resolution_mode: lpm_resolver::ResolutionMode,
     before_cutoff_nanos: Option<i128>,
 ) -> Option<String> {
-    let strict_part = if !policy.is_strict() || min_age_secs == 0 || allow_new {
+    let strict_part = if !checks_locked_versions || min_age_secs == 0 || allow_new {
         None
     } else {
         let mut normalized: Vec<&str> = excludes.iter().map(String::as_str).collect();
@@ -3267,6 +3290,17 @@ fn write_install_hash_with_metadata(
     let mut content = format!(
         "{hash}\n{mtime_line}\nl:{linker_str}\ni:{integrity_policy_str}\np:{platform_str}\na:{security_analysis_str}\ne:{dependency_engine_key}\nn:{node_runtime_fingerprint}\ns:{bin_shim_format}\nk:{store_key_schema}\nr:{install_script_rules}\nw:{WORKSPACE_LINK_LAYOUT}\n"
     );
+    let manifest = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .unwrap_or_default();
+    content.push_str("u:");
+    content.push_str(&crate::unshared_packages::install_record(
+        project_dir,
+        &manifest,
+    ));
+    content.push('\n');
     if let Some(stamps_line) = verified_stamps_line {
         content.push_str(&stamps_line);
     }
@@ -3320,11 +3354,7 @@ fn write_install_hash_with_metadata(
     // negatives are impossible for the file: / link: case: every
     // such spec is `"<key>": "file:..."` / `"<key>": "link:..."`.
     let sentinel = hash_dir.join("has-local-sources");
-    let needs_slow_path = lpm_common::read_text_file_capped(
-        &project_dir.join("package.json"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    )
-    .is_ok_and(|s| package_json_needs_slow_freshness(&s))
+    let needs_slow_path = package_json_needs_slow_freshness(&manifest)
         || has_ancestor_workspace_yaml_or_yarnrc(project_dir)
         || !crate::commands::install::member_copy_folders(project_dir).is_empty();
     if needs_slow_path {
@@ -3823,7 +3853,7 @@ mod tests {
     /// to trust it, as one from the slow path's point of view.
     fn current_hash_file(hash: &str) -> String {
         format!(
-            "{hash}\ns:{}\nk:{}\nr:{}\nw:{WORKSPACE_LINK_LAYOUT}\n",
+            "{hash}\ns:{}\nk:{}\nr:{}\nw:{WORKSPACE_LINK_LAYOUT}\nu:project:none\n",
             lpm_linker::BIN_SHIM_FORMAT,
             lpm_store::v2::GraphKey::SCHEMA_VERSION,
             lpm_security::INSTALL_SCRIPT_RULES
@@ -4611,6 +4641,45 @@ mod tests {
     }
 
     #[test]
+    fn a_project_whose_package_copies_changed_is_not_up_to_date() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        let _home = scoped_home_for(p);
+        let manifest = r#"{"dependencies":{"@prisma/client":"^6.0.0"},"devDependencies":{"patch-package":"8"}}"#;
+        fs::write(p.join("package.json"), manifest).unwrap();
+        let lock = write_test_lockfile(p);
+        fs::create_dir_all(p.join("node_modules")).unwrap();
+        let record = || {
+            let hash = compute_install_hash(manifest, &lock);
+            write_install_hash(p, &hash, lpm_linker::LinkerMode::Isolated).unwrap();
+        };
+        record();
+        assert!(check_install_state(p).up_to_date);
+
+        fs::create_dir(p.join("patches")).unwrap();
+        fs::write(p.join("patches/a+1.0.0.patch"), "one").unwrap();
+        assert!(!check_install_state(p).up_to_date, "a patch was added");
+        record();
+        assert!(check_install_state(p).up_to_date);
+        fs::write(p.join("patches/a+1.0.0.patch"), "two").unwrap();
+        assert!(!check_install_state(p).up_to_date, "a patch changed");
+
+        record();
+        let hash_file = p.join(".lpm/install-hash");
+        let earlier: String = fs::read_to_string(&hash_file)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("u:"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&hash_file, earlier).unwrap();
+        assert!(
+            !check_install_state(p).up_to_date,
+            "a release that shared the packages linked the project"
+        );
+    }
+
+    #[test]
     fn installed_project_is_up_to_date_without_a_binary_lockfile() {
         let dir = setup_up_to_date_project_v2();
         let _home = scoped_home_for(dir.path());
@@ -4770,6 +4839,7 @@ mod tests {
             lines.next(),
             Some(format!("w:{WORKSPACE_LINK_LAYOUT}").as_str())
         );
+        assert_eq!(lines.next(), Some("u:project:none"));
         assert_eq!(
             lines.next(),
             Some(format!("v:{}", lpm_store::StoreVersion::from_env()).as_str()),

@@ -111,6 +111,7 @@ fn target(name: &str, version: &str, sri: &str, is_direct: bool) -> V2Target {
         dependency_targets: HashMap::new(),
         peer_targets: HashMap::new(),
         source_sri: sri.into(),
+        project_scope: None,
         verified_object_integrity: None,
         fresh_object: None,
     }
