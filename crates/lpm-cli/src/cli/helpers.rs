@@ -1,5 +1,5 @@
-use crate::install_state::is_lpx_program;
 use crate::{commands, output, update_check};
+use lpm_common::is_lpx_program;
 
 use super::args::{Commands, InstallOmitCli};
 

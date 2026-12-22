@@ -3383,16 +3383,8 @@ pub fn argv_qualifies_for_fast_lane() -> Option<FastLaneMode> {
     fast_lane_mode_from_argv(&std::env::args_os().collect::<Vec<_>>())
 }
 
-/// Whether `program`, the name a process was started under, asks for `lpx`,
-/// which runs a package instead of an LPM command.
-pub fn is_lpx_program(program: Option<&std::ffi::OsStr>) -> bool {
-    program
-        .and_then(|value| std::path::Path::new(value).file_stem())
-        .is_some_and(|stem| stem == std::ffi::OsStr::new("lpx"))
-}
-
 fn fast_lane_mode_from_argv(argv: &[std::ffi::OsString]) -> Option<FastLaneMode> {
-    if is_lpx_program(argv.first().map(AsRef::as_ref)) {
+    if lpm_common::is_lpx_program(argv.first().map(AsRef::as_ref)) {
         return None;
     }
     let args: Vec<&str> = argv

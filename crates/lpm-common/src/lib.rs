@@ -43,6 +43,7 @@ pub mod policy_types;
 #[cfg(windows)]
 pub mod process_job;
 pub mod process_output;
+mod program_name;
 pub mod project_git;
 pub mod project_glob;
 pub mod project_secret;
@@ -166,6 +167,7 @@ pub use policy_types::{
     DEFAULT_MIN_RELEASE_AGE_SECS, ENV_V2_OBJECT_INTEGRITY, NpmFirewallPolicyAction,
     NpmFirewallPolicyProfile, ObjectIntegrityPolicy, TrustPolicyMode,
 };
+pub use program_name::is_lpx_program;
 pub use project_glob::{rooted_project_glob, validate_project_glob};
 pub use project_state::{
     PROJECT_STATE_DIR, ensure_project_state_dir, ensure_project_state_dir_in,
