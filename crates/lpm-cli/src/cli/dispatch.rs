@@ -4481,6 +4481,12 @@ async fn async_main(
         crate::oidc::report_read_exchange_failure(&reason, cli.json);
     }
     commands::remote_cache::finish_background_work(cli.json).await;
+    // A command may exit before its last cache writes start, and the next one
+    // then asks the registry again. Tests that count those requests can't have that.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("LPM_INTERNAL_TEST_FINISH_CACHE_WRITES").is_some() {
+        client.flush_pending_cache_writes().await;
+    }
 
     super::install_timeline::finish(if result.is_ok() { "success" } else { "error" });
 

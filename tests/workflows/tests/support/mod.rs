@@ -1141,6 +1141,9 @@ fn apply_lpm_env<S: LpmEnvSink>(cmd: &mut S, project: &TempProject) {
     // Disable update check (would make network calls)
     cmd.set_env("LPM_NO_UPDATE_CHECK", OsStr::new("1"));
 
+    // Let the next command rely on everything this one cached.
+    cmd.set_env("LPM_INTERNAL_TEST_FINISH_CACHE_WRITES", OsStr::new("1"));
+
     // Verify against the Sigstore trust root built into the binary and never
     // fetch Sigstore's current one. Tests of that fetch set their own value.
     cmd.set_env("LPM_SIGSTORE_TUF_URL_OVERRIDE", OsStr::new("off"));
