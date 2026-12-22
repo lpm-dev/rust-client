@@ -1142,3 +1142,249 @@ fn dual_stack_node_script_publishes_localhost_preview_url_and_reports_listening(
     );
     assert_eq!(session["preview"]["listening"], true);
 }
+
+#[test]
+fn sessions_list_worktree_isolates_linked_git_worktrees() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let main_repo = project.path().join("repo");
+    write_dev_project(&main_repo, "storefront", "{}");
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "LPM Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lpm.dev")
+            .env("GIT_COMMITTER_NAME", "LPM Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lpm.dev")
+            .output()
+            .expect("git must run");
+        assert!(
+            status.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&status.stderr)
+        );
+    };
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["add", "."]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+
+    let wt_dir = project.path().join("repo-wt-agent");
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "agent-task",
+            wt_dir.to_str().unwrap(),
+        ],
+    );
+
+    let main_port = free_port();
+    let wt_port = free_port();
+    let _main_dev = start_dev(&project, &main_repo, main_port);
+    let _wt_dev = start_dev(&project, &wt_dir, wt_port);
+
+    let all = wait_for_ready_sessions(&project, 2);
+    assert_eq!(all["count"], 2);
+
+    let list_wt = |dir: &Path| -> serde_json::Value {
+        let output = lpm(&project)
+            .current_dir(dir)
+            .args(["sessions", "list", "--worktree", "--json"])
+            .output()
+            .expect("failed to run lpm sessions list --worktree --json");
+        assert!(
+            output.status.success(),
+            "sessions list --worktree failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("valid JSON")
+    };
+
+    let main_only = list_wt(&main_repo);
+    assert_eq!(main_only["count"], 1);
+    assert_eq!(
+        main_only["sessions"][0]["project"]["path"],
+        std::fs::canonicalize(&main_repo)
+            .unwrap()
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        main_only["worktree_root"],
+        std::fs::canonicalize(&main_repo)
+            .unwrap()
+            .display()
+            .to_string()
+    );
+
+    let wt_only = list_wt(&wt_dir);
+    assert_eq!(wt_only["count"], 1);
+    assert_eq!(
+        wt_only["sessions"][0]["project"]["path"],
+        std::fs::canonicalize(&wt_dir)
+            .unwrap()
+            .display()
+            .to_string()
+    );
+    assert_eq!(wt_only["sessions"][0]["project"]["worktree"], true);
+}
+
+#[test]
+fn sessions_wait_returns_ready_session_in_worktree_json() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("shop");
+    write_dev_project(&checkout, "storefront", "{}");
+    let port = free_port();
+    let _dev = start_dev(&project, &checkout, port);
+
+    let output = lpm(&project)
+        .current_dir(&checkout)
+        .args([
+            "sessions",
+            "wait",
+            "--worktree",
+            "--timeout",
+            "20",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm sessions wait");
+    assert!(
+        output.status.success(),
+        "lpm sessions wait failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut waited: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(waited["success"], true);
+    assert_eq!(waited["command"], "sessions wait");
+    assert_eq!(waited["session"]["state"], "ready");
+    assert!(waited["waited_ms"].as_u64().is_some());
+
+    waited["waited_ms"] = serde_json::json!("[MS]");
+    waited["worktree_root"] = serde_json::json!("[PATH]");
+    waited["session"]["id"] = serde_json::json!("[ID]");
+    waited["session"]["short_id"] = serde_json::json!("[SHORT_ID]");
+    waited["session"]["project"]["path"] = serde_json::json!("[PATH]");
+    waited["session"]["started_at_ms"] = serde_json::json!("[TIME]");
+    waited["session"]["ready_at_ms"] = serde_json::json!("[TIME]");
+    waited["session"]["preview"]["url"] = serde_json::json!("[URL]");
+    insta::assert_json_snapshot!("sessions_wait_json_ready", waited);
+}
+
+#[test]
+fn sessions_wait_times_out_with_structured_error_and_agent_remediation() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("idle-app");
+    write_dev_project(&checkout, "idle-app", "{}");
+
+    let output = lpm(&project)
+        .current_dir(&checkout)
+        .args(["sessions", "wait", "--worktree", "--timeout", "0", "--json"])
+        .output()
+        .expect("failed to run lpm sessions wait");
+    assert!(
+        !output.status.success(),
+        "expected timeout failure when no dev session is running"
+    );
+
+    let mut err_json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON error envelope");
+    assert_eq!(err_json["success"], false);
+    assert_eq!(err_json["error_code"], "sessions_wait_timeout");
+    assert_eq!(err_json["remediation"]["actor"], "agent");
+    assert_eq!(err_json["remediation"]["command"], "lpm dev");
+
+    let canonical_checkout = std::fs::canonicalize(&checkout)
+        .unwrap()
+        .display()
+        .to_string();
+    if let Some(msg) = err_json["error"].as_str() {
+        err_json["error"] = serde_json::json!(msg.replace(&canonical_checkout, "[PATH]"));
+    }
+    insta::assert_json_snapshot!("sessions_wait_json_timeout", err_json);
+}
+
+#[test]
+fn sessions_wait_service_matches_non_primary_service_in_multi_service_dev() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("fullstack");
+    let web_port = free_port();
+    let api_port = free_port();
+    let lpm_json = format!(
+        r#"{{
+  "services": {{
+    "web": {{
+      "command": "node server.js",
+      "port": {web_port},
+      "primary": true
+    }},
+    "api": {{
+      "command": "node server.js",
+      "port": {api_port}
+    }}
+  }}
+}}"#
+    );
+    write_dev_project(&checkout, "fullstack", &lpm_json);
+
+    let mut command = lpm_spawnable(&project);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let child = command
+        .current_dir(&checkout)
+        .args(["dev", "--no-open", "--no-install"])
+        .env_remove("LPM_REMOTE_CACHE")
+        .spawn()
+        .expect("failed to start multi-service lpm dev");
+    let _dev = DevServer {
+        child: Some(child),
+        sessions_dir: project.home().join(".lpm").join("dev-sessions"),
+    };
+
+    let output = lpm(&project)
+        .current_dir(&checkout)
+        .args([
+            "sessions",
+            "wait",
+            "--worktree",
+            "--service",
+            "api",
+            "--timeout",
+            "20",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm sessions wait --service api");
+    assert!(
+        output.status.success(),
+        "lpm sessions wait --service api failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let waited: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(waited["success"], true);
+    assert_eq!(waited["service"], "api");
+    let services = waited["session"]["services"]
+        .as_array()
+        .expect("multi-service session should include services array");
+    assert_eq!(services.len(), 2);
+    assert_eq!(services[0]["name"], "api");
+    assert_eq!(services[0]["port"], api_port);
+    assert_eq!(services[0]["ready"], true);
+    assert_eq!(services[0]["primary"], false);
+    assert_eq!(services[1]["name"], "web");
+    assert_eq!(services[1]["port"], web_port);
+    assert_eq!(services[1]["ready"], true);
+    assert_eq!(services[1]["primary"], true);
+}

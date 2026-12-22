@@ -251,7 +251,7 @@ fn sessions_parses_its_actions_and_the_global_json_flag() {
         let cli = Cli::try_parse_from(["lpm", "sessions", action]).unwrap();
         let parsed = match cli.command {
             Some(Commands::Sessions(network::SessionsArgs {
-                action: Some(network::SessionsAction::List),
+                action: Some(network::SessionsAction::List { worktree: false }),
             })) => "list",
             Some(Commands::Sessions(network::SessionsArgs {
                 action: Some(network::SessionsAction::Quit),
@@ -260,6 +260,46 @@ fn sessions_parses_its_actions_and_the_global_json_flag() {
         };
         assert_eq!(parsed, expected);
     }
+
+    let list_wt = Cli::try_parse_from(["lpm", "sessions", "list", "--worktree"]).unwrap();
+    assert!(matches!(
+        list_wt.command,
+        Some(Commands::Sessions(network::SessionsArgs {
+            action: Some(network::SessionsAction::List { worktree: true }),
+        }))
+    ));
+
+    let wait = Cli::try_parse_from([
+        "lpm",
+        "sessions",
+        "wait",
+        "--worktree",
+        "--service",
+        "api",
+        "--session",
+        "a1b2c3d4",
+        "--timeout",
+        "12",
+        "--json",
+    ])
+    .unwrap();
+    assert!(wait.json);
+    let Some(Commands::Sessions(network::SessionsArgs {
+        action:
+            Some(network::SessionsAction::Wait {
+                worktree,
+                service,
+                session,
+                timeout,
+            }),
+    })) = wait.command
+    else {
+        panic!("`lpm sessions wait` should select the wait action");
+    };
+    assert!(worktree);
+    assert_eq!(service.as_deref(), Some("api"));
+    assert_eq!(session.as_deref(), Some("a1b2c3d4"));
+    assert_eq!(timeout, 12);
 }
 
 #[test]

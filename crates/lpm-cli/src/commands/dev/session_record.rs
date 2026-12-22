@@ -2,9 +2,9 @@
 
 use lpm_common::{LocalScheme, LocalTarget, LpmError, LpmRoot};
 use lpm_runner::dev_session::{
-    DevLaunchDetails, DevLaunchIdentity, DevSessionEndpoint, DevSessionLaunch, DevSessionLease,
-    NetworkExposure, PreparedDevSession, PreviewUrl, ReadinessEvidence, TunnelAccess,
-    TunnelExposure,
+    DevLaunchDetails, DevLaunchIdentity, DevServiceEndpoint, DevSessionEndpoint, DevSessionLaunch,
+    DevSessionLease, NetworkExposure, PreparedDevSession, PreviewUrl, ReadinessEvidence,
+    TunnelAccess, TunnelExposure,
 };
 use lpm_runner::script::{DevEnvironmentLoadedCallback, DevEnvironmentSummary};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,6 +30,7 @@ pub(super) struct PublishedEndpoint {
     pub proxy_hosts: Vec<String>,
     pub network: Option<NetworkExposure>,
     pub tunnel: Option<TunnelExposure>,
+    pub services: Vec<DevServiceEndpoint>,
 }
 
 impl LaunchRecorder {
@@ -97,6 +98,7 @@ impl LaunchRecorder {
                 )
             }),
             script: None,
+            services: endpoint.services,
         })
     }
 }
@@ -159,6 +161,25 @@ impl LaunchRecorder {
         let next = self.identity.with_tunnel(current, tunnel.cloned());
         if let Err(error) = lease.republish(next) {
             tracing::warn!(%error, "could not publish the confirmed tunnel to lpm sessions");
+        }
+    }
+
+    /// Republishes `lease` with an updated service endpoint list when a
+    /// non-primary service restarts or binds a new port.
+    pub(super) fn publish_services(
+        &self,
+        lease: &mut DevSessionLease,
+        services: Vec<DevServiceEndpoint>,
+    ) {
+        let Some(current) = lease.launch() else {
+            return;
+        };
+        if current.services == services {
+            return;
+        }
+        let next = self.identity.with_services(current, services);
+        if let Err(error) = lease.republish(next) {
+            tracing::warn!(%error, "could not publish updated service endpoints to lpm sessions");
         }
     }
 }
@@ -405,6 +426,7 @@ mod tests {
             proxy_hosts: Vec::new(),
             network: None,
             tunnel: None,
+            services: Vec::new(),
         }
     }
 

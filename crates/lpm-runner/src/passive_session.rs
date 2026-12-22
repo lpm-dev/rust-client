@@ -733,6 +733,7 @@ fn publish_passive_endpoint(
         environment: config.environment.clone(),
         task_cache,
         script: Some(config.script_name.clone()),
+        services: Vec::new(),
     });
     let prepared = match PreparedDevSession::prepare_in(
         home,

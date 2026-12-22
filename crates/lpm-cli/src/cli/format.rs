@@ -825,6 +825,11 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
             "Replace or unset the invalid LPM_TOKEN environment variable.",
             None,
         )),
+        lpm_common::LpmError::SessionsWaitTimeout(_) => Some(entry(
+            "agent",
+            "Start a dev server in this directory or increase --timeout before retrying.",
+            Some("lpm dev"),
+        )),
         lpm_common::LpmError::StandaloneSelfUpdate {
             recovery,
             reinstall_command,
@@ -1425,6 +1430,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::Ports(reason) => diagnostic_lines("Ports error", Some(reason), error),
         lpm_common::LpmError::Sessions(reason) => {
             diagnostic_lines("Sessions error", Some(reason), error)
+        }
+        lpm_common::LpmError::SessionsWaitTimeout(reason) => {
+            diagnostic_lines("Session wait timed out", Some(reason), error)
         }
         lpm_common::LpmError::Query(reason) => diagnostic_lines("Query error", Some(reason), error),
         lpm_common::LpmError::Ambiguous(reason) => {

@@ -708,6 +708,7 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
             state: SessionState::Ready,
             readiness: None,

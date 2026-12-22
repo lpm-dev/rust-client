@@ -5,8 +5,8 @@ use crate::cache_check::{self, CheckOutcome, RemoteCacheCheck, ServiceStatus};
 use crate::label::{BranchLabel, LabelCache, ProjectLabel, sanitize_label};
 use lpm_common::{LocalScheme, LpmError, LpmRoot};
 use lpm_runner::dev_session::{
-    DevSessionId, DevSessionObservation, DevSessionState, ObservedDevSession, ReadinessEvidence,
-    RemoteTaskCachePolicy, TaskCachePolicy, TunnelAccess,
+    DevServiceEndpoint, DevSessionId, DevSessionObservation, DevSessionState, ObservedDevSession,
+    ReadinessEvidence, RemoteTaskCachePolicy, TaskCachePolicy, TunnelAccess,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -132,6 +132,7 @@ pub struct SessionView {
     /// session's folder of the same name, when the name alone doesn't.
     pub distinct_folder: Option<String>,
     pub service: Option<String>,
+    pub services: Vec<DevServiceEndpoint>,
     pub script: Option<String>,
     pub state: SessionState,
     pub readiness: Option<ReadinessEvidence>,
@@ -471,8 +472,14 @@ impl SessionView {
 /// Takes a snapshot of the sessions under `root`. Reads files only: no
 /// process is started and nothing is sent over the network.
 pub fn snapshot(root: &LpmRoot) -> Result<Snapshot, LpmError> {
-    let observation = lpm_runner::dev_session::observe_sessions(root)?;
     let mut labels = LabelCache::default();
+    snapshot_with_labels(root, &mut labels)
+}
+
+/// Takes a snapshot of the sessions under `root`, reusing `labels` across
+/// repeated polls without acquiring the prune lock.
+pub fn snapshot_with_labels(root: &LpmRoot, labels: &mut LabelCache) -> Result<Snapshot, LpmError> {
+    let observation = lpm_runner::dev_session::observe_sessions(root)?;
     Ok(snapshot_from(
         &observation,
         |project_dir| labels.label(project_dir),
@@ -653,6 +660,24 @@ fn session_view(
             .as_deref()
             .map(sanitize_label)
             .filter(|service| !service.is_empty()),
+        services: launch
+            .map(|launch| {
+                launch
+                    .services
+                    .iter()
+                    .filter_map(|svc| {
+                        let name = sanitize_label(&svc.name);
+                        (!name.is_empty()).then(|| DevServiceEndpoint {
+                            name,
+                            url: svc.url.clone(),
+                            port: svc.port,
+                            ready: svc.ready,
+                            primary: svc.primary,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         script: launch
             .and_then(|launch| launch.script.as_deref())
             .map(sanitize_label)
@@ -1362,6 +1387,7 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
             state,
             readiness: None,
@@ -1442,6 +1468,7 @@ mod tests {
             show_folder: true,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
             state: SessionState::Ready,
             readiness: None,
@@ -1500,6 +1527,7 @@ mod tests {
             show_folder: true,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
             state: SessionState::Ready,
             readiness: None,
@@ -1534,6 +1562,7 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
             state: SessionState::Ready,
             readiness: None,
@@ -1578,6 +1607,7 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
             state: SessionState::Ready,
             readiness: None,
@@ -1619,6 +1649,7 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
             state: SessionState::Ready,
             readiness: None,

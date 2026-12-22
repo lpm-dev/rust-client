@@ -18,7 +18,9 @@ pub mod tunnel;
 pub mod update;
 
 pub use label::{BranchLabel, LabelCache, ProjectLabel, sanitize_label, sanitize_path_label};
+pub use lpm_runner::dev_session::DevServiceEndpoint;
 pub use model::{
     Action, CacheBadge, Discovery, LanAccess, Preview, ReadOnlyReason, SessionState, SessionView,
     Snapshot, Tunnel, UnverifiedReason, ago, snapshot, snapshot_and_prune, snapshot_of,
+    snapshot_with_labels,
 };

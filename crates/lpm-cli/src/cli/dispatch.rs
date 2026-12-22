@@ -669,7 +669,22 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         Commands::Sessions(args) => {
             let request = match &args.action {
                 None => commands::sessions::Request::Default,
-                Some(network_args::SessionsAction::List) => commands::sessions::Request::List,
+                Some(network_args::SessionsAction::List { worktree }) => {
+                    commands::sessions::Request::List {
+                        worktree: *worktree,
+                    }
+                }
+                Some(network_args::SessionsAction::Wait {
+                    worktree,
+                    service,
+                    session,
+                    timeout,
+                }) => commands::sessions::Request::Wait(commands::sessions::WaitOptions {
+                    worktree: *worktree,
+                    service: service.as_deref(),
+                    session: session.as_deref(),
+                    timeout_secs: *timeout,
+                }),
                 Some(network_args::SessionsAction::Open { id }) => {
                     commands::sessions::Request::Open(id)
                 }

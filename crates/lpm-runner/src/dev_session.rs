@@ -273,6 +273,24 @@ pub struct DevSessionLaunch {
         deserialize_with = "deserialize_lenient"
     )]
     pub script: Option<String>,
+    /// All service endpoints published by a multi-service `lpm dev` launch.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_lenient_vec"
+    )]
+    pub services: Vec<DevServiceEndpoint>,
+}
+
+/// One service endpoint published by a multi-service `lpm dev` launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevServiceEndpoint {
+    pub name: String,
+    pub url: String,
+    pub port: u16,
+    pub ready: bool,
+    pub primary: bool,
 }
 
 fn deserialize_lenient_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -280,6 +298,20 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(deserialize_lenient(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_lenient_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let Some(items) = deserialize_lenient::<D, Vec<serde_json::Value>>(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<T>(item).ok())
+        .collect())
 }
 
 /// What a launch's readiness confirmation was based on.
@@ -449,6 +481,7 @@ impl DevLaunchIdentity {
             environment: details.environment,
             task_cache: details.task_cache,
             script: details.script,
+            services: details.services,
         }
     }
 }
@@ -468,6 +501,24 @@ impl DevLaunchIdentity {
         DevSessionLaunch {
             generation,
             tunnel,
+            ..previous.clone()
+        }
+    }
+
+    /// `previous` with an updated service endpoint list, as the next
+    /// publication.
+    pub fn with_services(
+        &self,
+        previous: &DevSessionLaunch,
+        services: Vec<DevServiceEndpoint>,
+    ) -> DevSessionLaunch {
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        DevSessionLaunch {
+            generation,
+            services,
             ..previous.clone()
         }
     }
@@ -492,6 +543,7 @@ pub struct DevLaunchDetails {
     pub environment: Option<String>,
     pub task_cache: Option<TaskCachePolicy>,
     pub script: Option<String>,
+    pub services: Vec<DevServiceEndpoint>,
 }
 
 impl DevLaunchDetails {
@@ -507,8 +559,55 @@ impl DevLaunchDetails {
             environment: None,
             task_cache: None,
             script: None,
+            services: Vec::new(),
         }
     }
+}
+
+/// Canonical checkout/worktree root that scopes `--worktree` session matching.
+///
+/// Prefers the nearest ancestor containing `.git` (stopping at both main
+/// checkouts and linked worktrees, including worktrees nested inside a repo)
+/// without crossing the user's home directory boundary; falls back to an
+/// enclosing workspace root if non-git, or the canonicalized directory itself.
+pub fn worktree_scope_root(dir: &Path) -> PathBuf {
+    const MAX_ANCESTORS: usize = 64;
+
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let home = lpm_common::npm_home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+
+    for ancestor in canonical.ancestors().take(MAX_ANCESTORS) {
+        if let Some(ref home_dir) = home
+            && ancestor == home_dir.as_path()
+            && canonical != *home_dir
+        {
+            break;
+        }
+        if std::fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            return ancestor.to_path_buf();
+        }
+    }
+
+    if let Ok(Some(ws)) = lpm_workspace::discover_workspace(&canonical) {
+        let ws_root = std::fs::canonicalize(&ws.root).unwrap_or(ws.root);
+        let crosses_home = home.as_ref().is_some_and(|home_dir| {
+            canonical.starts_with(home_dir)
+                && canonical != *home_dir
+                && (ws_root == *home_dir || !ws_root.starts_with(home_dir))
+        });
+        if !crosses_home {
+            let is_member_or_root = lpm_workspace::is_same_directory(&canonical, &ws_root)
+                || ws
+                    .members
+                    .iter()
+                    .any(|m| lpm_workspace::is_same_directory(&canonical, &m.path));
+            if is_member_or_root {
+                return ws_root;
+            }
+        }
+    }
+
+    canonical
 }
 
 /// The endpoint a session record publishes.
@@ -5325,5 +5424,63 @@ mod tests {
             0,
             "passive script observation must never open unsolicited TCP connections"
         );
+    }
+
+    #[test]
+    fn worktree_scope_root_isolates_main_checkout_and_nested_linked_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let app = repo.join("apps/web");
+        let nested_wt = repo.join(".worktrees/agent-1");
+        let nested_wt_app = nested_wt.join("apps/web");
+        let sibling_wt = temp.path().join("repo-wt-2");
+
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&nested_wt_app).unwrap();
+        std::fs::write(
+            nested_wt.join(".git"),
+            "gitdir: ../../.git/worktrees/agent-1\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&sibling_wt).unwrap();
+        std::fs::write(
+            sibling_wt.join(".git"),
+            "gitdir: ../repo/.git/worktrees/wt-2\n",
+        )
+        .unwrap();
+
+        let repo_root = worktree_scope_root(&repo);
+        assert_eq!(worktree_scope_root(&app), repo_root);
+
+        let nested_root = worktree_scope_root(&nested_wt);
+        assert_eq!(worktree_scope_root(&nested_wt_app), nested_root);
+        assert_ne!(
+            nested_root, repo_root,
+            "nested linked worktree must not collapse into parent repo"
+        );
+
+        let sibling_root = worktree_scope_root(&sibling_wt);
+        assert_ne!(sibling_root, repo_root);
+        assert_ne!(sibling_root, nested_root);
+    }
+
+    #[test]
+    fn dev_session_launch_deserializes_services_leniently() {
+        let raw = serde_json::json!({
+            "sessionId": "0123456789abcdef0123456789abcdef",
+            "generation": 1,
+            "services": [
+                {"name": "web", "url": "http://localhost:3000", "port": 3000, "ready": true, "primary": true},
+                {"malformed": true},
+                {"name": "api", "url": "http://localhost:4000", "port": 4000, "ready": true, "primary": false}
+            ]
+        });
+        let launch: DevSessionLaunch = serde_json::from_value(raw).unwrap();
+        assert_eq!(launch.services.len(), 2);
+        assert_eq!(launch.services[0].name, "web");
+        assert!(launch.services[0].primary);
+        assert_eq!(launch.services[1].name, "api");
+        assert!(!launch.services[1].primary);
     }
 }

@@ -1147,6 +1147,11 @@ pub enum LpmError {
     #[diagnostic(code(lpm::sessions))]
     Sessions(String),
 
+    /// `lpm sessions wait` timed out before a matching ready session appeared.
+    #[error("{0}")]
+    #[diagnostic(code(lpm::sessions_wait_timeout))]
+    SessionsWaitTimeout(String),
+
     /// `lpm query` couldn't analyze every package, so its answer would be
     /// unreliable.
     #[error("query error: {0}")]
@@ -1986,6 +1991,7 @@ impl LpmError {
             LpmError::Hosts(_) => "hosts",
             LpmError::Ports(_) => "ports",
             LpmError::Sessions(_) => "sessions",
+            LpmError::SessionsWaitTimeout(_) => "sessions_wait_timeout",
             LpmError::Query(_) => "query",
             LpmError::Ambiguous(_) => "ambiguous",
             LpmError::ReviewRequired(_) => "review_required",
@@ -2874,6 +2880,10 @@ mod tests {
             (LpmError::Hosts("x".into()), "hosts"),
             (LpmError::Ports("x".into()), "ports"),
             (LpmError::Sessions("x".into()), "sessions"),
+            (
+                LpmError::SessionsWaitTimeout("timed out".into()),
+                "sessions_wait_timeout",
+            ),
             (LpmError::Query("x".into()), "query"),
             (LpmError::Ambiguous("x".into()), "ambiguous"),
             (LpmError::ReviewRequired("x".into()), "review_required"),
