@@ -187,6 +187,10 @@ pub(crate) struct LinkedSkillRecord {
     /// copy stays only while LPM uses that registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reviewed_by: Option<String>,
+    /// True when this skill came from a first-party workspace member's
+    /// `skills/<name>/` directory rather than an external dependency.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) workspace_member: bool,
     /// The release check this copy's npm package passed when it linked:
     /// the security provider's API and the npm registries LPM accepted.
     /// The copy stays on a later verdict only under the same check.
@@ -492,6 +496,7 @@ mod tests {
             permission: "broad".into(),
             requires: Naming::Package,
             reviewed_by: None,
+            workspace_member: false,
             checked_as: None,
             links: vec![LinkRecord {
                 path: path.into(),

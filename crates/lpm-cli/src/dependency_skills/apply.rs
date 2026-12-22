@@ -263,7 +263,8 @@ fn keeps_unlisted_copy(
 /// when it linked: a copy stays only while its own release is. An LPM.dev
 /// package's copy answers to LPM.dev review instead.
 fn release_is_clean(verdicts: Verdicts<'_>, record: &LinkedSkillRecord) -> bool {
-    super::plan::is_lpm_dev(&record.package)
+    record.workspace_member
+        || super::plan::is_lpm_dev(&record.package)
         || (checked_as(verdicts.checked_as, record)
             && verdicts
                 .book
@@ -283,7 +284,7 @@ fn installed_release_allows(
     plan: &Plan,
     record: &LinkedSkillRecord,
 ) -> bool {
-    if super::plan::is_lpm_dev(&record.package) {
+    if record.workspace_member || super::plan::is_lpm_dev(&record.package) {
         return true;
     }
     let Some(installs) = plan.installs.get(&record.package) else {
@@ -532,7 +533,8 @@ fn policy_keeps_copy(reason: HoldReason, record: &LinkedSkillRecord, held: HeldC
 /// Whether `record`'s copy may stay under the registry LPM uses now: an
 /// LPM.dev package's copy only under the registry whose review approved it.
 fn reviewed_here(record: &LinkedSkillRecord) -> bool {
-    !super::plan::is_lpm_dev(&record.package)
+    record.workspace_member
+        || !super::plan::is_lpm_dev(&record.package)
         || record.reviewed_by.as_deref()
             == Some(crate::commands::skills::reviews::issuing_registry())
 }
@@ -680,9 +682,12 @@ pub(crate) fn apply(
                         digest: digest.clone(),
                         permission: prepared.permission.as_str().to_string(),
                         requires: prepared.requires,
-                        reviewed_by: super::plan::is_lpm_dev(&candidate.package).then(|| {
-                            crate::commands::skills::reviews::issuing_registry().to_string()
-                        }),
+                        reviewed_by: (super::plan::is_lpm_dev(&candidate.package)
+                            && !candidate.workspace_member)
+                            .then(|| {
+                                crate::commands::skills::reviews::issuing_registry().to_string()
+                            }),
+                        workspace_member: candidate.workspace_member,
                         checked_as: checked_as.clone().filter(|_| {
                             !super::plan::is_lpm_dev(&candidate.package)
                                 && !candidate.workspace_member
@@ -1155,6 +1160,7 @@ mod tests {
             permission: permission.as_str().into(),
             requires: Naming::Package,
             reviewed_by: None,
+            workspace_member: false,
             checked_as: None,
             links: Vec::new(),
             blocked: Vec::new(),

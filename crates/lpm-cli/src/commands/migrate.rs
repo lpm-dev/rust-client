@@ -66,8 +66,14 @@ pub async fn run(
     } else {
         super::install::workspace_lockfile::with_project_install_lock(cwd, migration).await?
     };
-    let Some((result, mut migration_backup, registry_changes, completion, turbo_tasks_translated)) =
-        migrated
+    let Some((
+        result,
+        mut migration_backup,
+        registry_changes,
+        completion,
+        turbo_tasks_translated,
+        turbo_warnings,
+    )) = migrated
     else {
         return Ok(());
     };
@@ -117,7 +123,7 @@ pub async fn run(
             "package_count": result.package_count,
             "integrity_count": result.integrity_count,
             "skipped_count": result.skipped.len(),
-            "warning_count": result.warnings.len(),
+            "warning_count": result.warnings.len() + turbo_warnings.len(),
             "workspace_members": result.workspace_members,
             "registry_changes": registry_changes_json(&registry_changes),
         });
@@ -126,6 +132,9 @@ pub async fn run(
         }
         if turbo_tasks_translated > 0 {
             output["turbo_tasks_translated"] = serde_json::json!(turbo_tasks_translated);
+        }
+        if !turbo_warnings.is_empty() {
+            output["turbo_warnings"] = serde_json::json!(turbo_warnings);
         }
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
@@ -193,6 +202,7 @@ async fn migrate_and_install(
         Vec<RegistryChange>,
         super::install::InstallCompletion,
         usize,
+        Vec<String>,
     )>,
     LpmError,
 > {
@@ -319,7 +329,8 @@ async fn migrate_and_install(
         .unwrap_or_default();
     let mut turbo_plan = lpm_migrate::turbo::build_plan(cwd, &workspace_member_pairs);
     for write in &turbo_plan.files_to_write {
-        if let Err(err) = lpm_runner::lpm_json::parse_lpm_json(&write.rendered_json) {
+        let write_dir = write.path.parent().unwrap_or(cwd);
+        if let Err(err) = lpm_runner::lpm_json::parse_lpm_json_in(write_dir, &write.rendered_json) {
             turbo_plan.errors.push(format!(
                 "translated {} failed validation: {err}",
                 write.path.display()
@@ -792,6 +803,7 @@ async fn migrate_and_install(
         registry_changes,
         completion,
         turbo_tasks_translated,
+        turbo_plan.warnings,
     )))
 }
 

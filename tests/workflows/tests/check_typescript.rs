@@ -1146,19 +1146,36 @@ fn workspace_tsgo_groups_compatible_members_into_one_invocation_and_attributes_e
     }
 
     // Fake tsgo script records each invocation count and emits an error only for packages/a.
-    let script = r#"#!/bin/sh
-echo "call" >> .tsgo-calls.log
-if [ -f .fail-a ]; then
-  printf 'packages/a/src/index.ts(1,14): error TS2322: Type string is not assignable to number.\n'
-  exit 2
-fi
-exit 0
-"#;
-    seed_fake_tsgo_engine(&project, script);
+    let log_path = project.path().join(".tsgo-calls.log");
+    let fail_flag = project.path().join(".fail-a");
+    let script = format!(
+        "#!/bin/sh\necho \"call\" >> \"{}\"\nif [ -f \"{}\" ]; then\n  printf 'packages/a/src/index.ts(1,14): error TS2322: Type string is not assignable to number.\\n'\n  exit 2\nfi\nexit 0\n",
+        log_path.display(),
+        fail_flag.display(),
+    );
+    seed_fake_tsgo_engine(&project, &script);
 
-    // Passing run: all 3 members checked in 1 tsgo invocation.
-    let pass_out = lpm(&project)
+    // Default run (without --grouped) runs each member individually to preserve isolation.
+    let default_out = lpm(&project)
         .args(["check", "--all", "--engine", "tsgo", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        default_out.status.success(),
+        "default check should pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&default_out.stdout),
+        String::from_utf8_lossy(&default_out.stderr),
+    );
+    assert_eq!(
+        project.read_file(".tsgo-calls.log").lines().count(),
+        3,
+        "default check without --grouped should run 3 isolated tsgo calls"
+    );
+    let _ = std::fs::remove_file(project.path().join(".tsgo-calls.log"));
+
+    // Opt-in --grouped passing run: all 3 compatible members checked in 1 tsgo invocation.
+    let pass_out = lpm(&project)
+        .args(["check", "--all", "--engine", "tsgo", "--grouped", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -1180,7 +1197,7 @@ exit 0
     // Failing run: error in packages/a attributes failure only to @ws/a.
     project.write_file(".fail-a", "1");
     let fail_out = lpm(&project)
-        .args(["check", "--all", "--engine", "tsgo", "--json"])
+        .args(["check", "--all", "--engine", "tsgo", "--grouped", "--json"])
         .output()
         .unwrap();
     assert!(!fail_out.status.success());

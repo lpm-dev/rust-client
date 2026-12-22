@@ -180,7 +180,7 @@ fn readiness(
     let ready = match state::read_state(&state::Site::project(project_dir)) {
         state::StoredState::Newer(reason) => return Readiness::RecordedByNewer(reason),
         state::StoredState::Missing => {
-            !problems && !could_link(policy.as_ref(), settings, importers)
+            !problems && !could_link(project_dir, policy.as_ref(), settings, importers)
         }
         state::StoredState::Unusable(_) => false,
         state::StoredState::Present(recorded) => {
@@ -263,6 +263,7 @@ fn recheck_due(recorded: &state::LinkState, settings: Settings) -> bool {
 /// the policy allows packages and npm and other package skills are on, or
 /// LPM.dev package skills are on and an install materialized some.
 fn could_link(
+    project_dir: &Path,
     policy: Option<&policy::SkillsPolicy>,
     settings: Settings,
     importers: &[PathBuf],
@@ -276,7 +277,7 @@ fn could_link(
                 .iter()
                 .any(|importer| lpm_dev::has_reviewed_sets(importer)))
         || ((settings.lpm_dev_packages || settings.other_packages)
-            && plan::has_workspace_member_skills(importers))
+            && plan::has_workspace_member_skills(project_dir, importers))
 }
 
 /// The project directories a recorded reconcile followed: the project and
@@ -318,7 +319,7 @@ pub(crate) fn links_ready_for_manifest_text(
                 .iter()
                 .any(|importer| lpm_dev::has_reviewed_sets(importer)))
         && !((settings.lpm_dev_packages || settings.other_packages)
-            && plan::has_workspace_member_skills(importers))
+            && plan::has_workspace_member_skills(project_dir, importers))
     {
         return true;
     }
@@ -707,7 +708,7 @@ pub(crate) fn may_have_skill_work(project_dir: &Path) -> bool {
                 .iter()
                 .skip(1)
                 .any(|member| lpm_dev::has_reviewed_sets(member))
-                || plan::has_workspace_member_skills(&importers)
+                || plan::has_workspace_member_skills(project_dir, &importers)
         })
 }
 
@@ -760,7 +761,7 @@ fn skill_work(project_dir: &Path, settings: Settings) -> Result<Option<SkillWork
             .iter()
             .any(|importer| lpm_dev::has_reviewed_sets(importer));
     let has_workspace_skills = (settings.lpm_dev_packages || settings.other_packages)
-        && plan::has_workspace_member_skills(&importers);
+        && plan::has_workspace_member_skills(project_dir, &importers);
     if !has_state && !has_sets && !has_workspace_skills && !may_name_skills(&text) {
         return Ok(None);
     }
@@ -1052,8 +1053,11 @@ fn fingerprint(
         hasher.update(lpm_dev::sets_fingerprint(importers));
     }
     hasher.update([0]);
-    if settings.lpm_dev_packages || settings.other_packages {
-        hasher.update(plan::workspace_member_skills_fingerprint(importers));
+    if !site.is_global() && (settings.lpm_dev_packages || settings.other_packages) {
+        hasher.update(plan::workspace_member_skills_fingerprint(
+            site.base(),
+            importers,
+        ));
     }
     hasher.update([0]);
     match lockfile {

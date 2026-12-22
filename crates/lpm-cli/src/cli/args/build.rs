@@ -123,6 +123,10 @@ pub(crate) struct CheckArgs {
     /// Type-check engine to run (overrides lpm.json check.engine and auto-detection).
     #[arg(long, value_enum)]
     pub(crate) engine: Option<CheckEngine>,
+    /// Combine compatible workspace tsgo members into shared single-program
+    /// invocations (shares global/ambient scope across grouped members).
+    #[arg(long)]
+    pub(crate) grouped: bool,
     /// Extra arguments passed to the selected engine.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,

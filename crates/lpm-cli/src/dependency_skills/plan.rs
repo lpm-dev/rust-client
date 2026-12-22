@@ -286,7 +286,23 @@ pub(crate) fn importer_directories(project_dir: &Path) -> Vec<PathBuf> {
     if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
         && same_directory(&workspace.root, project_dir)
     {
-        directories.extend(workspace.members.into_iter().map(|member| member.path));
+        let focused = if crate::workspace_focus::has_potential_focus_near(&workspace.root) {
+            let graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
+            crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)
+                .ok()
+                .filter(|focus| focus.active)
+        } else {
+            None
+        };
+        if let Some(focus) = focused {
+            for &idx in &focus.member_indices {
+                if let Some(member) = workspace.members.get(idx) {
+                    directories.push(member.path.clone());
+                }
+            }
+        } else {
+            directories.extend(workspace.members.into_iter().map(|member| member.path));
+        }
     }
     directories
 }
@@ -434,6 +450,40 @@ fn plan(
     if mode == PlanMode::Apply && !plan.considered {
         return Ok(plan);
     }
+
+    // Fast path: when only first-party workspace member skills are considered
+    // during apply, skip expensive `node_modules` inventory discovery.
+    let skip_dependency_discovery = mode == PlanMode::Apply && !kinds.lpm_dev && !kinds.other;
+    if skip_dependency_discovery {
+        if let Importers::Project {
+            dir: project_root, ..
+        } = importers
+        {
+            for member_dir in &workspace_member_dirs {
+                if read_manifest(member_dir)
+                    .ok()
+                    .is_some_and(|manifest| manifest.pointer("/lpm/skills").is_some())
+                {
+                    plan.problems
+                        .push(member_policy_problem(project_root, member_dir));
+                }
+            }
+            let member_policy = plan.policy.as_ref().unwrap_or(&empty);
+            collect_workspace_member_candidates(
+                project_root,
+                &workspace_member_dirs,
+                member_policy,
+                mode,
+                workspace_members_enabled,
+                packages,
+                &mut plan.candidates,
+                &mut plan.unlisted,
+                &mut plan.problems,
+            );
+        }
+        return Ok(plan);
+    }
+
     let needs_analysis = policy
         .allow
         .iter()
@@ -601,30 +651,45 @@ fn plan(
     Ok(plan)
 }
 
-/// Fast check: whether `member_dir/skills` is a real non-symlink directory.
+/// Fast check: whether `member_dir` is a real non-symlink directory whose
+/// `skills/` subdirectory is a non-empty real directory.
 pub(crate) fn member_has_skills_dir(member_dir: &Path) -> bool {
-    std::fs::symlink_metadata(member_dir.join(lpm_skill::SKILL_DIRECTORIES_ROOT))
-        .is_ok_and(|meta| meta.is_dir() && !lpm_common::symlink::is_symlink_or_junction(&meta))
+    let member_ok = std::fs::symlink_metadata(member_dir)
+        .is_ok_and(|meta| meta.is_dir() && !lpm_common::symlink::is_symlink_or_junction(&meta));
+    if !member_ok {
+        return false;
+    }
+    let skills_dir = member_dir.join(lpm_skill::SKILL_DIRECTORIES_ROOT);
+    let skills_ok = std::fs::symlink_metadata(&skills_dir)
+        .is_ok_and(|meta| meta.is_dir() && !lpm_common::symlink::is_symlink_or_junction(&meta));
+    if !skills_ok {
+        return false;
+    }
+    std::fs::read_dir(&skills_dir)
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_some())
 }
 
-/// Whether any workspace member directory in `importers` (after the root at index 0)
-/// holds a real `skills/` directory.
-pub(crate) fn has_workspace_member_skills(importers: &[PathBuf]) -> bool {
+/// Whether any workspace member directory in `importers` (excluding `project_dir`
+/// regardless of element order) holds a non-empty real `skills/` directory.
+pub(crate) fn has_workspace_member_skills(project_dir: &Path, importers: &[PathBuf]) -> bool {
     importers
         .iter()
-        .skip(1)
+        .filter(|dir| !same_directory(dir, project_dir))
         .any(|member_dir| member_has_skills_dir(member_dir))
 }
 
 /// Deterministic fingerprint covering all workspace members' `skills/` directories
 /// so edits, additions, or removals trigger skill reconciliation on the next install.
-pub(crate) fn workspace_member_skills_fingerprint(importers: &[PathBuf]) -> String {
+pub(crate) fn workspace_member_skills_fingerprint(
+    project_dir: &Path,
+    importers: &[PathBuf],
+) -> String {
     use sha2::{Digest as _, Sha256};
 
     let mut members: Vec<&PathBuf> = importers
         .iter()
-        .skip(1)
-        .filter(|dir| member_has_skills_dir(dir))
+        .filter(|dir| !same_directory(dir, project_dir) && member_has_skills_dir(dir))
         .collect();
     if members.is_empty() {
         return String::new();
@@ -898,27 +963,45 @@ fn collect_workspace_member_candidates(
 }
 
 fn resolve_cross_source_name_conflicts(candidates: &mut [Candidate]) {
-    let mut owners: HashMap<String, BTreeSet<String>> = HashMap::new();
+    // Track every contesting candidate per skill name, including candidates
+    // already held for a dependency-vs-dependency `NameConflict` (3-way
+    // conflict) and duplicate package names across sibling workspace members.
+    let mut contestants: HashMap<String, Vec<String>> = HashMap::new();
     for candidate in candidates.iter() {
-        if matches!(candidate.status, CandidateStatus::Linkable(_)) {
-            owners
+        let contests = matches!(
+            candidate.status,
+            CandidateStatus::Linkable(_)
+                | CandidateStatus::Held {
+                    reason: HoldReason::NameConflict,
+                    ..
+                }
+        );
+        if contests {
+            contestants
                 .entry(candidate.skill.clone())
                 .or_default()
-                .insert(candidate.package.clone());
+                .push(candidate.package.clone());
         }
     }
     for candidate in candidates.iter_mut() {
         if !matches!(candidate.status, CandidateStatus::Linkable(_)) {
             continue;
         }
-        if let Some(packages) = owners.get(&candidate.skill)
+        if let Some(packages) = contestants.get(&candidate.skill)
             && packages.len() > 1
         {
-            let others: Vec<&str> = packages
-                .iter()
-                .filter(|pkg| pkg.as_str() != candidate.package)
-                .map(String::as_str)
-                .collect();
+            let mut others: Vec<&str> = Vec::new();
+            let mut skipped_self = false;
+            for pkg in packages {
+                if !skipped_self && pkg == &candidate.package {
+                    skipped_self = true;
+                    continue;
+                }
+                if !others.contains(&pkg.as_str()) {
+                    others.push(pkg.as_str());
+                }
+            }
+            others.sort_unstable();
             candidate.status = held(
                 HoldReason::NameConflict,
                 format!(

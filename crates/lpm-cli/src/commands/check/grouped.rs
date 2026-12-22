@@ -29,6 +29,7 @@ pub(super) struct TsgoGroup {
 }
 
 struct ParsedMemberTsconfig {
+    canon_member: PathBuf,
     compiler_options: Map<String, Value>,
     compatibility_key: String,
     files: Vec<String>,
@@ -80,20 +81,33 @@ pub(super) fn plan_tsgo_groups(
 
     let mut groups = Vec::new();
     for ((tsgo_pin, _), entries) in buckets {
-        if entries.len() < 2 {
+        // Drop nested/overlapping members so one member's exclude/include
+        // cannot shadow another member and diagnostic ownership is disjoint.
+        let mut disjoint_entries = Vec::with_capacity(entries.len());
+        for (idx, parsed) in &entries {
+            let overlaps = entries.iter().any(|(other_idx, other)| {
+                other_idx != idx
+                    && (parsed.canon_member.starts_with(&other.canon_member)
+                        || other.canon_member.starts_with(&parsed.canon_member))
+            });
+            if !overlaps {
+                disjoint_entries.push((*idx, parsed));
+            }
+        }
+        if disjoint_entries.len() < 2 {
             continue;
         }
-        let compiler_options = entries[0].1.compiler_options.clone();
-        let mut member_indices = Vec::with_capacity(entries.len());
+        let compiler_options = disjoint_entries[0].1.compiler_options.clone();
+        let mut member_indices = Vec::with_capacity(disjoint_entries.len());
         let mut files = Vec::new();
         let mut include = Vec::new();
         let mut exclude = vec!["**/node_modules/**".to_string()];
 
-        for (index, parsed) in entries {
+        for (index, parsed) in disjoint_entries {
             member_indices.push(index);
-            files.extend(parsed.files);
-            include.extend(parsed.include);
-            exclude.extend(parsed.exclude);
+            files.extend(parsed.files.iter().cloned());
+            include.extend(parsed.include.iter().cloned());
+            exclude.extend(parsed.exclude.iter().cloned());
         }
 
         groups.push(TsgoGroup {
@@ -107,6 +121,24 @@ pub(super) fn plan_tsgo_groups(
     }
 
     groups
+}
+
+struct ResolvedTsconfig {
+    doc: Map<String, Value>,
+    files_dir: Option<PathBuf>,
+    include_dir: Option<PathBuf>,
+    exclude_dir: Option<PathBuf>,
+    out_dir_decl: Option<(PathBuf, String)>,
+    declaration_dir_decl: Option<(PathBuf, String)>,
+}
+
+fn value_contains_config_dir_template(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains("${configDir}"),
+        Value::Array(items) => items.iter().any(value_contains_config_dir_template),
+        Value::Object(map) => map.values().any(value_contains_config_dir_template),
+        _ => false,
+    }
 }
 
 fn parse_groupable_member_tsconfig(
@@ -125,6 +157,7 @@ fn parse_groupable_member_tsconfig(
         resolve_tsconfig_chain(canon_workspace_root, &tsconfig_path, 0, &mut HashSet::new())?;
 
     if resolved
+        .doc
         .get("references")
         .and_then(Value::as_array)
         .is_some_and(|refs| !refs.is_empty())
@@ -133,18 +166,20 @@ fn parse_groupable_member_tsconfig(
     }
 
     let raw_compiler_options = resolved
+        .doc
         .get("compilerOptions")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
 
-    // Refuse grouping when options depend on member-relative path resolution
-    // or composite/rootDir project boundaries.
+    // Refuse grouping when options depend on member-relative path resolution,
+    // explicit `@types` resolution, `${configDir}` templates, or composite boundaries.
     for sensitive in [
         "baseUrl",
         "paths",
         "rootDirs",
         "typeRoots",
+        "types",
         "rootDir",
         "composite",
         "plugins",
@@ -152,6 +187,12 @@ fn parse_groupable_member_tsconfig(
         if raw_compiler_options.contains_key(sensitive) {
             return None;
         }
+    }
+    if raw_compiler_options
+        .values()
+        .any(value_contains_config_dir_template)
+    {
+        return None;
     }
 
     // Strip pure emit-output/cache path keys since `lpm check` always runs `--noEmit`.
@@ -171,26 +212,57 @@ fn parse_groupable_member_tsconfig(
 
     let compatibility_key = serde_json::to_string(&normalized_options).ok()?;
 
-    let files = match resolved.get("files") {
-        Some(Value::Array(items)) => prefix_member_patterns(&rel_prefix, items)?,
+    let files = match resolved.doc.get("files") {
+        Some(Value::Array(items)) => {
+            let decl_dir = resolved.files_dir.as_deref().unwrap_or(&canon_member);
+            prefix_patterns_from_dir(canon_workspace_root, decl_dir, items)?
+        }
         Some(_) => return None,
         None => Vec::new(),
     };
 
-    let include = match resolved.get("include") {
-        Some(Value::Array(items)) => prefix_member_patterns(&rel_prefix, items)?,
+    let include = match resolved.doc.get("include") {
+        Some(Value::Array(items)) => {
+            if items.is_empty() && files.is_empty() {
+                return None;
+            }
+            let decl_dir = resolved.include_dir.as_deref().unwrap_or(&canon_member);
+            prefix_patterns_from_dir(canon_workspace_root, decl_dir, items)?
+        }
         Some(_) => return None,
         None if !files.is_empty() => Vec::new(),
         None => vec![format!("{rel_prefix}/**/*")],
     };
 
-    let exclude = match resolved.get("exclude") {
-        Some(Value::Array(items)) => prefix_member_patterns(&rel_prefix, items)?,
+    let mut exclude = match resolved.doc.get("exclude") {
+        Some(Value::Array(items)) => {
+            let decl_dir = resolved.exclude_dir.as_deref().unwrap_or(&canon_member);
+            prefix_patterns_from_dir(canon_workspace_root, decl_dir, items)?
+        }
         Some(_) => return None,
         None => Vec::new(),
     };
 
+    // TypeScript implicitly excludes `outDir` and `declarationDir` unless
+    // overridden; preserve that exclusion when stripping those emit paths.
+    for decl in [resolved.out_dir_decl, resolved.declaration_dir_decl]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(patterns) =
+            prefix_patterns_from_dir(canon_workspace_root, &decl.0, &[Value::String(decl.1)])
+        {
+            for pat in patterns {
+                let dir_glob = format!("{}/**/*", pat.trim_end_matches('/'));
+                if !exclude.contains(&dir_glob) {
+                    exclude.push(dir_glob);
+                }
+            }
+        }
+    }
+
     Some(ParsedMemberTsconfig {
+        canon_member,
         compiler_options: normalized_options,
         compatibility_key,
         files,
@@ -204,7 +276,7 @@ fn resolve_tsconfig_chain(
     tsconfig_path: &Path,
     depth: usize,
     visited: &mut HashSet<PathBuf>,
-) -> Option<Map<String, Value>> {
+) -> Option<ResolvedTsconfig> {
     if depth > MAX_EXTENDS_DEPTH {
         return None;
     }
@@ -216,6 +288,7 @@ fn resolve_tsconfig_chain(
     if !canon_path.starts_with(canon_workspace_root) || !visited.insert(canon_path.clone()) {
         return None;
     }
+    let this_dir = canon_path.parent()?.to_path_buf();
 
     let raw = lpm_common::read_text_file_capped_nofollow(
         &canon_path,
@@ -225,32 +298,50 @@ fn resolve_tsconfig_chain(
     let value = parse_jsonc(&raw).ok()?;
     let obj = value.as_object()?.clone();
 
-    let Some(extends_val) = obj.get("extends") else {
-        return Some(obj);
-    };
-    let extends_spec = extends_val.as_str()?;
-    // Only follow relative workspace-internal extends targets; package extends
-    // fall back to individual per-member tsgo invocations.
-    if !extends_spec.starts_with("./") && !extends_spec.starts_with("../") {
-        return None;
-    }
-
-    let base_dir = canon_path.parent()?;
-    let mut candidate = base_dir.join(extends_spec);
-    if !candidate.is_file() && candidate.extension().is_none() {
-        let with_ext = candidate.with_extension("json");
-        if with_ext.is_file() {
-            candidate = with_ext;
-        }
-    }
-    let mut merged = resolve_tsconfig_chain(canon_workspace_root, &candidate, depth + 1, visited)?;
-
-    let base_opts = merged
+    let child_opts = obj
         .get("compilerOptions")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let child_opts = obj
+    let child_out_dir = child_opts
+        .get("outDir")
+        .and_then(Value::as_str)
+        .map(|s| (this_dir.clone(), s.to_string()));
+    let child_decl_dir = child_opts
+        .get("declarationDir")
+        .and_then(Value::as_str)
+        .map(|s| (this_dir.clone(), s.to_string()));
+
+    let Some(extends_val) = obj.get("extends") else {
+        return Some(ResolvedTsconfig {
+            files_dir: obj.contains_key("files").then(|| this_dir.clone()),
+            include_dir: obj.contains_key("include").then(|| this_dir.clone()),
+            exclude_dir: obj.contains_key("exclude").then(|| this_dir.clone()),
+            out_dir_decl: child_out_dir,
+            declaration_dir_decl: child_decl_dir,
+            doc: obj,
+        });
+    };
+    let extends_spec = extends_val.as_str()?;
+    // Only follow relative workspace-internal extends targets; package extends
+    // and array extends fall back to individual per-member tsgo invocations.
+    if !extends_spec.starts_with("./") && !extends_spec.starts_with("../") {
+        return None;
+    }
+
+    let mut candidate = this_dir.join(extends_spec);
+    if !candidate.is_file() && !extends_spec.ends_with(".json") {
+        let mut with_json = candidate.as_os_str().to_os_string();
+        with_json.push(".json");
+        let with_json_path = PathBuf::from(with_json);
+        if with_json_path.is_file() {
+            candidate = with_json_path;
+        }
+    }
+    let mut base = resolve_tsconfig_chain(canon_workspace_root, &candidate, depth + 1, visited)?;
+
+    let base_opts = base
+        .doc
         .get("compilerOptions")
         .and_then(Value::as_object)
         .cloned()
@@ -261,18 +352,35 @@ fn resolve_tsconfig_chain(
         combined_opts.insert(k, v);
     }
 
+    if obj.contains_key("files") {
+        base.files_dir = Some(this_dir.clone());
+    }
+    if obj.contains_key("include") {
+        base.include_dir = Some(this_dir.clone());
+    }
+    if obj.contains_key("exclude") {
+        base.exclude_dir = Some(this_dir);
+    }
+    if child_out_dir.is_some() {
+        base.out_dir_decl = child_out_dir;
+    }
+    if child_decl_dir.is_some() {
+        base.declaration_dir_decl = child_decl_dir;
+    }
+
     for (k, v) in obj {
         if k == "extends" || k == "compilerOptions" {
             continue;
         }
-        merged.insert(k, v);
+        base.doc.insert(k, v);
     }
-    merged.remove("extends");
+    base.doc.remove("extends");
     if !combined_opts.is_empty() {
-        merged.insert("compilerOptions".to_string(), Value::Object(combined_opts));
+        base.doc
+            .insert("compilerOptions".to_string(), Value::Object(combined_opts));
     }
 
-    Some(merged)
+    Some(base)
 }
 
 fn normalized_rel_path(path: &Path) -> Option<String> {
@@ -287,11 +395,17 @@ fn normalized_rel_path(path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn prefix_member_patterns(rel_prefix: &str, items: &[Value]) -> Option<Vec<String>> {
+fn prefix_patterns_from_dir(
+    canon_workspace_root: &Path,
+    decl_dir: &Path,
+    items: &[Value],
+) -> Option<Vec<String>> {
+    let rel_decl = decl_dir.strip_prefix(canon_workspace_root).ok()?;
+    let rel_prefix = normalized_rel_path(rel_decl)?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let raw = item.as_str()?.trim();
-        if raw.is_empty() || raw.contains('\0') {
+        if raw.is_empty() || raw.contains('\0') || raw.contains("${configDir}") {
             return None;
         }
         let normalized = raw.replace('\\', "/");
@@ -310,7 +424,13 @@ fn prefix_member_patterns(rel_prefix: &str, items: &[Value]) -> Option<Vec<Strin
             }
         }
         let stripped = normalized.trim_start_matches("./");
-        if stripped.is_empty() || stripped == "." {
+        if rel_prefix.is_empty() {
+            if stripped.is_empty() || stripped == "." {
+                out.push("**/*".to_string());
+            } else {
+                out.push(stripped.to_string());
+            }
+        } else if stripped.is_empty() || stripped == "." {
             out.push(format!("{rel_prefix}/**/*"));
         } else {
             out.push(format!("{rel_prefix}/{stripped}"));
@@ -434,12 +554,14 @@ pub(crate) fn strip_jsonc_comments_and_trailing_commas(raw: &str) -> String {
 }
 
 struct GeneratedTsconfigGuard {
+    check_dir: cap_std::fs::Dir,
+    file_name: String,
     path: PathBuf,
 }
 
 impl Drop for GeneratedTsconfigGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self.check_dir.remove_file(&self.file_name);
     }
 }
 
@@ -517,7 +639,11 @@ fn write_grouped_tsconfig(
         },
     )?;
 
-    Ok(GeneratedTsconfigGuard { path: full_path })
+    Ok(GeneratedTsconfigGuard {
+        check_dir,
+        file_name,
+        path: full_path,
+    })
 }
 
 /// Run a single grouped `tsgo` invocation covering all members in `group`
@@ -545,7 +671,7 @@ pub(super) async fn run_grouped_tsgo(
     command
         .arg("--project")
         .arg(&guard.path)
-        .args(["--noEmit", "--noEmit", "--pretty", "false"])
+        .args(["--noEmit", "--pretty", "false"])
         .current_dir(workspace_root);
 
     let outcome = super::super::tool_execution::run(command, StdioMode::Capture, signals).await;
@@ -621,7 +747,8 @@ fn attribute_grouped_outcome(
     member_prefixes.sort_by_key(|a| std::cmp::Reverse(a.1.as_os_str().len()));
 
     let mut per_member_lines: HashMap<usize, Vec<String>> = HashMap::new();
-    let mut saw_unattributed_error = false;
+    let mut saw_unattributed_error = outcome.captured.stdout.contains("[output truncated at ")
+        || outcome.captured.stderr.contains("[output truncated at ");
     let mut current_owner: Option<usize> = None;
 
     for line in outcome
@@ -712,16 +839,19 @@ fn attribute_grouped_outcome(
 }
 
 fn parse_diagnostic_file_path(line: &str) -> Option<&str> {
-    // Classic tsc/tsgo `--pretty false` format: `path/to/file.ts(12,5): error TS2322: ...`
-    if let Some((before_paren, rest)) = line.split_once('(')
-        && let Some((coords, after)) = rest.split_once("): ")
-        && after.starts_with("error TS")
+    // Classic tsc/tsgo `--pretty false` format: `path/to/(auth)/page.ts(12,5): error TS2322: ...`
+    // Anchor from `): error TS` and split the last `(` so directories containing
+    // parentheses (such as Next.js route groups) parse intact.
+    if let Some((before_err, _)) = line.split_once("): error TS")
+        && let Some((path, coords)) = before_err.rsplit_once('(')
         && let Some((row, col)) = coords.split_once(',')
+        && !path.is_empty()
+        && !row.is_empty()
+        && !col.is_empty()
         && row.chars().all(|c| c.is_ascii_digit())
         && col.chars().all(|c| c.is_ascii_digit())
-        && !before_paren.is_empty()
     {
-        return Some(before_paren);
+        return Some(path);
     }
     // Pretty/colon format: `path/to/file.ts:12:5 - error TS2322: ...`
     if let Some((before_err, _)) = line.split_once(" - error TS") {
@@ -863,5 +993,127 @@ mod tests {
         assert!(!attributed[&0].success());
         assert!(attributed[&0].captured.stdout.contains("TS2322"));
         assert!(attributed[&1].success());
+    }
+
+    #[test]
+    fn diagnostic_parser_handles_parentheses_in_route_group_paths_and_truncation_fails_closed() {
+        assert_eq!(
+            parse_diagnostic_file_path(
+                "apps/web/src/app/(auth)/page.ts(12,5): error TS2322: Type 'string' is not assignable."
+            ),
+            Some("apps/web/src/app/(auth)/page.ts")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_a = root.join("packages/a");
+        let pkg_b = root.join("packages/b");
+        std::fs::create_dir_all(pkg_a.join("src")).unwrap();
+        std::fs::create_dir_all(pkg_b.join("src")).unwrap();
+        std::fs::write(pkg_a.join("src/index.ts"), "export const a = 1;\n").unwrap();
+
+        let group = TsgoGroup {
+            tsgo_pin: None,
+            member_indices: vec![0, 1],
+            compiler_options: Map::new(),
+            files: Vec::new(),
+            include: vec!["packages/a/**/*".into(), "packages/b/**/*".into()],
+            exclude: Vec::new(),
+        };
+        let member_paths = HashMap::from([(0, pkg_a), (1, pkg_b)]);
+        let truncated = ToolOutcome {
+            exit_code: Some(2),
+            captured: Captured {
+                stdout: "packages/a/src/index.ts(1,14): error TS2322: bad\n[output truncated at 10 MiB]\n".into(),
+                stderr: String::new(),
+            },
+            error: None,
+            error_code: None,
+        };
+        let attributed = attribute_grouped_outcome(root, &group, &member_paths, truncated);
+        assert!(!attributed[&0].success());
+        assert!(
+            !attributed[&1].success(),
+            "truncated output must fail closed for every member in the group"
+        );
+    }
+
+    #[test]
+    fn planner_resolves_base_extends_includes_excludes_outdir_and_skips_types_or_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("tsconfig.base.json"),
+            r#"{"compilerOptions":{"strict":true},"include":["shared/**/*.ts"]}"#,
+        )
+        .unwrap();
+        let pkg_a = root.join("packages/a");
+        let pkg_b = root.join("packages/b");
+        let pkg_types = root.join("packages/types");
+        let pkg_cfgdir = root.join("packages/cfgdir");
+        for p in [&pkg_a, &pkg_b, &pkg_types, &pkg_cfgdir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(
+            pkg_a.join("tsconfig.json"),
+            r#"{"extends":"../../tsconfig.base","compilerOptions":{"outDir":"dist"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_b.join("tsconfig.json"),
+            r#"{"extends":"../../tsconfig.base.json"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_types.join("tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true,"types":["node"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_cfgdir.join("tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true,"outDir":"${configDir}/dist"}}"#,
+        )
+        .unwrap();
+
+        let groups = plan_tsgo_groups(
+            root,
+            &[
+                GroupedMemberInput {
+                    index: 0,
+                    path: pkg_a,
+                    tsgo_pin: None,
+                },
+                GroupedMemberInput {
+                    index: 1,
+                    path: pkg_b,
+                    tsgo_pin: None,
+                },
+                GroupedMemberInput {
+                    index: 2,
+                    path: pkg_types,
+                    tsgo_pin: None,
+                },
+                GroupedMemberInput {
+                    index: 3,
+                    path: pkg_cfgdir,
+                    tsgo_pin: None,
+                },
+            ],
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].member_indices, vec![0, 1]);
+        assert!(
+            groups[0].include.iter().any(|p| p == "shared/**/*.ts"),
+            "base-declared include must resolve relative to base dir, got {:?}",
+            groups[0].include
+        );
+        assert!(
+            groups[0]
+                .exclude
+                .iter()
+                .any(|p| p == "packages/a/dist/**/*"),
+            "stripped outDir must be excluded, got {:?}",
+            groups[0].exclude
+        );
     }
 }
