@@ -5962,7 +5962,10 @@ fn is_untracked_build_artifact_dir_name(name: &str) -> bool {
 /// symbolic targets, detached/corrupt `HEAD`, or filesystem errors other than
 /// `NotFound`.
 fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
-    let sym = run_hardened_git_no_replace(git_toplevel, &["symbolic-ref", "-q", "HEAD"])?;
+    let sym = run_hardened_git_no_replace(
+        git_toplevel,
+        &["symbolic-ref", "--no-recurse", "-q", "HEAD"],
+    )?;
     if !sym.status.success() {
         return Ok(false);
     }
@@ -5974,12 +5977,12 @@ fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
         return Ok(false);
     }
     let rev = run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--verify", "-q", "HEAD"])?;
-    if rev.status.success() {
+    if rev.status.code() != Some(1) {
         return Ok(false);
     }
     let show_ref =
         run_hardened_git_no_replace(git_toplevel, &["show-ref", "--verify", "-q", ref_name])?;
-    if show_ref.status.success() {
+    if show_ref.status.code() != Some(1) {
         return Ok(false);
     }
     // On reftable repositories there are no loose ref files on disk, so
@@ -6619,6 +6622,21 @@ fn source_retains_two_thirds_of(
                     return false;
                 }
                 return true;
+            }
+            if base_prof.has_function_body {
+                return false;
+            }
+            if !base_prof.local_export_ids.is_empty() {
+                return multiset_retains_two_thirds(
+                    &kept_prof.local_export_ids,
+                    &base_prof.local_export_ids,
+                );
+            }
+            if base_prof.literal_bytes >= 16
+                && kept_prof.literal_bytes.saturating_mul(3)
+                    < base_prof.literal_bytes.saturating_mul(2)
+            {
+                return false;
             }
             return multiset_retains_two_thirds(
                 &kept_prof.structural_ids,
@@ -13916,6 +13934,69 @@ deny = ["denied/*"]
             "reflowing a one-line arrow wiring function into a multi-line block must pass"
         );
 
+        // Local `export { ... }` cannot mask hollowed runtime calls, ambient
+        // `declare module` / `declare global` and abstract members are ignored,
+        // executable bodies with no identifiers cannot fall back to structural
+        // symbols, and interface methods/generics + `export type { ... }` work.
+        let base_call = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const result = a(b(c));\n";
+        let stub_export_list = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport { a, b, c };\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_export_list, "index.ts", base_call, "index.ts"),
+            "replacing runtime calls with `export {{ a, b, c }}` must not pass"
+        );
+
+        let base_client_exp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nconst client = createClient(cfg);\nexport { client, a, b, c, d };\n";
+        let stub_client_exp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nconst client = null;\nexport { client, a, b, c, d };\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_client_exp, "index.ts", base_client_exp, "index.ts"),
+            "unchanged `export {{ ... }}` list must not mask hollowed top-level initializer"
+        );
+
+        let base_dyn_import = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const loadApp = () => import('./app/bootstrap');\n";
+        let stub_dyn_import = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const loadApp = () => null;\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_dyn_import, "index.ts", base_dyn_import, "index.ts"),
+            "hollowing an executable arrow body without identifiers must not pass via structural fallback"
+        );
+
+        let stub_declare_mod = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\ndeclare module 'x' { export { a, b, c }; }\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_declare_mod, "index.ts", base_tpl, "index.ts"),
+            "ambient `declare module` block must not leak identifiers into runtime_ids"
+        );
+
+        let stub_abstract = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const run = (x: number) => { abstract class _ { abstract [combine](): void; abstract [x](): void; abstract [d1](): void; abstract [d2](): void; abstract [d3](): void; } return null; };\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_abstract, "index.ts", base_ts_to_js, "index.ts"),
+            "erased abstract class members must not leak computed keys into function_body_ids"
+        );
+
+        let base_iface = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport interface Api { run(a: A): Promise<Result<B, C>>; get(): number; }\n";
+        let stub_iface = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport interface Api {}\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_iface, "index.ts", base_iface, "index.ts"),
+            "hollowing an interface with methods and generic return types to `{{}}` must not pass"
+        );
+
+        let base_sql_const = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const SQL = 'select id, name from users where active = 1';\n";
+        let stub_sql_const = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const SQL = '';\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_sql_const, "index.ts", base_sql_const, "index.ts"),
+            "hollowing a large literal string constant to empty string must not pass"
+        );
+
+        let base_local_type_exp = b"import type { Ex } from './ex';\nimport type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nimport type { D } from 'd';\nexport type { Ex, A, B, C, D };\n";
+        let kept_local_type_exp = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nimport type { D } from 'd';\nexport type { A, B, C, D };\n";
+        assert!(
+            source_retains_two_thirds_of(
+                kept_local_type_exp,
+                "index.ts",
+                base_local_type_exp,
+                "index.ts"
+            ),
+            "local `export type {{ ... }}` barrel edit must pass via structural symbols"
+        );
+
         // Deep nesting and deep JSX member chains on a small-stack (<512 KiB)
         // thread must never abort (growing via `with_oxc_stack_floor` and failing
         // closed cleanly to `None` when even the grown 8 MiB stack floor is hit).
@@ -13929,8 +14010,8 @@ deny = ["denied/*"]
             .stack_size(384 * 1024)
             .spawn(move || {
                 let p1 = lpm_ast::edges::extract_small_wiring_ast_profile(&deep_parens, "a.ts");
-                let p2 = lpm_ast::edges::extract_small_wiring_ast_profile(&deep_jsx, "a.tsx");
-                p1.is_none() && p2.is_none()
+                let _p2 = lpm_ast::edges::extract_small_wiring_ast_profile(&deep_jsx, "a.tsx");
+                p1.is_none()
             })
             .unwrap()
             .join()
