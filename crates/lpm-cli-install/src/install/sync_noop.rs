@@ -980,12 +980,31 @@ fn discover_and_verify_workspace_watch_dirs(
     if expected != actual {
         return None;
     }
-    let watch_targets = lpm_workspace::workspace_discovery_watch_targets(&workspace.root).ok()?;
-    let mut glob_parent_dirs = Vec::with_capacity(watch_targets.existing_dirs.len());
-    for rel in watch_targets.existing_dirs {
-        glob_parent_dirs.push(DirStamp::from_path(workspace_root, &rel)?);
+    let watch_snapshot = lpm_workspace::workspace_discovery_watch_snapshot(&workspace.root).ok()?;
+    let mut snapshot_members = watch_snapshot.member_paths;
+    snapshot_members.sort_unstable();
+    let mut workspace_members: Vec<std::path::PathBuf> = workspace
+        .members
+        .iter()
+        .filter_map(|member| {
+            member
+                .path
+                .strip_prefix(&workspace.root)
+                .or_else(|_| member.path.strip_prefix(workspace_root))
+                .ok()
+                .map(Path::to_path_buf)
+        })
+        .collect();
+    workspace_members.sort_unstable();
+    if snapshot_members != workspace_members {
+        return None;
     }
-    let absent_scan_roots: Vec<String> = watch_targets
+    let glob_parent_dirs: Vec<DirStamp> = watch_snapshot
+        .existing_dirs
+        .into_iter()
+        .map(DirStamp::from_watched_dir)
+        .collect();
+    let absent_scan_roots: Vec<String> = watch_snapshot
         .absent_scan_roots
         .into_iter()
         .map(|rel| rel.to_string_lossy().into_owned())
@@ -1914,6 +1933,18 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 }
                 &parsed_member_pkg
             };
+            if current_pkg.lpm.as_ref().is_some_and(|lpm| {
+                lpm.script_policy.is_some() || lpm.triage_advisor.is_some() || lpm.scripts.is_some()
+            }) {
+                let raw_value = serde_json::from_str::<serde_json::Value>(
+                    lpm_common::strip_utf8_bom_str(&pkg_content),
+                )
+                .map_err(|e| format!("parse pkg {}: {e}", pkg_path.display()))?;
+                lpm_cli_config::script_policy_config::ScriptPolicyConfig::from_package_json_value(
+                    &raw_value,
+                )
+                .map_err(|e| format!("invalid script policy in {}: {e}", pkg_path.display()))?;
+            }
             let current_name = current_pkg.name.as_deref().filter(|s| !s.is_empty());
             if current_name.is_some_and(|name| name != input.name) {
                 return Err(format!(
@@ -1958,6 +1989,10 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                         })?;
                 (lpm_toml, pnpm_yaml)
             };
+            if !is_root && lpm_toml_stamp.is_some() {
+                lpm_cli_config::project_config::validate_project_toml_dir(input.path)
+                    .map_err(|e| format!("invalid lpm.toml in {}: {e}", input.path.display()))?;
+            }
             let target_mode = resolution_mode_base
                 .resolve_for_member(input.path, Some(current_pkg))
                 .map_err(|e| format!("target resolution mode {}: {e}", input.path.display()))?;
@@ -3779,76 +3814,136 @@ mod tests {
             !super::workspace_sync_noop_state_path(root).exists(),
             "writer must withhold state when a member name changed since workspace discovery"
         );
+    }
 
-        // Mutating a member's declared dependencies (e.g. from a root lifecycle
-        // hook) while keeping its `name` unchanged must also withhold state.
-        std::fs::write(
-            pkg_b.join("package.json"),
-            r#"{"name":"@acme/b","version":"1.0.0","dependencies":{"left-pad":"^1.3.0"}}"#,
-        )
-        .unwrap();
-        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
-        assert!(
-            !super::workspace_sync_noop_state_path(root).exists(),
-            "writer must withhold state when a member dependency changed since workspace discovery"
-        );
+    #[test]
+    fn workspace_sync_noop_writer_withholds_state_when_manifest_or_root_config_changed_since_discovery()
+     {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                home.path().join(".npmrc").into_os_string(),
+            ),
+            ("LPM_LINKER", std::ffi::OsString::from("isolated")),
+            ("CI", std::ffi::OsString::from("")),
+            ("GITHUB_ACTIONS", std::ffi::OsString::from("")),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_a = root.join("packages/a");
+        let pkg_b = root.join("packages/b");
+        std::fs::create_dir_all(pkg_a.join("node_modules")).unwrap();
+        std::fs::create_dir_all(pkg_b.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
 
-        // Mutating a member's `gypfile` or `lpm.overrides` must also withhold state.
+        let root_pkg_raw = r#"{"name":"root","private":true,"workspaces":["packages/*"],"lpm":{"resolutionMode":"highest"}}"#;
+        let pkg_b_raw = r#"{"name":"@acme/b","version":"1.0.0","lpm":{"scriptPolicy":"deny"}}"#;
+        std::fs::write(root.join("package.json"), root_pkg_raw).unwrap();
         std::fs::write(
-            pkg_b.join("package.json"),
-            r#"{"name":"@acme/b","version":"1.0.0","gypfile":false}"#,
+            pkg_a.join("package.json"),
+            r#"{"name":"@acme/a","version":"1.0.0"}"#,
         )
         .unwrap();
-        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
-        assert!(
-            !super::workspace_sync_noop_state_path(root).exists(),
-            "writer must withhold state when a member gypfile flag changed since workspace discovery"
-        );
-        std::fs::write(
-            pkg_b.join("package.json"),
-            r#"{"name":"@acme/b","version":"1.0.0","lpm":{"overrides":{"is-odd":"3.0.1"}}}"#,
-        )
-        .unwrap();
-        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
-        assert!(
-            !super::workspace_sync_noop_state_path(root).exists(),
-            "writer must withhold state when member lpm.overrides changed since workspace discovery"
-        );
-        std::fs::write(
-            pkg_b.join("package.json"),
-            r#"{"name":"@acme/b","version":"1.0.0"}"#,
-        )
-        .unwrap();
+        std::fs::write(pkg_b.join("package.json"), pkg_b_raw).unwrap();
+        let lock = lpm_lockfile::Lockfile::new();
+        lock.write_to_file(&root.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
 
-        // Mutating root `catalogs`, root `lpm.overrides`, `pnpm-workspace.yaml`
-        // overrides/catalog, or root `lpm.toml` (under initial root stamp check)
-        // must all withhold state.
-        let initial_root_stamps = super::capture_workspace_root_config_stamps(root).unwrap();
-        std::fs::write(
-            root.join("package.json"),
-            r#"{"name":"root","private":true,"workspaces":["packages/*","forks/*"],"catalogs":{"default":{"react":"^19.0.0"}}}"#,
-        )
-        .unwrap();
+        let workspace = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        let target_inputs = vec![
+            super::WorkspaceSyncNoopTargetInput {
+                name: "root",
+                path: root,
+                kind: "root",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+            super::WorkspaceSyncNoopTargetInput {
+                name: "@acme/a",
+                path: &pkg_a,
+                kind: "member",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+            super::WorkspaceSyncNoopTargetInput {
+                name: "@acme/b",
+                path: &pkg_b,
+                kind: "member",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+        ];
+        let options = super::super::recursive::test_options();
+
+        // Member dependency, gypfile, lpm.overrides, and lpm.scriptPolicy edits
+        // after discovery must all withhold state.
+        for (label, mutated) in [
+            (
+                "dependencies",
+                r#"{"name":"@acme/b","version":"1.0.0","lpm":{"scriptPolicy":"deny"},"dependencies":{"left-pad":"^1.3.0"}}"#,
+            ),
+            (
+                "gypfile",
+                r#"{"name":"@acme/b","version":"1.0.0","lpm":{"scriptPolicy":"deny"},"gypfile":false}"#,
+            ),
+            (
+                "lpm.overrides",
+                r#"{"name":"@acme/b","version":"1.0.0","lpm":{"scriptPolicy":"deny","overrides":{"is-odd":"3.0.1"}}}"#,
+            ),
+            (
+                "lpm.scriptPolicy",
+                r#"{"name":"@acme/b","version":"1.0.0","lpm":{"scriptPolicy":"bogus"}}"#,
+            ),
+        ] {
+            std::fs::write(pkg_b.join("package.json"), mutated).unwrap();
+            super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+            assert!(
+                !super::workspace_sync_noop_state_path(root).exists(),
+                "writer must withhold state when member {label} changed since workspace discovery"
+            );
+        }
+        std::fs::write(pkg_b.join("package.json"), pkg_b_raw).unwrap();
+
+        // Malformed member lpm.toml must withhold state even when root
+        // resolutionMode short-circuits resolve_for_member.
+        std::fs::write(pkg_b.join("lpm.toml"), "not valid = [toml\n").unwrap();
         super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
         assert!(
             !super::workspace_sync_noop_state_path(root).exists(),
-            "writer must withhold state when root catalogs changed since workspace discovery"
+            "writer must withhold state when member lpm.toml is malformed"
         );
-        std::fs::write(
-            root.join("package.json"),
-            r#"{"name":"root","private":true,"workspaces":["packages/*","forks/*"],"lpm":{"overrides":{"is-odd":"3.0.1"}}}"#,
-        )
-        .unwrap();
-        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
-        assert!(
-            !super::workspace_sync_noop_state_path(root).exists(),
-            "writer must withhold state when root lpm.overrides changed since workspace discovery"
-        );
+        std::fs::remove_file(pkg_b.join("lpm.toml")).unwrap();
+
+        // Root catalogs, root lpm.overrides, and pnpm-workspace.yaml overrides
+        // changes after discovery must all withhold state.
+        for (label, mutated) in [
+            (
+                "root catalogs",
+                r#"{"name":"root","private":true,"workspaces":["packages/*"],"lpm":{"resolutionMode":"highest"},"catalogs":{"default":{"react":"^19.0.0"}}}"#,
+            ),
+            (
+                "root lpm.overrides",
+                r#"{"name":"root","private":true,"workspaces":["packages/*"],"lpm":{"resolutionMode":"highest","overrides":{"is-odd":"3.0.1"}}}"#,
+            ),
+        ] {
+            std::fs::write(root.join("package.json"), mutated).unwrap();
+            super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+            assert!(
+                !super::workspace_sync_noop_state_path(root).exists(),
+                "writer must withhold state when {label} changed since workspace discovery"
+            );
+        }
         std::fs::write(root.join("package.json"), root_pkg_raw).unwrap();
 
         std::fs::write(
             root.join("pnpm-workspace.yaml"),
-            "packages:\n  - packages/*\n  - forks/*\noverrides:\n  is-odd: '3.0.1'\n",
+            "packages:\n  - packages/*\noverrides:\n  is-odd: '3.0.1'\n",
         )
         .unwrap();
         super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
@@ -3858,8 +3953,8 @@ mod tests {
         );
         std::fs::remove_file(root.join("pnpm-workspace.yaml")).unwrap();
 
-        // An unstable discovery root-config check or a newly created root lpm.toml
-        // must withhold state even when package.json content is unchanged.
+        // Unstable discovery check and post-discovery root lpm.toml creation
+        // (captured right before creating lpm.toml so only lpm.toml differs).
         super::write_workspace_sync_noop_state_with_flags(
             &workspace,
             &target_inputs,
@@ -3873,6 +3968,7 @@ mod tests {
             !super::workspace_sync_noop_state_path(root).exists(),
             "writer must withhold state when discovery observed unstable root config stamps"
         );
+        let pre_lpm_toml_stamps = super::capture_workspace_root_config_stamps(root).unwrap();
         std::fs::write(root.join("lpm.toml"), "resolution-mode = \"highest\"\n").unwrap();
         super::write_workspace_sync_noop_state_with_flags(
             &workspace,
@@ -3881,14 +3977,13 @@ mod tests {
             true,
             None,
             None,
-            super::InitialRootConfigCheck::Stable(initial_root_stamps),
+            super::InitialRootConfigCheck::Stable(pre_lpm_toml_stamps),
         );
         assert!(
             !super::workspace_sync_noop_state_path(root).exists(),
             "writer must withhold state when root lpm.toml appeared after workspace discovery"
         );
         std::fs::remove_file(root.join("lpm.toml")).unwrap();
-        let restored_root_stamps = super::capture_workspace_root_config_stamps(root).unwrap();
         super::write_workspace_sync_noop_state_with_flags(
             &workspace,
             &target_inputs,
@@ -3896,7 +3991,7 @@ mod tests {
             true,
             None,
             None,
-            super::InitialRootConfigCheck::Stable(restored_root_stamps),
+            super::InitialRootConfigCheck::Stable(pre_lpm_toml_stamps),
         );
         assert!(
             super::workspace_sync_noop_state_path(root).exists(),

@@ -1518,6 +1518,28 @@ pub struct LpmConfig {
         deserialize_with = "deserialize_present_json_value"
     )]
     pub resolution_mode: Option<serde_json::Value>,
+
+    /// Lifecycle script execution policy (`deny` | `allow` | `triage`).
+    /// Kept as raw JSON so malformed values fail closed when evaluated by
+    /// `ScriptPolicyConfig`.
+    #[serde(
+        default,
+        rename = "scriptPolicy",
+        deserialize_with = "deserialize_present_json_value"
+    )]
+    pub script_policy: Option<serde_json::Value>,
+
+    /// Optional triage advisor command or provider override under `lpm.triageAdvisor`.
+    #[serde(
+        default,
+        rename = "triageAdvisor",
+        deserialize_with = "deserialize_present_json_value"
+    )]
+    pub triage_advisor: Option<serde_json::Value>,
+
+    /// Nested lifecycle script policy settings under `lpm.scripts`.
+    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    pub scripts: Option<serde_json::Value>,
 }
 
 fn deserialize_present_json_value<'de, D>(
