@@ -812,6 +812,31 @@ fn is_workspace_member_dir_under(ws_root: &Path, candidate: &Path) -> bool {
             .any(|c| c.as_os_str() == std::ffi::OsStr::new("node_modules"))
 }
 
+/// Return `true` only when `link_target` is a relative path of the form
+/// `(../)* (Normal)+` (optional `.`), with no `..` after any `Normal` segment.
+/// Because `..` only climbs through an already-verified canonical real parent
+/// directory and never collapses an unverified intermediate symlink component,
+/// lexical normalization is equivalent to filesystem canonicalization once the
+/// target components under `ws_root` are verified as real directories.
+fn is_simple_relative_link_target(link_target: &Path) -> bool {
+    let mut seen_normal = false;
+    for component in link_target.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => return false,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if seen_normal {
+                    return false;
+                }
+            }
+            std::path::Component::Normal(_) => {
+                seen_normal = true;
+            }
+        }
+    }
+    seen_normal
+}
+
 fn lexically_normalize_path(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -951,6 +976,7 @@ fn try_resolve_dep_without_discovery(
             let nm_dep = nm_dir.join(dep_name);
             if let Ok(meta) = std::fs::symlink_metadata(&nm_dep) {
                 let lexical_parent_is_real = nm_kind == NodeModulesDirKind::RealDir
+                    && !dep_name.contains('\\')
                     && match dep_name.split_once('/') {
                         Some((scope, rest)) if !rest.contains('/') => {
                             ctx.is_verified_real_dir(&nm_dir.join(scope))
@@ -961,20 +987,14 @@ fn try_resolve_dep_without_discovery(
                 if lexical_parent_is_real
                     && metadata_is_symlink_or_reparse(&meta)
                     && let Ok(link_target) = std::fs::read_link(&nm_dep)
+                    && is_simple_relative_link_target(&link_target)
+                    && let Some(nm_parent) = nm_dep.parent()
+                    && let Some(normalized) =
+                        lexically_normalize_path(&nm_parent.join(&link_target))
+                    && is_workspace_member_dir_under(ws_root, &normalized)
+                    && ctx.is_real_dir_under_root(ws_root, &normalized)
                 {
-                    let joined = if link_target.is_absolute() {
-                        link_target
-                    } else {
-                        nm_dep
-                            .parent()
-                            .map_or(link_target.clone(), |p| p.join(&link_target))
-                    };
-                    if let Some(normalized) = lexically_normalize_path(&joined)
-                        && is_workspace_member_dir_under(ws_root, &normalized)
-                        && ctx.is_real_dir_under_root(ws_root, &normalized)
-                    {
-                        return Ok(Some(normalized));
-                    }
+                    return Ok(Some(normalized));
                 }
                 let target = plain_canonical_path(&nm_dep);
                 if target.is_dir() {
@@ -2215,6 +2235,45 @@ mod tests {
             try_fast_workspace_ts_eligibility(&root, &app2),
             Some(true),
             "symlinked @scope directory must resolve relative link against physical directory"
+        );
+
+        // Relative link with `..` after a symlinked intermediate component
+        // (`../../../alias/../lib`) must fall back to filesystem canonicalization
+        // rather than lexically cancelling `alias/..`.
+        let app3 = root.join("apps/midlink");
+        let packages_child = root.join("packages/child");
+        let packages_lib = root.join("packages/lib");
+        let root_decoy_lib = root.join("lib");
+        for p in [
+            app3.join("node_modules"),
+            packages_child,
+            packages_lib.clone(),
+            root_decoy_lib.clone(),
+        ] {
+            fs::create_dir_all(&p).unwrap();
+        }
+        fs::write(
+            root_decoy_lib.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0","main":"./index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            packages_lib.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0","main":"./index.ts"}"#,
+        )
+        .unwrap();
+        fs::write(
+            app3.join("package.json"),
+            r#"{"name":"@acme/midlink","version":"1.0.0","dependencies":{"lib":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("packages/child", root.join("alias")).unwrap();
+        std::os::unix::fs::symlink("../../../alias/../lib", app3.join("node_modules/lib")).unwrap();
+
+        assert_eq!(
+            try_fast_workspace_ts_eligibility(&root, &app3),
+            Some(true),
+            "relative link with `..` after a symlink component must canonicalize rather than cancel lexically"
         );
     }
 }

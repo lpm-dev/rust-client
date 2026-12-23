@@ -1742,6 +1742,45 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
 
         let watch_targets = lpm_workspace::workspace_discovery_watch_targets(root)
             .map_err(|e| format!("watch_dirs: {e}"))?;
+        let mut discovered_member_rels: Vec<String> = watch_targets
+            .member_paths
+            .iter()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .collect();
+        discovered_member_rels.sort_unstable();
+        let mut expected_member_rels: Vec<String> = Vec::with_capacity(target_inputs.len());
+        for input in target_inputs {
+            if input.path != root {
+                let rel = input
+                    .path
+                    .strip_prefix(root)
+                    .map_err(|e| format!("strip_prefix: {e}"))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                expected_member_rels.push(rel);
+            }
+        }
+        expected_member_rels.sort_unstable();
+        if discovered_member_rels != expected_member_rels {
+            return Err("workspace members changed during install".into());
+        }
+        let expected_names_by_path: std::collections::HashMap<&Path, Option<&str>> =
+            std::iter::once((
+                workspace.root.as_path(),
+                workspace
+                    .root_package
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty()),
+            ))
+            .chain(workspace.members.iter().map(|member| {
+                (
+                    member.path.as_path(),
+                    member.package.name.as_deref().filter(|s| !s.is_empty()),
+                )
+            }))
+            .collect();
+
         let mut glob_parent_dirs = Vec::with_capacity(watch_targets.existing_dirs.len());
         for rel in watch_targets.existing_dirs {
             glob_parent_dirs.push(
@@ -1770,6 +1809,21 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 lpm_common::strip_utf8_bom_str(&pkg_content),
             )
             .map_err(|e| format!("parse pkg {}: {e}", pkg_path.display()))?;
+            let current_name = current_pkg.name.as_deref().filter(|s| !s.is_empty());
+            let expected_name =
+                expected_names_by_path
+                    .get(input.path)
+                    .copied()
+                    .ok_or_else(|| {
+                        format!("unexpected target {} during install", input.path.display())
+                    })?;
+            if current_name != expected_name || current_name.is_some_and(|name| name != input.name)
+            {
+                return Err(format!(
+                    "workspace member name changed during install for {}",
+                    input.path.display()
+                ));
+            }
             // A copied member's files change without any manifest changing,
             // and a member whose publish directory isn't built yet becomes a
             // copy once it is.
@@ -3062,6 +3116,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        std::fs::remove_file(empty_dir.join("package.json")).unwrap();
 
         // Adding a brand-new directory under packages/ invalidates.
         super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
@@ -3495,7 +3550,19 @@ mod tests {
     }
 
     #[test]
-    fn restamp_workspace_sync_noop_removes_state_when_member_name_changes() {
+    fn workspace_sync_noop_invalidates_on_absent_scan_root_creation_and_member_rename() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                home.path().join(".npmrc").into_os_string(),
+            ),
+            ("LPM_LINKER", std::ffi::OsString::from("isolated")),
+            ("CI", std::ffi::OsString::from("")),
+            ("GITHUB_ACTIONS", std::ffi::OsString::from("")),
+        ]);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let pkg_a = root.join("packages/a");
@@ -3551,14 +3618,15 @@ mod tests {
         let options = crate::commands::install::recursive::test_options();
         super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
 
-        let global = lpm_cli_config::GlobalConfig::empty();
+        let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
         assert!(matches!(
             super::check_workspace_fresh_fast(root, &workspace.root_package, &global),
             super::WorkspaceFastFreshness::Fresh
         ));
 
         // Creating a new member under the previously absent `forks/*` scan root
-        // must immediately make workspace freshness report Stale.
+        // must immediately make workspace freshness report Stale, and attempting
+        // to write state with stale pre-hook `target_inputs` must withhold state.
         let fork_dir = root.join("forks/new-dep");
         std::fs::create_dir_all(&fork_dir).unwrap();
         std::fs::write(
@@ -3570,10 +3638,17 @@ mod tests {
             super::check_workspace_fresh_fast(root, &workspace.root_package, &global),
             super::WorkspaceFastFreshness::Stale
         ));
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+        assert!(
+            !super::workspace_sync_noop_state_path(root).exists(),
+            "writer must withhold state when a new member appeared since workspace discovery"
+        );
         std::fs::remove_dir_all(root.join("forks")).unwrap();
 
-        // Changing a member's `name` must make restamp remove the state file
-        // instead of writing a fresh pkg_stamp alongside a stale cached name.
+        // Re-write clean state, then change a member's `name`: both restamp and
+        // initial writer with stale pre-hook `target_inputs` must reject/remove state.
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+        assert!(super::workspace_sync_noop_state_path(root).exists());
         std::fs::write(
             pkg_b.join("package.json"),
             r#"{"name":"@acme/a","version":"1.0.0","extra":"rename"}"#,
@@ -3590,6 +3665,11 @@ mod tests {
         assert!(
             !super::workspace_sync_noop_state_path(root).exists(),
             "restamping a manifest whose package name changed must remove workspace-sync-noop.json"
+        );
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+        assert!(
+            !super::workspace_sync_noop_state_path(root).exists(),
+            "writer must withhold state when a member name changed since workspace discovery"
         );
     }
 }

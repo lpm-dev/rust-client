@@ -1358,6 +1358,9 @@ impl CapParentDirCache {
 static WORKSPACE_ENV_CONTRACT_CACHE_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+static CACHE_EPOCH_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 fn current_workspace_env_contract_cache_epoch() -> u64 {
     WORKSPACE_ENV_CONTRACT_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -1465,6 +1468,10 @@ pub fn seed_verified_workspace_member_index(index: VerifiedWorkspaceMemberIndex)
 /// all threads (for example after a child process exits and may have modified
 /// manifests).
 pub fn clear_workspace_env_contract_cache() {
+    #[cfg(test)]
+    let _test_guard = CACHE_EPOCH_TEST_LOCK
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     let next = WORKSPACE_ENV_CONTRACT_CACHE_EPOCH
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
         .wrapping_add(1);
@@ -1770,16 +1777,16 @@ fn load_verified_workspace_member_index(
         root: root.to_path_buf(),
         entries,
     });
-    if current_workspace_env_contract_cache_epoch() == epoch_before {
-        WORKSPACE_ENV_CONTRACT_CACHE.with(|cell| {
-            if let Some(cache) = cell.borrow_mut().as_mut() {
-                cache.sync_epoch();
+    WORKSPACE_ENV_CONTRACT_CACHE.with(|cell| {
+        if let Some(cache) = cell.borrow_mut().as_mut() {
+            cache.sync_epoch();
+            if cache.epoch == epoch_before {
                 cache
                     .verified_member_index_by_root
                     .insert(root_canon.to_path_buf(), std::sync::Arc::clone(&index));
             }
-        });
-    }
+        }
+    });
     Some(index)
 }
 
@@ -2272,16 +2279,16 @@ fn discover_workspace_for_env_contracts_cached(
     let discovered = lpm_workspace::discover_workspace_for_env_contracts(project_dir)
         .map_err(|err| format!("failed to discover workspace: {err}"))?
         .map(std::sync::Arc::new);
-    if current_workspace_env_contract_cache_epoch() == epoch_before {
-        WORKSPACE_ENV_CONTRACT_CACHE.with(|cell| {
-            if let Some(cache) = cell.borrow_mut().as_mut() {
-                cache.sync_epoch();
+    WORKSPACE_ENV_CONTRACT_CACHE.with(|cell| {
+        if let Some(cache) = cell.borrow_mut().as_mut() {
+            cache.sync_epoch();
+            if cache.epoch == epoch_before {
                 cache
                     .discovered_by_start
                     .insert(project_dir.to_path_buf(), discovered.clone());
             }
-        });
-    }
+        }
+    });
     Ok(discovered)
 }
 
@@ -2324,16 +2331,16 @@ pub fn apply_workspace_env_contract(
                         None => Ok(None),
                     }
                 })();
-                if current_workspace_env_contract_cache_epoch() == epoch_before {
-                    WORKSPACE_ENV_CONTRACT_CACHE.with(|cell| {
-                        if let Some(cache) = cell.borrow_mut().as_mut() {
-                            cache.sync_epoch();
+                WORKSPACE_ENV_CONTRACT_CACHE.with(|cell| {
+                    if let Some(cache) = cell.borrow_mut().as_mut() {
+                        cache.sync_epoch();
+                        if cache.epoch == epoch_before {
                             cache
                                 .no_local_apply_by_project
                                 .insert(project_dir.to_path_buf(), result.clone());
                         }
-                    });
-                }
+                    }
+                });
                 return result;
             }
             if !package_has_runtime_deps(project_dir)? {
@@ -2375,16 +2382,16 @@ pub fn read_lpm_json_with_workspace_env_contract_typed(
         apply_workspace_env_contract(project_dir, local, None)
             .map_err(LpmJsonContractError::Contract)
     })();
-    if current_workspace_env_contract_cache_epoch() == epoch_before {
-        WORKSPACE_ENV_CONTRACT_CACHE.with(|cell| {
-            if let Some(cache) = cell.borrow_mut().as_mut() {
-                cache.sync_epoch();
+    WORKSPACE_ENV_CONTRACT_CACHE.with(|cell| {
+        if let Some(cache) = cell.borrow_mut().as_mut() {
+            cache.sync_epoch();
+            if cache.epoch == epoch_before {
                 cache
                     .read_typed_by_project
                     .insert(project_dir.to_path_buf(), result.clone());
             }
-        });
-    }
+        }
+    });
     result
 }
 
@@ -5559,46 +5566,51 @@ mod tests {
 
         with_workspace_env_contract_cache(|| {
             let web_dir = root.join("apps/web");
-            let first = read_lpm_json_with_workspace_env_contract(&web_dir)
-                .unwrap()
-                .expect("composed schema");
-            assert!(
-                first
-                    .env_schema
-                    .as_ref()
+            {
+                let _exclusive = CACHE_EPOCH_TEST_LOCK
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let first = read_lpm_json_with_workspace_env_contract(&web_dir)
                     .unwrap()
-                    .vars
-                    .contains_key("DB_URL")
-            );
-            let meta = first.env_contract_origins.as_ref().expect("origins");
-            // Even though `@acme/plain` has no `lpm.json`, it must remain tracked in
-            // `dependency_freshness` so adding an `lpm.json` there invalidates freshness.
-            let plain_canon = root.join("packages/plain").canonicalize().unwrap();
-            assert!(
-                meta.dependency_freshness
-                    .iter()
-                    .any(|entry| entry.dir == plain_canon),
-                "non-contributing sibling dependency must remain tracked in dependency_freshness"
-            );
+                    .expect("composed schema");
+                assert!(
+                    first
+                        .env_schema
+                        .as_ref()
+                        .unwrap()
+                        .vars
+                        .contains_key("DB_URL")
+                );
+                let meta = first.env_contract_origins.as_ref().expect("origins");
+                // Even though `@acme/plain` has no `lpm.json`, it must remain tracked in
+                // `dependency_freshness` so adding an `lpm.json` there invalidates freshness.
+                let plain_canon = root.join("packages/plain").canonicalize().unwrap();
+                assert!(
+                    meta.dependency_freshness
+                        .iter()
+                        .any(|entry| entry.dir == plain_canon),
+                    "non-contributing sibling dependency must remain tracked in dependency_freshness"
+                );
 
-            // Edit disk while cache is warm, then verify explicit clear observes the edit.
-            std::fs::write(
-                root.join("packages/plain/lpm.json"),
-                r#"{"envSchema":{"vars":{"PLAIN_KEY":{"required":true}}}}"#,
-            )
-            .unwrap();
-            let cached = read_lpm_json_with_workspace_env_contract(&web_dir)
-                .unwrap()
-                .expect("cached schema");
-            assert!(
-                !cached
-                    .env_schema
-                    .as_ref()
+                // Edit disk while cache is warm, then verify explicit clear observes the edit.
+                std::fs::write(
+                    root.join("packages/plain/lpm.json"),
+                    r#"{"envSchema":{"vars":{"PLAIN_KEY":{"required":true}}}}"#,
+                )
+                .unwrap();
+                let cached = read_lpm_json_with_workspace_env_contract(&web_dir)
                     .unwrap()
-                    .vars
-                    .contains_key("PLAIN_KEY"),
-                "scoped cache should serve memoized result before invalidation"
-            );
+                    .expect("cached schema");
+                assert!(
+                    !cached
+                        .env_schema
+                        .as_ref()
+                        .unwrap()
+                        .vars
+                        .contains_key("PLAIN_KEY"),
+                    "scoped cache should serve memoized result before invalidation"
+                );
+            }
 
             clear_workspace_env_contract_cache();
             let refreshed = read_lpm_json_with_workspace_env_contract(&web_dir)
@@ -6031,6 +6043,38 @@ mod tests {
                     .unwrap()
                     .vars
                     .contains_key("EXTRA_KEY")
+            );
+
+            // `child_io::run_cancellable` bypasses `ExecutionSignals` and must
+            // also invalidate the scoped cache on exit.
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let mut cancellable = if cfg!(windows) {
+                let mut c = std::process::Command::new("cmd");
+                c.args(["/C", "echo ok"]);
+                c
+            } else {
+                let mut c = std::process::Command::new("sh");
+                c.args(["-c", "echo ok"]);
+                c
+            };
+            let status = crate::child_io::run_cancellable(&mut cancellable, &stop, None).unwrap();
+            assert!(status.success());
+
+            std::fs::write(
+                root.join("packages/db/lpm.json"),
+                r#"{"envSchema":{"vars":{"DB_URL":{"required":true},"EXTRA_KEY":{"required":true},"CANCELLABLE_KEY":{"required":true}}}}"#,
+            )
+            .unwrap();
+            let after_cancellable = read_lpm_json_with_workspace_env_contract(&web_dir)
+                .unwrap()
+                .expect("run_cancellable exit must invalidate scoped cache");
+            assert!(
+                after_cancellable
+                    .env_schema
+                    .as_ref()
+                    .unwrap()
+                    .vars
+                    .contains_key("CANCELLABLE_KEY")
             );
         });
     }

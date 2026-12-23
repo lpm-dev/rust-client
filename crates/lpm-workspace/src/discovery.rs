@@ -36,12 +36,13 @@ struct WorkspaceMemberScan {
     dir_generations: HashMap<PathBuf, WorkspaceMetadataGeneration>,
 }
 
-/// Relative directories and absent glob scan roots watched to detect workspace
-/// membership changes without re-scanning every manifest.
+/// Relative directories, discovered member paths, and absent glob scan roots
+/// watched to detect workspace membership changes without re-scanning every manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceDiscoveryWatchTargets {
     pub existing_dirs: Vec<PathBuf>,
     pub absent_scan_roots: Vec<PathBuf>,
+    pub member_paths: Vec<PathBuf>,
 }
 
 struct GenerationFileNode {
@@ -287,12 +288,50 @@ fn read_env_contract_member(
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotADirectory
                     || relative_path_has_link_or_non_dir(root_dir, relative_member_dir) => {}
-            Err(error) => {
-                return Err(EnvContractMemberError::Fatal(WorkspaceError::Io(format!(
-                    "failed to inspect {}: {error}",
-                    pkg_json_path.display()
-                ))));
-            }
+            Err(error) => match std::fs::symlink_metadata(pkg_json_path) {
+                Ok(meta) if path_is_link_or_reparse(&meta) => {
+                    match std::fs::metadata(pkg_json_path) {
+                        Ok(target) if target.is_file() => {
+                            return Err(EnvContractMemberError::Unreadable(
+                                WorkspaceError::Io(format!(
+                                    "failed to open workspace directory {} safely: {error}",
+                                    relative_member_dir.display()
+                                )),
+                                None,
+                            ));
+                        }
+                        Ok(_) => return Ok(None),
+                        Err(stat_err) if is_missing_or_not_dir_error(&stat_err) => {
+                            return Ok(None);
+                        }
+                        Err(stat_err) => {
+                            return Err(EnvContractMemberError::Fatal(WorkspaceError::Io(
+                                format!(
+                                    "failed to inspect {}: {stat_err}",
+                                    pkg_json_path.display()
+                                ),
+                            )));
+                        }
+                    }
+                }
+                Ok(meta) if meta.file_type().is_file() => {
+                    return Err(EnvContractMemberError::Unreadable(
+                        WorkspaceError::Io(format!(
+                            "failed to open workspace directory {} safely: {error}",
+                            relative_member_dir.display()
+                        )),
+                        None,
+                    ));
+                }
+                Ok(_) => return Ok(None),
+                Err(stat_err) if is_missing_or_not_dir_error(&stat_err) => return Ok(None),
+                Err(stat_err) => {
+                    return Err(EnvContractMemberError::Fatal(WorkspaceError::Io(format!(
+                        "failed to inspect {}: {stat_err}",
+                        pkg_json_path.display()
+                    ))));
+                }
+            },
         }
         let root_canon = canonical_root
             .get_or_init(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
@@ -769,9 +808,13 @@ pub fn workspace_discovery_watch_targets(
     let mut absent_scan_roots = scan.absent_scan_roots;
     absent_scan_roots.sort_unstable();
     absent_scan_roots.dedup();
+    let mut member_paths = scan.member_paths;
+    member_paths.sort_unstable();
+    member_paths.dedup();
     Ok(WorkspaceDiscoveryWatchTargets {
         existing_dirs,
         absent_scan_roots,
+        member_paths,
     })
 }
 
