@@ -3208,6 +3208,9 @@ pub fn extract_small_wiring_ast_profile(
                     if let Some(tp) = &it.type_parameters {
                         self.visit_ts_type_parameter_declaration(tp);
                     }
+                    if let Some(this_param) = &it.this_param {
+                        self.visit_ts_this_parameter(this_param);
+                    }
                     self.visit_formal_parameters(&it.params);
                     if let Some(rt) = &it.return_type {
                         self.visit_ts_type_annotation(rt);
@@ -3216,6 +3219,9 @@ pub fn extract_small_wiring_ast_profile(
                 StaticPropertyKey::NonUtf8 => {
                     if let Some(tp) = &it.type_parameters {
                         self.visit_ts_type_parameter_declaration(tp);
+                    }
+                    if let Some(this_param) = &it.this_param {
+                        self.visit_ts_this_parameter(this_param);
                     }
                     self.visit_formal_parameters(&it.params);
                     if let Some(rt) = &it.return_type {
@@ -4957,7 +4963,9 @@ fn classify_static_property_key(key: &PropertyKey<'_>) -> StaticPropertyKey {
                 None => StaticPropertyKey::Name(tpl.quasis[0].value.raw.as_str().to_owned()),
             }
         }
-        Expression::NumericLiteral(num) => StaticPropertyKey::Name(num.value.to_string()),
+        Expression::NumericLiteral(num) => {
+            StaticPropertyKey::Name(oxc_syntax::number::ToJsString::to_js_string(&num.value))
+        }
         Expression::BigIntLiteral(bi) => StaticPropertyKey::Name(bi.value.as_str().to_owned()),
         Expression::BooleanLiteral(b) => {
             StaticPropertyKey::Name(if b.value { "true" } else { "false" }.to_owned())

@@ -5972,7 +5972,8 @@ fn read_head_first_hop_ref(git_toplevel: &Path) -> Result<Option<String>, LpmErr
     let Ok(head_rel_raw) = std::str::from_utf8(&head_path_out.stdout) else {
         return Ok(None);
     };
-    let head_rel = head_rel_raw.trim();
+    let head_rel_no_nl = head_rel_raw.strip_suffix('\n').unwrap_or(head_rel_raw);
+    let head_rel = head_rel_no_nl.strip_suffix('\r').unwrap_or(head_rel_no_nl);
     if head_rel.is_empty() {
         return Ok(None);
     }
@@ -6019,10 +6020,11 @@ fn read_head_first_hop_ref(git_toplevel: &Path) -> Result<Option<String>, LpmErr
     if line.contains('\n') || line.contains('\r') {
         return Ok(None);
     }
-    // Match Git's ASCII-only whitespace trimming (`isspace` in C locale) so
-    // valid branch names ending in Unicode whitespace (e.g. U+00A0) are not
-    // corrupted.
-    let git_ws = [' ', '\t', '\x0b', '\x0c'];
+    // Match Git's `sane_ctype` (`GIT_SPACE`: space and horizontal tab on a
+    // single line, excluding `\x0b`, `\x0c`, and Unicode whitespace) so valid
+    // branch names ending in Unicode whitespace (e.g. U+00A0) are preserved
+    // while `\x0b`/`\x0c` corruption is not silently stripped.
+    let git_ws = [' ', '\t'];
     Ok(line
         .strip_prefix("ref:")
         .map(|target| target.trim_matches(git_ws).to_owned()))
@@ -6101,7 +6103,8 @@ fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
     let Ok(rel_ref_raw) = std::str::from_utf8(&git_path.stdout) else {
         return Ok(false);
     };
-    let rel_ref_path = rel_ref_raw.trim();
+    let rel_ref_no_nl = rel_ref_raw.strip_suffix('\n').unwrap_or(rel_ref_raw);
+    let rel_ref_path = rel_ref_no_nl.strip_suffix('\r').unwrap_or(rel_ref_no_nl);
     if rel_ref_path.is_empty() {
         return Ok(false);
     }
@@ -6821,11 +6824,11 @@ fn source_retains_two_thirds_of(
                 }
                 checked_any = true;
             }
-            if base_prof.has_jsx {
-                if !kept_prof.has_jsx {
-                    return false;
-                }
-                checked_any = true;
+            if base_prof.has_jsx && !kept_prof.has_jsx {
+                return false;
+            }
+            if base_prof.has_top_level_jsx && !kept_prof.has_top_level_jsx {
+                return false;
             }
             if !base_prof.literal_tokens.is_empty()
                 && (base_prof.literal_bytes >= 16 || base_prof.has_top_level_jsx)
@@ -14751,6 +14754,36 @@ deny = ["denied/*"]
             "boundary edge scanner must unwrap arbitrary parens, TS casts, instantiation, chain, and computed module.require: {specs:?}"
         );
 
+        // Each computed/escaped `module['require']` shape must trigger the AST
+        // walk and emit its boundary edge in a standalone single-line file (no
+        // sibling `import()` or bare `require()` to open the prefilter).
+        for (idx, src) in [
+            "module[\"require\"]('../../denied/s1');\n",
+            "(module as any)['require']('../../denied/s2');\n",
+            "module[`require`]('../../denied/s3');\n",
+            "(module?.['require'])('../../denied/s4');\n",
+            "module['require' as const]('../../denied/s5');\n",
+            "module['\\x72equire']('../../denied/s6');\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let solo_dir = tempfile::tempdir().unwrap();
+            std::fs::write(solo_dir.path().join("index.ts"), src).unwrap();
+            let solo_scan = lpm_ast::edges::scan_member_edges_checked(solo_dir.path()).unwrap();
+            let solo_specs: Vec<&str> = solo_scan
+                .files
+                .iter()
+                .flat_map(|f| f.edges.iter().map(|e| e.specifier.as_str()))
+                .collect();
+            let expected = format!("../../denied/s{}", idx + 1);
+            assert!(
+                solo_specs.contains(&expected.as_str()),
+                "standalone computed module['require'] form `{}` must emit `{expected}`: {solo_specs:?}",
+                src.trim()
+            );
+        }
+
         // Destructuring/assignment keys stay in their own bucket (never inflating
         // `value_structural_ids` or masking replaced keys), shorthand vs explicit
         // assignment keys match, computed TS-cast keys are normalized, and all
@@ -14874,6 +14907,41 @@ deny = ["denied/*"]
                 "index.ts"
             ),
             "TS-cast regex assignment key must not leak into body literals"
+        );
+
+        // JSX presence alone must not satisfy `checked_any`; `this` parameter
+        // types in interface method signatures must remain profiled; and
+        // wrapped scientific-notation numeric keys must match JS formatting.
+        let base_default_form = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <form><input required /><button disabled /></form>;\n";
+        let stub_empty_frag =
+            b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <></>;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_empty_frag,
+                "form.tsx",
+                base_default_form,
+                "form.tsx"
+            ),
+            "boolean JSX presence must not satisfy intactness when default-exported JSX is hollowed to `<></>`"
+        );
+
+        let base_this_sig = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport interface API { run(this: A & B & C): void; }\n";
+        let stub_this_sig = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport interface API { run(): void; }\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_this_sig, "index.ts", base_this_sig, "index.ts"),
+            "removing explicit `this` parameter types from an interface method signature must not pass"
+        );
+
+        let base_sci_key_cast = b"import { cfg } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport const { [1e-7 as const]: x, [1e21 as const]: y } = cfg;\n";
+        let kept_sci_key_plain = b"import { cfg } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport const { 1e-7: x, 1e21: y } = cfg;\n";
+        assert!(
+            source_retains_two_thirds_of(
+                kept_sci_key_plain,
+                "index.ts",
+                base_sci_key_cast,
+                "index.ts"
+            ),
+            "wrapped scientific-notation numeric keys must match ECMAScript formatting of bare keys"
         );
 
         // 3. Local dependency sharing a target path across `dependencies` and
@@ -15357,6 +15425,38 @@ deny = ["apps/*"]
             is_git_head_unborn(files_dir.path()).unwrap(),
             "valid unborn branch name ending in Unicode NBSP must not be corrupted by ASCII trimming"
         );
+        // Existing ASCII `refs/heads/topic` must not mask an unborn `topic\u{00A0}`,
+        // and a dangling `topic\u{00A0}` symref must be rejected even when `topic` does not exist.
+        let ascii_topic_ref = files_dir.path().join(".git/refs/heads/topic");
+        std::fs::write(&ascii_topic_ref, b"ref: refs/heads/other\n").unwrap();
+        assert!(
+            is_git_head_unborn(files_dir.path()).unwrap(),
+            "existing ASCII `topic` ref must not hide an unborn `topic\\u{{00A0}}` branch"
+        );
+        std::fs::remove_file(&ascii_topic_ref).unwrap();
+        let nbsp_dangling = std::process::Command::new("git")
+            .args([
+                "symbolic-ref",
+                "refs/heads/topic\u{00A0}",
+                "refs/heads/missing",
+            ])
+            .current_dir(files_dir.path())
+            .output()
+            .unwrap();
+        assert!(nbsp_dangling.status.success());
+        assert!(
+            !is_git_head_unborn(files_dir.path()).unwrap(),
+            "dangling symbolic branch ending in Unicode NBSP must not be treated as unborn"
+        );
+        // Trailing `\x0b` (VT) is not Git whitespace and must be rejected.
+        std::fs::write(&head_file, b"ref: refs/heads/main\x0b\n").unwrap();
+        assert_eq!(
+            read_head_first_hop_ref(files_dir.path())
+                .unwrap()
+                .as_deref(),
+            Some("refs/heads/main\x0b")
+        );
+        assert!(!is_git_head_unborn(files_dir.path()).unwrap());
         #[cfg(unix)]
         {
             std::fs::remove_file(&head_file).unwrap();
