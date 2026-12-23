@@ -758,4 +758,10 @@ pub(crate) enum WorkspaceSubcommand {
         #[arg(value_name = "PATH")]
         path: String,
     },
+    /// Verify workspace governance rules (`singletons`, `no-circular-workspace-deps`, `[[workspace.boundaries]]`).
+    Check {
+        /// Trusted git base commit/ref for anti-tampering policy diff (`check(H, P_base)` + `diff(P_base, P_head)`).
+        #[arg(long, value_name = "BASE_SHA")]
+        against: Option<String>,
+    },
 }

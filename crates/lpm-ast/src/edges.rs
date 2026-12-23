@@ -24,14 +24,36 @@ use cap_std::fs::{Dir, OpenOptions};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, CallExpression, Expression, ImportExpression, JSXMemberExpression, Statement,
-    TSImportEqualsDeclaration, TSImportType, TSModuleReference, TSType, TSTypeName,
+    AccessorProperty, AccessorPropertyType, Argument, ArrowFunctionBody,
+    AssignmentTargetPropertyIdentifier, AssignmentTargetPropertyProperty, BindingIdentifier,
+    BindingProperty, CallExpression, ChainElement, Class, Directive, ExportAllDeclaration,
+    ExportFromDeclaration, ExportNamedDeclaration, Expression, FormalParameters, Function,
+    FunctionBody, IdentifierReference, ImportDeclaration, ImportExpression, JSXAttribute,
+    JSXAttributeName, JSXElementName, JSXFragment, JSXMemberExpression, JSXMemberExpressionObject,
+    JSXOpeningElement, JSXText, MethodDefinition, MethodDefinitionType, ObjectMethodProperty,
+    ObjectProperty, PrivateFieldExpression, PropertyDefinition, PropertyDefinitionType,
+    PropertyKey, RegExpLiteral, Statement, StaticBlock, StaticMemberExpression, StringLiteral,
+    TSAsExpression, TSClassImplements, TSEnumDeclaration, TSEnumMember,
+    TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType,
+    TSInterfaceDeclaration, TSMethodSignature, TSModuleReference, TSNamespaceDeclaration,
+    TSPropertySignature, TSSatisfiesExpression, TSType, TSTypeAliasDeclaration, TSTypeAnnotation,
+    TSTypeAssertion, TSTypeName, TSTypeParameterDeclaration, TSTypeParameterInstantiation,
+    TemplateElement, ThrowStatement, VariableDeclaration,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
-    walk_call_expression, walk_expression, walk_import_expression, walk_jsx_member_expression,
-    walk_statement, walk_ts_import_equals_declaration, walk_ts_import_type, walk_ts_type,
-    walk_ts_type_name,
+    walk_accessor_property, walk_arrow_function_body, walk_assignment_target_property_identifier,
+    walk_assignment_target_property_property, walk_binding_property, walk_call_expression,
+    walk_class, walk_expression, walk_formal_parameters, walk_function, walk_function_body,
+    walk_import_expression, walk_jsx_attribute, walk_jsx_fragment, walk_jsx_member_expression,
+    walk_jsx_opening_element, walk_method_definition, walk_object_method_property,
+    walk_object_property, walk_property_definition, walk_statement, walk_static_block,
+    walk_throw_statement, walk_ts_enum_declaration, walk_ts_external_module_declaration,
+    walk_ts_global_declaration, walk_ts_import_equals_declaration, walk_ts_import_type,
+    walk_ts_interface_declaration, walk_ts_method_signature, walk_ts_namespace_declaration,
+    walk_ts_property_signature, walk_ts_type, walk_ts_type_alias_declaration, walk_ts_type_name,
+    walk_ts_type_parameter_declaration, walk_ts_type_parameter_instantiation,
+    walk_variable_declaration,
 };
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
@@ -820,7 +842,7 @@ fn normalize_relative_segments(base_dir: &str, rel_spec: &str) -> Option<String>
 /// Resolve a relative specifier against a physical `canonical_workspace_root`,
 /// catching bounce-back paths (`../../../../<repo-name>/apps/web/src/secret`)
 /// that leave and re-enter the workspace root.
-fn resolve_relative_with_bounce_back(
+pub fn resolve_relative_with_bounce_back(
     canonical_workspace_root: &Path,
     base_dir_rel: &str,
     rel_spec: &str,
@@ -1204,10 +1226,15 @@ pub fn resolve_edge_targets_with_root(
     scan: &MemberEdgeScan,
     canonical_workspace_root: Option<&Path>,
 ) -> Vec<WorkspaceEdgeTarget> {
-    resolve_edge_targets_with_lexical_paths(member_rel_dir, edge, scan, canonical_workspace_root)
-        .into_iter()
-        .map(|entry| entry.target)
-        .collect()
+    resolve_edge_targets_with_nested_overlay(
+        member_rel_dir,
+        edge,
+        scan,
+        canonical_workspace_root,
+        None,
+        None,
+        false,
+    )
 }
 
 /// Resolve a single `ModuleEdge` and preserve the exact pre-rewrite normalized
@@ -1218,6 +1245,61 @@ pub fn resolve_edge_targets_with_lexical_paths(
     edge: &ModuleEdge,
     scan: &MemberEdgeScan,
     canonical_workspace_root: Option<&Path>,
+) -> Vec<ResolvedWorkspaceEdgeTarget> {
+    resolve_edge_targets_with_nested_overlay_and_lexical_paths(
+        member_rel_dir,
+        edge,
+        scan,
+        canonical_workspace_root,
+        None,
+        None,
+        false,
+    )
+}
+
+/// Parsed `package.json#imports` map (`#pattern` -> `Some(targets)` or `None` for explicit `null`).
+pub type SubpathImportsMap = HashMap<String, Option<Vec<String>>>;
+
+/// Overlay of dynamically discovered nested `package.json#imports` maps keyed by directory.
+pub type NestedSubpathImportsOverlay = HashMap<String, Arc<SubpathImportsMap>>;
+
+/// Resolve a single `ModuleEdge` with an optional overlay of additional nested
+/// `package.json#imports` maps (such as skipped-directory manifests discovered
+/// on demand) without cloning `MemberEdgeScan`, supporting O(1) case-insensitive
+/// directory lookups on macOS and Windows via `regular_nested_norm_index`.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_edge_targets_with_nested_overlay(
+    member_rel_dir: &str,
+    edge: &ModuleEdge,
+    scan: &MemberEdgeScan,
+    canonical_workspace_root: Option<&Path>,
+    extra_nested_imports: Option<&NestedSubpathImportsOverlay>,
+    regular_nested_norm_index: Option<&HashMap<String, String>>,
+    case_insensitive_dirs: bool,
+) -> Vec<WorkspaceEdgeTarget> {
+    resolve_edge_targets_with_nested_overlay_and_lexical_paths(
+        member_rel_dir,
+        edge,
+        scan,
+        canonical_workspace_root,
+        extra_nested_imports,
+        regular_nested_norm_index,
+        case_insensitive_dirs,
+    )
+    .into_iter()
+    .map(|entry| entry.target)
+    .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_edge_targets_with_nested_overlay_and_lexical_paths(
+    member_rel_dir: &str,
+    edge: &ModuleEdge,
+    scan: &MemberEdgeScan,
+    canonical_workspace_root: Option<&Path>,
+    extra_nested_imports: Option<&NestedSubpathImportsOverlay>,
+    regular_nested_norm_index: Option<&HashMap<String, String>>,
+    case_insensitive_dirs: bool,
 ) -> Vec<ResolvedWorkspaceEdgeTarget> {
     let source_workspace_rel = if member_rel_dir.is_empty() || member_rel_dir == "." {
         edge.source_file.clone()
@@ -1302,16 +1384,48 @@ pub fn resolve_edge_targets_with_lexical_paths(
             // `package.json`), AND always also emit any matching `tsconfig.json`
             // `paths` targets because TypeScript consults `compilerOptions.paths`
             // before `package.json#imports`.
+            let has_extra = extra_nested_imports.is_some_and(|m| !m.is_empty());
             let (active_imports, active_base_dir): (
                 &HashMap<String, Option<Vec<String>>>,
                 Cow<'_, str>,
-            ) = if scan.nested_subpath_imports.is_empty() {
+            ) = if scan.nested_subpath_imports.is_empty() && !has_extra {
                 (&scan.subpath_imports, Cow::Borrowed(member_rel_dir))
             } else {
                 let mut dir_cursor = edge.source_file.rsplit_once('/').map_or("", |(d, _)| d);
                 let mut found_nested = None;
                 while !dir_cursor.is_empty() {
-                    if let Some(map) = scan.nested_subpath_imports.get(dir_cursor) {
+                    let norm_cursor = if case_insensitive_dirs {
+                        Some(dir_cursor.to_ascii_lowercase())
+                    } else {
+                        None
+                    };
+                    let overlay_hit = extra_nested_imports.and_then(|extra| {
+                        extra
+                            .get(dir_cursor)
+                            .or_else(|| norm_cursor.as_deref().and_then(|norm| extra.get(norm)))
+                    });
+                    let base_hit = if overlay_hit.is_some() {
+                        None
+                    } else {
+                        scan.nested_subpath_imports.get(dir_cursor).or_else(|| {
+                            if case_insensitive_dirs {
+                                if let Some(norm_idx) = regular_nested_norm_index {
+                                    norm_cursor
+                                        .as_deref()
+                                        .and_then(|norm| norm_idx.get(norm))
+                                        .and_then(|orig| scan.nested_subpath_imports.get(orig))
+                                } else {
+                                    scan.nested_subpath_imports
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(dir_cursor))
+                                        .map(|(_, v)| v)
+                                }
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(map) = overlay_hit.map(Arc::as_ref).or(base_hit) {
                         let base = if member_rel_dir.is_empty() || member_rel_dir == "." {
                             Cow::Borrowed(dir_cursor)
                         } else {
@@ -2636,6 +2750,1133 @@ fn scan_member_edges_with_cache(
     }
 }
 
+/// AST-extracted identifier profile for small JS/TS wiring files.
+#[derive(Debug, Default)]
+pub struct SmallWiringAstProfile {
+    /// Multiset of executable runtime value identifier references (plus static
+    /// member/private field names and non-identifier `"__throw:"` markers),
+    /// excluding comments, imports, exports, TypeScript type annotations/clauses,
+    /// ambient `declare` blocks, abstract/overload members, and function formal
+    /// parameters.
+    pub runtime_ids: HashMap<String, usize>,
+    /// Subset of `runtime_ids` occurring strictly inside function, arrow,
+    /// method, or static-block bodies so untouched top-level wiring or string
+    /// literals cannot mask a hollowed executable body.
+    pub function_body_ids: HashMap<String, usize>,
+    /// Canonical keys for dynamic `import(...)` expressions (one key per call
+    /// encoding specifier class + normalized subpath, e.g. `"rel:app/bootstrap"`
+    /// or `"pkg:@acme/app/bootstrap"`, or `"dyn:"` for non-literal specifiers),
+    /// kept separate from `runtime_ids` so dynamic imports cannot dilute
+    /// ordinary runtime calls.
+    pub dynamic_imports: HashMap<String, usize>,
+    /// Subset of `dynamic_imports` occurring inside function, arrow, method, or
+    /// static-block bodies.
+    pub function_body_dynamic_imports: HashMap<String, usize>,
+    /// Word tokens extracted from runtime string/template/regex literals inside
+    /// function, arrow, method, or static-block bodies, kept separate from
+    /// `function_body_ids` and `jsx_text_tokens` so verbose messages or JSX
+    /// copy cannot dilute stripped executable calls or other literals.
+    pub function_body_literal_tokens: HashMap<String, usize>,
+    /// Total cooked bytes across runtime string/template/regex literals inside
+    /// function, arrow, method, or static-block bodies.
+    pub function_body_literal_bytes: usize,
+    /// Word tokens extracted from trimmed JSX text nodes (kept separate from
+    /// string/template/regex literals so static JSX copy cannot mask a hollowed
+    /// string literal or `href`).
+    pub jsx_text_tokens: HashMap<String, usize>,
+    /// Total bytes across trimmed JSX text nodes.
+    pub jsx_text_bytes: usize,
+    /// Subset of `jsx_text_tokens` occurring inside function, arrow, method, or
+    /// static-block bodies.
+    pub function_body_jsx_text_tokens: HashMap<String, usize>,
+    /// Total bytes across trimmed JSX text nodes inside function, arrow,
+    /// method, or static-block bodies.
+    pub function_body_jsx_text_bytes: usize,
+    /// Top-level intrinsic and namespaced JSX element tag names (outside any
+    /// function body), kept separate from component tags, attribute names, and
+    /// function-body JSX so neither components, attributes, nor unused helper
+    /// functions can mask removed intrinsic tags.
+    pub jsx_tag_ids: HashMap<String, usize>,
+    /// Intrinsic and namespaced JSX element tag names inside function, arrow,
+    /// method, or static-block bodies.
+    pub function_body_jsx_tag_ids: HashMap<String, usize>,
+    /// Top-level plain component JSX element tag names (`IdentifierReference`
+    /// and `ThisExpression`, outside any function body), kept separate from
+    /// intrinsic tags, member-expression component tags, and `runtime_ids` so
+    /// wrappers or prop identifiers cannot dilute component tag swaps.
+    pub jsx_component_tag_ids: HashMap<String, usize>,
+    /// Plain component JSX element tag names inside function, arrow, method, or
+    /// static-block bodies.
+    pub function_body_jsx_component_tag_ids: HashMap<String, usize>,
+    /// Top-level member-expression JSX element tag names (e.g. `<UI.Form />`,
+    /// `<this.Form />`), kept separate from intrinsic and plain component tags
+    /// so layout or component wrappers cannot dilute member tag swaps.
+    pub jsx_member_tag_ids: HashMap<String, usize>,
+    /// Member-expression JSX element tag names inside function, arrow, method,
+    /// or static-block bodies.
+    pub function_body_jsx_member_tag_ids: HashMap<String, usize>,
+    /// Top-level JSX attribute names (outside any function body).
+    pub jsx_attr_ids: HashMap<String, usize>,
+    /// JSX attribute names inside function, arrow, method, or static-block
+    /// bodies.
+    pub function_body_jsx_attr_ids: HashMap<String, usize>,
+    /// `true` if a top-level function, arrow, method, or class static-block
+    /// body is non-empty yet produced no runtime identifier, no dynamic import,
+    /// no component/member JSX tag, and fewer than 16 tokenized literal/JSX
+    /// bytes (e.g. `() => 30_000`, `() => [101, 202]`,
+    /// `() => "================"`), forcing fail-closed rejection so structural
+    /// binding names alone cannot pass hollowed bodies.
+    pub has_unsignaled_function_body: bool,
+    /// `true` if the file contains any runtime JSX element or fragment, so
+    /// hollowing a JSX file into non-JSX fails closed.
+    pub has_jsx: bool,
+    /// `true` if the file contains a top-level runtime JSX element or fragment
+    /// (outside any function body), so short top-level JSX attribute literals
+    /// (e.g. `<a href="/pay/start" />`) are checked even when `literal_bytes < 16`.
+    pub has_top_level_jsx: bool,
+    /// Local value `export { a, b }` specifiers, tracked separately from
+    /// `runtime_ids` so an export list cannot mask hollowed runtime calls and
+    /// runtime calls cannot mask dropped exports.
+    pub local_export_ids: HashMap<String, usize>,
+    /// Local type-only `export type { A, B }` (and ambient `export { ... }`)
+    /// specifiers, tracked separately from `type_decl_ids` so type export lists
+    /// cannot mask removed type declarations.
+    pub local_type_export_ids: HashMap<String, usize>,
+    /// Non-ambient runtime structural symbols (top-level/class/enum binding
+    /// names, static object/class property/method keys, and enum members),
+    /// kept distinct from `type_decl_ids` and `binding_key_ids` so ambient
+    /// `declare` declarations cannot substitute for runtime values and
+    /// destructuring keys cannot inflate or mask top-level bindings.
+    pub value_structural_ids: HashMap<String, usize>,
+    /// Top-level destructuring and object-assignment property keys (e.g.
+    /// `const { 'production-api-url': url } = cfg` or `({ url } = cfg)`),
+    /// kept separate from `value_structural_ids` so bindings and keys cannot
+    /// dilute each other.
+    pub binding_key_ids: HashMap<String, usize>,
+    /// Destructuring and object-assignment property keys inside function,
+    /// arrow, method, or static-block bodies.
+    pub function_body_binding_key_ids: HashMap<String, usize>,
+    /// Type and ambient declaration symbols (interface, type-alias, ambient
+    /// `declare` blocks, and abstract/overload class members, parameters, and
+    /// generic references), checked conjunctively alongside runtime buckets.
+    pub type_decl_ids: HashMap<String, usize>,
+    /// Word tokens extracted from runtime string literals, cooked template
+    /// chunks, and regex patterns so same-length placeholder substitution is
+    /// caught alongside length reduction.
+    pub literal_tokens: HashMap<String, usize>,
+    /// Total cooked bytes across runtime string literals, template chunks, and
+    /// regex patterns (excluding directives, static property/binding keys, JSX
+    /// text, and module import/export specifiers).
+    pub literal_bytes: usize,
+}
+
+fn strip_js_ts_ext(seg: &str) -> &str {
+    [".tsx", ".mts", ".cts", ".jsx", ".mjs", ".cjs", ".ts", ".js"]
+        .iter()
+        .find_map(|ext| seg.strip_suffix(ext))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(seg)
+}
+
+fn normalize_subpath_segments<'a>(
+    segments: impl Iterator<Item = &'a str>,
+    strip_leading_parents: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in segments {
+        if raw.is_empty() || raw == "." {
+            continue;
+        }
+        if raw == ".." {
+            if out.last().is_some_and(|s| s != "..") {
+                out.pop();
+            } else if !strip_leading_parents {
+                out.push("..".to_owned());
+            }
+            continue;
+        }
+        out.push(raw.to_owned());
+    }
+    if let Some(last) = out.last_mut() {
+        let stripped = strip_js_ts_ext(last);
+        if stripped.len() != last.len() {
+            *last = stripped.to_owned();
+        }
+    }
+    if out.last().is_some_and(|s| s == "index") {
+        out.pop();
+    }
+    out
+}
+
+fn canonical_dynamic_import_key(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return "abs:".to_owned();
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.starts_with("./") || trimmed.starts_with("../")
+    {
+        let segs = normalize_subpath_segments(trimmed.split('/'), true);
+        return format!("rel:{}", segs.join("/"));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('#') || trimmed.contains(':') {
+        return format!("abs:{trimmed}");
+    }
+    let mut parts = trimmed.split('/').filter(|s| !s.is_empty());
+    let Some(first) = parts.next() else {
+        return format!("abs:{trimmed}");
+    };
+    let pkg = if first.starts_with('@') {
+        match parts.next() {
+            Some(second) => format!("{first}/{second}"),
+            None => first.to_owned(),
+        }
+    } else {
+        first.to_owned()
+    };
+    let sub = normalize_subpath_segments(parts, false);
+    if sub.is_empty() {
+        format!("pkg:{pkg}")
+    } else {
+        format!("pkg:{pkg}/{}", sub.join("/"))
+    }
+}
+
+/// Extract a [`SmallWiringAstProfile`] from a JS/TS source buffer using OXC,
+/// running both parsing and AST traversal inside `with_oxc_stack_floor` and
+/// guarding every visited node against stack exhaustion.
+///
+/// Returns `None` if parsing fails or hits stack/speculation limits.
+pub fn extract_small_wiring_ast_profile(
+    source: &str,
+    path_hint: &str,
+) -> Option<SmallWiringAstProfile> {
+    struct SmallWiringAstCollector {
+        profile: SmallWiringAstProfile,
+        fn_body_depth: usize,
+        body_runtime_signals: usize,
+        body_dynamic_import_signals: usize,
+        body_tokenized_literal_bytes: usize,
+        in_type_decl: usize,
+        stack_floor: usize,
+        stopped: bool,
+    }
+
+    impl SmallWiringAstCollector {
+        #[inline]
+        fn reached_floor(&mut self) -> bool {
+            if self.stopped {
+                return true;
+            }
+            if self.stack_floor != 0 && stack_address() < self.stack_floor {
+                self.stopped = true;
+            }
+            self.stopped
+        }
+
+        #[inline]
+        fn record_runtime(&mut self, name: &str) {
+            if !matches!(name, "undefined" | "NaN" | "Infinity" | "Error") {
+                *self.profile.runtime_ids.entry(name.to_owned()).or_default() += 1;
+                if self.fn_body_depth > 0 {
+                    self.body_runtime_signals += 1;
+                    *self
+                        .profile
+                        .function_body_ids
+                        .entry(name.to_owned())
+                        .or_default() += 1;
+                }
+            }
+        }
+
+        #[inline]
+        fn record_dynamic_import(&mut self, key: String) {
+            if self.fn_body_depth > 0 {
+                self.body_dynamic_import_signals += 1;
+                *self
+                    .profile
+                    .function_body_dynamic_imports
+                    .entry(key.clone())
+                    .or_default() += 1;
+            }
+            *self.profile.dynamic_imports.entry(key).or_default() += 1;
+        }
+
+        #[inline]
+        fn record_local_export(&mut self, name: &str) {
+            if !name.is_empty() {
+                *self
+                    .profile
+                    .local_export_ids
+                    .entry(name.to_owned())
+                    .or_default() += 1;
+            }
+        }
+
+        #[inline]
+        fn record_local_type_export(&mut self, name: &str) {
+            if !name.is_empty() {
+                *self
+                    .profile
+                    .local_type_export_ids
+                    .entry(name.to_owned())
+                    .or_default() += 1;
+            }
+        }
+
+        #[inline]
+        fn record_structural(&mut self, name: &str) {
+            if !name.is_empty() {
+                let map = if self.in_type_decl > 0 {
+                    &mut self.profile.type_decl_ids
+                } else {
+                    &mut self.profile.value_structural_ids
+                };
+                *map.entry(name.to_owned()).or_default() += 1;
+            }
+        }
+
+        #[inline]
+        fn record_binding_key(&mut self, name: &str) {
+            if !name.is_empty() {
+                let map = if self.in_type_decl > 0 {
+                    &mut self.profile.type_decl_ids
+                } else if self.fn_body_depth > 0 {
+                    &mut self.profile.function_body_binding_key_ids
+                } else {
+                    &mut self.profile.binding_key_ids
+                };
+                *map.entry(name.to_owned()).or_default() += 1;
+            }
+        }
+
+        #[inline]
+        fn record_literal_bytes_only(&mut self, len: usize) {
+            self.profile.literal_bytes = self.profile.literal_bytes.saturating_add(len);
+            if self.fn_body_depth > 0 {
+                self.profile.function_body_literal_bytes =
+                    self.profile.function_body_literal_bytes.saturating_add(len);
+            }
+        }
+
+        #[inline]
+        fn record_literal_text(&mut self, text: &str) {
+            self.record_literal_bytes_only(text.len());
+            for tok in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                if tok.is_empty() {
+                    continue;
+                }
+                *self
+                    .profile
+                    .literal_tokens
+                    .entry(tok.to_owned())
+                    .or_default() += 1;
+                if self.fn_body_depth > 0 {
+                    self.body_tokenized_literal_bytes =
+                        self.body_tokenized_literal_bytes.saturating_add(tok.len());
+                    *self
+                        .profile
+                        .function_body_literal_tokens
+                        .entry(tok.to_owned())
+                        .or_default() += 1;
+                }
+            }
+        }
+
+        #[inline]
+        fn record_jsx_tag(&mut self, name: String) {
+            let map = if self.fn_body_depth > 0 {
+                &mut self.profile.function_body_jsx_tag_ids
+            } else {
+                &mut self.profile.jsx_tag_ids
+            };
+            *map.entry(name).or_default() += 1;
+        }
+
+        #[inline]
+        fn record_jsx_component_tag(&mut self, name: String) {
+            if self.fn_body_depth > 0 {
+                self.body_runtime_signals += 1;
+                *self
+                    .profile
+                    .function_body_jsx_component_tag_ids
+                    .entry(name)
+                    .or_default() += 1;
+            } else {
+                *self.profile.jsx_component_tag_ids.entry(name).or_default() += 1;
+            }
+        }
+
+        #[inline]
+        fn record_jsx_member_tag(&mut self, name: String) {
+            if self.fn_body_depth > 0 {
+                self.body_runtime_signals += 1;
+                *self
+                    .profile
+                    .function_body_jsx_member_tag_ids
+                    .entry(name)
+                    .or_default() += 1;
+            } else {
+                *self.profile.jsx_member_tag_ids.entry(name).or_default() += 1;
+            }
+        }
+
+        #[inline]
+        fn record_jsx_attr(&mut self, name: String) {
+            let map = if self.fn_body_depth > 0 {
+                &mut self.profile.function_body_jsx_attr_ids
+            } else {
+                &mut self.profile.jsx_attr_ids
+            };
+            *map.entry(name).or_default() += 1;
+        }
+
+        #[inline]
+        fn record_jsx_text(&mut self, text: &str) {
+            self.profile.jsx_text_bytes = self.profile.jsx_text_bytes.saturating_add(text.len());
+            if self.fn_body_depth > 0 {
+                self.profile.function_body_jsx_text_bytes = self
+                    .profile
+                    .function_body_jsx_text_bytes
+                    .saturating_add(text.len());
+            }
+            for tok in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                if tok.is_empty() {
+                    continue;
+                }
+                *self
+                    .profile
+                    .jsx_text_tokens
+                    .entry(tok.to_owned())
+                    .or_default() += 1;
+                if self.fn_body_depth > 0 {
+                    self.body_tokenized_literal_bytes =
+                        self.body_tokenized_literal_bytes.saturating_add(tok.len());
+                    *self
+                        .profile
+                        .function_body_jsx_text_tokens
+                        .entry(tok.to_owned())
+                        .or_default() += 1;
+                }
+            }
+        }
+    }
+
+    impl<'a> Visit<'a> for SmallWiringAstCollector {
+        fn enter_node(&mut self, _kind: AstKind<'a>) {
+            if self.stack_floor != 0
+                && stack_address() < self.stack_floor.saturating_sub(OXC_UNWIND_BELOW_FLOOR)
+            {
+                std::panic::resume_unwind(Box::new(VisitorStackExhausted));
+            }
+        }
+
+        fn visit_directive(&mut self, _it: &Directive<'a>) {}
+        fn visit_import_declaration(&mut self, _it: &ImportDeclaration<'a>) {}
+        fn visit_export_all_declaration(&mut self, _it: &ExportAllDeclaration<'a>) {}
+        fn visit_export_from_declaration(&mut self, _it: &ExportFromDeclaration<'a>) {}
+        fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            for spec in &it.specifiers {
+                if self.in_type_decl == 0
+                    && it.export_kind.is_value()
+                    && spec.export_kind.is_value()
+                {
+                    self.record_local_export(spec.local.name().as_str());
+                } else {
+                    self.record_local_type_export(spec.local.name().as_str());
+                }
+            }
+        }
+        fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
+            if self.in_type_decl > 0 && !self.reached_floor() {
+                walk_formal_parameters(self, it);
+            }
+        }
+        fn visit_ts_class_implements(&mut self, _it: &TSClassImplements<'a>) {}
+        fn visit_ts_import_equals_declaration(&mut self, _it: &TSImportEqualsDeclaration<'a>) {}
+        fn visit_ts_external_module_declaration(&mut self, it: &TSExternalModuleDeclaration<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            self.in_type_decl += 1;
+            walk_ts_external_module_declaration(self, it);
+            self.in_type_decl -= 1;
+        }
+        fn visit_ts_global_declaration(&mut self, it: &TSGlobalDeclaration<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            self.in_type_decl += 1;
+            walk_ts_global_declaration(self, it);
+            self.in_type_decl -= 1;
+        }
+        fn visit_ts_type_annotation(&mut self, it: &TSTypeAnnotation<'a>) {
+            if self.in_type_decl > 0 && !self.reached_floor() {
+                self.visit_ts_type(&it.type_annotation);
+            }
+        }
+        fn visit_ts_type_parameter_declaration(&mut self, it: &TSTypeParameterDeclaration<'a>) {
+            if self.in_type_decl > 0 && !self.reached_floor() {
+                walk_ts_type_parameter_declaration(self, it);
+            }
+        }
+        fn visit_ts_type_parameter_instantiation(&mut self, it: &TSTypeParameterInstantiation<'a>) {
+            if self.in_type_decl > 0 && !self.reached_floor() {
+                walk_ts_type_parameter_instantiation(self, it);
+            }
+        }
+        fn visit_ts_type(&mut self, it: &TSType<'a>) {
+            if self.in_type_decl == 0 || self.reached_floor() {
+                return;
+            }
+            walk_ts_type(self, it);
+        }
+        fn visit_ts_type_name(&mut self, it: &TSTypeName<'a>) {
+            if self.in_type_decl == 0 || self.reached_floor() {
+                return;
+            }
+            walk_ts_type_name(self, it);
+        }
+        fn visit_ts_interface_declaration(&mut self, it: &TSInterfaceDeclaration<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            self.in_type_decl += 1;
+            walk_ts_interface_declaration(self, it);
+            self.in_type_decl -= 1;
+        }
+        fn visit_ts_type_alias_declaration(&mut self, it: &TSTypeAliasDeclaration<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            self.in_type_decl += 1;
+            walk_ts_type_alias_declaration(self, it);
+            self.in_type_decl -= 1;
+        }
+        fn visit_ts_property_signature(&mut self, it: &TSPropertySignature<'a>) {
+            if self.in_type_decl == 0 || self.reached_floor() {
+                return;
+            }
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                }
+                StaticPropertyKey::Dynamic => walk_ts_property_signature(self, it),
+            }
+        }
+        fn visit_ts_method_signature(&mut self, it: &TSMethodSignature<'a>) {
+            if self.in_type_decl == 0 || self.reached_floor() {
+                return;
+            }
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    if let Some(tp) = &it.type_parameters {
+                        self.visit_ts_type_parameter_declaration(tp);
+                    }
+                    if let Some(this_param) = &it.this_param {
+                        self.visit_ts_this_parameter(this_param);
+                    }
+                    self.visit_formal_parameters(&it.params);
+                    if let Some(rt) = &it.return_type {
+                        self.visit_ts_type_annotation(rt);
+                    }
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    if let Some(tp) = &it.type_parameters {
+                        self.visit_ts_type_parameter_declaration(tp);
+                    }
+                    if let Some(this_param) = &it.this_param {
+                        self.visit_ts_this_parameter(this_param);
+                    }
+                    self.visit_formal_parameters(&it.params);
+                    if let Some(rt) = &it.return_type {
+                        self.visit_ts_type_annotation(rt);
+                    }
+                }
+                StaticPropertyKey::Dynamic => walk_ts_method_signature(self, it),
+            }
+        }
+        fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if it.declare {
+                self.in_type_decl += 1;
+                walk_variable_declaration(self, it);
+                self.in_type_decl -= 1;
+                return;
+            }
+            walk_variable_declaration(self, it);
+        }
+        fn visit_function(&mut self, it: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+            if self.reached_floor() {
+                return;
+            }
+            if it.declare || it.body.is_none() {
+                self.in_type_decl += 1;
+                walk_function(self, it, flags);
+                self.in_type_decl -= 1;
+                return;
+            }
+            walk_function(self, it, flags);
+        }
+        fn visit_class(&mut self, it: &Class<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if it.declare {
+                self.in_type_decl += 1;
+                walk_class(self, it);
+                self.in_type_decl -= 1;
+                return;
+            }
+            walk_class(self, it);
+        }
+        fn visit_method_definition(&mut self, it: &MethodDefinition<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if matches!(it.r#type, MethodDefinitionType::TSAbstractMethodDefinition)
+                || it.value.body.is_none()
+            {
+                self.in_type_decl += 1;
+                if let StaticPropertyKey::Name(name) = classify_static_property_key(&it.key) {
+                    self.record_structural(&name);
+                }
+                self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::empty());
+                self.in_type_decl -= 1;
+                return;
+            }
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::empty());
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::empty());
+                }
+                StaticPropertyKey::Dynamic => walk_method_definition(self, it),
+            }
+        }
+        fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if matches!(it.r#type, AccessorPropertyType::TSAbstractAccessorProperty) {
+                self.in_type_decl += 1;
+                if let StaticPropertyKey::Name(name) = classify_static_property_key(&it.key) {
+                    self.record_structural(&name);
+                }
+                if let Some(ta) = &it.type_annotation {
+                    self.visit_ts_type_annotation(ta);
+                }
+                self.in_type_decl -= 1;
+                return;
+            }
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                    if let Some(val) = &it.value {
+                        self.visit_expression(val);
+                    }
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                    if let Some(val) = &it.value {
+                        self.visit_expression(val);
+                    }
+                }
+                StaticPropertyKey::Dynamic => walk_accessor_property(self, it),
+            }
+        }
+        fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if it.declare {
+                self.in_type_decl += 1;
+                walk_ts_enum_declaration(self, it);
+                self.in_type_decl -= 1;
+                return;
+            }
+            walk_ts_enum_declaration(self, it);
+        }
+        fn visit_ts_enum_member(&mut self, it: &TSEnumMember<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if let Some(name) = it.id.static_name().as_str() {
+                self.record_structural(name);
+            }
+            if let Some(init) = &it.initializer {
+                self.visit_expression(init);
+            }
+        }
+        fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if it.declare {
+                self.in_type_decl += 1;
+                walk_ts_namespace_declaration(self, it);
+                self.in_type_decl -= 1;
+                return;
+            }
+            walk_ts_namespace_declaration(self, it);
+        }
+        fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+            if self.in_type_decl > 0 || self.reached_floor() || it.statements.is_empty() {
+                return;
+            }
+            let is_top_level_body = self.fn_body_depth == 0;
+            let before_rt = self.body_runtime_signals;
+            let before_imp = self.body_dynamic_import_signals;
+            let before_lit_tok_bytes = self.body_tokenized_literal_bytes;
+            self.fn_body_depth += 1;
+            walk_function_body(self, it);
+            self.fn_body_depth -= 1;
+            if is_top_level_body
+                && self.body_runtime_signals == before_rt
+                && self.body_dynamic_import_signals == before_imp
+                && self
+                    .body_tokenized_literal_bytes
+                    .saturating_sub(before_lit_tok_bytes)
+                    < 16
+            {
+                self.profile.has_unsignaled_function_body = true;
+            }
+        }
+        fn visit_arrow_function_body(&mut self, it: &ArrowFunctionBody<'a>) {
+            if self.in_type_decl > 0 || self.reached_floor() {
+                return;
+            }
+            if matches!(it, ArrowFunctionBody::FunctionBody(_)) {
+                walk_arrow_function_body(self, it);
+                return;
+            }
+            let is_top_level_body = self.fn_body_depth == 0;
+            let before_rt = self.body_runtime_signals;
+            let before_imp = self.body_dynamic_import_signals;
+            let before_lit_tok_bytes = self.body_tokenized_literal_bytes;
+            self.fn_body_depth += 1;
+            walk_arrow_function_body(self, it);
+            self.fn_body_depth -= 1;
+            if is_top_level_body
+                && self.body_runtime_signals == before_rt
+                && self.body_dynamic_import_signals == before_imp
+                && self
+                    .body_tokenized_literal_bytes
+                    .saturating_sub(before_lit_tok_bytes)
+                    < 16
+            {
+                self.profile.has_unsignaled_function_body = true;
+            }
+        }
+        fn visit_static_block(&mut self, it: &StaticBlock<'a>) {
+            if self.in_type_decl > 0 || self.reached_floor() || it.body.is_empty() {
+                return;
+            }
+            let is_top_level_body = self.fn_body_depth == 0;
+            let before_rt = self.body_runtime_signals;
+            let before_imp = self.body_dynamic_import_signals;
+            let before_lit_tok_bytes = self.body_tokenized_literal_bytes;
+            self.fn_body_depth += 1;
+            walk_static_block(self, it);
+            self.fn_body_depth -= 1;
+            if is_top_level_body
+                && self.body_runtime_signals == before_rt
+                && self.body_dynamic_import_signals == before_imp
+                && self
+                    .body_tokenized_literal_bytes
+                    .saturating_sub(before_lit_tok_bytes)
+                    < 16
+            {
+                self.profile.has_unsignaled_function_body = true;
+            }
+        }
+        fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if self.in_type_decl == 0 {
+                if let Some(spec) = static_string_from_expr(&it.source) {
+                    self.record_dynamic_import(canonical_dynamic_import_key(spec));
+                    if let Some(options) = &it.options {
+                        self.visit_expression(options);
+                    }
+                    return;
+                }
+                self.record_dynamic_import("dyn:".to_owned());
+            }
+            walk_import_expression(self, it);
+        }
+        fn visit_throw_statement(&mut self, it: &ThrowStatement<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if self.in_type_decl == 0 {
+                self.record_runtime("__throw:");
+            }
+            walk_throw_statement(self, it);
+        }
+        fn visit_ts_as_expression(&mut self, it: &TSAsExpression<'a>) {
+            self.visit_expression(&it.expression);
+        }
+        fn visit_ts_satisfies_expression(&mut self, it: &TSSatisfiesExpression<'a>) {
+            self.visit_expression(&it.expression);
+        }
+        fn visit_ts_type_assertion(&mut self, it: &TSTypeAssertion<'a>) {
+            self.visit_expression(&it.expression);
+        }
+        fn visit_statement(&mut self, it: &Statement<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            walk_statement(self, it);
+        }
+        fn visit_expression(&mut self, it: &Expression<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            walk_expression(self, it);
+        }
+        fn visit_jsx_member_expression(&mut self, it: &JSXMemberExpression<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            walk_jsx_member_expression(self, it);
+        }
+        fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if self.in_type_decl == 0 {
+                self.profile.has_jsx = true;
+                if self.fn_body_depth == 0 {
+                    self.profile.has_top_level_jsx = true;
+                }
+                match &it.name {
+                    JSXElementName::Identifier(ident) => {
+                        self.record_jsx_tag(ident.name.as_str().to_owned());
+                    }
+                    JSXElementName::NamespacedName(ns) => {
+                        self.record_jsx_tag(format!(
+                            "{}:{}",
+                            ns.namespace.name.as_str(),
+                            ns.name.name.as_str()
+                        ));
+                    }
+                    JSXElementName::IdentifierReference(ident) => {
+                        self.record_jsx_component_tag(ident.name.as_str().to_owned());
+                    }
+                    JSXElementName::MemberExpression(me) => {
+                        self.record_jsx_member_tag(jsx_member_expr_path(me));
+                    }
+                    JSXElementName::ThisExpression(_) => {
+                        self.record_jsx_component_tag("this".to_owned());
+                    }
+                }
+            }
+            walk_jsx_opening_element(self, it);
+        }
+        fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if self.in_type_decl == 0 {
+                match &it.name {
+                    JSXAttributeName::Identifier(ident) => {
+                        self.record_jsx_attr(ident.name.as_str().to_owned());
+                    }
+                    JSXAttributeName::NamespacedName(ns) => {
+                        self.record_jsx_attr(format!(
+                            "{}:{}",
+                            ns.namespace.name.as_str(),
+                            ns.name.name.as_str()
+                        ));
+                    }
+                }
+            }
+            walk_jsx_attribute(self, it);
+        }
+        fn visit_jsx_fragment(&mut self, it: &JSXFragment<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if self.in_type_decl == 0 {
+                self.profile.has_jsx = true;
+                if self.fn_body_depth == 0 {
+                    self.profile.has_top_level_jsx = true;
+                }
+            }
+            walk_jsx_fragment(self, it);
+        }
+        fn visit_jsx_text(&mut self, it: &JSXText<'a>) {
+            if self.in_type_decl == 0 {
+                let trimmed = it.value.as_str().trim();
+                if !trimmed.is_empty() {
+                    self.record_jsx_text(trimmed);
+                }
+            }
+        }
+        fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
+            if self.in_type_decl > 0 || self.fn_body_depth == 0 {
+                self.record_structural(it.name.as_str());
+            }
+        }
+        fn visit_binding_property(&mut self, it: &BindingProperty<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_binding_key(&name);
+                    self.visit_binding_pattern(&it.value);
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    self.visit_binding_pattern(&it.value);
+                }
+                StaticPropertyKey::Dynamic => walk_binding_property(self, it),
+            }
+        }
+        fn visit_assignment_target_property_identifier(
+            &mut self,
+            it: &AssignmentTargetPropertyIdentifier<'a>,
+        ) {
+            if self.reached_floor() {
+                return;
+            }
+            self.record_binding_key(it.binding.name.as_str());
+            walk_assignment_target_property_identifier(self, it);
+        }
+        fn visit_assignment_target_property_property(
+            &mut self,
+            it: &AssignmentTargetPropertyProperty<'a>,
+        ) {
+            if self.reached_floor() {
+                return;
+            }
+            match classify_static_property_key(&it.name) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_binding_key(&name);
+                    self.visit_assignment_target_maybe_default(&it.binding);
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    self.visit_assignment_target_maybe_default(&it.binding);
+                }
+                StaticPropertyKey::Dynamic => walk_assignment_target_property_property(self, it),
+            }
+        }
+        fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    self.visit_expression(&it.value);
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    self.visit_expression(&it.value);
+                }
+                StaticPropertyKey::Dynamic => walk_object_property(self, it),
+            }
+        }
+        fn visit_object_method_property(&mut self, it: &ObjectMethodProperty<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::Function);
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::Function);
+                }
+                StaticPropertyKey::Dynamic => walk_object_method_property(self, it),
+            }
+        }
+        fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if it.declare
+                || matches!(
+                    it.r#type,
+                    PropertyDefinitionType::TSAbstractPropertyDefinition
+                )
+            {
+                self.in_type_decl += 1;
+                if let StaticPropertyKey::Name(name) = classify_static_property_key(&it.key) {
+                    self.record_structural(&name);
+                }
+                if let Some(ta) = &it.type_annotation {
+                    self.visit_ts_type_annotation(ta);
+                }
+                self.in_type_decl -= 1;
+                return;
+            }
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                    if let Some(val) = &it.value {
+                        self.visit_expression(val);
+                    }
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                    if let Some(val) = &it.value {
+                        self.visit_expression(val);
+                    }
+                }
+                StaticPropertyKey::Dynamic => walk_property_definition(self, it),
+            }
+        }
+        fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
+            if self.in_type_decl == 0 {
+                if let Some(text) = it.value.as_str() {
+                    self.record_literal_text(text);
+                } else {
+                    self.record_literal_bytes_only(it.value.len());
+                }
+            }
+        }
+        fn visit_template_element(&mut self, it: &TemplateElement<'a>) {
+            if self.in_type_decl == 0 {
+                match &it.value.cooked {
+                    Some(cooked) => {
+                        if let Some(text) = cooked.as_str() {
+                            self.record_literal_text(text);
+                        } else {
+                            self.record_literal_bytes_only(cooked.len());
+                        }
+                    }
+                    None => self.record_literal_text(it.value.raw.as_str()),
+                }
+            }
+        }
+        fn visit_reg_exp_literal(&mut self, it: &RegExpLiteral<'a>) {
+            if self.in_type_decl == 0 {
+                self.record_literal_text(it.regex.pattern.text.as_str());
+            }
+        }
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            if self.in_type_decl > 0 {
+                self.record_structural(it.name.as_str());
+            } else {
+                self.record_runtime(it.name.as_str());
+            }
+        }
+        fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            self.visit_expression(&it.object);
+            if self.in_type_decl > 0 {
+                self.record_structural(it.property.name.as_str());
+            } else {
+                self.record_runtime(it.property.name.as_str());
+            }
+        }
+        fn visit_private_field_expression(&mut self, it: &PrivateFieldExpression<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            self.visit_expression(&it.object);
+            if self.in_type_decl == 0 {
+                self.record_runtime(it.field.name.as_str());
+            }
+        }
+    }
+
+    let mut source_type = SourceType::from_path(path_hint).unwrap_or_else(|_| SourceType::tsx());
+    if source_type.is_javascript() && !source_type.is_jsx() {
+        source_type = source_type.with_jsx(true);
+    }
+    with_oxc_stack_floor(|stack_floor_opt| {
+        let stack_floor = stack_floor_opt?;
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, source, source_type)
+            .with_options(ParseOptions {
+                stack_floor,
+                speculation_budget: parse_speculation_budget(source),
+                ..ParseOptions::default()
+            })
+            .parse();
+        if parsed.speculation_budget_exhausted
+            || parsed.stack_exhausted
+            || parsed.diagnostics.errors().next().is_some()
+        {
+            return None;
+        }
+        let mut collector = SmallWiringAstCollector {
+            profile: SmallWiringAstProfile::default(),
+            fn_body_depth: 0,
+            body_runtime_signals: 0,
+            body_dynamic_import_signals: 0,
+            body_tokenized_literal_bytes: 0,
+            in_type_decl: 0,
+            stack_floor,
+            stopped: false,
+        };
+        let walk_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            collector.visit_program(&parsed.program);
+        }));
+        match walk_res {
+            Ok(()) if !collector.stopped => Some(collector.profile),
+            Ok(()) => None,
+            Err(payload) => {
+                if payload.is::<VisitorStackExhausted>() {
+                    None
+                } else {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        }
+    })
+}
+
 /// Well-known tool/IDE/VCS dot-directories skipped at a member root in
 /// governance mode while still scanning user dot-directories like `.internal/`.
 static GOVERNANCE_ROOT_SKIP_DOT_DIRS: &[&str] = &[
@@ -3329,6 +4570,21 @@ pub fn scan_single_file_edges_in_dir(
     member_dir: &Path,
     relative_file: &str,
 ) -> io::Result<Option<ScannedSourceFile>> {
+    scan_single_file_edges_in_dir_with_max_bytes(
+        member_dir,
+        relative_file,
+        SOURCE_SCAN_MAX_FILE_BYTES,
+    )
+}
+
+/// Same as `scan_single_file_edges_in_dir`, with a caller-specified per-file
+/// byte cap (for example, allowing larger compiled JS bundles inside `dist/`
+/// under an aggregate bridge byte budget).
+pub fn scan_single_file_edges_in_dir_with_max_bytes(
+    member_dir: &Path,
+    relative_file: &str,
+    max_file_bytes: u64,
+) -> io::Result<Option<ScannedSourceFile>> {
     if relative_file.is_empty()
         || relative_file.starts_with('/')
         || relative_file.contains('\\')
@@ -3424,17 +4680,17 @@ pub fn scan_single_file_edges_in_dir(
         return Ok(None);
     }
     let opened_bytes = metadata.len();
-    if opened_bytes > SOURCE_SCAN_MAX_FILE_BYTES {
+    if opened_bytes > max_file_bytes {
         return Err(scan_limit_error(
             "per-file byte",
-            SOURCE_SCAN_MAX_FILE_BYTES,
+            max_file_bytes,
             &display_path,
         ));
     }
     let content = lpm_common::read_text_file_capped_from_open_file_with_known_size(
         opened.into_std(),
         &display_path,
-        SOURCE_SCAN_MAX_FILE_BYTES,
+        max_file_bytes,
         opened_bytes,
     )
     .map_err(|source| io::Error::new(io::ErrorKind::InvalidData, source))?;
@@ -3795,13 +5051,81 @@ fn parse_edges_from_source_inner(
     ))
 }
 
+fn jsx_member_expr_path(mut me: &JSXMemberExpression<'_>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    loop {
+        parts.push(me.property.name.as_str());
+        match &me.object {
+            JSXMemberExpressionObject::MemberExpression(inner) => me = inner,
+            JSXMemberExpressionObject::IdentifierReference(ident) => {
+                parts.push(ident.name.as_str());
+                break;
+            }
+            JSXMemberExpressionObject::ThisExpression(_) => {
+                parts.push("this");
+                break;
+            }
+        }
+    }
+    parts.reverse();
+    parts.join(".")
+}
+
+enum StaticPropertyKey {
+    Dynamic,
+    NonUtf8,
+    Name(String),
+}
+
+fn classify_static_property_key(key: &PropertyKey<'_>) -> StaticPropertyKey {
+    if let Some(spn) = key.static_name() {
+        return match spn.as_str() {
+            Some(name) => StaticPropertyKey::Name(name.to_owned()),
+            None => StaticPropertyKey::NonUtf8,
+        };
+    }
+    let Some(expr) = key.as_expression() else {
+        return StaticPropertyKey::Dynamic;
+    };
+    match unwrap_ts_and_parens(expr) {
+        Expression::StringLiteral(lit) => match lit.value.as_str() {
+            Some(s) => StaticPropertyKey::Name(s.to_owned()),
+            None => StaticPropertyKey::NonUtf8,
+        },
+        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() && tpl.quasis.len() == 1 => {
+            match tpl.quasis[0].value.cooked.as_ref() {
+                Some(cooked) => match cooked.as_str() {
+                    Some(s) => StaticPropertyKey::Name(s.to_owned()),
+                    None => StaticPropertyKey::NonUtf8,
+                },
+                None => StaticPropertyKey::Name(tpl.quasis[0].value.raw.as_str().to_owned()),
+            }
+        }
+        Expression::NumericLiteral(num) => {
+            StaticPropertyKey::Name(oxc_syntax::number::ToJsString::to_js_string(&num.value))
+        }
+        Expression::BigIntLiteral(bi) => StaticPropertyKey::Name(bi.value.as_str().to_owned()),
+        Expression::BooleanLiteral(b) => {
+            StaticPropertyKey::Name(if b.value { "true" } else { "false" }.to_owned())
+        }
+        Expression::NullLiteral(_) => StaticPropertyKey::Name("null".to_owned()),
+        Expression::RegExpLiteral(re) => {
+            StaticPropertyKey::Name(format!("/{}/{}", re.regex.pattern.text, re.regex.flags))
+        }
+        _ => StaticPropertyKey::Dynamic,
+    }
+}
+
+fn unwrap_ts_and_parens<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a> {
+    expr.get_inner_expression()
+}
+
 fn static_string_from_expr<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
-    match expr {
+    match unwrap_ts_and_parens(expr) {
         Expression::StringLiteral(lit) => lit.value.as_str(),
         Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() && tpl.quasis.len() == 1 => {
             tpl.quasis[0].value.cooked.as_ref().and_then(|s| s.as_str())
         }
-        Expression::ParenthesizedExpression(paren) => static_string_from_expr(&paren.expression),
         _ => None,
     }
 }
@@ -3811,11 +5135,40 @@ fn static_string_from_arg<'a>(arg: &'a Argument<'a>) -> Option<&'a str> {
 }
 
 fn is_require_callee(callee: &Expression<'_>) -> bool {
-    match callee {
+    let mut expr = unwrap_ts_and_parens(callee);
+    if let Expression::ChainExpression(chain) = expr {
+        match &chain.expression {
+            ChainElement::StaticMemberExpression(member) => {
+                return matches!(
+                    unwrap_ts_and_parens(&member.object),
+                    Expression::Identifier(obj) if obj.name.as_str() == "module"
+                ) && member.property.name.as_str() == "require";
+            }
+            ChainElement::ComputedMemberExpression(member) => {
+                return matches!(
+                    unwrap_ts_and_parens(&member.object),
+                    Expression::Identifier(obj) if obj.name.as_str() == "module"
+                ) && static_string_from_expr(&member.expression) == Some("require");
+            }
+            ChainElement::TSNonNullExpression(nn) => {
+                expr = unwrap_ts_and_parens(&nn.expression);
+            }
+            _ => return false,
+        }
+    }
+    match expr {
         Expression::Identifier(ident) => ident.name.as_str() == "require",
         Expression::StaticMemberExpression(member) => {
-            matches!(&member.object, Expression::Identifier(obj) if obj.name.as_str() == "module")
-                && member.property.name.as_str() == "require"
+            matches!(
+                unwrap_ts_and_parens(&member.object),
+                Expression::Identifier(obj) if obj.name.as_str() == "module"
+            ) && member.property.name.as_str() == "require"
+        }
+        Expression::ComputedMemberExpression(member) => {
+            matches!(
+                unwrap_ts_and_parens(&member.object),
+                Expression::Identifier(obj) if obj.name.as_str() == "module"
+            ) && static_string_from_expr(&member.expression) == Some("require")
         }
         _ => false,
     }
@@ -3949,19 +5302,11 @@ type PackageEdgeMetadata = (
     Vec<String>,
 );
 
-fn parse_package_json_edge_metadata(
-    json_text: &str,
+/// Extract `package.json#imports` mappings from an already-parsed JSON object.
+pub fn parse_subpath_imports_from_json_value(
+    value: &serde_json::Value,
     strict: bool,
-) -> io::Result<PackageEdgeMetadata> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json_text) else {
-        if strict {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed package.json",
-            ));
-        }
-        return Ok((HashMap::new(), None, Vec::new()));
-    };
+) -> io::Result<HashMap<String, Option<Vec<String>>>> {
     let mut subpath_imports = HashMap::new();
     if let Some(imports) = value.get("imports").and_then(serde_json::Value::as_object) {
         for (key, target_value) in imports {
@@ -3991,6 +5336,23 @@ fn parse_package_json_edge_metadata(
             }
         }
     }
+    Ok(subpath_imports)
+}
+
+fn parse_package_json_edge_metadata(
+    json_text: &str,
+    strict: bool,
+) -> io::Result<PackageEdgeMetadata> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json_text) else {
+        if strict {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed package.json",
+            ));
+        }
+        return Ok((HashMap::new(), None, Vec::new()));
+    };
+    let subpath_imports = parse_subpath_imports_from_json_value(&value, strict)?;
 
     let package_exports = value.get("exports").and_then(|v| {
         matches!(

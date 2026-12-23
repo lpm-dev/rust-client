@@ -3634,6 +3634,7 @@ dependencies = [
  "futures",
  "futures-util",
  "glob",
+ "globset",
  "hex",
  "hmac 0.13.0",
  "httpdate",
@@ -3796,6 +3797,7 @@ dependencies = [
 name = "lpm-cli-config"
 version = "0.90.0"
 dependencies = [
+ "globset",
  "libc",
  "lpm-cli-test-support",
  "lpm-common",

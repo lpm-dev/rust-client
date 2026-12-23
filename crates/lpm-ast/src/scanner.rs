@@ -1796,12 +1796,15 @@ pub(crate) fn needs_runtime_import_ast_walk(bytes: &[u8]) -> bool {
 }
 
 /// Edge-scanner variant of `needs_runtime_import_ast_walk` that also triggers
-/// when `module.require(...)` (or any `.require(...)`) appears without a bare
-/// `require(...)` call in the same file.
+/// when `module.require(...)`, computed `module['require'](...)`, or any
+/// backslash-escaped `module[...]` key appears without a bare `require(...)`
+/// call in the same file.
 pub(crate) fn needs_edge_runtime_import_ast_walk(bytes: &[u8]) -> bool {
     contains_require_call_candidate(bytes, true)
         || contains_keyword_before_any(bytes, b"import", b"(<-")
         || memchr::memmem::find(bytes, b"\\u").is_some()
+        || (memchr::memmem::find(bytes, b"module").is_some()
+            && memchr::memchr(b'\\', bytes).is_some())
 }
 
 #[inline]
@@ -1874,6 +1877,7 @@ fn contains_require_call_candidate(bytes: &[u8], include_member_require: bool) -
             }
             if (b == b'/' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'*'))
                 || matches!(b, b'(' | b'!' | b'<' | b'?' | b')' | b'-')
+                || (include_member_require && matches!(b, b'\'' | b'"' | b'`'))
                 || starts_with_keyword(bytes, i, b"as")
                 || starts_with_keyword(bytes, i, b"satisfies")
             {

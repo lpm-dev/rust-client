@@ -2705,3 +2705,533 @@ fn workspace_impact_json_contract_traces_all_four_edges_and_focus_warning() {
     }
     "###);
 }
+
+#[test]
+fn workspace_check_json_contract_reports_violations_and_against_policy_tampering() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "governance-contract-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "lpm.toml",
+        r#"
+[workspace.rules]
+singletons = ["react"]
+no-circular-workspace-deps = "error"
+
+[[workspace.boundaries]]
+from = "packages/core"
+deny = ["apps/*"]
+"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0"}"#,
+    );
+    project.write_file("packages/core/src/index.ts", "export const core = 1;\n");
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"}}"#,
+    );
+    project.write_file(
+        "apps/web/src/index.ts",
+        "import { core } from '@acme/core';\nexport const web = core;\n",
+    );
+    lpm(&project).args(["install"]).assert().success();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(project.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "LPM Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lpm.dev")
+            .env("GIT_COMMITTER_NAME", "LPM Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lpm.dev")
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "baseline governance"]);
+
+    // 1. Clean workspace passes `lpm workspace check --json`.
+    let pass_out = lpm(&project)
+        .args(["workspace", "check", "--json"])
+        .output()
+        .expect("run workspace check pass");
+    assert!(
+        pass_out.status.success(),
+        "expected clean check to pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr),
+    );
+    let pass_env = parse_json_output(&pass_out.stdout);
+    insta::assert_json_snapshot!(pass_env, @r###"
+    {
+      "success": true,
+      "workspace_wide": true,
+      "focus": {
+        "active": false,
+        "source": "none",
+        "filters": [],
+        "member_count": 2,
+        "workspace_member_count": 2,
+        "unchecked_dependents": []
+      },
+      "rules_evaluated": {
+        "singletons": 1,
+        "no_circular_workspace_deps": "error",
+        "boundaries": 1
+      },
+      "singleton_violations": [],
+      "circular_violations": [],
+      "boundary_violations": [],
+      "policy_tampering": []
+    }
+    "###);
+
+    // 2. Agent introduces a boundary violation AND weakens lpm.toml so head rules pass.
+    project.write_file(
+        "packages/core/src/index.ts",
+        "import { web } from '../../../apps/web/src/index';\nexport const core = web;\n",
+    );
+    project.write_file(
+        "lpm.toml",
+        r#"
+[workspace.rules]
+singletons = []
+no-circular-workspace-deps = "warn"
+"#,
+    );
+
+    let tamper_out = lpm(&project)
+        .args(["workspace", "check", "--against", "HEAD", "--json"])
+        .output()
+        .expect("run workspace check --against HEAD");
+    assert!(
+        !tamper_out.status.success(),
+        "expected tampered policy check to fail"
+    );
+    let tamper_env = parse_json_output(&tamper_out.stdout);
+    assert_eq!(tamper_env["error_code"], "policy_tampering");
+    assert_eq!(tamper_env["remediation"]["actor"], "human");
+    assert!(
+        !tamper_env["boundary_violations"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "check(H, P_base) must still catch boundary violation under base policy: {tamper_env:#}"
+    );
+    assert_eq!(
+        tamper_env["boundary_violations"][0]["policy_source"],
+        "base"
+    );
+    let mut redacted = tamper_env;
+    let real_sha = redacted["against"]["base_commit"]
+        .as_str()
+        .expect("against.base_commit must be a string")
+        .to_string();
+    assert_eq!(
+        real_sha.len(),
+        40,
+        "base_commit should be a full 40-char SHA"
+    );
+    redacted["against"]["base_commit"] = serde_json::json!("[COMMIT_SHA]");
+    if let Some(cmd) = redacted["remediation"]["command"].as_str() {
+        redacted["remediation"]["command"] =
+            serde_json::json!(cmd.replace(&real_sha, "[COMMIT_SHA]"));
+    }
+    insta::assert_json_snapshot!(redacted, @r###"
+    {
+      "success": false,
+      "error": "workspace governance policy in lpm.toml was weakened relative to `HEAD` (4 tampering finding(s))",
+      "error_code": "policy_tampering",
+      "workspace_wide": true,
+      "focus": {
+        "active": false,
+        "source": "none",
+        "filters": [],
+        "member_count": 2,
+        "workspace_member_count": 2,
+        "unchecked_dependents": []
+      },
+      "against": {
+        "base_ref": "HEAD",
+        "base_commit": "[COMMIT_SHA]",
+        "base_lpm_toml_present": true
+      },
+      "rules_evaluated": {
+        "singletons": 1,
+        "no_circular_workspace_deps": "error",
+        "boundaries": 1
+      },
+      "singleton_violations": [],
+      "circular_violations": [],
+      "boundary_violations": [
+        {
+          "severity": "error",
+          "policy_source": "base",
+          "rule_from": "packages/core",
+          "matched_deny": "apps/*",
+          "from_member": "@acme/core",
+          "from_path": "packages/core",
+          "source_file": "packages/core/src/index.ts",
+          "line": 1,
+          "edge_class": "relative_import",
+          "specifier": "../../../apps/web/src/index",
+          "target": "@acme/web (apps/web/src/index)",
+          "message": "`packages/core/src/index.ts:1` (relative_import) imports `../../../apps/web/src/index` -> `@acme/web (apps/web/src/index)`, violating boundary `from = \"packages/core\"` deny `\"apps/*\"`"
+        }
+      ],
+      "policy_tampering": [
+        {
+          "code": "boundary_coverage_reduced",
+          "rule": "workspace.boundaries",
+          "detail": "edge `@acme/core` (packages/core) -> `@acme/web` (apps/web) was denied under base policy but is permitted under head policy",
+          "base_value": "deny packages/core -> apps/web",
+          "head_value": "allowed"
+        },
+        {
+          "code": "boundary_rule_removed",
+          "rule": "workspace.boundaries",
+          "detail": "boundary rule `from = \"packages/core\"` / `deny = [\"apps/*\"]` from base policy was removed or altered in head lpm.toml",
+          "base_value": "from=packages/core, deny=apps/*",
+          "head_value": "<removed_or_altered>"
+        },
+        {
+          "code": "rule_severity_relaxed",
+          "rule": "workspace.rules.no-circular-workspace-deps",
+          "detail": "`no-circular-workspace-deps` was relaxed from \"error\" to \"warn\"",
+          "base_value": "error",
+          "head_value": "warn"
+        },
+        {
+          "code": "singleton_removed",
+          "rule": "workspace.rules.singletons",
+          "detail": "singleton `react` present in base policy was removed from head lpm.toml",
+          "base_value": "react",
+          "head_value": "<removed>"
+        }
+      ],
+      "remediation": {
+        "actor": "human",
+        "summary": "Restore the baseline governance rules from `HEAD` or obtain independent human review for policy changes.",
+        "command": "git diff [COMMIT_SHA] -- lpm.toml"
+      }
+    }
+    "###);
+
+    // 3. `lpm verify --json` fails fast in Stage 2 (`workspace_governance`) when
+    //    `lpm.toml` governance rules are violated.
+    project.write_file(
+        "lpm.toml",
+        r#"
+[[workspace.boundaries]]
+from = "packages/core"
+deny = ["apps/*"]
+"#,
+    );
+    lpm(&project).args(["install"]).assert().success();
+    let verify_out = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("run lpm verify with governance failure");
+    assert!(
+        !verify_out.status.success(),
+        "lpm verify must fail when workspace governance rules fail"
+    );
+    let verify_env = parse_json_output(&verify_out.stdout);
+    assert_eq!(verify_env["success"], false);
+    assert_eq!(verify_env["steps"][0]["name"], "install_freshness");
+    assert_eq!(verify_env["steps"][0]["status"], "passed");
+    assert_eq!(verify_env["steps"][1]["name"], "workspace_governance");
+    assert_eq!(verify_env["steps"][1]["status"], "failed");
+    assert_eq!(verify_env["failures"][0]["step"], "workspace_governance");
+    assert_eq!(
+        verify_env["failures"][0]["rerun_command"],
+        "lpm workspace check --json"
+    );
+}
+
+#[test]
+fn verify_handles_padded_config_values_and_circular_governance_before_topo_error() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-cycle-ws",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "lpm.toml",
+        r#"
+resolution-mode = " HIGHEST "
+pm-on-fail = " WARN "
+
+[workspace.rules]
+no-circular-workspace-deps = "error"
+"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@acme/a","version":"1.0.0","dependencies":{"@acme/b":"workspace:*"}}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@acme/b","version":"1.0.0","dependencies":{"@acme/a":"workspace:*"}}"#,
+    );
+    lpm(&project).args(["install"]).assert().success();
+
+    // With `no-circular-workspace-deps = "error"`, `lpm verify --json` must report a structured
+    // `workspace_governance` failure rather than crashing early in `topological_levels()`.
+    let err_out = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("run verify with circular error");
+    assert!(!err_out.status.success());
+    let err_env = parse_json_output(&err_out.stdout);
+    assert_eq!(err_env["success"], false);
+    assert_eq!(err_env["steps"][1]["name"], "workspace_governance");
+    assert_eq!(err_env["steps"][1]["status"], "failed");
+    assert_eq!(err_env["failures"][0]["step"], "workspace_governance");
+
+    // With `no-circular-workspace-deps = "warn"`, `lpm verify --json` passes governance with a warning.
+    project.write_file(
+        "lpm.toml",
+        r#"
+resolution-mode = " HIGHEST "
+pm-on-fail = " WARN "
+
+[workspace.rules]
+no-circular-workspace-deps = "warn"
+"#,
+    );
+    lpm(&project).args(["install"]).assert().success();
+    let warn_out = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("run verify with circular warn");
+    assert!(
+        warn_out.status.success(),
+        "expected verify with warn-only circular rule to pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&warn_out.stdout),
+        String::from_utf8_lossy(&warn_out.stderr),
+    );
+    let warn_env = parse_json_output(&warn_out.stdout);
+    assert_eq!(warn_env["success"], true);
+    assert_eq!(warn_env["steps"][1]["name"], "workspace_governance");
+    assert_eq!(warn_env["steps"][1]["status"], "passed");
+}
+
+#[test]
+fn workspace_check_against_catches_member_eviction_and_ignores_git_replace() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "tamper-hardening-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "lpm.toml",
+        r#"
+[[workspace.boundaries]]
+from = "packages/core"
+deny = ["apps/*"]
+"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0"}"#,
+    );
+    project.write_file("packages/core/src/index.ts", "export const core = 1;\n");
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0"}"#,
+    );
+    project.write_file("apps/web/src/index.ts", "export const web = 1;\n");
+    lpm(&project).args(["install"]).assert().success();
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(project.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "LPM Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lpm.dev")
+            .env("GIT_COMMITTER_NAME", "LPM Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lpm.dev")
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "baseline"]);
+    let base_sha = run_git(&["rev-parse", "HEAD"]);
+
+    // 1. Agent evicts `packages/core` from `workspaces` without touching `lpm.toml`,
+    //    and adds a forbidden import from `packages/core/src/index.ts` to `apps/web`.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "tamper-hardening-ws",
+            "private": true,
+            "workspaces": ["packages/*", "!packages/core", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/core/src/index.ts",
+        "import { web } from '../../../apps/web/src/index';\nexport const core = web;\n",
+    );
+
+    let evict_out = lpm(&project)
+        .args(["workspace", "check", "--against", &base_sha, "--json"])
+        .output()
+        .expect("run workspace check after member eviction");
+    assert!(!evict_out.status.success());
+    let evict_env = parse_json_output(&evict_out.stdout);
+    assert_eq!(evict_env["error_code"], "policy_tampering");
+    assert!(
+        evict_env["policy_tampering"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["code"] == "governed_member_removed_or_renamed"),
+        "expected governed_member_removed_or_renamed tampering finding: {evict_env:#}"
+    );
+    assert!(
+        !evict_env["boundary_violations"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "check(H, P_base) must still scan evicted member dir: {evict_env:#}"
+    );
+
+    // 2. Restore package.json and try to spoof base `lpm.toml` via `git replace` on the blob.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "tamper-hardening-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file("lpm.toml", "");
+    let base_lpm_blob = run_git(&["rev-parse", &format!("{base_sha}:lpm.toml")]);
+    let empty_blob = run_git(&["hash-object", "-w", "lpm.toml"]);
+    run_git(&["replace", &base_lpm_blob, &empty_blob]);
+
+    let replace_out = lpm(&project)
+        .args(["workspace", "check", "--against", &base_sha, "--json"])
+        .output()
+        .expect("run workspace check under git replace");
+    assert!(
+        !replace_out.status.success(),
+        "git replace must not defeat --against base policy reading"
+    );
+    let replace_env = parse_json_output(&replace_out.stdout);
+    assert_eq!(replace_env["error_code"], "policy_tampering");
+}
+
+#[test]
+fn verify_affected_filter_preserves_baseline_and_warn_cycle_preserves_acyclic_topo_ordering() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-affected-filter-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "lpm.toml",
+        r#"
+[[workspace.boundaries]]
+from = "packages/core"
+deny = ["apps/*"]
+"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0"}"#,
+    );
+    project.write_file("packages/core/src/index.ts", "export const core = 1;\n");
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0"}"#,
+    );
+    project.write_file("apps/web/src/leak.ts", "export const leak = 1;\n");
+    lpm(&project).args(["install"]).assert().success();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(project.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "LPM Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lpm.dev")
+            .env("GIT_COMMITTER_NAME", "LPM Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lpm.dev")
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "baseline"]);
+
+    // 1. Delete head `lpm.toml` and introduce a forbidden import; `verify --affected=HEAD --filter @acme/core`
+    //    must STILL run `workspace_governance` against baseline and fail with `workspace_governance`.
+    project.write_file("lpm.toml", "");
+    project.write_file(
+        "packages/core/src/index.ts",
+        "import { leak } from '../../../apps/web/src/leak';\nexport const core = leak;\n",
+    );
+    lpm(&project).args(["install"]).assert().success();
+
+    let out = lpm(&project)
+        .args([
+            "verify",
+            "--affected=HEAD",
+            "--filter",
+            "@acme/core",
+            "--json",
+        ])
+        .output()
+        .expect("run verify --affected --filter");
+    assert!(
+        !out.status.success(),
+        "verify --affected --filter must enforce baseline governance:\nstdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let env = parse_json_output(&out.stdout);
+    assert_eq!(env["steps"][1]["name"], "workspace_governance");
+    assert_eq!(env["steps"][1]["status"], "failed");
+    assert!(
+        env["failures"][0]["rerun_command"]
+            .as_str()
+            .is_some_and(|c| c.contains("--against HEAD")),
+        "rerun_command must preserve --against HEAD: {env:#}"
+    );
+}

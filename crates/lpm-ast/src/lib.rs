@@ -8,15 +8,18 @@ pub mod scanner;
 
 pub use edges::{
     DiscoveredSymlink, EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdge,
-    ModuleEdgeKind, ResolvedWorkspaceEdgeTarget, ScannedSourceFile, SkippedSourceFile,
-    SpecifierClass, TsconfigPathMapping, WorkspaceEdgeTarget, classify_specifier,
-    expand_wildcard_bounded, is_governance_skipped_member_subpath, is_governance_skipped_root_dir,
-    is_unc_or_device_path, is_unc_path_inside_allowed_root, resolve_absolute_path_in_workspace,
-    resolve_edge_targets, resolve_edge_targets_with_lexical_paths, resolve_edge_targets_with_root,
-    resolve_member_relative_to_workspace, resolve_relative_posix_path, resolve_subpath_import,
-    resolve_tsconfig_alias, run_in_scan_pool, safe_canonicalize_confined,
-    safe_canonicalize_unc_checked, scan_member_edges_checked, scan_member_edges_with_options,
-    scan_single_file_edges_in_dir, strip_windows_drive_verbatim_prefix,
+    ModuleEdgeKind, NestedSubpathImportsOverlay, ResolvedWorkspaceEdgeTarget, ScannedSourceFile,
+    SkippedSourceFile, SpecifierClass, SubpathImportsMap, TsconfigPathMapping, WorkspaceEdgeTarget,
+    classify_specifier, expand_wildcard_bounded, is_governance_skipped_member_subpath,
+    is_governance_skipped_root_dir, is_unc_or_device_path, is_unc_path_inside_allowed_root,
+    parse_subpath_imports_from_json_value, resolve_absolute_path_in_workspace,
+    resolve_edge_targets, resolve_edge_targets_with_lexical_paths,
+    resolve_edge_targets_with_nested_overlay, resolve_edge_targets_with_root,
+    resolve_member_relative_to_workspace, resolve_relative_posix_path,
+    resolve_relative_with_bounce_back, resolve_subpath_import, resolve_tsconfig_alias,
+    run_in_scan_pool, safe_canonicalize_confined, safe_canonicalize_unc_checked,
+    scan_member_edges_checked, scan_member_edges_with_options, scan_single_file_edges_in_dir,
+    scan_single_file_edges_in_dir_with_max_bytes, strip_windows_drive_verbatim_prefix,
 };
 pub use phantom::{
     ImportVerification, PhantomDepResult, PhantomImport, UnresolvedImport,

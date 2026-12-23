@@ -234,7 +234,17 @@ fn lpm_toml_schema_accepts_valid_config_and_rejects_unknown_keys() {
         "workspace": {
             "concurrency": 4,
             "changed-files-ignore-pattern": ["**/README.md"],
-            "test-pattern": "**/*.test.ts"
+            "test-pattern": "**/*.test.ts",
+            "rules": {
+                "singletons": ["react", "react-dom"],
+                "no-circular-workspace-deps": "error"
+            },
+            "boundaries": [
+                {
+                    "from": "packages/core/*",
+                    "deny": ["apps/*", "packages/ui/*"]
+                }
+            ]
         },
         "sandbox": {
             "mode": "strict",

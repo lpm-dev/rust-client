@@ -144,6 +144,7 @@ struct VerifyPlan {
     has_selected_workspace_members: bool,
     workspace_member_count: usize,
     scoped_freshness_dirs: Option<Vec<PathBuf>>,
+    topo_cycle_error: Option<String>,
 }
 
 impl VerifyPlan {
@@ -330,6 +331,141 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                 options.json,
             );
         }
+    }
+
+    // Workspace governance (`lpm workspace check`) when rules are configured
+    // in head `lpm.toml` or in the `--affected` baseline commit.
+    let mut circular_warn_allowed = false;
+    if let Some(ws) = workspace.as_ref() {
+        let head_cfg = lpm_cli_config::project_config::load_project_config_dir(&ws.root)?;
+        circular_warn_allowed = head_cfg
+            .as_ref()
+            .and_then(|c| c.workspace.as_ref())
+            .and_then(|w| w.rules.as_ref())
+            .and_then(|r| r.no_circular_workspace_deps)
+            == Some(lpm_cli_config::project_config::WorkspaceRuleSeverity::Warn);
+        // Honor `scope.base_ref` for BOTH `"affected"` and `"affected+filter"`
+        // so adding `--filter` never disables baseline anti-tampering checks.
+        let against_ref = scope.base_ref.as_deref();
+        let gov_start = Instant::now();
+        let make_gov_rerun_argv = |base: Option<&str>| {
+            let mut argv = vec![
+                "lpm".to_string(),
+                "workspace".to_string(),
+                "check".to_string(),
+            ];
+            if let Some(base_ref) = base {
+                argv.push("--against".to_string());
+                argv.push(base_ref.to_string());
+            }
+            argv.push("--json".to_string());
+            argv
+        };
+        let gov_outcome =
+            match crate::commands::workspace_check::prepare_workspace_governance_for_verify(
+                ws,
+                head_cfg.as_ref(),
+                against_ref,
+            ) {
+                Ok(Some(prepared)) => Some(
+                    crate::commands::workspace_check::evaluate_prepared_workspace_check(
+                        ws,
+                        head_cfg.as_ref(),
+                        prepared,
+                    ),
+                ),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            };
+        if let Some(result) = gov_outcome {
+            match result {
+                Ok(gov_report) if gov_report.success => {
+                    let warn_reason =
+                        crate::commands::workspace_check::format_governance_warnings(&gov_report);
+                    steps.push(VerifyStepReport {
+                        name: "workspace_governance",
+                        status: "passed",
+                        targets_run: None,
+                        cached: None,
+                        reason: warn_reason,
+                        duration_ms: gov_start.elapsed().as_millis() as u64,
+                    });
+                }
+                Ok(gov_report) => {
+                    let tail = crate::commands::workspace_check::format_compact_governance_failure(
+                        &gov_report,
+                    );
+                    let reason = gov_report
+                        .error
+                        .unwrap_or_else(|| "workspace governance check failed".to_string());
+                    let rerun_argv = make_gov_rerun_argv(against_ref);
+                    let rerun_command = format_rerun_command(&rerun_argv);
+                    log_writer.write_entry("workspace_governance", &tail);
+                    failures.push(VerifyFailure {
+                        step: "workspace_governance",
+                        package: None,
+                        script: None,
+                        exit_code: Some(1),
+                        failure_tail: tail,
+                        rerun_command,
+                        rerun_argv,
+                    });
+                    steps.push(VerifyStepReport {
+                        name: "workspace_governance",
+                        status: "failed",
+                        targets_run: None,
+                        cached: None,
+                        reason: Some(reason),
+                        duration_ms: gov_start.elapsed().as_millis() as u64,
+                    });
+                    return finish_verify(
+                        scope,
+                        plan.focus.clone(),
+                        steps,
+                        failures,
+                        log_writer,
+                        total_start,
+                        options.json,
+                    );
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let rerun_argv = make_gov_rerun_argv(against_ref);
+                    let rerun_command = format_rerun_command(&rerun_argv);
+                    log_writer.write_entry("workspace_governance", &reason);
+                    failures.push(VerifyFailure {
+                        step: "workspace_governance",
+                        package: None,
+                        script: None,
+                        exit_code: Some(1),
+                        failure_tail: reason.clone(),
+                        rerun_command,
+                        rerun_argv,
+                    });
+                    steps.push(VerifyStepReport {
+                        name: "workspace_governance",
+                        status: "failed",
+                        targets_run: None,
+                        cached: None,
+                        reason: Some(reason),
+                        duration_ms: gov_start.elapsed().as_millis() as u64,
+                    });
+                    return finish_verify(
+                        scope,
+                        plan.focus.clone(),
+                        steps,
+                        failures,
+                        log_writer,
+                        total_start,
+                        options.json,
+                    );
+                }
+            }
+        }
+    }
+
+    if !circular_warn_allowed && let Some(cycle_err) = plan.topo_cycle_error.take() {
+        return Err(LpmError::Workspace(cycle_err));
     }
 
     // Lazily expand all 3 stage plans so only selected + traversed `^task`
@@ -702,6 +838,7 @@ fn resolve_verify_plan(
                 has_selected_workspace_members: false,
                 workspace_member_count: 0,
                 scoped_freshness_dirs: None,
+                topo_cycle_error: None,
             },
         ))));
     }
@@ -717,9 +854,13 @@ fn resolve_verify_plan(
     let graph = WorkspaceGraph::from_workspace(ws);
     let focus = crate::workspace_focus::resolve_workspace_focus(ws, &graph)?;
     let root_lpm_json = crate::commands::run::read_workspace_root_tasks_config(&ws.root)?;
-    let raw_topo_levels = graph
-        .topological_levels()
-        .map_err(|error| LpmError::Workspace(error.to_string()))?;
+    let (raw_topo_levels, topo_cycle_error) = match graph.topological_levels() {
+        Ok(levels) => (levels, None),
+        Err(error) => (
+            graph.condensation_topological_levels(),
+            Some(error.to_string()),
+        ),
+    };
 
     let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(graph.members.len());
     for member in &graph.members {
@@ -953,6 +1094,7 @@ fn resolve_verify_plan(
             has_selected_workspace_members,
             workspace_member_count: member_count,
             scoped_freshness_dirs,
+            topo_cycle_error,
         },
     ))))
 }

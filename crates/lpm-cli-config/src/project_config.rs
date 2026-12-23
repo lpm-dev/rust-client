@@ -31,7 +31,13 @@ const WORKSPACE_KEYS: &[&str] = &[
     "concurrency",
     "changed-files-ignore-pattern",
     "test-pattern",
+    "rules",
+    "boundaries",
 ];
+
+const WORKSPACE_RULES_KEYS: &[&str] = &["singletons", "no-circular-workspace-deps"];
+
+const WORKSPACE_BOUNDARY_KEYS: &[&str] = &["from", "deny"];
 
 const SANDBOX_KEYS: &[&str] = &["mode", "allow-degraded"];
 
@@ -89,11 +95,31 @@ pub enum SavePrefixSetting {
     Exact,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ResolutionModeSetting {
     Highest,
     LowestDirect,
+}
+
+impl<'de> Deserialize<'de> for ResolutionModeSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("highest") {
+            Ok(Self::Highest)
+        } else if trimmed.eq_ignore_ascii_case("lowest-direct") {
+            Ok(Self::LowestDirect)
+        } else {
+            Err(serde::de::Error::unknown_variant(
+                trimmed,
+                &["highest", "lowest-direct"],
+            ))
+        }
+    }
 }
 
 impl JsonSchema for ResolutionModeSetting {
@@ -110,12 +136,34 @@ impl JsonSchema for ResolutionModeSetting {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProjectPmOnFailSetting {
     Ignore,
     Warn,
     Error,
+}
+
+impl<'de> Deserialize<'de> for ProjectPmOnFailSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("ignore") {
+            Ok(Self::Ignore)
+        } else if trimmed.eq_ignore_ascii_case("warn") {
+            Ok(Self::Warn)
+        } else if trimmed.eq_ignore_ascii_case("error") {
+            Ok(Self::Error)
+        } else {
+            Err(serde::de::Error::unknown_variant(
+                trimmed,
+                &["ignore", "warn", "error"],
+            ))
+        }
+    }
 }
 
 impl JsonSchema for ProjectPmOnFailSetting {
@@ -221,6 +269,78 @@ pub struct WorkspaceProjectConfig {
     /// Glob patterns marking test-only files for workspace filter diffing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_pattern: Option<StringOrStrings>,
+    /// Workspace governance rules verified by `lpm workspace check` and `lpm verify`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<WorkspaceRulesProjectConfig>,
+    /// Glob-based workspace import/dependency boundaries verified by `lpm workspace check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundaries: Option<Vec<WorkspaceBoundaryProjectRule>>,
+}
+
+/// Severity level for a workspace governance rule (`"error"`, `"warn"`, or `"off"`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceRuleSeverity {
+    Off,
+    Warn,
+    Error,
+}
+
+impl WorkspaceRuleSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// `[workspace.rules]` table in `lpm.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WorkspaceRulesProjectConfig {
+    /// Packages that must resolve to a single version, source, and peer context across the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub singletons: Option<Vec<String>>,
+    /// Severity for circular dependencies between workspace members (`"error"`, `"warn"`, or `"off"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_circular_workspace_deps: Option<WorkspaceRuleSeverity>,
+}
+
+/// `[[workspace.boundaries]]` entry in `lpm.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WorkspaceBoundaryProjectRule {
+    /// Glob matching source workspace member paths or package names (e.g. `"packages/core/*"`).
+    pub from: String,
+    /// Globs matching denied target member paths or package names (e.g. `["apps/*", "packages/ui/*"]`).
+    pub deny: Vec<String>,
+}
+
+impl ProjectConfig {
+    /// Returns `true` when this repository configures any active workspace
+    /// governance rules (`singletons`, `no-circular-workspace-deps`, or
+    /// `[[workspace.boundaries]]`).
+    pub fn has_workspace_governance(&self) -> bool {
+        let Some(ws) = self.workspace.as_ref() else {
+            return false;
+        };
+        let has_singletons = ws
+            .rules
+            .as_ref()
+            .and_then(|r| r.singletons.as_ref())
+            .is_some_and(|list| !list.is_empty());
+        let has_circular = ws
+            .rules
+            .as_ref()
+            .and_then(|r| r.no_circular_workspace_deps)
+            .is_some_and(|sev| sev != WorkspaceRuleSeverity::Off);
+        let has_boundaries = ws.boundaries.as_ref().is_some_and(|list| !list.is_empty());
+        has_singletons || has_circular || has_boundaries
+    }
 }
 
 /// `[sandbox]` table in `lpm.toml`.
@@ -494,6 +614,27 @@ pub fn validate_project_toml_dir(dir: &Path) -> Result<(), LpmError> {
     Ok(())
 }
 
+/// Parse and strictly validate raw TOML text into a typed [`ProjectConfig`].
+pub fn parse_project_config_str(raw: &str, path: &Path) -> Result<ProjectConfig, LpmError> {
+    let table = parse_and_validate_project_toml_str(raw, path)?;
+    toml::Value::Table(table)
+        .try_into::<ProjectConfig>()
+        .map_err(|e| LpmError::Config(format!("failed to decode {}: {e}", path.display())))
+}
+
+/// Load and strictly validate `<dir>/lpm.toml` into a typed [`ProjectConfig`],
+/// returning `Ok(None)` when `lpm.toml` does not exist.
+pub fn load_project_config_dir(dir: &Path) -> Result<Option<ProjectConfig>, LpmError> {
+    let path = dir.join("lpm.toml");
+    let Some(table) = load_project_toml_table_shared(&path)? else {
+        return Ok(None);
+    };
+    let config = toml::Value::Table((*table).clone())
+        .try_into::<ProjectConfig>()
+        .map_err(|e| LpmError::Config(format!("failed to decode {}: {e}", path.display())))?;
+    Ok(Some(config))
+}
+
 /// Parse raw TOML text as a repository `lpm.toml` table and validate its schema.
 pub fn parse_and_validate_project_toml_str(
     raw: &str,
@@ -617,6 +758,116 @@ pub fn validate_project_toml_table(
                             &format!("workspace.{list_key}"),
                             patterns,
                         )?;
+                    }
+                }
+                if let Some(rules_value) = section.get("rules") {
+                    let rules = require_table(path, "workspace.rules", rules_value)?;
+                    validate_section_keys(path, "workspace.rules", rules, WORKSPACE_RULES_KEYS)?;
+                    if let Some(singletons_value) = rules.get("singletons") {
+                        let items = singletons_value.as_array().ok_or_else(|| {
+                            LpmError::Config(format!(
+                                "{}: `workspace.rules.singletons` must be an array of package names, got {}",
+                                path.display(),
+                                singletons_value.type_str()
+                            ))
+                        })?;
+                        for (idx, item) in items.iter().enumerate() {
+                            let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            else {
+                                return Err(LpmError::Config(format!(
+                                    "{}: `workspace.rules.singletons[{idx}]` must be a non-empty package name string",
+                                    path.display()
+                                )));
+                            };
+                            validate_singleton_package_name(
+                                path,
+                                &format!("workspace.rules.singletons[{idx}]"),
+                                s,
+                            )?;
+                        }
+                    }
+                    if let Some(circular_value) = rules.get("no-circular-workspace-deps") {
+                        let s = circular_value.as_str().ok_or_else(|| {
+                            LpmError::Config(format!(
+                                "{}: `workspace.rules.no-circular-workspace-deps` must be a string (\"error\", \"warn\", or \"off\"), got {}",
+                                path.display(),
+                                circular_value.type_str()
+                            ))
+                        })?;
+                        if !matches!(s, "error" | "warn" | "off") {
+                            return Err(LpmError::Config(format!(
+                                "{}: invalid `workspace.rules.no-circular-workspace-deps` `{}`; expected \"error\", \"warn\", or \"off\"",
+                                path.display(),
+                                truncate_key_for_display(s)
+                            )));
+                        }
+                    }
+                }
+                if let Some(boundaries_value) = section.get("boundaries") {
+                    let entries = boundaries_value.as_array().ok_or_else(|| {
+                        LpmError::Config(format!(
+                            "{}: `workspace.boundaries` must be an array of tables (`[[workspace.boundaries]]`), got {}",
+                            path.display(),
+                            boundaries_value.type_str()
+                        ))
+                    })?;
+                    for (index, entry) in entries.iter().enumerate() {
+                        let entry_table = entry.as_table().ok_or_else(|| {
+                            LpmError::Config(format!(
+                                "{}: `workspace.boundaries[{index}]` must be a TOML table, got {}",
+                                path.display(),
+                                entry.type_str()
+                            ))
+                        })?;
+                        validate_section_keys(
+                            path,
+                            "workspace.boundaries",
+                            entry_table,
+                            WORKSPACE_BOUNDARY_KEYS,
+                        )?;
+                        let from = entry_table
+                            .get("from")
+                            .and_then(toml::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                LpmError::Config(format!(
+                                    "{}: `workspace.boundaries[{index}]` requires a non-empty string `from`",
+                                    path.display()
+                                ))
+                            })?;
+                        validate_boundary_glob(
+                            path,
+                            &format!("workspace.boundaries[{index}].from"),
+                            from,
+                        )?;
+                        let deny_items = entry_table
+                            .get("deny")
+                            .and_then(toml::Value::as_array)
+                            .filter(|arr| !arr.is_empty())
+                            .ok_or_else(|| {
+                                LpmError::Config(format!(
+                                    "{}: `workspace.boundaries[{index}]` requires a non-empty string array `deny`",
+                                    path.display()
+                                ))
+                            })?;
+                        for (deny_idx, deny_item) in deny_items.iter().enumerate() {
+                            let pattern = deny_item
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    LpmError::Config(format!(
+                                        "{}: `workspace.boundaries[{index}].deny[{deny_idx}]` must be a non-empty glob string",
+                                        path.display()
+                                    ))
+                                })?;
+                            validate_boundary_glob(
+                                path,
+                                &format!("workspace.boundaries[{index}].deny[{deny_idx}]"),
+                                pattern,
+                            )?;
+                        }
                     }
                 }
             }
@@ -852,6 +1103,71 @@ fn validate_positive_int_or_string(
     Ok(())
 }
 
+fn validate_singleton_package_name(path: &Path, key: &str, name: &str) -> Result<(), LpmError> {
+    let valid_segment = |seg: &str| {
+        !seg.is_empty()
+            && !seg.starts_with('.')
+            && !seg.starts_with('_')
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    };
+    let valid = !name.is_empty()
+        && name.len() <= 214
+        && !name.eq_ignore_ascii_case("node_modules")
+        && !name.eq_ignore_ascii_case("favicon.ico")
+        && if let Some(rest) = name.strip_prefix('@') {
+            match rest.split_once('/') {
+                Some((scope, pkg)) => {
+                    !pkg.contains('/') && valid_segment(scope) && valid_segment(pkg)
+                }
+                None => false,
+            }
+        } else {
+            !name.contains('/') && !name.contains('@') && valid_segment(name)
+        };
+    if !valid {
+        return Err(LpmError::Config(format!(
+            "{}: invalid package name `{}` in `{key}`; expected a bare npm package name (e.g. `react` or `@scope/pkg`)",
+            path.display(),
+            truncate_key_for_display(name)
+        )));
+    }
+    Ok(())
+}
+
+/// Normalize a boundary glob string consistently between config validation and
+/// governance evaluation.
+pub fn normalize_boundary_glob(pattern: &str) -> String {
+    let mut s = pattern.trim();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.trim_end_matches('/').to_owned()
+}
+
+fn validate_boundary_glob(path: &Path, key: &str, pattern: &str) -> Result<(), LpmError> {
+    let normalized = normalize_boundary_glob(pattern);
+    if normalized.is_empty() {
+        return Err(LpmError::Config(format!(
+            "{}: boundary pattern `{}` in `{key}` normalizes to an empty pattern",
+            path.display(),
+            truncate_key_for_display(pattern)
+        )));
+    }
+    globset::GlobBuilder::new(&normalized)
+        .literal_separator(true)
+        .build()
+        .map_err(|err| {
+            LpmError::Config(format!(
+                "{}: invalid glob pattern `{}` in `{key}`: {err}",
+                path.display(),
+                truncate_key_for_display(pattern)
+            ))
+        })?;
+    Ok(())
+}
+
 fn validate_string_or_strings(path: &Path, key: &str, value: &toml::Value) -> Result<(), LpmError> {
     match value {
         toml::Value::String(_) => Ok(()),
@@ -946,6 +1262,16 @@ fn wrong_home_hint(section: Option<&str>, key: &str) -> Option<String> {
         "changed-files-ignore-pattern" | "test-pattern" => Some(format!(
             "Place `{key}` inside the `[workspace]` table in `lpm.toml`."
         )),
+        "singletons" | "no-circular-workspace-deps" => Some(format!(
+            "Place `{key}` inside the `[workspace.rules]` table in `lpm.toml`."
+        )),
+        "boundaries" => Some(
+            "Define workspace boundary rules using `[[workspace.boundaries]]` in `lpm.toml`."
+                .to_string(),
+        ),
+        "rules" => Some(
+            "Place workspace governance rules inside `[workspace.rules]` in `lpm.toml`.".to_string(),
+        ),
         "mode" | "allow-degraded" => Some(format!(
             "Place `{key}` inside the `[sandbox]` table in `lpm.toml`."
         )),
@@ -1131,6 +1457,42 @@ similar-to = "axios"
     }
 
     #[test]
+    fn typed_project_config_accepts_padded_case_variants_and_rejects_bad_governance_values() {
+        let cfg = parse_project_config_str(
+            "resolution-mode = \" HIGHEST \"\npm-on-fail = \" WARN \"\n",
+            Path::new("lpm.toml"),
+        )
+        .expect("padded case-insensitive resolution-mode and pm-on-fail must decode");
+        assert!(matches!(
+            cfg.resolution_mode,
+            Some(ResolutionModeSetting::Highest)
+        ));
+        assert!(matches!(cfg.pm_on_fail, Some(ProjectPmOnFailSetting::Warn)));
+
+        assert!(
+            parse_project_config_str(
+                "[workspace.rules]\nsingletons = [\"react@18\"]\n",
+                Path::new("lpm.toml"),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_project_config_str(
+                "[workspace.rules]\nsingletons = [\"@scope\"]\n",
+                Path::new("lpm.toml"),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_project_config_str(
+                "[[workspace.boundaries]]\nfrom = \"./\"\ndeny = [\"apps/*\"]\n",
+                Path::new("lpm.toml"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn typo_in_workspace_table_suggests_nearest_valid_key() {
         let err = parse_and_validate_project_toml_str(
             "[workspace]\nconcurency = 4\n",
@@ -1257,10 +1619,32 @@ similar-to = "axios"
 
         let top = resolve_schema_props(&schema, &schema);
         assert_keys_match(top, TOP_LEVEL_KEYS, "root");
+        let workspace = resolve_schema_props(&schema, &top["workspace"]);
+        assert_keys_match(workspace, WORKSPACE_KEYS, "workspace");
         assert_keys_match(
-            resolve_schema_props(&schema, &top["workspace"]),
-            WORKSPACE_KEYS,
-            "workspace",
+            resolve_schema_props(&schema, &workspace["rules"]),
+            WORKSPACE_RULES_KEYS,
+            "workspace.rules",
+        );
+        let boundary_items = workspace["boundaries"]
+            .get("items")
+            .cloned()
+            .or_else(|| {
+                workspace["boundaries"]
+                    .get("anyOf")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|arm| arm.get("type").and_then(|v| v.as_str()) == Some("array"))
+                            .and_then(|arm| arm.get("items"))
+                            .cloned()
+                    })
+            })
+            .expect("workspace.boundaries array items");
+        assert_keys_match(
+            resolve_schema_props(&schema, &boundary_items),
+            WORKSPACE_BOUNDARY_KEYS,
+            "workspace.boundaries[]",
         );
         assert_keys_match(
             resolve_schema_props(&schema, &top["sandbox"]),
@@ -1359,5 +1743,15 @@ similar-to = "axios"
             parse_and_validate_project_toml_str("[workspace]\nconcurrency = \" 4 \"\n", p).is_err(),
             "padded concurrency string must be rejected to match parse_workspace_concurrency"
         );
+        for bad_pkg in [".invalid", "_invalid", "node_modules", "favicon.ico"] {
+            assert!(
+                parse_and_validate_project_toml_str(
+                    &format!("[workspace.rules]\nsingletons = [\"{bad_pkg}\"]\n"),
+                    p
+                )
+                .is_err(),
+                "invalid singleton package name `{bad_pkg}` must be rejected"
+            );
+        }
     }
 }

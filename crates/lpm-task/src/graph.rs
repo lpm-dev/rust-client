@@ -300,6 +300,112 @@ impl WorkspaceGraph {
         Ok(levels)
     }
 
+    /// Topological levels over the strongly connected component condensation
+    /// DAG so acyclic dependencies keep strict prerequisite ordering even when
+    /// another part of the workspace contains a cycle (e.g. warn-only circular
+    /// workspace deps).
+    pub fn condensation_topological_levels(&self) -> Vec<Vec<usize>> {
+        let n = self.members.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        // Iterative Tarjan's strongly connected components over `self.edges`.
+        let mut next_index = 0usize;
+        let mut indices: Vec<Option<usize>> = vec![None; n];
+        let mut lowlink: Vec<usize> = vec![0; n];
+        let mut on_stack: Vec<bool> = vec![false; n];
+        let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+        let mut sccs: Vec<Vec<usize>> = Vec::new();
+        let mut node_scc: Vec<usize> = vec![0; n];
+
+        for start in 0..n {
+            if indices[start].is_some() {
+                continue;
+            }
+            let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+            indices[start] = Some(next_index);
+            lowlink[start] = next_index;
+            next_index += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
+
+            while let Some((v, edge_pos)) = call_stack.last_mut() {
+                let v = *v;
+                if *edge_pos < self.edges[v].len() {
+                    let w = self.edges[v][*edge_pos];
+                    *edge_pos += 1;
+                    if indices[w].is_none() {
+                        indices[w] = Some(next_index);
+                        lowlink[w] = next_index;
+                        next_index += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
+                        call_stack.push((w, 0));
+                    } else if on_stack[w] {
+                        lowlink[v] = lowlink[v].min(indices[w].unwrap());
+                    }
+                } else {
+                    call_stack.pop();
+                    if let Some(&(parent, _)) = call_stack.last() {
+                        lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                    }
+                    if lowlink[v] == indices[v].unwrap() {
+                        let scc_id = sccs.len();
+                        let mut comp = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            node_scc[w] = scc_id;
+                            comp.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        comp.sort_unstable();
+                        sccs.push(comp);
+                    }
+                }
+            }
+        }
+
+        // Build condensed DAG: if member `u` depends on `v` in a different SCC,
+        // `scc(u)` depends on `scc(v)` (deduplicated per `(su, sv)` pair across
+        // the whole SCC so multi-node SCCs don't over-count `unmet_deps`).
+        let scc_count = sccs.len();
+        let mut unmet_deps: Vec<usize> = vec![0; scc_count];
+        let mut reverse_scc_edges: Vec<Vec<usize>> = vec![Vec::new(); scc_count];
+        let mut seen_scc_edges: HashSet<(usize, usize)> = HashSet::new();
+        for (u, deps) in self.edges.iter().enumerate() {
+            let su = node_scc[u];
+            for &v in deps {
+                let sv = node_scc[v];
+                if su != sv && seen_scc_edges.insert((su, sv)) {
+                    unmet_deps[su] += 1;
+                    reverse_scc_edges[sv].push(su);
+                }
+            }
+        }
+
+        let mut current: Vec<usize> = (0..scc_count).filter(|&s| unmet_deps[s] == 0).collect();
+        let mut levels: Vec<Vec<usize>> = Vec::new();
+        while !current.is_empty() {
+            let mut next = Vec::new();
+            let mut level_members = Vec::new();
+            for scc_id in current {
+                level_members.extend_from_slice(&sccs[scc_id]);
+                for &dependent_scc in &reverse_scc_edges[scc_id] {
+                    unmet_deps[dependent_scc] -= 1;
+                    if unmet_deps[dependent_scc] == 0 {
+                        next.push(dependent_scc);
+                    }
+                }
+            }
+            level_members.sort_unstable();
+            levels.push(level_members);
+            current = next;
+        }
+        levels
+    }
+
     /// Number of members.
     pub fn len(&self) -> usize {
         self.members.len()
@@ -669,5 +775,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn condensation_topological_levels_preserves_acyclic_order_alongside_unrelated_cycle() {
+        let ws = make_workspace(vec![
+            make_member("cyc-a", &["cyc-b"]),
+            make_member("cyc-b", &["cyc-a"]),
+            make_member("lib", &[]),
+            make_member("app", &["lib"]),
+        ]);
+        let graph = WorkspaceGraph::from_workspace(&ws);
+        assert!(graph.topological_levels().is_err());
+
+        let levels = graph.condensation_topological_levels();
+        let level_of = |name: &str| {
+            let idx = graph.index_of(name).unwrap();
+            levels
+                .iter()
+                .position(|lvl| lvl.contains(&idx))
+                .expect("member must appear in a level")
+        };
+        assert!(
+            level_of("lib") < level_of("app"),
+            "acyclic prerequisite `lib` must precede `app` even when cyc-a <-> cyc-b cycles: {levels:?}"
+        );
+        assert_eq!(
+            level_of("cyc-a"),
+            level_of("cyc-b"),
+            "cycle members share one SCC level"
+        );
     }
 }
