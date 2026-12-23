@@ -1361,7 +1361,11 @@ static WORKSPACE_ENV_CONTRACT_CACHE_EPOCH: std::sync::atomic::AtomicU64 =
 #[cfg(test)]
 static CACHE_EPOCH_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-fn current_workspace_env_contract_cache_epoch() -> u64 {
+/// Current process-wide invalidation epoch for scoped workspace `envSchema`
+/// contract caches. Callers that verify a member index before seeding should
+/// capture this epoch before starting verification and pass it to
+/// [`seed_verified_workspace_member_index`].
+pub fn current_workspace_env_contract_cache_epoch() -> u64 {
     WORKSPACE_ENV_CONTRACT_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
@@ -1441,7 +1445,13 @@ pub fn with_workspace_env_contract_cache<R>(f: impl FnOnce() -> R) -> R {
 /// Seed a stamp-verified workspace member index into the active scoped cache
 /// so `apply_workspace_env_contract` can resolve reachable runtime dependencies
 /// without re-statting or re-reading every workspace member manifest.
-pub fn seed_verified_workspace_member_index(index: VerifiedWorkspaceMemberIndex) {
+///
+/// Discards the index if the process-wide invalidation epoch advanced since
+/// `verified_at_epoch` was captured before stamp verification began.
+pub fn seed_verified_workspace_member_index(
+    index: VerifiedWorkspaceMemberIndex,
+    verified_at_epoch: u64,
+) {
     let has_root_target = index.entries.iter().any(|entry| entry.rel_path == ".");
     let paths_safe = index
         .entries
@@ -1453,13 +1463,15 @@ pub fn seed_verified_workspace_member_index(index: VerifiedWorkspaceMemberIndex)
     WORKSPACE_ENV_CONTRACT_CACHE.with(|cell| {
         if let Some(cache) = cell.borrow_mut().as_mut() {
             cache.sync_epoch();
-            let key = index
-                .root
-                .canonicalize()
-                .unwrap_or_else(|_| index.root.clone());
-            cache
-                .verified_member_index_by_root
-                .insert(key, std::sync::Arc::new(index));
+            if cache.epoch == verified_at_epoch {
+                let key = index
+                    .root
+                    .canonicalize()
+                    .unwrap_or_else(|_| index.root.clone());
+                cache
+                    .verified_member_index_by_root
+                    .insert(key, std::sync::Arc::new(index));
+            }
         }
     });
 }
@@ -6075,6 +6087,73 @@ mod tests {
                     .unwrap()
                     .vars
                     .contains_key("CANCELLABLE_KEY")
+            );
+        });
+    }
+
+    #[test]
+    fn seed_verified_workspace_member_index_ignores_index_from_prior_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::create_dir_all(root.join("packages/db")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["apps/*","packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/db/package.json"),
+            r#"{"name":"@acme/renamed","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/db/lpm.json"),
+            r#"{"envSchema":{"vars":{"NEW_KEY":{"required":true}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/web/package.json"),
+            r#"{"name":"@acme/web","dependencies":{"@acme/renamed":"^1.0.0"}}"#,
+        )
+        .unwrap();
+
+        with_workspace_env_contract_cache(|| {
+            let stale_epoch = current_workspace_env_contract_cache_epoch();
+            let stale_index = VerifiedWorkspaceMemberIndex {
+                root: root.to_path_buf(),
+                entries: vec![
+                    VerifiedWorkspaceMemberEntry {
+                        name: Some("root".to_string()),
+                        rel_path: ".".to_string(),
+                    },
+                    VerifiedWorkspaceMemberEntry {
+                        name: Some("@acme/web".to_string()),
+                        rel_path: "apps/web".to_string(),
+                    },
+                    VerifiedWorkspaceMemberEntry {
+                        name: Some("@acme/old".to_string()),
+                        rel_path: "packages/db".to_string(),
+                    },
+                ],
+            };
+            // Another thread clears the cache (advancing the epoch) before the
+            // stale pre-invalidation index is seeded.
+            std::thread::spawn(clear_workspace_env_contract_cache)
+                .join()
+                .unwrap();
+            seed_verified_workspace_member_index(stale_index, stale_epoch);
+
+            let resolved = read_lpm_json_with_workspace_env_contract(&root.join("apps/web"))
+                .unwrap()
+                .expect("stale pre-epoch seed must be ignored so full discovery finds NEW_KEY");
+            assert!(
+                resolved
+                    .env_schema
+                    .as_ref()
+                    .unwrap()
+                    .vars
+                    .contains_key("NEW_KEY")
             );
         });
     }

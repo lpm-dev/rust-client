@@ -289,31 +289,7 @@ fn read_env_contract_member(
                 if error.kind() == std::io::ErrorKind::NotADirectory
                     || relative_path_has_link_or_non_dir(root_dir, relative_member_dir) => {}
             Err(error) => match std::fs::symlink_metadata(pkg_json_path) {
-                Ok(meta) if path_is_link_or_reparse(&meta) => {
-                    match std::fs::metadata(pkg_json_path) {
-                        Ok(target) if target.is_file() => {
-                            return Err(EnvContractMemberError::Unreadable(
-                                WorkspaceError::Io(format!(
-                                    "failed to open workspace directory {} safely: {error}",
-                                    relative_member_dir.display()
-                                )),
-                                None,
-                            ));
-                        }
-                        Ok(_) => return Ok(None),
-                        Err(stat_err) if is_missing_or_not_dir_error(&stat_err) => {
-                            return Ok(None);
-                        }
-                        Err(stat_err) => {
-                            return Err(EnvContractMemberError::Fatal(WorkspaceError::Io(
-                                format!(
-                                    "failed to inspect {}: {stat_err}",
-                                    pkg_json_path.display()
-                                ),
-                            )));
-                        }
-                    }
-                }
+                Ok(meta) if path_is_link_or_reparse(&meta) => {}
                 Ok(meta) if meta.file_type().is_file() => {
                     return Err(EnvContractMemberError::Unreadable(
                         WorkspaceError::Io(format!(
@@ -6624,6 +6600,68 @@ catalogs:
             assert!(
                 perm_err.is_err(),
                 "unreadable sibling directory must fail discovery instead of being downgraded"
+            );
+
+            // A search-only (0111) directory must keep regular manifests as soft
+            // unreadable, resolve in-root symlinked manifests, drop out-of-root
+            // symlinked manifests, and keep symlink loops fatal.
+            let target = root.join("packages/target");
+            let inroot_dir = root.join("packages/inroot");
+            let escape_dir = root.join("packages/escape");
+            let outside = tempfile::tempdir().unwrap();
+            let outside_manifest = outside.path().join("package.json");
+            fs::create_dir_all(&target).unwrap();
+            fs::create_dir_all(&inroot_dir).unwrap();
+            fs::create_dir_all(&escape_dir).unwrap();
+            fs::write(
+                target.join("package.json"),
+                r#"{"name":"@acme/target","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            fs::write(
+                &outside_manifest,
+                r#"{"name":"@acme/outside","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("../target/package.json", inroot_dir.join("package.json"))
+                .unwrap();
+            std::os::unix::fs::symlink(&outside_manifest, escape_dir.join("package.json")).unwrap();
+
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o111)).unwrap();
+            fs::set_permissions(&inroot_dir, fs::Permissions::from_mode(0o111)).unwrap();
+            fs::set_permissions(&escape_dir, fs::Permissions::from_mode(0o111)).unwrap();
+            let discovered = discover_workspace_for_env_contracts(&root.join("apps/web"));
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&inroot_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&escape_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let discovered = discovered
+                .expect("0111 directories with regular or valid symlink manifests must not fail")
+                .expect("workspace");
+            assert!(
+                discovered.unreadable_members.contains_key(&locked),
+                "0111 dir with regular package.json must be recorded as soft unreadable"
+            );
+            assert!(
+                !discovered.unreadable_members.contains_key(&inroot_dir),
+                "0111 dir with in-root symlinked manifest must resolve cleanly"
+            );
+            assert!(
+                discovered
+                    .workspace
+                    .members
+                    .iter()
+                    .any(|m| m.path == inroot_dir),
+                "in-root symlinked manifest inside 0111 dir must be discovered"
+            );
+            assert!(
+                !discovered.unreadable_members.contains_key(&escape_dir)
+                    && !discovered
+                        .workspace
+                        .members
+                        .iter()
+                        .any(|m| m.path == escape_dir),
+                "out-of-root symlinked manifest inside 0111 dir must be dropped silently"
             );
         }
     }
