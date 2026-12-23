@@ -6797,6 +6797,20 @@ catalogs:
             let discovered = discovered
                 .expect("0111 directories with regular or valid symlink manifests must not fail")
                 .expect("workspace");
+            // Linux opens directories with `O_PATH` (search-only 0111 succeeds),
+            // whereas macOS requires read permission (`O_RDONLY`) and records the
+            // manifest as soft unreadable instead of failing discovery fatally.
+            #[cfg(target_os = "linux")]
+            assert!(
+                discovered
+                    .workspace
+                    .members
+                    .iter()
+                    .any(|m| m.path == locked)
+                    && !discovered.unreadable_members.contains_key(&locked),
+                "0111 dir with regular package.json should resolve via O_PATH on Linux"
+            );
+            #[cfg(not(target_os = "linux"))]
             assert!(
                 discovered.unreadable_members.contains_key(&locked),
                 "0111 dir with regular package.json must be recorded as soft unreadable"
