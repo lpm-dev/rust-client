@@ -239,6 +239,16 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
         "crates/lpm-cli-infra/src/cron/tick.rs",
         "spawn_detached_runner",
     ),
+    // Hardened `git cat-file --batch` blob streamer (piped stdio), no Vault env.
+    (
+        "crates/lpm-cli/src/commands/workspace_check.rs",
+        "stream_git_blobs_batch",
+    ),
+    // Hardened `git cat-file --batch-check` metadata query (piped stdio), no Vault env.
+    (
+        "crates/lpm-cli/src/commands/workspace_check.rs",
+        "run_git_cat_file_batch",
+    ),
 ];
 
 fn workspace_root() -> PathBuf {

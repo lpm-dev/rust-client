@@ -15209,7 +15209,7 @@ deny = ["denied/*"]
                 base_fn_member_jsx,
                 "pay.tsx"
             ),
-            "swapping a member-expression JSX tag inside a function body must fail function_body_jsx_component_tag_ids"
+            "swapping a member-expression JSX tag inside a function body must fail function_body_jsx_member_tag_ids"
         );
 
         let stub_top_attrs_removed = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <form><input /><button /></form>;\n";
