@@ -5992,6 +5992,7 @@ fn read_head_first_hop_ref(git_toplevel: &Path) -> Result<Option<String>, LpmErr
         };
         let normalized = target_str.strip_prefix("./").unwrap_or(target_str);
         return Ok((!normalized.is_empty()
+            && !normalized.contains('\0')
             && !normalized.contains('\n')
             && !normalized.contains('\r'))
         .then(|| normalized.to_owned()));
@@ -6009,8 +6010,10 @@ fn read_head_first_hop_ref(git_toplevel: &Path) -> Result<Option<String>, LpmErr
     let Ok(contents) = std::str::from_utf8(&buf) else {
         return Ok(None);
     };
-    let without_nl = contents.strip_suffix('\n').unwrap_or(contents);
-    let line = without_nl.strip_suffix('\r').unwrap_or(without_nl);
+    if contents.contains('\0') {
+        return Ok(None);
+    }
+    let line = contents.trim_end_matches(['\r', '\n']);
     if line.contains('\n') || line.contains('\r') {
         return Ok(None);
     }
@@ -6805,17 +6808,20 @@ fn source_retains_two_thirds_of(
                 }
                 checked_any = true;
             }
+            if !base_prof.literal_tokens.is_empty()
+                && (base_prof.literal_bytes >= 16 || !base_prof.jsx_text_tokens.is_empty())
+            {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.literal_tokens,
+                    &base_prof.literal_tokens,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
             if base_prof.literal_bytes >= 16 {
                 if kept_prof.literal_bytes.saturating_mul(3)
                     < base_prof.literal_bytes.saturating_mul(2)
-                {
-                    return false;
-                }
-                if !base_prof.literal_tokens.is_empty()
-                    && !multiset_retains_two_thirds(
-                        &kept_prof.literal_tokens,
-                        &base_prof.literal_tokens,
-                    )
                 {
                     return false;
                 }
@@ -14594,6 +14600,99 @@ deny = ["denied/*"]
             "punctuation-only body literal without word tokens must fail closed"
         );
 
+        // Literal-only bodies must require >= 16 tokenized bytes to count as
+        // signaled; top-level JSX short attributes, static destructuring/assignment
+        // keys, double-index and stacked `..` package subpaths, and TS-cast
+        // boundary edges must all be enforced.
+        let base_short_sib_fns = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const url = () => '/pay', label = () => 'Pay now';\n";
+        let stub_short_sib_fns = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const url = () => null, label = () => 'Pay now';\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_short_sib_fns,
+                "index.ts",
+                base_short_sib_fns,
+                "index.ts"
+            ),
+            "short literal-only sibling arrow body must fail closed when hollowed"
+        );
+
+        let base_num_with_tag = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const cfg = () => ({ mode: 'x', codes: [101, 202, 303] });\n";
+        let stub_num_with_tag = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const cfg = () => ({ mode: 'x', codes: [] });\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_num_with_tag,
+                "index.ts",
+                base_num_with_tag,
+                "index.ts"
+            ),
+            "single-word literal must not mark a numeric-heavy body as signaled"
+        );
+
+        let base_assign_key = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fn2 = () => { ({ 'assign-key-long-name': [] } = {}); return 30_000; };\n";
+        let stub_assign_key = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fn2 = () => 'assign-key-long-name';\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_assign_key, "index.ts", base_assign_key, "index.ts"),
+            "quoted assignment-target property key must not suppress unsignaled body detection"
+        );
+
+        let base_top_jsx_attr = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const link = <a href=\"/pay/start\">Checkout</a>;\n";
+        let stub_top_jsx_attr = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const link = <a href=\"\">Checkout</a>;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_top_jsx_attr,
+                "link.tsx",
+                base_top_jsx_attr,
+                "link.tsx"
+            ),
+            "hollowing a short top-level JSX attribute must not pass via JSX text"
+        );
+
+        let base_destr_key = b"import { config } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport const { 'production-api-url': url } = config;\n";
+        let stub_destr_key = b"import { config } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport const { stub: url } = config;\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_destr_key, "index.ts", base_destr_key, "index.ts"),
+            "replacing a static destructuring property key must not pass"
+        );
+
+        let base_pkg_dbl_idx = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const load = () => import('pkg/index/index.js');\n";
+        let stub_pkg_root = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const load = () => import('pkg');\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_pkg_root, "index.ts", base_pkg_dbl_idx, "index.ts"),
+            "package subpath `index/index.js` must only strip one trailing `index`"
+        );
+
+        let base_pkg_admin = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const load = () => import('@org/ui/admin');\n";
+        let stub_pkg_escape = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const load = () => import('@org/ui/../../admin');\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_pkg_escape, "index.ts", base_pkg_admin, "index.ts"),
+            "stacked `..` segments in bare package dynamic imports must not cancel out"
+        );
+
+        let base_rel_dot = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const load = () => import('.');\n";
+        let kept_rel_index = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const load = () => import('./index.js');\n";
+        assert!(
+            source_retains_two_thirds_of(kept_rel_index, "index.ts", base_rel_dot, "index.ts"),
+            "relative `.` and `./index.js` dynamic imports must normalize to the same key"
+        );
+
+        // Boundary edge extraction must unwrap TypeScript casts on dynamic `import()` and `require()`.
+        let ts_cast_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ts_cast_dir.path().join("index.ts"),
+            "export const a = import('../../denied/a' as string); export const b = require('../../denied/b' as const);\n",
+        )
+        .unwrap();
+        let ts_cast_scan = lpm_ast::edges::scan_member_edges_checked(ts_cast_dir.path()).unwrap();
+        let specs: Vec<&str> = ts_cast_scan
+            .files
+            .iter()
+            .flat_map(|f| f.edges.iter().map(|e| e.specifier.as_str()))
+            .collect();
+        assert!(
+            specs.contains(&"../../denied/a") && specs.contains(&"../../denied/b"),
+            "boundary edge scanner must unwrap TypeScript casts around static import/require specifiers: {specs:?}"
+        );
+
         // 3. Local dependency sharing a target path across `dependencies` and
         //    `optionalDependencies` must keep BOTH package roots so nested child
         //    member boundary escapes are caught.
@@ -15040,6 +15139,29 @@ deny = ["apps/*"]
             !is_git_head_unborn(files_dir.path()).unwrap(),
             "dangling symbolic branch HEAD -> refs/heads/main -> refs/heads/missing on files backend must not be treated as unborn"
         );
+
+        // Corrupt `HEAD` variants (NUL bytes, multi-line, invalid ref format)
+        // must return `Ok(None)` / `Ok(false)` cleanly rather than failing or
+        // returning `true`.
+        let head_file = files_dir.path().join(".git/HEAD");
+        std::fs::write(&head_file, b"ref: refs/heads/main\0evil\n").unwrap();
+        assert_eq!(read_head_first_hop_ref(files_dir.path()).unwrap(), None);
+        std::fs::write(&head_file, b"ref: refs/heads/main\nextra\n").unwrap();
+        assert_eq!(read_head_first_hop_ref(files_dir.path()).unwrap(), None);
+        std::fs::write(&head_file, b"ref: refs/heads/bad..name\n").unwrap();
+        assert!(!is_git_head_unborn(files_dir.path()).unwrap());
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&head_file).unwrap();
+            std::os::unix::fs::symlink("refs/heads/main", &head_file).unwrap();
+            assert_eq!(
+                read_head_first_hop_ref(files_dir.path())
+                    .unwrap()
+                    .as_deref(),
+                Some("refs/heads/main"),
+                "symlink HEAD under core.preferSymlinkRefs must be read via read_link without recursing"
+            );
+        }
 
         // 2. Reftable backend (Git >= 2.45): accept genuinely absent branch and
         //    reject dangling or cyclic symbolic branches.
