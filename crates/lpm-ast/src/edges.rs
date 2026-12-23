@@ -589,9 +589,9 @@ pub struct MemberEdgeScan {
     /// time after wildcard expansion and lexical `..` folding.
     #[serde(default)]
     pub(crate) tsconfig_anchor_rewrites: Vec<(String, Option<String>)>,
-    /// O(depth) lookup map indexing `tsconfig_anchor_rewrites` by `lex_prefix`.
+    /// O(max_rewrite_depth) lookup index for `tsconfig_anchor_rewrites`.
     #[serde(skip)]
-    pub(crate) tsconfig_anchor_rewrite_map: Option<Arc<HashMap<String, Option<String>>>>,
+    pub(crate) tsconfig_anchor_rewrite_map: Option<Arc<TsconfigAnchorRewriteIndex>>,
     /// Raw `package.json` `"exports"` value (only object, array, or string
     /// values that activate Node.js exports encapsulation) read safely via `cap_std`.
     pub package_exports: Option<serde_json::Value>,
@@ -1035,6 +1035,11 @@ fn resolve_tsconfig_alias_with_index(
         && !clean.is_empty()
         && !clean.starts_with('.')
         && !clean.starts_with('/')
+        && clean
+            .len()
+            .saturating_add(rel_base_url.len())
+            .saturating_add(1)
+            <= MAX_EXPANDED_SPECIFIER_BYTES
     {
         return vec![(
             cfg_base_dir.clone(),
@@ -1124,6 +1129,11 @@ fn resolve_tsconfig_alias_inner(
         && !clean.is_empty()
         && !clean.starts_with('.')
         && !clean.starts_with('/')
+        && clean
+            .len()
+            .saturating_add(rel_base_url.len())
+            .saturating_add(1)
+            <= MAX_EXPANDED_SPECIFIER_BYTES
     {
         return vec![(
             cfg_base_dir.clone(),
@@ -1710,11 +1720,39 @@ fn is_protocol_url(s: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("node:"))
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct TsconfigAnchorRewriteIndex {
+    map: HashMap<String, Option<String>>,
+    max_depth: usize,
+}
+
+impl TsconfigAnchorRewriteIndex {
+    fn from_rewrites(rewrites: &[(String, Option<String>)]) -> Option<Arc<Self>> {
+        if rewrites.is_empty() {
+            return None;
+        }
+        let mut map: HashMap<String, Option<String>> = HashMap::with_capacity(rewrites.len());
+        let mut max_depth = 0usize;
+        for (lex, canon) in rewrites {
+            if lex.is_empty() || lex == "." {
+                continue;
+            }
+            let depth = lex.bytes().filter(|&b| b == b'/').count() + 1;
+            max_depth = max_depth.max(depth);
+            map.entry(lex.clone()).or_insert_with(|| canon.clone());
+        }
+        if map.is_empty() {
+            return None;
+        }
+        Some(Arc::new(Self { map, max_depth }))
+    }
+}
+
 /// Pure in-memory multi-hop rewrite of a lexically folded workspace-relative
 /// path using symlink/case-variant ancestor boundaries recorded top-down
-/// during tsconfig loading and matched-target scanning. Uses an O(depth) prefix
-/// lookup when `rewrite_map` is available, performs zero filesystem syscalls at
-/// edge-resolution time, and returns:
+/// during tsconfig loading and matched-target scanning. Uses an
+/// O(max_rewrite_depth) prefix lookup when `rewrite_index` is available,
+/// performs zero filesystem syscalls at edge-resolution time, and returns:
 /// - `Ok((mapped_path, Option<initial_lex>))` where `Some(initial_lex)` is set
 ///   only when at least one rewrite actually fired.
 /// - `Err(initial_lex)` when the path hits a recorded outward symlink escape
@@ -1722,54 +1760,67 @@ fn is_protocol_url(s: &str) -> bool {
 fn map_tsconfig_resolved_path_indexed(
     mut ws_rel_path: String,
     anchor_rewrites: &[(String, Option<String>)],
-    rewrite_map: Option<&HashMap<String, Option<String>>>,
+    rewrite_index: Option<&TsconfigAnchorRewriteIndex>,
 ) -> Result<(String, Option<String>), String> {
-    if anchor_rewrites.is_empty() && rewrite_map.is_none_or(HashMap::is_empty) {
+    if anchor_rewrites.is_empty() && rewrite_index.is_none_or(|idx| idx.map.is_empty()) {
         return Ok((ws_rel_path, None));
     }
     const MAX_REWRITE_HOPS: usize = 16;
     let initial_lex = ws_rel_path.clone();
     let mut rewrote = false;
     for hop in 0..=MAX_REWRITE_HOPS {
-        let matched_step: Option<(&Option<String>, Option<&str>)> = if let Some(map) = rewrite_map {
-            let mut found = None;
-            let mut cursor = ws_rel_path.as_str();
-            loop {
-                if !cursor.is_empty()
-                    && cursor != "."
-                    && let Some(entry) = map.get(cursor)
-                {
-                    let rest = (cursor.len() < ws_rel_path.len())
-                        .then(|| &ws_rel_path[cursor.len() + 1..]);
-                    found = Some((entry, rest));
-                    break;
+        let matched_step: Option<(&Option<String>, Option<&str>)> =
+            if let Some(index) = rewrite_index {
+                let mut found = None;
+                let mut cursor = ws_rel_path.as_str();
+                if index.max_depth > 0 {
+                    let mut slashes = 0usize;
+                    for (byte_idx, b) in cursor.bytes().enumerate() {
+                        if b == b'/' {
+                            slashes += 1;
+                            if slashes == index.max_depth {
+                                cursor = &cursor[..byte_idx];
+                                break;
+                            }
+                        }
+                    }
                 }
-                let Some((parent, _)) = cursor.rsplit_once('/') else {
-                    break;
-                };
-                cursor = parent;
-            }
-            found
-        } else {
-            let mut found = None;
-            for (sym_lex, sym_canon) in anchor_rewrites {
-                if sym_lex.is_empty() || sym_lex == "." {
-                    continue;
+                loop {
+                    if !cursor.is_empty()
+                        && cursor != "."
+                        && let Some(entry) = index.map.get(cursor)
+                    {
+                        let rest = (cursor.len() < ws_rel_path.len())
+                            .then(|| &ws_rel_path[cursor.len() + 1..]);
+                        found = Some((entry, rest));
+                        break;
+                    }
+                    let Some((parent, _)) = cursor.rsplit_once('/') else {
+                        break;
+                    };
+                    cursor = parent;
                 }
-                if ws_rel_path == *sym_lex {
-                    found = Some((sym_canon, None));
-                    break;
+                found
+            } else {
+                let mut found = None;
+                for (sym_lex, sym_canon) in anchor_rewrites {
+                    if sym_lex.is_empty() || sym_lex == "." {
+                        continue;
+                    }
+                    if ws_rel_path == *sym_lex {
+                        found = Some((sym_canon, None));
+                        break;
+                    }
+                    if let Some(rest) = ws_rel_path
+                        .strip_prefix(sym_lex.as_str())
+                        .and_then(|s| s.strip_prefix('/'))
+                    {
+                        found = Some((sym_canon, Some(rest)));
+                        break;
+                    }
                 }
-                if let Some(rest) = ws_rel_path
-                    .strip_prefix(sym_lex.as_str())
-                    .and_then(|s| s.strip_prefix('/'))
-                {
-                    found = Some((sym_canon, Some(rest)));
-                    break;
-                }
-            }
-            found
-        };
+                found
+            };
 
         let Some((sym_canon, rest_opt)) = matched_step else {
             return Ok((ws_rel_path, rewrote.then_some(initial_lex)));
@@ -1818,7 +1869,7 @@ fn resolve_absolute_tsconfig_target(
     ws_root: &Path,
     via: EdgeResolutionVia,
     anchor_rewrites: &[(String, Option<String>)],
-    rewrite_map: Option<&HashMap<String, Option<String>>>,
+    rewrite_map: Option<&TsconfigAnchorRewriteIndex>,
 ) -> ResolvedWorkspaceEdgeTarget {
     if let Some(ws_rel) = resolve_absolute_path_in_workspace(target, ws_root) {
         let normalized = if ws_rel == "." { String::new() } else { ws_rel };
@@ -1857,7 +1908,7 @@ fn push_resolved_subtarget(
     via: EdgeResolutionVia,
     canonical_workspace_root: Option<&Path>,
     tsconfig_anchor_rewrites: &[(String, Option<String>)],
-    tsconfig_anchor_rewrite_map: Option<&HashMap<String, Option<String>>>,
+    tsconfig_anchor_rewrite_map: Option<&TsconfigAnchorRewriteIndex>,
     out: &mut Vec<ResolvedWorkspaceEdgeTarget>,
 ) {
     let is_tsconfig = matches!(
@@ -2540,15 +2591,8 @@ fn scan_member_edges_with_cache(
                 .anchor_rewrites
                 .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
             tsconfig_anchor_walk.anchor_rewrites.dedup();
-            let tsconfig_anchor_rewrite_map = (!tsconfig_anchor_walk.anchor_rewrites.is_empty())
-                .then(|| {
-                    let mut map: HashMap<String, Option<String>> =
-                        HashMap::with_capacity(tsconfig_anchor_walk.anchor_rewrites.len());
-                    for (lex, canon) in &tsconfig_anchor_walk.anchor_rewrites {
-                        map.entry(lex.clone()).or_insert_with(|| canon.clone());
-                    }
-                    Arc::new(map)
-                });
+            let tsconfig_anchor_rewrite_map =
+                TsconfigAnchorRewriteIndex::from_rewrites(&tsconfig_anchor_walk.anchor_rewrites);
             scanned_files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
             skipped_files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
             symlinks.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
@@ -3999,13 +4043,10 @@ fn collect_subpath_targets(
     }
 }
 
-type DirListingCache = HashMap<PathBuf, Option<HashMap<String, (bool, String)>>>;
-
 #[derive(Default)]
 struct TsconfigAnchorWalkState {
     anchor_rewrites: Vec<(String, Option<String>)>,
     prefix_canon: HashMap<String, Option<PathBuf>>,
-    dir_entries: DirListingCache,
 }
 
 type TsconfigResolution = (
@@ -4209,65 +4250,121 @@ struct RawTsconfigLayer {
     parsed: Arc<ParsedTsconfigFile>,
 }
 
-/// Strip `ws_root` from an absolute filesystem path WITHOUT lexically folding
+/// Strip `ws_root` from an absolute symlink target WITHOUT lexically folding
 /// any `..` segments in the remainder so symlinks are always dereferenced
-/// before `..` is applied. Handles macOS `/var` -> `/private/var` and Windows
-/// verbatim/case-insensitive drive roots.
-fn strip_ws_root_preserving_raw_tail(abs_str: &str, ws_root: &Path) -> Option<PathBuf> {
-    let stripped = strip_windows_drive_verbatim_prefix(abs_str.trim());
-    if is_unc_or_device_path(stripped) {
-        return None;
-    }
-    let ws_str = ws_root.to_string_lossy();
-    let ws_stripped = strip_windows_drive_verbatim_prefix(&ws_str);
-    let abs_posix = stripped.replace('\\', "/");
-    let ws_posix = ws_stripped.replace('\\', "/");
-    let ws_trimmed = ws_posix.trim_end_matches('/');
-
-    let strip_prefix_raw = |haystack: &str, needle: &str, ci: bool| -> Option<PathBuf> {
-        let matches = if ci {
-            haystack.len() >= needle.len()
-                && haystack
-                    .get(..needle.len())
-                    .is_some_and(|p| p.eq_ignore_ascii_case(needle))
-        } else {
-            haystack.starts_with(needle)
-        };
-        if !matches {
+/// before `..` is applied. Preserves raw OS bytes on Unix (including `\`,
+/// trailing whitespace, and non-UTF-8 bytes), allows harmless `.` segments in
+/// the matched root prefix, handles macOS `/var` -> `/private/var`, and
+/// handles Windows verbatim/case-insensitive drive roots.
+#[cfg(not(windows))]
+fn strip_ws_root_preserving_raw_tail(
+    target: &Path,
+    ws_root: &Path,
+) -> Option<Vec<std::ffi::OsString>> {
+    fn strip_unix_prefix_raw(target: &Path, root: &Path) -> Option<Vec<std::ffi::OsString>> {
+        if !target.is_absolute() || !root.is_absolute() {
             return None;
         }
-        let rest = &haystack[needle.len()..];
-        if rest.is_empty() {
-            return Some(PathBuf::new());
-        }
-        let tail = rest.strip_prefix('/')?;
-        let mut out = PathBuf::new();
-        for seg in tail.split('/') {
-            if !seg.is_empty() && seg != "." {
-                out.push(seg);
+        let root_segs: Vec<&std::ffi::OsStr> = root
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        let mut matched = 0usize;
+        let mut tail = Vec::new();
+        for comp in target.components() {
+            if matched < root_segs.len() {
+                match comp {
+                    Component::RootDir | Component::CurDir => {}
+                    Component::Normal(s) if s == root_segs[matched] => {
+                        matched += 1;
+                    }
+                    _ => return None,
+                }
+            } else {
+                match comp {
+                    Component::Normal(s) => tail.push(s.to_os_string()),
+                    Component::ParentDir => tail.push(std::ffi::OsString::from("..")),
+                    Component::CurDir => {}
+                    Component::RootDir | Component::Prefix(_) => return None,
+                }
             }
         }
-        Some(out)
-    };
+        (matched == root_segs.len()).then_some(tail)
+    }
 
-    if let Some(tail) = strip_prefix_raw(&abs_posix, ws_trimmed, cfg!(windows)) {
+    if let Some(tail) = strip_unix_prefix_raw(target, ws_root) {
         return Some(tail);
     }
     if cfg!(target_os = "macos")
-        && let Some(ws_unprefixed) = ws_trimmed.strip_prefix("/private")
-        && let Some(tail) = strip_prefix_raw(&abs_posix, ws_unprefixed, false)
+        && let Ok(rest) = ws_root.strip_prefix("/private")
     {
-        return Some(tail);
+        let ws_unprefixed = Path::new("/").join(rest);
+        if let Some(tail) = strip_unix_prefix_raw(target, &ws_unprefixed) {
+            return Some(tail);
+        }
     }
     None
 }
 
-/// Returns `true` when `step_path` is a dangling symlink whose hop chain stays
-/// strictly inside `ws_root` (no UNC/device targets, no outward escapes, no
-/// cycles) and terminates at a missing in-workspace path component (for
-/// example, an unbuilt `packages/ui/dist -> ../../out/ui` symlink). Resolves
-/// components left-to-right WITHOUT lexically collapsing `..` across
-/// unverified symlink components.
+#[cfg(windows)]
+fn strip_ws_root_preserving_raw_tail(
+    target: &Path,
+    ws_root: &Path,
+) -> Option<Vec<std::ffi::OsString>> {
+    let raw_str = target.to_str()?;
+    let ws_str = ws_root.to_str()?;
+    let target_norm = normalize_unc_to_standard(strip_windows_drive_verbatim_prefix(raw_str));
+    if is_unc_or_device_path(&target_norm)
+        && !is_unc_path_inside_allowed_root(&target_norm, Some(ws_root))
+    {
+        return None;
+    }
+    let ws_norm = normalize_unc_to_standard(strip_windows_drive_verbatim_prefix(ws_str));
+    let target_is_unc = is_unc_or_device_path(&target_norm);
+    let ws_is_unc = is_unc_or_device_path(&ws_norm);
+    if target_is_unc != ws_is_unc {
+        return None;
+    }
+    let ws_segs: Vec<&str> = ws_norm
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if ws_segs.is_empty() {
+        return None;
+    }
+    let mut matched = 0usize;
+    let mut tail = Vec::new();
+    for seg in target_norm.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if matched < ws_segs.len() {
+            if seg == ".." || !seg.eq_ignore_ascii_case(ws_segs[matched]) {
+                return None;
+            }
+            matched += 1;
+        } else if seg == ".." {
+            tail.push(std::ffi::OsString::from(".."));
+        } else {
+            if is_forbidden_relative_segment(seg) {
+                return None;
+            }
+            tail.push(std::ffi::OsString::from(seg));
+        }
+    }
+    (matched == ws_segs.len()).then_some(tail)
+}
+
+/// Returns `true` when `step_path` is a dangling symlink whose hop chain and
+/// remaining unprobed tail stay strictly inside `ws_root` (no UNC/device
+/// targets, no outward escapes, no cycles) and terminate at a missing
+/// in-workspace path component (for example, an unbuilt
+/// `packages/ui/dist -> ../../out/ui` symlink). Resolves components
+/// left-to-right WITHOUT lexically collapsing `..` across unverified symlink
+/// components.
 fn is_dangling_in_workspace_symlink(step_path: &Path, ws_root: &Path) -> bool {
     const MAX_HOPS: usize = 32;
     const MAX_STEPS: usize = 256;
@@ -4275,14 +4372,16 @@ fn is_dangling_in_workspace_symlink(step_path: &Path, ws_root: &Path) -> bool {
         return false;
     };
     let mut stack: Vec<std::ffi::OsString> = Vec::new();
-    let mut pending: std::collections::VecDeque<std::ffi::OsString> = initial_rel
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_os_string()),
-            Component::ParentDir => Some(std::ffi::OsString::from("..")),
-            _ => None,
-        })
-        .collect();
+    let mut pending: std::collections::VecDeque<std::ffi::OsString> =
+        std::collections::VecDeque::new();
+    for comp in initial_rel.components() {
+        match comp {
+            Component::Normal(s) => pending.push_back(s.to_os_string()),
+            Component::ParentDir => pending.push_back(std::ffi::OsString::from("..")),
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
     let mut hops = 0usize;
     let mut steps = 0usize;
     while let Some(seg) = pending.pop_front() {
@@ -4306,6 +4405,27 @@ fn is_dangling_in_workspace_symlink(step_path: &Path, ws_root: &Path) -> bool {
         }
         match probe.symlink_metadata() {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if hops == 0 {
+                    return false;
+                }
+                let mut remaining_depth = stack.len();
+                for rem in &pending {
+                    if rem == "." || rem.is_empty() {
+                        continue;
+                    }
+                    if rem == ".." {
+                        if remaining_depth == 0 {
+                            return false;
+                        }
+                        remaining_depth -= 1;
+                    } else {
+                        #[cfg(windows)]
+                        if rem.to_str().is_none_or(is_forbidden_relative_segment) {
+                            return false;
+                        }
+                        remaining_depth += 1;
+                    }
+                }
                 return true;
             }
             Err(_) => return false,
@@ -4317,40 +4437,63 @@ fn is_dangling_in_workspace_symlink(step_path: &Path, ws_root: &Path) -> bool {
                 let Ok(target) = std::fs::read_link(&probe) else {
                     return false;
                 };
-                let target_str = target.to_string_lossy();
-                let target_drive_stripped = strip_windows_drive_verbatim_prefix(&target_str);
-                let target_norm = normalize_unc_to_standard(target_drive_stripped);
-                if is_unc_or_device_path(&target_norm) {
-                    return false;
-                }
                 stack.pop();
-                let target_raw_segs: Vec<std::ffi::OsString> = if is_absolute_fs_path(&target_norm)
-                {
-                    let Some(tail_path) = strip_ws_root_preserving_raw_tail(&target_norm, ws_root)
-                    else {
+                #[cfg(not(windows))]
+                let target_raw_segs: Vec<std::ffi::OsString> = if target.is_absolute() {
+                    let Some(segs) = strip_ws_root_preserving_raw_tail(&target, ws_root) else {
                         return false;
                     };
                     stack.clear();
-                    tail_path
-                        .components()
-                        .filter_map(|c| match c {
-                            Component::Normal(s) => Some(s.to_os_string()),
-                            Component::ParentDir => Some(std::ffi::OsString::from("..")),
-                            _ => None,
-                        })
-                        .collect()
+                    segs
                 } else {
                     let mut segs = Vec::new();
-                    for part in target_norm.split(['/', '\\']) {
-                        if part.is_empty() || part == "." {
-                            continue;
+                    for comp in target.components() {
+                        match comp {
+                            Component::Normal(s) => segs.push(s.to_os_string()),
+                            Component::ParentDir => segs.push(std::ffi::OsString::from("..")),
+                            Component::CurDir => {}
+                            Component::RootDir | Component::Prefix(_) => return false,
                         }
-                        if is_forbidden_relative_segment(part) {
-                            return false;
-                        }
-                        segs.push(std::ffi::OsString::from(part));
                     }
                     segs
+                };
+                #[cfg(windows)]
+                let target_raw_segs: Vec<std::ffi::OsString> = {
+                    let Some(target_str) = target.to_str() else {
+                        return false;
+                    };
+                    let target_drive_stripped = strip_windows_drive_verbatim_prefix(target_str);
+                    let target_norm = normalize_unc_to_standard(target_drive_stripped);
+                    if is_unc_or_device_path(&target_norm)
+                        && !is_unc_path_inside_allowed_root(&target_norm, Some(ws_root))
+                    {
+                        return false;
+                    }
+                    if is_absolute_fs_path(&target_norm) {
+                        let Some(segs) =
+                            strip_ws_root_preserving_raw_tail(Path::new(&target_norm), ws_root)
+                        else {
+                            return false;
+                        };
+                        stack.clear();
+                        segs
+                    } else {
+                        let mut segs = Vec::new();
+                        for part in target_norm.split(['/', '\\']) {
+                            if part.is_empty() || part == "." {
+                                continue;
+                            }
+                            if part == ".." {
+                                segs.push(std::ffi::OsString::from(".."));
+                                continue;
+                            }
+                            if is_forbidden_relative_segment(part) {
+                                return false;
+                            }
+                            segs.push(std::ffi::OsString::from(part));
+                        }
+                        segs
+                    }
                 };
                 for s in target_raw_segs.into_iter().rev() {
                     pending.push_front(s);
@@ -4364,56 +4507,6 @@ fn is_dangling_in_workspace_symlink(step_path: &Path, ws_root: &Path) -> bool {
         }
     }
     false
-}
-
-/// Lazily list a directory once per scan (up to 4,096 entries) so extension-less
-/// matched tsconfig target leaves avoid per-specifier `ENOENT` `lstat` syscalls
-/// and `prefix_canon` map growth while still catching directories, symlinks, and
-/// case-variant filenames.
-fn dir_leaf_needs_metadata_probe(
-    dir: &Path,
-    seg_str: &str,
-    dir_entries: &mut DirListingCache,
-) -> bool {
-    const MAX_CACHED_DIR_ENTRIES: usize = 4_096;
-    let entry_map = dir_entries.entry(dir.to_path_buf()).or_insert_with(|| {
-        let rd = std::fs::read_dir(dir).ok()?;
-        let mut map: HashMap<String, (bool, String)> = HashMap::new();
-        let mut count = 0usize;
-        for item in rd {
-            count += 1;
-            if count > MAX_CACHED_DIR_ENTRIES {
-                return None;
-            }
-            let Ok(de) = item else {
-                return None;
-            };
-            let Ok(ft) = de.file_type() else {
-                return None;
-            };
-            let exact = de.file_name().to_string_lossy().into_owned();
-            let key = if cfg!(any(target_os = "macos", target_os = "windows")) {
-                exact.to_ascii_lowercase()
-            } else {
-                exact.clone()
-            };
-            let is_dir_or_sym = ft.is_dir() || ft.is_symlink();
-            map.insert(key, (is_dir_or_sym, exact));
-        }
-        Some(map)
-    });
-    let Some(map) = entry_map else {
-        return true;
-    };
-    let lookup = if cfg!(any(target_os = "macos", target_os = "windows")) {
-        Cow::Owned(seg_str.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(seg_str)
-    };
-    match map.get(lookup.as_ref()) {
-        None => false,
-        Some((is_dir_or_sym, exact)) => *is_dir_or_sym || exact != seg_str,
-    }
 }
 
 /// O(depth) incremental top-down walk from `ws_root` to `cand_dir`, memoized
@@ -4489,16 +4582,15 @@ fn record_ancestor_rewrites_top_down_inner(
             }
         }
 
-        if leaf_is_file_stem
-            && idx == last_idx
-            && !dir_leaf_needs_metadata_probe(&cur_canon, &seg_str, &mut state.dir_entries)
-        {
-            break;
-        }
-
         let step_path = cur_canon.join(seg);
         let Ok(meta) = step_path.symlink_metadata() else {
-            state.prefix_canon.insert(lex_prefix.clone(), None);
+            // Skip caching missing file-stem leaves (e.g. extensionless
+            // `@ui/button` when only `button.ts` exists) so `prefix_canon`
+            // does not grow linearly with unique imported specifiers while
+            // still letting OS `lstat` handle Unicode/NFD-NFC/8.3 natively.
+            if !(leaf_is_file_stem && idx == last_idx) {
+                state.prefix_canon.insert(lex_prefix.clone(), None);
+            }
             break;
         };
         if meta.file_type().is_symlink() {
@@ -7381,5 +7473,167 @@ import { d } from "./%2e%2e/%2e%2e/%2e%2e/packages/secret/src/x";
             "dangling in-workspace symlink through out/current/.. must preserve lexical path: {:?}",
             resolve("@ok/btn")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_handles_unix_special_names_escaping_tails_and_unicode_case_leaves() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        std::fs::create_dir_all(root.join("packages/app/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/ui/src")).unwrap();
+        std::fs::write(
+            root.join("packages/ui/src/button.ts"),
+            "export const Btn = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(outside.path().join("secret.ts"), "export const s = 1;\n").unwrap();
+
+        let canon_root = root.canonicalize().unwrap();
+        // 1. Outward symlinks reached via Unix literal backslash and trailing space names.
+        std::os::unix::fs::symlink(outside.path(), root.join(r"esc\dir")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("esc_space ")).unwrap();
+        std::os::unix::fs::symlink(
+            r"../../esc\dir/secret.ts",
+            root.join("packages/ui/bs_escape"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../esc_space /secret.ts",
+            root.join("packages/ui/sp_escape"),
+        )
+        .unwrap();
+        // 2. Dangling symlink whose remaining unprobed tail escapes via `..`.
+        std::os::unix::fs::symlink(
+            "../../missing_dir/../../../outside",
+            root.join("packages/ui/tail_escape"),
+        )
+        .unwrap();
+        // 3. Absolute dangling symlink with harmless `.` in workspace root prefix.
+        let dot_abs = format!(
+            "{}/./{}/out/unbuilt",
+            canon_root.parent().unwrap().display(),
+            canon_root.file_name().unwrap().to_str().unwrap()
+        );
+        std::os::unix::fs::symlink(&dot_abs, root.join("packages/ui/dot_dangling")).unwrap();
+        // 4. Unicode case / NFD-NFC leaf symlink (on macOS APFS case-insensitive/NFD-normalizing).
+        std::os::unix::fs::symlink("src/button.ts", root.join("packages/ui/\u{00C9}cran.ts"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.ts"),
+            root.join("packages/ui/cafe\u{0301}.ts"),
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("packages/app/tsconfig.json"),
+            r#"{
+                "compilerOptions": {
+                    "paths": {
+                        "@bs/*": ["../ui/bs_escape/*"],
+                        "@sp/*": ["../ui/sp_escape/*"],
+                        "@tail/*": ["../ui/tail_escape/*"],
+                        "@dot/*": ["../ui/dot_dangling/*"],
+                        "@uni": ["../ui/\u00e9cran.ts"],
+                        "@nfc": ["../ui/caf\u00e9.ts"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/src/index.ts"),
+            "import '@bs/x';\nimport '@sp/x';\nimport '@tail/x';\nimport '@dot/x';\nimport '@uni';\nimport '@nfc';\n",
+        )
+        .unwrap();
+
+        let opts = EdgeScanOptions {
+            workspace_root: Some(&canon_root),
+            member_rel_dir: "packages/app",
+            allow_parallel: false,
+            strict: true,
+            stop_at_nested_packages: false,
+            excluded_member_subdirs: &[],
+            collect_symlinks: false,
+        };
+        let scan = scan_member_edges_with_options(&root.join("packages/app"), &opts).unwrap();
+        let resolve = |spec: &str| {
+            let edge = scan.files[0]
+                .edges
+                .iter()
+                .find(|e| e.specifier == spec)
+                .unwrap();
+            resolve_edge_targets_with_root("packages/app", edge, &scan, Some(&canon_root))
+        };
+
+        assert!(
+            resolve("@bs/x")
+                .iter()
+                .any(|t| matches!(t, WorkspaceEdgeTarget::EscapesWorkspace { .. })),
+            "backslash symlink component escaping workspace must emit EscapesWorkspace: {:?}",
+            resolve("@bs/x")
+        );
+        assert!(
+            resolve("@sp/x")
+                .iter()
+                .any(|t| matches!(t, WorkspaceEdgeTarget::EscapesWorkspace { .. })),
+            "trailing-space symlink component escaping workspace must emit EscapesWorkspace: {:?}",
+            resolve("@sp/x")
+        );
+        assert!(
+            resolve("@tail/x")
+                .iter()
+                .any(|t| matches!(t, WorkspaceEdgeTarget::EscapesWorkspace { .. })),
+            "dangling symlink with escaping remaining tail must emit EscapesWorkspace: {:?}",
+            resolve("@tail/x")
+        );
+        assert!(
+            resolve("@dot/x").contains(&WorkspaceEdgeTarget::WorkspacePath {
+                workspace_rel_path: "packages/ui/dot_dangling/x".to_string(),
+                via: EdgeResolutionVia::TsconfigPath,
+            }),
+            "absolute dangling symlink with harmless `.` in ws_root prefix must stay in-workspace: {:?}",
+            resolve("@dot/x")
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                resolve("@uni").contains(&WorkspaceEdgeTarget::WorkspacePath {
+                    workspace_rel_path: "packages/ui/src/button.ts".to_string(),
+                    via: EdgeResolutionVia::TsconfigPath,
+                }),
+                "Unicode case-folded leaf symlink must map on macOS: {:?}",
+                resolve("@uni")
+            );
+            assert!(
+                resolve("@nfc")
+                    .iter()
+                    .any(|t| matches!(t, WorkspaceEdgeTarget::EscapesWorkspace { .. })),
+                "NFD/NFC-equivalent outward leaf symlink must emit EscapesWorkspace on macOS: {:?}",
+                resolve("@nfc")
+            );
+        }
+    }
+
+    #[test]
+    fn tsconfig_rewrite_index_bounds_deep_path_probes_and_caps_base_url_fallback() {
+        let rewrites = vec![("packages/ui/dist".to_string(), Some("out/ui".to_string()))];
+        let index = TsconfigAnchorRewriteIndex::from_rewrites(&rewrites).unwrap();
+        assert_eq!(index.max_depth, 3);
+
+        let mut deep = "packages/ui/dist".to_string();
+        for _ in 0..4_000 {
+            deep.push_str("/a");
+        }
+        let (mapped, lex) =
+            map_tsconfig_resolved_path_indexed(deep.clone(), &rewrites, Some(&index)).unwrap();
+        assert!(mapped.starts_with("out/ui/a/a"));
+        assert_eq!(lex.as_deref(), Some(deep.as_str()));
+
+        // Oversized bare specifier must not bypass MAX_EXPANDED_SPECIFIER_BYTES via baseUrl.
+        let huge_spec = "a/".repeat(MAX_EXPANDED_SPECIFIER_BYTES / 2 + 8);
+        let base = ("packages/app".to_string(), "src".to_string());
+        assert!(resolve_tsconfig_alias(&huge_spec, &[], Some(&base)).is_empty());
     }
 }

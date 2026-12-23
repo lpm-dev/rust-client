@@ -448,14 +448,16 @@ pub fn compute_workspace_impact(
                                         continue;
                                     }
                                     if let Some(s_idx) = src_idx {
-                                        if let Some(Some(dst_idx)) = file_owner.get(&resolved_file)
-                                            && *dst_idx != s_idx
+                                        let resolved_dst_idx = match file_owner.get(&resolved_file)
                                         {
-                                            member_ast_reverse_edges[*dst_idx].insert(s_idx);
-                                        } else if let Some(dst_idx) = find_owning_member_by_lookup(
-                                            &member_by_dir_lookup,
-                                            &resolved_file,
-                                        ) && dst_idx != s_idx
+                                            Some(owner) => *owner,
+                                            None => find_owning_member_by_lookup(
+                                                &member_by_dir_lookup,
+                                                &resolved_file,
+                                            ),
+                                        };
+                                        if let Some(dst_idx) = resolved_dst_idx
+                                            && dst_idx != s_idx
                                         {
                                             member_ast_reverse_edges[dst_idx].insert(s_idx);
                                         }
@@ -2265,7 +2267,7 @@ mod tests {
             report_unbuilt.affected_members
         );
 
-        // Built inside third member still attributes `@acme/app -> @acme/ui`.
+        // Built inside third member (both unindexed `dist/` and scanned `src/`).
         std::fs::write(
             root.join("packages/artifacts/dist/ui/button.js"),
             "export const Button = 1;\n",
@@ -2280,6 +2282,36 @@ mod tests {
                 .any(|m| m.name == "@acme/app"),
             "symlinked dist inside third member (built) must attribute @acme/app: {:#?}",
             report_built.affected_members
+        );
+
+        // Scanned source directory inside third member (`packages/ui/lib -> ../artifacts/src/ui`)
+        // exercises the matched-file branch alongside the unmatched-file branch above.
+        std::fs::create_dir_all(root.join("packages/artifacts/src/ui")).unwrap();
+        std::fs::write(
+            root.join("packages/artifacts/src/ui/widget.ts"),
+            "export const Widget = 1;\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../artifacts/src/ui", root.join("packages/ui/lib")).unwrap();
+        std::fs::write(
+            root.join("packages/app/tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@ui-lib/*":["../ui/lib/*"],"@nested/*":["./ui/dist/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/src/index.ts"),
+            "import '@ui-lib/widget';\nimport '@nested/card';\n",
+        )
+        .unwrap();
+        let report_scanned_third =
+            compute_workspace_impact(&ws, root, "packages/ui/src/button.ts").unwrap();
+        assert!(
+            report_scanned_third
+                .affected_members
+                .iter()
+                .any(|m| m.name == "@acme/app"),
+            "symlinked lib pointing to scanned third-member file must attribute @acme/app: {:#?}",
+            report_scanned_third.affected_members
         );
 
         // Nested child member `@acme/nested-ui` attributes parent `@acme/app`.
