@@ -146,7 +146,7 @@ fn own_digest_with_scratch<'a>(
     // and peer target identities are folded structurally by slot and target
     // GraphKey digest inside `closure_digest`, so content-identical link trees
     // across workspace targets share one store entry.
-    GraphKey::own_digest_raw_borrowed(
+    let own = GraphKey::own_digest_raw_borrowed(
         &link_target.name,
         &link_target.version,
         platform,
@@ -159,15 +159,24 @@ fn own_digest_with_scratch<'a>(
         None,
         link_target.wrapper_id.as_deref(),
         link_target.patch_fingerprint.as_deref(),
-    )
+    );
+    match target.project_scope.as_deref() {
+        Some(scope) => GraphKey::project_digest(&own, scope),
+        None => own,
+    }
 }
 
 fn graph_key(target: &V2Target, digest: [u8; 32]) -> Arc<GraphKey> {
-    Arc::new(GraphKey::from_recorded(
+    let key = GraphKey::from_recorded(
         target.target.name.as_str(),
         target.target.version.as_str(),
         digest,
-    ))
+    );
+    Arc::new(if target.project_scope.is_some() {
+        key.into_unshared()
+    } else {
+        key
+    })
 }
 
 /// The digest of each target's key, given the digest of each target's own
@@ -584,6 +593,7 @@ mod tests {
             dependency_targets: HashMap::from([("child".to_string(), child_id)]),
             peer_targets: HashMap::from([("peer".to_string(), peer_id)]),
             source_sri: "sha512-shared".to_string(),
+            project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
         }
@@ -742,6 +752,50 @@ mod tests {
         );
 
         assert_eq!(cache.len(), 7);
+    }
+
+    #[test]
+    fn a_project_scope_changes_only_the_keys_of_the_package_and_what_loads_it() {
+        let keys = |scope: Option<&str>| {
+            let mut owned = target();
+            owned.target = Arc::new(LinkTarget {
+                name: "owned".to_string(),
+                dependencies: Vec::new(),
+                peers: Vec::new(),
+                ..(*owned.target).clone()
+            });
+            owned.instance_id = PackageInstanceId::derive("owned", "1.0.0", "registry+npm", "");
+            owned.dependency_targets.clear();
+            owned.peer_targets.clear();
+            owned.project_scope = scope.map(Arc::from);
+            let mut unrelated = owned.clone();
+            Arc::make_mut(&mut unrelated.target).name = "unrelated".to_string();
+            unrelated.instance_id =
+                PackageInstanceId::derive("unrelated", "1.0.0", "registry+npm", "");
+            unrelated.project_scope = None;
+            let mut dependent = unrelated.clone();
+            Arc::make_mut(&mut dependent.target).name = "dependent".to_string();
+            dependent.instance_id =
+                PackageInstanceId::derive("dependent", "1.0.0", "registry+npm", "");
+            dependent
+                .peer_targets
+                .insert("owned".to_string(), owned.instance_id);
+            GraphKeyCache::default().derive_many(
+                &[owned, dependent, unrelated].map(Arc::new),
+                &PlatformTuple::new("darwin", "arm64", None),
+                LinkerModeTag::Hoisted,
+            )
+        };
+        let (shared, first, second) = (keys(None), keys(Some("first")), keys(Some("second")));
+
+        for (left, right) in [(&shared, &first), (&first, &second)] {
+            assert_ne!(left[0], right[0], "the package's own key");
+            assert_ne!(left[1], right[1], "the key of a package that loads it");
+            assert_eq!(left[2], right[2], "the key of any other package");
+        }
+        assert_eq!(first, keys(Some("first")));
+        assert!(first[0].is_unshared());
+        assert!(!shared[0].is_unshared() && !first[1].is_unshared());
     }
 
     #[test]

@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use aho_corasick::AhoCorasick;
 use glob::Pattern;
 use lpm_common::{LpmError, write_file_atomic};
 use lpm_registry::RegistryClient;
@@ -16,6 +15,8 @@ use crate::commands::install::{FrozenLockfileMode, InstallOmitPolicy};
 use crate::install_ui;
 use crate::intelligence::{SourceImport, SourcePathFilter, scan_dependency_imports_checked};
 use crate::json_stream::{BorrowedJsonKey, StrictIgnoredJson};
+
+mod evidence;
 
 const DEPENDENCY_SECTIONS: [DependencySection; 4] = [
     DependencySection {
@@ -64,6 +65,10 @@ struct PhantomDependency {
     import_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     available_via: Option<String>,
+    /// The command that needs the package, when `package.json` scripts run it
+    /// rather than sources importing the package.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,7 +186,12 @@ pub async fn run(
     })?;
     let config = TidyConfig::load(project_dir)?;
 
-    let mut analysis = analyze_project(project_dir, &manifest, &config)?;
+    let mut analysis = analyze_project(project_dir, &manifest, manifest_text, &config, fix)?;
+    if !json_output {
+        for warning in &analysis.warnings {
+            install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(warning));
+        }
+    }
     let mut removed = Vec::new();
     let mut firewall_bypassed = crate::commands::install::FirewallBypassRecord::default();
     let mut completion = crate::commands::install::InstallCompletion::confirmed();
@@ -236,10 +246,15 @@ pub async fn run(
             .as_ref()
             .filter(|reconciled| !reconciled.is_quiet() || reconciled.unchanged > 0)
             .map(crate::dependency_skills::report_json),
-        warnings: dependency_skills
-            .as_ref()
-            .map(|reconciled| reconciled.warnings.clone())
-            .unwrap_or_default(),
+        warnings: analysis
+            .warnings
+            .into_iter()
+            .chain(
+                dependency_skills
+                    .iter()
+                    .flat_map(|reconciled| reconciled.warnings.iter().cloned()),
+            )
+            .collect(),
         elapsed_ms,
         security: firewall_bypassed.security_json(),
     };
@@ -266,6 +281,7 @@ pub async fn run(
 }
 
 struct Analysis {
+    warnings: Vec<String>,
     unused: Vec<UnusedDependency>,
     phantoms: Vec<PhantomDependency>,
     ignored: Vec<IgnoredFinding>,
@@ -289,59 +305,86 @@ impl Analysis {
 fn analyze_project(
     project_dir: &Path,
     manifest: &Value,
+    manifest_text: &str,
     config: &TidyConfig,
+    fix: bool,
 ) -> Result<Analysis, LpmError> {
     let declared = collect_declared_dependencies(manifest);
     let workspace_names = collect_workspace_member_names(project_dir, manifest)?;
-    let (imports, tsconfig_content) = filtered_imports(project_dir, manifest, config)?;
+    // Nothing is removed on the word of a source file the parser rejects.
+    let unparsed = std::sync::Mutex::new(Vec::new());
+    let (imports, tsconfig_content) =
+        filtered_imports(project_dir, manifest, config, (!fix).then_some(&unparsed))?;
+    let unparsed: HashSet<PathBuf> = unparsed
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .into_iter()
+        .collect();
     let import_usage = ImportUsage::from_imports(imports, &declared);
-    let mut script_tokens = collect_script_tokens(manifest);
-    if let Some(config) = read_tidy_lpm_json(project_dir)? {
-        let commands = config
-            .services
-            .values()
-            .map(|service| service.command.as_str())
-            .chain(
-                config
-                    .tasks
-                    .values()
-                    .filter_map(|task| task.command.as_deref()),
-            );
-        for command in commands {
-            script_tokens.extend(
-                tokenize_script(command)
-                    .into_iter()
-                    .filter(|token| !token_is_assignment(token)),
-            );
-        }
-    }
+    let script_tokens = collect_command_tokens(project_dir, manifest)?;
     let script_bins =
         collect_installed_bin_names(project_dir, declared.iter().map(|entry| &entry.name))?;
-    let config_text = read_known_config_text(project_dir, Some(tsconfig_content.as_deref()))?;
-    drop(tsconfig_content);
+    let mut config_text = read_known_config_text(project_dir, Some(tsconfig_content.as_deref()))?;
     let has_config_text = !config_text.is_empty();
-    let config_usage = config_dependency_usage(&declared, &config_text)?;
+    config_text.push_str(&evidence::manifest_tool_settings(manifest));
+    let mut config_usage = config_dependency_usage(&declared, &config_text)?;
     drop(config_text);
+    mark_ambient_types(&declared, tsconfig_content.as_deref(), &mut config_usage);
+    drop(tsconfig_content);
     let installed = collect_installed_packages(project_dir)?;
     let mut ignored = Vec::new();
 
+    let declared_names: HashSet<&str> = declared.iter().map(|entry| entry.name.as_str()).collect();
     let imported_count = import_usage.used_packages.len();
     let uses_node_builtin = import_usage.uses_node_builtin;
     let imports_by_package = import_usage.imports_by_package;
     let mut used = import_usage.used_packages;
     absorb_type_package_usage(&mut used, uses_node_builtin);
 
+    let unseen: Vec<&DeclaredDependency> = declared
+        .iter()
+        .enumerate()
+        .filter(|(index, entry)| {
+            !dependency_is_used(
+                &entry.name,
+                &used,
+                &script_tokens,
+                &script_bins,
+                config_usage[*index],
+                has_config_text,
+            ) && !evidence::is_loaded_by_another(&entry.name, &declared_names)
+        })
+        .map(|(_, entry)| entry)
+        .collect();
+    let candidates: Vec<evidence::Candidate<'_>> = unseen
+        .iter()
+        .map(|entry| candidate(&entry.name, &script_bins))
+        .collect();
+    let unscanned = evidence::Scope::Unscanned {
+        unparsed: &unparsed,
+    };
+    let evidence::Evidence {
+        used: mut used_elsewhere,
+        unread,
+    } = evidence::used_in_files(project_dir, candidates, unscanned, &|path| {
+        config.ignores_path(path)
+    })?;
+    mark_used_by_workspace_members(project_dir, &unseen, &script_bins, &mut used_elsewhere)?;
+    mark_types_of_used_packages(&unseen, &mut used_elsewhere);
+    if fix
+        && let Some(path) = unread.first()
+        && used_elsewhere.contains(&false)
+    {
+        return Err(LpmError::Tidy(format!(
+            "{} is too large to read, and may use a package that looks unused; exclude it with [tidy] ignore-paths in lpm.toml",
+            relative_display(project_dir, &project_dir.join(path))
+        )));
+    }
+
     let mut unused = Vec::new();
-    for (index, entry) in declared.iter().enumerate() {
+    for (entry, used_elsewhere) in unseen.into_iter().zip(used_elsewhere) {
         let name = &entry.name;
-        if dependency_is_used(
-            name,
-            &used,
-            &script_tokens,
-            &script_bins,
-            config_usage[index],
-            has_config_text,
-        ) {
+        if used_elsewhere {
             continue;
         }
         if let Some(pattern) = config.match_unused(name) {
@@ -365,7 +408,6 @@ fn analyze_project(
         });
     }
 
-    let declared_names: HashSet<&str> = declared.iter().map(|entry| entry.name.as_str()).collect();
     let workspace_names: HashSet<&str> = workspace_names.iter().map(String::as_str).collect();
     let raw_phantoms = lpm_ast::analyze_phantom_summaries(
         imports_by_package.iter().map(|(name, summary)| {
@@ -397,19 +439,306 @@ fn analyze_project(
             line: phantom.line,
             import_count: phantom.import_count,
             available_via: phantom.available_via,
+            command: None,
         });
     }
+    phantoms.extend(undeclared_commands(
+        project_dir,
+        manifest,
+        manifest_text,
+        &declared_names,
+        &script_bins,
+        config,
+        &mut ignored,
+    )?);
 
     unused.sort_by(|a, b| a.section.cmp(b.section).then_with(|| a.name.cmp(&b.name)));
     ignored.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.name.cmp(&b.name)));
 
+    let mut warnings: Vec<String> = unparsed
+        .iter()
+        .map(|path| {
+            format!(
+                "{} has syntax LPM can't parse, so its imports aren't checked; the packages it names count as used",
+                relative_display(project_dir, &project_dir.join(path))
+            )
+        })
+        .chain(unread.iter().map(|path| {
+            format!(
+                "{} is too large to read, so the packages it uses may be reported as unused",
+                relative_display(project_dir, &project_dir.join(path))
+            )
+        }))
+        .collect();
+    warnings.sort_unstable();
+
     Ok(Analysis {
+        warnings,
         unused,
         phantoms,
         ignored,
         declared_count: declared.len(),
         imported_count,
     })
+}
+
+fn candidate<'a>(
+    name: &'a str,
+    installed_bins: &'a HashMap<String, BTreeSet<String>>,
+) -> evidence::Candidate<'a> {
+    let mut commands = evidence::commands_of(name);
+    commands.extend(
+        installed_bins
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+    );
+    evidence::Candidate { name, commands }
+}
+
+/// Marks what members of the workspace this package is the root of use from
+/// it: they can import its packages and run their commands. A member that
+/// declares a package itself uses its own.
+fn mark_used_by_workspace_members(
+    project_dir: &Path,
+    unseen: &[&DeclaredDependency],
+    installed_bins: &HashMap<String, BTreeSet<String>>,
+    used: &mut [bool],
+) -> Result<(), LpmError> {
+    use lpm_common::file_pool;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if !used.contains(&false) {
+        return Ok(());
+    }
+    let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?;
+    let Some(workspace) = workspace
+        .filter(|workspace| lpm_workspace::is_same_directory(&workspace.root, project_dir))
+    else {
+        return Ok(());
+    };
+    let members: Vec<_> = workspace
+        .members
+        .iter()
+        .filter(|member| !lpm_workspace::is_same_directory(&member.path, project_dir))
+        .collect();
+    let candidates = unseen
+        .iter()
+        .map(|entry| candidate(&entry.name, installed_bins))
+        .collect();
+    let scanner = evidence::CandidateScanner::new(candidates)?;
+    let names = evidence::NameFinder::new(unseen.iter().map(|entry| entry.name.as_str()))?;
+    let found: Vec<AtomicBool> = used.iter().map(|used| AtomicBool::new(*used)).collect();
+    let mark = |index: usize| found[index].store(true, Ordering::Relaxed);
+    let scan_member = |member: &lpm_workspace::WorkspaceMember| -> Result<usize, LpmError> {
+        let package = &member.package;
+        let wanted: Vec<bool> = unseen
+            .iter()
+            .zip(&found)
+            .map(|(entry, found)| {
+                !found.load(Ordering::Relaxed)
+                    && !package.dependencies.contains_key(&entry.name)
+                    && !package.dev_dependencies.contains_key(&entry.name)
+                    && !package.optional_dependencies.contains_key(&entry.name)
+            })
+            .collect();
+        if !wanted.contains(&true) {
+            return Ok(0);
+        }
+        let manifest: Value =
+            serde_json::from_str(lpm_common::strip_utf8_bom_str(&read_tidy_text(
+                &member.path.join("package.json"),
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            )?))
+            .map_err(|error| LpmError::PackageJson(error.to_string()))?;
+        let tokens = collect_command_tokens(&member.path, &manifest)?;
+        let declared: HashSet<&str> = [
+            &package.dependencies,
+            &package.dev_dependencies,
+            &package.optional_dependencies,
+        ]
+        .into_iter()
+        .flat_map(|dependencies| dependencies.keys().map(String::as_str))
+        .collect();
+        let settings = evidence::manifest_tool_settings(&manifest);
+        names.find(&settings, |index| {
+            if wanted[index] {
+                mark(index);
+            }
+        });
+        for (index, entry) in unseen.iter().enumerate() {
+            let name = &entry.name;
+            if wanted[index]
+                && (conservative_dev_tool_keep(name, &tokens, !settings.is_empty())
+                    || evidence::is_loaded_by_another(name, &declared)
+                    || script_mentions_dependency(name, &tokens, installed_bins))
+            {
+                mark(index);
+            }
+        }
+        let (files, unread) = scanner.scan(
+            &member.path,
+            &wanted,
+            evidence::Scope::EveryFile,
+            &|_| false,
+            &found,
+        )?;
+        if !unread.is_empty() {
+            (0..wanted.len())
+                .filter(|index| wanted[*index])
+                .for_each(mark);
+        }
+        Ok(files)
+    };
+    file_pool::map_folders(members, scan_member, |files| {
+        file_pool::time_to_list(*files) + file_pool::time_to_read(*files, 0)
+    })?;
+    for (used, found) in used.iter_mut().zip(found) {
+        *used = found.into_inner();
+    }
+    Ok(())
+}
+
+/// Marks the `@types` package of each package marked as used.
+fn mark_types_of_used_packages(unseen: &[&DeclaredDependency], used: &mut [bool]) {
+    let types: HashSet<String> = unseen
+        .iter()
+        .zip(used.iter())
+        .filter(|(_, used)| **used)
+        .filter_map(|(entry, _)| runtime_to_types_package(&entry.name))
+        .collect();
+    for (entry, used) in unseen.iter().zip(used) {
+        *used |= types.contains(&entry.name);
+    }
+}
+
+/// Packages known to provide a command that a `package.json` script starts,
+/// when neither this package nor its workspace root declares any of them.
+fn undeclared_commands(
+    project_dir: &Path,
+    manifest: &Value,
+    manifest_text: &str,
+    declared: &HashSet<&str>,
+    installed_bins: &HashMap<String, BTreeSet<String>>,
+    config: &TidyConfig,
+    ignored: &mut Vec<IgnoredFinding>,
+) -> Result<Vec<PhantomDependency>, LpmError> {
+    let mut found: BTreeMap<String, (&'static [&'static str], &str, usize)> = BTreeMap::new();
+    for (script, command) in manifest
+        .get("scripts")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        for program in command
+            .as_str()
+            .map(evidence::started_programs)
+            .into_iter()
+            .flatten()
+        {
+            let Some(providers) = evidence::providers_of_command(&program) else {
+                continue;
+            };
+            if providers.iter().any(|provider| declared.contains(provider))
+                || installed_bins.values().any(|bins| bins.contains(&program))
+            {
+                continue;
+            }
+            found.entry(program).or_insert((providers, script, 0)).2 += 1;
+        }
+    }
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let from_the_root = workspace_root_dependencies(project_dir)?;
+    let own_name = manifest.get("name").and_then(Value::as_str);
+    let mut undeclared = Vec::new();
+    for (program, (providers, script, count)) in found {
+        if providers
+            .iter()
+            .any(|provider| from_the_root.contains(*provider) || own_name == Some(*provider))
+        {
+            continue;
+        }
+        let package = providers[0];
+        if let Some(pattern) = config.match_phantom(package) {
+            ignored.push(IgnoredFinding {
+                kind: "phantom",
+                name: package.to_string(),
+                reason: format!("matched [tidy] ignore-phantom pattern `{pattern}`"),
+            });
+            continue;
+        }
+        undeclared.push(PhantomDependency {
+            name: package.to_string(),
+            file: "package.json".to_string(),
+            line: script_line(manifest_text, script),
+            import_count: count,
+            available_via: None,
+            command: Some(program),
+        });
+    }
+    Ok(undeclared)
+}
+
+/// The line of `package.json` that defines `script`.
+fn script_line(manifest_text: &str, script: &str) -> usize {
+    let key = Value::String(script.to_string()).to_string();
+    let scripts = manifest_text.find("\"scripts\"").unwrap_or(0);
+    let offset = manifest_text[scripts..]
+        .find(&key)
+        .map_or(scripts, |offset| scripts + offset);
+    manifest_text[..offset].matches('\n').count() + 1
+}
+
+/// The packages the workspace root declares, whose commands its members'
+/// scripts can run too.
+fn workspace_root_dependencies(project_dir: &Path) -> Result<HashSet<String>, LpmError> {
+    let Ok(Some(workspace)) = crate::workspace_discovery_cache::find_project_workspace(project_dir)
+    else {
+        return Ok(HashSet::new());
+    };
+    if !workspace.declared || lpm_workspace::is_same_directory(&workspace.root, project_dir) {
+        return Ok(HashSet::new());
+    }
+    let content = read_tidy_text(
+        &workspace.root.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )?;
+    let manifest: Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
+        .map_err(|error| LpmError::PackageJson(error.to_string()))?;
+    Ok(collect_declared_dependencies(&manifest)
+        .into_iter()
+        .map(|dependency| dependency.name)
+        .collect())
+}
+
+/// Marks the `@types` packages TypeScript loads without an import. It loads
+/// every installed one unless `compilerOptions.types` lists those to load,
+/// which a config this one extends may do.
+fn mark_ambient_types(declared: &[DeclaredDependency], tsconfig: Option<&str>, used: &mut [bool]) {
+    let Some(config) = tsconfig.and_then(crate::intelligence::parse_jsonc) else {
+        return;
+    };
+    let listed = config
+        .pointer("/compilerOptions/types")
+        .and_then(Value::as_array);
+    for (index, dependency) in declared.iter().enumerate() {
+        let Some(types_name) = dependency.name.strip_prefix("@types/") else {
+            continue;
+        };
+        used[index] |= listed.is_none_or(|listed| {
+            listed.iter().filter_map(Value::as_str).any(|entry| {
+                entry == dependency.name
+                    || entry
+                        .split('/')
+                        .next()
+                        .is_some_and(|package| package == types_name)
+            })
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -535,6 +864,7 @@ fn filtered_imports(
     project_dir: &Path,
     manifest: &Value,
     config: &TidyConfig,
+    unparsed: Option<&std::sync::Mutex<Vec<PathBuf>>>,
 ) -> Result<(Vec<SourceImport>, Option<String>), LpmError> {
     let mut entrypoints = Vec::new();
     for field in ["main", "module", "types", "typings", "exports", "bin"] {
@@ -542,32 +872,12 @@ fn filtered_imports(
             collect_entrypoints(value, &mut entrypoints);
         }
     }
-    let skip_closure = |path: &Path, is_directory: bool| {
-        let raw = path.to_string_lossy();
-        let member_rel: Cow<'_, str> = if raw.contains('\\') {
-            Cow::Owned(raw.replace('\\', "/"))
-        } else {
-            raw
-        };
-        let rel: Cow<'_, str> = match config.ignore_paths_prefix.as_deref() {
-            Some(prefix) if !prefix.is_empty() => Cow::Owned(format!("{prefix}/{member_rel}")),
-            _ => member_rel,
-        };
-        if config.match_path(&rel).is_some() {
-            return true;
-        }
-        if is_directory {
-            let mut dir_rel = String::with_capacity(rel.len() + 1);
-            dir_rel.push_str(&rel);
-            dir_rel.push('/');
-            return config.match_path(&dir_rel).is_some();
-        }
-        false
-    };
+    let skip_closure = |path: &Path, is_directory: bool| config.matches_path(path, is_directory);
     let skip_filter: Option<SourcePathFilter<'_>> =
         (!config.ignore_paths.is_empty()).then_some(&skip_closure as SourcePathFilter<'_>);
 
-    scan_dependency_imports_checked(project_dir, skip_filter, &entrypoints).map_err(LpmError::Io)
+    scan_dependency_imports_checked(project_dir, skip_filter, &entrypoints, unparsed)
+        .map_err(LpmError::Io)
 }
 
 fn collect_entrypoints(value: &Value, paths: &mut Vec<String>) {
@@ -645,7 +955,11 @@ fn fallback_bin_is_used(name: &str, script_tokens: &BTreeSet<String>) -> bool {
         .strip_prefix('@')
         .and_then(|rest| rest.split_once('/'))
         .map_or(name, |(_, unscoped)| unscoped);
-    if script_tokens.contains(unscoped) {
+    if script_tokens.contains(unscoped)
+        || evidence::commands_of(name)
+            .iter()
+            .any(|command| script_tokens.contains(*command))
+    {
         return true;
     }
     match name {
@@ -710,30 +1024,17 @@ fn config_dependency_usage(
                 .or_default()
                 .push(index);
         }
-        if let Some((_, unscoped)) = dependency
-            .name
-            .strip_prefix('@')
-            .and_then(|rest| rest.split_once('/'))
-            && !unscoped.is_empty()
-        {
-            pattern_indices.entry(unscoped).or_default().push(index);
-        }
     }
     if pattern_indices.is_empty() {
         return Ok(usage);
     }
 
-    let (patterns, indices): (Vec<&str>, Vec<Vec<usize>>) = pattern_indices.into_iter().unzip();
-    let matcher = AhoCorasick::new(patterns.iter().copied()).map_err(|error| {
-        LpmError::Tidy(format!(
-            "failed to prepare tidy config dependency matching: {error}"
-        ))
-    })?;
-    for matched in matcher.find_overlapping_iter(config_text) {
-        for index in &indices[matched.pattern().as_usize()] {
+    let (names, indices): (Vec<&str>, Vec<Vec<usize>>) = pattern_indices.into_iter().unzip();
+    evidence::NameFinder::new(names.into_iter())?.find(config_text, |name| {
+        for index in &indices[name] {
             usage[*index] = true;
         }
-    }
+    });
     Ok(usage)
 }
 
@@ -773,6 +1074,29 @@ fn conservative_dev_tool_keep(
         )
 }
 
+/// The words of the package's scripts, and of the commands in its `lpm.json`.
+fn collect_command_tokens(
+    project_dir: &Path,
+    manifest: &Value,
+) -> Result<BTreeSet<String>, LpmError> {
+    let mut tokens = collect_script_tokens(manifest);
+    if let Some(config) = read_tidy_lpm_json(project_dir)? {
+        let services = config.services.values().map(|service| &service.command);
+        let tasks = config
+            .tasks
+            .values()
+            .filter_map(|task| task.command.as_ref());
+        for command in services.chain(tasks) {
+            tokens.extend(
+                tokenize_script(command)
+                    .into_iter()
+                    .filter(|token| !token_is_assignment(token)),
+            );
+        }
+    }
+    Ok(tokens)
+}
+
 fn collect_script_tokens(manifest: &Value) -> BTreeSet<String> {
     let mut tokens = BTreeSet::new();
     let Some(scripts) = manifest.get("scripts").and_then(Value::as_object) else {
@@ -789,7 +1113,10 @@ fn collect_script_tokens(manifest: &Value) -> BTreeSet<String> {
 }
 
 fn tokenize_script(script: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<String> = lpm_runner::shell_words::all_commands(script)
+        .into_iter()
+        .flatten()
+        .collect();
     let mut current = String::new();
     let mut quote = None;
 
@@ -1650,6 +1977,33 @@ impl TidyConfig {
             .map(|pattern| pattern.raw.as_str())
     }
 
+    /// Whether `ignore-paths` names `path`, relative to the package.
+    fn matches_path(&self, path: &Path, is_directory: bool) -> bool {
+        let raw = path.to_string_lossy();
+        let member_rel: Cow<'_, str> = if raw.contains('\\') {
+            Cow::Owned(raw.replace('\\', "/"))
+        } else {
+            raw
+        };
+        let rel: Cow<'_, str> = match self.ignore_paths_prefix.as_deref() {
+            Some(prefix) if !prefix.is_empty() => Cow::Owned(format!("{prefix}/{member_rel}")),
+            _ => member_rel,
+        };
+        self.match_path(&rel).is_some()
+            || (is_directory && self.match_path(&format!("{rel}/")).is_some())
+    }
+
+    /// Whether `ignore-paths` leaves out the file at `path` or a directory it
+    /// is in.
+    fn ignores_path(&self, path: &Path) -> bool {
+        self.matches_path(path, false)
+            || path
+                .ancestors()
+                .skip(1)
+                .filter(|directory| !directory.as_os_str().is_empty())
+                .any(|directory| self.matches_path(directory, true))
+    }
+
     fn match_path(&self, rel_path: &str) -> Option<&str> {
         self.ignore_paths
             .iter()
@@ -1740,8 +2094,14 @@ fn print_human_report(report: &TidyReport) {
     }
 
     if !report.phantoms.is_empty() {
-        install_ui::warn_untrusted(&format!("{} phantom import(s)", report.phantoms.len()));
-        for phantom in &report.phantoms {
+        let (commands, imports): (Vec<_>, Vec<_>) = report
+            .phantoms
+            .iter()
+            .partition(|phantom| phantom.command.is_some());
+        if !imports.is_empty() {
+            install_ui::warn_untrusted(&format!("{} phantom import(s)", imports.len()));
+        }
+        for phantom in imports {
             install_ui::detail_line(crate::install_ui::terminal_line!(
                 "  - {} {}",
                 install_ui::cyan(&phantom.name),
@@ -1753,6 +2113,24 @@ fn print_human_report(report: &TidyReport) {
                     install_ui::dim(via)
                 ));
             }
+        }
+        if !commands.is_empty() {
+            install_ui::warn_untrusted(&format!(
+                "{} package(s) that scripts run without declaring",
+                commands.len()
+            ));
+        }
+        for phantom in commands {
+            install_ui::detail_line(crate::install_ui::terminal_line!(
+                "  - {} {}",
+                install_ui::cyan(&phantom.name),
+                install_ui::dim(&format!(
+                    "for `{}` at {}:{}",
+                    phantom.command.as_deref().unwrap_or_default(),
+                    phantom.file,
+                    phantom.line
+                ))
+            ));
         }
     }
 
@@ -1884,7 +2262,7 @@ mod tests {
     }
 
     #[test]
-    fn config_dependency_usage_preserves_overlapping_and_scoped_matches() {
+    fn config_dependency_usage_counts_only_whole_names() {
         let dependencies = [
             DeclaredDependency {
                 name: "foo".to_string(),
@@ -1904,13 +2282,16 @@ mod tests {
         ];
 
         let usage = config_dependency_usage(&dependencies, "use foobar and plugin").unwrap();
+        assert_eq!(usage, vec![false, true, false]);
 
-        assert_eq!(usage, vec![true, true, true]);
+        let usage = config_dependency_usage(&dependencies, r#"["foo", "@scope/plugin"]"#).unwrap();
+        assert_eq!(usage, vec![true, false, true]);
     }
 
     #[test]
     fn resolved_removals_update_analysis_without_discarding_unchanged_evidence() {
         let mut analysis = Analysis {
+            warnings: Vec::new(),
             unused: vec![
                 UnusedDependency {
                     name: "removed".to_string(),
@@ -1933,6 +2314,7 @@ mod tests {
                 line: 1,
                 import_count: 1,
                 available_via: None,
+                command: None,
             }],
             ignored: vec![IgnoredFinding {
                 kind: "unused",
@@ -2055,7 +2437,7 @@ mod tests {
         std::fs::write(member.join("gen/g.ts"), "import 'only-in-gen';\n").unwrap();
 
         let config = TidyConfig::load(&member).unwrap();
-        let (imports, _) = filtered_imports(&member, &member_manifest, &config).unwrap();
+        let (imports, _) = filtered_imports(&member, &member_manifest, &config, None).unwrap();
         let specifiers: BTreeSet<&str> = imports
             .iter()
             .filter_map(|i| i.package_name.as_deref())

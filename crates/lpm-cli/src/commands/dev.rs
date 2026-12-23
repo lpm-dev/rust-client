@@ -7898,7 +7898,7 @@ mod tests {
         // With the shim format and store key schema this release links with,
         // as the install writes them.
         let file = format!(
-            "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\n",
+            "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\nu:project:none\n",
             lpm_linker::BIN_SHIM_FORMAT,
             lpm_store::v2::GraphKey::SCHEMA_VERSION,
             lpm_security::INSTALL_SCRIPT_RULES,
@@ -8062,11 +8062,11 @@ mod tests {
         let on_disk = fs::read_to_string(p.join(".lpm").join("install-hash"))
             .expect("install-hash must exist after auto_install_if_stale");
         let lines: Vec<&str> = on_disk.lines().collect();
-        let expected_lines = if cfg!(any(unix, windows)) { 15 } else { 14 };
+        let expected_lines = if cfg!(any(unix, windows)) { 16 } else { 15 };
         assert_eq!(
             lines.len(),
             expected_lines,
-            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + optional t: + v: + o:), got:\n{on_disk}\n\
+            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + u: + optional t: + v: + o:), got:\n{on_disk}\n\
              A bare-hash overwrite anywhere in the dev path would fail here."
         );
         assert_eq!(
@@ -8079,9 +8079,9 @@ mod tests {
         );
         if cfg!(any(unix, windows)) {
             assert!(
-                lines[12].starts_with("t:"),
-                "line 13 must record verified descriptor stamps, got {:?}",
-                lines[12]
+                lines[13].starts_with("t:"),
+                "line 14 must record verified descriptor stamps, got {:?}",
+                lines[13]
             );
         }
         assert_eq!(lines[0].len(), 64, "line 1 must be a SHA-256 hex hash");

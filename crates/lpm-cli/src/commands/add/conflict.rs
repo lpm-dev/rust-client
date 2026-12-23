@@ -12,15 +12,102 @@ pub(super) enum ConflictAction {
     Overwrite,
 }
 
-fn read_existing_conflict_bytes(
+/// Files longer than this are compared but not shown.
+const MAX_DIFF_BYTES: u64 = 1024 * 1024;
+
+/// Lines around each change that the diff shows.
+const DIFF_CONTEXT_LINES: usize = 3;
+
+/// The existing and the incoming text of a conflict, or `None` when either
+/// isn't text short enough to show.
+fn conflict_texts(
+    source_path: &Path,
     target_path: &Path,
     new_content: Option<&str>,
-) -> Result<Vec<u8>, LpmError> {
-    if new_content.is_some() {
-        std::fs::read(target_path).map_err(LpmError::Io)
-    } else {
-        Ok(Vec::new())
+) -> Result<Option<(String, String)>, LpmError> {
+    let read = |path: &Path| match lpm_common::read_text_file_capped(path, MAX_DIFF_BYTES) {
+        Ok(text) => Ok(Some(text)),
+        Err(
+            lpm_common::BoundedReadError::TooLarge { .. }
+            | lpm_common::BoundedReadError::InvalidUtf8 { .. },
+        ) => Ok(None),
+        Err(error) => Err(LpmError::from(error)),
+    };
+    let incoming = match new_content {
+        Some(text) if text.len() as u64 > MAX_DIFF_BYTES => None,
+        Some(text) => Some(text.to_owned()),
+        None => read(source_path)?,
+    };
+    Ok(match incoming {
+        Some(incoming) => read(target_path)?.map(|existing| (existing, incoming)),
+        None => None,
+    })
+}
+
+/// How many lines a patch adds and removes.
+fn changed_lines(patch: &diffy::Patch<'_, str>) -> (usize, usize) {
+    let mut added = 0;
+    let mut removed = 0;
+    for line in patch.hunks().iter().flat_map(diffy::Hunk::lines) {
+        match line {
+            diffy::Line::Insert(_) => added += 1,
+            diffy::Line::Delete(_) => removed += 1,
+            diffy::Line::Context(_) => {}
+        }
     }
+    (added, removed)
+}
+
+/// A patch as the terminal shows it: line numbers of the file each line is
+/// in, with removed lines above the ones that replace them.
+fn format_conflict_diff(patch: &diffy::Patch<'_, str>) -> String {
+    use std::fmt::Write as _;
+
+    let mut shown = String::new();
+    for (index, hunk) in patch.hunks().iter().enumerate() {
+        if index > 0 {
+            let _ = writeln!(shown, "{}", "     ⋮".dimmed());
+        }
+        let mut old_line = hunk.old_range().start();
+        let mut new_line = hunk.new_range().start();
+        for line in hunk.lines() {
+            let _ = match line {
+                diffy::Line::Context(text) => {
+                    let row = writeln!(
+                        shown,
+                        "  {new_line:>4}   {}",
+                        lpm_common::sanitize_terminal_inline(text.trim_end_matches(['\r', '\n']))
+                    );
+                    old_line += 1;
+                    new_line += 1;
+                    row
+                }
+                diffy::Line::Delete(text) => {
+                    let row = writeln!(
+                        shown,
+                        "  {old_line:>4} {} {}",
+                        "-".red(),
+                        lpm_common::sanitize_terminal_inline(text.trim_end_matches(['\r', '\n']))
+                            .red()
+                    );
+                    old_line += 1;
+                    row
+                }
+                diffy::Line::Insert(text) => {
+                    let row = writeln!(
+                        shown,
+                        "  {new_line:>4} {} {}",
+                        "+".green(),
+                        lpm_common::sanitize_terminal_inline(text.trim_end_matches(['\r', '\n']))
+                            .green()
+                    );
+                    new_line += 1;
+                    row
+                }
+            };
+        }
+    }
+    shown
 }
 
 const COMPARE_CHUNK_BYTES: usize = 64 * 1024;
@@ -109,7 +196,12 @@ pub(super) fn handle_file_conflict(
         return Ok(ConflictAction::Skip);
     }
 
-    let existing_bytes = read_existing_conflict_bytes(target_path, new_content)?;
+    let texts = conflict_texts(source_path, target_path, new_content)?;
+    let patch = texts.as_ref().map(|(existing, incoming)| {
+        diffy::DiffOptions::new()
+            .set_context_len(DIFF_CONTEXT_LINES)
+            .create_patch(existing, incoming)
+    });
 
     // Show diff preview
     let rel_display = target_path.file_name().map_or_else(
@@ -119,39 +211,19 @@ pub(super) fn handle_file_conflict(
 
     eprintln!("{}", format_file_conflict_header(&rel_display));
 
-    // Show a brief line-count diff summary
-    if let Some(new_text) = new_content {
-        let existing_text = String::from_utf8_lossy(&existing_bytes);
-        let mut old_lines = existing_text.lines();
-        let mut new_lines = new_text.lines();
-        let mut added = 0usize;
-        let mut removed = 0usize;
-        loop {
-            let old_line = old_lines.next();
-            let new_line = new_lines.next();
-            if old_line.is_none() && new_line.is_none() {
-                break;
-            }
-            if old_line != new_line {
-                if old_line.is_some() {
-                    removed += 1;
-                }
-                if new_line.is_some() {
-                    added += 1;
-                }
-            }
-        }
+    let mut choice = cliclack::select("How to handle?")
+        .item("skip", "Skip (keep existing)", "")
+        .item("overwrite", "Overwrite", "");
+    if let Some(patch) = &patch {
+        let (added, removed) = changed_lines(patch);
         eprintln!(
             "    {} lines added, {} lines removed",
             format!("+{added}").green(),
             format!("-{removed}").red()
         );
+        choice = choice.item("diff", "View full diff", "");
     }
-
-    let action: &str = cliclack::select("How to handle?")
-        .item("skip", "Skip (keep existing)", "")
-        .item("overwrite", "Overwrite", "")
-        .item("diff", "View full diff", "")
+    let action: &str = choice
         .initial_value("skip")
         .interact()
         .map_err(prompt_err)?;
@@ -160,28 +232,10 @@ pub(super) fn handle_file_conflict(
         "skip" => Ok(ConflictAction::Skip),
         "overwrite" => Ok(ConflictAction::Overwrite),
         "diff" => {
-            // Print full diff then re-prompt
-            if let Some(new_text) = new_content {
-                let existing_text = String::from_utf8_lossy(&existing_bytes);
+            if let Some(patch) = &patch {
                 eprintln!("\n  --- existing");
                 eprintln!("  +++ incoming\n");
-                for (i, (old, new)) in existing_text.lines().zip(new_text.lines()).enumerate() {
-                    if old != new {
-                        eprintln!(
-                            "  {:>4} {} {}",
-                            i + 1,
-                            "-".red(),
-                            lpm_common::sanitize_terminal_inline(old).red()
-                        );
-                        eprintln!(
-                            "  {:>4} {} {}",
-                            i + 1,
-                            "+".green(),
-                            lpm_common::sanitize_terminal_inline(new).green()
-                        );
-                    }
-                }
-                eprintln!();
+                eprintln!("{}", format_conflict_diff(patch));
             }
 
             // Re-prompt after showing diff
@@ -232,6 +286,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rewritten_file_past_the_size_limit_has_no_diff() {
+        let (_directory, source, target) = files(b"short", b"short");
+        let rewritten = "x".repeat(MAX_DIFF_BYTES as usize + 1);
+
+        assert!(
+            conflict_texts(&source, &target, Some(&rewritten))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            conflict_texts(&source, &target, Some("shorter"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn a_file_that_is_not_rewritten_and_differs_does_not_match() {
         let (_directory, source, target) = files(b".card { color: red }", b".card { color: tan }");
         assert!(!destination_matches_incoming(&source, &target, None).unwrap());
@@ -252,15 +323,73 @@ mod tests {
         );
     }
 
+    fn shown_diff(existing: &str, incoming: &str) -> (String, (usize, usize)) {
+        lpm_common::color::set_enabled(false);
+        let patch = diffy::DiffOptions::new()
+            .set_context_len(DIFF_CONTEXT_LINES)
+            .create_patch(existing, incoming);
+        (format_conflict_diff(&patch), changed_lines(&patch))
+    }
+
+    fn numbered(count: usize) -> String {
+        (1..=count).map(|line| format!("line {line}\n")).collect()
+    }
+
     #[test]
-    fn conflict_preview_reads_the_existing_destination_bytes() {
-        let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("Source.ts");
-        std::fs::write(&target, b"existing destination").unwrap();
+    fn a_line_inserted_at_the_top_is_the_only_change_shown() {
+        let existing = numbered(20);
 
-        let bytes = read_existing_conflict_bytes(&target, Some("incoming source text")).unwrap();
+        let (shown, counts) = shown_diff(&existing, &format!("inserted\n{existing}"));
 
-        assert_eq!(bytes, b"existing destination");
+        assert_eq!(counts, (1, 0));
+        assert_eq!(
+            shown,
+            "     1 + inserted\n     2   line 1\n     3   line 2\n     4   line 3\n"
+        );
+    }
+
+    #[test]
+    fn a_diff_shows_the_end_of_the_longer_file() {
+        for (existing, incoming, tail, counts) in [
+            (numbered(3), numbered(5), "+ line 5", (2, 0)),
+            (numbered(5), numbered(3), "- line 5", (0, 2)),
+        ] {
+            let (shown, changed) = shown_diff(&existing, &incoming);
+
+            assert!(shown.trim_end().ends_with(tail), "{shown}");
+            assert_eq!(changed, counts);
+        }
+    }
+
+    #[test]
+    fn a_diff_marks_the_lines_it_leaves_out_between_changes() {
+        let existing = numbered(30);
+        let incoming = existing
+            .replace("line 2\n", "second\n")
+            .replace("line 28\n", "late\n");
+
+        let (shown, counts) = shown_diff(&existing, &incoming);
+
+        assert_eq!(counts, (2, 2));
+        assert_eq!(shown.matches('⋮').count(), 1, "{shown}");
+        assert!(shown.contains("    28 - line 28\n    28 + late"), "{shown}");
+        assert!(!shown.contains("line 15"), "{shown}");
+    }
+
+    #[test]
+    fn a_file_that_is_not_rewritten_can_be_shown_when_it_is_text() {
+        let (_directory, source, target) = files(b".new {}\n", b".old {}\n");
+        assert_eq!(
+            conflict_texts(&source, &target, None).unwrap(),
+            Some((".old {}\n".into(), ".new {}\n".into()))
+        );
+        assert_eq!(
+            conflict_texts(&source, &target, Some("rewritten")).unwrap(),
+            Some((".old {}\n".into(), "rewritten".into()))
+        );
+
+        let (_directory, source, target) = files(b"\xff\x00", b"text");
+        assert_eq!(conflict_texts(&source, &target, None).unwrap(), None);
     }
 
     #[test]

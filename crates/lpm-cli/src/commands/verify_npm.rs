@@ -115,7 +115,7 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
         &Arc::new(tarball),
         &hashes,
         None,
-        "public",
+        Some("public"),
         if existed { PROOF_TAG } else { "latest" },
         NPM_REGISTRY_URL,
         false,

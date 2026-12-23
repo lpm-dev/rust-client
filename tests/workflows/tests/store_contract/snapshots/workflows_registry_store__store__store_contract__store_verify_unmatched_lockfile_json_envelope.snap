@@ -1,6 +1,5 @@
 ---
-source: tests/workflows/tests/store_contract/mod.rs
-assertion_line: 185
+source: tests/workflows/tests/harnesses/../store_contract/mod.rs
 expression: report
 ---
 {
@@ -16,6 +15,7 @@ expression: report
   "issues": [],
   "securityMismatches": 2,
   "securityReanalyzed": 0,
+  "linked_packages_compared": 2,
   "cas": {
     "check_kind": "content_hash",
     "sources": 0,

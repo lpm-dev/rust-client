@@ -480,6 +480,8 @@ const KNOWN_NPM_CONFIG_KEYS: &[&str] = &[
     "message",
     "min-release-age",
     "min-release-age-exclude",
+    "minimum-release-age",
+    "minimum-release-age-exclude",
     "name",
     "network-concurrency",
     "node-gyp",
@@ -1002,42 +1004,93 @@ pub(super) fn parse_engine_strict_value(
     content: &str,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Option<bool> {
+    last_setting(content, "engine-strict", env_lookup, parse_npmrc_bool_value)
+}
+
+/// Whether a line of `content` sets one of `keys`, or could once its key is
+/// expanded or unescaped. Values don't count, since nearly every token in one
+/// reads `${NPM_TOKEN}`.
+pub(super) fn mentions_in_key(content: &[u8], keys: &[&str]) -> bool {
+    for mut line in content.split(|&b| matches!(b, b'\n' | b'\r')) {
+        if let Some(rest) = line.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            line = rest;
+        }
+        let trimmed = match line.iter().position(|b| !b.is_ascii_whitespace()) {
+            Some(pos) => &line[pos..],
+            None => continue,
+        };
+        if matches!(trimmed[0], b';' | b'#' | b'[') {
+            continue;
+        }
+        let key_side = match trimmed.iter().position(|&b| b == b'=') {
+            Some(eq) => &trimmed[..eq],
+            None => trimmed,
+        };
+        if key_side.contains(&b'\\')
+            || key_side.windows(2).any(|w| w == b"${")
+            || keys.iter().any(|key| {
+                key_side
+                    .windows(key.len())
+                    .any(|w| w.eq_ignore_ascii_case(key.as_bytes()))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The last value `content` gives `key` that `parse` accepts, read without
+/// parsing the rest of the file's settings.
+fn last_setting<T>(
+    content: &str,
+    key: &str,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    let [values] = setting_values(content, [key], env_lookup);
+    values?.iter().rev().find_map(|value| parse(value))
+}
+
+/// Every value `content` gives each of `keys`, in order, or `None` for a key
+/// it doesn't set. The rest of the file's settings are not interpreted.
+pub(super) fn setting_values<const N: usize>(
+    content: &str,
+    keys: [&str; N],
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> [Option<Vec<String>>; N] {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let has_literal_key = content
-        .as_bytes()
-        .windows("engine-strict".len())
-        .any(|window| window.eq_ignore_ascii_case(b"engine-strict"));
-    if !has_literal_key && !content.contains("${") && !content.contains('\\') {
-        return None;
+    let mut found = [const { None }; N];
+    if !mentions_in_key(content.as_bytes(), &keys) {
+        return found;
     }
     let mut warnings = Vec::new();
     let mut expanded_bytes = 0usize;
-    let mut result = None;
     for setting in parse_npmrc_ini_settings(content, ".npmrc", &mut warnings) {
-        let Ok(key) = interpolate_npmrc_env(&setting.key, env_lookup) else {
+        let Ok(name) = interpolate_npmrc_env(&setting.key, env_lookup) else {
             continue;
         };
-        expanded_bytes = expanded_bytes.saturating_add(key.len());
+        expanded_bytes = expanded_bytes.saturating_add(name.len());
         if expanded_bytes > lpm_common::NPMRC_INTERPOLATED_VALUE_CAP_BYTES {
-            return None;
+            return [const { None }; N];
         }
-        if key.as_ref() != "engine-strict" {
+        let Some(index) = keys.iter().position(|key| name.as_ref() == *key) else {
             continue;
-        }
+        };
         for raw_value in setting.values {
             let Ok(value) = interpolate_npmrc_env(raw_value.value.as_ref(), env_lookup) else {
                 continue;
             };
             expanded_bytes = expanded_bytes.saturating_add(value.len());
             if expanded_bytes > lpm_common::NPMRC_INTERPOLATED_VALUE_CAP_BYTES {
-                return None;
+                return [const { None }; N];
             }
-            if let Some(parsed) = parse_npmrc_bool_value(value.as_ref()) {
-                result = Some(parsed);
-            }
+            found[index]
+                .get_or_insert_with(Vec::new)
+                .push(value.into_owned());
         }
     }
-    result
+    found
 }
 
 /// Whether an unknown key reads as a config key name, as a misspelled one

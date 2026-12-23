@@ -769,6 +769,8 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) allow_new: bool,
     pub(super) effective_min_age_secs: u64,
     pub(super) release_age_policy: crate::release_age_config::ReleaseAgePolicy,
+    pub(super) release_age_checks_locked_versions: bool,
+    pub(super) release_age_setting: Option<&'static str>,
     pub(super) minimum_release_age_exclude: &'a HashSet<lpm_resolver::ReleaseAgeExclusion>,
     pub(super) drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy,
     pub(super) verify_policy: crate::provenance_fetch::VerifyPolicy,
@@ -1032,6 +1034,8 @@ pub(super) async fn run_online_fetch_phase(
         allow_new,
         effective_min_age_secs,
         release_age_policy,
+        release_age_checks_locked_versions,
+        release_age_setting,
         minimum_release_age_exclude,
         mut drift_ignore_policy,
         mut verify_policy,
@@ -1309,17 +1313,20 @@ pub(super) async fn run_online_fetch_phase(
     // So the gate does NOT require Isolated — the default Hoisted mode is
     // fully supported.
     let v2_targets_pre: Vec<lpm_linker::v2::V2Target> = if v2_mode && !serial_link {
+        let scopes = super::linking::ProjectScopes::new(project_dir, &packages);
         let mut acc: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
         let mut all_have_sri = true;
         for (lt, p) in link_targets.iter().zip(packages.iter()) {
+            let instance_id = p.instance_id.expect("link inputs have exact instance IDs");
             match lt.materialization {
                 lpm_linker::Materialization::CasBacked => match p.integrity.as_deref() {
                     Some(sri) if names_stored_object(sri) => acc.push(lpm_linker::v2::V2Target {
-                        instance_id: p.instance_id.expect("link inputs have exact instance IDs"),
+                        instance_id,
                         target: Arc::clone(lt),
                         dependency_targets: p.dependency_targets.clone(),
                         peer_targets: p.peer_targets.clone(),
                         source_sri: sri.to_string(),
+                        project_scope: scopes.scope(&instance_id, lt)?,
                         verified_object_integrity: None,
                         fresh_object: None,
                     }),
@@ -1331,11 +1338,12 @@ pub(super) async fn run_online_fetch_phase(
                 lpm_linker::Materialization::DirectorySource
                 | lpm_linker::Materialization::LinkedDirectory => {
                     acc.push(lpm_linker::v2::V2Target {
-                        instance_id: p.instance_id.expect("link inputs have exact instance IDs"),
+                        instance_id,
                         target: Arc::clone(lt),
                         dependency_targets: p.dependency_targets.clone(),
                         peer_targets: p.peer_targets.clone(),
                         source_sri: local_source_sri_for_target(lt),
+                        project_scope: scopes.scope(&instance_id, lt)?,
                         verified_object_integrity: None,
                         fresh_object: None,
                     });
@@ -2060,7 +2068,7 @@ pub(super) async fn run_online_fetch_phase(
 
     let publish_ages: HashMap<(String, String), u64> = if cooldown_policy.minimum_release_age_secs
         > 0
-        && (!used_lockfile || release_age_policy.is_strict())
+        && (!used_lockfile || release_age_checks_locked_versions)
     {
         publish_ages_from_resolved_metadata(&packages)
     } else {
@@ -2068,11 +2076,11 @@ pub(super) async fn run_online_fetch_phase(
     };
 
     // Enforce minimumReleaseAge: block recently published packages unless --allow-new.
-    // The default policy checks direct packages on fresh resolution only; strict mode
-    // also revalidates lockfile replay from stored registry-published-at timestamps.
+    // The default policy checks direct packages on fresh resolution only; LPM's strict
+    // policy also revalidates lockfile replay from stored registry-published-at timestamps.
     if !allow_new
         && cooldown_policy.minimum_release_age_secs > 0
-        && (!used_lockfile || release_age_policy.is_strict())
+        && (!used_lockfile || release_age_checks_locked_versions)
     {
         let mut too_new = Vec::new();
         for p in &packages {
@@ -2081,9 +2089,13 @@ pub(super) async fn run_online_fetch_phase(
             }
             let canonical = lpm_resolver::CanonicalKey::from_dep_name(&p.name);
             let parsed_version = lpm_resolver::NpmVersion::parse(&p.version).ok();
-            if minimum_release_age_exclude
-                .iter()
-                .any(|exclude| exclude.matches(&canonical, parsed_version.as_ref()))
+            let is_kept = parsed_version
+                .as_ref()
+                .is_some_and(|version| trust_policy.release_age_keeps(&canonical, version));
+            if is_kept
+                || minimum_release_age_exclude
+                    .iter()
+                    .any(|exclude| exclude.matches(&canonical, parsed_version.as_ref()))
             {
                 continue;
             }
@@ -2115,8 +2127,9 @@ pub(super) async fn run_online_fetch_phase(
         if !too_new.is_empty() {
             if !json_output {
                 output::warn(&format!(
-                    "{} package(s) blocked by minimumReleaseAge ({}s):",
+                    "{} package(s) blocked by {} ({}s):",
                     too_new.len(),
+                    release_age_setting.unwrap_or("minimumReleaseAge"),
                     cooldown_policy.minimum_release_age_secs,
                 ));
                 for (name, version, hours, minutes) in &too_new {

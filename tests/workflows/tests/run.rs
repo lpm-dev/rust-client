@@ -1252,6 +1252,7 @@ fn remote_cache_project(server: &MockServer, extra_remote_config: &str) -> TempP
         }
     }"#,
     );
+    project.write_file(".gitignore", "executed-marker\n");
 
     project.write_file(
         "lpm.json",
@@ -2757,6 +2758,7 @@ fn counting_build_project(name: &str, outputs: &str, output_file: &str) -> TempP
         "lpm.json",
         &format!(r#"{{"tasks":{{"build":{{"cache":true,"outputs":{outputs}}}}}}}"#),
     );
+    project.write_file(".gitignore", "runs.log\n");
     project.write_file("src/index.ts", "export const value = 1;\n");
     project.write_file(
         "build.js",
@@ -2805,7 +2807,7 @@ fn task_with_default_inputs_is_reused_from_cache_when_it_writes_to_a_default_inp
 fn task_whose_outputs_overlap_its_inputs_names_the_overlapping_file() {
     let project = counting_build_project(
         "input-output-overlap",
-        r#"["src/generated/**"]"#,
+        r#"["src/generated/**"],"inputs":["src/**"]"#,
         "src/generated/value.js",
     );
 
@@ -2916,6 +2918,7 @@ fn corrupt_local_cache_project() -> TempProject {
             }
         }"#,
     );
+    project.write_file(".gitignore", "execution-count\n");
     project.write_file(
         "build.js",
         r#"const fs = require('fs');
@@ -7429,6 +7432,7 @@ fn inherited_schema_values_keep_their_cache_env_selection() {
     let project = TempProject::empty(r#"{"name":"schema-cache-env","version":"1.0.0"}"#);
     project.write_file("lpm.json",r#"{"tasks":{"build":{"command":"node build.js","cache":true,"outputs":["dist/**"],"cacheEnv":[]}},"envSchema":{"vars":{"APPLICATION_PORT":{"format":"port"}}}}"#);
     project.write_file("build.js", "const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/result.txt','output');fs.appendFileSync('runs.txt','run\\n');");
+    project.write_file(".gitignore", "runs.txt\n");
     for port in ["4000", "5000"] {
         let output = lpm(&project)
             .env("APPLICATION_PORT", port)
@@ -7608,33 +7612,26 @@ fn stream_prefixes_single_tasks_sequential_tasks_and_single_task_levels() {
 }
 
 #[test]
-fn parallel_bail_does_not_start_a_later_chunk_after_failure() {
-    let width = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let scripts: serde_json::Map<String, serde_json::Value> = (0..=width)
-        .map(|index| {
-            let command = if index == 0 {
-                "exit 1".to_string()
-            } else {
-                format!("echo ran > task-{index}.txt")
-            };
-            (format!("task{index:05}"), command.into())
-        })
-        .collect();
+fn parallel_bail_does_not_start_a_waiting_task_after_a_failure() {
     let project = TempProject::empty(
-        &serde_json::json!({"name":"parallel-bail","version":"1.0.0","scripts":scripts})
-            .to_string(),
+        r#"{"name":"parallel-bail","version":"1.0.0","scripts":{"bad":"node wait.js bad slow --fail","slow":"node wait.js slow bad.failed","late":"node wait.js late"}}"#,
     );
-    let names: Vec<String> = (0..=width).map(|i| format!("task{i:05}")).collect();
+    project.write_file("lpm.json", r#"{"tasks":{"late":{"dependsOn":["slow"]}}}"#);
+    // `slow` outlasts the failure of `bad`, so `late` becomes ready after it.
+    project.write_file(
+        "wait.js",
+        "const fs=require('fs');const [name,other,fail]=process.argv.slice(2);fs.mkdirSync('.lpm/started',{recursive:true});fs.writeFileSync('.lpm/started/'+name,'');const end=()=>{if(fail){fs.writeFileSync('.lpm/started/bad.failed','');process.exit(1)}else if(other)setTimeout(()=>{},500)};const poll=()=>!other||fs.existsSync('.lpm/started/'+other)?end():setTimeout(poll,20);poll();",
+    );
+
     let output = lpm(&project)
-        .arg("run")
-        .args(&names)
-        .args(["--parallel", "--json", "--no-cache"])
+        .args(["run", "bad", "late", "--parallel", "--json", "--no-cache"])
         .output()
         .unwrap();
+
     assert!(!output.status.success());
     assert!(
-        !project.file_exists(&format!("task-{width}.txt")),
-        "later chunk ran after the first task failed"
+        !project.file_exists(".lpm/started/late"),
+        "a task became ready after the failure and still ran"
     );
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["failed"], 1);
@@ -8648,6 +8645,7 @@ fn a_changed_override_of_any_environment_runs_the_project_s_tasks_again() {
         r#"{"name":"overrides-key","version":"1.0.0","scripts":{"gen":"node gen.js"}}"#,
     );
     project.write_file("gen.js", &nested_lpm_script("gen", ".", &["env", "print"]));
+    project.write_file(".gitignore", "runs.txt\n");
     lpm(&project)
         .args(["env", "set", "API_URL=team"])
         .assert()
@@ -10756,4 +10754,1082 @@ async fn ctrl_c_ends_a_run_waiting_on_its_uploads_after_the_script_finished() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+}
+
+/// A project whose cached `build` gathers every file it can see but its own
+/// results into `dist/all.txt`.
+fn gathering_project() -> TempProject {
+    let project = TempProject::empty(
+        r#"{"name":"gathering","version":"1.0.0","scripts":{"build":"node src/build.js"}}"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"cache":true,"outputs":["dist/**"]}}}"#,
+    );
+    project.write_file(
+        "src/build.js",
+        r#"const fs = require('fs'), path = require('path');
+const read = (dir) => fs.readdirSync(dir).sort().flatMap((name) => {
+  const file = path.join(dir, name);
+  if (['node_modules', 'dist', '.lpm', '.git'].includes(name)) return [];
+  return fs.statSync(file).isDirectory() ? read(file) : [fs.readFileSync(file, 'utf8')];
+});
+const all = read('.').join('\n');
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/all.txt', all);
+"#,
+    );
+    project
+}
+
+fn run_build(project: &TempProject) -> String {
+    let output = lpm(project)
+        .args(["run", "build"])
+        .output()
+        .expect("run the cached build");
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(output.status.success(), "{printed}");
+    printed
+}
+
+#[test]
+fn cached_build_without_inputs_reruns_when_any_file_git_does_not_ignore_changes() {
+    for file in [
+        "index.html",
+        "public/robots.txt",
+        "tests/app.test.js",
+        "content/post.md",
+        "styles.css",
+    ] {
+        let project = gathering_project();
+        project.write_file(file, "before");
+        run_build(&project);
+        assert!(
+            run_build(&project).contains("restored from cache"),
+            "{file}"
+        );
+
+        project.write_file(file, "after!");
+        run_build(&project);
+
+        let built = project.read_file("dist/all.txt");
+        assert!(built.contains("after!"), "{file}: {built}");
+    }
+}
+
+#[test]
+fn cached_build_reruns_when_another_task_s_output_among_the_sources_changes() {
+    let project = gathering_project();
+    project.write_file(".gitignore", "src/generated/\n");
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"cache":true,"outputs":["dist/**"]},"codegen":{"cache":true,"outputs":["src/generated/**","reports/**"]}}}"#,
+    );
+    project.write_file("src/generated/api.txt", "before");
+    project.write_file("reports/lint.txt", "first");
+    run_build(&project);
+    project.write_file("reports/lint.txt", "second");
+    assert!(run_build(&project).contains("restored from cache"));
+
+    project.write_file("src/generated/api.txt", "after!");
+    run_build(&project);
+
+    let built = project.read_file("dist/all.txt");
+    assert!(built.contains("after!"), "{built}");
+}
+
+#[test]
+fn a_build_of_files_saved_on_a_whole_second_is_cached() {
+    let project = gathering_project();
+    project.write_file("index.html", "page");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::File::options()
+        .write(true)
+        .open(project.path().join("index.html"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(now))
+        .unwrap();
+
+    run_build(&project);
+
+    assert!(run_build(&project).contains("restored from cache"));
+}
+
+#[test]
+fn cached_build_reruns_when_an_env_file_lpm_did_not_load_changes() {
+    for config in [
+        r#"{"tasks":{"build":{"cache":true,"outputs":["dist/**"]}}}"#,
+        r#"{"tasks":{"build":{"cache":true,"inputs":["src/**"],"outputs":["dist/**"]}}}"#,
+    ] {
+        let project = gathering_project();
+        project.write_file("lpm.json", config);
+        project.write_file(".gitignore", ".env*\n");
+        project.write_file(".env.production", "MODE=first");
+        run_build(&project);
+        assert!(run_build(&project).contains("restored from cache"));
+
+        project.write_file(".env.production", "MODE=second");
+        run_build(&project);
+
+        let built = project.read_file("dist/all.txt");
+        assert!(built.contains("MODE=second"), "{config}: {built}");
+    }
+}
+
+#[test]
+fn cached_build_is_reused_when_only_files_git_ignores_change() {
+    let project = gathering_project();
+    project.write_file(".gitignore", "coverage/\n*.log\n");
+    project.write_file("coverage/index.html", "before");
+    run_build(&project);
+
+    project.write_file("coverage/index.html", "after");
+    project.write_file("debug.log", "noise");
+    project.write_file("node_modules/.cache/x", "noise");
+
+    assert!(run_build(&project).contains("restored from cache"));
+}
+
+#[test]
+fn cached_build_is_reused_in_an_installed_project() {
+    let project = gathering_project();
+    lpm(&project).arg("install").assert().success();
+    assert!(project.file_exists(".lpm/install-hash"));
+    run_build(&project);
+
+    assert!(run_build(&project).contains("restored from cache"));
+}
+
+#[test]
+fn cached_build_reruns_when_code_generated_into_a_source_folder_changes() {
+    let project = gathering_project();
+    project.write_file(".gitignore", "src/generated/\n");
+    project.write_file("src/generated/client.js", "client one");
+    run_build(&project);
+
+    project.write_file("src/generated/client.js", "client two");
+    run_build(&project);
+
+    let built = project.read_file("dist/all.txt");
+    assert!(built.contains("client two"), "{built}");
+}
+
+#[test]
+fn a_package_without_the_task_reruns_its_dependents_when_files_git_ignores_change() {
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(".git/HEAD", "ref: refs/heads/main\n");
+    project.write_file(".gitignore", "dist/\n.env*\n");
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"cache":true,"dependsOn":["^build"],"outputs":["dist/**"]}}}"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{"name":"lib","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","scripts":{"build":"node build.js"},"dependencies":{"lib":"workspace:*"}}"#,
+    );
+    project.write_file(
+        "packages/app/build.js",
+        "const fs = require('fs'); fs.mkdirSync('dist', { recursive: true });\nfs.writeFileSync('dist/out.txt', fs.readFileSync('../lib/dist/index.js', 'utf8') + fs.readFileSync('../lib/.env.production', 'utf8'));\n",
+    );
+    let build = |library: &str, mode: &str| {
+        project.write_file("packages/lib/dist/index.js", library);
+        project.write_file("packages/lib/.env.production", mode);
+        lpm(&project)
+            .args(["run", "build", "--filter", "app"])
+            .assert()
+            .success();
+        project.read_file("packages/app/dist/out.txt")
+    };
+
+    assert_eq!(build("v=1;", "MODE=one"), "v=1;MODE=one");
+    assert_eq!(build("v=2;", "MODE=one"), "v=2;MODE=one");
+    assert_eq!(build("v=2;", "MODE=two"), "v=2;MODE=two");
+}
+
+#[test]
+fn the_contents_of_env_files_leave_no_digest_in_the_cache_folder() {
+    use sha2::Digest as _;
+    let project = gathering_project();
+    project.write_file(".env.production", "SECRET=guessable");
+    project.write_file(".ENV.staging", "SECRET=shouted");
+    project.write_file(".npmrc", "//registry.example.com/:_authToken=dummy");
+    project.write_file("secrets.conf", "SECRET=named");
+    project.write_file(
+        "package.json",
+        r#"{"name":"gathering","version":"1.0.0","scripts":{"build":"node --env-file=secrets.conf src/build.js"}}"#,
+    );
+    project.write_file("src/other.txt", "ordinary");
+    // Only files unchanged for a while have their digest kept.
+    std::thread::sleep(std::time::Duration::from_millis(2_200));
+    run_build(&project);
+
+    let kept = |content: &str| {
+        let digest = sha2::Sha256::digest(content);
+        let mut folders = vec![project.home().join(".lpm")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if std::fs::read(&path)
+                    .unwrap()
+                    .windows(digest.len())
+                    .any(|window| window == digest.as_slice())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    assert!(kept("ordinary"), "digests of other inputs are kept");
+    assert!(!kept("SECRET=guessable"));
+    assert!(!kept("SECRET=shouted"));
+    assert!(!kept("SECRET=named"));
+    assert!(!kept("//registry.example.com/:_authToken=dummy"));
+}
+
+#[test]
+fn an_env_file_too_large_to_be_one_does_not_stop_a_cached_task() {
+    let project = gathering_project();
+    let file = std::fs::File::create(project.path().join(".env.backup")).unwrap();
+    file.set_len(17 * 1024 * 1024).unwrap();
+    project.write_file(
+        "src/build.js",
+        "require('fs').mkdirSync('dist');require('fs').writeFileSync('dist/a','')",
+    );
+
+    run_build(&project);
+}
+
+#[test]
+fn a_task_that_changes_a_tracked_file_is_told_which_one_keeps_it_out_of_the_cache() {
+    let project = gathering_project();
+    project.write_file(
+        "src/build.js",
+        "const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/a.txt','x');fs.mkdirSync('reports',{recursive:true});fs.writeFileSync('reports/size.json',String(Math.random()));",
+    );
+
+    let printed = run_build(&project);
+
+    assert!(
+        printed.contains("reports/size.json changed while task 'build' ran"),
+        "{printed}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_build_without_inputs_accepts_links_that_leave_the_package() {
+    let project = gathering_project();
+    let shared = tempfile::tempdir().unwrap();
+    std::fs::write(shared.path().join("one.txt"), "before").unwrap();
+    std::os::unix::fs::symlink(shared.path(), project.path().join("shared")).unwrap();
+    run_build(&project);
+    assert!(run_build(&project).contains("restored from cache"));
+
+    std::fs::write(shared.path().join("one.txt"), "after!").unwrap();
+    run_build(&project);
+
+    assert!(project.read_file("dist/all.txt").contains("after!"));
+}
+
+#[test]
+fn watch_without_inputs_follows_tracked_and_env_files_but_not_ignored_ones() {
+    let project = TempProject::empty(
+        r#"{"name":"watch-tracked","version":"1.0.0","scripts":{"build":"node src/record.js"}}"#,
+    );
+    project.write_file("lpm.json", r#"{"tasks":{"build":{"env":"development"}}}"#);
+    project.write_file(".gitignore", "tmp/\n.env.production\n");
+    project.write_file(
+        "src/record.js",
+        "const fs=require('fs');const r=f=>{try{return fs.readFileSync(f,'utf8')}catch{return ''}};fs.appendFileSync('.lpm/events.txt',[r('index.html'),r('.env.production'),r('tmp/x')].join('|')+'\\n');",
+    );
+    project.write_file_and_sync("index.html", "one");
+    let events = project.path().join(".lpm/events.txt");
+    let last = || {
+        std::fs::read_to_string(&events)
+            .unwrap_or_default()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut watcher = TaskWatcher::start(&project, "build", &[]);
+    watcher.wait_until(|| last() == "one||");
+
+    project.write_file_and_sync("index.html", "two");
+    watcher.wait_until(|| last() == "two||");
+    project.write_file_and_sync(".env.production", "A=1");
+    watcher.wait_until(|| last() == "two|A=1|");
+    let runs = std::fs::read_to_string(&events).unwrap().lines().count();
+    project.write_file_and_sync("tmp/x", "ignored");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+
+    assert_eq!(
+        std::fs::read_to_string(&events).unwrap().lines().count(),
+        runs,
+        "an ignored file must not start a run"
+    );
+}
+
+/// `wait.js <name> <other>...` marks `name` as started, then waits until
+/// every other name is marked.
+const WAIT_FOR_OTHERS: &str = r#"const fs = require('fs');
+const [name, ...others] = process.argv.slice(2);
+fs.mkdirSync('.lpm/started', { recursive: true });
+fs.writeFileSync('.lpm/started/' + name, '');
+const deadline = Date.now() + 20000;
+const poll = () => {
+  if (others.every((other) => fs.existsSync('.lpm/started/' + other))) return;
+  if (Date.now() > deadline) { console.error(name + ' waited in vain'); process.exit(1); }
+  setTimeout(poll, 25);
+};
+poll();
+"#;
+
+#[test]
+fn parallel_starts_every_requested_task_even_with_more_tasks_than_processors() {
+    let count = std::thread::available_parallelism().unwrap().get() + 2;
+    let names: Vec<String> = (0..count).map(|index| format!("server{index}")).collect();
+    let scripts: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|name| {
+            let command = format!("node wait.js {name} {}", names.join(" "));
+            (name.clone(), command.into())
+        })
+        .collect();
+    let project = TempProject::empty(
+        &serde_json::json!({"name": "many-servers", "version": "1.0.0", "scripts": scripts})
+            .to_string(),
+    );
+    project.write_file("wait.js", WAIT_FOR_OTHERS);
+
+    let output = lpm(&project)
+        .arg("run")
+        .args(&names)
+        .arg("--parallel")
+        .output()
+        .expect("run more long-lived tasks than processors");
+
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn parallel_starts_the_tasks_a_requested_group_lists_even_past_the_processors() {
+    let count = std::thread::available_parallelism().unwrap().get() + 2;
+    let names: Vec<String> = (0..count).map(|index| format!("server{index}")).collect();
+    let mut tasks: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|name| {
+            let command = format!("node wait.js {name} {}", names.join(" "));
+            (name.clone(), serde_json::json!({ "command": command }))
+        })
+        .collect();
+    tasks.insert("dev".into(), serde_json::json!({ "dependsOn": names }));
+    let project = TempProject::empty(r#"{"name":"server-group","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        &serde_json::json!({ "tasks": tasks }).to_string(),
+    );
+    project.write_file("wait.js", WAIT_FOR_OTHERS);
+
+    let output = lpm(&project)
+        .args(["run", "dev", "--parallel"])
+        .output()
+        .expect("run a group of long-lived tasks");
+
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn parallel_starts_a_task_once_its_own_prerequisites_finish() {
+    let project = TempProject::empty(
+        r#"{"name":"independent-chain","version":"1.0.0","scripts":{"server":"node wait.js server test","build":"node wait.js build","test":"node wait.js test"}}"#,
+    );
+    project.write_file("lpm.json", r#"{"tasks":{"test":{"dependsOn":["build"]}}}"#);
+    project.write_file("wait.js", WAIT_FOR_OTHERS);
+
+    let output = lpm(&project)
+        .args(["run", "server", "test", "--parallel", "--json"])
+        .output()
+        .expect("run a server beside a task with a prerequisite");
+
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_str(&printed).unwrap();
+    let names: Vec<_> = report["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 3, "{report:#}");
+    assert_eq!(
+        names.last(),
+        Some(&"test"),
+        "reports list tasks in plan order: {report:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_stops_on_the_first_stop_signal_while_a_task_runs() {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let project = TempProject::empty(
+            r#"{"name":"watch-stop","version":"1.0.0","scripts":{"serve":"node serve.js"}}"#,
+        );
+        project.write_file(
+            "serve.js",
+            "require('fs').writeFileSync('.lpm/up','');setInterval(()=>{},1000);",
+        );
+        let mut watcher = TaskWatcher::start(&project, "serve", &[]);
+        let up = project.path().join(".lpm/up");
+        watcher.wait_until(|| up.exists());
+
+        // SAFETY: the watcher is this test's own child and still running.
+        assert_eq!(unsafe { libc::kill(watcher.child.id() as i32, signal) }, 0);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = watcher.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "signal {signal} must end the watch, not only its task"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(128 + signal), "{status:?}");
+        let log = std::fs::read_to_string(&watcher.diagnostics).unwrap();
+        assert!(!log.contains("Waiting for changes"), "{log}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_signal_ends_a_watched_group_before_its_next_task() {
+    for options in [&[][..], &["--stream"][..]] {
+        let project = TempProject::empty(
+            r#"{"name":"watch-group","version":"1.0.0","scripts":{"first":"node first.js","second":"node second.js"}}"#,
+        );
+        project.write_file(
+            "lpm.json",
+            r#"{"tasks":{"all":{"dependsOn":["first","second"]}}}"#,
+        );
+        project.write_file(
+            "first.js",
+            "require('fs').writeFileSync('.lpm/up','');setInterval(()=>{},1000);",
+        );
+        project.write_file(
+            "second.js",
+            "require('fs').writeFileSync('.lpm/second','');",
+        );
+        let mut options = options.to_vec();
+        options.push("--no-bail");
+        let mut watcher = TaskWatcher::start(&project, "all", &options);
+        let up = project.path().join(".lpm/up");
+        watcher.wait_until(|| up.exists());
+
+        // SAFETY: the watcher is this test's own child and still running.
+        assert_eq!(
+            unsafe { libc::kill(watcher.child.id() as i32, libc::SIGTERM) },
+            0
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while watcher.child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "{options:?}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(!project.file_exists(".lpm/second"), "{options:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bail_counts_a_failure_that_ended_while_another_tasks_output_was_printed() {
+    let project = TempProject::empty(
+        r#"{"name":"bail","version":"1.0.0","scripts":{"bad":"node bad.js","fast":"node fast.js","late":"node late.js"}}"#,
+    );
+    project.write_file("lpm.json", r#"{"tasks":{"late":{"dependsOn":["fast"]}}}"#);
+    project.write_file(".lpm/.keep", "");
+    project.write_file(
+        "fast.js",
+        "process.stdout.write('x'.repeat(512 * 1024), () => require('fs').writeFileSync('.lpm/fast', ''));",
+    );
+    project.write_file(
+        "bad.js",
+        "const fs = require('fs');const i = setInterval(() => { if (fs.existsSync('.lpm/fast')) { clearInterval(i); setTimeout(() => { fs.writeFileSync('.lpm/bad', ''); process.exit(1); }, 500); } }, 20);",
+    );
+    project.write_file("late.js", "require('fs').writeFileSync('.lpm/late', '');");
+    let mut run = support::lpm_spawnable(&project)
+        .args(["run", "-p", "bad", "late"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !project.file_exists(".lpm/bad") {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut printed = Vec::new();
+    std::io::Read::read_to_end(run.stdout.as_mut().unwrap(), &mut printed).unwrap();
+
+    assert!(!run.wait().unwrap().success());
+    assert!(!project.file_exists(".lpm/late"));
+}
+
+#[cfg(unix)]
+fn write_script_shell(directory: &std::path::Path, name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(directory).unwrap();
+    let shell = directory.join(name);
+    std::fs::write(
+        &shell,
+        "#!/bin/sh\nCHOSEN_SHELL=\"$0\"\nexport CHOSEN_SHELL\nexec /bin/sh \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    shell
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_build_reruns_when_the_script_shell_changes_in_place() {
+    let project = gathering_project();
+    let folder = tempfile::tempdir().unwrap();
+    let shell = write_script_shell(folder.path(), "chosen");
+    project.write_file(".npmrc", &format!("script-shell={}\n", shell.display()));
+    run_build(&project);
+    assert!(run_build(&project).contains("restored from cache"));
+
+    let changed = std::fs::read_to_string(&shell).unwrap() + "# changed\n";
+    std::fs::write(&shell, changed).unwrap();
+
+    assert!(!run_build(&project).contains("restored from cache"));
+}
+
+#[cfg(unix)]
+#[test]
+fn scripts_run_in_the_shell_npmrc_names() {
+    let project = TempProject::empty(
+        r#"{"name":"script-shell","version":"1.0.0","scripts":{"show":"echo \"shell=$CHOSEN_SHELL\"","simple":"node show.js"}}"#,
+    );
+    project.write_file("show.js", "console.log('shell='+process.env.CHOSEN_SHELL)");
+    let shell = write_script_shell(&project.path().join("tools"), "chosen");
+    project.write_file(".npmrc", &format!("script-shell={}\n", shell.display()));
+
+    for script in ["show", "simple"] {
+        let output = lpm(&project).args(["run", script]).output().unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            printed.contains(&format!("shell={}", shell.display())),
+            "{script}: {output:?}"
+        );
+    }
+
+    project.write_file(".npmrc", "script-shell=no-such-shell-anywhere\n");
+    let output = lpm(&project).args(["run", "show"]).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no-such-shell-anywhere"),
+        "{output:?}"
+    );
+
+    project.write_file(".npmrc", "script-shell=${A_TOKEN}\n");
+    for script in ["show", "simple"] {
+        let output = lpm(&project)
+            .args(["run", script])
+            .env("A_TOKEN", "npm_a1b2c3d4e5")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        let printed = [output.stdout, output.stderr].concat();
+        let printed = String::from_utf8_lossy(&printed);
+        assert!(!printed.contains("npm_a1b2c3d4e5"), "{printed}");
+        assert!(printed.contains("${A_TOKEN}"), "{printed}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cached_task_needs_a_shell_that_can_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = gathering_project();
+    let shell = project.home().join("my-sh");
+    std::fs::write(&shell, "#!/bin/sh\nexec /bin/sh \"$@\"\n").unwrap();
+    let set_mode = |mode| {
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o755);
+    project.write_file(".npmrc", &format!("script-shell={}\n", shell.display()));
+    run_build(&project);
+
+    set_mode(0o644);
+    let output = lpm(&project).args(["run", "build"]).output().unwrap();
+
+    assert!(!output.status.success(), "{output:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dependency_cannot_supply_the_shell_npmrc_names() {
+    let project = TempProject::empty(
+        r#"{"name":"script-shell-bin","version":"1.0.0","scripts":{"show":"echo ran"}}"#,
+    );
+    write_script_shell(&project.path().join("node_modules/.bin"), "planted-shell");
+    project.write_file(".npmrc", "script-shell=planted-shell\n");
+
+    let output = lpm(&project).args(["run", "show"]).output().unwrap();
+
+    assert!(!output.status.success(), "{output:?}");
+}
+
+#[test]
+fn a_build_that_read_an_input_before_it_was_put_back_is_not_cached() {
+    let project = gathering_project();
+    project.write_file("src/in.txt", "first");
+    project.write_file(
+        "src/build.js",
+        "const fs = require('fs');fs.writeFileSync('src/in.txt', 'temporary');fs.mkdirSync('dist', { recursive: true });fs.writeFileSync('dist/out.txt', fs.readFileSync('src/in.txt'));fs.writeFileSync('src/in.txt', 'first');",
+    );
+
+    let printed = run_build(&project);
+
+    assert!(printed.contains("src/in.txt changed while"), "{printed}");
+    assert!(!run_build(&project).contains("restored from cache"));
+}
+
+/// Loads `.env`, `.env.local` and `.env.<mode>` as Vite, Next and Vitest do:
+/// never replacing a variable it was started with, and Vite and Vitest only
+/// names that start with `VITE_`. Records the values it ends up with, and the
+/// names it was started with.
+const ENV_FILE_TOOL: &str = r#"const fs = require('fs');
+const tool = require('path').basename(__filename, '.js');
+const words = process.argv.slice(2);
+const mode = words.includes('--mode') ? words[words.indexOf('--mode') + 1]
+  : words.includes('build') ? 'production'
+  : tool === 'vitest' ? 'test' : 'development';
+const files = ['.env', '.env.local', `.env.${mode}`].filter((file) => fs.existsSync(file));
+const loaded = {};
+for (const file of files)
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    const at = line.indexOf('=');
+    if (at > 0 && (tool === 'next' || line.startsWith('VITE_'))) loaded[line.slice(0, at)] = line.slice(at + 1);
+  }
+const names = ['VITE_API', 'VITE_URL', 'VITE_ONLY', 'SECRET'];
+const values = Object.fromEntries(names.map((name) => [name, process.env[name] ?? loaded[name]]));
+fs.mkdirSync('.lpm', { recursive: true });
+fs.writeFileSync('.lpm/seen.json', JSON.stringify({ ...values, given: names.filter((name) => name in process.env) }));
+"#;
+
+fn env_file_project(scripts: &str) -> TempProject {
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"env-files","version":"1.0.0","scripts":{scripts}}}"#
+    ));
+    for tool in ["vite", "vitest", "next"] {
+        project.write_file(
+            &format!("tools/node_modules/{tool}/{tool}.js"),
+            ENV_FILE_TOOL,
+        );
+    }
+    project.write_file(
+        ".env",
+        "VITE_API=base\nVITE_URL=https://${HOST}/v1\nVITE_ONLY=base\nSECRET=base\n",
+    );
+    project.write_file(
+        ".env.production",
+        "VITE_API=production\nSECRET=production\n",
+    );
+    project.write_file(".env.test", "VITE_API=test\nSECRET=test\n");
+    project
+}
+
+fn seen(project: &TempProject) -> serde_json::Value {
+    serde_json::from_str(&project.read_file(".lpm/seen.json")).unwrap()
+}
+
+const VITE_BUILD: &str = r#"{"go":"node tools/node_modules/vite/vite.js build"}"#;
+
+#[test]
+fn a_tool_that_loads_env_files_by_mode_gets_the_value_of_its_own_mode() {
+    for (case, script, expected) in [
+        (
+            "Vite builds for production, and doesn't load the secret",
+            "node tools/node_modules/vite/vite.js build",
+            serde_json::json!({"VITE_API": "production", "SECRET": "base", "given": ["VITE_ONLY", "SECRET"]}),
+        ),
+        (
+            "Next loads every name",
+            "node -e 0 && node tools/node_modules/next/next.js build",
+            serde_json::json!({"VITE_API": "production", "SECRET": "production", "given": ["VITE_ONLY"]}),
+        ),
+        (
+            "Vitest runs in the test mode",
+            "node tools/node_modules/vitest/vitest.js run",
+            serde_json::json!({"VITE_API": "test", "SECRET": "base", "given": ["VITE_ONLY", "SECRET"]}),
+        ),
+        (
+            "a folder change of a subshell ends with it",
+            "(cd tools && node -e 0) && node tools/node_modules/next/next.js build",
+            serde_json::json!({"VITE_API": "production", "SECRET": "production", "given": ["VITE_ONLY"]}),
+        ),
+        (
+            "a mode without a file",
+            "node tools/node_modules/vite/vite.js build --mode staging",
+            serde_json::json!({"VITE_API": "base", "SECRET": "base", "given": ["VITE_API", "VITE_ONLY", "SECRET"]}),
+        ),
+    ] {
+        for flags in [&[][..], &["--stream"][..], &["--json"][..]] {
+            let project = env_file_project(&serde_json::json!({ "go": script }).to_string());
+
+            let output = lpm(&project)
+                .args(["run", "go"])
+                .args(flags)
+                .output()
+                .unwrap();
+
+            assert!(output.status.success(), "{case}: {output:?}");
+            let seen = seen(&project);
+            for name in ["VITE_API", "SECRET", "given"] {
+                assert_eq!(
+                    seen[name], expected[name],
+                    "{case} {flags:?}, {name}: {seen}"
+                );
+            }
+            assert_eq!(
+                seen["VITE_URL"], "https://${HOST}/v1",
+                "the tool expands it: {seen}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_task_command_and_its_hooks_leave_env_files_to_their_tool() {
+    let project = env_file_project("{}");
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"go":{"command":"node tools/node_modules/vite/vite.js build"}}}"#,
+    );
+    lpm(&project).args(["run", "go"]).assert().success();
+    assert_eq!(seen(&project)["VITE_API"], "production");
+
+    let project = env_file_project(
+        r#"{"prego":"node tools/node_modules/vite/vite.js build","go":"node -e \"process.exit(process.env.VITE_API==='base'?0:1)\""}"#,
+    );
+    lpm(&project).args(["run", "go"]).assert().success();
+    assert_eq!(seen(&project)["VITE_API"], "production");
+}
+
+#[test]
+fn a_config_that_loads_every_name_gets_the_secret_of_its_mode() {
+    let project = env_file_project(VITE_BUILD);
+    project.write_file(
+        "vite.config.ts",
+        "import { defineConfig, loadEnv } from 'vite'\nexport default defineConfig(({ mode }) => ({ define: loadEnv(mode, process.cwd(), '') }))\n",
+    );
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(seen(&project)["given"], serde_json::json!(["VITE_ONLY"]));
+}
+
+#[test]
+fn a_cached_build_reruns_when_an_env_file_its_tool_loads_elsewhere_changes() {
+    let outside = tempfile::tempdir().unwrap();
+    let outside_name = outside.path().file_name().unwrap().to_str().unwrap();
+    for (script, config) in [
+        (
+            "node tools/node_modules/vite/vite.js build",
+            "export default { envDir: '../OUTSIDE' }",
+        ),
+        (
+            "node tools/node_modules/vite/vite.js build",
+            "export default { envDir: 'hidden' }",
+        ),
+        ("node --env-file=../OUTSIDE/.env.production show.js", ""),
+    ] {
+        let [script, config] = [script, config].map(|text| text.replace("OUTSIDE", outside_name));
+        for inputs in [r#""inputs":["vite.config.ts"],"#, ""] {
+            let project = env_file_project(&serde_json::json!({ "go": script }).to_string());
+            let show = "const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/out',process.env.VITE_API??'')";
+            project.write_file("show.js", show);
+            project.write_file(
+                "lpm.json",
+                &format!(
+                    r#"{{"tasks":{{"go":{{"cache":true,{inputs}"outputs":["dist/**",".lpm/seen.json"]}}}}}}"#
+                ),
+            );
+            project.write_file("vite.config.ts", &config);
+            project.write_file(".gitignore", "hidden/\n");
+            let folders = [outside.path().to_path_buf(), project.path().join("hidden")];
+            let set = |value: &str| {
+                for folder in &folders {
+                    std::fs::create_dir_all(folder).unwrap();
+                    std::fs::write(
+                        folder.join(".env.production"),
+                        format!("VITE_API={value}\n"),
+                    )
+                    .unwrap();
+                }
+            };
+            let run = || {
+                let output = lpm(&project).args(["run", "go"]).output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+                [output.stdout, output.stderr].concat()
+            };
+            let is_restored =
+                |output: Vec<u8>| String::from_utf8_lossy(&output).contains("restored from cache");
+            set("first");
+            run();
+            assert!(is_restored(run()), "{script} {config} {inputs}");
+
+            set("second");
+
+            assert!(!is_restored(run()), "{script} {config} {inputs}");
+        }
+    }
+}
+
+#[test]
+fn a_cached_build_reruns_when_a_config_elsewhere_leaves_other_names_to_its_tool() {
+    let outside = tempfile::tempdir().unwrap();
+    let config = outside.path().join("custom.js");
+    let script = format!(
+        "node tools/node_modules/vite/vite.js build --config ../{}/custom.js",
+        outside.path().file_name().unwrap().to_str().unwrap()
+    );
+    let project = env_file_project(&serde_json::json!({ "go": script }).to_string());
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"go":{"cache":true,"outputs":[".lpm/seen.json"]}}}"#,
+    );
+    let run = || {
+        lpm(&project).args(["run", "go"]).assert().success();
+        seen(&project)["SECRET"].clone()
+    };
+    std::fs::write(&config, "export default { envPrefix: 'VITE_' }").unwrap();
+    assert_eq!(run(), "base");
+
+    std::fs::write(&config, "export default { envPrefix: 'SEC' }").unwrap();
+
+    assert!(run().is_null(), "the tool sets the name itself");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cached_task_reruns_when_an_env_file_reached_back_out_of_a_link_changes() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir(outside.path().join("x")).unwrap();
+    let project = env_file_project(r#"{"go":"node --env-file=link/../prod.env show.js"}"#);
+    std::os::unix::fs::symlink(outside.path().join("x"), project.path().join("link")).unwrap();
+    project.write_file("show.js", "const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/out',process.env.A)");
+    project.write_file(".gitignore", "link\n");
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"go":{"cache":true,"outputs":["dist/**"]}}}"#,
+    );
+    let run = |value: &str| {
+        std::fs::write(outside.path().join("prod.env"), format!("A={value}\n")).unwrap();
+        lpm(&project).args(["run", "go"]).assert().success();
+        project.read_file("dist/out")
+    };
+
+    assert_eq!(run("first"), "first");
+    assert_eq!(run("second"), "second");
+}
+
+#[test]
+fn an_env_file_lpm_cannot_read_does_not_stop_a_run() {
+    let project = env_file_project(VITE_BUILD);
+    std::fs::write(
+        project.path().join(".env.production.gpg"),
+        [0xff, 0xfe, 0x00],
+    )
+    .unwrap();
+    std::fs::write(project.path().join(".env.staging"), [0xff, 0xfe, 0x00]).unwrap();
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(seen(&project)["VITE_API"], "production");
+}
+
+#[test]
+fn a_quote_nothing_closes_leaves_the_variables_after_it() {
+    let project = env_file_project(r#"{"go":"node show.js"}"#);
+    project.write_file(
+        "show.js",
+        "require('fs').writeFileSync('seen.txt', [process.env.NOTE, process.env.HINT, process.env.API].join('|'))",
+    );
+    project.write_file(".env", "NOTE=`unclosed\nHINT=\"open\nAPI=base\n");
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(project.read_file("seen.txt"), "`unclosed|\"open|base");
+}
+
+#[test]
+fn an_environment_the_user_chose_reaches_a_tool_that_loads_env_files() {
+    let project = env_file_project(VITE_BUILD);
+    project.write_file(".env.staging", "VITE_API=staging\n");
+
+    lpm(&project)
+        .args(["run", "go", "--env", "staging"])
+        .assert()
+        .success();
+    assert_eq!(seen(&project)["VITE_API"], "staging");
+
+    project.write_file("lpm.json", r#"{"tasks":{"go":{"env":"staging"}}}"#);
+    lpm(&project).args(["run", "go"]).assert().success();
+    assert_eq!(seen(&project)["VITE_API"], "staging");
+}
+
+#[test]
+fn stored_and_service_values_reach_a_tool_that_loads_env_files() {
+    let project = env_file_project(VITE_BUILD);
+    lpm(&project)
+        .args(["env", "set", "VITE_API=stored"])
+        .assert()
+        .success();
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(seen(&project)["VITE_API"], "stored");
+}
+
+#[test]
+fn a_schema_default_does_not_replace_a_value_from_the_tool_s_own_env_file() {
+    let project = env_file_project(VITE_BUILD);
+    project.write_file(".env", "VITE_ONLY=base\n");
+    project.write_file(
+        "lpm.json",
+        r#"{"envSchema":{"vars":{"VITE_API":{"client":true,"default":"from-schema"}}}}"#,
+    );
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(seen(&project)["VITE_API"], "production");
+}
+
+#[test]
+fn a_required_value_that_env_provides_is_still_checked_for_a_tool() {
+    let project = env_file_project(VITE_BUILD);
+    project.write_file(
+        "lpm.json",
+        r#"{"envSchema":{"vars":{"VITE_API":{"client":true,"required":true}}}}"#,
+    );
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    project.write_file(".env", "VITE_ONLY=base\n");
+    let output = lpm(&project).args(["run", "go"]).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+}
+
+#[test]
+fn a_plain_script_still_gets_every_value_from_env() {
+    let project = env_file_project(r#"{"go":"node show.js"}"#);
+    project.write_file(
+        "show.js",
+        "require('fs').writeFileSync('seen.txt', process.env.API + ' ' + process.env.PORT)",
+    );
+    project.write_file(".env", "API=base\nPORT=3000 # dev port\n");
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(project.read_file("seen.txt"), "base 3000");
+}
+
+#[test]
+fn a_file_node_is_told_to_load_wins_over_env() {
+    for (case, script, forwarded) in [
+        (
+            "in the script",
+            "node --env-file=prod.conf show.cjs",
+            &[][..],
+        ),
+        (
+            "in arguments passed on",
+            "node",
+            &["--", "--env-file=prod.conf", "show.cjs"][..],
+        ),
+    ] {
+        let project = env_file_project(&serde_json::json!({ "go": script }).to_string());
+        project.write_file("prod.conf", "SECRET=production\n");
+        project.write_file(
+            "show.cjs",
+            "require('fs').writeFileSync('seen.txt', process.env.SECRET + ' ' + process.env.VITE_ONLY)",
+        );
+
+        lpm(&project)
+            .args(["run", "go"])
+            .args(forwarded)
+            .assert()
+            .success();
+
+        assert_eq!(project.read_file("seen.txt"), "production base", "{case}");
+    }
+}
+
+#[test]
+fn lpm_dev_leaves_env_files_to_the_server_that_loads_them() {
+    for (case, scripts, config) in [
+        (
+            "a dev script",
+            r#"{"dev":"node tools/node_modules/vite/vite.js && node wait.js"}"#,
+            "{}",
+        ),
+        (
+            "a service",
+            "{}",
+            r#"{"services":{"web":{"command":"node tools/node_modules/vite/vite.js && node wait.js"},"other":{"command":"node wait.js"}}}"#,
+        ),
+    ] {
+        let project = env_file_project(scripts);
+        project.write_file("wait.js", "setInterval(() => {}, 1000)");
+        project.write_file(".env.development", "VITE_API=development\n");
+        project.write_file("lpm.json", config);
+        let file = project.path().join(".lpm/seen.json");
+
+        let mut session = TaskWatcher::start_command(&project, &["dev", "--no-open"], &[]);
+        session.wait_until(|| file.exists() && !std::fs::read(&file).unwrap().is_empty());
+
+        assert_eq!(seen(&project)["VITE_API"], "development", "{case}");
+    }
+}
+
+#[test]
+fn a_service_with_its_own_folder_gets_the_values_of_that_folder() {
+    let project = env_file_project("{}");
+    project.write_file("wait.js", "setInterval(() => {}, 1000)");
+    project.write_file("web/.env.development", "VITE_API=web\n");
+    project.write_file(
+        "lpm.json",
+        r#"{"services":{"web":{"command":"node ../tools/node_modules/vite/vite.js && node ../wait.js","cwd":"web"},"other":{"command":"node wait.js"}}}"#,
+    );
+    let file = project.path().join("web/.lpm/seen.json");
+
+    let mut session = TaskWatcher::start_command(&project, &["dev", "--no-open"], &[]);
+    session.wait_until(|| file.exists() && !std::fs::read(&file).unwrap().is_empty());
+
+    let seen: serde_json::Value =
+        serde_json::from_str(&project.read_file("web/.lpm/seen.json")).unwrap();
+    assert_eq!(seen["VITE_API"], "web", "{seen}");
+    assert_eq!(seen["VITE_ONLY"], "base", "{seen}");
 }

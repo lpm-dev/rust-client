@@ -152,6 +152,7 @@ fn seed_v2_link_entry(
             .into_owned(),
         tree_digest: None,
         linked_directory: false,
+        unshared: false,
         deps: Vec::new(),
         platform: Arc::new(LinkMetaPlatform {
             os: "test".into(),

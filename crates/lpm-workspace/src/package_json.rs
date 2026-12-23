@@ -1361,6 +1361,14 @@ pub struct LpmConfig {
     #[serde(default, rename = "allowUnusedPatches")]
     pub allow_unused_patches: Option<bool>,
 
+    /// Packages this project's tools write into, by name or with a trailing
+    /// `*` (`"@scope/*"`, `"*"`). The project gets its own copy of each
+    /// instead of the one it would share with other projects on this
+    /// machine. Members of a workspace add the root's list to their own and
+    /// share the copies.
+    #[serde(default, rename = "unsharedPackages")]
+    pub unshared_packages: Vec<String>,
+
     /// Peer-dependency rules for the resolver. Uses the
     /// `pnpm.peerDependencyRules` shape verbatim so `lpm migrate` can
     /// translate without value transformation.

@@ -2398,6 +2398,73 @@ enabled = false
 }
 
 #[test]
+fn config_list_shows_the_release_age_npm_or_pnpm_sets_unless_lpm_sets_one() {
+    const NPMRC: &str = "min-release-age=2\nmin-release-age-exclude[]=react\n";
+    for (case, npmrc, config, age, policy, exclude) in [
+        (
+            "npm",
+            NPMRC,
+            "",
+            (172_800, "npm's min-release-age"),
+            ("strict", "npm's min-release-age"),
+            (vec!["react"], "npm's min-release-age"),
+        ),
+        (
+            "pnpm",
+            "minimum-release-age=60\n",
+            "release-age-policy = \"direct\"\n",
+            (3_600, "pnpm's minimumReleaseAge"),
+            ("direct", "~/.lpm/config.toml"),
+            (vec![], "built-in default"),
+        ),
+        (
+            "LPM",
+            NPMRC,
+            "minimum-release-age-secs = 60\n",
+            (60, "~/.lpm/config.toml"),
+            ("direct", "built-in default"),
+            (vec![], "built-in default"),
+        ),
+    ] {
+        let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
+        project.write_file(".npmrc", npmrc);
+        seed_config(&project, config);
+
+        let output = lpm(&project)
+            .args(["config", "list", "--json"])
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{case}: {output:?}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let shown = |key: &str| {
+            let entry = envelope["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["key"] == key)
+                .unwrap();
+            (entry["value"].clone(), entry["source"].clone())
+        };
+        assert_eq!(
+            shown("minimum-release-age-secs"),
+            (age.0.into(), age.1.into()),
+            "{case}"
+        );
+        assert_eq!(
+            shown("release-age-policy"),
+            (policy.0.into(), policy.1.into()),
+            "{case}"
+        );
+        assert_eq!(
+            shown("minimum-release-age-exclude"),
+            (exclude.0.into(), exclude.1.into()),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn config_list_rejects_a_malformed_known_value() {
     let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
     seed_config(&project, "minimum-release-age-secs = \"soon\"\n");

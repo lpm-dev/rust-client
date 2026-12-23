@@ -109,6 +109,11 @@ pub struct LinkMeta {
     /// dependency links, since the folder resolves its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linked_directory: bool,
+    /// The entry belongs to one project, whose tools may change the
+    /// package's files or add others beside it, so its contents are not
+    /// compared with the object.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unshared: bool,
     /// Sibling-dep symlink targets — the BFS edges prune walks.
     pub deps: Vec<LinkMetaDep>,
     /// Platform tuple frozen at materialization time. Lets prune detect
@@ -146,6 +151,7 @@ impl LinkMeta {
             object_path: object_path.into(),
             tree_digest: None,
             linked_directory: false,
+            unshared: graph_key.is_unshared(),
             deps,
             platform,
             created_at: now,

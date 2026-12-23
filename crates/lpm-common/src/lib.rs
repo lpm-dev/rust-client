@@ -14,6 +14,7 @@ pub mod color;
 pub mod command_name;
 pub mod directory_transaction;
 pub mod error;
+pub mod file_pool;
 pub mod git_directory;
 pub mod global_fs;
 pub mod integrity;
@@ -711,6 +712,15 @@ pub fn url_matches_base_scope(candidate: &url::Url, base: &url::Url) -> bool {
         return false;
     }
     path_matches_base_scope(candidate.path(), base.path())
+}
+
+/// Whether dotenv tools read a file of this name: `.env`, or `.env.` and a
+/// mode. Templates such as `.env.example` aren't read.
+pub fn is_dotenv_file_name(name: &str) -> bool {
+    name == ".env"
+        || name.strip_prefix(".env.").is_some_and(|mode| {
+            !matches!(mode, "example" | "sample" | "template" | "dist" | "schema")
+        })
 }
 
 /// Loopback host detection covering the shapes that appear in tests

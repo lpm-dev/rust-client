@@ -104,22 +104,40 @@ pub fn npmrc_can_influence_config_discovery(metadata: &std::fs::Metadata) -> boo
 }
 
 fn npm_user_config_prefix(content: &str) -> Option<PathBuf> {
+    let stripped = crate::strip_utf8_bom_str(content);
+    let lines = stripped.as_bytes().split(|&b| matches!(b, b'\n' | b'\r'));
+    let may_set_prefix = lines.into_iter().any(|line| {
+        let Some(pos) = line.iter().position(|b| !b.is_ascii_whitespace()) else {
+            return false;
+        };
+        let trimmed = &line[pos..];
+        if matches!(trimmed[0], b';' | b'#' | b'[') {
+            return false;
+        }
+        let key_side = match trimmed.iter().position(|&b| b == b'=') {
+            Some(eq) => &trimmed[..eq],
+            None => trimmed,
+        };
+        key_side.contains(&b'\\')
+            || key_side
+                .windows(b"prefix".len())
+                .any(|w| w.eq_ignore_ascii_case(b"prefix"))
+    });
+    if !may_set_prefix {
+        return None;
+    }
     let mut warnings = Vec::new();
-    parse_npmrc_ini_settings(
-        crate::strip_utf8_bom_str(content),
-        "user npm config",
-        &mut warnings,
-    )
-    .into_iter()
-    .find(|setting| setting.key.as_ref() == "prefix" && !setting.is_array)
-    .and_then(|setting| {
-        setting
-            .values
-            .last()
-            .map(|value| value.value.trim().to_owned())
-    })
-    .filter(|value| !value.is_empty())
-    .map(PathBuf::from)
+    parse_npmrc_ini_settings(stripped, "user npm config", &mut warnings)
+        .into_iter()
+        .find(|setting| setting.key.as_ref() == "prefix" && !setting.is_array)
+        .and_then(|setting| {
+            setting
+                .values
+                .last()
+                .map(|value| value.value.trim().to_owned())
+        })
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 fn expand_home_path(path: PathBuf, home: Option<&Path>) -> PathBuf {
@@ -146,9 +164,54 @@ fn absolutize_path(path: PathBuf) -> PathBuf {
 }
 
 fn node_install_prefix() -> PathBuf {
-    let executable = nonempty_env_os("NODE")
+    #[cfg(not(test))]
+    {
+        use std::ffi::OsString;
+        use std::sync::{Mutex, OnceLock, PoisonError};
+
+        type PrefixKey = (Option<OsString>, Option<OsString>, Option<OsString>);
+        static CACHE: OnceLock<Mutex<Option<(PrefixKey, PathBuf)>>> = OnceLock::new();
+
+        let key = (
+            nonempty_env_os("NODE"),
+            nonempty_env_os("PATH"),
+            nonempty_env_os("DESTDIR"),
+        );
+        let mutex = CACHE.get_or_init(|| Mutex::new(None));
+        {
+            let guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((cached_key, cached_prefix)) = guard.as_ref()
+                && *cached_key == key
+            {
+                return cached_prefix.clone();
+            }
+        }
+        let computed = compute_node_install_prefix(&key.0, &key.1, &key.2);
+        let mut guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some((key, computed.clone()));
+        computed
+    }
+    #[cfg(test)]
+    {
+        compute_node_install_prefix(
+            &nonempty_env_os("NODE"),
+            &nonempty_env_os("PATH"),
+            &nonempty_env_os("DESTDIR"),
+        )
+    }
+}
+
+fn compute_node_install_prefix(
+    node_env: &Option<std::ffi::OsString>,
+    path_env: &Option<std::ffi::OsString>,
+    destdir_env: &Option<std::ffi::OsString>,
+) -> PathBuf {
+    #[cfg(windows)]
+    let _ = destdir_env;
+    let executable = node_env
+        .as_ref()
         .map(PathBuf::from)
-        .or_else(find_node_on_path)
+        .or_else(|| find_node_on_path_value(path_env.as_deref()))
         .and_then(|path| std::fs::canonicalize(&path).ok().or(Some(path)));
     if let Some(executable) = executable {
         #[cfg(windows)]
@@ -158,7 +221,7 @@ fn node_install_prefix() -> PathBuf {
         #[cfg(not(windows))]
         if let Some(prefix) = executable.parent().and_then(Path::parent) {
             let prefix = prefix.to_path_buf();
-            if let Some(destination) = nonempty_env_os("DESTDIR") {
+            if let Some(destination) = destdir_env {
                 return PathBuf::from(destination)
                     .join(prefix.strip_prefix("/").unwrap_or(&prefix));
             }
@@ -175,10 +238,10 @@ fn node_install_prefix() -> PathBuf {
     }
 }
 
-fn find_node_on_path() -> Option<PathBuf> {
-    let path = nonempty_env_os("PATH")?;
+fn find_node_on_path_value(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path = path?;
     let executable_name = if cfg!(windows) { "node.exe" } else { "node" };
-    std::env::split_paths(&path)
+    std::env::split_paths(path)
         .map(|directory| directory.join(executable_name))
         .find(|candidate| candidate.is_file())
 }

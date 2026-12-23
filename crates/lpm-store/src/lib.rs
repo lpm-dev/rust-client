@@ -15,8 +15,9 @@
 //! │   ├── materialized/<tree>/    # reusable whole-tree clone/copy sources
 //! │   └── links/<graph-key>/      # writable dependency graph entries
 //! ├── v2/                         # default virtual-store writer
-//! └── v1/                         # downgrade and migration compatibility
-//!     └── <package>@<version>/    # legacy extracted package directory
+//! ├── v1/                         # downgrade and migration compatibility
+//! │   └── <package>@<version>/    # legacy extracted package directory
+//! └── owners/<id>                 # which project a package copy belongs to
 //! ```
 //!
 //! The v3 `objects/` projections deliberately remain as compatibility caches
@@ -27,6 +28,7 @@
 
 mod baseline;
 mod cas;
+mod copy_owners;
 mod extraction;
 mod gc;
 mod integrity;
@@ -49,6 +51,7 @@ pub use baseline::{
     find_unique_installed_package_baseline, find_v2_baseline_for_package_dir,
     forget_v2_link_snapshot,
 };
+pub use copy_owners::CopyOwners;
 pub use gc::{GcPreview, GcResult};
 pub use integrity::{
     compute_sri_hash, compute_sri_hash_sha1, compute_sri_hash_sha256,

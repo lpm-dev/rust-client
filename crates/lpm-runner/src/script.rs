@@ -144,7 +144,6 @@ fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {
 }
 
 /// Append `arg` to `command` in single quotes, so `sh -c` takes it as data.
-#[cfg(not(windows))]
 fn push_posix_quoted_arg(command: &mut String, arg: &str) {
     command.push('\'');
     for character in arg.chars() {
@@ -967,9 +966,12 @@ pub fn assemble_shell_command(
     if extra_args.is_empty() {
         return Ok(script_cmd.to_string());
     }
-    // Finding the receiver looks for files along PATH, so once per command.
+    // Finding the receiver looks for files along PATH, so once per command. A
+    // shell the user chose in place of cmd.exe reads arguments as `sh` does.
     #[cfg(windows)]
-    let receiver = windows_argument_receiver(script_cmd, project_dir, path, envs);
+    let receiver = crate::shell::script_shell(project_dir)?
+        .is_none()
+        .then(|| windows_argument_receiver(script_cmd, project_dir, path, envs));
     #[cfg(not(windows))]
     let _ = (project_dir, path, envs);
     let mut full_command = String::with_capacity(
@@ -979,8 +981,10 @@ pub fn assemble_shell_command(
     for arg in extra_args {
         full_command.push(' ');
         #[cfg(windows)]
-        full_command.push_str(&windows_shell_quote_arg(arg, receiver)?);
-        #[cfg(not(windows))]
+        if let Some(receiver) = receiver {
+            full_command.push_str(&windows_shell_quote_arg(arg, receiver)?);
+            continue;
+        }
         push_posix_quoted_arg(&mut full_command, arg);
     }
     Ok(full_command)
@@ -1157,7 +1161,7 @@ pub fn run_script_with_envs_config_and_package(
             command: pre_cmd,
             cwd: project_dir,
             path: &path,
-            envs: env_vars.vars(),
+            envs: &env_vars.vars_for(project_dir, project_dir, pre_cmd),
             remove_envs: env_vars.stripped_vault_keys(),
         })?;
 
@@ -1196,7 +1200,7 @@ pub fn run_script_with_envs_config_and_package(
             command: &full_cmd,
             cwd: project_dir,
             path: &path,
-            envs: env_vars.vars(),
+            envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
             remove_envs: env_vars.stripped_vault_keys(),
         },
         &script_cmd,
@@ -1226,7 +1230,7 @@ pub fn run_script_with_envs_config_and_package(
             command: post_cmd,
             cwd: project_dir,
             path: &path,
-            envs: env_vars.vars(),
+            envs: &env_vars.vars_for(project_dir, project_dir, post_cmd),
             remove_envs: env_vars.stripped_vault_keys(),
         })?;
 
@@ -1389,7 +1393,7 @@ pub fn run_dev_script_with_envs_and_config(
                 command: pre_cmd,
                 cwd: project_dir,
                 path: &path,
-                envs: env_vars.vars(),
+                envs: &env_vars.vars_for(project_dir, project_dir, pre_cmd),
                 remove_envs: env_vars.stripped_vault_keys(),
             },
             &endpoint_options.stop_requested,
@@ -1426,7 +1430,7 @@ pub fn run_dev_script_with_envs_and_config(
             command: &full_cmd,
             cwd: project_dir,
             path: &path,
-            envs: env_vars.vars(),
+            envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
             remove_envs: env_vars.stripped_vault_keys(),
         },
         endpoint_options.requested_port,
@@ -1460,7 +1464,7 @@ pub fn run_dev_script_with_envs_and_config(
                 command: post_cmd,
                 cwd: project_dir,
                 path: &path,
-                envs: env_vars.vars(),
+                envs: &env_vars.vars_for(project_dir, project_dir, post_cmd),
                 remove_envs: env_vars.stripped_vault_keys(),
             },
             &endpoint_options.stop_requested,
@@ -1807,7 +1811,7 @@ fn run_script_with_output_at_path_and_config(
                 command,
                 cwd: project_dir,
                 path,
-                envs: environment.vars(),
+                envs: &environment.vars_for(project_dir, project_dir, command),
                 remove_envs: environment.stripped_vault_keys(),
             },
             passive_session,
@@ -2009,7 +2013,7 @@ fn run_command_buffered_named_with_config(
             command: &full_cmd,
             cwd: project_dir,
             path: &path,
-            envs: env_vars.vars(),
+            envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
             remove_envs: env_vars.stripped_vault_keys(),
         },
         passive_session,
@@ -2216,7 +2220,7 @@ fn run_command_prefixed_named_with_config(
             command: &full_cmd,
             cwd: project_dir,
             path: &path,
-            envs: env_vars.vars(),
+            envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
             remove_envs: env_vars.stripped_vault_keys(),
         },
         prefix,
@@ -2415,7 +2419,7 @@ fn run_command_named_with_envs_and_config(
             command: &full_cmd,
             cwd: project_dir,
             path: &path,
-            envs: env_vars.vars(),
+            envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
             remove_envs: env_vars.stripped_vault_keys(),
         },
         command,
@@ -2784,7 +2788,14 @@ fn build_configured_local_bin_command(
         broker_guard.trusted_env(),
     )?;
     let stripped_vault_keys = env_vars.stripped_vault_keys().to_vec();
-    let env_vars = env_vars.into_vars();
+    let mut command_line = bin_label.to_owned();
+    for argument in extra_args {
+        command_line.push(' ');
+        push_posix_quoted_arg(&mut command_line, argument);
+    }
+    let env_vars = env_vars
+        .vars_for(project_dir, project_dir, &command_line)
+        .into_owned();
 
     let mut command = Command::new(&bin_path);
     shell::strip_inherited_env_hooks(&mut command);
@@ -3126,7 +3137,7 @@ fn run_command_captured_named_with_config(
             command: &full_cmd,
             cwd: project_dir,
             path: &path,
-            envs: env_vars.vars(),
+            envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
             remove_envs: env_vars.stripped_vault_keys(),
         },
         reserve_stdout,

@@ -190,9 +190,10 @@ fn release_updates_root_dependency_ranges_without_bumping_the_root_version() {
 #[test]
 fn release_rejects_conflicting_change_entries_in_any_file_order() {
     for entries in [
-        ["core major\n", "core patch\n"],
-        ["core patch\n", "core major\n"],
         ["core 2.0.0\n", "core 3.0.0\n"],
+        ["core 2.0.0\n", "core major\n"],
+        ["core preminor\n", "core patch\n"],
+        ["core patch\n", "core prerelease\n"],
     ] {
         let project = workspace_project();
         project.write_file("lpm-changes/a", entries[0]);
@@ -203,6 +204,32 @@ fn release_rejects_conflicting_change_entries_in_any_file_order() {
             read_package_json(&project, "packages/core/package.json")["version"],
             "1.2.3"
         );
+    }
+}
+
+#[test]
+fn release_takes_the_largest_bump_change_files_give_a_package_in_any_file_order() {
+    for (entries, version) in [
+        (["core major\n", "core patch\n"], "2.0.0"),
+        (["core patch\n", "core major\n"], "2.0.0"),
+        (["core patch\n", "core minor\n"], "1.3.0"),
+        (["core minor\ncore patch\n", "core patch\n"], "1.3.0"),
+    ] {
+        let project = workspace_project();
+        project.write_file("lpm-changes/a", entries[0]);
+        project.write_file("lpm-changes/z", entries[1]);
+
+        let out = change(&project, "apply", "patch");
+
+        assert!(out.status.success(), "{entries:?}: {out:?}");
+        assert_eq!(
+            read_package_json(&project, "packages/core/package.json")["version"],
+            version,
+            "{entries:?}"
+        );
+        for file in ["lpm-changes/a", "lpm-changes/z"] {
+            assert!(!project.file_exists(file), "{entries:?}: {file}");
+        }
     }
 }
 

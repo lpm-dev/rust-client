@@ -3167,3 +3167,168 @@ fn exec_tool_installs_run_through_lpm_and_other_package_manager_commands_run_unc
         "{stderr}"
     );
 }
+
+fn run_typescript_entry(project: &TempProject) -> std::process::Output {
+    project.write_file(
+        "scripts/a.ts",
+        "import { value } from '@/value';\nconsole.log(`value=${value}`);\n",
+    );
+    lpm(project)
+        .args(["scripts/a.ts"])
+        .output()
+        .expect("run a TypeScript file")
+}
+
+#[test]
+fn exec_typescript_uses_paths_from_the_configs_tsconfig_extends() {
+    let base = r#"{"compilerOptions":{"paths":{"@/*":["./lib/*"]}}}"#;
+    for (case, files) in [
+        (
+            "relative without an extension, in another folder",
+            vec![
+                ("tsconfig.json", r#"{"extends":"./config/base"}"#),
+                ("config/base.json", base),
+                (
+                    "config/lib/value.ts",
+                    "export const value: string = 'found';",
+                ),
+            ],
+        ),
+        (
+            "through a second file",
+            vec![
+                ("tsconfig.json", r#"{"extends":"./one.json"}"#),
+                ("one.json", r#"{/* c */"extends":"./two.json",}"#),
+                ("two.json", base),
+                ("lib/value.ts", "export const value: string = 'found';"),
+            ],
+        ),
+        (
+            "a later entry of an array",
+            vec![
+                (
+                    "tsconfig.json",
+                    r#"{"extends":["./wrong.json","./right.json"]}"#,
+                ),
+                (
+                    "wrong.json",
+                    r#"{"compilerOptions":{"paths":{"@/*":["./wrong/*"]}}}"#,
+                ),
+                ("right.json", base),
+                ("lib/value.ts", "export const value: string = 'found';"),
+                ("wrong/value.ts", "export const value: string = 'wrong';"),
+            ],
+        ),
+        (
+            "a package whose main is other JSON",
+            vec![
+                ("tsconfig.json", r#"{"extends":"shared-config"}"#),
+                (
+                    "node_modules/shared-config/package.json",
+                    r#"{"name":"shared-config","version":"1.0.0","main":"./data.json","tsconfig":"./base.json"}"#,
+                ),
+                ("node_modules/shared-config/data.json", "{}"),
+                (
+                    "node_modules/shared-config/base.json",
+                    r#"{"compilerOptions":{"paths":{"@/*":["${configDir}/lib/*"]}}}"#,
+                ),
+                ("lib/value.ts", "export const value: string = 'found';"),
+            ],
+        ),
+        (
+            "a package",
+            vec![
+                ("tsconfig.json", r#"{"extends":"@acme/tsconfig"}"#),
+                (
+                    "node_modules/@acme/tsconfig/package.json",
+                    r#"{"name":"@acme/tsconfig","version":"1.0.0"}"#,
+                ),
+                (
+                    "node_modules/@acme/tsconfig/tsconfig.json",
+                    r#"{"compilerOptions":{"paths":{"@/*":["${configDir}/lib/*"]}}}"#,
+                ),
+                ("lib/value.ts", "export const value: string = 'found';"),
+            ],
+        ),
+        (
+            "an inherited baseUrl",
+            vec![
+                (
+                    "tsconfig.json",
+                    r#"{"extends":"./config/base.json","compilerOptions":{"paths":{"@/*":["lib/*"]}}}"#,
+                ),
+                (
+                    "config/base.json",
+                    r#"{"compilerOptions":{"baseUrl":".."}}"#,
+                ),
+                ("lib/value.ts", "export const value: string = 'found';"),
+            ],
+        ),
+        (
+            "a loop",
+            vec![
+                (
+                    "tsconfig.json",
+                    r#"{"extends":"./other.json","compilerOptions":{"paths":{"@/*":["./lib/*"]}}}"#,
+                ),
+                ("other.json", r#"{"extends":"./tsconfig.json"}"#),
+                ("lib/value.ts", "export const value: string = 'found';"),
+            ],
+        ),
+    ] {
+        let project = TempProject::empty(r#"{"name":"exec-extends","version":"1.0.0"}"#);
+        for (path, content) in files {
+            project.write_file(path, content);
+        }
+
+        let output = run_typescript_entry(&project);
+
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(printed.contains("value=found"), "{case}: {output:?}");
+    }
+}
+
+#[test]
+fn exec_typescript_reads_a_tsconfig_that_many_others_extend_once() {
+    let project = TempProject::empty(r#"{"name":"exec-diamond","version":"1.0.0"}"#);
+    project.write_file("tsconfig.json", r#"{"extends":["./1.json","./1.json"]}"#);
+    for level in 1..30 {
+        project.write_file(
+            &format!("{level}.json"),
+            &format!(r#"{{"extends":["./{0}.json","./{0}.json"]}}"#, level + 1),
+        );
+    }
+    project.write_file(
+        "30.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./lib/*"]}}}"#,
+    );
+    project.write_file("lib/value.ts", "export const value: string = 'found';");
+
+    let output = run_typescript_entry(&project);
+
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("value=found"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn exec_typescript_names_a_tsconfig_it_cannot_use_once() {
+    for (tsconfig, message) in [
+        (r#"{"extends":"./missing.json"}"#, "./missing.json"),
+        (r#"{"compilerOptions": "#, "could not read tsconfig.json"),
+    ] {
+        let project = TempProject::empty(r#"{"name":"exec-bad-config","version":"1.0.0"}"#);
+        project.write_file("tsconfig.json", tsconfig);
+        project.write_file(
+            "scripts/a.ts",
+            "const { spawnSync } = require('node:child_process');\nif (!process.env.CHILD) spawnSync(process.execPath, ['scripts/a.ts'], { stdio: 'inherit', env: { ...process.env, CHILD: '1' } });\n",
+        );
+
+        let output = lpm(&project).args(["scripts/a.ts"]).output().unwrap();
+
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.matches(message).count(), 1, "{stderr}");
+    }
+}

@@ -45,7 +45,7 @@ pub use example::generate as generate_env_example;
 pub use inheritance::{EnvDefinition, EnvironmentsConfig, list_environments, resolve_chain};
 pub use names::{CasingConflict, EnvName, align_declared_casing};
 pub use personal::{PersonalOverrideLayer, PersonalOverrideOrigins, apply_personal_overrides};
-pub use print::{PrintFormat, format_env, is_valid_env_var_name};
+pub use print::{DotenvQuotes, PrintFormat, format_env, is_valid_env_var_name};
 pub use resolver::{EnvSource, ResolvedEnv, extract_mode_from_env_path};
 pub use schema::{
     CiStorage, EmptyPolicy, EnvSchema, EnvVarRule, EqualityCondition, PresenceCondition,

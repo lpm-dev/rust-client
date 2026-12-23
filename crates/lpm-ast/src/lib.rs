@@ -28,6 +28,6 @@ pub use phantom::{
 };
 pub use scanner::{
     ProjectAliases, SourceImport, SourcePathFilter, extract_package_name, extract_package_name_str,
-    scan_dependency_imports_checked, scan_source_imports, scan_source_imports_cancellable,
-    scan_source_imports_checked,
+    parse_jsonc, scan_dependency_imports_checked, scan_source_imports,
+    scan_source_imports_cancellable, scan_source_imports_checked,
 };

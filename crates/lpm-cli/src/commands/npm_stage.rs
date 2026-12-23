@@ -353,7 +353,7 @@ pub(crate) async fn stage_publish(
     tarball_data: &std::sync::Arc<Vec<u8>>,
     tarball_hashes: &crate::commands::publish_common::TarballHashes,
     provenance_attachment: Option<&NpmProvenanceAttachment>,
-    access: &str,
+    access: Option<&str>,
     tag: &str,
     registry_url: &str,
 ) -> Result<StagePublishResult, LpmError> {
@@ -383,7 +383,7 @@ async fn stage_publish_impl(
     tarball_data: &std::sync::Arc<Vec<u8>>,
     tarball_hashes: &crate::commands::publish_common::TarballHashes,
     provenance_attachment: Option<&NpmProvenanceAttachment>,
-    access: &str,
+    access: Option<&str>,
     tag: &str,
     registry_url: &str,
 ) -> Result<StagePublishResult, LpmError> {
@@ -1399,7 +1399,7 @@ mod tests {
             &tarball,
             &hashes,
             Some(&provenance),
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
         )
@@ -1720,7 +1720,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
         )
@@ -2117,7 +2117,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
         )

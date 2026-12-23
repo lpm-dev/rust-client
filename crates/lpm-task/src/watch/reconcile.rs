@@ -254,14 +254,16 @@ fn is_missing(error: &io::Error) -> bool {
 fn excluded_tree(relative: &Path, filter: &WatchFilter) -> bool {
     relative.components().any(|part| match part {
         Component::ParentDir => true,
-        Component::Normal(name) => name == ".git" || name == "node_modules" || name == ".lpm",
+        Component::Normal(name) => crate::package_files::is_state_directory(name),
         _ => false,
-    }) || filter.output_trees.is_match(relative)
-        || (!filter.all_inputs
-            && !filter
-                .input_prefixes
-                .iter()
-                .any(|prefix| prefix.starts_with(relative) || relative.starts_with(prefix)))
+    }) || filter.outputs.contains_tree(relative)
+        || (!filter
+            .input_prefixes
+            .iter()
+            .any(|prefix| prefix.starts_with(relative) || relative.starts_with(prefix))
+            && filter
+                .package_files_exclude(relative, true)
+                .unwrap_or(!filter.all_inputs))
 }
 
 #[cfg(test)]

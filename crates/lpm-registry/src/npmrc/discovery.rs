@@ -41,6 +41,115 @@ impl NpmrcConfig {
         Self::read_engine_strict_file(&user_path)
     }
 
+    /// The value npm reads for `key` in `cwd`. See [`Self::read_settings`].
+    pub fn read_setting(cwd: &Path, home: Option<&Path>, key: &str) -> Option<String> {
+        let [values] = Self::read_settings(cwd, home, [key]);
+        values?.pop()
+    }
+
+    /// [`Self::read_setting`] without the values of the variables a file
+    /// refers to as `${NAME}`, for messages.
+    pub fn setting_as_written(cwd: &Path, home: Option<&Path>, key: &str) -> Option<String> {
+        let [values] = Self::find_settings(cwd, home, [key], &|_| None);
+        values?.pop()
+    }
+
+    /// The values npm reads for each of `keys` in `cwd`: from its
+    /// `npm_config_` environment variable, then the project, user and global
+    /// `.npmrc`. One layer's values replace a lower layer's. A file that
+    /// can't be trusted to configure LPM is passed over, as for
+    /// [`Self::read_engine_strict_file`]. An empty value counts as unset.
+    pub fn read_settings<const N: usize>(
+        cwd: &Path,
+        home: Option<&Path>,
+        keys: [&str; N],
+    ) -> [Option<Vec<String>>; N] {
+        Self::find_settings(cwd, home, keys, &|name| std::env::var(name).ok())
+    }
+
+    fn find_settings<const N: usize>(
+        cwd: &Path,
+        home: Option<&Path>,
+        keys: [&str; N],
+        variable: &dyn Fn(&str) -> Option<String>,
+    ) -> [Option<Vec<String>>; N] {
+        let mut found = keys.map(|key| {
+            let name = key.replace('-', "_");
+            [
+                format!("npm_config_{name}"),
+                format!("NPM_CONFIG_{}", name.to_ascii_uppercase()),
+            ]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+            .map(|value| vec![value])
+        });
+        let take =
+            |found: &mut [Option<Vec<String>>; N], content: &str, metadata: &std::fs::Metadata| {
+                if !lpm_common::npmrc_can_influence_config_discovery(metadata) {
+                    return;
+                }
+                let values = super::parse::setting_values(content, keys, variable);
+                for (found, values) in found.iter_mut().zip(values) {
+                    if found.is_none()
+                        && let Some(mut values) = values
+                    {
+                        values.retain(|value| !value.is_empty());
+                        *found = (!values.is_empty()).then_some(values);
+                    }
+                }
+            };
+        let open = |path: &Path| {
+            read_text_regular_file_capped_with_metadata(path, NPMRC_FILE_SIZE_CAP_BYTES).ok()
+        };
+        let is_complete = |found: &[Option<Vec<String>>; N]| found.iter().all(Option::is_some);
+        if is_complete(&found) {
+            return found;
+        }
+
+        // Finding the project's root reads manifests, which only a file that
+        // may hold a key is worth. The home directory's is the user's file.
+        let candidate = cwd
+            .ancestors()
+            .filter(|directory| home != Some(*directory))
+            .find_map(|directory| {
+                let opened = open(&directory.join(".npmrc"))?;
+                super::parse::mentions_in_key(opened.0.as_bytes(), &keys)
+                    .then_some((directory, opened))
+            });
+        if let Some((directory, opened)) = candidate
+            && let Some(selected) = project_npmrc_dir(cwd, home)
+        {
+            let opened = if selected == directory {
+                Some(opened)
+            } else {
+                open(&selected.join(".npmrc"))
+            };
+            if let Some((content, metadata)) = &opened {
+                take(&mut found, content, metadata);
+            }
+        }
+        if is_complete(&found) {
+            return found;
+        }
+
+        // The user's file may also say where the global one is.
+        let user = lpm_common::npm_user_config_path(home).and_then(|path| open(&path));
+        let user = user
+            .as_ref()
+            .map(|(content, metadata)| (content.as_str(), metadata));
+        if let Some((content, metadata)) = user {
+            take(&mut found, content, metadata);
+        }
+        if !is_complete(&found)
+            && let Some((content, metadata)) = open(
+                &lpm_common::npm_global_config_path_from_user_config(home, user),
+            )
+        {
+            take(&mut found, &content, &metadata);
+        }
+        found
+    }
+
     /// Compute the four `.npmrc` paths in **lowest-to-highest precedence
     /// order**, plus any warnings raised during discovery (e.g., a project
     /// `.npmrc` that turned out to be a directory). The user layer is opened
@@ -1121,6 +1230,70 @@ mod tests {
                 .any(|warning| warning.contains("writable") && warning.contains("refused")),
             "the untrusted user layer must be refused: {:?}",
             config.security_warnings
+        );
+    }
+
+    #[test]
+    fn read_setting_ignores_env_interpolation_in_auth_token_values_and_home_ancestor() {
+        if !alone_in_a_process(
+            "read_setting_ignores_env_interpolation_in_auth_token_values_and_home_ancestor",
+        ) {
+            return;
+        }
+        let home = TempDir::new().unwrap();
+        let project = home.path().join("projects/app");
+        fs::create_dir_all(&project).unwrap();
+        mark_as_project_root(&project);
+        write_npmrc(
+            home.path(),
+            "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\nregistry=https://registry.npmjs.org/\n",
+        );
+        // SAFETY: this process runs only this test, on one thread.
+        unsafe {
+            for name in [
+                "npm_config_script_shell",
+                "NPM_CONFIG_SCRIPT_SHELL",
+                "NPM_CONFIG_USERCONFIG",
+                "npm_config_userconfig",
+                "NPM_CONFIG_GLOBALCONFIG",
+                "npm_config_globalconfig",
+            ] {
+                std::env::remove_var(name);
+            }
+            std::env::set_var("NPM_TOKEN", "dummy-token");
+        }
+
+        assert!(!super::super::parse::mentions_in_key(
+            b"//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n",
+            &["script-shell"]
+        ));
+        assert!(super::super::parse::mentions_in_key(
+            b"${KEY_VAR}=/bin/sh\n",
+            &["script-shell"]
+        ));
+        assert_eq!(
+            NpmrcConfig::read_setting(&project, Some(home.path()), "script-shell"),
+            None
+        );
+
+        for line_end in ["\n", "\r\n", "\r"] {
+            write_npmrc(
+                &project,
+                &format!(
+                    "registry=https://registry.example.com/{line_end}script-shell=/bin/zsh{line_end}"
+                ),
+            );
+            assert_eq!(
+                NpmrcConfig::read_setting(&project, Some(home.path()), "script-shell").as_deref(),
+                Some("/bin/zsh"),
+                "{line_end:?}"
+            );
+        }
+
+        write_npmrc(&project, "script-shell=/bin/sh\n");
+        assert_eq!(
+            NpmrcConfig::read_setting(&project, Some(home.path()), "script-shell").as_deref(),
+            Some("/bin/sh")
         );
     }
 }

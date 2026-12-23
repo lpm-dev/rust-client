@@ -27,6 +27,8 @@
 //!     a project applying a patch gets a distinct link entry: without
 //!     it, v2's cross-project sharing of `<store>/v2/links/<key>/...`
 //!     dirs would let project A's patched bytes leak into project B.
+//! 14. The project's scope, for a package whose files belong to one
+//!     project. See [`GraphKey::project_digest`].
 //!
 //! Those inputs hash to the package's own digest. The key is then the
 //! hash of that digest and a closure digest: the source the package
@@ -296,6 +298,7 @@ pub struct GraphKey {
     /// Cached, pre-computed result of `<safe_name>@<version>+<short_hex>`.
     /// Computed once at construction; returned as `&str` by `dir_name()`.
     dir_name: String,
+    unshared: bool,
 }
 
 impl PartialEq for GraphKey {
@@ -398,6 +401,17 @@ impl GraphKey {
         hasher.update(b"\0linked\0");
         hasher.update(own);
         hasher.update(closure);
+        *hasher.finalize().as_bytes()
+    }
+
+    /// The digest of a package's own inputs when its files belong to one
+    /// project, which `scope` names. Every other package keeps the digest it
+    /// has without a scope.
+    pub fn project_digest(own: &[u8; 32], scope: &str) -> [u8; 32] {
+        let mut hasher = schema_hasher();
+        hasher.update(b"\0project\0");
+        hasher.update(own);
+        hasher.update(scope.as_bytes());
         *hasher.finalize().as_bytes()
     }
 
@@ -616,7 +630,22 @@ impl GraphKey {
             version,
             digest,
             dir_name,
+            unshared: false,
         }
+    }
+
+    /// Marks the key's entry as belonging to one project, whose tools may
+    /// change and add files in it.
+    pub fn into_unshared(mut self) -> Self {
+        self.unshared = true;
+        self
+    }
+
+    /// Whether the key's entry belongs to one project. A key read back from
+    /// disk doesn't say; [`crate::v2::link_meta::LinkMeta::unshared`] does.
+    #[inline]
+    pub fn is_unshared(&self) -> bool {
+        self.unshared
     }
 
     /// Canonical name component (matches the registry-canonical name).

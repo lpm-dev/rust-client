@@ -124,27 +124,56 @@ pub(crate) fn format_dotenv(vars: &[(&str, &str)]) -> String {
     output
 }
 
+/// The quotes a value needs in a `.env` file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DotenvQuotes {
+    None,
+    /// The value as it is. dotenv tools undo only the escape for a line break,
+    /// so a value with a backslash or a double quote in it reads back exactly
+    /// only between these.
+    Single,
+    /// The value with escapes.
+    Double,
+}
+
+impl DotenvQuotes {
+    pub fn of(value: &str) -> Self {
+        if !value.chars().any(|character| {
+            character.is_whitespace() || matches!(character, '"' | '\'' | '`' | '#')
+        }) {
+            Self::None
+        } else if value.contains(['\\', '"']) && !value.contains(['\'', '\n', '\r']) {
+            Self::Single
+        } else {
+            Self::Double
+        }
+    }
+}
+
 pub(crate) fn append_dotenv_entry(output: &mut String, key: &str, value: &str) {
     output.push_str(key);
     output.push('=');
-    let needs_quote = value
-        .chars()
-        .any(|character| character.is_whitespace() || matches!(character, '"' | '\'' | '#'));
-    if needs_quote {
-        output.push('"');
-        for character in value.chars() {
-            match character {
-                '\\' => output.push_str("\\\\"),
-                '"' => output.push_str("\\\""),
-                '\n' => output.push_str("\\n"),
-                '\r' => output.push_str("\\r"),
-                '\t' => output.push_str("\\t"),
-                other => output.push(other),
-            }
+    match DotenvQuotes::of(value) {
+        DotenvQuotes::None => output.push_str(value),
+        DotenvQuotes::Single => {
+            output.push('\'');
+            output.push_str(value);
+            output.push('\'');
         }
-        output.push('"');
-    } else {
-        output.push_str(value);
+        DotenvQuotes::Double => {
+            output.push('"');
+            for character in value.chars() {
+                match character {
+                    '\\' => output.push_str("\\\\"),
+                    '"' => output.push_str("\\\""),
+                    '\n' => output.push_str("\\n"),
+                    '\r' => output.push_str("\\r"),
+                    '\t' => output.push_str("\\t"),
+                    other => output.push(other),
+                }
+            }
+            output.push('"');
+        }
     }
 }
 
@@ -411,10 +440,21 @@ mod tests {
     }
 
     #[test]
-    fn dotenv_escapes_quotes() {
-        let vars = make_vars(&[("VAL", "say \"hello\"")]);
-        let output = format_env(&vars, PrintFormat::Dotenv, &HashSet::new());
-        assert!(output.contains(r#"VAL="say \"hello\"""#));
+    fn dotenv_writes_what_tools_cannot_unescape_between_single_quotes() {
+        for (value, line) in [
+            (r#"say "hello""#, r#"VAL='say "hello"'"#),
+            (r"p\ss#word", r"VAL='p\ss#word'"),
+            (r#"it's "fine""#, r#"VAL="it's \"fine\"""#),
+            ("a \\ b\nc", r#"VAL="a \\ b\nc""#),
+            ("two words", r#"VAL="two words""#),
+        ] {
+            let output = format_env(
+                &make_vars(&[("VAL", value)]),
+                PrintFormat::Dotenv,
+                &HashSet::new(),
+            );
+            assert_eq!(output.trim_end(), line, "{value}");
+        }
     }
 
     #[test]

@@ -749,6 +749,22 @@ fn change_limit_error(kind: &str, limit: usize) -> LpmError {
     ))
 }
 
+/// How large a `patch`, `minor` or `major` bump is, so the largest of the
+/// changes in a release sets its version. Exact versions and prerelease bumps
+/// have no such order.
+fn release_level(bump: &VersionBump) -> Option<u8> {
+    match bump {
+        VersionBump::Patch => Some(0),
+        VersionBump::Minor => Some(1),
+        VersionBump::Major => Some(2),
+        VersionBump::PrePatch
+        | VersionBump::PreMinor
+        | VersionBump::PreMajor
+        | VersionBump::Prerelease
+        | VersionBump::Exact(_) => None,
+    }
+}
+
 pub(super) fn parse_change_file(
     content: &str,
     path: &Path,
@@ -785,8 +801,12 @@ pub(super) fn parse_change_file(
         }
         let bump = bump_raw.parse::<VersionBump>()?;
         entries.push((line_idx, package.to_string()));
-        if let Some(existing) = bumps.get(package) {
-            if existing != &bump {
+        if let Some(existing) = bumps.get_mut(package) {
+            if existing == &bump {
+                continue;
+            }
+            let (Some(current), Some(requested)) = (release_level(existing), release_level(&bump))
+            else {
                 return Err(LpmError::Release(format!(
                     "{}:{} conflicts with another change entry for `{package}`: {} versus {}",
                     path.display(),
@@ -794,6 +814,9 @@ pub(super) fn parse_change_file(
                     existing.as_str(),
                     bump.as_str()
                 )));
+            };
+            if requested > current {
+                *existing = bump;
             }
         } else {
             bumps.insert(package.to_string(), bump);

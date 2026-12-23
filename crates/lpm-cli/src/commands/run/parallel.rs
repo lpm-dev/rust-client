@@ -17,9 +17,10 @@ use super::task::{
 use crate::install_ui;
 use lpm_common::LpmError;
 use lpm_runner::bin_path::ManagedRuntimeHint;
+use lpm_runner::execution::ExecutionSignals;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 pub(super) const MAX_CAPTURED_OUTPUT: usize = 10 * 1024 * 1024;
 
@@ -50,6 +51,79 @@ pub(super) fn truncate_output(output: String) -> String {
     }
 }
 
+/// When the tasks of a plan start.
+#[derive(Clone, Copy)]
+pub(super) enum TaskStart<'a> {
+    /// One at a time, in plan order.
+    OneByOne,
+    /// Each as soon as its own prerequisites finish. The tasks the user
+    /// asked for by name always start then, since any of them may never end.
+    /// Other prerequisites share one slot per processor.
+    WhenReady { requested: &'a [String] },
+}
+
+impl<'a> TaskStart<'a> {
+    /// The tasks that need no slot: the requested ones, and those a requested
+    /// group without a command of its own stands for.
+    fn without_a_slot(
+        self,
+        tasks: &'a HashMap<String, lpm_runner::lpm_json::TaskConfig>,
+        pkg_scripts: Option<&HashMap<String, String>>,
+    ) -> HashSet<&'a str> {
+        let mut found = HashSet::new();
+        let Self::WhenReady { requested } = self else {
+            return found;
+        };
+        let mut open: Vec<&str> = requested.iter().map(String::as_str).collect();
+        while let Some(task) = open.pop() {
+            if found.insert(task) && is_meta_task(task, tasks, pkg_scripts) {
+                open.extend(local_prerequisites(task, tasks));
+            }
+        }
+        found
+    }
+}
+
+fn local_prerequisites<'a>(
+    task: &str,
+    tasks: &'a HashMap<String, lpm_runner::lpm_json::TaskConfig>,
+) -> impl Iterator<Item = &'a str> {
+    tasks
+        .get(task)
+        .into_iter()
+        .flat_map(|config| &config.depends_on)
+        .map(String::as_str)
+        .filter(|dependency| !dependency.starts_with('^'))
+}
+
+pub(super) fn is_blocked_by_a_failure(
+    task: &str,
+    tasks: &HashMap<String, lpm_runner::lpm_json::TaskConfig>,
+    failed_tasks: &HashSet<String>,
+) -> bool {
+    failed_tasks.contains(task)
+        || local_prerequisites(task, tasks).any(|dependency| failed_tasks.contains(dependency))
+}
+
+struct RunningTask {
+    name: String,
+    color: String,
+    takes_a_slot: bool,
+    handle: std::thread::JoinHandle<TaskWorkerResult>,
+}
+
+/// Tells the scheduler that a worker ended, however it did.
+struct ReportsItsEnd {
+    worker: usize,
+    ended: mpsc::Sender<usize>,
+}
+
+impl Drop for ReportsItsEnd {
+    fn drop(&mut self) {
+        let _ = self.ended.send(self.worker);
+    }
+}
+
 /// ANSI color codes for task prefixes in streaming mode.
 const TASK_COLORS: &[&str] = &["36", "33", "35", "32", "34", "31"];
 
@@ -59,6 +133,7 @@ pub(super) fn run_tasks_parallel(
     workspace_contract: Option<&WorkspaceCacheContract>,
     workspace_dependency_identities: &WorkspaceDependencyIdentities,
     levels: &[Vec<String>],
+    start: TaskStart<'_>,
     extra_args: &[String],
     env_mode: Option<&str>,
     continue_on_error: bool,
@@ -72,6 +147,7 @@ pub(super) fn run_tasks_parallel(
     initially_failed_tasks: &HashSet<String>,
     session: Option<Arc<lpm_auth::SessionManager>>,
     prefix_scope: Option<&str>,
+    stop: Option<&ExecutionSignals>,
 ) -> Result<TaskRunReport, LpmError> {
     // Workspace members name their tasks `member:task` in prefixes and
     // results, since members running at once can share task names.
@@ -92,9 +168,8 @@ pub(super) fn run_tasks_parallel(
     let total_tasks: usize = levels.iter().map(|l| l.len()).sum();
     if levels.len() > 1 || levels.first().map_or(0, |l| l.len()) > 1 {
         install_ui::phase_line(crate::install_ui::terminal_line!(
-            "Running {} tasks {}",
-            install_ui::yellow(&total_tasks.to_string()),
-            install_ui::dim(&format!("({} parallel groups)", levels.len()))
+            "Running {} tasks",
+            install_ui::yellow(&total_tasks.to_string())
         ));
         install_ui::detail("");
     }
@@ -107,55 +182,138 @@ pub(super) fn run_tasks_parallel(
     let pkg_scripts_arc = pkg_scripts.cloned().map(Arc::new);
     let workspace_contract = workspace_contract.cloned();
 
-    let mut color_idx = 0usize;
+    let plan: Vec<&String> = levels.iter().flatten().collect();
+    let without_a_slot = start.without_a_slot(tasks, pkg_scripts);
+    let slots = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let mut pending = plan.clone();
+    let mut unfinished: HashSet<&str> = plan.iter().map(|task| task.as_str()).collect();
+    let mut running: HashMap<usize, RunningTask> = HashMap::new();
+    let mut started = 0usize;
+    let mut preparation_error = None;
+    let (ended_sender, ended) = mpsc::channel();
+    let mut next_ended = None;
 
-    for level in levels {
-        // Filter out tasks whose dependencies have failed
-        let runnable: Vec<&String> = level
-            .iter()
-            .filter(|task| {
-                if let Some(tc) = tasks.get(task.as_str()) {
-                    let deps_failed = failed_tasks.contains(*task)
-                        || tc
-                            .depends_on
-                            .iter()
-                            .filter(|d| !d.starts_with('^'))
-                            .any(|d| failed_tasks.contains(d));
-                    !deps_failed
-                } else {
-                    !failed_tasks.contains(task.as_str())
+    loop {
+        // Every task that has ended counts before another starts: one may have
+        // failed while the output of another was printed.
+        while let Some(worker) = next_ended.take().or_else(|| ended.try_recv().ok()) {
+            let Some(task) = running.remove(&worker) else {
+                continue;
+            };
+            unfinished.remove(task.name.as_str());
+            match task.handle.join() {
+                Ok(Ok((result, stdout, stderr, cache_identity))) => {
+                    if stream && !json_output && result.cached {
+                        for output in [&stdout, &stderr] {
+                            lpm_runner::shell::print_prefixed_output(
+                                output,
+                                &label(&result.name),
+                                &task.color,
+                            );
+                        }
+                    } else if !stream || json_output {
+                        // Cached tasks have no live process to render their output.
+                        if !stdout.is_empty() {
+                            print_task_stdout(&stdout, json_output);
+                        }
+                        if !stderr.is_empty() && result.success {
+                            print_captured_stderr(&stderr);
+                        }
+                    }
+                    // Streaming mode: output was already printed with prefixes
+
+                    if !result.success {
+                        failed_tasks.insert(result.name.clone());
+                    }
+                    if let Some(cache_identity) = cache_identity {
+                        cache_identities.insert(result.name.clone(), cache_identity);
+                    }
+                    print_result(&result);
+                    if !result.success && !stderr.is_empty() && (!stream || json_output) {
+                        install_ui::detail("");
+                        install_ui::detail_line(format_failed_task_output_header(&result.name));
+                        print_captured_stderr(&stderr);
+                        install_ui::detail_line(format_failed_task_output_footer());
+                    }
+                    all_results.push(result);
                 }
-            })
-            .collect();
-
-        // Mark non-runnable tasks as skipped AND add to failed_tasks
-        // so that transitive dependents are also skipped.
-        for task in level {
-            if !runnable.contains(&task) {
-                all_results.push(TaskResult {
-                    name: task.clone(),
-                    success: false,
-                    exit_code: None,
-                    phase: None,
-                    duration: std::time::Duration::ZERO,
-                    cached: false,
-                    skipped: true,
-                    failure_tail: None,
-                    rerun_command: None,
-                    rerun_argv: None,
-                });
-                print_result(all_results.last().unwrap());
-                failed_tasks.insert(task.clone());
+                Ok(Err(error)) => {
+                    // The others may never end, so this can't wait for them.
+                    if !running.is_empty() {
+                        install_ui::detail_line(format_run_failure_detail(&task.name, &error));
+                    }
+                    preparation_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    let name = task.name;
+                    install_ui::detail_line(format_run_failure_detail(&name, "thread panicked"));
+                    failed_tasks.insert(name.clone());
+                    let (rerun_command, rerun_argv) =
+                        if lpm_runner::script::is_hidden_script_name(&name) {
+                            (None, None)
+                        } else {
+                            let argv = build_rerun_argv(None, &name, env_mode, extra_args);
+                            let cmd = format_rerun_command(&argv);
+                            (Some(cmd), Some(argv))
+                        };
+                    all_results.push(TaskResult {
+                        name: name.clone(),
+                        success: false,
+                        exit_code: None,
+                        phase: None,
+                        cached: false,
+                        duration: std::time::Duration::ZERO,
+                        skipped: false,
+                        failure_tail: Some("thread panicked".to_string()),
+                        rerun_command,
+                        rerun_argv,
+                    });
+                }
             }
         }
 
-        if runnable.is_empty() {
-            continue;
+        // A skipped task counts as failed, so that its own dependents are
+        // skipped too.
+        while let Some(index) = pending
+            .iter()
+            .position(|task| is_blocked_by_a_failure(task, tasks, &failed_tasks))
+        {
+            let task = pending.remove(index);
+            unfinished.remove(task.as_str());
+            all_results.push(TaskResult {
+                name: task.clone(),
+                success: false,
+                exit_code: None,
+                phase: None,
+                duration: std::time::Duration::ZERO,
+                cached: false,
+                skipped: true,
+                failure_tail: None,
+                rerun_command: None,
+                rerun_argv: None,
+            });
+            print_result(all_results.last().unwrap());
+            failed_tasks.insert(task.clone());
         }
 
-        if runnable.len() == 1 && !stream {
-            // Single task in this level — run directly (no thread overhead)
-            let task_name = runnable[0];
+        let may_start = preparation_error.is_none()
+            && (continue_on_error || failed_tasks.is_empty())
+            && !stop.is_some_and(ExecutionSignals::is_stopped);
+        let ready: Vec<&String> = pending
+            .iter()
+            .copied()
+            .filter(|task| {
+                may_start
+                    && !local_prerequisites(task, tasks)
+                        .any(|dependency| unfinished.contains(dependency))
+            })
+            .collect();
+
+        if running.is_empty() && ready.len() == 1 && !stream {
+            // Nothing else can run until this task ends, so it gets the terminal.
+            let task_name = ready[0];
+            pending.retain(|task| *task != task_name);
+            unfinished.remove(task_name.as_str());
             let start = std::time::Instant::now();
             let dependency_identities = if no_cache {
                 None
@@ -462,406 +620,323 @@ pub(super) fn run_tasks_parallel(
                     }
                 }
             }
-        } else {
-            // Multi-task level: spawn threads with correct output mode
-            let max_threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+            continue;
+        }
 
-            for chunk in runnable.chunks(max_threads) {
-                if !continue_on_error && !failed_tasks.is_empty() {
-                    break;
+        for task_name in ready {
+            let takes_a_slot = !without_a_slot.contains(task_name.as_str());
+            let has_to_wait = match start {
+                TaskStart::OneByOne => !running.is_empty(),
+                TaskStart::WhenReady { .. } => {
+                    takes_a_slot
+                        && running.values().filter(|task| task.takes_a_slot).count() >= slots
                 }
-                let chunk_names: Vec<String> = chunk.iter().map(|t| (*t).clone()).collect();
-                // Assign color per task for streaming mode
-                let chunk_colors: Vec<String> = chunk
-                    .iter()
-                    .map(|_| {
-                        let c = TASK_COLORS[color_idx % TASK_COLORS.len()].to_string();
-                        color_idx += 1;
-                        c
-                    })
-                    .collect();
+            };
+            if has_to_wait {
+                continue;
+            }
+            pending.retain(|task| *task != task_name);
+            let worker = started;
+            started += 1;
+            let color = TASK_COLORS[worker % TASK_COLORS.len()].to_string();
+            let dir = project_dir.to_path_buf();
+            let name = task_name.clone();
+            let args = extra_args.to_vec();
+            let mode = env_mode.map(|s| s.to_string());
+            // Arc::clone avoids copying the task maps and runtime hint per worker.
+            let hint_clone = Arc::clone(&hint_arc);
+            let tasks_clone = Arc::clone(&tasks_arc);
+            let config_clone = config_arc.clone();
+            let pkg_scripts_clone = pkg_scripts_arc.clone();
+            let workspace_contract = workspace_contract.clone();
+            let session = session.clone();
+            let is_stream = stream && !json_output;
+            let worker_color = color.clone();
+            let prefix = label(task_name);
+            let dependency_identities = if no_cache {
+                None
+            } else {
+                resolve_task_dependency_identities(
+                    task_name,
+                    tasks,
+                    workspace_dependency_identities,
+                    &cache_identities,
+                )
+            };
 
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(ci, &task_name)| {
-                        let dir = project_dir.to_path_buf();
-                        let name = task_name.clone();
-                        let args = extra_args.to_vec();
-                        let mode = env_mode.map(|s| s.to_string());
-                        // Arc::clone avoids copying the task maps and runtime hint per worker.
-                        let hint_clone = Arc::clone(&hint_arc);
-                        let tasks_clone = Arc::clone(&tasks_arc);
-                        let config_clone = config_arc.clone();
-                        let pkg_scripts_clone = pkg_scripts_arc.clone();
-                        let workspace_contract = workspace_contract.clone();
-                        let session = session.clone();
-                        let is_stream = stream && !json_output;
-                        let color = chunk_colors[ci].clone();
-                        let prefix = label(task_name);
-                        let dependency_identities = if no_cache {
-                            None
-                        } else {
-                            resolve_task_dependency_identities(
-                                task_name,
-                                tasks,
-                                workspace_dependency_identities,
-                                &cache_identities,
-                            )
-                        };
+            let worker_env_access = env_access.clone();
+            let reports_its_end = ReportsItsEnd {
+                worker,
+                ended: ended_sender.clone(),
+            };
+            let handle = std::thread::spawn(move || -> TaskWorkerResult {
+                let _reports_its_end = reports_its_end;
+                let _worker_env_access_binding = worker_env_access.bind();
+                worker_env_access.check()?;
+                let start = std::time::Instant::now();
 
-                        let worker_env_access = env_access.clone();
-                        std::thread::spawn(move || -> TaskWorkerResult {
-                            let _worker_env_access_binding = worker_env_access.bind();
-                            worker_env_access.check()?;
-                            let start = std::time::Instant::now();
+                // Meta-task — skip execution
+                if is_meta_task(&name, &tasks_clone, pkg_scripts_clone.as_deref()) {
+                    let cache_identity = dependency_identities
+                        .as_deref()
+                        .map(CompletedTaskCacheIdentity::meta);
+                    return Ok((
+                        TaskResult {
+                            name,
+                            success: true,
+                            exit_code: None,
+                            phase: None,
+                            duration: start.elapsed(),
+                            cached: false,
+                            skipped: false,
+                            failure_tail: None,
+                            rerun_command: None,
+                            rerun_argv: None,
+                        },
+                        String::new(),
+                        String::new(),
+                        cache_identity,
+                    ));
+                }
 
-                            // Meta-task — skip execution
-                            if is_meta_task(&name, &tasks_clone, pkg_scripts_clone.as_deref()) {
-                                let cache_identity = dependency_identities
-                                    .as_deref()
-                                    .map(CompletedTaskCacheIdentity::meta);
-                                return Ok((
-                                    TaskResult {
-                                        name,
-                                        success: true,
-                                        exit_code: None,
-                                        phase: None,
-                                        duration: start.elapsed(),
-                                        cached: false,
-                                        skipped: false,
-                                        failure_tail: None,
-                                        rerun_command: None,
-                                        rerun_argv: None,
+                // The task's process runs with the values its cache key is computed
+                // from, whatever another task's cache publication rereads meanwhile.
+                let _pinned_vault_reads = lpm_runner::env_access::pin_vault_reads();
+                let cache_context = match dependency_identities.as_deref() {
+                    Some(dependency_identities) => prepare_cache_context_with_config(
+                        &dir,
+                        workspace_contract.as_ref(),
+                        dependency_identities,
+                        &name,
+                        mode.as_deref(),
+                        &args,
+                        &hint_clone,
+                        config_clone.as_deref(),
+                        session,
+                    )?,
+                    None => None,
+                };
+                let _cache_mask_guard = cache_context.as_ref().map(CacheContext::activate_masking);
+                let cache_hit = cache_context
+                    .as_ref()
+                    .map(|context| try_cache_hit_with_context(&dir, context))
+                    .transpose()?
+                    .flatten();
+                if let Some(hit) = cache_hit {
+                    let context = cache_context.as_ref().ok_or_else(|| {
+                        LpmError::Task(format!("cache context missing for task '{name}'"))
+                    })?;
+                    let cache_identity = complete_task_cache_identity(
+                        &dir,
+                        &name,
+                        context,
+                        &hit.meta.folders_without_env_project,
+                    );
+                    return Ok((
+                        TaskResult {
+                            name,
+                            success: true,
+                            exit_code: None,
+                            phase: None,
+                            duration: start.elapsed(),
+                            cached: true,
+                            skipped: false,
+                            failure_tail: None,
+                            rerun_command: None,
+                            rerun_argv: None,
+                        },
+                        hit.stdout,
+                        hit.stderr,
+                        cache_identity,
+                    ));
+                }
+
+                let task_marker = cache_context.is_some().then(watch_task).transpose()?;
+                // Resolve command from lpm.json or package.json
+                let command_override = tasks_clone.get(&name).and_then(|tc| tc.command.clone());
+
+                let result = if is_stream {
+                    // Streaming: prefixed live output, no double-print
+                    if let Some(cmd) = &command_override {
+                        lpm_runner::script::run_task_command_prefixed_with_config(
+                            &dir,
+                            &name,
+                            cmd,
+                            &args,
+                            mode.as_deref(),
+                            &prefix,
+                            &worker_color,
+                            &hint_clone,
+                            config_clone.as_deref(),
+                        )
+                    } else {
+                        lpm_runner::script::run_script_prefixed_with_config(
+                            &dir,
+                            &name,
+                            &args,
+                            mode.as_deref(),
+                            &prefix,
+                            &worker_color,
+                            &hint_clone,
+                            config_clone.as_deref(),
+                        )
+                    }
+                } else {
+                    // Buffered: capture silently, print after completion
+                    if let Some(cmd) = &command_override {
+                        lpm_runner::script::run_task_command_buffered_with_config(
+                            &dir,
+                            &name,
+                            cmd,
+                            &args,
+                            mode.as_deref(),
+                            &hint_clone,
+                            config_clone.as_deref(),
+                        )
+                    } else {
+                        lpm_runner::script::run_script_buffered_with_config(
+                            &dir,
+                            &name,
+                            &args,
+                            mode.as_deref(),
+                            &hint_clone,
+                            config_clone.as_deref(),
+                        )
+                    }
+                };
+
+                match result {
+                    Ok(output) => {
+                        let cache_identity =
+                            if let (Some(context), Some(task)) = (&cache_context, &task_marker) {
+                                let duration_ms = start.elapsed().as_millis() as u64;
+                                try_cache_store_with_context(
+                                    CacheStoreRequest {
+                                        task,
+                                        project_dir: &dir,
+                                        workspace_contract: workspace_contract.as_ref(),
+                                        script_name: &name,
+                                        env_mode: mode.as_deref(),
+                                        extra_args: &args,
+                                        bin_hint: &hint_clone,
+                                        duration_ms,
+                                        stdout: &output.stdout,
+                                        stderr: &output.stderr,
                                     },
-                                    String::new(),
-                                    String::new(),
-                                    cache_identity,
-                                ));
-                            }
-
-                            // The task's process runs with the values its cache key is computed
-                            // from, whatever another task's cache publication rereads meanwhile.
-                            let _pinned_vault_reads = lpm_runner::env_access::pin_vault_reads();
-                            let cache_context = match dependency_identities.as_deref() {
-                                Some(dependency_identities) => prepare_cache_context_with_config(
-                                    &dir,
-                                    workspace_contract.as_ref(),
-                                    dependency_identities,
-                                    &name,
-                                    mode.as_deref(),
-                                    &args,
-                                    &hint_clone,
-                                    config_clone.as_deref(),
-                                    session,
-                                )?,
-                                None => None,
-                            };
-                            let _cache_mask_guard =
-                                cache_context.as_ref().map(CacheContext::activate_masking);
-                            let cache_hit = cache_context
-                                .as_ref()
-                                .map(|context| try_cache_hit_with_context(&dir, context))
-                                .transpose()?
-                                .flatten();
-                            if let Some(hit) = cache_hit {
-                                let context = cache_context.as_ref().ok_or_else(|| {
-                                    LpmError::Task(format!(
-                                        "cache context missing for task '{name}'"
-                                    ))
-                                })?;
-                                let cache_identity = complete_task_cache_identity(
-                                    &dir,
-                                    &name,
                                     context,
-                                    &hit.meta.folders_without_env_project,
-                                );
-                                return Ok((
-                                    TaskResult {
-                                        name,
-                                        success: true,
-                                        exit_code: None,
-                                        phase: None,
-                                        duration: start.elapsed(),
-                                        cached: true,
-                                        skipped: false,
-                                        failure_tail: None,
-                                        rerun_command: None,
-                                        rerun_argv: None,
-                                    },
-                                    hit.stdout,
-                                    hit.stderr,
-                                    cache_identity,
-                                ));
-                            }
-
-                            let task_marker =
-                                cache_context.is_some().then(watch_task).transpose()?;
-                            // Resolve command from lpm.json or package.json
-                            let command_override =
-                                tasks_clone.get(&name).and_then(|tc| tc.command.clone());
-
-                            let result = if is_stream {
-                                // Streaming: prefixed live output, no double-print
-                                if let Some(cmd) = &command_override {
-                                    lpm_runner::script::run_task_command_prefixed_with_config(
-                                        &dir,
-                                        &name,
-                                        cmd,
-                                        &args,
-                                        mode.as_deref(),
-                                        &prefix,
-                                        &color,
-                                        &hint_clone,
-                                        config_clone.as_deref(),
-                                    )
-                                } else {
-                                    lpm_runner::script::run_script_prefixed_with_config(
-                                        &dir,
-                                        &name,
-                                        &args,
-                                        mode.as_deref(),
-                                        &prefix,
-                                        &color,
-                                        &hint_clone,
-                                        config_clone.as_deref(),
-                                    )
-                                }
+                                )
                             } else {
-                                // Buffered: capture silently, print after completion
-                                if let Some(cmd) = &command_override {
-                                    lpm_runner::script::run_task_command_buffered_with_config(
-                                        &dir,
-                                        &name,
-                                        cmd,
-                                        &args,
-                                        mode.as_deref(),
-                                        &hint_clone,
-                                        config_clone.as_deref(),
-                                    )
-                                } else {
-                                    lpm_runner::script::run_script_buffered_with_config(
-                                        &dir,
-                                        &name,
-                                        &args,
-                                        mode.as_deref(),
-                                        &hint_clone,
-                                        config_clone.as_deref(),
-                                    )
-                                }
+                                None
                             };
-
-                            match result {
-                                Ok(output) => {
-                                    let cache_identity = if let (Some(context), Some(task)) =
-                                        (&cache_context, &task_marker)
-                                    {
-                                        let duration_ms = start.elapsed().as_millis() as u64;
-                                        try_cache_store_with_context(
-                                            CacheStoreRequest {
-                                                task,
-                                                project_dir: &dir,
-                                                workspace_contract: workspace_contract.as_ref(),
-                                                script_name: &name,
-                                                env_mode: mode.as_deref(),
-                                                extra_args: &args,
-                                                bin_hint: &hint_clone,
-                                                duration_ms,
-                                                stdout: &output.stdout,
-                                                stderr: &output.stderr,
-                                            },
-                                            context,
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                    worker_env_access.check()?;
-                                    Ok((
-                                        TaskResult {
-                                            name,
-                                            success: true,
-                                            exit_code: None,
-                                            phase: None,
-                                            duration: start.elapsed(),
-                                            cached: false,
-                                            skipped: false,
-                                            failure_tail: None,
-                                            rerun_command: None,
-                                            rerun_argv: None,
-                                        },
-                                        truncate_output(output.stdout),
-                                        truncate_output(output.stderr),
-                                        cache_identity,
-                                    ))
-                                }
-                                Err(error) => {
-                                    let (exit_code, phase) = task_failure(&error);
-                                    let (stdout, stderr) = match error {
-                                        LpmError::ScriptWithOutput { stdout, stderr, .. }
-                                        | LpmError::ScriptPhase { stdout, stderr, .. } => {
-                                            (stdout, stderr)
-                                        }
-                                        error => {
-                                            let diagnostic = error.to_string();
-                                            if is_stream {
-                                                print_captured_stderr(&diagnostic);
-                                                (String::new(), String::new())
-                                            } else {
-                                                (String::new(), diagnostic)
-                                            }
-                                        }
-                                    };
-                                    let failure_tail = compact_failure_tail(&stdout, &stderr);
-                                    let (rerun_command, rerun_argv) =
-                                        if lpm_runner::script::is_hidden_script_name(&name) {
-                                            (None, None)
-                                        } else {
-                                            let argv = build_rerun_argv(
-                                                None,
-                                                &name,
-                                                mode.as_deref(),
-                                                &args,
-                                            );
-                                            let cmd = format_rerun_command(&argv);
-                                            (Some(cmd), Some(argv))
-                                        };
-                                    Ok((
-                                        TaskResult {
-                                            name,
-                                            success: false,
-                                            exit_code,
-                                            phase,
-                                            duration: start.elapsed(),
-                                            cached: false,
-                                            skipped: false,
-                                            failure_tail,
-                                            rerun_command,
-                                            rerun_argv,
-                                        },
-                                        truncate_output(stdout),
-                                        truncate_output(stderr),
-                                        None,
-                                    ))
-                                }
-                            }
-                        })
-                    })
-                    .collect();
-
-                // Collect results — failed tasks dump stderr after summary
-                let mut failed_outputs: Vec<(String, String)> = Vec::new();
-                let mut preparation_error = None;
-
-                for (i, handle) in handles.into_iter().enumerate() {
-                    match handle.join() {
-                        Ok(Ok((result, stdout, stderr, cache_identity))) => {
-                            if stream && !json_output && result.cached {
-                                for output in [&stdout, &stderr] {
-                                    lpm_runner::shell::print_prefixed_output(
-                                        output,
-                                        &label(&result.name),
-                                        &chunk_colors[i],
-                                    );
-                                }
-                            } else if !stream || json_output {
-                                // Cached tasks have no live process to render their output.
-                                if !stdout.is_empty() {
-                                    print_task_stdout(&stdout, json_output);
-                                }
-                                if !stderr.is_empty() && result.success {
-                                    print_captured_stderr(&stderr);
-                                }
-                            }
-                            // Streaming mode: output was already printed with prefixes
-
-                            if !result.success {
-                                if !stderr.is_empty() && (!stream || json_output) {
-                                    failed_outputs.push((result.name.clone(), stderr));
-                                }
-                                failed_tasks.insert(result.name.clone());
-                            }
-                            if let Some(cache_identity) = cache_identity {
-                                cache_identities.insert(result.name.clone(), cache_identity);
-                            }
-                            print_result(&result);
-                            all_results.push(result);
-                        }
-                        Ok(Err(error)) => {
-                            preparation_error.get_or_insert(error);
-                        }
-                        Err(_) => {
-                            let name = chunk_names[i].clone();
-                            install_ui::detail_line(format_run_failure_detail(
-                                &name,
-                                "thread panicked",
-                            ));
-                            failed_tasks.insert(name.clone());
-                            let (rerun_command, rerun_argv) =
-                                if lpm_runner::script::is_hidden_script_name(&name) {
-                                    (None, None)
-                                } else {
-                                    let argv = build_rerun_argv(None, &name, env_mode, extra_args);
-                                    let cmd = format_rerun_command(&argv);
-                                    (Some(cmd), Some(argv))
-                                };
-                            all_results.push(TaskResult {
-                                name: name.clone(),
-                                success: false,
+                        worker_env_access.check()?;
+                        Ok((
+                            TaskResult {
+                                name,
+                                success: true,
                                 exit_code: None,
                                 phase: None,
+                                duration: start.elapsed(),
                                 cached: false,
-                                duration: std::time::Duration::ZERO,
                                 skipped: false,
-                                failure_tail: Some("thread panicked".to_string()),
+                                failure_tail: None,
+                                rerun_command: None,
+                                rerun_argv: None,
+                            },
+                            truncate_output(output.stdout),
+                            truncate_output(output.stderr),
+                            cache_identity,
+                        ))
+                    }
+                    Err(error) => {
+                        let (exit_code, phase) = task_failure(&error);
+                        let (stdout, stderr) = match error {
+                            LpmError::ScriptWithOutput { stdout, stderr, .. }
+                            | LpmError::ScriptPhase { stdout, stderr, .. } => (stdout, stderr),
+                            error => {
+                                let diagnostic = error.to_string();
+                                if is_stream {
+                                    print_captured_stderr(&diagnostic);
+                                    (String::new(), String::new())
+                                } else {
+                                    (String::new(), diagnostic)
+                                }
+                            }
+                        };
+                        let failure_tail = compact_failure_tail(&stdout, &stderr);
+                        let (rerun_command, rerun_argv) =
+                            if lpm_runner::script::is_hidden_script_name(&name) {
+                                (None, None)
+                            } else {
+                                let argv = build_rerun_argv(None, &name, mode.as_deref(), &args);
+                                let cmd = format_rerun_command(&argv);
+                                (Some(cmd), Some(argv))
+                            };
+                        Ok((
+                            TaskResult {
+                                name,
+                                success: false,
+                                exit_code,
+                                phase,
+                                duration: start.elapsed(),
+                                cached: false,
+                                skipped: false,
+                                failure_tail,
                                 rerun_command,
                                 rerun_argv,
-                            });
-                        }
+                            },
+                            truncate_output(stdout),
+                            truncate_output(stderr),
+                            None,
+                        ))
                     }
                 }
-
-                // Dump failed task output after the level completes
-                for (name, stderr) in &failed_outputs {
-                    install_ui::detail("");
-                    install_ui::detail_line(format_failed_task_output_header(name));
-                    print_captured_stderr(stderr);
-                    install_ui::detail_line(format_failed_task_output_footer());
-                }
-                if let Some(error) = preparation_error {
-                    return Err(error);
-                }
-            }
+            });
+            running.insert(
+                worker,
+                RunningTask {
+                    name: task_name.clone(),
+                    color,
+                    takes_a_slot,
+                    handle,
+                },
+            );
         }
 
-        if !continue_on_error && !failed_tasks.is_empty() {
+        if running.is_empty() {
             break;
         }
+        next_ended =
+            Some(ended.recv().map_err(|_| {
+                LpmError::Internal("the task scheduler lost its running tasks".into())
+            })?);
+    }
+
+    if let Some(error) = preparation_error {
+        return Err(error);
     }
 
     // If we broke out early, mark remaining tasks as skipped
-    if !continue_on_error && !failed_tasks.is_empty() {
-        let already_processed: HashSet<String> =
-            all_results.iter().map(|r| r.name.clone()).collect();
-        for level in levels {
-            for task in level {
-                if !already_processed.contains(task) {
-                    all_results.push(TaskResult {
-                        name: task.clone(),
-                        success: false,
-                        exit_code: None,
-                        phase: None,
-                        duration: std::time::Duration::ZERO,
-                        cached: false,
-                        skipped: true,
-                        failure_tail: None,
-                        rerun_command: None,
-                        rerun_argv: None,
-                    });
-                    print_result(all_results.last().unwrap());
-                }
-            }
+    if (!continue_on_error && !failed_tasks.is_empty())
+        || stop.is_some_and(ExecutionSignals::is_stopped)
+    {
+        for task in pending {
+            all_results.push(TaskResult {
+                name: task.clone(),
+                success: false,
+                exit_code: None,
+                phase: None,
+                duration: std::time::Duration::ZERO,
+                cached: false,
+                skipped: true,
+                failure_tail: None,
+                rerun_command: None,
+                rerun_argv: None,
+            });
+            print_result(all_results.last().unwrap());
         }
     }
+    // Tasks finish in any order; reports keep the plan's.
+    all_results.sort_by_key(|result| plan.iter().position(|task| **task == result.name));
 
     env_access.check()?;
     print_results_summary(&all_results, total_start.elapsed());

@@ -72,10 +72,11 @@ pub use local_source::local_source_fingerprint;
 pub use platform::PlatformTuple;
 pub use store::{
     COMPAT_ISLAND_COMPLETE_FILENAME, CompatIslandKeyEntry, DepLink, ENV_TRUST_RESTORED_STORE,
-    ENV_V2_OBJECT_INTEGRITY, ExtractedObject, FreshObjectIntegrity, LinkEntry, LinkEntryRequest,
-    LinkEntryTimings, LinkedDirectoryEntryRequest, LocalSourcePopulation, ObjectIntegrityPolicy,
-    ReusableObject, ReusableObjectCheckTimings, ReusableObjectValidationBatch, Store, StoreV2Paths,
-    VerifiedObjectIntegrity, clone_guards_distrusted, compat_island_key, distrust_clone_guards,
+    ENV_V2_OBJECT_INTEGRITY, ExtractedObject, FreshObjectIntegrity, LinkEntry, LinkEntryFiles,
+    LinkEntryRequest, LinkEntryTimings, LinkedDirectoryEntryRequest, LocalSourcePopulation,
+    ObjectIntegrityPolicy, ReusableObject, ReusableObjectCheckTimings,
+    ReusableObjectValidationBatch, Store, StoreV2Paths, VerifiedObjectIntegrity,
+    clone_guards_distrusted, compat_island_key, distrust_clone_guards,
     trust_restored_store_enabled, trust_restored_store_from_env,
 };
 #[cfg(any(debug_assertions, test))]
