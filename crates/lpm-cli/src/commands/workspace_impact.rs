@@ -2292,6 +2292,11 @@ mod tests {
             "export const Widget = 1;\n",
         )
         .unwrap();
+        std::fs::write(
+            root.join("packages/artifacts/src/other.ts"),
+            "export const Other = 1;\n",
+        )
+        .unwrap();
         std::os::unix::fs::symlink("../artifacts/src/ui", root.join("packages/ui/lib")).unwrap();
         std::fs::write(
             root.join("packages/app/tsconfig.json"),
@@ -2312,6 +2317,16 @@ mod tests {
                 .any(|m| m.name == "@acme/app"),
             "symlinked lib pointing to scanned third-member file must attribute @acme/app: {:#?}",
             report_scanned_third.affected_members
+        );
+        let report_canonical_third =
+            compute_workspace_impact(&ws, root, "packages/artifacts/src/other.ts").unwrap();
+        assert!(
+            report_canonical_third
+                .affected_members
+                .iter()
+                .any(|m| m.name == "@acme/app" && m.reason == "ast_dependent"),
+            "canonical third-member target must also attribute @acme/app as ast_dependent: {:#?}",
+            report_canonical_third.affected_members
         );
 
         // Nested child member `@acme/nested-ui` attributes parent `@acme/app`.

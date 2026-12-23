@@ -1035,18 +1035,17 @@ fn resolve_tsconfig_alias_with_index(
         && !clean.is_empty()
         && !clean.starts_with('.')
         && !clean.starts_with('/')
-        && clean
-            .len()
-            .saturating_add(rel_base_url.len())
-            .saturating_add(1)
-            <= MAX_EXPANDED_SPECIFIER_BYTES
+        && clean.len() <= MAX_EXPANDED_SPECIFIER_BYTES
     {
-        return vec![(
-            cfg_base_dir.clone(),
-            base_url_kind,
-            join_base_url(Some(rel_base_url.as_str()), clean),
-            EdgeResolutionVia::TsconfigBaseUrl,
-        )];
+        let joined = join_base_url(Some(rel_base_url.as_str()), clean);
+        if joined.len() <= MAX_EXPANDED_SPECIFIER_BYTES {
+            return vec![(
+                cfg_base_dir.clone(),
+                base_url_kind,
+                joined,
+                EdgeResolutionVia::TsconfigBaseUrl,
+            )];
+        }
     }
     Vec::new()
 }
@@ -1129,18 +1128,17 @@ fn resolve_tsconfig_alias_inner(
         && !clean.is_empty()
         && !clean.starts_with('.')
         && !clean.starts_with('/')
-        && clean
-            .len()
-            .saturating_add(rel_base_url.len())
-            .saturating_add(1)
-            <= MAX_EXPANDED_SPECIFIER_BYTES
+        && clean.len() <= MAX_EXPANDED_SPECIFIER_BYTES
     {
-        return vec![(
-            cfg_base_dir.clone(),
-            base_url_kind,
-            join_base_url(Some(rel_base_url.as_str()), clean),
-            EdgeResolutionVia::TsconfigBaseUrl,
-        )];
+        let joined = join_base_url(Some(rel_base_url.as_str()), clean);
+        if joined.len() <= MAX_EXPANDED_SPECIFIER_BYTES {
+            return vec![(
+                cfg_base_dir.clone(),
+                base_url_kind,
+                joined,
+                EdgeResolutionVia::TsconfigBaseUrl,
+            )];
+        }
     }
 
     Vec::new()
@@ -4043,10 +4041,25 @@ fn collect_subpath_targets(
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+enum ExactRegularFilesCache {
+    Counting(usize),
+    Loaded(HashSet<OsString>),
+    Bypass,
+}
+
 #[derive(Default)]
 struct TsconfigAnchorWalkState {
     anchor_rewrites: Vec<(String, Option<String>)>,
     prefix_canon: HashMap<String, Option<PathBuf>>,
+    /// Positive-only exact-filename cache of regular files (`FileType::is_file`)
+    /// populated lazily on macOS/Windows once a directory crosses the leaf-probe
+    /// threshold. A hit proves an exact-case regular file with zero syscalls;
+    /// a miss always falls through to `symlink_metadata()` so Unicode case
+    /// folding, NFD/NFC, Windows 8.3 names, symlinks, and directories are
+    /// resolved natively by the OS.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    exact_regular_files: HashMap<PathBuf, ExactRegularFilesCache>,
 }
 
 type TsconfigResolution = (
@@ -4272,9 +4285,13 @@ fn strip_ws_root_preserving_raw_tail(
                 _ => None,
             })
             .collect();
+        let mut comps = target.components();
+        if !matches!(comps.next(), Some(Component::RootDir)) {
+            return None;
+        }
         let mut matched = 0usize;
         let mut tail = Vec::new();
-        for comp in target.components() {
+        for comp in comps {
             if matched < root_segs.len() {
                 match comp {
                     Component::RootDir | Component::CurDir => {}
@@ -4326,6 +4343,9 @@ fn strip_ws_root_preserving_raw_tail(
     let target_is_unc = is_unc_or_device_path(&target_norm);
     let ws_is_unc = is_unc_or_device_path(&ws_norm);
     if target_is_unc != ws_is_unc {
+        return None;
+    }
+    if !target_is_unc && target_norm.starts_with(['/', '\\']) {
         return None;
     }
     let ws_segs: Vec<&str> = ws_norm
@@ -4408,13 +4428,14 @@ fn is_dangling_in_workspace_symlink(step_path: &Path, ws_root: &Path) -> bool {
                 if hops == 0 {
                     return false;
                 }
-                let mut remaining_depth = stack.len();
+                let missing_depth = stack.len();
+                let mut remaining_depth = missing_depth;
                 for rem in &pending {
                     if rem == "." || rem.is_empty() {
                         continue;
                     }
                     if rem == ".." {
-                        if remaining_depth == 0 {
+                        if remaining_depth <= missing_depth {
                             return false;
                         }
                         remaining_depth -= 1;
@@ -4582,6 +4603,16 @@ fn record_ancestor_rewrites_top_down_inner(
             }
         }
 
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if leaf_is_file_stem
+            && idx == last_idx
+            && let Some(ExactRegularFilesCache::Loaded(files)) =
+                state.exact_regular_files.get(&cur_canon)
+            && files.contains(seg)
+        {
+            break;
+        }
+
         let step_path = cur_canon.join(seg);
         let Ok(meta) = step_path.symlink_metadata() else {
             // Skip caching missing file-stem leaves (e.g. extensionless
@@ -4632,6 +4663,59 @@ fn record_ancestor_rewrites_top_down_inner(
                 break;
             }
         } else {
+            let is_leaf_regular_file = leaf_is_file_stem && idx == last_idx && !meta.is_dir();
+
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if is_leaf_regular_file {
+                const EXACT_LEAF_CACHE_THRESHOLD: usize = 32;
+                const MAX_EXACT_LEAF_CACHE_ENTRIES: usize = 8_192;
+                let entry = state
+                    .exact_regular_files
+                    .entry(cur_canon.clone())
+                    .or_insert(ExactRegularFilesCache::Counting(0));
+                if let ExactRegularFilesCache::Counting(count) = entry {
+                    *count += 1;
+                    if *count >= EXACT_LEAF_CACHE_THRESHOLD {
+                        *entry = match std::fs::read_dir(&cur_canon) {
+                            Ok(rd) => {
+                                let mut set = HashSet::new();
+                                let mut ok = true;
+                                let mut total = 0usize;
+                                for item in rd {
+                                    total += 1;
+                                    if total > MAX_EXACT_LEAF_CACHE_ENTRIES {
+                                        ok = false;
+                                        break;
+                                    }
+                                    let Ok(de) = item else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    let Ok(ft) = de.file_type() else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    if ft.is_file() {
+                                        set.insert(de.file_name());
+                                    }
+                                }
+                                if ok {
+                                    ExactRegularFilesCache::Loaded(set)
+                                } else {
+                                    ExactRegularFilesCache::Bypass
+                                }
+                            }
+                            Err(_) => ExactRegularFilesCache::Bypass,
+                        };
+                    }
+                }
+                if let ExactRegularFilesCache::Loaded(files) = entry
+                    && files.contains(seg)
+                {
+                    break;
+                }
+            }
+
             // Non-symlink child directly inside confined canonical `cur_canon`:
             // on case-sensitive Unix, `step_path` is already canonical (0 extra
             // syscalls); on macOS/Windows, resolve real on-disk casing with one
@@ -4660,9 +4744,11 @@ fn record_ancestor_rewrites_top_down_inner(
                     .anchor_rewrites
                     .push((lex_prefix.clone(), Some(stored)));
             }
-            state
-                .prefix_canon
-                .insert(lex_prefix.clone(), Some(next_canon.clone()));
+            if !is_leaf_regular_file {
+                state
+                    .prefix_canon
+                    .insert(lex_prefix.clone(), Some(next_canon.clone()));
+            }
             cur_canon = next_canon;
             prev_canon_posix = canon_posix;
         }
@@ -7598,22 +7684,49 @@ import { d } from "./%2e%2e/%2e%2e/%2e%2e/packages/secret/src/x";
         );
         #[cfg(target_os = "macos")]
         {
-            assert!(
-                resolve("@uni").contains(&WorkspaceEdgeTarget::WorkspacePath {
-                    workspace_rel_path: "packages/ui/src/button.ts".to_string(),
-                    via: EdgeResolutionVia::TsconfigPath,
-                }),
-                "Unicode case-folded leaf symlink must map on macOS: {:?}",
-                resolve("@uni")
-            );
-            assert!(
-                resolve("@nfc")
-                    .iter()
-                    .any(|t| matches!(t, WorkspaceEdgeTarget::EscapesWorkspace { .. })),
-                "NFD/NFC-equivalent outward leaf symlink must emit EscapesWorkspace on macOS: {:?}",
-                resolve("@nfc")
-            );
+            if root
+                .join("packages/ui/\u{00e9}cran.ts")
+                .symlink_metadata()
+                .is_ok()
+            {
+                assert!(
+                    resolve("@uni").contains(&WorkspaceEdgeTarget::WorkspacePath {
+                        workspace_rel_path: "packages/ui/src/button.ts".to_string(),
+                        via: EdgeResolutionVia::TsconfigPath,
+                    }),
+                    "Unicode case-folded leaf symlink must map on case-insensitive macOS: {:?}",
+                    resolve("@uni")
+                );
+            }
+            if root
+                .join("packages/ui/caf\u{00e9}.ts")
+                .symlink_metadata()
+                .is_ok()
+            {
+                assert!(
+                    resolve("@nfc")
+                        .iter()
+                        .any(|t| matches!(t, WorkspaceEdgeTarget::EscapesWorkspace { .. })),
+                    "NFD/NFC-equivalent outward leaf symlink must emit EscapesWorkspace on macOS: {:?}",
+                    resolve("@nfc")
+                );
+            }
         }
+        // Dangling symlink stepping back above a missing component into an existing
+        // outward symlink must fail closed, and root `/` prefix stripping works.
+        std::os::unix::fs::symlink(
+            "../../missing_dir/../esc_space /secret.ts",
+            root.join("packages/ui/step_back_escape"),
+        )
+        .unwrap();
+        assert!(!is_dangling_in_workspace_symlink(
+            &canon_root.join("packages/ui/step_back_escape"),
+            &canon_root
+        ));
+        assert_eq!(
+            strip_ws_root_preserving_raw_tail(Path::new("/build/out"), Path::new("/")),
+            Some(vec![OsString::from("build"), OsString::from("out")])
+        );
     }
 
     #[test]
@@ -7631,7 +7744,14 @@ import { d } from "./%2e%2e/%2e%2e/%2e%2e/packages/secret/src/x";
         assert!(mapped.starts_with("out/ui/a/a"));
         assert_eq!(lex.as_deref(), Some(deep.as_str()));
 
-        // Oversized bare specifier must not bypass MAX_EXPANDED_SPECIFIER_BYTES via baseUrl.
+        // Exact 4,096-byte specifier under `baseUrl: "."` stays within the cap,
+        // while oversized specifiers are rejected.
+        let exact_spec = "a".repeat(MAX_EXPANDED_SPECIFIER_BYTES);
+        let dot_base = ("packages/app".to_string(), ".".to_string());
+        assert_eq!(
+            resolve_tsconfig_alias(&exact_spec, &[], Some(&dot_base)).len(),
+            1
+        );
         let huge_spec = "a/".repeat(MAX_EXPANDED_SPECIFIER_BYTES / 2 + 8);
         let base = ("packages/app".to_string(), "src".to_string());
         assert!(resolve_tsconfig_alias(&huge_spec, &[], Some(&base)).is_empty());
