@@ -2800,14 +2800,21 @@ pub struct SmallWiringAstProfile {
     /// Intrinsic and namespaced JSX element tag names inside function, arrow,
     /// method, or static-block bodies.
     pub function_body_jsx_tag_ids: HashMap<String, usize>,
-    /// Top-level component JSX element tag names (`IdentifierReference`,
-    /// `MemberExpression`, and `ThisExpression`, outside any function body),
-    /// kept separate from intrinsic layout tags and `runtime_ids` so layout
+    /// Top-level plain component JSX element tag names (`IdentifierReference`
+    /// and `ThisExpression`, outside any function body), kept separate from
+    /// intrinsic tags, member-expression component tags, and `runtime_ids` so
     /// wrappers or prop identifiers cannot dilute component tag swaps.
     pub jsx_component_tag_ids: HashMap<String, usize>,
-    /// Component JSX element tag names inside function, arrow, method, or
+    /// Plain component JSX element tag names inside function, arrow, method, or
     /// static-block bodies.
     pub function_body_jsx_component_tag_ids: HashMap<String, usize>,
+    /// Top-level member-expression JSX element tag names (e.g. `<UI.Form />`,
+    /// `<this.Form />`), kept separate from intrinsic and plain component tags
+    /// so layout or component wrappers cannot dilute member tag swaps.
+    pub jsx_member_tag_ids: HashMap<String, usize>,
+    /// Member-expression JSX element tag names inside function, arrow, method,
+    /// or static-block bodies.
+    pub function_body_jsx_member_tag_ids: HashMap<String, usize>,
     /// Top-level JSX attribute names (outside any function body).
     pub jsx_attr_ids: HashMap<String, usize>,
     /// JSX attribute names inside function, arrow, method, or static-block
@@ -2815,9 +2822,10 @@ pub struct SmallWiringAstProfile {
     pub function_body_jsx_attr_ids: HashMap<String, usize>,
     /// `true` if a top-level function, arrow, method, or class static-block
     /// body is non-empty yet produced no runtime identifier, no dynamic import,
-    /// and fewer than 16 tokenized literal/JSX bytes (e.g. `() => 30_000`,
-    /// `() => [101, 202]`, `() => "================"`), forcing fail-closed
-    /// rejection so structural binding names alone cannot pass hollowed bodies.
+    /// no component/member JSX tag, and fewer than 16 tokenized literal/JSX
+    /// bytes (e.g. `() => 30_000`, `() => [101, 202]`,
+    /// `() => "================"`), forcing fail-closed rejection so structural
+    /// binding names alone cannot pass hollowed bodies.
     pub has_unsignaled_function_body: bool,
     /// `true` if the file contains any runtime JSX element or fragment, so
     /// hollowing a JSX file into non-JSX fails closed.
@@ -3096,6 +3104,20 @@ pub fn extract_small_wiring_ast_profile(
                     .or_default() += 1;
             } else {
                 *self.profile.jsx_component_tag_ids.entry(name).or_default() += 1;
+            }
+        }
+
+        #[inline]
+        fn record_jsx_member_tag(&mut self, name: String) {
+            if self.fn_body_depth > 0 {
+                self.body_runtime_signals += 1;
+                *self
+                    .profile
+                    .function_body_jsx_member_tag_ids
+                    .entry(name)
+                    .or_default() += 1;
+            } else {
+                *self.profile.jsx_member_tag_ids.entry(name).or_default() += 1;
             }
         }
 
@@ -3577,7 +3599,7 @@ pub fn extract_small_wiring_ast_profile(
                         self.record_jsx_component_tag(ident.name.as_str().to_owned());
                     }
                     JSXElementName::MemberExpression(me) => {
-                        self.record_jsx_component_tag(jsx_member_expr_path(me));
+                        self.record_jsx_member_tag(jsx_member_expr_path(me));
                     }
                     JSXElementName::ThisExpression(_) => {
                         self.record_jsx_component_tag("this".to_owned());

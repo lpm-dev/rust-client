@@ -2836,7 +2836,7 @@ no-circular-workspace-deps = "warn"
         tamper_env["boundary_violations"][0]["policy_source"],
         "base"
     );
-    let mut redacted = tamper_env.clone();
+    let mut redacted = tamper_env;
     let real_sha = redacted["against"]["base_commit"]
         .as_str()
         .expect("against.base_commit must be a string")

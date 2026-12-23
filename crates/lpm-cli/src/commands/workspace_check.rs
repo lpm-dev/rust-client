@@ -6863,6 +6863,24 @@ fn source_retains_two_thirds_of(
                 }
                 checked_any = true;
             }
+            if !base_prof.jsx_member_tag_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.jsx_member_tag_ids,
+                    &base_prof.jsx_member_tag_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.function_body_jsx_member_tag_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.function_body_jsx_member_tag_ids,
+                    &base_prof.function_body_jsx_member_tag_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
             if !base_prof.jsx_attr_ids.is_empty() {
                 if !multiset_retains_two_thirds(&kept_prof.jsx_attr_ids, &base_prof.jsx_attr_ids) {
                     return false;
@@ -15094,9 +15112,29 @@ deny = ["denied/*"]
             "child member-expression component tags must not dilute a swapped intrinsic wrapper tag"
         );
 
+        let base_comp_wrapped_member = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <Page><Layout><UI.Form /></Layout></Page>;\n";
+        let stub_comp_wrapped_member = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <Page><Layout><UI.Panel /></Layout></Page>;\n";
+        let base_fn_comp_wrapped_member = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <Page><Layout><UI.Form /></Layout></Page>;\n";
+        let stub_fn_comp_wrapped_member = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <Page><Layout><UI.Panel /></Layout></Page>;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_comp_wrapped_member,
+                "pay.tsx",
+                base_comp_wrapped_member,
+                "pay.tsx"
+            ) && !source_retains_two_thirds_of(
+                stub_fn_comp_wrapped_member,
+                "pay.tsx",
+                base_fn_comp_wrapped_member,
+                "pay.tsx"
+            ),
+            "plain component wrappers must not dilute a swapped member-expression JSX tag at top level or inside a function body"
+        );
+
         let base_plain_comp_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <PaymentForm amount={total} currency={cur} />;\n";
         let stub_plain_comp_div = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <div amount={total} currency={cur} />;\n";
-        let stub_plain_comp_unused = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <></>; function unused() { return <PaymentForm amount={total} currency={cur} />; }\n";
+        let base_plain_comp_bare = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <PaymentForm />;\n";
+        let stub_plain_comp_unused = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <></>; function unused() { return <PaymentForm />; }\n";
         assert!(
             !source_retains_two_thirds_of(
                 stub_plain_comp_div,
@@ -15106,7 +15144,7 @@ deny = ["denied/*"]
             ) && !source_retains_two_thirds_of(
                 stub_plain_comp_unused,
                 "pay.tsx",
-                base_plain_comp_jsx,
+                base_plain_comp_bare,
                 "pay.tsx"
             ),
             "prop identifiers or unused helper functions must not mask removed plain component JSX tags"
@@ -15122,6 +15160,30 @@ deny = ["denied/*"]
                 "pay.tsx"
             ),
             "swapping a function-body plain component JSX tag to `div` must fail function_body_jsx_component_tag_ids"
+        );
+
+        let base_fn_bare_this = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <this />;\n";
+        let kept_fn_bare_this = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => (<this />);\n";
+        let stub_fn_bare_this_div = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <div />;\n";
+        let stub_fn_bare_this_member = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <this.Stub />;\n";
+        assert!(
+            source_retains_two_thirds_of(
+                kept_fn_bare_this,
+                "pay.tsx",
+                base_fn_bare_this,
+                "pay.tsx"
+            ) && !source_retains_two_thirds_of(
+                stub_fn_bare_this_div,
+                "pay.tsx",
+                base_fn_bare_this,
+                "pay.tsx"
+            ) && !source_retains_two_thirds_of(
+                stub_fn_bare_this_member,
+                "pay.tsx",
+                base_fn_bare_this,
+                "pay.tsx"
+            ),
+            "bare `<this />` in a function body must pass benign reformatting and reject replacements"
         );
 
         let base_fn_this_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <this.Form />;\n";
