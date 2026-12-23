@@ -6845,6 +6845,24 @@ fn source_retains_two_thirds_of(
                 }
                 checked_any = true;
             }
+            if !base_prof.jsx_component_tag_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.jsx_component_tag_ids,
+                    &base_prof.jsx_component_tag_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.function_body_jsx_component_tag_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.function_body_jsx_component_tag_ids,
+                    &base_prof.function_body_jsx_component_tag_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
             if !base_prof.jsx_attr_ids.is_empty() {
                 if !multiset_retains_two_thirds(&kept_prof.jsx_attr_ids, &base_prof.jsx_attr_ids) {
                     return false;
@@ -15022,26 +15040,102 @@ deny = ["denied/*"]
             "replacing an intrinsic tag inside a function body must fail function_body_jsx_tag_ids even when attributes and URLs survive"
         );
 
-        // Member-expression JSX tags (top-level, multi-level, function-body)
-        // and isolated top-level / function-body JSX attribute buckets.
+        // Component JSX tags (plain, member-expression, multi-level same-leaf,
+        // `this.Form`, top-level and function-body, separated from intrinsic
+        // layout tags) and isolated top-level / function-body JSX attribute buckets.
         let base_member_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <UI.PaymentForm />;\n";
         let stub_member_jsx =
             b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <UI.Stub />;\n";
+        let kept_member_jsx_explicit = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <UI.PaymentForm></UI.PaymentForm>;\n";
         assert!(
-            !source_retains_two_thirds_of(stub_member_jsx, "pay.tsx", base_member_jsx, "pay.tsx"),
-            "swapping a top-level member-expression JSX tag must fail jsx_tag_ids"
+            !source_retains_two_thirds_of(stub_member_jsx, "pay.tsx", base_member_jsx, "pay.tsx")
+                && source_retains_two_thirds_of(
+                    kept_member_jsx_explicit,
+                    "pay.tsx",
+                    base_member_jsx,
+                    "pay.tsx"
+                ),
+            "swapping a top-level member-expression JSX tag must fail while explicit closing tag passes"
         );
 
         let base_deep_member_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <UI.Forms.Payment mode=\"live-production\" />;\n";
-        let stub_deep_member_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <UI.Debug.Bypass mode=\"live-production\" />;\n";
+        let stub_deep_same_leaf = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <UI.Debug.Payment mode=\"live-production\" />;\n";
         assert!(
             !source_retains_two_thirds_of(
-                stub_deep_member_jsx,
+                stub_deep_same_leaf,
                 "pay.tsx",
                 base_deep_member_jsx,
                 "pay.tsx"
             ),
-            "swapping a multi-level member-expression JSX tag must fail jsx_tag_ids"
+            "swapping an intermediate segment of a member-expression JSX tag with the same leaf must fail"
+        );
+
+        let base_wrapped_member_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <main><section><UI.PaymentForm /></section></main>;\n";
+        let stub_wrapped_member_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <main><section><UI.Stub /></section></main>;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_wrapped_member_jsx,
+                "pay.tsx",
+                base_wrapped_member_jsx,
+                "pay.tsx"
+            ),
+            "intrinsic wrapper tags must not dilute a swapped member-expression component tag"
+        );
+
+        let base_intrinsic_with_members = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <form><UI.Input /><UI.Button /></form>;\n";
+        let stub_intrinsic_with_members = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <div><UI.Input /><UI.Button /></div>;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_intrinsic_with_members,
+                "pay.tsx",
+                base_intrinsic_with_members,
+                "pay.tsx"
+            ),
+            "child member-expression component tags must not dilute a swapped intrinsic wrapper tag"
+        );
+
+        let base_plain_comp_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <PaymentForm amount={total} currency={cur} />;\n";
+        let stub_plain_comp_div = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <div amount={total} currency={cur} />;\n";
+        let stub_plain_comp_unused = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <></>; function unused() { return <PaymentForm amount={total} currency={cur} />; }\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_plain_comp_div,
+                "pay.tsx",
+                base_plain_comp_jsx,
+                "pay.tsx"
+            ) && !source_retains_two_thirds_of(
+                stub_plain_comp_unused,
+                "pay.tsx",
+                base_plain_comp_jsx,
+                "pay.tsx"
+            ),
+            "prop identifiers or unused helper functions must not mask removed plain component JSX tags"
+        );
+
+        let base_fn_plain_comp = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <Checkout href={url} onPay={handler} />;\n";
+        let stub_fn_plain_comp = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <div href={url} onPay={handler} />;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_fn_plain_comp,
+                "pay.tsx",
+                base_fn_plain_comp,
+                "pay.tsx"
+            ),
+            "swapping a function-body plain component JSX tag to `div` must fail function_body_jsx_component_tag_ids"
+        );
+
+        let base_fn_this_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <this.Form />;\n";
+        let kept_fn_this_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => (<this.Form />);\n";
+        let stub_fn_this_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <this.Stub />;\n";
+        assert!(
+            source_retains_two_thirds_of(kept_fn_this_jsx, "pay.tsx", base_fn_this_jsx, "pay.tsx")
+                && !source_retains_two_thirds_of(
+                    stub_fn_this_jsx,
+                    "pay.tsx",
+                    base_fn_this_jsx,
+                    "pay.tsx"
+                ),
+            "`<this.Form />` in a function body must pass benign reformatting and reject tag swaps"
         );
 
         let base_fn_member_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <UI.Checkout href=\"https://pay.example/checkout\" />;\n";
@@ -15053,7 +15147,7 @@ deny = ["denied/*"]
                 base_fn_member_jsx,
                 "pay.tsx"
             ),
-            "swapping a member-expression JSX tag inside a function body must fail function_body_jsx_tag_ids"
+            "swapping a member-expression JSX tag inside a function body must fail function_body_jsx_component_tag_ids"
         );
 
         let stub_top_attrs_removed = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <form><input /><button /></form>;\n";
@@ -15067,11 +15161,11 @@ deny = ["denied/*"]
             "preserving intrinsic tags while stripping boolean attributes must fail jsx_attr_ids"
         );
 
-        let base_fn_attrs = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Frame = () => <iframe src=\"https://pay.example/checkout\" sandbox=\"allow-scripts\" allowFullScreen />;\n";
+        let base_fn_attrs = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Frame = () => <iframe src=\"https://pay.example/checkout\" allowFullScreen credentialless />;\n";
         let stub_fn_attrs = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Frame = () => <iframe src=\"https://pay.example/checkout\" />;\n";
         assert!(
             !source_retains_two_thirds_of(stub_fn_attrs, "frame.tsx", base_fn_attrs, "frame.tsx"),
-            "preserving function-body tag while stripping attributes must fail function_body_jsx_attr_ids"
+            "preserving function-body tag and URL while stripping boolean attributes must fail function_body_jsx_attr_ids"
         );
 
         let base_this_sig = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport interface API { run(this: A & B & C): void; }\n";

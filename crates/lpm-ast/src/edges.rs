@@ -2792,14 +2792,22 @@ pub struct SmallWiringAstProfile {
     /// Total bytes across trimmed JSX text nodes inside function, arrow,
     /// method, or static-block bodies.
     pub function_body_jsx_text_bytes: usize,
-    /// Top-level intrinsic, namespaced, and member-expression JSX element tag
-    /// names (outside any function body), kept separate from attribute names
-    /// and function-body JSX so neither attributes nor unused helper functions
-    /// can mask removed tags.
+    /// Top-level intrinsic and namespaced JSX element tag names (outside any
+    /// function body), kept separate from component tags, attribute names, and
+    /// function-body JSX so neither components, attributes, nor unused helper
+    /// functions can mask removed intrinsic tags.
     pub jsx_tag_ids: HashMap<String, usize>,
-    /// Intrinsic, namespaced, and member-expression JSX element tag names
-    /// inside function, arrow, method, or static-block bodies.
+    /// Intrinsic and namespaced JSX element tag names inside function, arrow,
+    /// method, or static-block bodies.
     pub function_body_jsx_tag_ids: HashMap<String, usize>,
+    /// Top-level component JSX element tag names (`IdentifierReference`,
+    /// `MemberExpression`, and `ThisExpression`, outside any function body),
+    /// kept separate from intrinsic layout tags and `runtime_ids` so layout
+    /// wrappers or prop identifiers cannot dilute component tag swaps.
+    pub jsx_component_tag_ids: HashMap<String, usize>,
+    /// Component JSX element tag names inside function, arrow, method, or
+    /// static-block bodies.
+    pub function_body_jsx_component_tag_ids: HashMap<String, usize>,
     /// Top-level JSX attribute names (outside any function body).
     pub jsx_attr_ids: HashMap<String, usize>,
     /// JSX attribute names inside function, arrow, method, or static-block
@@ -3075,6 +3083,20 @@ pub fn extract_small_wiring_ast_profile(
                 &mut self.profile.jsx_tag_ids
             };
             *map.entry(name).or_default() += 1;
+        }
+
+        #[inline]
+        fn record_jsx_component_tag(&mut self, name: String) {
+            if self.fn_body_depth > 0 {
+                self.body_runtime_signals += 1;
+                *self
+                    .profile
+                    .function_body_jsx_component_tag_ids
+                    .entry(name)
+                    .or_default() += 1;
+            } else {
+                *self.profile.jsx_component_tag_ids.entry(name).or_default() += 1;
+            }
         }
 
         #[inline]
@@ -3551,10 +3573,15 @@ pub fn extract_small_wiring_ast_profile(
                             ns.name.name.as_str()
                         ));
                     }
-                    JSXElementName::MemberExpression(me) => {
-                        self.record_jsx_tag(jsx_member_expr_path(me));
+                    JSXElementName::IdentifierReference(ident) => {
+                        self.record_jsx_component_tag(ident.name.as_str().to_owned());
                     }
-                    _ => {}
+                    JSXElementName::MemberExpression(me) => {
+                        self.record_jsx_component_tag(jsx_member_expr_path(me));
+                    }
+                    JSXElementName::ThisExpression(_) => {
+                        self.record_jsx_component_tag("this".to_owned());
+                    }
                 }
             }
             walk_jsx_opening_element(self, it);
