@@ -5956,17 +5956,62 @@ fn is_untracked_build_artifact_dir_name(name: &str) -> bool {
     )
 }
 
+/// Returns `true` ONLY when `HEAD` is a genuinely unborn symbolic branch
+/// (orphan branch whose target ref does not exist on disk or in packed-refs),
+/// propagating subprocess spawn errors and returning `false` for detached or
+/// corrupt `HEAD`.
+fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
+    let sym = run_hardened_git_no_replace(git_toplevel, &["symbolic-ref", "-q", "HEAD"])?;
+    if !sym.status.success() {
+        return Ok(false);
+    }
+    let ref_name = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
+    if ref_name.is_empty() {
+        return Ok(false);
+    }
+    let rev = run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--verify", "-q", "HEAD"])?;
+    if rev.status.success() {
+        return Ok(false);
+    }
+    let show_ref = run_hardened_git_no_replace(
+        git_toplevel,
+        &["show-ref", "--verify", "-q", ref_name.as_str()],
+    )?;
+    if show_ref.status.success() {
+        return Ok(false);
+    }
+    let git_path = run_hardened_git_no_replace(
+        git_toplevel,
+        &["rev-parse", "--git-path", ref_name.as_str()],
+    )?;
+    if !git_path.status.success() {
+        return Ok(false);
+    }
+    let rel_ref_path = String::from_utf8_lossy(&git_path.stdout).trim().to_owned();
+    if rel_ref_path.is_empty() {
+        return Ok(false);
+    }
+    let full_ref_path = if Path::new(&rel_ref_path).is_absolute() {
+        PathBuf::from(&rel_ref_path)
+    } else {
+        git_toplevel.join(&rel_ref_path)
+    };
+    Ok(full_ref_path.symlink_metadata().is_err())
+}
+
 /// Compute the set of vanished base member `rel_dir` values that are still
 /// occupied outside any live head workspace member directories (so moving
 /// `packages/core` into `packages/core/main` is not misclassified as eviction).
 ///
 /// Batches git inspection into at most two repository-wide queries (`ls-tree`
-/// on `HEAD` and `ls-files --cached`) once per run — zero git subprocesses when
-/// no vanished base member directory exists on disk — matches tracked paths
-/// with `path_ci`-aware longest-prefix ownership, fails closed on git errors,
-/// treats tracked symlinks and submodules as occupied even when the package
-/// name exists elsewhere, and recurses subdirectories during the untracked
-/// disk walk so nested leftover build artifacts do not false-alarm on deletion.
+/// on `HEAD` and `ls-files --cached --stage`) once per run — zero git
+/// subprocesses when no vanished base member directory exists on disk — walks
+/// enclosing vanished candidates up to the first live head member with
+/// `path_ci`-aware ownership, fails closed on git errors (falling back to the
+/// index only on genuinely unborn orphan branches), treats tracked symlinks
+/// (`120000`) and submodules (`160000`) as occupied even when the package name
+/// exists elsewhere, and recurses subdirectories during the untracked disk walk
+/// so nested leftover build artifacts do not false-alarm on deletion.
 #[allow(clippy::too_many_arguments)]
 fn compute_evicted_occupied_base_dirs(
     canonical_root: &Path,
@@ -6074,17 +6119,7 @@ fn compute_evicted_occupied_base_dirs(
         }
     };
 
-    let non_root_head_git_prefixes: Vec<String> = head_rel_dirs
-        .iter()
-        .filter(|d| *d != "." && !d.is_empty())
-        .map(|d| {
-            if ws_git_prefix.is_empty() {
-                format!("{d}/")
-            } else {
-                format!("{ws_git_prefix}/{d}/")
-            }
-        })
-        .collect();
+    let mut non_root_head_git_prefixes: Option<Vec<String>> = None;
 
     // 1. Batched git check (at most two git calls total across all vanished dirs).
     //    Use `ls-tree -r -z` and `ls-files --cached --stage -z` so git entry
@@ -6108,15 +6143,10 @@ fn compute_evicted_occupied_base_dirs(
         }
         let out = run_hardened_git_no_replace(git_toplevel, &git_args)?;
         if !out.status.success() {
-            // Allow an unborn `HEAD` (orphan branch with no commit yet) to
-            // fall through to `ls-files --cached --stage` instead of failing.
-            if git_args[0] == "ls-tree"
-                && !run_hardened_git_no_replace(
-                    git_toplevel,
-                    &["rev-parse", "--verify", "-q", "HEAD"],
-                )
-                .is_ok_and(|o| o.status.success())
-            {
+            // Allow a genuinely unborn `HEAD` (orphan branch with no commit
+            // yet) to fall through to `ls-files --cached --stage` instead of
+            // failing, while still failing closed on corrupt/detached `HEAD`.
+            if git_args[0] == "ls-tree" && is_git_head_unborn(git_toplevel)? {
                 continue;
             }
             return Err(LpmError::Workspace(format!(
@@ -6138,6 +6168,19 @@ fn compute_evicted_occupied_base_dirs(
                 // Fail closed if a non-UTF-8 tracked path sits inside a vanished
                 // candidate directory (while still respecting nested live head
                 // member ownership).
+                let live_prefixes = non_root_head_git_prefixes.get_or_insert_with(|| {
+                    head_rel_dirs
+                        .iter()
+                        .filter(|d| *d != "." && !d.is_empty())
+                        .map(|d| {
+                            if ws_git_prefix.is_empty() {
+                                format!("{d}/")
+                            } else {
+                                format!("{ws_git_prefix}/{d}/")
+                            }
+                        })
+                        .collect()
+                });
                 let bytes_has_prefix = |haystack: &[u8], prefix: &[u8]| -> bool {
                     haystack.len() >= prefix.len()
                         && if path_ci {
@@ -6159,7 +6202,7 @@ fn compute_evicted_occupied_base_dirs(
                     if !bytes_has_prefix(path_bytes, pbytes) {
                         continue;
                     }
-                    let inside_nested_live = non_root_head_git_prefixes.iter().any(|hp| {
+                    let inside_nested_live = live_prefixes.iter().any(|hp| {
                         let hbytes = hp.as_bytes();
                         hbytes.len() > pbytes.len()
                             && bytes_has_prefix(hbytes, pbytes)
@@ -6493,175 +6536,6 @@ fn extract_code_line_sets(bytes: &[u8]) -> (HashSet<String>, HashSet<String>) {
     (code_lines, all_lines)
 }
 
-fn is_js_structural_keyword(tok: &str) -> bool {
-    matches!(
-        tok,
-        "export"
-            | "default"
-            | "const"
-            | "let"
-            | "var"
-            | "function"
-            | "return"
-            | "async"
-            | "await"
-            | "type"
-            | "interface"
-            | "class"
-            | "new"
-            | "void"
-            | "throw"
-            | "Error"
-            | "null"
-            | "undefined"
-            | "true"
-            | "false"
-            | "if"
-            | "else"
-            | "for"
-            | "while"
-            | "switch"
-            | "case"
-            | "break"
-            | "continue"
-            | "try"
-            | "catch"
-            | "finally"
-            | "from"
-            | "as"
-            | "import"
-            | "typeof"
-            | "keyof"
-            | "readonly"
-            | "number"
-            | "string"
-            | "boolean"
-            | "unknown"
-            | "any"
-            | "never"
-            | "object"
-    )
-}
-
-fn extract_non_keyword_identifier_counts<'a>(
-    lines: impl IntoIterator<Item = &'a str>,
-) -> HashMap<String, usize> {
-    enum LexMode {
-        Code(usize),
-        Quote(char),
-        Template,
-    }
-
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for line in lines {
-        let mut stack: Vec<LexMode> = vec![LexMode::Code(0)];
-        let mut chars = line.char_indices().peekable();
-        let mut escaped = false;
-        while let Some((idx, ch)) = chars.next() {
-            match stack.last_mut() {
-                Some(LexMode::Quote(q)) => {
-                    let quote = *q;
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == quote {
-                        stack.pop();
-                    }
-                }
-                Some(LexMode::Template) => {
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '`' {
-                        stack.pop();
-                    } else if ch == '$' && chars.peek().is_some_and(|&(_, next)| next == '{') {
-                        chars.next();
-                        stack.push(LexMode::Code(0));
-                    }
-                }
-                Some(LexMode::Code(brace_depth)) => {
-                    if matches!(ch, '\'' | '"') {
-                        stack.push(LexMode::Quote(ch));
-                    } else if ch == '`' {
-                        stack.push(LexMode::Template);
-                    } else if ch == '{' {
-                        *brace_depth += 1;
-                    } else if ch == '}' {
-                        if *brace_depth > 0 {
-                            *brace_depth -= 1;
-                        } else if stack.len() > 1 {
-                            stack.pop();
-                        }
-                    } else if ch.is_alphabetic() || ch == '_' || ch == '$' {
-                        let start = idx;
-                        let mut end = idx + ch.len_utf8();
-                        while let Some(&(n_idx, n_ch)) = chars.peek() {
-                            if n_ch.is_alphanumeric() || n_ch == '_' || n_ch == '$' {
-                                end = n_idx + n_ch.len_utf8();
-                                chars.next();
-                            } else {
-                                break;
-                            }
-                        }
-                        let tok = &line[start..end];
-                        if !is_js_structural_keyword(tok) {
-                            *counts.entry(tok.to_owned()).or_default() += 1;
-                        }
-                    }
-                }
-                None => break,
-            }
-        }
-    }
-    counts
-}
-
-fn extract_function_body_slices(lines: &HashSet<String>) -> Vec<&str> {
-    let mut bodies = Vec::new();
-    for line in lines {
-        let mut quote: Option<char> = None;
-        let mut escaped = false;
-        let mut paren_depth = 0usize;
-        let mut saw_closed_params = false;
-        let mut chars = line.char_indices().peekable();
-        while let Some((idx, ch)) = chars.next() {
-            if let Some(q) = quote {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == q {
-                    quote = None;
-                }
-                continue;
-            }
-            if matches!(ch, '\'' | '"' | '`') {
-                quote = Some(ch);
-                continue;
-            }
-            if ch == '=' && chars.peek().is_some_and(|&(_, next)| next == '>') {
-                chars.next();
-                bodies.push(&line[idx + 2..]);
-                break;
-            }
-            if ch == '(' {
-                paren_depth += 1;
-            } else if ch == ')' && paren_depth > 0 {
-                paren_depth -= 1;
-                if paren_depth == 0 {
-                    saw_closed_params = true;
-                }
-            } else if ch == '{' && saw_closed_params {
-                bodies.push(&line[idx + 1..]);
-                break;
-            }
-        }
-    }
-    bodies
-}
-
 fn multiset_retains_two_thirds(
     kept: &HashMap<String, usize>,
     base: &HashMap<String, usize>,
@@ -6680,16 +6554,14 @@ fn multiset_retains_two_thirds(
 /// Returns `true` when at least two-thirds of the base file's significant
 /// implementation code lines remain intact (or, for tiny import-heavy wiring
 /// files with `<= 3` non-import lines, `<= 300` code bytes, and `>= 4` total
-/// lines, when at least two-thirds of all non-comment lines, two-thirds of
-/// non-keyword identifier occurrences, and two-thirds of any function-body
-/// identifier occurrences remain intact; or, for pure barrel files with zero
-/// implementation lines, when at least one base line survives).
-fn lines_retain_two_thirds_of(
-    kept_code: &HashSet<String>,
-    kept_all: &HashSet<String>,
-    base_code: &HashSet<String>,
-    base_all: &HashSet<String>,
-) -> bool {
+/// lines, when at least two-thirds of all non-comment lines AND two-thirds of
+/// AST-extracted runtime value identifier references remain intact, ignoring
+/// comments, imports, TypeScript type annotations, and function signatures; or,
+/// for pure barrel files with zero implementation lines, when at least one base
+/// line survives).
+fn source_retains_two_thirds_of(kept_bytes: &[u8], base_bytes: &[u8], path_hint: &str) -> bool {
+    let (base_code, base_all) = extract_code_line_sets(base_bytes);
+    let (kept_code, kept_all) = extract_code_line_sets(kept_bytes);
     if !base_code.is_empty() {
         let shared = base_code.iter().filter(|l| kept_code.contains(*l)).count();
         if shared.saturating_mul(3) >= base_code.len().saturating_mul(2) {
@@ -6706,26 +6578,15 @@ fn lines_retain_two_thirds_of(
             if shared_all.saturating_mul(3) < base_all.len().saturating_mul(2) {
                 return false;
             }
-            let base_ids =
-                extract_non_keyword_identifier_counts(base_code.iter().map(String::as_str));
-            let kept_ids =
-                extract_non_keyword_identifier_counts(kept_code.iter().map(String::as_str));
-            if !multiset_retains_two_thirds(&kept_ids, &base_ids) {
+            let base_text = String::from_utf8_lossy(base_bytes);
+            let kept_text = String::from_utf8_lossy(kept_bytes);
+            let (Some(base_ids), Some(kept_ids)) = (
+                lpm_ast::edges::extract_runtime_identifier_counts(&base_text, path_hint),
+                lpm_ast::edges::extract_runtime_identifier_counts(&kept_text, path_hint),
+            ) else {
                 return false;
-            }
-            let base_bodies = extract_function_body_slices(base_code);
-            if !base_bodies.is_empty() {
-                let base_body_ids = extract_non_keyword_identifier_counts(base_bodies);
-                if !base_body_ids.is_empty() {
-                    let kept_body_ids = extract_non_keyword_identifier_counts(
-                        extract_function_body_slices(kept_code),
-                    );
-                    if !multiset_retains_two_thirds(&kept_body_ids, &base_body_ids) {
-                        return false;
-                    }
-                }
-            }
-            return true;
+            };
+            return multiset_retains_two_thirds(&kept_ids, &base_ids);
         }
         return false;
     }
@@ -7257,9 +7118,7 @@ fn detect_moved_and_renamed_members(
                 let Ok(cur_bytes) = std::fs::read(&safe_file) else {
                     return false;
                 };
-                let (base_code, base_all) = extract_code_line_sets(base_bytes);
-                let (cur_code, cur_all) = extract_code_line_sets(&cur_bytes);
-                lines_retain_two_thirds_of(&cur_code, &cur_all, &base_code, &base_all)
+                source_retains_two_thirds_of(&cur_bytes, base_bytes, disk_ws_path)
             },
         )?;
         for ((disk_ws_path, base_ws_path, expected_oid), maybe_intact) in
@@ -7430,6 +7289,11 @@ fn detect_moved_and_renamed_members(
         let out = run_hardened_git_no_replace(git_toplevel, &args)?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {
+            // Allow a genuinely unborn `HEAD` (orphan branch with no commit
+            // yet) to skip `diff-tree <base> HEAD` and rely on `diff-index --cached`.
+            if args[0] == "diff-tree" && is_git_head_unborn(git_toplevel)? {
+                continue;
+            }
             return Err(LpmError::Workspace(format!(
                 "failed to run `git {}` against `{base_commit}` for move detection (if this is a partial clone, fetch the baseline blobs first): {}",
                 args[0],
@@ -13897,74 +13761,68 @@ deny = ["denied/*"]
         ));
         assert!(!is_module_import_or_reexport_line("import\u{0394}();"));
 
-        // 2. Small-wiring fallback rejects hollowing a 1-line implementation
-        //    even when parameters/signature stay intact, rejects template-literal
-        //    hollowing, and rejects deleting all code lines while keeping a
-        //    legitimate wiring edit.
-        let (base_fn_code, base_fn_all) = extract_code_line_sets(
-            b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const add = (a: number, b: number) => a + b;\n",
-        );
-        let (stub_null_code, stub_null_all) = extract_code_line_sets(
-            b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const add = null;\n",
-        );
-        let (stub_sig_code, stub_sig_all) = extract_code_line_sets(
-            b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const add = (a: number, b: number) => null;\n",
-        );
-        let (dead_imports_code, dead_imports_all) = extract_code_line_sets(
-            b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\n",
+        // 2. AST-backed small-wiring intactness check rejects signature-preserving
+        //    stubs (single-line, multi-line, TS type annotations, comment-in-template,
+        //    template-literal hollowing, and dead-imports-only) while accepting
+        //    legitimate wiring edits and formatter rewraps.
+        let base_fn = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const add = (a: number, b: number) => a + b;\n";
+        let stub_null = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const add = null;\n";
+        let stub_sig = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const add = (a: number, b: number) => null;\n";
+        let dead_imports =
+            b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_null, base_fn, "index.ts"),
+            "hollowing `add = (a, b) => a + b` to `add = null` must not pass"
         );
         assert!(
-            !lines_retain_two_thirds_of(
-                &stub_null_code,
-                &stub_null_all,
-                &base_fn_code,
-                &base_fn_all
-            ),
-            "hollowing `add = (a, b) => a + b` to `add = null` must not pass small-wiring fallback"
+            !source_retains_two_thirds_of(stub_sig, base_fn, "index.ts"),
+            "hollowing `add = (a, b) => a + b` to `add = (a, b) => null` must not pass"
         );
         assert!(
-            !lines_retain_two_thirds_of(&stub_sig_code, &stub_sig_all, &base_fn_code, &base_fn_all),
-            "hollowing `add = (a, b) => a + b` to `add = (a, b) => null` must not pass small-wiring fallback"
+            !source_retains_two_thirds_of(dead_imports, base_fn, "index.ts"),
+            "deleting all code while keeping dead imports must not pass"
         );
+
+        let base_multiline = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport function run(req: HttpRequest, ctx: AuthContext): Promise<Response> {\n  return handle(req, ctx);\n}\n";
+        let stub_multiline = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport function run(req: HttpRequest, ctx: AuthContext): Promise<Response> {\n  return null as any;\n}\n";
         assert!(
-            !lines_retain_two_thirds_of(
-                &dead_imports_code,
-                &dead_imports_all,
-                &base_fn_code,
-                &base_fn_all
-            ),
-            "deleting all code while keeping dead imports must not pass small-wiring fallback"
+            !source_retains_two_thirds_of(stub_multiline, base_multiline, "index.ts"),
+            "hollowing a multi-line typed function body to `null as any` must not pass"
         );
-        let (base_tpl_code, base_tpl_all) = extract_code_line_sets(
-            b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fmt = `${a}:${b}:${c}`;\n",
-        );
-        let (stub_tpl_code, stub_tpl_all) = extract_code_line_sets(
-            b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fmt = \"\";\n",
-        );
+
+        let base_ts_types = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const check = (fn: (u: User) => Profile, u: User): { ok: boolean; role: Role; scope: Scope } => verify(fn, u);\n";
+        let stub_ts_types = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const check = (fn: (u: User) => Profile, u: User): { ok: boolean; role: Role; scope: Scope } => null as any;\n";
         assert!(
-            !lines_retain_two_thirds_of(
-                &stub_tpl_code,
-                &stub_tpl_all,
-                &base_tpl_code,
-                &base_tpl_all
-            ),
+            !source_retains_two_thirds_of(stub_ts_types, base_ts_types, "index.ts"),
+            "TypeScript callback and object return type annotations must not mask a hollowed body"
+        );
+
+        let base_comment_tpl = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const main = (x: number) => a(b(c(x)));\n";
+        let stub_comment_tpl = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const main = (x: number) => `${/* a(b(c(x))) */ ''}`;\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_comment_tpl, base_comment_tpl, "index.ts"),
+            "commented identifiers inside template interpolation must not count as retained runtime code"
+        );
+
+        let base_tpl = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fmt = `${a}:${b}:${c}`;\n";
+        let stub_tpl = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fmt = \"\";\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_tpl, base_tpl, "index.ts"),
             "hollowing template-literal interpolation `${{a}}:${{b}}:${{c}}` to empty string must not pass"
         );
 
-        let (base_wire_code, base_wire_all) = extract_code_line_sets(
-            b"import { extracted } from './ex';\nimport { keepHelper } from './h';\nimport { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const toolkit = { extracted, keepHelper, d1, d2, d3 };\n",
-        );
-        let (kept_wire_code, kept_wire_all) = extract_code_line_sets(
-            b"import { keepHelper } from './h';\nimport { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const toolkit = { keepHelper, d1, d2, d3 };\n",
-        );
+        let base_wire = b"import { extracted } from './ex';\nimport { keepHelper } from './h';\nimport { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const toolkit = { extracted, keepHelper, d1, d2, d3 };\n";
+        let kept_wire = b"import { keepHelper } from './h';\nimport { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const toolkit = { keepHelper, d1, d2, d3 };\n";
         assert!(
-            lines_retain_two_thirds_of(
-                &kept_wire_code,
-                &kept_wire_all,
-                &base_wire_code,
-                &base_wire_all
-            ),
-            "legitimate small wiring edit retaining >=2/3 of non-keyword identifiers must pass"
+            source_retains_two_thirds_of(kept_wire, base_wire, "index.ts"),
+            "legitimate small wiring edit retaining >=2/3 of runtime identifiers must pass"
+        );
+
+        let base_one_liner = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const createToolkit = (input: Input) => combine(input, extracted, helper, runner);\n";
+        let wrapped_block = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const createToolkit = (input: Input) => {\n  return combine(input, helper, runner);\n};\n";
+        assert!(
+            source_retains_two_thirds_of(wrapped_block, base_one_liner, "index.ts"),
+            "reflowing a one-line arrow wiring function into a multi-line block must pass"
         );
 
         // 3. Local dependency sharing a target path across `dependencies` and

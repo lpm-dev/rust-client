@@ -24,8 +24,12 @@ use cap_std::fs::{Dir, OpenOptions};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, CallExpression, Expression, ImportExpression, JSXMemberExpression, Statement,
-    TSImportEqualsDeclaration, TSImportType, TSModuleReference, TSType, TSTypeName,
+    Argument, CallExpression, ExportNamedDeclaration, Expression, FormalParameters,
+    IdentifierReference, ImportDeclaration, ImportExpression, JSXMemberExpression, Statement,
+    StaticMemberExpression, TSAsExpression, TSImportEqualsDeclaration, TSImportType,
+    TSInterfaceDeclaration, TSModuleReference, TSSatisfiesExpression, TSType,
+    TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeAssertion, TSTypeName,
+    TSTypeParameterDeclaration, TSTypeParameterInstantiation,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
@@ -2724,6 +2728,110 @@ fn scan_member_edges_with_cache(
                 cache.save_if_dirty();
             }
             Err(err)
+        }
+    }
+}
+
+/// Extract a multiset of runtime value identifier references (and static member
+/// property names) from a JS/TS source buffer using OXC, ignoring comments,
+/// imports/re-export specifiers, TypeScript type annotations, and function
+/// signatures/parameters (including default parameter expressions).
+///
+/// Returns `None` if parsing fails or hits stack/speculation limits.
+pub fn extract_runtime_identifier_counts(
+    source: &str,
+    path_hint: &str,
+) -> Option<HashMap<String, usize>> {
+    struct RuntimeIdentifierCollector {
+        counts: HashMap<String, usize>,
+        stack_floor: usize,
+    }
+
+    impl<'a> Visit<'a> for RuntimeIdentifierCollector {
+        fn visit_import_declaration(&mut self, _it: &ImportDeclaration<'a>) {}
+        fn visit_export_all_declaration(&mut self, _it: &oxc_ast::ast::ExportAllDeclaration<'a>) {}
+        fn visit_export_named_declaration(&mut self, _it: &ExportNamedDeclaration<'a>) {}
+        fn visit_formal_parameters(&mut self, _it: &FormalParameters<'a>) {}
+        fn visit_ts_type_annotation(&mut self, _it: &TSTypeAnnotation<'a>) {}
+        fn visit_ts_type_parameter_declaration(&mut self, _it: &TSTypeParameterDeclaration<'a>) {}
+        fn visit_ts_type_parameter_instantiation(
+            &mut self,
+            _it: &TSTypeParameterInstantiation<'a>,
+        ) {
+        }
+        fn visit_ts_interface_declaration(&mut self, _it: &TSInterfaceDeclaration<'a>) {}
+        fn visit_ts_type_alias_declaration(&mut self, _it: &TSTypeAliasDeclaration<'a>) {}
+        fn visit_ts_import_equals_declaration(&mut self, _it: &TSImportEqualsDeclaration<'a>) {}
+        fn visit_ts_as_expression(&mut self, it: &TSAsExpression<'a>) {
+            self.visit_expression(&it.expression);
+        }
+        fn visit_ts_satisfies_expression(&mut self, it: &TSSatisfiesExpression<'a>) {
+            self.visit_expression(&it.expression);
+        }
+        fn visit_ts_type_assertion(&mut self, it: &TSTypeAssertion<'a>) {
+            self.visit_expression(&it.expression);
+        }
+        fn visit_statement(&mut self, it: &Statement<'a>) {
+            if stack_address() < self.stack_floor {
+                std::panic::panic_any(VisitorStackExhausted);
+            }
+            walk_statement(self, it);
+        }
+        fn visit_expression(&mut self, it: &Expression<'a>) {
+            if stack_address() < self.stack_floor {
+                std::panic::panic_any(VisitorStackExhausted);
+            }
+            walk_expression(self, it);
+        }
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            let name = it.name.as_str();
+            if !matches!(name, "undefined" | "NaN" | "Infinity" | "Error") {
+                *self.counts.entry(name.to_owned()).or_default() += 1;
+            }
+        }
+        fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+            self.visit_expression(&it.object);
+            *self
+                .counts
+                .entry(it.property.name.as_str().to_owned())
+                .or_default() += 1;
+        }
+    }
+
+    let mut source_type = SourceType::from_path(path_hint).unwrap_or_else(|_| SourceType::tsx());
+    if source_type.is_javascript() && !source_type.is_jsx() {
+        source_type = source_type.with_jsx(true);
+    }
+    let stack_floor = with_oxc_stack_floor(|floor| floor)?;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, source_type)
+        .with_options(ParseOptions {
+            stack_floor,
+            speculation_budget: parse_speculation_budget(source),
+            ..ParseOptions::default()
+        })
+        .parse();
+    if parsed.speculation_budget_exhausted
+        || parsed.stack_exhausted
+        || parsed.diagnostics.errors().next().is_some()
+    {
+        return None;
+    }
+    let mut collector = RuntimeIdentifierCollector {
+        counts: HashMap::new(),
+        stack_floor,
+    };
+    let walk_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        collector.visit_program(&parsed.program);
+    }));
+    match walk_res {
+        Ok(()) => Some(collector.counts),
+        Err(payload) => {
+            if payload.is::<VisitorStackExhausted>() {
+                None
+            } else {
+                std::panic::resume_unwind(payload);
+            }
         }
     }
 }
