@@ -5962,10 +5962,15 @@ fn is_untracked_build_artifact_dir_name(name: &str) -> bool {
 /// symbolic targets, detached/corrupt `HEAD`, or filesystem errors other than
 /// `NotFound`.
 fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
-    let sym = run_hardened_git_no_replace(
+    let mut sym = run_hardened_git_no_replace(
         git_toplevel,
         &["symbolic-ref", "--no-recurse", "-q", "HEAD"],
     )?;
+    // Git < 2.38 does not support `--no-recurse` (exits 129); fall back to
+    // plain `symbolic-ref -q HEAD`.
+    if sym.status.code() == Some(129) {
+        sym = run_hardened_git_no_replace(git_toplevel, &["symbolic-ref", "-q", "HEAD"])?;
+    }
     if !sym.status.success() {
         return Ok(false);
     }
@@ -5985,13 +5990,17 @@ fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
     if show_ref.status.code() != Some(1) {
         return Ok(false);
     }
-    // On reftable repositories there are no loose ref files on disk, so
-    // `show-ref --verify` failing already proves the branch is unborn.
+    // On reftable repositories there are no loose ref files on disk; require
+    // `show-ref --exists` to report explicit absence (exit 2) so dangling or
+    // cyclic symbolic branches (exit 0) and ref-store errors (exit 1) are
+    // rejected.
     let fmt = run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--show-ref-format"])?;
     if fmt.status.success()
         && std::str::from_utf8(&fmt.stdout).is_ok_and(|s| s.trim() == "reftable")
     {
-        return Ok(true);
+        let exists =
+            run_hardened_git_no_replace(git_toplevel, &["show-ref", "--exists", ref_name])?;
+        return Ok(exists.status.code() == Some(2));
     }
     let git_path =
         run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--git-path", ref_name])?;
@@ -6609,39 +6618,66 @@ fn source_retains_two_thirds_of(
             ) else {
                 return false;
             };
+            let mut checked_any = false;
             if !base_prof.runtime_ids.is_empty() {
                 if !multiset_retains_two_thirds(&kept_prof.runtime_ids, &base_prof.runtime_ids) {
                     return false;
                 }
-                if !base_prof.function_body_ids.is_empty()
+                checked_any = true;
+            }
+            if !base_prof.function_body_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.function_body_ids,
+                    &base_prof.function_body_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.local_export_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.local_export_ids,
+                    &base_prof.local_export_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.local_type_export_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.local_type_export_ids,
+                    &base_prof.local_type_export_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if base_prof.literal_bytes >= 16 {
+                if kept_prof.literal_bytes.saturating_mul(3)
+                    < base_prof.literal_bytes.saturating_mul(2)
+                {
+                    return false;
+                }
+                if !base_prof.literal_tokens.is_empty()
                     && !multiset_retains_two_thirds(
-                        &kept_prof.function_body_ids,
-                        &base_prof.function_body_ids,
+                        &kept_prof.literal_tokens,
+                        &base_prof.literal_tokens,
                     )
                 {
                     return false;
                 }
-                return true;
+                checked_any = true;
             }
-            if base_prof.has_function_body {
-                return false;
+            if base_prof.runtime_ids.is_empty() && !base_prof.structural_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.structural_ids,
+                    &base_prof.structural_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
             }
-            if !base_prof.local_export_ids.is_empty() {
-                return multiset_retains_two_thirds(
-                    &kept_prof.local_export_ids,
-                    &base_prof.local_export_ids,
-                );
-            }
-            if base_prof.literal_bytes >= 16
-                && kept_prof.literal_bytes.saturating_mul(3)
-                    < base_prof.literal_bytes.saturating_mul(2)
-            {
-                return false;
-            }
-            return multiset_retains_two_thirds(
-                &kept_prof.structural_ids,
-                &base_prof.structural_ids,
-            );
+            return checked_any;
         }
         return false;
     }
@@ -13994,12 +14030,139 @@ deny = ["denied/*"]
                 base_local_type_exp,
                 "index.ts"
             ),
-            "local `export type {{ ... }}` barrel edit must pass via structural symbols"
+            "local `export type {{ ... }}` barrel edit must pass via local type export symbols"
         );
 
-        // Deep nesting and deep JSX member chains on a small-stack (<512 KiB)
-        // thread must never abort (growing via `with_oxc_stack_floor` and failing
-        // closed cleanly to `None` when even the grown 8 MiB stack floor is hit).
+        // Conjunctive checks: runtime calls cannot mask dropped exports, dropped
+        // type exports, hollowed dynamic-import bodies, or hollowed literals;
+        // local exports cannot mask hollowed literals or hollowed object keys;
+        // same-length placeholder strings and raw-escaped templates cannot mask
+        // hollowed literals; type export lists cannot mask removed type aliases;
+        // while benign edits (quote/path/async changes, noop+version bump,
+        // ambient module edits) pass.
+        let base_call_and_exp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\ninit();\nexport { a, b, c };\n";
+        let kept_dropped_exp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\ninit();\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                kept_dropped_exp,
+                "index.ts",
+                base_call_and_exp,
+                "index.ts"
+            ),
+            "unchanged runtime call must not mask dropped local `export {{ ... }}` list"
+        );
+
+        let base_call_and_type_exp = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport const keep = run();\nexport type { A, B, C };\n";
+        let kept_dropped_type_exp = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport const keep = run();\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                kept_dropped_type_exp,
+                "index.ts",
+                base_call_and_type_exp,
+                "index.ts"
+            ),
+            "unchanged runtime call must not mask dropped `export type {{ ... }}` list"
+        );
+
+        let stub_type_export_list = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport type { A, B, C };\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_type_export_list,
+                "index.ts",
+                base_type_barrel,
+                "index.ts"
+            ),
+            "replacing a type alias with `export type {{ A, B, C }}` must not pass"
+        );
+
+        let base_sibling_dyn_import = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const setup = a(b, c);\nexport const loadApp = () => import('./app/bootstrap');\n";
+        let stub_sibling_dyn_import = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const setup = a(b, c);\nexport const loadApp = () => null;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_sibling_dyn_import,
+                "index.ts",
+                base_sibling_dyn_import,
+                "index.ts"
+            ),
+            "unchanged sibling runtime wiring must not mask a hollowed dynamic-import arrow body"
+        );
+
+        let kept_dyn_import_path = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const loadApp = async () => import(\"../app/bootstrap.js\");\n";
+        assert!(
+            source_retains_two_thirds_of(
+                kept_dyn_import_path,
+                "index.ts",
+                base_dyn_import,
+                "index.ts"
+            ),
+            "changing quote style, async modifier, or relative depth on dynamic `import()` must pass"
+        );
+
+        let base_top_dyn = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const app = import('./app');\n";
+        let stub_top_dyn = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const app = null;\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_top_dyn, "index.ts", base_top_dyn, "index.ts"),
+            "hollowing a top-level dynamic `import()` to `null` must not pass"
+        );
+
+        let base_noop_ver = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const noop = () => {};\nexport const VERSION = '1.0.0';\n";
+        let kept_noop_ver = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const noop = () => {};\nexport const VERSION = '1.0.1';\n";
+        assert!(
+            source_retains_two_thirds_of(kept_noop_ver, "index.ts", base_noop_ver, "index.ts"),
+            "bumping a version constant beside an empty noop arrow function must pass"
+        );
+
+        let base_sql_exp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nconst SQL = 'select id, name from users where active = 1';\nexport { SQL };\n";
+        let stub_sql_exp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nconst SQL = '';\nexport { SQL };\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_sql_exp, "index.ts", base_sql_exp, "index.ts"),
+            "unchanged `export {{ SQL }}` must not mask a hollowed SQL string constant"
+        );
+
+        let stub_sql_same_len = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const SQL = 'moved to extracted package placeholder text';\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_sql_same_len,
+                "index.ts",
+                base_sql_const,
+                "index.ts"
+            ),
+            "replacing a SQL string literal with same-length placeholder text must not pass"
+        );
+
+        let stub_sql_raw_escape = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const SQL = `\\u{0000000000000000000000000000000000000020}`;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_sql_raw_escape,
+                "index.ts",
+                base_sql_const,
+                "index.ts"
+            ),
+            "replacing a SQL string literal with a raw-escape-padded template must not pass"
+        );
+
+        let base_routes_exp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nconst ROUTES = { home: 1, admin: 2, billing: 3, users: 4 };\nexport { ROUTES };\n";
+        let stub_routes_exp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nconst ROUTES = {};\nexport { ROUTES };\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_routes_exp, "index.ts", base_routes_exp, "index.ts"),
+            "unchanged `export {{ ROUTES }}` must not mask a hollowed object literal"
+        );
+
+        let base_ambient_mod = b"import type { User } from 'u';\nimport type { A } from 'a';\nimport type { B } from 'b';\ndeclare module 'express' { interface Request { user: User; a: A; b: B; } }\n";
+        let kept_ambient_mod = b"import type { User } from 'u';\nimport type { A } from 'a';\nimport type { B } from 'b';\ndeclare module 'express' { interface Request { user: User; a: A; b: B; extra: boolean; } }\n";
+        assert!(
+            source_retains_two_thirds_of(
+                kept_ambient_mod,
+                "index.d.ts",
+                base_ambient_mod,
+                "index.d.ts"
+            ),
+            "additive edit inside ambient `declare module` augmentation must pass via structural symbols"
+        );
+
+        // Deep parens must hit the stack guard and return `None` cleanly on a
+        // <512 KiB thread; deep JSX member chains must also never abort (whether
+        // parsed within the grown 8 MiB stack or unwound to `None`).
         let deep_parens = format!(
             "export const x = {}1{};",
             "(".repeat(40_000),
@@ -14020,6 +14183,41 @@ deny = ["denied/*"]
             small_stack_ok,
             "deeply nested ASTs on a <512 KiB stack must fail closed cleanly inside `with_oxc_stack_floor`"
         );
+
+        // On reftable repositories, `is_git_head_unborn` must accept a genuinely
+        // absent branch and reject dangling or cyclic symbolic branches.
+        let reftable_dir = tempfile::tempdir().unwrap();
+        let rt_init = std::process::Command::new("git")
+            .args(["init", "--ref-format=reftable", "-b", "main"])
+            .current_dir(reftable_dir.path())
+            .output()
+            .unwrap();
+        if rt_init.status.success() {
+            assert!(
+                is_git_head_unborn(reftable_dir.path()).unwrap(),
+                "genuinely unborn reftable HEAD must be recognized as unborn"
+            );
+            let sym_dangling = std::process::Command::new("git")
+                .args(["symbolic-ref", "refs/heads/main", "refs/heads/missing"])
+                .current_dir(reftable_dir.path())
+                .output()
+                .unwrap();
+            assert!(sym_dangling.status.success());
+            assert!(
+                !is_git_head_unborn(reftable_dir.path()).unwrap(),
+                "dangling symbolic branch HEAD -> refs/heads/main -> refs/heads/missing on reftable must not be treated as unborn"
+            );
+            let sym_cycle = std::process::Command::new("git")
+                .args(["symbolic-ref", "refs/heads/main", "refs/heads/main"])
+                .current_dir(reftable_dir.path())
+                .output()
+                .unwrap();
+            assert!(sym_cycle.status.success());
+            assert!(
+                !is_git_head_unborn(reftable_dir.path()).unwrap(),
+                "cyclic symbolic branch on reftable must not be treated as unborn"
+            );
+        }
 
         // 3. Local dependency sharing a target path across `dependencies` and
         //    `optionalDependencies` must keep BOTH package roots so nested child
