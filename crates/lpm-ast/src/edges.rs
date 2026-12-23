@@ -1866,7 +1866,7 @@ fn map_tsconfig_resolved_path_indexed(
     Err(initial_lex)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn map_tsconfig_resolved_path(
     ws_rel_path: String,
     anchor_rewrites: &[(String, Option<String>)],
