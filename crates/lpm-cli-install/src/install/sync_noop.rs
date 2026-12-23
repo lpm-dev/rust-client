@@ -981,8 +981,6 @@ fn discover_and_verify_workspace_watch_dirs(
         return None;
     }
     let watch_snapshot = lpm_workspace::workspace_discovery_watch_snapshot(&workspace.root).ok()?;
-    let mut snapshot_members = watch_snapshot.member_paths;
-    snapshot_members.sort_unstable();
     let mut workspace_members: Vec<std::path::PathBuf> = workspace
         .members
         .iter()
@@ -996,7 +994,7 @@ fn discover_and_verify_workspace_watch_dirs(
         })
         .collect();
     workspace_members.sort_unstable();
-    if snapshot_members != workspace_members {
+    if watch_snapshot.member_paths != workspace_members {
         return None;
     }
     let glob_parent_dirs: Vec<DirStamp> = watch_snapshot
@@ -1933,9 +1931,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 }
                 &parsed_member_pkg
             };
-            if current_pkg.lpm.as_ref().is_some_and(|lpm| {
-                lpm.script_policy.is_some() || lpm.triage_advisor.is_some() || lpm.scripts.is_some()
-            }) {
+            if current_pkg.lpm.is_some() {
                 let raw_value = serde_json::from_str::<serde_json::Value>(
                     lpm_common::strip_utf8_bom_str(&pkg_content),
                 )
@@ -3996,6 +3992,39 @@ mod tests {
         assert!(
             super::workspace_sync_noop_state_path(root).exists(),
             "writer must record state when root config stamps and manifests match discovery"
+        );
+
+        // A non-object `lpm` container (`"lpm": []` replacing `"lpm": {}`) and an
+        // invalid `lpm.scriptPolicy` already present at discovery must both be
+        // rejected by `ScriptPolicyConfig::from_package_json_value` even when
+        // `PackageJson` equality holds.
+        std::fs::write(
+            pkg_a.join("package.json"),
+            r#"{"name":"@acme/a","version":"1.0.0","lpm":{}}"#,
+        )
+        .unwrap();
+        let ws_with_empty_lpm = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        std::fs::write(
+            pkg_a.join("package.json"),
+            r#"{"name":"@acme/a","version":"1.0.0","lpm":[]}"#,
+        )
+        .unwrap();
+        super::write_workspace_sync_noop_state(&ws_with_empty_lpm, &target_inputs, &options, true);
+        assert!(
+            !super::workspace_sync_noop_state_path(root).exists(),
+            "writer must withhold state when member lpm changes from {{}} to []"
+        );
+
+        std::fs::write(
+            pkg_a.join("package.json"),
+            r#"{"name":"@acme/a","version":"1.0.0","lpm":{"scriptPolicy":"bogus"}}"#,
+        )
+        .unwrap();
+        let ws_with_bad_policy = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        super::write_workspace_sync_noop_state(&ws_with_bad_policy, &target_inputs, &options, true);
+        assert!(
+            !super::workspace_sync_noop_state_path(root).exists(),
+            "writer must withhold state when member lpm.scriptPolicy is invalid even if unchanged since discovery"
         );
     }
 }
