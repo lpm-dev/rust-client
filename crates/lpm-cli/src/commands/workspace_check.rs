@@ -5956,28 +5956,63 @@ fn is_untracked_build_artifact_dir_name(name: &str) -> bool {
     )
 }
 
+/// Read the first-hop symbolic target (`ref: <target>`) directly from the
+/// repository's `HEAD` file without recursing chained symrefs (used when Git is
+/// older than 2.39 and lacks `symbolic-ref --no-recurse`, where only the files
+/// ref backend exists).
+fn read_head_first_hop_ref(git_toplevel: &Path) -> Result<Option<String>, LpmError> {
+    let head_path_out =
+        run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--git-path", "HEAD"])?;
+    if !head_path_out.status.success() {
+        return Ok(None);
+    }
+    let Ok(head_rel_raw) = std::str::from_utf8(&head_path_out.stdout) else {
+        return Ok(None);
+    };
+    let head_rel = head_rel_raw.trim();
+    if head_rel.is_empty() {
+        return Ok(None);
+    }
+    let head_path = if Path::new(head_rel).is_absolute() {
+        PathBuf::from(head_rel)
+    } else {
+        git_toplevel.join(head_rel)
+    };
+    let Ok(contents) = std::fs::read_to_string(&head_path) else {
+        return Ok(None);
+    };
+    Ok(contents
+        .trim()
+        .strip_prefix("ref:")
+        .map(|target| target.trim().to_owned()))
+}
+
 /// Returns `true` ONLY when `HEAD` is a genuinely unborn local branch
 /// (`refs/heads/...` that does not exist in git's ref store or on disk),
 /// propagating subprocess spawn errors and returning `false` for non-branch
 /// symbolic targets, detached/corrupt `HEAD`, or filesystem errors other than
 /// `NotFound`.
 fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
-    let mut sym = run_hardened_git_no_replace(
+    let sym = run_hardened_git_no_replace(
         git_toplevel,
         &["symbolic-ref", "--no-recurse", "-q", "HEAD"],
     )?;
-    // Git < 2.38 does not support `--no-recurse` (exits 129); fall back to
-    // plain `symbolic-ref -q HEAD`.
-    if sym.status.code() == Some(129) {
-        sym = run_hardened_git_no_replace(git_toplevel, &["symbolic-ref", "-q", "HEAD"])?;
-    }
-    if !sym.status.success() {
-        return Ok(false);
-    }
-    let Ok(ref_name_raw) = std::str::from_utf8(&sym.stdout) else {
-        return Ok(false);
+    // Git < 2.39 does not support `--no-recurse` (exits 129); read the single-hop
+    // `ref:` target directly from `HEAD` rather than calling recursive `symbolic-ref`.
+    let ref_name = if sym.status.code() == Some(129) {
+        let Some(target) = read_head_first_hop_ref(git_toplevel)? else {
+            return Ok(false);
+        };
+        target
+    } else {
+        if !sym.status.success() {
+            return Ok(false);
+        }
+        let Ok(ref_name_raw) = std::str::from_utf8(&sym.stdout) else {
+            return Ok(false);
+        };
+        ref_name_raw.trim().to_owned()
     };
-    let ref_name = ref_name_raw.trim();
     if !ref_name.starts_with("refs/heads/") || ref_name.len() == "refs/heads/".len() {
         return Ok(false);
     }
@@ -5986,7 +6021,7 @@ fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
         return Ok(false);
     }
     let show_ref =
-        run_hardened_git_no_replace(git_toplevel, &["show-ref", "--verify", "-q", ref_name])?;
+        run_hardened_git_no_replace(git_toplevel, &["show-ref", "--verify", "-q", &ref_name])?;
     if show_ref.status.code() != Some(1) {
         return Ok(false);
     }
@@ -5999,11 +6034,11 @@ fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
         && std::str::from_utf8(&fmt.stdout).is_ok_and(|s| s.trim() == "reftable")
     {
         let exists =
-            run_hardened_git_no_replace(git_toplevel, &["show-ref", "--exists", ref_name])?;
+            run_hardened_git_no_replace(git_toplevel, &["show-ref", "--exists", &ref_name])?;
         return Ok(exists.status.code() == Some(2));
     }
     let git_path =
-        run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--git-path", ref_name])?;
+        run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--git-path", &ref_name])?;
     if !git_path.status.success() {
         return Ok(false);
     }
@@ -6618,6 +6653,9 @@ fn source_retains_two_thirds_of(
             ) else {
                 return false;
             };
+            if base_prof.has_unsignaled_function_body {
+                return false;
+            }
             let mut checked_any = false;
             if !base_prof.runtime_ids.is_empty() {
                 if !multiset_retains_two_thirds(&kept_prof.runtime_ids, &base_prof.runtime_ids) {
@@ -6630,6 +6668,40 @@ fn source_retains_two_thirds_of(
                     &kept_prof.function_body_ids,
                     &base_prof.function_body_ids,
                 ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.dynamic_imports.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.dynamic_imports,
+                    &base_prof.dynamic_imports,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.function_body_dynamic_imports.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.function_body_dynamic_imports,
+                    &base_prof.function_body_dynamic_imports,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if base_prof.function_body_literal_bytes >= 16 {
+                if kept_prof.function_body_literal_bytes.saturating_mul(3)
+                    < base_prof.function_body_literal_bytes.saturating_mul(2)
+                {
+                    return false;
+                }
+                if !base_prof.function_body_literal_tokens.is_empty()
+                    && !multiset_retains_two_thirds(
+                        &kept_prof.function_body_literal_tokens,
+                        &base_prof.function_body_literal_tokens,
+                    )
+                {
                     return false;
                 }
                 checked_any = true;
@@ -6668,11 +6740,18 @@ fn source_retains_two_thirds_of(
                 }
                 checked_any = true;
             }
-            if base_prof.runtime_ids.is_empty() && !base_prof.structural_ids.is_empty() {
+            if !base_prof.value_structural_ids.is_empty() {
                 if !multiset_retains_two_thirds(
-                    &kept_prof.structural_ids,
-                    &base_prof.structural_ids,
+                    &kept_prof.value_structural_ids,
+                    &base_prof.value_structural_ids,
                 ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.type_decl_ids.is_empty() {
+                if !multiset_retains_two_thirds(&kept_prof.type_decl_ids, &base_prof.type_decl_ids)
+                {
                     return false;
                 }
                 checked_any = true;
@@ -14184,40 +14263,155 @@ deny = ["denied/*"]
             "deeply nested ASTs on a <512 KiB stack must fail closed cleanly inside `with_oxc_stack_floor`"
         );
 
-        // On reftable repositories, `is_git_head_unborn` must accept a genuinely
-        // absent branch and reject dangling or cyclic symbolic branches.
-        let reftable_dir = tempfile::tempdir().unwrap();
-        let rt_init = std::process::Command::new("git")
-            .args(["init", "--ref-format=reftable", "-b", "main"])
-            .current_dir(reftable_dir.path())
-            .output()
-            .unwrap();
-        if rt_init.status.success() {
-            assert!(
-                is_git_head_unborn(reftable_dir.path()).unwrap(),
-                "genuinely unborn reftable HEAD must be recognized as unborn"
-            );
-            let sym_dangling = std::process::Command::new("git")
-                .args(["symbolic-ref", "refs/heads/main", "refs/heads/missing"])
-                .current_dir(reftable_dir.path())
-                .output()
-                .unwrap();
-            assert!(sym_dangling.status.success());
-            assert!(
-                !is_git_head_unborn(reftable_dir.path()).unwrap(),
-                "dangling symbolic branch HEAD -> refs/heads/main -> refs/heads/missing on reftable must not be treated as unborn"
-            );
-            let sym_cycle = std::process::Command::new("git")
-                .args(["symbolic-ref", "refs/heads/main", "refs/heads/main"])
-                .current_dir(reftable_dir.path())
-                .output()
-                .unwrap();
-            assert!(sym_cycle.status.success());
-            assert!(
-                !is_git_head_unborn(reftable_dir.path()).unwrap(),
-                "cyclic symbolic branch on reftable must not be treated as unborn"
-            );
-        }
+        // Separate dynamic-import, body-literal, unsignaled-body, value-structural,
+        // and type-declaration buckets prevent dilution and cross-bucket masking.
+        let base_body_call_lit = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const setup = a(b, c, d, a, b);\nexport const guard = (u: string) => { if (!check(u)) deny('access denied for this user by the workspace policy'); };\n";
+        let stub_body_lit_only = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const setup = a(b, c, d, a, b);\nexport const guard = (u: string) => 'access denied for this user by the workspace policy';\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_body_lit_only,
+                "index.ts",
+                base_body_call_lit,
+                "index.ts"
+            ),
+            "multi-word string literal must not dilute stripped runtime calls in `function_body_ids`"
+        );
+
+        let base_reg_imp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const boot = () => register(import('./app/bootstrap'));\n";
+        let stub_reg_imp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const boot = () => import('./app/bootstrap');\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_reg_imp, "index.ts", base_reg_imp, "index.ts"),
+            "dynamic import key must not dilute stripped wrapper call in `function_body_ids`"
+        );
+
+        let stub_dyn_redirect = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const loadApp = () => import('./app/stub');\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_dyn_redirect,
+                "index.ts",
+                base_dyn_import,
+                "index.ts"
+            ),
+            "redirecting dynamic `import()` leaf target must not pass"
+        );
+
+        let stub_dyn_forward = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const loadApp = () => import('@acme/new-shell/bootstrap');\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_dyn_forward,
+                "index.ts",
+                base_dyn_import,
+                "index.ts"
+            ),
+            "forwarding relative dynamic `import()` to a new package must not pass"
+        );
+
+        let kept_dyn_tpl_parens = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const loadApp = () => import((`../app/bootstrap`));\n";
+        assert!(
+            source_retains_two_thirds_of(
+                kept_dyn_tpl_parens,
+                "index.ts",
+                base_dyn_import,
+                "index.ts"
+            ),
+            "substitution-free template literal or parentheses around dynamic `import()` must match"
+        );
+
+        let base_num_arrow = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const timeout = () => 30_000;\n";
+        let stub_num_arrow = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const timeout = null;\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_num_arrow, "index.ts", base_num_arrow, "index.ts"),
+            "unsignaled non-empty numeric arrow body must fail closed when hollowed to `null`"
+        );
+
+        let base_jsx_footer = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Footer = () => <footer><p>Copyright 2026 Example Corp. All rights reserved.</p></footer>;\n";
+        let stub_jsx_footer = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Footer = () => null;\n";
+        let kept_jsx_footer = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Footer = () => <footer><p>Copyright 2027 Example Corp. All rights reserved.</p></footer>;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_jsx_footer,
+                "footer.tsx",
+                base_jsx_footer,
+                "footer.tsx"
+            ),
+            "hollowing a static JSX component to `() => null` must not pass"
+        );
+        assert!(
+            source_retains_two_thirds_of(
+                kept_jsx_footer,
+                "footer.tsx",
+                base_jsx_footer,
+                "footer.tsx"
+            ),
+            "minor copy edit in a static JSX component must pass"
+        );
+
+        let base_frozen_routes = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const ROUTES = Object.freeze({ home: 1, admin: 2, billing: 3, users: 4 });\n";
+        let stub_frozen_routes = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const ROUTES = Object.freeze({});\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_frozen_routes,
+                "index.ts",
+                base_frozen_routes,
+                "index.ts"
+            ),
+            "wrapper call like `Object.freeze({{}})` must not mask a hollowed object literal"
+        );
+
+        let base_routes_val = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const ROUTES = { home: 1, admin: 2, billing: 3, users: 4 };\n";
+        let stub_routes_declare = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport declare const ROUTES: { home: number; admin: number; billing: number; users: number };\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_routes_declare,
+                "index.ts",
+                base_routes_val,
+                "index.ts"
+            ),
+            "ambient `declare const` must not satisfy runtime `value_structural_ids`"
+        );
+
+        let base_iface_with_rt = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport interface ApiSchema { id: string; name: string; email: string; role: string; }\nexport const tag = a;\n";
+        let stub_iface_with_rt = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport interface ApiSchema {}\nexport const tag = a;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_iface_with_rt,
+                "index.ts",
+                base_iface_with_rt,
+                "index.ts"
+            ),
+            "surviving runtime identifier must not mask a hollowed sibling interface declaration"
+        );
+
+        let base_throw_only = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fail = () => { throw new Error(); };\n";
+        let stub_throw_ident = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fail = () => __throw__;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_throw_ident,
+                "index.ts",
+                base_throw_only,
+                "index.ts"
+            ),
+            "identifier `__throw__` must not collide with the non-identifier throw sentinel"
+        );
+
+        let base_quoted_keys = b"import { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const map = { 'home-route-key': b, 'admin-route-key': c, 'billing-route-key': d };\n";
+        let kept_unquoted_keys = b"import { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const map = { 'home-route-key': b, 'admin-route-key': c, 'billing-route-key': d };\n";
+        let base_quoted_ident_keys = b"import { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const map = { 'homeRouteKey': b, 'adminRouteKey': c, 'billingRouteKey': d };\n";
+        let kept_unquoted_ident_keys = b"import { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const map = { homeRouteKey: b, adminRouteKey: c, billingRouteKey: d };\n";
+        assert!(
+            source_retains_two_thirds_of(
+                kept_unquoted_keys,
+                "index.ts",
+                base_quoted_keys,
+                "index.ts"
+            ) && source_retains_two_thirds_of(
+                kept_unquoted_ident_keys,
+                "index.ts",
+                base_quoted_ident_keys,
+                "index.ts"
+            ),
+            "unquoting static object property keys must not trigger literal mismatch"
+        );
 
         // 3. Local dependency sharing a target path across `dependencies` and
         //    `optionalDependencies` must keep BOTH package roots so nested child
@@ -14625,5 +14819,78 @@ deny = ["apps/*"]
                     && t.head_value == "<not_in_workspaces>"),
             "orphan branch with unborn HEAD must still detect staged evictions via index: {report_unborn:#?}"
         );
+    }
+
+    #[test]
+    fn unborn_head_detection_rejects_dangling_and_cyclic_symrefs_on_files_and_reftable() {
+        // 1. Files backend: single-hop `read_head_first_hop_ref` and `is_git_head_unborn`
+        //    must reject chained dangling symrefs (`HEAD -> refs/heads/main -> refs/heads/missing`).
+        let files_dir = tempfile::tempdir().unwrap();
+        let init_files = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(files_dir.path())
+            .output()
+            .unwrap();
+        assert!(init_files.status.success());
+        assert_eq!(
+            read_head_first_hop_ref(files_dir.path())
+                .unwrap()
+                .as_deref(),
+            Some("refs/heads/main")
+        );
+        assert!(is_git_head_unborn(files_dir.path()).unwrap());
+
+        let sym_files_dangling = std::process::Command::new("git")
+            .args(["symbolic-ref", "refs/heads/main", "refs/heads/missing"])
+            .current_dir(files_dir.path())
+            .output()
+            .unwrap();
+        assert!(sym_files_dangling.status.success());
+        assert_eq!(
+            read_head_first_hop_ref(files_dir.path())
+                .unwrap()
+                .as_deref(),
+            Some("refs/heads/main"),
+            "legacy files fallback must return the first-hop target without recursing"
+        );
+        assert!(
+            !is_git_head_unborn(files_dir.path()).unwrap(),
+            "dangling symbolic branch HEAD -> refs/heads/main -> refs/heads/missing on files backend must not be treated as unborn"
+        );
+
+        // 2. Reftable backend (Git >= 2.45): accept genuinely absent branch and
+        //    reject dangling or cyclic symbolic branches.
+        let reftable_dir = tempfile::tempdir().unwrap();
+        let rt_init = std::process::Command::new("git")
+            .args(["init", "--ref-format=reftable", "-b", "main"])
+            .current_dir(reftable_dir.path())
+            .output()
+            .unwrap();
+        if rt_init.status.success() {
+            assert!(
+                is_git_head_unborn(reftable_dir.path()).unwrap(),
+                "genuinely unborn reftable HEAD must be recognized as unborn"
+            );
+            let sym_dangling = std::process::Command::new("git")
+                .args(["symbolic-ref", "refs/heads/main", "refs/heads/missing"])
+                .current_dir(reftable_dir.path())
+                .output()
+                .unwrap();
+            assert!(sym_dangling.status.success());
+            assert!(
+                !is_git_head_unborn(reftable_dir.path()).unwrap(),
+                "dangling symbolic branch HEAD -> refs/heads/main -> refs/heads/missing on reftable must not be treated as unborn"
+            );
+            let sym_cycle = std::process::Command::new("git")
+                .args(["symbolic-ref", "refs/heads/main", "refs/heads/main"])
+                .current_dir(reftable_dir.path())
+                .output()
+                .unwrap();
+            assert!(sym_cycle.status.success());
+            assert!(
+                !is_git_head_unborn(reftable_dir.path()).unwrap(),
+                "cyclic symbolic branch on reftable must not be treated as unborn"
+            );
+        }
     }
 }
