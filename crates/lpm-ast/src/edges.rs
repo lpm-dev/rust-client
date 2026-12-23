@@ -25,13 +25,14 @@ use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     AccessorProperty, AccessorPropertyType, Argument, ArrowFunctionBody,
-    AssignmentTargetPropertyProperty, BindingIdentifier, BindingProperty, CallExpression, Class,
-    Directive, ExportAllDeclaration, ExportFromDeclaration, ExportNamedDeclaration, Expression,
-    FormalParameters, Function, FunctionBody, IdentifierReference, ImportDeclaration,
-    ImportExpression, JSXMemberExpression, JSXText, MethodDefinition, MethodDefinitionType,
-    ObjectMethodProperty, ObjectProperty, PrivateFieldExpression, PropertyDefinition,
-    PropertyDefinitionType, RegExpLiteral, Statement, StaticBlock, StaticMemberExpression,
-    StringLiteral, TSAsExpression, TSClassImplements, TSEnumDeclaration, TSEnumMember,
+    AssignmentTargetPropertyIdentifier, AssignmentTargetPropertyProperty, BindingIdentifier,
+    BindingProperty, CallExpression, Class, Directive, ExportAllDeclaration, ExportFromDeclaration,
+    ExportNamedDeclaration, Expression, FormalParameters, Function, FunctionBody,
+    IdentifierReference, ImportDeclaration, ImportExpression, JSXFragment, JSXMemberExpression,
+    JSXOpeningElement, JSXText, MethodDefinition, MethodDefinitionType, ObjectMethodProperty,
+    ObjectProperty, PrivateFieldExpression, PropertyDefinition, PropertyDefinitionType,
+    PropertyKey, RegExpLiteral, Statement, StaticBlock, StaticMemberExpression, StringLiteral,
+    TSAsExpression, TSClassImplements, TSEnumDeclaration, TSEnumMember,
     TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType,
     TSInterfaceDeclaration, TSMethodSignature, TSModuleReference, TSNamespaceDeclaration,
     TSPropertySignature, TSSatisfiesExpression, TSType, TSTypeAliasDeclaration, TSTypeAnnotation,
@@ -40,10 +41,11 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
-    walk_accessor_property, walk_arrow_function_body, walk_assignment_target_property_property,
-    walk_binding_property, walk_call_expression, walk_class, walk_expression,
-    walk_formal_parameters, walk_function, walk_function_body, walk_import_expression,
-    walk_jsx_member_expression, walk_method_definition, walk_object_method_property,
+    walk_accessor_property, walk_arrow_function_body, walk_assignment_target_property_identifier,
+    walk_assignment_target_property_property, walk_binding_property, walk_call_expression,
+    walk_class, walk_expression, walk_formal_parameters, walk_function, walk_function_body,
+    walk_import_expression, walk_jsx_fragment, walk_jsx_member_expression,
+    walk_jsx_opening_element, walk_method_definition, walk_object_method_property,
     walk_object_property, walk_property_definition, walk_statement, walk_static_block,
     walk_throw_statement, walk_ts_enum_declaration, walk_ts_external_module_declaration,
     walk_ts_global_declaration, walk_ts_import_equals_declaration, walk_ts_import_type,
@@ -2790,11 +2792,15 @@ pub struct SmallWiringAstProfile {
     /// method, or static-block bodies.
     pub function_body_jsx_text_bytes: usize,
     /// `true` if a top-level function, arrow, method, or class static-block
-    /// body is non-empty yet produced no runtime identifier, dynamic import,
-    /// body literal word token, or JSX text word token (e.g. `() => 30_000`,
+    /// body is non-empty yet produced no runtime identifier, no dynamic import,
+    /// and fewer than 16 tokenized literal/JSX bytes (e.g. `() => 30_000`,
     /// `() => [101, 202]`, `() => "================"`), forcing fail-closed
     /// rejection so structural binding names alone cannot pass hollowed bodies.
     pub has_unsignaled_function_body: bool,
+    /// `true` if the file contains any runtime JSX element or fragment, so
+    /// short top-level JSX attribute literals (e.g. `<a href="/pay/start" />`)
+    /// are checked even when `literal_bytes < 16` and no JSX text is present.
+    pub has_jsx: bool,
     /// Local value `export { a, b }` specifiers, tracked separately from
     /// `runtime_ids` so an export list cannot mask hollowed runtime calls and
     /// runtime calls cannot mask dropped exports.
@@ -2805,10 +2811,18 @@ pub struct SmallWiringAstProfile {
     pub local_type_export_ids: HashMap<String, usize>,
     /// Non-ambient runtime structural symbols (top-level/class/enum binding
     /// names, static object/class property/method keys, and enum members),
-    /// kept distinct from `type_decl_ids` so ambient `declare` declarations
-    /// cannot substitute for runtime values and runtime calls cannot mask
-    /// hollowed object tables.
+    /// kept distinct from `type_decl_ids` and `binding_key_ids` so ambient
+    /// `declare` declarations cannot substitute for runtime values and
+    /// destructuring keys cannot inflate or mask top-level bindings.
     pub value_structural_ids: HashMap<String, usize>,
+    /// Top-level destructuring and object-assignment property keys (e.g.
+    /// `const { 'production-api-url': url } = cfg` or `({ url } = cfg)`),
+    /// kept separate from `value_structural_ids` so bindings and keys cannot
+    /// dilute each other.
+    pub binding_key_ids: HashMap<String, usize>,
+    /// Destructuring and object-assignment property keys inside function,
+    /// arrow, method, or static-block bodies.
+    pub function_body_binding_key_ids: HashMap<String, usize>,
     /// Type and ambient declaration symbols (interface, type-alias, ambient
     /// `declare` blocks, and abstract/overload class members, parameters, and
     /// generic references), checked conjunctively alongside runtime buckets.
@@ -2984,6 +2998,20 @@ pub fn extract_small_wiring_ast_profile(
                     &mut self.profile.type_decl_ids
                 } else {
                     &mut self.profile.value_structural_ids
+                };
+                *map.entry(name.to_owned()).or_default() += 1;
+            }
+        }
+
+        #[inline]
+        fn record_binding_key(&mut self, name: &str) {
+            if !name.is_empty() {
+                let map = if self.in_type_decl > 0 {
+                    &mut self.profile.type_decl_ids
+                } else if self.fn_body_depth > 0 {
+                    &mut self.profile.function_body_binding_key_ids
+                } else {
+                    &mut self.profile.binding_key_ids
                 };
                 *map.entry(name.to_owned()).or_default() += 1;
             }
@@ -3425,6 +3453,24 @@ pub fn extract_small_wiring_ast_profile(
             }
             walk_jsx_member_expression(self, it);
         }
+        fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if self.in_type_decl == 0 {
+                self.profile.has_jsx = true;
+            }
+            walk_jsx_opening_element(self, it);
+        }
+        fn visit_jsx_fragment(&mut self, it: &JSXFragment<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if self.in_type_decl == 0 {
+                self.profile.has_jsx = true;
+            }
+            walk_jsx_fragment(self, it);
+        }
         fn visit_jsx_text(&mut self, it: &JSXText<'a>) {
             if self.in_type_decl == 0 {
                 let trimmed = it.value.as_str().trim();
@@ -3442,14 +3488,22 @@ pub fn extract_small_wiring_ast_profile(
             if self.reached_floor() {
                 return;
             }
-            if let Some(spn) = it.key.static_name() {
-                if let Some(name) = spn.as_str() {
-                    self.record_structural(name);
-                }
+            if let Some(name) = static_property_key_name(&it.key) {
+                self.record_binding_key(&name);
                 self.visit_binding_pattern(&it.value);
             } else {
                 walk_binding_property(self, it);
             }
+        }
+        fn visit_assignment_target_property_identifier(
+            &mut self,
+            it: &AssignmentTargetPropertyIdentifier<'a>,
+        ) {
+            if self.reached_floor() {
+                return;
+            }
+            self.record_binding_key(it.binding.name.as_str());
+            walk_assignment_target_property_identifier(self, it);
         }
         fn visit_assignment_target_property_property(
             &mut self,
@@ -3458,10 +3512,8 @@ pub fn extract_small_wiring_ast_profile(
             if self.reached_floor() {
                 return;
             }
-            if let Some(spn) = it.name.static_name() {
-                if let Some(name) = spn.as_str() {
-                    self.record_structural(name);
-                }
+            if let Some(name) = static_property_key_name(&it.name) {
+                self.record_binding_key(&name);
                 self.visit_assignment_target_maybe_default(&it.binding);
             } else {
                 walk_assignment_target_property_property(self, it);
@@ -4810,23 +4862,30 @@ fn parse_edges_from_source_inner(
     ))
 }
 
-fn static_string_from_expr<'a>(mut expr: &'a Expression<'a>) -> Option<&'a str> {
-    let mut depth = 0usize;
+fn static_property_key_name(key: &PropertyKey<'_>) -> Option<String> {
+    if let Some(spn) = key.static_name() {
+        return spn.as_str().map(str::to_owned);
+    }
+    key.as_expression()
+        .and_then(static_string_from_expr)
+        .map(str::to_owned)
+}
+
+fn unwrap_ts_and_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     loop {
-        if depth > 64 {
-            return None;
-        }
-        depth += 1;
         match expr {
             Expression::ParenthesizedExpression(e) => expr = &e.expression,
             Expression::TSAsExpression(e) => expr = &e.expression,
             Expression::TSSatisfiesExpression(e) => expr = &e.expression,
             Expression::TSNonNullExpression(e) => expr = &e.expression,
             Expression::TSTypeAssertion(e) => expr = &e.expression,
-            _ => break,
+            _ => return expr,
         }
     }
-    match expr {
+}
+
+fn static_string_from_expr<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
+    match unwrap_ts_and_parens(expr) {
         Expression::StringLiteral(lit) => lit.value.as_str(),
         Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() && tpl.quasis.len() == 1 => {
             tpl.quasis[0].value.cooked.as_ref().and_then(|s| s.as_str())
@@ -4840,11 +4899,13 @@ fn static_string_from_arg<'a>(arg: &'a Argument<'a>) -> Option<&'a str> {
 }
 
 fn is_require_callee(callee: &Expression<'_>) -> bool {
-    match callee {
+    match unwrap_ts_and_parens(callee) {
         Expression::Identifier(ident) => ident.name.as_str() == "require",
         Expression::StaticMemberExpression(member) => {
-            matches!(&member.object, Expression::Identifier(obj) if obj.name.as_str() == "module")
-                && member.property.name.as_str() == "require"
+            matches!(
+                unwrap_ts_and_parens(&member.object),
+                Expression::Identifier(obj) if obj.name.as_str() == "module"
+            ) && member.property.name.as_str() == "require"
         }
         _ => false,
     }

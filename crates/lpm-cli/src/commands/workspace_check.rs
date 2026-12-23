@@ -6081,6 +6081,12 @@ fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
             run_hardened_git_no_replace(git_toplevel, &["show-ref", "--exists", &ref_name])?;
         return Ok(exists.status.code() == Some(2));
     }
+    // Verify the raw `HEAD` file/symlink directly on the files backend too so
+    // corrupt `HEAD` contents truncated at a NUL byte by git's C string parser
+    // are rejected even on modern Git.
+    if read_head_first_hop_ref(git_toplevel)?.as_deref() != Some(ref_name.as_str()) {
+        return Ok(false);
+    }
     let git_path =
         run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--git-path", &ref_name])?;
     if !git_path.status.success() {
@@ -6809,7 +6815,7 @@ fn source_retains_two_thirds_of(
                 checked_any = true;
             }
             if !base_prof.literal_tokens.is_empty()
-                && (base_prof.literal_bytes >= 16 || !base_prof.jsx_text_tokens.is_empty())
+                && (base_prof.literal_bytes >= 16 || base_prof.has_jsx)
             {
                 if !multiset_retains_two_thirds(
                     &kept_prof.literal_tokens,
@@ -6831,6 +6837,24 @@ fn source_retains_two_thirds_of(
                 if !multiset_retains_two_thirds(
                     &kept_prof.value_structural_ids,
                     &base_prof.value_structural_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.binding_key_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.binding_key_ids,
+                    &base_prof.binding_key_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.function_body_binding_key_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.function_body_binding_key_ids,
+                    &base_prof.function_body_binding_key_ids,
                 ) {
                     return false;
                 }
@@ -14675,11 +14699,20 @@ deny = ["denied/*"]
             "relative `.` and `./index.js` dynamic imports must normalize to the same key"
         );
 
-        // Boundary edge extraction must unwrap TypeScript casts on dynamic `import()` and `require()`.
+        // Boundary edge extraction must unwrap arbitrary parentheses and TypeScript
+        // casts on dynamic `import()`, `require()`, and wrapped `require` callees.
         let ts_cast_dir = tempfile::tempdir().unwrap();
+        let parens_65 = "(".repeat(65);
+        let close_65 = ")".repeat(65);
         std::fs::write(
             ts_cast_dir.path().join("index.ts"),
-            "export const a = import('../../denied/a' as string); export const b = require('../../denied/b' as const);\n",
+            format!(
+                "export const a = import('../../denied/a' as string);\n\
+                 export const b = require('../../denied/b' as const);\n\
+                 export const c = import({parens_65}'../../denied/c65'{close_65});\n\
+                 export const d = (require as any)('../../denied/d' as string);\n\
+                 export const e = (module as any).require('../../denied/e' as const);\n"
+            ),
         )
         .unwrap();
         let ts_cast_scan = lpm_ast::edges::scan_member_edges_checked(ts_cast_dir.path()).unwrap();
@@ -14689,8 +14722,76 @@ deny = ["denied/*"]
             .flat_map(|f| f.edges.iter().map(|e| e.specifier.as_str()))
             .collect();
         assert!(
-            specs.contains(&"../../denied/a") && specs.contains(&"../../denied/b"),
-            "boundary edge scanner must unwrap TypeScript casts around static import/require specifiers: {specs:?}"
+            specs.contains(&"../../denied/a")
+                && specs.contains(&"../../denied/b")
+                && specs.contains(&"../../denied/c65")
+                && specs.contains(&"../../denied/d")
+                && specs.contains(&"../../denied/e"),
+            "boundary edge scanner must unwrap arbitrary parens and TypeScript casts around import/require specifiers and callees: {specs:?}"
+        );
+
+        // Destructuring/assignment keys stay in their own bucket (never inflating
+        // `value_structural_ids` or masking replaced keys), shorthand vs explicit
+        // assignment keys match, computed TS-cast keys are normalized, and all
+        // top-level JSX shapes enforce short attribute literals.
+        let base_destr_plus_export = b"import { cfg } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport const { store } = cfg, retries = 5;\n";
+        let stub_destr_drop_export = b"import { cfg } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport const { store } = cfg;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_destr_drop_export,
+                "index.ts",
+                base_destr_plus_export,
+                "index.ts"
+            ),
+            "destructuring key must not double-count in `value_structural_ids` and mask dropped sibling export"
+        );
+
+        let base_assign_with_siblings = b"import { config } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport let url, port; ({ 'production-api-url': url } = config);\n";
+        let stub_assign_with_siblings = b"import { config } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport let url, port; ({ stub: url } = config);\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_assign_with_siblings,
+                "index.ts",
+                base_assign_with_siblings,
+                "index.ts"
+            ),
+            "unrelated bindings must not mask a replaced assignment property key"
+        );
+
+        let base_assign_explicit = b"import { config } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport let url; ({ url: url } = config);\n";
+        let kept_assign_shorthand = b"import { config } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport let url; ({ url } = config);\n";
+        assert!(
+            source_retains_two_thirds_of(
+                kept_assign_shorthand,
+                "index.ts",
+                base_assign_explicit,
+                "index.ts"
+            ),
+            "simplifying explicit assignment key `{{ url: url }}` to shorthand `{{ url }}` must pass"
+        );
+
+        let base_computed_cast_assign = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fn2 = () => { ({ ['assign-key-long-name' as const]: [] } = {}); return 30_000; };\n";
+        let stub_computed_cast_assign = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fn2 = () => 'assign-key-long-name';\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_computed_cast_assign,
+                "index.ts",
+                base_computed_cast_assign,
+                "index.ts"
+            ),
+            "computed TS-cast static assignment key must not suppress unsignaled body detection"
+        );
+
+        let base_self_closing_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const link = <Btn href=\"/pay/start\" />;\n";
+        let stub_self_closing_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const link = <Btn href=\"\" />;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_self_closing_jsx,
+                "link.tsx",
+                base_self_closing_jsx,
+                "link.tsx"
+            ),
+            "hollowing a short attribute on a textless self-closing JSX element must not pass"
         );
 
         // 3. Local dependency sharing a target path across `dependencies` and
@@ -15146,8 +15247,13 @@ deny = ["apps/*"]
         let head_file = files_dir.path().join(".git/HEAD");
         std::fs::write(&head_file, b"ref: refs/heads/main\0evil\n").unwrap();
         assert_eq!(read_head_first_hop_ref(files_dir.path()).unwrap(), None);
+        assert!(
+            !is_git_head_unborn(files_dir.path()).unwrap(),
+            "NUL-corrupted HEAD must be rejected by is_git_head_unborn even on modern Git"
+        );
         std::fs::write(&head_file, b"ref: refs/heads/main\nextra\n").unwrap();
         assert_eq!(read_head_first_hop_ref(files_dir.path()).unwrap(), None);
+        assert!(!is_git_head_unborn(files_dir.path()).unwrap());
         std::fs::write(&head_file, b"ref: refs/heads/bad..name\n").unwrap();
         assert!(!is_git_head_unborn(files_dir.path()).unwrap());
         #[cfg(unix)]
