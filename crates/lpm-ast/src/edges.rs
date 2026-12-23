@@ -1210,6 +1210,7 @@ pub fn resolve_edge_targets_with_root(
         scan,
         canonical_workspace_root,
         None,
+        None,
         false,
     )
 }
@@ -1241,14 +1242,16 @@ pub type NestedSubpathImportsOverlay = HashMap<String, Arc<SubpathImportsMap>>;
 
 /// Resolve a single `ModuleEdge` with an optional overlay of additional nested
 /// `package.json#imports` maps (such as skipped-directory manifests discovered
-/// on demand) without cloning `MemberEdgeScan`, supporting case-insensitive
-/// directory lookups on macOS and Windows.
+/// on demand) without cloning `MemberEdgeScan`, supporting O(1) case-insensitive
+/// directory lookups on macOS and Windows via `regular_nested_norm_index`.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_edge_targets_with_nested_overlay(
     member_rel_dir: &str,
     edge: &ModuleEdge,
     scan: &MemberEdgeScan,
     canonical_workspace_root: Option<&Path>,
     extra_nested_imports: Option<&NestedSubpathImportsOverlay>,
+    regular_nested_norm_index: Option<&HashMap<String, String>>,
     case_insensitive_dirs: bool,
 ) -> Vec<WorkspaceEdgeTarget> {
     resolve_edge_targets_with_nested_overlay_and_lexical_paths(
@@ -1380,10 +1383,17 @@ fn resolve_edge_targets_with_nested_overlay_and_lexical_paths(
                     } else {
                         scan.nested_subpath_imports.get(dir_cursor).or_else(|| {
                             if case_insensitive_dirs {
-                                scan.nested_subpath_imports
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case(dir_cursor))
-                                    .map(|(_, v)| v)
+                                if let Some(norm_idx) = regular_nested_norm_index {
+                                    norm_cursor
+                                        .as_deref()
+                                        .and_then(|norm| norm_idx.get(norm))
+                                        .and_then(|orig| scan.nested_subpath_imports.get(orig))
+                                } else {
+                                    scan.nested_subpath_imports
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(dir_cursor))
+                                        .map(|(_, v)| v)
+                                }
                             } else {
                                 None
                             }
