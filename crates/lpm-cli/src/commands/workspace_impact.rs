@@ -442,20 +442,36 @@ pub fn compute_workspace_impact(
                                     if resolved_file == src_ws_file {
                                         continue;
                                     }
-                                    if let Some(s_idx) = src_idx
-                                        && let Some(Some(dst_idx)) = file_owner.get(&resolved_file)
-                                        && *dst_idx != s_idx
-                                    {
-                                        member_ast_reverse_edges[*dst_idx].insert(s_idx);
-                                    } else if let Some(s_idx) = src_idx
-                                        && !is_inside_rel_dir(&resolved_file, src_rel_dir)
-                                        && let Some(dst_idx) = find_owning_member_by_lookup(
-                                            &member_by_dir_lookup,
-                                            &resolved_file,
-                                        )
-                                        && dst_idx != s_idx
-                                    {
-                                        member_ast_reverse_edges[dst_idx].insert(s_idx);
+                                    if let Some(s_idx) = src_idx {
+                                        if let Some(Some(dst_idx)) = file_owner.get(&resolved_file)
+                                            && *dst_idx != s_idx
+                                        {
+                                            member_ast_reverse_edges[*dst_idx].insert(s_idx);
+                                        } else if !is_inside_rel_dir(&resolved_file, src_rel_dir)
+                                            && let Some(dst_idx) = find_owning_member_by_lookup(
+                                                &member_by_dir_lookup,
+                                                &resolved_file,
+                                            )
+                                            && dst_idx != s_idx
+                                        {
+                                            member_ast_reverse_edges[dst_idx].insert(s_idx);
+                                        }
+                                        if via != EdgeResolutionVia::TsconfigBaseUrl {
+                                            for lex_alias in scan
+                                                .lexical_aliases_for_canonical_path(&resolved_file)
+                                            {
+                                                if !is_inside_rel_dir(lex_alias, src_rel_dir)
+                                                    && let Some(dst_idx) =
+                                                        find_owning_member_by_lookup(
+                                                            &member_by_dir_lookup,
+                                                            lex_alias,
+                                                        )
+                                                    && dst_idx != s_idx
+                                                {
+                                                    member_ast_reverse_edges[dst_idx].insert(s_idx);
+                                                }
+                                            }
+                                        }
                                     }
                                     let bucket =
                                         reverse_file_edges.entry(resolved_file).or_default();
@@ -478,14 +494,33 @@ pub fn compute_workspace_impact(
                                 }
                             } else if via != EdgeResolutionVia::TsconfigBaseUrl
                                 && let Some(s_idx) = src_idx
-                                && !is_inside_rel_dir(&workspace_rel_path, src_rel_dir)
-                                && let Some(dst_idx) = find_owning_member_by_lookup(
-                                    &member_by_dir_lookup,
-                                    &workspace_rel_path,
-                                )
-                                && dst_idx != s_idx
                             {
-                                member_ast_reverse_edges[dst_idx].insert(s_idx);
+                                if !is_inside_rel_dir(&workspace_rel_path, src_rel_dir)
+                                    && let Some(dst_idx) = find_owning_member_by_lookup(
+                                        &member_by_dir_lookup,
+                                        &workspace_rel_path,
+                                    )
+                                    && dst_idx != s_idx
+                                {
+                                    member_ast_reverse_edges[dst_idx].insert(s_idx);
+                                } else {
+                                    // Preserve member-level dependency attribution when a
+                                    // symlinked output dir (e.g. `packages/ui/dist -> ../../out/ui`)
+                                    // rewrote the target outside the owning member.
+                                    for lex_alias in
+                                        scan.lexical_aliases_for_canonical_path(&workspace_rel_path)
+                                    {
+                                        if !is_inside_rel_dir(lex_alias, src_rel_dir)
+                                            && let Some(dst_idx) = find_owning_member_by_lookup(
+                                                &member_by_dir_lookup,
+                                                lex_alias,
+                                            )
+                                            && dst_idx != s_idx
+                                        {
+                                            member_ast_reverse_edges[dst_idx].insert(s_idx);
+                                        }
+                                    }
+                                }
                             }
                         }
                         WorkspaceEdgeTarget::Package {
@@ -544,6 +579,21 @@ pub fn compute_workspace_impact(
                                         });
                                     }
                                 }
+                            }
+                        }
+                        WorkspaceEdgeTarget::EscapesWorkspace {
+                            raw_specifier,
+                            via: EdgeResolutionVia::TsconfigPath,
+                        } => {
+                            if let Some(s_idx) = src_idx
+                                && !is_inside_rel_dir(&raw_specifier, src_rel_dir)
+                                && let Some(dst_idx) = find_owning_member_by_lookup(
+                                    &member_by_dir_lookup,
+                                    &raw_specifier,
+                                )
+                                && dst_idx != s_idx
+                            {
+                                member_ast_reverse_edges[dst_idx].insert(s_idx);
                             }
                         }
                         WorkspaceEdgeTarget::EscapesWorkspace { .. } => {}
@@ -2062,6 +2112,92 @@ mod tests {
                 &catalogs,
             ),
             Some(0)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn impact_attributes_member_dependencies_through_symlinked_build_output_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/ui/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/app/src")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"sym-dist-ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/ui/package.json"),
+            r#"{"name":"@acme/ui","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/ui/src/button.ts"),
+            "export const Button = () => 'ok';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/package.json"),
+            r#"{"name":"@acme/app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@ui/*":["../ui/dist/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/src/index.ts"),
+            "import { Button } from '@ui/button';\nexport const x = Button;\n",
+        )
+        .unwrap();
+
+        let ws = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+
+        // 1. Dangling in-workspace build output symlink (`packages/ui/dist -> ../../out/ui`).
+        std::os::unix::fs::symlink("../../out/ui", root.join("packages/ui/dist")).unwrap();
+        let report_dangling =
+            compute_workspace_impact(&ws, root, "packages/ui/src/button.ts").unwrap();
+        assert!(
+            report_dangling
+                .affected_members
+                .iter()
+                .any(|m| m.name == "@acme/app"),
+            "dangling in-workspace dist symlink must keep @acme/app impacted: {:#?}",
+            report_dangling.affected_members
+        );
+
+        // 2. Built in-workspace build output symlink (`out/ui/button.js` exists).
+        std::fs::create_dir_all(root.join("out/ui")).unwrap();
+        std::fs::write(root.join("out/ui/button.js"), "export const Button = 1;\n").unwrap();
+        let report_built =
+            compute_workspace_impact(&ws, root, "packages/ui/src/button.ts").unwrap();
+        assert!(
+            report_built
+                .affected_members
+                .iter()
+                .any(|m| m.name == "@acme/app"),
+            "built in-workspace dist symlink must keep @acme/app impacted: {:#?}",
+            report_built.affected_members
+        );
+
+        // 3. Out-of-tree build output symlink (`packages/ui/dist -> <outside>/ui`).
+        std::fs::remove_file(root.join("packages/ui/dist")).unwrap();
+        let ext_out = outside.path().join("ui");
+        std::fs::create_dir_all(&ext_out).unwrap();
+        std::os::unix::fs::symlink(&ext_out, root.join("packages/ui/dist")).unwrap();
+        let report_out = compute_workspace_impact(&ws, root, "packages/ui/src/button.ts").unwrap();
+        assert!(
+            report_out
+                .affected_members
+                .iter()
+                .any(|m| m.name == "@acme/app"),
+            "out-of-tree dist symlink must still attribute @acme/app -> @acme/ui: {:#?}",
+            report_out.affected_members
         );
     }
 }

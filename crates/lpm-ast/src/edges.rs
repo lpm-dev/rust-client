@@ -436,17 +436,27 @@ pub struct DiscoveredSymlink {
     pub raw_target: String,
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TsconfigBaseKind {
+    #[default]
+    WorkspaceRel,
+    ExternalAbs,
+    EscapesAlways,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TsconfigPathMapping {
     pub pattern: String,
     pub targets: Vec<String>,
-    /// Workspace-relative (or member-relative when `workspace_root` is unset)
+    /// Workspace-relative (or member-relative when `workspace_root` is unset,
+    /// or normalized external absolute directory when `base_dir_kind == ExternalAbs`)
     /// base directory against which `targets` are resolved.
     pub base_dir: String,
-    /// `true` when the effective `baseUrl` escaped the workspace root or used
-    /// a protocol URL so non-absolute targets fail closed as `EscapesWorkspace`.
     #[serde(default)]
-    pub base_dir_escapes: bool,
+    pub base_dir_kind: TsconfigBaseKind,
 }
 
 mod serde_arc_vec {
@@ -570,10 +580,8 @@ pub struct MemberEdgeScan {
     pub(crate) tsconfig_path_index: Option<Arc<TsconfigPathIndex>>,
     /// `(base_dir_rel_to_workspace_or_member, base_url_rel_to_base_dir)`
     pub tsconfig_base_url: Option<(String, String)>,
-    /// `true` when `tsconfig_base_url` resolved to a protocol URL or escaped
-    /// outside the workspace root.
     #[serde(default)]
-    pub(crate) tsconfig_base_url_escapes: bool,
+    pub(crate) tsconfig_base_url_kind: TsconfigBaseKind,
     /// Symlink or case-variant ancestor boundaries `(lex_prefix, canon_prefix)`
     /// discovered while loading `tsconfig.json` files (`None` marks an outward
     /// symlink that escapes the workspace root). Applied purely in-memory at
@@ -589,6 +597,31 @@ pub struct MemberEdgeScan {
     pub symlinks: Vec<DiscoveredSymlink>,
 }
 
+impl MemberEdgeScan {
+    /// Yield lexical workspace-relative directory prefixes that rewrite to a
+    /// non-root ancestor of `canonical_path` (for example, `packages/ui/dist`
+    /// when `packages/ui/dist -> ../../out/ui` and `canonical_path` is
+    /// `out/ui/index`).
+    pub fn lexical_aliases_for_canonical_path<'a>(
+        &'a self,
+        canonical_path: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        self.tsconfig_anchor_rewrites
+            .iter()
+            .filter_map(move |(lex, canon_opt)| {
+                let canon = canon_opt.as_deref()?;
+                if canon.is_empty() || canon == "." {
+                    return None;
+                }
+                let matches = canonical_path == canon
+                    || canonical_path
+                        .strip_prefix(canon)
+                        .is_some_and(|rest| rest.starts_with('/'));
+                matches.then_some(lex.as_str())
+            })
+    }
+}
+
 impl PartialEq for MemberEdgeScan {
     fn eq(&self, other: &Self) -> bool {
         self.files == other.files
@@ -597,7 +630,7 @@ impl PartialEq for MemberEdgeScan {
             && self.nested_package_errors == other.nested_package_errors
             && self.tsconfig_paths == other.tsconfig_paths
             && self.tsconfig_base_url == other.tsconfig_base_url
-            && self.tsconfig_base_url_escapes == other.tsconfig_base_url_escapes
+            && self.tsconfig_base_url_kind == other.tsconfig_base_url_kind
             && self.tsconfig_anchor_rewrites == other.tsconfig_anchor_rewrites
             && self.package_exports == other.package_exports
             && self.package_entrypoints == other.package_entrypoints
@@ -749,6 +782,21 @@ fn resolve_relative_posix_path_raw(
     )
 }
 
+fn join_posix_rel_on_path(base: &Path, posix_rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in posix_rel.split(['/', '\\']) {
+        if !seg.is_empty() && seg != "." {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn is_windows_drive_prefixed_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 fn normalize_relative_segments(base_dir: &str, rel_spec: &str) -> Option<String> {
     let mut stack: Vec<&str> = Vec::new();
     for segment in base_dir.split('/') {
@@ -762,7 +810,17 @@ fn normalize_relative_segments(base_dir: &str, rel_spec: &str) -> Option<String>
             ".." => {
                 stack.pop()?;
             }
-            other => stack.push(other),
+            other => {
+                if is_windows_drive_prefixed_segment(other)
+                    || matches!(
+                        Path::new(other).components().next(),
+                        Some(Component::Prefix(_) | Component::RootDir)
+                    )
+                {
+                    return None;
+                }
+                stack.push(other);
+            }
         }
     }
     Some(stack.join("/"))
@@ -889,23 +947,23 @@ fn resolve_tsconfig_alias_with_index(
     paths: &[TsconfigPathMapping],
     index: Option<&TsconfigPathIndex>,
     base_url: Option<&(String, String)>,
-    base_url_escapes: bool,
-) -> Vec<(String, bool, String, EdgeResolutionVia)> {
+    base_url_kind: TsconfigBaseKind,
+) -> Vec<(String, TsconfigBaseKind, String, EdgeResolutionVia)> {
     let Some(idx) = index else {
-        return resolve_tsconfig_alias_inner(specifier, paths, base_url, base_url_escapes);
+        return resolve_tsconfig_alias_inner(specifier, paths, base_url, base_url_kind);
     };
     let clean = strip_query_and_fragment(specifier);
     if let Some(indices) = idx.exact.get(clean) {
         let mut exact_out = Vec::new();
         for &i in indices {
             let Some(mapping) = paths.get(i) else {
-                return resolve_tsconfig_alias_inner(specifier, paths, base_url, base_url_escapes);
+                return resolve_tsconfig_alias_inner(specifier, paths, base_url, base_url_kind);
             };
             for target in &mapping.targets {
                 if target.len() <= MAX_EXPANDED_SPECIFIER_BYTES {
                     exact_out.push((
                         mapping.base_dir.clone(),
-                        mapping.base_dir_escapes,
+                        mapping.base_dir_kind,
                         target.clone(),
                         EdgeResolutionVia::TsconfigPath,
                     ));
@@ -960,14 +1018,14 @@ fn resolve_tsconfig_alias_with_index(
         let mut out = Vec::new();
         for (prefix_len, suffix_len, m_idx) in best_matches {
             let Some(mapping) = paths.get(m_idx) else {
-                return resolve_tsconfig_alias_inner(specifier, paths, base_url, base_url_escapes);
+                return resolve_tsconfig_alias_inner(specifier, paths, base_url, base_url_kind);
             };
             let wildcard = &clean[prefix_len..clean.len() - suffix_len];
             for target in &mapping.targets {
                 if let Some(expanded) = expand_wildcard_bounded(target, wildcard) {
                     out.push((
                         mapping.base_dir.clone(),
-                        mapping.base_dir_escapes,
+                        mapping.base_dir_kind,
                         expanded,
                         EdgeResolutionVia::TsconfigPath,
                     ));
@@ -984,7 +1042,7 @@ fn resolve_tsconfig_alias_with_index(
     {
         return vec![(
             cfg_base_dir.clone(),
-            base_url_escapes,
+            base_url_kind,
             join_base_url(Some(rel_base_url.as_str()), clean),
             EdgeResolutionVia::TsconfigBaseUrl,
         )];
@@ -996,10 +1054,10 @@ fn resolve_tsconfig_alias_inner(
     specifier: &str,
     paths: &[TsconfigPathMapping],
     base_url: Option<&(String, String)>,
-    base_url_escapes: bool,
-) -> Vec<(String, bool, String, EdgeResolutionVia)> {
+    base_url_kind: TsconfigBaseKind,
+) -> Vec<(String, TsconfigBaseKind, String, EdgeResolutionVia)> {
     let clean = strip_query_and_fragment(specifier);
-    let mut exact_out: Vec<(String, bool, String, EdgeResolutionVia)> = Vec::new();
+    let mut exact_out: Vec<(String, TsconfigBaseKind, String, EdgeResolutionVia)> = Vec::new();
     let mut best_score: Option<(usize, usize)> = None;
     let mut best_matches: Vec<(&str, &str, &TsconfigPathMapping)> = Vec::new();
 
@@ -1035,7 +1093,7 @@ fn resolve_tsconfig_alias_inner(
                 if target.len() <= MAX_EXPANDED_SPECIFIER_BYTES {
                     exact_out.push((
                         mapping.base_dir.clone(),
-                        mapping.base_dir_escapes,
+                        mapping.base_dir_kind,
                         target.clone(),
                         EdgeResolutionVia::TsconfigPath,
                     ));
@@ -1056,7 +1114,7 @@ fn resolve_tsconfig_alias_inner(
                 if let Some(expanded) = expand_wildcard_bounded(target, wildcard) {
                     out.push((
                         mapping.base_dir.clone(),
-                        mapping.base_dir_escapes,
+                        mapping.base_dir_kind,
                         expanded,
                         EdgeResolutionVia::TsconfigPath,
                     ));
@@ -1073,7 +1131,7 @@ fn resolve_tsconfig_alias_inner(
     {
         return vec![(
             cfg_base_dir.clone(),
-            base_url_escapes,
+            base_url_kind,
             join_base_url(Some(rel_base_url.as_str()), clean),
             EdgeResolutionVia::TsconfigBaseUrl,
         )];
@@ -1089,7 +1147,7 @@ pub fn resolve_tsconfig_alias(
     paths: &[TsconfigPathMapping],
     base_url: Option<&(String, String)>,
 ) -> Vec<(String, String, EdgeResolutionVia)> {
-    resolve_tsconfig_alias_inner(specifier, paths, base_url, false)
+    resolve_tsconfig_alias_inner(specifier, paths, base_url, TsconfigBaseKind::WorkspaceRel)
         .into_iter()
         .map(|(base_dir, _, target, via)| (base_dir, target, via))
         .collect()
@@ -1225,7 +1283,7 @@ pub fn resolve_edge_targets_with_root(
                 for target in targets {
                     push_resolved_subtarget(
                         &active_base_dir,
-                        false,
+                        TsconfigBaseKind::WorkspaceRel,
                         &target,
                         EdgeResolutionVia::SubpathImports,
                         canonical_workspace_root,
@@ -1234,16 +1292,16 @@ pub fn resolve_edge_targets_with_root(
                     );
                 }
             }
-            for (cfg_base_dir, base_escapes, target, via) in resolve_tsconfig_alias_with_index(
+            for (cfg_base_dir, base_kind, target, via) in resolve_tsconfig_alias_with_index(
                 &edge.specifier,
                 &scan.tsconfig_paths,
                 scan.tsconfig_path_index.as_deref(),
                 None,
-                false,
+                TsconfigBaseKind::WorkspaceRel,
             ) {
                 push_resolved_subtarget(
                     &cfg_base_dir,
-                    base_escapes,
+                    base_kind,
                     &target,
                     via,
                     canonical_workspace_root,
@@ -1258,12 +1316,12 @@ pub fn resolve_edge_targets_with_root(
                 &scan.tsconfig_paths,
                 scan.tsconfig_path_index.as_deref(),
                 scan.tsconfig_base_url.as_ref(),
-                scan.tsconfig_base_url_escapes,
+                scan.tsconfig_base_url_kind,
             );
-            for (cfg_base_dir, base_escapes, target, via) in tsconfig_hits {
+            for (cfg_base_dir, base_kind, target, via) in tsconfig_hits {
                 push_resolved_subtarget(
                     &cfg_base_dir,
-                    base_escapes,
+                    base_kind,
                     &target,
                     via,
                     canonical_workspace_root,
@@ -1288,16 +1346,16 @@ pub fn resolve_edge_targets_with_root(
             });
         }
         SpecifierClass::AliasOrOther => {
-            for (cfg_base_dir, base_escapes, target, via) in resolve_tsconfig_alias_with_index(
+            for (cfg_base_dir, base_kind, target, via) in resolve_tsconfig_alias_with_index(
                 &edge.specifier,
                 &scan.tsconfig_paths,
                 scan.tsconfig_path_index.as_deref(),
                 scan.tsconfig_base_url.as_ref(),
-                scan.tsconfig_base_url_escapes,
+                scan.tsconfig_base_url_kind,
             ) {
                 push_resolved_subtarget(
                     &cfg_base_dir,
-                    base_escapes,
+                    base_kind,
                     &target,
                     via,
                     canonical_workspace_root,
@@ -1599,30 +1657,39 @@ fn is_absolute_fs_path(s: &str) -> bool {
 
 fn is_protocol_url(s: &str) -> bool {
     let trimmed = s.trim();
-    if trimmed.contains("://") {
+    if let Some((scheme, _)) = trimmed.split_once("://")
+        && scheme.len() > 1
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
         return true;
     }
-    trimmed.get(..5).is_some_and(|p| {
-        p.eq_ignore_ascii_case("file:")
-            || p.eq_ignore_ascii_case("data:")
-            || p.eq_ignore_ascii_case("node:")
-    })
+    trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file:/"))
+        || trimmed
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("node:"))
 }
 
 /// Pure in-memory multi-hop rewrite of a lexically folded workspace-relative
 /// path using symlink/case-variant ancestor boundaries recorded top-down
-/// during tsconfig loading. Performs zero filesystem syscalls at
-/// edge-resolution time and returns `Err(())` when the path hits a recorded
-/// outward symlink escape marker.
+/// during tsconfig loading and matched-target scanning. Performs zero
+/// filesystem syscalls at edge-resolution time and returns `Err(initial_lex)`
+/// when the path hits a recorded outward symlink escape marker or fails to
+/// reach a fixed point within `MAX_REWRITE_HOPS`.
 fn map_tsconfig_resolved_path(
     mut ws_rel_path: String,
     anchor_rewrites: &[(String, Option<String>)],
-) -> Result<String, ()> {
+) -> Result<String, String> {
     if anchor_rewrites.is_empty() {
         return Ok(ws_rel_path);
     }
-    let max_hops = anchor_rewrites.len().min(16);
-    for _ in 0..max_hops {
+    const MAX_REWRITE_HOPS: usize = 16;
+    let initial_lex = ws_rel_path.clone();
+    for hop in 0..=MAX_REWRITE_HOPS {
         let mut changed = false;
         for (sym_lex, sym_canon) in anchor_rewrites {
             if sym_lex.is_empty() || sym_lex == "." {
@@ -1630,8 +1697,11 @@ fn map_tsconfig_resolved_path(
             }
             if ws_rel_path == *sym_lex {
                 let Some(canon) = sym_canon else {
-                    return Err(());
+                    return Err(initial_lex);
                 };
+                if hop == MAX_REWRITE_HOPS {
+                    return Err(initial_lex);
+                }
                 ws_rel_path = if canon == "." {
                     String::new()
                 } else {
@@ -1645,8 +1715,11 @@ fn map_tsconfig_resolved_path(
                 .and_then(|s| s.strip_prefix('/'))
             {
                 let Some(canon) = sym_canon else {
-                    return Err(());
+                    return Err(initial_lex);
                 };
+                if hop == MAX_REWRITE_HOPS {
+                    return Err(initial_lex);
+                }
                 ws_rel_path = if canon.is_empty() || canon == "." {
                     rest.to_owned()
                 } else {
@@ -1657,10 +1730,10 @@ fn map_tsconfig_resolved_path(
             }
         }
         if !changed {
-            break;
+            return Ok(ws_rel_path);
         }
     }
-    Ok(ws_rel_path)
+    Err(initial_lex)
 }
 
 /// Resolve an absolute tsconfig filesystem path (`baseUrl` or `paths` target)
@@ -1680,8 +1753,8 @@ fn resolve_absolute_tsconfig_target(
                 workspace_rel_path: mapped,
                 via,
             },
-            Err(()) => WorkspaceEdgeTarget::EscapesWorkspace {
-                raw_specifier: target.to_owned(),
+            Err(lex_path) => WorkspaceEdgeTarget::EscapesWorkspace {
+                raw_specifier: lex_path,
                 via,
             },
         }
@@ -1695,7 +1768,7 @@ fn resolve_absolute_tsconfig_target(
 
 fn push_resolved_subtarget(
     base_rel_dir: &str,
-    base_dir_escapes: bool,
+    base_dir_kind: TsconfigBaseKind,
     target: &str,
     via: EdgeResolutionVia,
     canonical_workspace_root: Option<&Path>,
@@ -1706,45 +1779,70 @@ fn push_resolved_subtarget(
         via,
         EdgeResolutionVia::TsconfigPath | EdgeResolutionVia::TsconfigBaseUrl
     );
-    let push_tsconfig_rel =
-        |out: &mut Vec<WorkspaceEdgeTarget>| {
-            if base_dir_escapes {
+    let push_tsconfig_rel = |out: &mut Vec<WorkspaceEdgeTarget>| {
+        let emit_mapped =
+            |out: &mut Vec<WorkspaceEdgeTarget>, path: String| match map_tsconfig_resolved_path(
+                path,
+                tsconfig_anchor_rewrites,
+            ) {
+                Ok(mapped) => out.push(WorkspaceEdgeTarget::WorkspacePath {
+                    workspace_rel_path: mapped,
+                    via,
+                }),
+                Err(lex_path) => out.push(WorkspaceEdgeTarget::EscapesWorkspace {
+                    raw_specifier: lex_path,
+                    via,
+                }),
+            };
+        match base_dir_kind {
+            TsconfigBaseKind::EscapesAlways => {
                 out.push(WorkspaceEdgeTarget::EscapesWorkspace {
                     raw_specifier: join_base_url(Some(base_rel_dir), target),
                     via,
                 });
-                return;
             }
-            let emit_mapped = |out: &mut Vec<WorkspaceEdgeTarget>, path: String| {
-                match map_tsconfig_resolved_path(path, tsconfig_anchor_rewrites) {
-                    Ok(mapped) => out.push(WorkspaceEdgeTarget::WorkspacePath {
-                        workspace_rel_path: mapped,
+            TsconfigBaseKind::ExternalAbs => {
+                if let Some(ws_root) = canonical_workspace_root
+                    && let Some(folded) = normalize_lexical_fs_join(Path::new(base_rel_dir), target)
+                    && let Some(ws_rel) =
+                        resolve_absolute_path_in_workspace(&folded.to_string_lossy(), ws_root)
+                {
+                    let norm = if ws_rel == "." { String::new() } else { ws_rel };
+                    emit_mapped(out, norm);
+                } else {
+                    out.push(WorkspaceEdgeTarget::EscapesWorkspace {
+                        raw_specifier: join_base_url(Some(base_rel_dir), target),
                         via,
-                    }),
-                    Err(()) => out.push(WorkspaceEdgeTarget::EscapesWorkspace {
-                        raw_specifier: target.to_owned(),
-                        via,
-                    }),
+                    });
                 }
-            };
-            match normalize_relative_segments(base_rel_dir, target) {
-                Some(path) => emit_mapped(out, path),
-                None => {
-                    if let Some(ws_root) = canonical_workspace_root
-                        && let Some(folded) =
-                            normalize_lexical_fs_join(&ws_root.join(base_rel_dir), target)
-                        && let Ok(rel) = folded.strip_prefix(ws_root)
-                    {
-                        emit_mapped(out, to_posix_rel(rel));
-                    } else {
-                        out.push(WorkspaceEdgeTarget::EscapesWorkspace {
-                            raw_specifier: target.to_owned(),
-                            via,
-                        });
+            }
+            TsconfigBaseKind::WorkspaceRel => {
+                match normalize_relative_segments(base_rel_dir, target) {
+                    Some(path) => emit_mapped(out, path),
+                    None => {
+                        if let Some(ws_root) = canonical_workspace_root
+                            && let Some(folded) = normalize_lexical_fs_join(
+                                &join_posix_rel_on_path(ws_root, base_rel_dir),
+                                target,
+                            )
+                            && let Some(ws_rel) = resolve_absolute_path_in_workspace(
+                                &folded.to_string_lossy(),
+                                ws_root,
+                            )
+                        {
+                            let norm = if ws_rel == "." { String::new() } else { ws_rel };
+                            emit_mapped(out, norm);
+                        } else {
+                            out.push(WorkspaceEdgeTarget::EscapesWorkspace {
+                                raw_specifier: target.to_owned(),
+                                via,
+                            });
+                        }
                     }
                 }
             }
-        };
+        }
+    };
 
     match classify_specifier(target) {
         SpecifierClass::Relative => {
@@ -1820,12 +1918,7 @@ fn push_resolved_subtarget(
             }
         }
         SpecifierClass::Protocol => {
-            if is_tsconfig && base_dir_escapes {
-                out.push(WorkspaceEdgeTarget::EscapesWorkspace {
-                    raw_specifier: target.to_owned(),
-                    via,
-                });
-            } else if let Some(ws_root) = canonical_workspace_root
+            if let Some(ws_root) = canonical_workspace_root
                 && let Some(resolved) = resolve_file_url_lexically(target, ws_root, via)
             {
                 let resolved = if is_tsconfig
@@ -1839,8 +1932,8 @@ fn push_resolved_subtarget(
                             workspace_rel_path: mapped,
                             via: v,
                         },
-                        Err(()) => WorkspaceEdgeTarget::EscapesWorkspace {
-                            raw_specifier: target.to_owned(),
+                        Err(lex_path) => WorkspaceEdgeTarget::EscapesWorkspace {
+                            raw_specifier: lex_path,
                             via: v,
                         },
                     }
@@ -2211,10 +2304,10 @@ fn scan_member_edges_with_cache(
 
     let (
         tsconfig_base_url,
-        tsconfig_base_url_escapes,
+        tsconfig_base_url_kind,
         tsconfig_paths,
         tsconfig_path_index,
-        tsconfig_anchor_rewrites,
+        mut tsconfig_anchor_walk,
         tsconfig_warnings,
     ) = load_tsconfig_chain_for_member(
         &project,
@@ -2234,7 +2327,7 @@ fn scan_member_edges_with_cache(
     let mut state = EdgeScanState {
         member_dir,
         options,
-        canonical_ws_root,
+        canonical_ws_root: canonical_ws_root.clone(),
         excluded_subdirs,
         files_count: 0,
         total_bytes: 0,
@@ -2291,6 +2384,23 @@ fn scan_member_edges_with_cache(
             if let Some(cache) = cache {
                 cache.save_if_dirty();
             }
+            if let Some(ws_root) = canonical_ws_root.as_deref()
+                && (!tsconfig_paths.is_empty() || tsconfig_base_url.is_some())
+            {
+                record_matched_tsconfig_target_rewrites(
+                    &scanned_files,
+                    &tsconfig_paths,
+                    tsconfig_path_index.as_deref(),
+                    tsconfig_base_url.as_ref(),
+                    tsconfig_base_url_kind,
+                    ws_root,
+                    &mut tsconfig_anchor_walk,
+                );
+            }
+            tsconfig_anchor_walk
+                .anchor_rewrites
+                .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+            tsconfig_anchor_walk.anchor_rewrites.dedup();
             scanned_files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
             skipped_files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
             symlinks.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
@@ -2302,8 +2412,8 @@ fn scan_member_edges_with_cache(
                 tsconfig_paths,
                 tsconfig_path_index,
                 tsconfig_base_url,
-                tsconfig_base_url_escapes,
-                tsconfig_anchor_rewrites,
+                tsconfig_base_url_kind,
+                tsconfig_anchor_rewrites: tsconfig_anchor_walk.anchor_rewrites,
                 package_exports,
                 package_entrypoints,
                 skipped_files,
@@ -3740,12 +3850,19 @@ fn collect_subpath_targets(
     }
 }
 
+#[derive(Default)]
+struct TsconfigAnchorWalkState {
+    anchor_rewrites: Vec<(String, Option<String>)>,
+    walked_lex_dirs: HashSet<String>,
+    prefix_canon: HashMap<String, Option<PathBuf>>,
+}
+
 type TsconfigResolution = (
     Option<(String, String)>,
-    bool,
+    TsconfigBaseKind,
     Arc<Vec<TsconfigPathMapping>>,
     Option<Arc<TsconfigPathIndex>>,
-    Vec<(String, Option<String>)>,
+    TsconfigAnchorWalkState,
     Vec<SkippedSourceFile>,
 );
 
@@ -3759,7 +3876,12 @@ struct ParsedTsconfigFile {
 
 type TsconfigContentHash = [u8; 32];
 type ParsedTsconfigCacheMap = HashMap<TsconfigContentHash, Arc<ParsedTsconfigFile>>;
-type CompiledPathsCacheKey = (TsconfigContentHash, String, bool, Option<String>);
+type CompiledPathsCacheKey = (
+    TsconfigContentHash,
+    String,
+    TsconfigBaseKind,
+    Option<String>,
+);
 type CompiledPathsCacheMap = HashMap<CompiledPathsCacheKey, Arc<Vec<TsconfigPathMapping>>>;
 type CompiledIndexCacheMap = HashMap<TsconfigContentHash, Arc<TsconfigPathIndex>>;
 
@@ -3936,8 +4058,81 @@ struct RawTsconfigLayer {
     parsed: Arc<ParsedTsconfigFile>,
 }
 
+/// Returns `true` when `step_path` is a dangling symlink whose hop chain stays
+/// strictly inside `ws_root` (no UNC/device targets, no outward escapes, no
+/// cycles) and terminates at a missing in-workspace path component (for
+/// example, an unbuilt `packages/ui/dist -> ../../out/ui` symlink).
+fn is_dangling_in_workspace_symlink(step_path: &Path, ws_root: &Path) -> bool {
+    const MAX_HOPS: usize = 32;
+    let mut current = step_path.to_path_buf();
+    for _ in 0..MAX_HOPS {
+        let Ok(rel) = current.strip_prefix(ws_root) else {
+            return false;
+        };
+        let comps: Vec<Component<'_>> = rel.components().collect();
+        let mut probe = ws_root.to_path_buf();
+        let mut next_path: Option<PathBuf> = None;
+        for (idx, comp) in comps.iter().enumerate() {
+            let Component::Normal(seg) = comp else {
+                continue;
+            };
+            probe.push(seg);
+            match probe.symlink_metadata() {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return true;
+                }
+                Err(_) => return false,
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let Ok(target) = std::fs::read_link(&probe) else {
+                        return false;
+                    };
+                    let target_str = target.to_string_lossy();
+                    let target_drive_stripped = strip_windows_drive_verbatim_prefix(&target_str);
+                    let target_norm = normalize_unc_to_standard(target_drive_stripped);
+                    if is_unc_or_device_path(&target_norm) {
+                        return false;
+                    }
+                    let mut rebuilt = if is_absolute_fs_path(&target_norm) {
+                        let Some(ws_rel) =
+                            resolve_absolute_path_in_workspace(&target_norm, ws_root)
+                        else {
+                            return false;
+                        };
+                        join_posix_rel_on_path(ws_root, &ws_rel)
+                    } else {
+                        let parent = probe.parent().unwrap_or(ws_root);
+                        let Some(folded) = normalize_lexical_fs_join(parent, &target_norm) else {
+                            return false;
+                        };
+                        if !folded.starts_with(ws_root) {
+                            return false;
+                        }
+                        folded
+                    };
+                    for rest in &comps[idx + 1..] {
+                        if let Component::Normal(r) = rest {
+                            rebuilt.push(r);
+                        }
+                    }
+                    if !rebuilt.starts_with(ws_root) {
+                        return false;
+                    }
+                    next_path = Some(rebuilt);
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+        match next_path {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+    false
+}
+
 /// O(depth) incremental top-down walk from `ws_root` to `cand_dir`, memoized
-/// in `ctx` so sibling configs and repeated alias targets cost zero extra
+/// in `state` so sibling configs and repeated alias targets cost zero extra
 /// syscalls and normal non-symlinked directories take the fast path with zero
 /// `realpath` work. Records every actual symlink or case-variant directory
 /// boundary `(lex_prefix, Some(canon_prefix))` and marks outward escaping
@@ -3947,13 +4142,13 @@ fn record_ancestor_rewrites_top_down(
     cand_dir: &Path,
     known_canon: Option<&Path>,
     ws_root: &Path,
-    ctx: &mut TsconfigWalkCtx<'_>,
+    state: &mut TsconfigAnchorWalkState,
 ) {
     let Ok(rel) = cand_dir.strip_prefix(ws_root) else {
         return;
     };
     let full_lex = to_posix_rel(rel);
-    if full_lex.is_empty() || !ctx.walked_lex_dirs.insert(full_lex.clone()) {
+    if full_lex.is_empty() || !state.walked_lex_dirs.insert(full_lex.clone()) {
         return;
     }
 
@@ -3961,14 +4156,17 @@ fn record_ancestor_rewrites_top_down(
     // and zero case differences anywhere in its ancestor chain).
     if known_canon.is_some_and(|c| c == cand_dir) {
         let mut prefix = String::new();
+        let mut cur_path = ws_root.to_path_buf();
         for seg in full_lex.split('/') {
             if !prefix.is_empty() {
                 prefix.push('/');
             }
             prefix.push_str(seg);
-            ctx.walked_lex_dirs.insert(prefix.clone());
-            ctx.prefix_canon
-                .insert(prefix.clone(), Some(ws_root.join(&prefix)));
+            cur_path.push(seg);
+            state.walked_lex_dirs.insert(prefix.clone());
+            state
+                .prefix_canon
+                .insert(prefix.clone(), Some(cur_path.clone()));
         }
         return;
     }
@@ -3986,7 +4184,7 @@ fn record_ancestor_rewrites_top_down(
         }
         lex_prefix.push_str(&seg_str);
 
-        if let Some(cached) = ctx.prefix_canon.get(&lex_prefix) {
+        if let Some(cached) = state.prefix_canon.get(&lex_prefix) {
             match cached {
                 Some(canon_path) => {
                     cur_canon = canon_path.clone();
@@ -4002,6 +4200,7 @@ fn record_ancestor_rewrites_top_down(
 
         let step_path = cur_canon.join(seg);
         let Ok(meta) = step_path.symlink_metadata() else {
+            state.prefix_canon.insert(lex_prefix.clone(), None);
             break;
         };
         if meta.file_type().is_symlink() {
@@ -4020,17 +4219,26 @@ fn record_ancestor_rewrites_top_down(
                     } else {
                         canon_posix.clone()
                     };
-                    ctx.anchor_rewrites.push((lex_prefix.clone(), Some(stored)));
+                    state
+                        .anchor_rewrites
+                        .push((lex_prefix.clone(), Some(stored)));
                 }
-                ctx.prefix_canon
+                state
+                    .prefix_canon
                     .insert(lex_prefix.clone(), Some(canon_target.clone()));
                 cur_canon = canon_target;
                 prev_canon_posix = canon_posix;
+            } else if is_dangling_in_workspace_symlink(&step_path, ws_root) {
+                // Dangling symlink whose target stays strictly inside `ws_root`
+                // (e.g. an unbuilt `packages/ui/dist -> ../../out/ui`): preserve
+                // the lexical path without recording an outward escape marker.
+                state.prefix_canon.insert(lex_prefix.clone(), None);
+                break;
             } else {
                 // Existing symlink whose target escapes `ws_root` (or hits UNC):
                 // record an explicit escape marker and stop without probing outside.
-                ctx.anchor_rewrites.push((lex_prefix.clone(), None));
-                ctx.prefix_canon.insert(lex_prefix.clone(), None);
+                state.anchor_rewrites.push((lex_prefix.clone(), None));
+                state.prefix_canon.insert(lex_prefix.clone(), None);
                 break;
             }
         } else {
@@ -4058,12 +4266,107 @@ fn record_ancestor_rewrites_top_down(
                 } else {
                     canon_posix.clone()
                 };
-                ctx.anchor_rewrites.push((lex_prefix.clone(), Some(stored)));
+                state
+                    .anchor_rewrites
+                    .push((lex_prefix.clone(), Some(stored)));
             }
-            ctx.prefix_canon
+            state
+                .prefix_canon
                 .insert(lex_prefix.clone(), Some(next_canon.clone()));
             cur_canon = next_canon;
             prev_canon_posix = canon_posix;
+        }
+    }
+}
+
+/// Walk ONLY the workspace-relative target paths actually matched by source
+/// edges in `scanned_files`, recording any symlink/case/escape boundaries into
+/// `state`. This avoids walking hundreds or thousands of unused shared
+/// `tsconfig.base.json` aliases per member while still catching symlinks
+/// inside wildcard segments, absolute targets, and `file://` targets.
+fn record_matched_tsconfig_target_rewrites(
+    scanned_files: &[ScannedSourceFile],
+    tsconfig_paths: &[TsconfigPathMapping],
+    tsconfig_path_index: Option<&TsconfigPathIndex>,
+    tsconfig_base_url: Option<&(String, String)>,
+    tsconfig_base_url_kind: TsconfigBaseKind,
+    ws_root: &Path,
+    state: &mut TsconfigAnchorWalkState,
+) {
+    let mut seen_specifiers: HashSet<(&str, bool)> = HashSet::new();
+    for file in scanned_files {
+        for edge in &file.edges {
+            let allow_base_url = match edge.class {
+                SpecifierClass::Bare { .. } | SpecifierClass::AliasOrOther => true,
+                SpecifierClass::SubpathImport => false,
+                _ => continue,
+            };
+            if !seen_specifiers.insert((edge.specifier.as_str(), allow_base_url)) {
+                continue;
+            }
+            let base_url = allow_base_url.then_some(tsconfig_base_url).flatten();
+            let base_kind = if allow_base_url {
+                tsconfig_base_url_kind
+            } else {
+                TsconfigBaseKind::WorkspaceRel
+            };
+            for (cfg_base_dir, target_base_kind, target, via) in resolve_tsconfig_alias_with_index(
+                &edge.specifier,
+                tsconfig_paths,
+                tsconfig_path_index,
+                base_url,
+                base_kind,
+            ) {
+                let lex_rel: Option<String> = match classify_specifier(&target) {
+                    SpecifierClass::Absolute => {
+                        resolve_absolute_path_in_workspace(&target, ws_root)
+                    }
+                    SpecifierClass::Protocol => {
+                        match resolve_file_url_lexically(&target, ws_root, via) {
+                            Some(WorkspaceEdgeTarget::WorkspacePath {
+                                workspace_rel_path, ..
+                            }) => Some(workspace_rel_path),
+                            _ => None,
+                        }
+                    }
+                    SpecifierClass::Relative
+                    | SpecifierClass::Bare { .. }
+                    | SpecifierClass::AliasOrOther
+                    | SpecifierClass::SubpathImport => match target_base_kind {
+                        TsconfigBaseKind::EscapesAlways => None,
+                        TsconfigBaseKind::ExternalAbs => normalize_lexical_fs_join(
+                            Path::new(&cfg_base_dir),
+                            &target,
+                        )
+                        .and_then(|folded| {
+                            resolve_absolute_path_in_workspace(&folded.to_string_lossy(), ws_root)
+                        }),
+                        TsconfigBaseKind::WorkspaceRel => {
+                            if let Some(rel) = normalize_relative_segments(&cfg_base_dir, &target) {
+                                Some(rel)
+                            } else {
+                                normalize_lexical_fs_join(
+                                    &join_posix_rel_on_path(ws_root, &cfg_base_dir),
+                                    &target,
+                                )
+                                .and_then(|folded| {
+                                    resolve_absolute_path_in_workspace(
+                                        &folded.to_string_lossy(),
+                                        ws_root,
+                                    )
+                                })
+                            }
+                        }
+                    },
+                };
+                if let Some(rel) = lex_rel
+                    && !rel.is_empty()
+                    && rel != "."
+                {
+                    let dir_path = join_posix_rel_on_path(ws_root, &rel);
+                    record_ancestor_rewrites_top_down(&dir_path, None, ws_root, state);
+                }
+            }
         }
     }
 }
@@ -4076,9 +4379,7 @@ struct TsconfigWalkCtx<'a> {
     total_extends_probes: usize,
     warnings: Vec<SkippedSourceFile>,
     layers: Vec<RawTsconfigLayer>,
-    anchor_rewrites: Vec<(String, Option<String>)>,
-    walked_lex_dirs: HashSet<String>,
-    prefix_canon: HashMap<String, Option<PathBuf>>,
+    anchor_walk: TsconfigAnchorWalkState,
 }
 
 /// Load `compilerOptions.baseUrl` and `compilerOptions.paths` from the member's
@@ -4110,7 +4411,7 @@ fn load_tsconfig_chain_for_member(
                 let via_rel = if member_rel_dir.is_empty() || member_rel_dir == "." {
                     ws_root.to_path_buf()
                 } else {
-                    ws_root.join(member_rel_dir)
+                    join_posix_rel_on_path(ws_root, member_rel_dir)
                 };
                 if via_rel
                     .canonicalize()
@@ -4128,14 +4429,14 @@ fn load_tsconfig_chain_for_member(
         }
     };
     for name in ["tsconfig.json", "jsconfig.json"] {
-        let (initial_content, start_file, canon_for_visited) =
+        let (initial_content, start_file, canon_for_visited, canon_verified) =
             match read_regular_config_in_dir(project, member_dir, name) {
                 Ok(Some(content)) => {
                     let link_path = member_anchor_dir.join(name);
-                    let canon = link_path
-                        .canonicalize()
-                        .unwrap_or_else(|_| link_path.clone());
-                    (content, link_path, canon)
+                    match link_path.canonicalize() {
+                        Ok(canon) => (content, link_path, canon, true),
+                        Err(_) => (content, link_path.clone(), link_path, false),
+                    }
                 }
                 Ok(None) => continue,
                 Err(err) => {
@@ -4153,7 +4454,7 @@ fn load_tsconfig_chain_for_member(
                             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
                         )
                     {
-                        (text, link_path, canon)
+                        (text, link_path, canon, true)
                     } else if !strict {
                         continue;
                     } else {
@@ -4170,20 +4471,19 @@ fn load_tsconfig_chain_for_member(
             total_extends_probes: 0,
             warnings: Vec::new(),
             layers: Vec::new(),
-            anchor_rewrites: Vec::new(),
-            walked_lex_dirs: HashSet::new(),
-            prefix_canon: HashMap::new(),
+            anchor_walk: TsconfigAnchorWalkState::default(),
         };
         ctx.visited.insert(canon_for_visited.clone());
         if let Some(ws_root) = canonical_ws_root.as_deref() {
-            let known_member_canon = canon_for_visited
-                .parent()
+            let known_member_canon = canon_verified
+                .then(|| canon_for_visited.parent())
+                .flatten()
                 .filter(|p| *p == member_anchor_dir.as_path());
             record_ancestor_rewrites_top_down(
                 &member_anchor_dir,
                 known_member_canon,
                 ws_root,
-                &mut ctx,
+                &mut ctx.anchor_walk,
             );
         }
         let (initial_parsed, initial_hash) = parse_or_get_cached_tsconfig(&initial_content);
@@ -4219,44 +4519,53 @@ fn load_tsconfig_chain_for_member(
             });
 
         let mut effective_base_url: Option<(String, String)> = None;
-        let mut effective_base_url_escapes = false;
+        let mut effective_base_url_kind = TsconfigBaseKind::WorkspaceRel;
         let effective_base_url_dir: Option<String> = raw_effective_base_url.map(|(dir, bu)| {
-            if is_protocol_url(&bu) {
-                effective_base_url_escapes = true;
-                effective_base_url = Some((dir, bu.clone()));
-                bu
-            } else if is_absolute_fs_path(&bu) {
-                if let Some(ws_root) = canonical_ws_root.as_deref()
+            if is_absolute_fs_path(&bu) {
+                if is_unc_or_device_path(strip_windows_drive_verbatim_prefix(&bu)) {
+                    effective_base_url_kind = TsconfigBaseKind::EscapesAlways;
+                    effective_base_url = Some((dir, bu.clone()));
+                    bu
+                } else if let Some(ws_root) = canonical_ws_root.as_deref()
                     && let Some(ws_rel) = resolve_absolute_path_in_workspace(&bu, ws_root)
                 {
                     let norm_dir = if ws_rel.is_empty() || ws_rel == "." {
                         ".".to_string()
                     } else {
                         record_ancestor_rewrites_top_down(
-                            &ws_root.join(&ws_rel),
+                            &join_posix_rel_on_path(ws_root, &ws_rel),
                             None,
                             ws_root,
-                            &mut ctx,
+                            &mut ctx.anchor_walk,
                         );
                         ws_rel
                     };
                     effective_base_url = Some((norm_dir.clone(), ".".to_string()));
                     norm_dir
+                } else if let Some(norm_ext) = normalize_lexical_absolute_path(&bu) {
+                    let ext_str = norm_ext.to_string_lossy().into_owned();
+                    effective_base_url_kind = TsconfigBaseKind::ExternalAbs;
+                    effective_base_url = Some((ext_str.clone(), ".".to_string()));
+                    ext_str
                 } else {
-                    effective_base_url_escapes = true;
+                    effective_base_url_kind = TsconfigBaseKind::EscapesAlways;
                     effective_base_url = Some((dir, bu.clone()));
                     bu
                 }
+            } else if is_protocol_url(&bu) {
+                effective_base_url_kind = TsconfigBaseKind::EscapesAlways;
+                effective_base_url = Some((dir, bu.clone()));
+                bu
             } else if let Some(rel) = normalize_relative_segments(&dir, &bu) {
                 let norm_dir = if rel.is_empty() {
                     ".".to_string()
                 } else {
                     if let Some(ws_root) = canonical_ws_root.as_deref() {
                         record_ancestor_rewrites_top_down(
-                            &ws_root.join(&rel),
+                            &join_posix_rel_on_path(ws_root, &rel),
                             None,
                             ws_root,
-                            &mut ctx,
+                            &mut ctx.anchor_walk,
                         );
                     }
                     rel
@@ -4264,20 +4573,33 @@ fn load_tsconfig_chain_for_member(
                 effective_base_url = Some((norm_dir.clone(), ".".to_string()));
                 norm_dir
             } else if let Some(ws_root) = canonical_ws_root.as_deref()
-                && let Some(folded) = normalize_lexical_fs_join(&ws_root.join(&dir), &bu)
-                && let Ok(rel) = folded.strip_prefix(ws_root)
+                && let Some(folded) =
+                    normalize_lexical_fs_join(&join_posix_rel_on_path(ws_root, &dir), &bu)
             {
-                let bounced = to_posix_rel(rel);
-                let norm_dir = if bounced.is_empty() {
-                    ".".to_string()
+                if let Some(bounced) =
+                    resolve_absolute_path_in_workspace(&folded.to_string_lossy(), ws_root)
+                {
+                    let norm_dir = if bounced.is_empty() || bounced == "." {
+                        ".".to_string()
+                    } else {
+                        record_ancestor_rewrites_top_down(
+                            &join_posix_rel_on_path(ws_root, &bounced),
+                            None,
+                            ws_root,
+                            &mut ctx.anchor_walk,
+                        );
+                        bounced
+                    };
+                    effective_base_url = Some((norm_dir.clone(), ".".to_string()));
+                    norm_dir
                 } else {
-                    record_ancestor_rewrites_top_down(&folded, None, ws_root, &mut ctx);
-                    bounced
-                };
-                effective_base_url = Some((norm_dir.clone(), ".".to_string()));
-                norm_dir
+                    let ext_str = folded.to_string_lossy().into_owned();
+                    effective_base_url_kind = TsconfigBaseKind::ExternalAbs;
+                    effective_base_url = Some((ext_str.clone(), ".".to_string()));
+                    ext_str
+                }
             } else {
-                effective_base_url_escapes = true;
+                effective_base_url_kind = TsconfigBaseKind::EscapesAlways;
                 effective_base_url = Some((dir, bu.clone()));
                 bu
             }
@@ -4293,9 +4615,12 @@ fn load_tsconfig_chain_for_member(
             && let Some(raw_entries) = &paths_layer.parsed.paths
         {
             let paths_layer_hash = paths_layer.content_hash;
-            let (base_dir, base_dir_escapes) = match effective_base_url_dir.clone() {
-                Some(dir) => (dir, effective_base_url_escapes),
-                None => (paths_layer.config_dir_rel.clone(), false),
+            let (base_dir, base_dir_kind) = match effective_base_url_dir.clone() {
+                Some(dir) => (dir, effective_base_url_kind),
+                None => (
+                    paths_layer.config_dir_rel.clone(),
+                    TsconfigBaseKind::WorkspaceRel,
+                ),
             };
             let uses_config_dir = raw_entries
                 .iter()
@@ -4303,7 +4628,7 @@ fn load_tsconfig_chain_for_member(
             let paths_cache_key = (
                 paths_layer_hash,
                 base_dir.clone(),
-                base_dir_escapes,
+                base_dir_kind,
                 uses_config_dir.then(|| member_rel_dir.to_owned()),
             );
             let cached_paths = shared_compiled_tsconfig_paths_cache()
@@ -4329,7 +4654,7 @@ fn load_tsconfig_chain_for_member(
                             pattern: pattern.clone(),
                             targets: per_dir_targets,
                             base_dir: base_dir.clone(),
-                            base_dir_escapes,
+                            base_dir_kind,
                         });
                     }
                     if !config_dir_targets.is_empty() {
@@ -4337,7 +4662,7 @@ fn load_tsconfig_chain_for_member(
                             pattern: pattern.clone(),
                             targets: config_dir_targets,
                             base_dir: member_rel_dir.to_owned(),
-                            base_dir_escapes: false,
+                            base_dir_kind: TsconfigBaseKind::WorkspaceRel,
                         });
                     }
                 }
@@ -4368,59 +4693,6 @@ fn load_tsconfig_chain_for_member(
             shared_paths = Some((arc_paths, arc_index));
         }
 
-        // Record any symlink/case/escape boundaries inside fixed prefixes
-        // of compiled `paths` targets (deduplicated via `ctx.walked_lex_dirs`,
-        // capped at 1,024 distinct target directories per member) so
-        // resolution-time mapping stays 100% syscall-free.
-        if let Some((ref arc_paths, _)) = shared_paths
-            && let Some(ws_root) = canonical_ws_root.as_deref()
-        {
-            const MAX_PATHS_PREFIX_WALKS: usize = 1_024;
-            'target_walk: for mapping in arc_paths.iter() {
-                if mapping.base_dir_escapes {
-                    continue;
-                }
-                for raw_target in &mapping.targets {
-                    if ctx.walked_lex_dirs.len() >= MAX_PATHS_PREFIX_WALKS {
-                        break 'target_walk;
-                    }
-                    let fixed_prefix = raw_target
-                        .split('*')
-                        .next()
-                        .unwrap_or(raw_target)
-                        .trim_end_matches(['/', '\\']);
-                    if fixed_prefix.is_empty() || fixed_prefix == "." {
-                        continue;
-                    }
-                    let prefix_dir: Option<PathBuf> = if is_protocol_url(fixed_prefix) {
-                        None
-                    } else if is_absolute_fs_path(fixed_prefix) {
-                        resolve_absolute_path_in_workspace(fixed_prefix, ws_root)
-                            .filter(|r| !r.is_empty() && r != ".")
-                            .map(|r| ws_root.join(r))
-                    } else if let Some(rel) =
-                        normalize_relative_segments(&mapping.base_dir, fixed_prefix)
-                    {
-                        (!rel.is_empty()).then(|| ws_root.join(rel))
-                    } else if let Some(folded) =
-                        normalize_lexical_fs_join(&ws_root.join(&mapping.base_dir), fixed_prefix)
-                        && folded.starts_with(ws_root)
-                    {
-                        Some(folded)
-                    } else {
-                        None
-                    };
-                    if let Some(dir_path) = prefix_dir {
-                        record_ancestor_rewrites_top_down(&dir_path, None, ws_root, &mut ctx);
-                    }
-                }
-            }
-        }
-
-        ctx.anchor_rewrites
-            .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
-        ctx.anchor_rewrites.dedup();
-
         let (arc_paths, opt_index) = match shared_paths {
             Some((p, idx)) => (p, Some(idx)),
             None => (Arc::new(Vec::new()), None),
@@ -4428,20 +4700,20 @@ fn load_tsconfig_chain_for_member(
         if effective_base_url.is_some() || !arc_paths.is_empty() || !ctx.warnings.is_empty() {
             return Ok((
                 effective_base_url,
-                effective_base_url_escapes,
+                effective_base_url_kind,
                 arc_paths,
                 opt_index,
-                ctx.anchor_rewrites,
+                ctx.anchor_walk,
                 ctx.warnings,
             ));
         }
     }
     Ok((
         None,
-        false,
+        TsconfigBaseKind::WorkspaceRel,
         Arc::new(Vec::new()),
         None,
-        Vec::new(),
+        TsconfigAnchorWalkState::default(),
         Vec::new(),
     ))
 }
@@ -4495,10 +4767,12 @@ fn normalize_lexical_fs_join(base_dir: &Path, rel_ext: &str) -> Option<PathBuf> 
                 }
             }
             other => {
-                if matches!(
-                    Path::new(other).components().next(),
-                    Some(Component::Prefix(_) | Component::RootDir)
-                ) {
+                if is_windows_drive_prefixed_segment(other)
+                    || matches!(
+                        Path::new(other).components().next(),
+                        Some(Component::Prefix(_) | Component::RootDir)
+                    )
+                {
                     return None;
                 }
                 out.push(other);
@@ -4742,7 +5016,12 @@ fn collect_tsconfig_layers(
                         if s.is_empty() { ".".to_string() } else { s }
                     };
                     let known_canon = canon.parent().filter(|p| *p == cand_parent);
-                    record_ancestor_rewrites_top_down(cand_parent, known_canon, ws_root, ctx);
+                    record_ancestor_rewrites_top_down(
+                        cand_parent,
+                        known_canon,
+                        ws_root,
+                        &mut ctx.anchor_walk,
+                    );
                     lex_rel
                 } else {
                     canon_parent_rel
@@ -6543,5 +6822,169 @@ import { d } from "./%2e%2e/%2e%2e/%2e%2e/packages/secret/src/x";
             ],
         );
         assert_eq!(chained, Ok("d/x".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tsconfig_matched_target_rewrites_handle_self_cycles_dangling_links_reentry_and_many_aliases()
+    {
+        let outer = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = outer.path().join("frontend");
+        std::fs::create_dir_all(root.join("packages/app/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/lib/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/ui/src")).unwrap();
+        std::fs::create_dir_all(outside.path().join("secret")).unwrap();
+        let canon_root = root.canonicalize().unwrap();
+        let opts = EdgeScanOptions {
+            workspace_root: Some(&canon_root),
+            member_rel_dir: "packages/app",
+            allow_parallel: false,
+            strict: true,
+            stop_at_nested_packages: false,
+            excluded_member_subdirs: &[],
+            collect_symlinks: false,
+        };
+
+        // 1. Self-referential symlink + outward escape fails closed even across
+        //    repeated self-hops, and >16 rewrite hops fail closed too.
+        std::os::unix::fs::symlink(".", root.join("packages/app/self")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), root.join("packages/app/out"))
+            .unwrap();
+        assert!(
+            map_tsconfig_resolved_path(
+                "packages/app/self/self/self/out/passwd".to_string(),
+                &[
+                    (
+                        "packages/app/self".to_string(),
+                        Some("packages/app".to_string())
+                    ),
+                    ("packages/app/out".to_string(), None),
+                ],
+            )
+            .is_err(),
+            "repeated self-hops leading to an escape marker must fail closed"
+        );
+        let deep_self = format!("packages/app/{}x", "self/".repeat(20));
+        assert!(
+            map_tsconfig_resolved_path(
+                deep_self,
+                &[(
+                    "packages/app/self".to_string(),
+                    Some("packages/app".to_string())
+                )],
+            )
+            .is_err(),
+            "more than 16 rewrite hops must fail closed"
+        );
+
+        // 2. Dangling in-workspace symlink (`packages/ui/dist -> ../../out/ui`)
+        //    stays lexical (not EscapesWorkspace), while outward symlink escapes.
+        std::os::unix::fs::symlink("../../out/ui", root.join("packages/ui/dist")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret"),
+            root.join("packages/ui/ext_dist"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../lib/src", root.join("packages/app/shortcut")).unwrap();
+
+        // 3. External relative `baseUrl` (`../../..`) whose target re-enters the
+        //    workspace, absolute & file:// targets under an escaping `baseUrl`,
+        //    and >1,024 unused aliases with a real symlinked target past #1,024.
+        let mut paths_entries: Vec<String> = (0..1_200)
+            .map(|i| format!(r#""@unused-{i}/*":["./frontend/packages/unused-{i}/*"]"#))
+            .collect();
+        paths_entries.push(r#""@reenter/*":["./frontend/packages/lib/src/*"]"#.to_string());
+        paths_entries.push(r#""@dangling/*":["./frontend/packages/ui/dist/*"]"#.to_string());
+        paths_entries.push(r#""@outward/*":["./frontend/packages/ui/ext_dist/*"]"#.to_string());
+        paths_entries
+            .push(r#""@selfesc/*":["./frontend/packages/app/self/self/out/*"]"#.to_string());
+        paths_entries.push(format!(
+            r#""@abs/*":["{}/packages/app/shortcut/*"]"#,
+            canon_root.display()
+        ));
+        paths_entries.push(format!(
+            r#""@furl/*":["file://{}/packages/app/shortcut/*"]"#,
+            canon_root.display()
+        ));
+        paths_entries.push(r#""@stillout/*":["./other-repo/src/*"]"#.to_string());
+        std::fs::write(
+            root.join("packages/app/tsconfig.json"),
+            format!(
+                r#"{{"compilerOptions":{{"baseUrl":"../../..","paths":{{{}}}}}}}"#,
+                paths_entries.join(",")
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/src/index.ts"),
+            "import '@reenter/k';\nimport '@dangling/btn';\nimport '@outward/btn';\nimport '@selfesc/p';\nimport '@abs/x';\nimport '@furl/y';\nimport '@stillout/z';\n",
+        )
+        .unwrap();
+
+        let scan = scan_member_edges_with_options(&root.join("packages/app"), &opts).unwrap();
+        let resolve = |spec: &str| {
+            let edge = scan.files[0]
+                .edges
+                .iter()
+                .find(|e| e.specifier == spec)
+                .unwrap_or_else(|| panic!("missing edge {spec}"));
+            resolve_edge_targets_with_root("packages/app", edge, &scan, Some(&canon_root))
+        };
+
+        assert!(
+            resolve("@reenter/k").contains(&WorkspaceEdgeTarget::WorkspacePath {
+                workspace_rel_path: "packages/lib/src/k".to_string(),
+                via: EdgeResolutionVia::TsconfigPath,
+            }),
+            "external baseUrl re-entering workspace must resolve: {:?}",
+            resolve("@reenter/k")
+        );
+        assert!(
+            resolve("@dangling/btn").contains(&WorkspaceEdgeTarget::WorkspacePath {
+                workspace_rel_path: "packages/ui/dist/btn".to_string(),
+                via: EdgeResolutionVia::TsconfigPath,
+            }),
+            "dangling in-workspace symlink must preserve lexical path: {:?}",
+            resolve("@dangling/btn")
+        );
+        assert!(
+            resolve("@outward/btn").contains(&WorkspaceEdgeTarget::EscapesWorkspace {
+                raw_specifier: "packages/ui/ext_dist/btn".to_string(),
+                via: EdgeResolutionVia::TsconfigPath,
+            }),
+            "outward symlink must emit EscapesWorkspace with lexical path: {:?}",
+            resolve("@outward/btn")
+        );
+        assert!(
+            resolve("@selfesc/p")
+                .iter()
+                .any(|t| matches!(t, WorkspaceEdgeTarget::EscapesWorkspace { .. })),
+            "self-cycle leading to outward symlink must fail closed: {:?}",
+            resolve("@selfesc/p")
+        );
+        assert!(
+            resolve("@abs/x").contains(&WorkspaceEdgeTarget::WorkspacePath {
+                workspace_rel_path: "packages/lib/src/x".to_string(),
+                via: EdgeResolutionVia::TsconfigPath,
+            }),
+            "absolute target past 1,024 aliases under external baseUrl must map symlink: {:?}",
+            resolve("@abs/x")
+        );
+        assert!(
+            resolve("@furl/y").contains(&WorkspaceEdgeTarget::WorkspacePath {
+                workspace_rel_path: "packages/lib/src/y".to_string(),
+                via: EdgeResolutionVia::TsconfigPath,
+            }),
+            "file:// target past 1,024 aliases under external baseUrl must map symlink: {:?}",
+            resolve("@furl/y")
+        );
+        assert!(
+            resolve("@stillout/z")
+                .iter()
+                .any(|t| matches!(t, WorkspaceEdgeTarget::EscapesWorkspace { .. })),
+            "target remaining outside workspace under external baseUrl must escape: {:?}",
+            resolve("@stillout/z")
+        );
     }
 }
