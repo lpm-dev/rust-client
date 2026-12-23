@@ -2680,7 +2680,10 @@ fn specifier_resolves_under_base_url_uncached(base_url_root: &Path, specifier: &
 /// Strip `//` line comments and `/* … */` block comments from JSONC
 /// input, preserving string contents. Quote-state aware so `"//"` and
 /// `"/*"` inside string literals survive untouched.
-pub(crate) fn strip_jsonc_comments_checked(input: &str) -> Result<String, &'static str> {
+fn strip_jsonc_comments_inner(
+    input: &str,
+    reject_unterminated: bool,
+) -> Result<String, &'static str> {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     let mut in_string = false;
@@ -2729,7 +2732,7 @@ pub(crate) fn strip_jsonc_comments_checked(input: &str) -> Result<String, &'stat
                         }
                         prev = n;
                     }
-                    if !closed {
+                    if reject_unterminated && !closed {
                         return Err("unterminated block comment in JSONC");
                     }
                     continue;
@@ -2742,63 +2745,12 @@ pub(crate) fn strip_jsonc_comments_checked(input: &str) -> Result<String, &'stat
     Ok(out)
 }
 
+pub(crate) fn strip_jsonc_comments_checked(input: &str) -> Result<String, &'static str> {
+    strip_jsonc_comments_inner(input, true)
+}
+
 pub(crate) fn strip_jsonc_comments(input: &str) -> String {
-    strip_jsonc_comments_checked(input).unwrap_or_else(|_| {
-        let mut out = String::with_capacity(input.len());
-        let mut chars = input.chars().peekable();
-        let mut in_string = false;
-        let mut escape = false;
-        while let Some(c) = chars.next() {
-            if in_string {
-                out.push(c);
-                if escape {
-                    escape = false;
-                    continue;
-                }
-                if c == '\\' {
-                    escape = true;
-                    continue;
-                }
-                if c == '"' {
-                    in_string = false;
-                }
-                continue;
-            }
-            if c == '"' {
-                in_string = true;
-                out.push(c);
-                continue;
-            }
-            if c == '/' {
-                match chars.peek() {
-                    Some('/') => {
-                        while let Some(&n) = chars.peek() {
-                            chars.next();
-                            if n == '\n' {
-                                out.push('\n');
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    Some('*') => {
-                        chars.next();
-                        let mut prev = '\0';
-                        for n in chars.by_ref() {
-                            if prev == '*' && n == '/' {
-                                break;
-                            }
-                            prev = n;
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            out.push(c);
-        }
-        out
-    })
+    strip_jsonc_comments_inner(input, false).expect("non-strict JSONC stripping cannot fail")
 }
 
 /// Replace trailing commas before `}` / `]` with nothing — JSONC
