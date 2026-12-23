@@ -371,6 +371,12 @@ pub struct ChildWait<'a> {
     wake: ChildOrStopWake,
 }
 
+impl Drop for ChildWait<'_> {
+    fn drop(&mut self) {
+        crate::lpm_json::clear_workspace_env_contract_cache();
+    }
+}
+
 impl ChildWait<'_> {
     /// Stops the child's tree on the stop lpm received. The interruption is
     /// what lpm reports, so what it couldn't stop is only said.

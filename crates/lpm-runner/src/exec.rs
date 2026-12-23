@@ -830,26 +830,67 @@ fn lexically_normalize_path(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+#[cfg(windows)]
+fn metadata_is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+#[cfg(not(windows))]
+fn metadata_is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeModulesDirKind {
+    Missing,
+    RealDir,
+    SymlinkOrOther,
+}
+
 #[derive(Default)]
 struct TsFastResolveContext {
-    has_node_modules: HashMap<PathBuf, bool>,
+    node_modules_kind: HashMap<PathBuf, NodeModulesDirKind>,
     verified_real_dirs: std::collections::HashSet<PathBuf>,
 }
 
 impl TsFastResolveContext {
-    fn dir_has_node_modules(&mut self, dir: &Path) -> bool {
-        if let Some(&cached) = self.has_node_modules.get(dir) {
+    fn node_modules_kind(&mut self, dir: &Path) -> NodeModulesDirKind {
+        if let Some(&cached) = self.node_modules_kind.get(dir) {
             return cached;
         }
-        let exists = std::fs::symlink_metadata(dir.join("node_modules"))
-            .is_ok_and(|meta| meta.is_dir() || meta.file_type().is_symlink());
-        self.has_node_modules.insert(dir.to_path_buf(), exists);
-        exists
+        let kind = match std::fs::symlink_metadata(dir.join("node_modules")) {
+            Ok(meta) if meta.is_dir() && !metadata_is_symlink_or_reparse(&meta) => {
+                NodeModulesDirKind::RealDir
+            }
+            Ok(meta) if meta.is_dir() || metadata_is_symlink_or_reparse(&meta) => {
+                NodeModulesDirKind::SymlinkOrOther
+            }
+            _ => NodeModulesDirKind::Missing,
+        };
+        self.node_modules_kind.insert(dir.to_path_buf(), kind);
+        kind
+    }
+
+    fn is_verified_real_dir(&mut self, path: &Path) -> bool {
+        if self.verified_real_dirs.contains(path) {
+            return true;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.is_dir() || metadata_is_symlink_or_reparse(&meta) {
+            return false;
+        }
+        self.verified_real_dirs.insert(path.to_path_buf());
+        true
     }
 
     /// Verify that every component of `candidate` below `ws_root` is a real
-    /// non-symlink directory, memoizing verified ancestor directories so
-    /// shared parents like `packages/` are statted once across a chain.
+    /// non-symlink, non-reparse directory, memoizing verified ancestor
+    /// directories so shared parents like `packages/` are statted once across a chain.
     fn is_real_dir_under_root(&mut self, ws_root: &Path, candidate: &Path) -> bool {
         let Ok(rel) = candidate.strip_prefix(ws_root) else {
             return false;
@@ -863,16 +904,9 @@ impl TsFastResolveContext {
                 return false;
             };
             cursor.push(name);
-            if self.verified_real_dirs.contains(&cursor) {
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
-                return false;
-            };
-            if !meta.is_dir() || meta.file_type().is_symlink() {
+            if !self.is_verified_real_dir(&cursor) {
                 return false;
             }
-            self.verified_real_dirs.insert(cursor.clone());
         }
         true
     }
@@ -911,10 +945,21 @@ fn try_resolve_dep_without_discovery(
     // Walk `owner_dir` up to `ws_root` checking `node_modules/<dep_name>`.
     let mut cur = owner_dir;
     loop {
-        if ctx.dir_has_node_modules(cur) {
-            let nm_dep = cur.join("node_modules").join(dep_name);
+        let nm_kind = ctx.node_modules_kind(cur);
+        if nm_kind != NodeModulesDirKind::Missing {
+            let nm_dir = cur.join("node_modules");
+            let nm_dep = nm_dir.join(dep_name);
             if let Ok(meta) = std::fs::symlink_metadata(&nm_dep) {
-                if meta.file_type().is_symlink()
+                let lexical_parent_is_real = nm_kind == NodeModulesDirKind::RealDir
+                    && match dep_name.split_once('/') {
+                        Some((scope, rest)) if !rest.contains('/') => {
+                            ctx.is_verified_real_dir(&nm_dir.join(scope))
+                        }
+                        Some(_) => false,
+                        None => true,
+                    };
+                if lexical_parent_is_real
+                    && metadata_is_symlink_or_reparse(&meta)
                     && let Ok(link_target) = std::fs::read_link(&nm_dep)
                 {
                     let joined = if link_target.is_absolute() {
@@ -2089,5 +2134,87 @@ mod tests {
             r#"{"exports":"./src/index.%74s"}"#
         ));
         assert!(eligible_workspace_root_for_project(&app_dir).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ts_eligibility_resolves_relative_links_through_symlinked_node_modules_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let web_dir = root.join("apps/web");
+        let decoy_dir = root.join("apps/web/lib");
+        let shared_nm = root.join("shared/node_modules");
+        let real_lib = root.join("shared/lib");
+        let scope_store = root.join("store/deep/scope");
+        let scoped_ts = root.join("store/packages/tsdep");
+        let scoped_decoy = root.join("apps/packages/tsdep");
+        for p in [
+            &web_dir,
+            &decoy_dir,
+            &shared_nm,
+            &real_lib,
+            &scope_store,
+            &scoped_ts,
+            &scoped_decoy,
+        ] {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["apps/*","shared/*","store/packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            decoy_dir.join("package.json"),
+            r#"{"name":"decoy","version":"1.0.0","main":"./index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            real_lib.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0","main":"./index.ts"}"#,
+        )
+        .unwrap();
+        fs::write(
+            web_dir.join("package.json"),
+            r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"lib":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../../shared/node_modules", web_dir.join("node_modules"))
+            .unwrap();
+        std::os::unix::fs::symlink("../lib", shared_nm.join("lib")).unwrap();
+
+        assert_eq!(
+            try_fast_workspace_ts_eligibility(&root, &web_dir),
+            Some(true),
+            "symlinked node_modules must resolve relative link against physical directory"
+        );
+
+        // Now test a real node_modules containing a symlinked @scope directory.
+        let app2 = root.join("apps/scoped");
+        fs::create_dir_all(app2.join("node_modules")).unwrap();
+        fs::write(
+            scoped_decoy.join("package.json"),
+            r#"{"name":"@acme/tsdep","version":"1.0.0","main":"./index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            scoped_ts.join("package.json"),
+            r#"{"name":"@acme/tsdep","version":"1.0.0","main":"./index.ts"}"#,
+        )
+        .unwrap();
+        fs::write(
+            app2.join("package.json"),
+            r#"{"name":"@acme/scoped","version":"1.0.0","dependencies":{"@acme/tsdep":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../../../store/deep/scope", app2.join("node_modules/@acme"))
+            .unwrap();
+        std::os::unix::fs::symlink("../../packages/tsdep", scope_store.join("tsdep")).unwrap();
+
+        assert_eq!(
+            try_fast_workspace_ts_eligibility(&root, &app2),
+            Some(true),
+            "symlinked @scope directory must resolve relative link against physical directory"
+        );
     }
 }

@@ -71,13 +71,9 @@ pub fn try_run_multi_sync(
         crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
         reject_direct_hidden_scripts(scripts)?;
         let (pkg_content, package) = read_optional_package_with_content(project_dir);
-        let (local_lpm_config, in_declared_workspace) =
-            read_local_and_root_tasks_lpm_json_for_project(project_dir, package.as_ref())?;
-        let mut plan = prepare_single_package_task_plan_with_loaded(
-            scripts,
-            local_lpm_config,
-            package.clone(),
-        )?;
+        let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
+        let plan =
+            prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package.clone())?;
         // Remote task cache requires an authenticated SessionManager and async
         // background-upload drain (`finish_background_work`); fall back before
         // probing runtimes so engine warnings are never emitted twice.
@@ -103,13 +99,6 @@ pub fn try_run_multi_sync(
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
             return Ok(None);
-        }
-        // Compose workspace dependency envSchema contracts after verify_deps_sync
-        // so a fresh workspace check seeds the verified member index once.
-        if in_declared_workspace {
-            plan.config =
-                lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, plan.config, None)
-                    .map_err(LpmError::EnvValidation)?;
         }
         let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
             return Ok(None);

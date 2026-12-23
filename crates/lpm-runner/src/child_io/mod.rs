@@ -264,6 +264,13 @@ pub fn run_cancellable(
     stop_requested: &AtomicBool,
     arg0: Option<&OsStr>,
 ) -> Result<ExitStatus, LpmError> {
+    struct ClearEnvContractOnExit;
+    impl Drop for ClearEnvContractOnExit {
+        fn drop(&mut self) {
+            crate::lpm_json::clear_workspace_env_contract_cache();
+        }
+    }
+    let _clear_cache = ClearEnvContractOnExit;
     if !lpm_common::secret_mask::has_active_patterns() {
         return run_inherited_fast_path_cancellable(command, stop_requested);
     }
