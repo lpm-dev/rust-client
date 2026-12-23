@@ -370,18 +370,29 @@ fn evaluate_workspace_check_inner(
         _ => HashMap::new(),
     };
 
-    // Evaluate policy diff `diff(P_base, P_head)` (rules + governed membership).
-    let mut policy_tampering = match (base_policy.as_ref(), baseline.as_ref()) {
-        (Some(base), Some(snap)) => diff_governance_policies(
-            base,
-            &head_policy,
+    let evicted_occupied_dirs: HashSet<String> = match baseline.as_ref() {
+        Some(snap) if !snap.base_members.is_empty() => compute_evicted_occupied_base_dirs(
             canonical_root,
             &snap.git_toplevel,
             &snap.ws_git_prefix,
             &snap.base_members,
             &member_rel_dirs,
             &member_names,
+            path_ci,
+        )?,
+        _ => HashSet::new(),
+    };
+
+    // Evaluate policy diff `diff(P_base, P_head)` (rules + governed membership).
+    let mut policy_tampering = match (base_policy.as_ref(), baseline.as_ref()) {
+        (Some(base), Some(snap)) => diff_governance_policies(
+            base,
+            &head_policy,
+            &snap.base_members,
+            &member_rel_dirs,
+            &member_names,
             &relocated_renamed,
+            &evicted_occupied_dirs,
         )?,
         _ => Vec::new(),
     };
@@ -483,16 +494,7 @@ fn evaluate_workspace_check_inner(
                                     .push(bm.rel_dir.clone());
                             }
                         }
-                        let still_on_disk = evicted_dir_still_occupied(
-                            canonical_root,
-                            &snap.git_toplevel,
-                            &snap.ws_git_prefix,
-                            &bm.rel_dir,
-                            &member_rel_dirs,
-                            same_name_dirs.is_some(),
-                            path_ci,
-                        );
-                        if still_on_disk {
+                        if evicted_occupied_dirs.contains(&bm.rel_dir) {
                             evicted.push(bm.clone());
                         }
                     }
@@ -2471,18 +2473,24 @@ fn target_virtual_node_modules_dirs(
     pkg_name: &str,
     path_ci: bool,
 ) -> Vec<VirtualDirAnchor> {
-    if let Some(sub) = strip_member_subpath(target_ws, base_ws, path_ci) {
+    let norm_root = |p: &str| -> String {
+        let trimmed = p.trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "." {
+            String::new()
+        } else {
+            normalize_dir_key(trimmed, path_ci)
+        }
+    };
+    if norm_root(target_ws) == norm_root(base_ws) {
+        ancestor_virtual_node_modules_dirs(src_rel_dir, base_ws, pkg_name, None)
+    } else if let Some(sub) = strip_member_subpath(target_ws, base_ws, path_ci) {
         let trimmed = sub.trim_end_matches('/');
         ancestor_virtual_node_modules_dirs(
             src_rel_dir,
             base_ws,
             pkg_name,
-            (!trimmed.is_empty()).then_some(trimmed),
+            (!trimmed.is_empty() && trimmed != ".").then_some(trimmed),
         )
-    } else if normalize_dir_key(target_ws.trim_end_matches('/'), path_ci)
-        == normalize_dir_key(base_ws.trim_end_matches('/'), path_ci)
-    {
-        ancestor_virtual_node_modules_dirs(src_rel_dir, base_ws, pkg_name, None)
     } else {
         Vec::new()
     }
@@ -4498,7 +4506,9 @@ fn check_boundaries(
                                         |list: &mut Vec<(String, String)>,
                                          t_ws: String,
                                          base_ws: &str| {
-                                            if !list.iter().any(|(existing, _)| existing == &t_ws) {
+                                            if !list.iter().any(|(existing, existing_base)| {
+                                                existing == &t_ws && existing_base == base_ws
+                                            }) {
                                                 list.push((t_ws, base_ws.to_owned()));
                                             }
                                         };
@@ -5510,13 +5520,11 @@ fn expand_brace_glob_once(raw: &str) -> Vec<String> {
 fn diff_governance_policies(
     base: &EffectiveGovernancePolicy,
     head: &EffectiveGovernancePolicy,
-    canonical_root: &Path,
-    git_toplevel: &Path,
-    ws_git_prefix: &str,
     base_members: &[BaseMemberRecord],
     head_rel_dirs: &[String],
     head_names: &[String],
     relocated_renamed: &HashMap<String, Vec<BaseMemberRecord>>,
+    evicted_occupied_dirs: &HashSet<String>,
 ) -> Result<Vec<PolicyTamperingFinding>, LpmError> {
     let mut findings: BTreeSet<PolicyTamperingFinding> = BTreeSet::new();
 
@@ -5769,16 +5777,7 @@ fn diff_governance_policies(
                     // if a decoy reclaimed `bm.name` elsewhere) from legitimate deletion
                     // or same-name moves (including moving into a subdirectory like
                     // `packages/core/main` or leaving a non-source `README.md`/`.env.local`).
-                    let still_on_disk = evicted_dir_still_occupied(
-                        canonical_root,
-                        git_toplevel,
-                        ws_git_prefix,
-                        &bm.rel_dir,
-                        head_rel_dirs,
-                        same_name_dirs.is_some(),
-                        path_ci,
-                    );
-                    if still_on_disk {
+                    if evicted_occupied_dirs.contains(&bm.rel_dir) {
                         findings.insert(PolicyTamperingFinding {
                             code: "governed_member_removed_or_renamed",
                             rule: "workspace.boundaries",
@@ -5957,174 +5956,283 @@ fn is_untracked_build_artifact_dir_name(name: &str) -> bool {
     )
 }
 
-/// Returns `true` when `bm_rel_dir` is still occupied outside any live head
-/// workspace member directories (so moving `packages/core` into
-/// `packages/core/main` is not misclassified as eviction).
+/// Compute the set of vanished base member `rel_dir` values that are still
+/// occupied outside any live head workspace member directories (so moving
+/// `packages/core` into `packages/core/main` is not misclassified as eviction).
 ///
-/// Checks git-tracked paths at `HEAD` and in the index FIRST so committed code
-/// hidden inside `dist/` or `node_modules/` is always caught as occupied, while
-/// untracked/gitignored local build outputs (`examples/demo/dist/`, `node_modules`
-/// symlinks) left behind by a branch switch do not false-alarm.
-fn evicted_dir_still_occupied(
+/// Batches git inspection into at most two repository-wide queries (`ls-tree`
+/// on `HEAD` and `ls-files --cached`) once per run — zero git subprocesses when
+/// no vanished base member directory exists on disk — matches tracked paths
+/// with `path_ci`-aware longest-prefix ownership, fails closed on git errors,
+/// treats tracked symlinks and submodules as occupied even when the package
+/// name exists elsewhere, and recurses subdirectories during the untracked
+/// disk walk so nested leftover build artifacts do not false-alarm on deletion.
+#[allow(clippy::too_many_arguments)]
+fn compute_evicted_occupied_base_dirs(
     canonical_root: &Path,
     git_toplevel: &Path,
     ws_git_prefix: &str,
-    bm_rel_dir: &str,
+    base_members: &[BaseMemberRecord],
     head_rel_dirs: &[String],
-    same_name_exists_elsewhere: bool,
+    head_names: &[String],
     path_ci: bool,
-) -> bool {
-    if bm_rel_dir == "." {
-        return true;
-    }
-    let root_path = canonical_root.join(bm_rel_dir);
-    let Ok(meta) = root_path.symlink_metadata() else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return true;
-    }
-    let bm_norm = normalize_dir_key(bm_rel_dir, path_ci);
-    let nested_head_norms: Vec<String> = head_rel_dirs
+) -> Result<HashSet<String>, LpmError> {
+    let head_by_dir_norm: HashSet<String> = head_rel_dirs
         .iter()
         .map(|d| normalize_dir_key(d, path_ci))
-        .filter(|d| {
-            d.strip_prefix(bm_norm.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-        })
         .collect();
-    let is_head_member = |norm_rel: &str| nested_head_norms.iter().any(|h| h == norm_rel);
-    let is_inside_head_member = |norm_rel: &str| {
-        nested_head_norms.iter().any(|h| {
-            norm_rel == h
-                || norm_rel
-                    .strip_prefix(h.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
-    };
-    let is_ancestor_of_head_member = |norm_rel: &str| {
-        nested_head_norms.iter().any(|h| {
-            h.strip_prefix(norm_rel)
-                .is_some_and(|rest| rest.starts_with('/'))
-        })
+    let head_name_set: HashSet<&str> = head_names.iter().map(String::as_str).collect();
+
+    struct VanishedCandidate<'a> {
+        rel_dir: &'a str,
+        dir_norm: String,
+        same_name_exists_elsewhere: bool,
+    }
+
+    let mut occupied: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<VanishedCandidate<'_>> = Vec::new();
+    let mut seen_cand_norms: HashSet<String> = HashSet::new();
+    for bm in base_members {
+        let bm_norm = normalize_dir_key(&bm.rel_dir, path_ci);
+        if head_by_dir_norm.contains(&bm_norm) {
+            continue;
+        }
+        if bm.rel_dir == "." {
+            occupied.insert(bm.rel_dir.clone());
+            continue;
+        }
+        let root_path = canonical_root.join(&bm.rel_dir);
+        let Ok(meta) = root_path.symlink_metadata() else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            occupied.insert(bm.rel_dir.clone());
+            continue;
+        }
+        if seen_cand_norms.insert(bm_norm.clone()) {
+            candidates.push(VanishedCandidate {
+                rel_dir: bm.rel_dir.as_str(),
+                dir_norm: bm_norm,
+                same_name_exists_elsewhere: head_name_set.contains(bm.name.as_str()),
+            });
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(occupied);
+    }
+
+    #[derive(Clone, Copy)]
+    enum TrackedOwner {
+        Vanished(usize),
+        LiveHead,
+    }
+
+    // Longest-prefix ownership map combining vanished candidates and non-root
+    // live head members: a nested live child member overrides its vanished
+    // parent, while a vanished child overrides a live parent.
+    let mut owner_map: HashMap<String, TrackedOwner> =
+        HashMap::with_capacity(candidates.len() + head_rel_dirs.len());
+    for head_dir in head_rel_dirs {
+        if head_dir != "." && !head_dir.is_empty() {
+            owner_map.insert(normalize_dir_key(head_dir, path_ci), TrackedOwner::LiveHead);
+        }
+    }
+    for (idx, cand) in candidates.iter().enumerate() {
+        owner_map.insert(cand.dir_norm.clone(), TrackedOwner::Vanished(idx));
+    }
+
+    let find_tracked_owner = |ws_rel: &str| -> Option<TrackedOwner> {
+        let lowered: std::borrow::Cow<'_, str> = if path_ci {
+            std::borrow::Cow::Owned(ws_rel.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(ws_rel)
+        };
+        if let Some(&owner) = owner_map.get(lowered.as_ref()) {
+            return Some(owner);
+        }
+        let mut cursor = lowered.rsplit_once('/').map(|(d, _)| d);
+        while let Some(dir) = cursor {
+            if let Some(&owner) = owner_map.get(dir) {
+                return Some(owner);
+            }
+            cursor = dir.rsplit_once('/').map(|(d, _)| d);
+        }
+        None
     };
 
-    // 1. Any file still tracked in `HEAD` or the git index under `bm_rel_dir`
-    //    (outside live nested head members) counts as occupied even if placed
-    //    under `dist/` or `node_modules/`.
-    let git_bm_path = if ws_git_prefix.is_empty() {
-        bm_rel_dir.to_owned()
-    } else {
-        format!("{ws_git_prefix}/{bm_rel_dir}")
-    };
-    let literal_spec = format!(":(literal){git_bm_path}");
-    for git_args in [
-        vec![
-            "ls-tree",
-            "-r",
-            "--name-only",
-            "-z",
-            "HEAD",
-            "--",
-            literal_spec.as_str(),
-        ],
-        vec!["ls-files", "--cached", "-z", "--", literal_spec.as_str()],
-    ] {
-        if let Ok(out) = run_hardened_git_no_replace(git_toplevel, &git_args)
-            && out.status.success()
-        {
-            for rec in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-                let Ok(git_rel) = std::str::from_utf8(rec) else {
-                    continue;
-                };
-                let ws_rel = if ws_git_prefix.is_empty() {
-                    git_rel
-                } else if let Some(stripped) = git_rel
-                    .strip_prefix(ws_git_prefix)
-                    .and_then(|r| r.strip_prefix('/'))
+    // 1. Batched git check (at most two git calls total across all vanished dirs).
+    let ws_prefix_spec = (!ws_git_prefix.is_empty()).then(|| format!(":(literal){ws_git_prefix}"));
+    let mut ls_tree_args: Vec<&str> = vec!["ls-tree", "-r", "--name-only", "-z", "HEAD"];
+    let mut ls_files_args: Vec<&str> = vec!["ls-files", "--cached", "-z"];
+    if let Some(ref spec) = ws_prefix_spec {
+        ls_tree_args.extend(["--", spec.as_str()]);
+        ls_files_args.extend(["--", spec.as_str()]);
+    }
+
+    for git_args in [ls_tree_args, ls_files_args] {
+        let out = run_hardened_git_no_replace(git_toplevel, &git_args)?;
+        if !out.status.success() {
+            return Err(LpmError::Workspace(format!(
+                "failed to run `git {}` while verifying evicted workspace directories: {}",
+                git_args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        for rec in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let Ok(git_rel) = std::str::from_utf8(rec) else {
+                // Fail closed if a non-UTF-8 tracked path sits inside a vanished
+                // candidate directory.
+                for cand in &candidates {
+                    if occupied.contains(cand.rel_dir) {
+                        continue;
+                    }
+                    let prefix = if ws_git_prefix.is_empty() {
+                        format!("{}/", cand.rel_dir)
+                    } else {
+                        format!("{ws_git_prefix}/{}/", cand.rel_dir)
+                    };
+                    let pbytes = prefix.as_bytes();
+                    let matches = rec.len() >= pbytes.len()
+                        && if path_ci {
+                            rec[..pbytes.len()].eq_ignore_ascii_case(pbytes)
+                        } else {
+                            &rec[..pbytes.len()] == pbytes
+                        };
+                    if matches {
+                        occupied.insert(cand.rel_dir.to_owned());
+                    }
+                }
+                continue;
+            };
+            let ws_rel = if ws_git_prefix.is_empty() {
+                git_rel
+            } else if path_ci {
+                if git_rel.len() > ws_git_prefix.len()
+                    && git_rel.as_bytes()[ws_git_prefix.len()] == b'/'
+                    && git_rel[..ws_git_prefix.len()].eq_ignore_ascii_case(ws_git_prefix)
                 {
-                    stripped
+                    &git_rel[ws_git_prefix.len() + 1..]
                 } else {
                     continue;
-                };
-                let ws_norm = normalize_dir_key(ws_rel, path_ci);
-                if is_inside_head_member(&ws_norm) {
-                    continue;
                 }
-                // Only count tracked files that still exist in the working tree
-                // so an uncommitted `rm -rf` of a deleted member does not
-                // false-alarm while committed code remaining under `dist/` or
-                // `node_modules/` is always caught.
-                if canonical_root.join(ws_rel).symlink_metadata().is_err() {
-                    continue;
-                }
-                if !same_name_exists_elsewhere {
-                    return true;
-                }
-                let file_name = ws_rel.rsplit('/').next().unwrap_or(ws_rel);
-                if file_name.eq_ignore_ascii_case("package.json") || is_js_ts_file_name(file_name) {
-                    return true;
-                }
+            } else if let Some(stripped) = git_rel
+                .strip_prefix(ws_git_prefix)
+                .and_then(|r| r.strip_prefix('/'))
+            {
+                stripped
+            } else {
+                continue;
+            };
+            let Some(TrackedOwner::Vanished(cand_idx)) = find_tracked_owner(ws_rel) else {
+                continue;
+            };
+            let cand = &candidates[cand_idx];
+            if occupied.contains(cand.rel_dir) {
+                continue;
+            }
+            // Only count tracked entries that still exist in the working tree so
+            // an uncommitted `rm -rf` of a deleted member does not false-alarm
+            // while committed code, symlinks, or submodules under `dist/` or
+            // `node_modules/` are always caught.
+            let Ok(meta) = canonical_root.join(ws_rel).symlink_metadata() else {
+                continue;
+            };
+            if !cand.same_name_exists_elsewhere {
+                occupied.insert(cand.rel_dir.to_owned());
+                continue;
+            }
+            let file_name = ws_rel.rsplit('/').next().unwrap_or(ws_rel);
+            if meta.file_type().is_symlink()
+                || meta.is_dir()
+                || file_name.eq_ignore_ascii_case("package.json")
+                || is_js_ts_file_name(file_name)
+            {
+                occupied.insert(cand.rel_dir.to_owned());
             }
         }
     }
 
-    // 2. Check untracked working-tree files on disk while ignoring untracked
-    //    package-manager (`node_modules`, `.lpm`) and local build-output dirs.
+    // 2. Check untracked working-tree files on disk for candidates not already
+    //    flagged by git, ignoring untracked package-manager (`node_modules`,
+    //    `.lpm`) and local build-output dirs and always recursing subdirectories
+    //    so nested build artifacts do not false-alarm on full deletion.
     const MAX_EVICTION_WALK_ENTRIES: usize = 4_096;
-    let mut stack: Vec<(PathBuf, String)> = vec![(root_path, bm_rel_dir.to_owned())];
-    let mut entries_seen = 0usize;
-    while let Some((dir, cur_rel)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return true;
-        };
-        for entry in entries {
-            entries_seen += 1;
-            if entries_seen > MAX_EVICTION_WALK_ENTRIES {
-                return true;
-            }
-            let Ok(entry) = entry else {
-                return true;
+    for cand in &candidates {
+        if occupied.contains(cand.rel_dir) {
+            continue;
+        }
+        let nested_head_norms: Vec<String> = head_rel_dirs
+            .iter()
+            .map(|d| normalize_dir_key(d, path_ci))
+            .filter(|d| {
+                d.strip_prefix(cand.dir_norm.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .collect();
+        let is_head_member = |norm_rel: &str| nested_head_norms.iter().any(|h| h == norm_rel);
+        let mut stack: Vec<(PathBuf, String)> =
+            vec![(canonical_root.join(cand.rel_dir), cand.rel_dir.to_owned())];
+        let mut entries_seen = 0usize;
+        let mut found_occupied = false;
+        'walk: while let Some((dir, cur_rel)) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                found_occupied = true;
+                break 'walk;
             };
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            let child_rel = format!("{cur_rel}/{name_str}");
-            let child_norm = normalize_dir_key(&child_rel, path_ci);
-            if is_head_member(&child_norm) {
-                continue;
-            }
-            if matches!(name_str.as_ref(), "node_modules" | ".lpm") {
-                continue;
-            }
-            let child_path = entry.path();
-            let Ok(child_meta) = child_path.symlink_metadata() else {
-                continue;
-            };
-            if child_meta.file_type().is_symlink() {
-                return true;
-            }
-            if child_meta.is_dir() {
-                if is_untracked_build_artifact_dir_name(name_str.as_ref()) {
+            for entry in entries {
+                entries_seen += 1;
+                if entries_seen > MAX_EVICTION_WALK_ENTRIES {
+                    found_occupied = true;
+                    break 'walk;
+                }
+                let Ok(entry) = entry else {
+                    found_occupied = true;
+                    break 'walk;
+                };
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                let child_rel = format!("{cur_rel}/{name_str}");
+                let child_norm = normalize_dir_key(&child_rel, path_ci);
+                if is_head_member(&child_norm) {
                     continue;
                 }
-                if is_ancestor_of_head_member(&child_norm) || same_name_exists_elsewhere {
+                if matches!(name_str.as_ref(), "node_modules" | ".lpm") {
+                    continue;
+                }
+                let child_path = entry.path();
+                let Ok(child_meta) = child_path.symlink_metadata() else {
+                    continue;
+                };
+                if child_meta.file_type().is_symlink() {
+                    found_occupied = true;
+                    break 'walk;
+                }
+                if child_meta.is_dir() {
+                    if is_untracked_build_artifact_dir_name(name_str.as_ref()) {
+                        continue;
+                    }
                     stack.push((child_path, child_rel));
                     continue;
                 }
-                return true;
-            }
-            if matches!(name_str.as_ref(), ".DS_Store" | "Thumbs.db") {
-                continue;
-            }
-            if !same_name_exists_elsewhere {
-                return true;
-            }
-            if name_str.eq_ignore_ascii_case("package.json") || is_js_ts_file_name(&name_str) {
-                return true;
+                if matches!(name_str.as_ref(), ".DS_Store" | "Thumbs.db") {
+                    continue;
+                }
+                if !cand.same_name_exists_elsewhere
+                    || name_str.eq_ignore_ascii_case("package.json")
+                    || is_js_ts_file_name(&name_str)
+                {
+                    found_occupied = true;
+                    break 'walk;
+                }
             }
         }
+        if found_occupied {
+            occupied.insert(cand.rel_dir.to_owned());
+        }
     }
-    false
+
+    Ok(occupied)
 }
 
 fn is_js_ts_file_name(path: &str) -> bool {
@@ -6221,8 +6329,16 @@ fn is_module_import_or_reexport_line(trimmed: &str) -> bool {
         Some(rest.trim_start())
     }
     if let Some(rest) = after_kw(trimmed, "import") {
-        // Exclude `import(...)` dynamic calls and `import.meta`.
-        return !rest.starts_with('(') && !rest.starts_with('.');
+        // Match ES module import statements only (`import 'x'`, `import "x"`,
+        // `import { ... }`, `import * as ...`, `import defaultName ...`,
+        // `import type ...`), rejecting `import(...)`, `import.meta`,
+        // `import: string;`, `import?: boolean;`, and `import<T>(...)`.
+        return rest.as_bytes().first().is_some_and(|&b| {
+            matches!(b, b'\'' | b'"' | b'{' | b'*')
+                || b.is_ascii_alphabetic()
+                || b == b'_'
+                || b == b'$'
+        });
     }
     let has_from_quote = |s: &str| -> bool {
         let bytes = s.as_bytes();
@@ -6249,7 +6365,8 @@ fn is_module_import_or_reexport_line(trimmed: &str) -> bool {
         return (rest.starts_with('{') || rest.starts_with('*')) && has_from_quote(rest);
     }
     if let Some(rest) = trimmed.strip_prefix('}') {
-        return has_from_quote(rest.trim_start());
+        return after_kw(rest.trim_start(), "from")
+            .is_some_and(|after| after.starts_with('\'') || after.starts_with('"'));
     }
     false
 }
@@ -6317,11 +6434,107 @@ fn extract_code_line_sets(bytes: &[u8]) -> (HashSet<String>, HashSet<String>) {
     (code_lines, all_lines)
 }
 
+fn is_js_structural_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "export"
+            | "default"
+            | "const"
+            | "let"
+            | "var"
+            | "function"
+            | "return"
+            | "async"
+            | "await"
+            | "type"
+            | "interface"
+            | "class"
+            | "new"
+            | "void"
+            | "throw"
+            | "Error"
+            | "null"
+            | "undefined"
+            | "true"
+            | "false"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "switch"
+            | "case"
+            | "break"
+            | "continue"
+            | "try"
+            | "catch"
+            | "finally"
+            | "from"
+            | "as"
+            | "import"
+            | "typeof"
+            | "keyof"
+            | "readonly"
+            | "number"
+            | "string"
+            | "boolean"
+            | "unknown"
+            | "any"
+            | "never"
+            | "object"
+    )
+}
+
+fn extract_non_keyword_identifiers(lines: &HashSet<String>) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for line in lines {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut quote: Option<u8> = None;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'\'' | b'"' | b'`') {
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+                let tok = &line[start..i];
+                if !is_js_structural_keyword(tok) {
+                    ids.insert(tok.to_owned());
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    ids
+}
+
 /// Returns `true` when at least two-thirds of the base file's significant
 /// implementation code lines remain intact (or, for tiny import-heavy wiring
-/// files with `<= 3` non-import lines and `>= 4` total lines, when at least
-/// two-thirds of all non-comment lines remain intact; or, for pure barrel
-/// files with zero implementation lines, when at least one base line survives).
+/// files with `<= 3` non-import lines, `<= 300` code bytes, and `>= 4` total
+/// lines, when at least two-thirds of all non-comment lines AND two-thirds of
+/// non-keyword code identifiers remain intact; or, for pure barrel files with
+/// zero implementation lines, when at least one base line survives).
 fn lines_retain_two_thirds_of(
     kept_code: &HashSet<String>,
     kept_all: &HashSet<String>,
@@ -6333,9 +6546,24 @@ fn lines_retain_two_thirds_of(
         if shared.saturating_mul(3) >= base_code.len().saturating_mul(2) {
             return true;
         }
-        if base_code.len() <= 3 && base_all.len() >= 4 {
+        const MAX_SMALL_WIRING_CODE_BYTES: usize = 300;
+        let base_code_bytes: usize = base_code.iter().map(String::len).sum();
+        if base_code.len() <= 3
+            && base_all.len() >= 4
+            && base_code_bytes <= MAX_SMALL_WIRING_CODE_BYTES
+            && !kept_code.is_empty()
+        {
             let shared_all = base_all.iter().filter(|l| kept_all.contains(*l)).count();
-            return shared_all.saturating_mul(3) >= base_all.len().saturating_mul(2);
+            if shared_all.saturating_mul(3) < base_all.len().saturating_mul(2) {
+                return false;
+            }
+            let base_ids = extract_non_keyword_identifiers(base_code);
+            let kept_ids = extract_non_keyword_identifiers(kept_code);
+            if base_ids.is_empty() {
+                return false;
+            }
+            let retained_ids = base_ids.iter().filter(|id| kept_ids.contains(*id)).count();
+            return retained_ids.saturating_mul(3) >= base_ids.len().saturating_mul(2);
         }
         return false;
     }
@@ -6511,6 +6739,7 @@ fn detect_moved_and_renamed_members(
     const MIN_RELOCATION_SOURCE_BYTES: u64 = 24;
     const MAX_FILES_PER_NEW_MEMBER: usize = 10_000;
     const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_CRLF_READ_BYTES: u64 = MAX_FILE_BYTES + MAX_FILE_BYTES / 4;
     const MAX_TOTAL_BYTES_PER_MEMBER: u64 = 64 * 1024 * 1024;
     let use_sha256 = base_commit.len() == 64;
 
@@ -6556,7 +6785,7 @@ fn detect_moved_and_renamed_members(
                 }
                 if !meta.is_file()
                     || meta.len() < MIN_RELOCATION_SOURCE_BYTES
-                    || meta.len() > MAX_FILE_BYTES
+                    || meta.len() > MAX_CRLF_READ_BYTES
                     || !is_js_ts_file_name(&name_str)
                 {
                     continue;
@@ -6567,10 +6796,15 @@ fn detect_moved_and_renamed_members(
                 files_hashed += 1;
                 bytes_hashed = bytes_hashed.saturating_add(bytes.len() as u64);
                 let file_ws_rel = join_workspace_rel(&cur_ws_rel, &name_str);
-                let oid = hash_git_blob_bytes(&bytes, use_sha256);
-                hashed.push((oid, file_ws_rel.clone()));
-                // Also record LF-normalized OID for CRLF checkouts (`i/lf w/crlf`).
-                if let Some(lf_bytes) = normalize_crlf_to_lf(&bytes) {
+                if bytes.len() as u64 <= MAX_FILE_BYTES {
+                    let oid = hash_git_blob_bytes(&bytes, use_sha256);
+                    hashed.push((oid, file_ws_rel.clone()));
+                }
+                // Also record LF-normalized OID for CRLF checkouts (`i/lf w/crlf`),
+                // including files whose CRLF expansion nudges disk length past `MAX_FILE_BYTES`.
+                if let Some(lf_bytes) = normalize_crlf_to_lf(&bytes)
+                    && lf_bytes.len() as u64 <= MAX_FILE_BYTES
+                {
                     let lf_oid = hash_git_blob_bytes(&lf_bytes, use_sha256);
                     hashed.push((lf_oid, file_ws_rel));
                 }
@@ -6749,7 +6983,7 @@ fn detect_moved_and_renamed_members(
     #[derive(Clone)]
     enum OrigDiskState {
         Missing,
-        Oversized,
+        Oversized(u64),
         Hashed { raw: String, lf: Option<String> },
     }
     impl OrigDiskState {
@@ -6758,6 +6992,14 @@ fn detect_moved_and_renamed_members(
                 self,
                 OrigDiskState::Hashed { raw, lf }
                     if raw == expected || lf.as_deref() == Some(expected)
+            )
+        }
+        fn oversized_survives(&self, base_size: u64) -> bool {
+            matches!(
+                self,
+                OrigDiskState::Oversized(disk_len)
+                    if base_size > MAX_FILE_BYTES
+                        && disk_len.saturating_mul(3) >= base_size.saturating_mul(2)
             )
         }
     }
@@ -6770,7 +7012,20 @@ fn detect_moved_and_renamed_members(
             let state = match verified_no_symlink_file(canonical_root, disk_ws_path, u64::MAX) {
                 None => OrigDiskState::Missing,
                 Some(safe_file) => match safe_file.symlink_metadata() {
-                    Ok(meta) if meta.len() > MAX_FILE_BYTES => OrigDiskState::Oversized,
+                    Ok(meta) if meta.len() > MAX_CRLF_READ_BYTES => {
+                        OrigDiskState::Oversized(meta.len())
+                    }
+                    Ok(meta) if meta.len() > MAX_FILE_BYTES => match std::fs::read(&safe_file) {
+                        Ok(bytes) => match normalize_crlf_to_lf(&bytes) {
+                            Some(lf_bytes) if lf_bytes.len() as u64 <= MAX_FILE_BYTES => {
+                                let raw = hash_git_blob_bytes(&bytes, use_sha256);
+                                let lf = Some(hash_git_blob_bytes(&lf_bytes, use_sha256));
+                                OrigDiskState::Hashed { raw, lf }
+                            }
+                            _ => OrigDiskState::Oversized(meta.len()),
+                        },
+                        Err(_) => OrigDiskState::Missing,
+                    },
                     Ok(_) => match std::fs::read(&safe_file) {
                         Ok(bytes) => {
                             let raw = hash_git_blob_bytes(&bytes, use_sha256);
@@ -6802,14 +7057,13 @@ fn detect_moved_and_renamed_members(
             }
             if *base_size > MAX_FILE_BYTES {
                 // Base blob exceeds our streaming cap; treat as surviving only
-                // if the file on disk is still oversized or at least 2/3 of
-                // `base_size` (catching tiny-stub replacements without reading
-                // the multi-megabyte blob).
+                // if the file on disk retains at least 2/3 of `base_size`
+                // (catching both tiny and padded-stub replacements without
+                // reading the multi-megabyte blob).
                 let survives = verified_no_symlink_file(canonical_root, disk_ws_path, u64::MAX)
                     .and_then(|p| p.symlink_metadata().ok())
                     .is_some_and(|meta| {
-                        meta.len() > MAX_FILE_BYTES
-                            || meta.len().saturating_mul(3) >= base_size.saturating_mul(2)
+                        meta.len().saturating_mul(3) >= base_size.saturating_mul(2)
                     });
                 cache.insert(cache_key, survives);
                 continue;
@@ -6831,7 +7085,7 @@ fn detect_moved_and_renamed_members(
             |slot_idx, base_bytes| {
                 let (disk_ws_path, _, _) = batch[slot_idx];
                 let Some(safe_file) =
-                    verified_no_symlink_file(canonical_root, disk_ws_path, MAX_FILE_BYTES)
+                    verified_no_symlink_file(canonical_root, disk_ws_path, MAX_CRLF_READ_BYTES)
                 else {
                     return false;
                 };
@@ -6904,11 +7158,10 @@ fn detect_moved_and_renamed_members(
                         .insert(orig_ws_path.clone());
                     continue;
                 }
-                if disk_state.matches_oid(&oid) {
+                if disk_state.matches_oid(&oid) || disk_state.oversized_survives(base_size) {
                     continue;
                 }
                 match &disk_state {
-                    OrigDiskState::Oversized if base_size > MAX_FILE_BYTES => continue,
                     OrigDiskState::Hashed { .. } => {
                         deferred_modified_copy_candidates.push((
                             owner_idx,
@@ -6918,7 +7171,7 @@ fn detect_moved_and_renamed_members(
                             base_size,
                         ));
                     }
-                    OrigDiskState::Missing | OrigDiskState::Oversized => {
+                    OrigDiskState::Missing | OrigDiskState::Oversized(_) => {
                         moved_files_by_pair
                             .entry((owner_idx, *new_idx))
                             .or_default()
@@ -7098,11 +7351,10 @@ fn detect_moved_and_renamed_members(
             };
             if is_copy {
                 let disk_state = get_orig_disk_state(&old_ws, &mut orig_oid_cache);
-                if disk_state.matches_oid(old_oid) {
+                if disk_state.matches_oid(old_oid) || disk_state.oversized_survives(*base_size) {
                     continue;
                 }
                 match disk_state {
-                    OrigDiskState::Oversized if *base_size > MAX_FILE_BYTES => continue,
                     OrigDiskState::Hashed { .. } => {
                         deferred_modified_copy_candidates.push((
                             *owner_idx,
@@ -7113,7 +7365,7 @@ fn detect_moved_and_renamed_members(
                         ));
                         continue;
                     }
-                    OrigDiskState::Missing | OrigDiskState::Oversized => {}
+                    OrigDiskState::Missing | OrigDiskState::Oversized(_) => {}
                 }
             }
             moved_files_by_pair
@@ -7252,15 +7504,13 @@ fn detect_moved_and_renamed_members(
                                 for new_ws in cand_paths {
                                     let disk_state =
                                         get_orig_disk_state(new_ws, &mut orig_oid_cache);
-                                    if disk_state.matches_oid(expected_oid) {
+                                    if disk_state.matches_oid(expected_oid)
+                                        || disk_state.oversized_survives(*base_size)
+                                    {
                                         already_intact = true;
                                         break;
                                     }
                                     match disk_state {
-                                        OrigDiskState::Oversized if *base_size > MAX_FILE_BYTES => {
-                                            already_intact = true;
-                                            break;
-                                        }
                                         OrigDiskState::Hashed { .. } => {
                                             hollow_batch_reqs.push((
                                                 new_ws.clone(),
@@ -7270,7 +7520,7 @@ fn detect_moved_and_renamed_members(
                                             ));
                                             to_check.push(new_ws.clone());
                                         }
-                                        OrigDiskState::Missing | OrigDiskState::Oversized => {}
+                                        OrigDiskState::Missing | OrigDiskState::Oversized(_) => {}
                                     }
                                 }
                                 if already_intact {
@@ -7313,15 +7563,13 @@ fn detect_moved_and_renamed_members(
                         {
                             for new_ws in cand_paths {
                                 let disk_state = get_orig_disk_state(new_ws, &mut orig_oid_cache);
-                                if disk_state.matches_oid(expected_oid) {
+                                if disk_state.matches_oid(expected_oid)
+                                    || disk_state.oversized_survives(*base_size)
+                                {
                                     already_intact = true;
                                     break;
                                 }
                                 match disk_state {
-                                    OrigDiskState::Oversized if *base_size > MAX_FILE_BYTES => {
-                                        already_intact = true;
-                                        break;
-                                    }
                                     OrigDiskState::Hashed { .. } => {
                                         hollow_batch_reqs.push((
                                             new_ws.clone(),
@@ -7331,19 +7579,18 @@ fn detect_moved_and_renamed_members(
                                         ));
                                         to_check.push(new_ws.clone());
                                     }
-                                    OrigDiskState::Missing | OrigDiskState::Oversized => {}
+                                    OrigDiskState::Missing | OrigDiskState::Oversized(_) => {}
                                 }
                             }
                         }
                         if !already_intact {
                             let disk_state = get_orig_disk_state(ws_path, &mut orig_oid_cache);
-                            if disk_state.matches_oid(expected_oid) {
+                            if disk_state.matches_oid(expected_oid)
+                                || disk_state.oversized_survives(*base_size)
+                            {
                                 already_intact = true;
                             } else {
                                 match disk_state {
-                                    OrigDiskState::Oversized if *base_size > MAX_FILE_BYTES => {
-                                        already_intact = true;
-                                    }
                                     OrigDiskState::Hashed { .. } => {
                                         hollow_batch_reqs.push((
                                             ws_path.clone(),
@@ -7353,7 +7600,7 @@ fn detect_moved_and_renamed_members(
                                         ));
                                         to_check.push(ws_path.clone());
                                     }
-                                    OrigDiskState::Missing | OrigDiskState::Oversized => {}
+                                    OrigDiskState::Missing | OrigDiskState::Oversized(_) => {}
                                 }
                             }
                         }
@@ -13459,6 +13706,311 @@ deny = ["denied/*"]
                 .any(|t| t.base_value.contains("denied/bigbase")
                     && t.head_value.contains("libs/big-dst")),
             "replacing a >2 MiB base blob with a tiny stub must be caught: {report:#?}"
+        );
+    }
+
+    #[test]
+    fn check_preserves_distinct_local_dep_roots_and_tightens_wiring_and_import_classifiers() {
+        // 1. `is_module_import_or_reexport_line` must keep TS property/method names
+        //    and closing braces followed by `else if (... from '...')` as code lines.
+        assert!(!is_module_import_or_reexport_line("import: string;"));
+        assert!(!is_module_import_or_reexport_line("import?: boolean;"));
+        assert!(!is_module_import_or_reexport_line("import<T>(x: T) {"));
+        assert!(!is_module_import_or_reexport_line(
+            "} else if (sql.includes(\"from 'users'\")) {"
+        ));
+        assert!(!is_module_import_or_reexport_line(
+            "}, \"select c1 from 't1'\", {"
+        ));
+        assert!(is_module_import_or_reexport_line("} from './mod';"));
+        assert!(is_module_import_or_reexport_line("}from\"@acme/core\";"));
+        assert!(is_module_import_or_reexport_line(
+            "import type { Foo } from './bar';"
+        ));
+
+        // 2. Small-wiring fallback rejects hollowing a 1-line implementation to `null`
+        //    or deleting all code lines while keeping a legitimate wiring edit.
+        let (base_fn_code, base_fn_all) = extract_code_line_sets(
+            b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const add = (a: number, b: number) => a + b;\n",
+        );
+        let (stub_null_code, stub_null_all) = extract_code_line_sets(
+            b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const add = null;\n",
+        );
+        let (dead_imports_code, dead_imports_all) = extract_code_line_sets(
+            b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\n",
+        );
+        assert!(
+            !lines_retain_two_thirds_of(
+                &stub_null_code,
+                &stub_null_all,
+                &base_fn_code,
+                &base_fn_all
+            ),
+            "hollowing `add = (a, b) => a + b` to `add = null` must not pass small-wiring fallback"
+        );
+        assert!(
+            !lines_retain_two_thirds_of(
+                &dead_imports_code,
+                &dead_imports_all,
+                &base_fn_code,
+                &base_fn_all
+            ),
+            "deleting all code while keeping dead imports must not pass small-wiring fallback"
+        );
+
+        let (base_wire_code, base_wire_all) = extract_code_line_sets(
+            b"import { extracted } from './ex';\nimport { keepHelper } from './h';\nimport { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const toolkit = { extracted, keepHelper, d1, d2, d3 };\n",
+        );
+        let (kept_wire_code, kept_wire_all) = extract_code_line_sets(
+            b"import { keepHelper } from './h';\nimport { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const toolkit = { keepHelper, d1, d2, d3 };\n",
+        );
+        assert!(
+            lines_retain_two_thirds_of(
+                &kept_wire_code,
+                &kept_wire_all,
+                &base_wire_code,
+                &base_wire_all
+            ),
+            "legitimate small wiring edit retaining >=2/3 of non-keyword identifiers must pass"
+        );
+
+        // 3. Local dependency sharing a target path across `dependencies` and
+        //    `optionalDependencies` must keep BOTH package roots so nested child
+        //    member boundary escapes are caught.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/parent/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/parent/child")).unwrap();
+        std::fs::create_dir_all(root.join("packages/parent/vendor/b/a/b/feature")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"local-root-dedup","private":true,"workspaces":["packages/parent","packages/parent/child"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("lpm.toml"),
+            r#"
+[[workspace.boundaries]]
+from = "packages/parent"
+deny = ["packages/parent/child"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/parent/package.json"),
+            r#"{
+                "name": "@acme/parent",
+                "version": "1.0.0",
+                "dependencies": { "local": "link:./vendor/b/a/b/feature" },
+                "optionalDependencies": { "local": "link:./vendor/b" }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/parent/child/package.json"),
+            r#"{"name":"@acme/child","version":"1.0.0","main":"./index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/parent/child/index.js"),
+            "module.exports = 42;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/parent/vendor/b/package.json"),
+            r#"{"name":"local","exports":{".":"./a/b/feature","./a/b/feature":"./"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/parent/vendor/b/a/b/feature/package.json"),
+            r#"{"name":"feature","main":"../../child/index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/parent/src/index.ts"),
+            "import 'local';\n",
+        )
+        .unwrap();
+
+        let ws = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+        let report = evaluate_workspace_check(&ws, None).unwrap();
+        assert!(
+            report
+                .boundary_violations
+                .iter()
+                .any(|v| v.target.contains("packages/parent/child")
+                    && v.matched_deny == "packages/parent/child"),
+            "distinct local dependency roots sharing a target path must both expand virtual anchors: {report:#?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_batched_eviction_catches_committed_symlinks_and_case_renames_while_ignoring_nested_deleted_artifacts()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        std::fs::create_dir_all(root.join("packages/sym-evict/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/clean-del/examples/demo")).unwrap();
+        std::fs::create_dir_all(root.join("apps/secret/src")).unwrap();
+        std::fs::create_dir_all(root.join("denied/huge/src")).unwrap();
+
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"evict-batch-ws","private":true,"workspaces":["packages/*","apps/*","libs/*","denied/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("lpm.toml"),
+            r#"
+[[workspace.boundaries]]
+from = "packages/*"
+deny = ["apps/*", "denied/*"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/secret/package.json"),
+            r#"{"name":"@acme/secret","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/secret/src/index.ts"),
+            "export const SECRET = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/sym-evict/package.json"),
+            r#"{"name":"@acme/sym-evict","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/sym-evict/src/index.ts"),
+            "export const symEvict = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/clean-del/package.json"),
+            r#"{"name":"@acme/clean-del","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/clean-del/examples/demo/index.ts"),
+            "export const demo = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("denied/huge/package.json"),
+            r#"{"name":"@acme/huge","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let huge_base = format!(
+            "export const hugePayload = \"{}\";\n",
+            "h".repeat(4 * 1024 * 1024)
+        );
+        std::fs::write(root.join("denied/huge/src/huge.ts"), &huge_base).unwrap();
+
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        // 1. Move `@acme/sym-evict` to `libs/sym-decoy` (same name exists elsewhere)
+        //    while committing a `node_modules` symlink inside the vanished dir.
+        std::fs::create_dir_all(root.join("libs/sym-decoy/src")).unwrap();
+        std::fs::write(
+            root.join("libs/sym-decoy/package.json"),
+            r#"{"name":"@acme/sym-evict","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("libs/sym-decoy/src/index.ts"),
+            "export const decoy = 1;\n",
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root.join("packages/sym-evict/src")).unwrap();
+        std::fs::remove_file(root.join("packages/sym-evict/package.json")).unwrap();
+        std::fs::create_dir_all(root.join("packages/sym-evict/node_modules")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../apps/secret",
+            root.join("packages/sym-evict/node_modules/escape"),
+        )
+        .unwrap();
+
+        // 2. Delete `packages/clean-del` from git, leaving only an untracked nested
+        //    `examples/demo/dist/main.js` build artifact on disk.
+        git(&["rm", "-r", "packages/clean-del"]);
+
+        // 3. Copy 4 MiB `denied/huge/src/huge.ts` to `libs/huge-dst` and replace
+        //    original with a 2.1 MiB padded stub (< 2/3 of 4 MiB base).
+        std::fs::create_dir_all(root.join("libs/huge-dst/src")).unwrap();
+        std::fs::write(
+            root.join("libs/huge-dst/package.json"),
+            r#"{"name":"@acme/huge-dst","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("libs/huge-dst/src/huge.ts"), &huge_base).unwrap();
+        let padded_stub = format!("export const stub = \"{}\";\n", "x".repeat(2_150_000));
+        std::fs::write(root.join("denied/huge/src/huge.ts"), &padded_stub).unwrap();
+
+        git(&["add", "."]);
+        git(&["commit", "-m", "head"]);
+
+        // Recreate untracked nested leftover build output after commit.
+        std::fs::create_dir_all(root.join("packages/clean-del/examples/demo/dist")).unwrap();
+        std::fs::write(
+            root.join("packages/clean-del/examples/demo/dist/main.js"),
+            "console.log('leftover');\n",
+        )
+        .unwrap();
+
+        let ws = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+        let report = evaluate_workspace_check(&ws, Some(&base_sha)).unwrap();
+
+        assert!(
+            report
+                .policy_tampering
+                .iter()
+                .any(|t| t.base_value.contains("packages/sym-evict")
+                    && t.head_value == "<not_in_workspaces>"),
+            "committed symlink under vanished dir node_modules must be caught as occupied: {report:#?}"
+        );
+        assert!(
+            !report
+                .policy_tampering
+                .iter()
+                .any(|t| t.base_value.contains("packages/clean-del")),
+            "fully deleted member with only untracked nested `examples/demo/dist/` must not false-alarm: {report:#?}"
+        );
+        assert!(
+            report
+                .policy_tampering
+                .iter()
+                .any(|t| t.base_value.contains("denied/huge")
+                    && t.head_value.contains("libs/huge-dst")),
+            "replacing a 4 MiB base blob with a 2.1 MiB padded stub (<2/3) must be caught: {report:#?}"
         );
     }
 }
