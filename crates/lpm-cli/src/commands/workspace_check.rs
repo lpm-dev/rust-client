@@ -5956,11 +5956,13 @@ fn is_untracked_build_artifact_dir_name(name: &str) -> bool {
     )
 }
 
-/// Read the first-hop symbolic target (`ref: <target>`) directly from the
-/// repository's `HEAD` file without recursing chained symrefs (used when Git is
-/// older than 2.39 and lacks `symbolic-ref --no-recurse`, where only the files
-/// ref backend exists).
+/// Read the first-hop symbolic target (`ref: <target>`, or a filesystem symlink
+/// target under `core.preferSymlinkRefs`) directly from the repository's `HEAD`
+/// without recursing chained symrefs (used when Git is older than 2.39 and
+/// lacks `symbolic-ref --no-recurse`, where only the files ref backend exists).
 fn read_head_first_hop_ref(git_toplevel: &Path) -> Result<Option<String>, LpmError> {
+    use std::io::Read as _;
+
     let head_path_out =
         run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--git-path", "HEAD"])?;
     if !head_path_out.status.success() {
@@ -5978,11 +5980,41 @@ fn read_head_first_hop_ref(git_toplevel: &Path) -> Result<Option<String>, LpmErr
     } else {
         git_toplevel.join(head_rel)
     };
-    let Ok(contents) = std::fs::read_to_string(&head_path) else {
+    let Ok(meta) = head_path.symlink_metadata() else {
         return Ok(None);
     };
-    Ok(contents
-        .trim()
+    if meta.file_type().is_symlink() {
+        let Ok(link_target) = std::fs::read_link(&head_path) else {
+            return Ok(None);
+        };
+        let Some(target_str) = link_target.to_str() else {
+            return Ok(None);
+        };
+        let normalized = target_str.strip_prefix("./").unwrap_or(target_str);
+        return Ok((!normalized.is_empty()
+            && !normalized.contains('\n')
+            && !normalized.contains('\r'))
+        .then(|| normalized.to_owned()));
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let Ok(file) = std::fs::File::open(&head_path) else {
+        return Ok(None);
+    };
+    let mut buf = Vec::new();
+    if file.take(1025).read_to_end(&mut buf).is_err() || buf.len() > 1024 {
+        return Ok(None);
+    }
+    let Ok(contents) = std::str::from_utf8(&buf) else {
+        return Ok(None);
+    };
+    let without_nl = contents.strip_suffix('\n').unwrap_or(contents);
+    let line = without_nl.strip_suffix('\r').unwrap_or(without_nl);
+    if line.contains('\n') || line.contains('\r') {
+        return Ok(None);
+    }
+    Ok(line
         .strip_prefix("ref:")
         .map(|target| target.trim().to_owned()))
 }
@@ -6011,9 +6043,18 @@ fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
         let Ok(ref_name_raw) = std::str::from_utf8(&sym.stdout) else {
             return Ok(false);
         };
-        ref_name_raw.trim().to_owned()
+        let without_nl = ref_name_raw.strip_suffix('\n').unwrap_or(ref_name_raw);
+        let line = without_nl.strip_suffix('\r').unwrap_or(without_nl);
+        if line.contains('\n') || line.contains('\r') {
+            return Ok(false);
+        }
+        line.to_owned()
     };
     if !ref_name.starts_with("refs/heads/") || ref_name.len() == "refs/heads/".len() {
+        return Ok(false);
+    }
+    let valid_ref = run_hardened_git_no_replace(git_toplevel, &["check-ref-format", &ref_name])?;
+    if !valid_ref.status.success() {
         return Ok(false);
     }
     let rev = run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--verify", "-q", "HEAD"])?;
@@ -6616,11 +6657,12 @@ fn multiset_retains_two_thirds(
 /// implementation code lines remain intact (or, for tiny import-heavy wiring
 /// files with `<= 3` non-import lines, `<= 300` code bytes, and `>= 4` total
 /// lines, when at least two-thirds of all non-comment lines AND two-thirds of
-/// AST-extracted runtime value identifier references — plus two-thirds of any
-/// function-body runtime references — remain intact, falling back to declared/
-/// structural symbols when the base has no runtime references; or, for pure
-/// barrel files with zero implementation lines, when at least one base line
-/// survives).
+/// every non-empty AST profile bucket — runtime references, function-body
+/// references, dynamic imports, body literals, JSX text, local value/type
+/// exports, large string/template/regex literals, value structural symbols, and
+/// type/ambient declarations — remain intact with no unsignaled non-empty
+/// function body; or, for pure barrel files with zero implementation lines,
+/// when at least one base line survives).
 fn source_retains_two_thirds_of(
     kept_bytes: &[u8],
     kept_path_hint: &str,
@@ -6646,16 +6688,20 @@ fn source_retains_two_thirds_of(
                 return false;
             }
             let base_text = String::from_utf8_lossy(base_bytes);
-            let kept_text = String::from_utf8_lossy(kept_bytes);
-            let (Some(base_prof), Some(kept_prof)) = (
-                lpm_ast::edges::extract_small_wiring_ast_profile(&base_text, base_path_hint),
-                lpm_ast::edges::extract_small_wiring_ast_profile(&kept_text, kept_path_hint),
-            ) else {
+            let Some(base_prof) =
+                lpm_ast::edges::extract_small_wiring_ast_profile(&base_text, base_path_hint)
+            else {
                 return false;
             };
             if base_prof.has_unsignaled_function_body {
                 return false;
             }
+            let kept_text = String::from_utf8_lossy(kept_bytes);
+            let Some(kept_prof) =
+                lpm_ast::edges::extract_small_wiring_ast_profile(&kept_text, kept_path_hint)
+            else {
+                return false;
+            };
             let mut checked_any = false;
             if !base_prof.runtime_ids.is_empty() {
                 if !multiset_retains_two_thirds(&kept_prof.runtime_ids, &base_prof.runtime_ids) {
@@ -6690,17 +6736,52 @@ fn source_retains_two_thirds_of(
                 }
                 checked_any = true;
             }
+            if !base_prof.function_body_literal_tokens.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.function_body_literal_tokens,
+                    &base_prof.function_body_literal_tokens,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
             if base_prof.function_body_literal_bytes >= 16 {
                 if kept_prof.function_body_literal_bytes.saturating_mul(3)
                     < base_prof.function_body_literal_bytes.saturating_mul(2)
                 {
                     return false;
                 }
-                if !base_prof.function_body_literal_tokens.is_empty()
-                    && !multiset_retains_two_thirds(
-                        &kept_prof.function_body_literal_tokens,
-                        &base_prof.function_body_literal_tokens,
-                    )
+                checked_any = true;
+            }
+            if !base_prof.jsx_text_tokens.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.jsx_text_tokens,
+                    &base_prof.jsx_text_tokens,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if base_prof.jsx_text_bytes >= 16 {
+                if kept_prof.jsx_text_bytes.saturating_mul(3)
+                    < base_prof.jsx_text_bytes.saturating_mul(2)
+                {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.function_body_jsx_text_tokens.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.function_body_jsx_text_tokens,
+                    &base_prof.function_body_jsx_text_tokens,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if base_prof.function_body_jsx_text_bytes >= 16 {
+                if kept_prof.function_body_jsx_text_bytes.saturating_mul(3)
+                    < base_prof.function_body_jsx_text_bytes.saturating_mul(2)
                 {
                     return false;
                 }
@@ -14394,23 +14475,123 @@ deny = ["denied/*"]
             "identifier `__throw__` must not collide with the non-identifier throw sentinel"
         );
 
-        let base_quoted_keys = b"import { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const map = { 'home-route-key': b, 'admin-route-key': c, 'billing-route-key': d };\n";
-        let kept_unquoted_keys = b"import { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const map = { 'home-route-key': b, 'admin-route-key': c, 'billing-route-key': d };\n";
         let base_quoted_ident_keys = b"import { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const map = { 'homeRouteKey': b, 'adminRouteKey': c, 'billingRouteKey': d };\n";
         let kept_unquoted_ident_keys = b"import { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const map = { homeRouteKey: b, adminRouteKey: c, billingRouteKey: d };\n";
         assert!(
             source_retains_two_thirds_of(
-                kept_unquoted_keys,
-                "index.ts",
-                base_quoted_keys,
-                "index.ts"
-            ) && source_retains_two_thirds_of(
                 kept_unquoted_ident_keys,
                 "index.ts",
                 base_quoted_ident_keys,
                 "index.ts"
             ),
             "unquoting static object property keys must not trigger literal mismatch"
+        );
+
+        // Short body literals, full dynamic-import paths, TS-wrapped dynamic
+        // imports, separate JSX text buckets, tokenless bodies, and
+        // ObjectMethodProperty / BindingProperty static keys.
+        let base_short_fetch = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const go = () => fetch('/api/admin');\n";
+        let stub_short_fetch = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const go = () => fetch();\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_short_fetch,
+                "index.ts",
+                base_short_fetch,
+                "index.ts"
+            ),
+            "dropping a short string literal inside a function body must not pass"
+        );
+
+        let base_req_dyn = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexports.load = () => require('./app/bootstrap');\n";
+        let stub_req_dyn = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexports.load = () => require('./stub');\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_req_dyn, "index.js", base_req_dyn, "index.js"),
+            "redirecting a short `require()` inside a function body must not pass"
+        );
+
+        let base_deep_rel = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const load = () => import('./real/app/bootstrap');\n";
+        let stub_deep_rel = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const load = () => import('./mock/stub/bootstrap');\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_deep_rel, "index.ts", base_deep_rel, "index.ts"),
+            "redirecting intermediate relative dynamic import directories must not pass"
+        );
+
+        let base_pkg_sub = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const load = () => import('@org/ui/admin/index');\n";
+        let stub_pkg_sub = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const load = () => import('@org/ui/stub/index');\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_pkg_sub, "index.ts", base_pkg_sub, "index.ts"),
+            "redirecting bare package subpath segments must not pass"
+        );
+
+        let base_ts_cast_imp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const loadApp = () => import('./app/bootstrap' as string);\n";
+        let stub_ts_cast_imp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const loadApp = () => import('@new/shell' as string);\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_ts_cast_imp,
+                "index.ts",
+                base_ts_cast_imp,
+                "index.ts"
+            ),
+            "TypeScript `as string` cast around dynamic `import()` must not collapse to `dyn:`"
+        );
+        assert!(
+            source_retains_two_thirds_of(base_ts_cast_imp, "index.ts", base_dyn_import, "index.ts"),
+            "adding `as string` to an unchanged dynamic `import()` must pass"
+        );
+
+        let base_jsx_href = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Link = () => <a href=\"https://pay.example.com/checkout/start\">Proceed to the workspace billing checkout page now</a>;\n";
+        let stub_jsx_href = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Link = () => <a href=\"\">Proceed to the workspace billing checkout page now</a>;\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_jsx_href, "link.tsx", base_jsx_href, "link.tsx"),
+            "long JSX text must not mask a hollowed string attribute literal"
+        );
+
+        let base_obj_methods = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const api = { getA() { return a; }, getB() { return b; }, getC() { return c; } };\n";
+        let stub_obj_methods = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const api = () => [a, b, c];\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_obj_methods,
+                "index.ts",
+                base_obj_methods,
+                "index.ts"
+            ),
+            "collapsing object-literal method keys into an array arrow must not pass"
+        );
+
+        let base_quoted_obj_method = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const api = { 'homeRouteKey'() { return a(); }, 'adminRouteKey'() { return b(); }, 'billingRouteKey'() { return c(); } };\n";
+        let kept_unquoted_obj_method = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const api = { homeRouteKey() { return a(); }, adminRouteKey() { return b(); }, billingRouteKey() { return c(); } };\n";
+        assert!(
+            source_retains_two_thirds_of(
+                kept_unquoted_obj_method,
+                "index.ts",
+                base_quoted_obj_method,
+                "index.ts"
+            ),
+            "unquoting object-literal method keys must not trigger literal mismatch"
+        );
+
+        let base_quoted_destr = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fn1 = () => { const { 'long-destructured-key': x } = {}; return 30_000; };\n";
+        let stub_quoted_destr = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fn1 = () => 'long-destructured-key';\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_quoted_destr,
+                "index.ts",
+                base_quoted_destr,
+                "index.ts"
+            ),
+            "quoted destructuring key must not suppress unsignaled function body detection"
+        );
+
+        let base_tokenless_body = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const sep = () => '================';\n";
+        let stub_tokenless_body = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const sep = () => '                ';\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_tokenless_body,
+                "index.ts",
+                base_tokenless_body,
+                "index.ts"
+            ),
+            "punctuation-only body literal without word tokens must fail closed"
         );
 
         // 3. Local dependency sharing a target path across `dependencies` and
@@ -14824,10 +15005,12 @@ deny = ["apps/*"]
     #[test]
     fn unborn_head_detection_rejects_dangling_and_cyclic_symrefs_on_files_and_reftable() {
         // 1. Files backend: single-hop `read_head_first_hop_ref` and `is_git_head_unborn`
-        //    must reject chained dangling symrefs (`HEAD -> refs/heads/main -> refs/heads/missing`).
+        //    must reject chained dangling symrefs (`HEAD -> refs/heads/main -> refs/heads/missing`)
+        //    even when ambient git defaults use reftable.
         let files_dir = tempfile::tempdir().unwrap();
         let init_files = std::process::Command::new("git")
-            .args(["init", "-b", "main"])
+            .env("GIT_DEFAULT_REF_FORMAT", "files")
+            .args(["-c", "init.defaultRefFormat=files", "init", "-b", "main"])
             .current_dir(files_dir.path())
             .output()
             .unwrap();

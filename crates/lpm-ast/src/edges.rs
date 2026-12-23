@@ -25,29 +25,30 @@ use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     AccessorProperty, AccessorPropertyType, Argument, ArrowFunctionBody, BindingIdentifier,
-    CallExpression, Class, Directive, ExportAllDeclaration, ExportFromDeclaration,
+    BindingProperty, CallExpression, Class, Directive, ExportAllDeclaration, ExportFromDeclaration,
     ExportNamedDeclaration, Expression, FormalParameters, Function, FunctionBody,
     IdentifierReference, ImportDeclaration, ImportExpression, JSXMemberExpression, JSXText,
-    MethodDefinition, MethodDefinitionType, ObjectProperty, PrivateFieldExpression,
-    PropertyDefinition, PropertyDefinitionType, RegExpLiteral, Statement, StaticBlock,
-    StaticMemberExpression, StringLiteral, TSAsExpression, TSClassImplements, TSEnumDeclaration,
-    TSEnumMember, TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration,
-    TSImportType, TSInterfaceDeclaration, TSMethodSignature, TSModuleReference,
-    TSNamespaceDeclaration, TSPropertySignature, TSSatisfiesExpression, TSType,
+    MethodDefinition, MethodDefinitionType, ObjectMethodProperty, ObjectProperty,
+    PrivateFieldExpression, PropertyDefinition, PropertyDefinitionType, RegExpLiteral, Statement,
+    StaticBlock, StaticMemberExpression, StringLiteral, TSAsExpression, TSClassImplements,
+    TSEnumDeclaration, TSEnumMember, TSExternalModuleDeclaration, TSGlobalDeclaration,
+    TSImportEqualsDeclaration, TSImportType, TSInterfaceDeclaration, TSMethodSignature,
+    TSModuleReference, TSNamespaceDeclaration, TSPropertySignature, TSSatisfiesExpression, TSType,
     TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeAssertion, TSTypeName,
     TSTypeParameterDeclaration, TSTypeParameterInstantiation, TemplateElement, ThrowStatement,
     VariableDeclaration,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
-    walk_accessor_property, walk_arrow_function_body, walk_call_expression, walk_class,
-    walk_expression, walk_formal_parameters, walk_function, walk_function_body,
+    walk_accessor_property, walk_arrow_function_body, walk_binding_property, walk_call_expression,
+    walk_class, walk_expression, walk_formal_parameters, walk_function, walk_function_body,
     walk_import_expression, walk_jsx_member_expression, walk_method_definition,
-    walk_object_property, walk_property_definition, walk_statement, walk_static_block,
-    walk_throw_statement, walk_ts_enum_declaration, walk_ts_external_module_declaration,
-    walk_ts_global_declaration, walk_ts_import_equals_declaration, walk_ts_import_type,
-    walk_ts_interface_declaration, walk_ts_method_signature, walk_ts_namespace_declaration,
-    walk_ts_property_signature, walk_ts_type, walk_ts_type_alias_declaration, walk_ts_type_name,
+    walk_object_method_property, walk_object_property, walk_property_definition, walk_statement,
+    walk_static_block, walk_throw_statement, walk_ts_enum_declaration,
+    walk_ts_external_module_declaration, walk_ts_global_declaration,
+    walk_ts_import_equals_declaration, walk_ts_import_type, walk_ts_interface_declaration,
+    walk_ts_method_signature, walk_ts_namespace_declaration, walk_ts_property_signature,
+    walk_ts_type, walk_ts_type_alias_declaration, walk_ts_type_name,
     walk_ts_type_parameter_declaration, walk_ts_type_parameter_instantiation,
     walk_variable_declaration,
 };
@@ -2768,19 +2769,31 @@ pub struct SmallWiringAstProfile {
     /// Subset of `dynamic_imports` occurring inside function, arrow, method, or
     /// static-block bodies.
     pub function_body_dynamic_imports: HashMap<String, usize>,
-    /// Word tokens extracted from runtime string/template/regex literals and
-    /// JSX text inside function, arrow, method, or static-block bodies, kept
-    /// separate from `function_body_ids` so verbose messages cannot dilute
-    /// stripped executable calls.
+    /// Word tokens extracted from runtime string/template/regex literals inside
+    /// function, arrow, method, or static-block bodies, kept separate from
+    /// `function_body_ids` and `jsx_text_tokens` so verbose messages or JSX
+    /// copy cannot dilute stripped executable calls or other literals.
     pub function_body_literal_tokens: HashMap<String, usize>,
-    /// Total cooked bytes across runtime literals and trimmed JSX text inside
+    /// Total cooked bytes across runtime string/template/regex literals inside
     /// function, arrow, method, or static-block bodies.
     pub function_body_literal_bytes: usize,
+    /// Word tokens extracted from trimmed JSX text nodes (kept separate from
+    /// string/template/regex literals so static JSX copy cannot mask a hollowed
+    /// string literal or `href`).
+    pub jsx_text_tokens: HashMap<String, usize>,
+    /// Total bytes across trimmed JSX text nodes.
+    pub jsx_text_bytes: usize,
+    /// Subset of `jsx_text_tokens` occurring inside function, arrow, method, or
+    /// static-block bodies.
+    pub function_body_jsx_text_tokens: HashMap<String, usize>,
+    /// Total bytes across trimmed JSX text nodes inside function, arrow,
+    /// method, or static-block bodies.
+    pub function_body_jsx_text_bytes: usize,
     /// `true` if a top-level function, arrow, method, or class static-block
-    /// body is non-empty yet produced no runtime identifier, dynamic import, or
-    /// at-least-16-byte literal signal (e.g. `() => 30_000`, `() => [101, 202]`,
-    /// `() => <div><span>Hi</span></div>`), forcing fail-closed rejection so
-    /// structural binding names alone cannot pass hollowed bodies.
+    /// body is non-empty yet produced no runtime identifier, dynamic import,
+    /// body literal word token, or JSX text word token (e.g. `() => 30_000`,
+    /// `() => [101, 202]`, `() => "================"`), forcing fail-closed
+    /// rejection so structural binding names alone cannot pass hollowed bodies.
     pub has_unsignaled_function_body: bool,
     /// Local value `export { a, b }` specifiers, tracked separately from
     /// `runtime_ids` so an export list cannot mask hollowed runtime calls and
@@ -2801,12 +2814,12 @@ pub struct SmallWiringAstProfile {
     /// generic references), checked conjunctively alongside runtime buckets.
     pub type_decl_ids: HashMap<String, usize>,
     /// Word tokens extracted from runtime string literals, cooked template
-    /// chunks, regex patterns, and trimmed JSX text so same-length placeholder
-    /// substitution is caught alongside length reduction.
+    /// chunks, and regex patterns so same-length placeholder substitution is
+    /// caught alongside length reduction.
     pub literal_tokens: HashMap<String, usize>,
-    /// Total cooked bytes across runtime string literals, template chunks,
-    /// regex patterns, and trimmed JSX text (excluding directives, static
-    /// property keys, and module import/export specifiers).
+    /// Total cooked bytes across runtime string literals, template chunks, and
+    /// regex patterns (excluding directives, static property/binding keys, JSX
+    /// text, and module import/export specifiers).
     pub literal_bytes: usize,
 }
 
@@ -2818,6 +2831,35 @@ fn strip_js_ts_ext(seg: &str) -> &str {
         .unwrap_or(seg)
 }
 
+fn normalize_subpath_segments<'a>(
+    segments: impl Iterator<Item = &'a str>,
+    strip_leading_parents: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in segments {
+        if raw.is_empty() || raw == "." {
+            continue;
+        }
+        if raw == ".." {
+            if out.pop().is_none() && !strip_leading_parents {
+                out.push("..".to_owned());
+            }
+            continue;
+        }
+        out.push(raw.to_owned());
+    }
+    if let Some(last) = out.last_mut() {
+        let stripped = strip_js_ts_ext(last);
+        if stripped.len() != last.len() {
+            *last = stripped.to_owned();
+        }
+    }
+    if out.len() > 1 && out.last().is_some_and(|s| s == "index") {
+        out.pop();
+    }
+    out
+}
+
 fn canonical_dynamic_import_key(spec: &str) -> String {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
@@ -2825,19 +2867,8 @@ fn canonical_dynamic_import_key(spec: &str) -> String {
     }
     if trimmed == "." || trimmed == ".." || trimmed.starts_with("./") || trimmed.starts_with("../")
     {
-        let mut rev = trimmed
-            .rsplit('/')
-            .filter(|s| !s.is_empty() && !s.bytes().all(|b| b == b'.'));
-        let Some(last) = rev.next() else {
-            return "rel:".to_owned();
-        };
-        let leaf = strip_js_ts_ext(last);
-        if leaf == "index"
-            && let Some(parent) = rev.next()
-        {
-            return format!("rel:{parent}/{leaf}");
-        }
-        return format!("rel:{leaf}");
+        let segs = normalize_subpath_segments(trimmed.split('/'), true);
+        return format!("rel:{}", segs.join("/"));
     }
     if trimmed.starts_with('/') || trimmed.starts_with('#') || trimmed.contains(':') {
         return format!("abs:{trimmed}");
@@ -2854,24 +2885,32 @@ fn canonical_dynamic_import_key(spec: &str) -> String {
     } else {
         first.to_owned()
     };
-    let leaf = parts
-        .next_back()
-        .filter(|s| !s.bytes().all(|b| b == b'.'))
-        .map(strip_js_ts_ext);
-    match leaf {
-        Some(l) if !l.is_empty() => format!("pkg:{pkg}:{l}"),
-        _ => format!("pkg:{pkg}"),
+    let mut sub = normalize_subpath_segments(parts, false);
+    if sub.len() == 1 && sub[0] == "index" {
+        sub.clear();
+    }
+    if sub.is_empty() {
+        format!("pkg:{pkg}")
+    } else {
+        format!("pkg:{pkg}/{}", sub.join("/"))
     }
 }
 
 fn extract_static_import_specifier<'a>(mut expr: &'a Expression<'a>) -> Option<&'a str> {
     let mut depth = 0usize;
-    while let Expression::ParenthesizedExpression(paren) = expr {
-        depth += 1;
+    loop {
         if depth > 64 {
             return None;
         }
-        expr = &paren.expression;
+        depth += 1;
+        match expr {
+            Expression::ParenthesizedExpression(e) => expr = &e.expression,
+            Expression::TSAsExpression(e) => expr = &e.expression,
+            Expression::TSSatisfiesExpression(e) => expr = &e.expression,
+            Expression::TSNonNullExpression(e) => expr = &e.expression,
+            Expression::TSTypeAssertion(e) => expr = &e.expression,
+            _ => break,
+        }
     }
     match expr {
         Expression::StringLiteral(lit) => lit.value.as_str(),
@@ -2896,6 +2935,8 @@ pub fn extract_small_wiring_ast_profile(
         fn_body_depth: usize,
         body_runtime_signals: usize,
         body_dynamic_import_signals: usize,
+        body_literal_token_signals: usize,
+        body_jsx_text_token_signals: usize,
         in_type_decl: usize,
         stack_floor: usize,
         stopped: bool,
@@ -2997,9 +3038,39 @@ pub fn extract_small_wiring_ast_profile(
                     .entry(tok.to_owned())
                     .or_default() += 1;
                 if self.fn_body_depth > 0 {
+                    self.body_literal_token_signals += 1;
                     *self
                         .profile
                         .function_body_literal_tokens
+                        .entry(tok.to_owned())
+                        .or_default() += 1;
+                }
+            }
+        }
+
+        #[inline]
+        fn record_jsx_text(&mut self, text: &str) {
+            self.profile.jsx_text_bytes = self.profile.jsx_text_bytes.saturating_add(text.len());
+            if self.fn_body_depth > 0 {
+                self.profile.function_body_jsx_text_bytes = self
+                    .profile
+                    .function_body_jsx_text_bytes
+                    .saturating_add(text.len());
+            }
+            for tok in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                if tok.is_empty() {
+                    continue;
+                }
+                *self
+                    .profile
+                    .jsx_text_tokens
+                    .entry(tok.to_owned())
+                    .or_default() += 1;
+                if self.fn_body_depth > 0 {
+                    self.body_jsx_text_token_signals += 1;
+                    *self
+                        .profile
+                        .function_body_jsx_text_tokens
                         .entry(tok.to_owned())
                         .or_default() += 1;
                 }
@@ -3264,18 +3335,16 @@ pub fn extract_small_wiring_ast_profile(
             let is_top_level_body = self.fn_body_depth == 0;
             let before_rt = self.body_runtime_signals;
             let before_imp = self.body_dynamic_import_signals;
-            let before_lit = self.profile.function_body_literal_bytes;
+            let before_lit_tok = self.body_literal_token_signals;
+            let before_jsx_tok = self.body_jsx_text_token_signals;
             self.fn_body_depth += 1;
             walk_function_body(self, it);
             self.fn_body_depth -= 1;
             if is_top_level_body
                 && self.body_runtime_signals == before_rt
                 && self.body_dynamic_import_signals == before_imp
-                && self
-                    .profile
-                    .function_body_literal_bytes
-                    .saturating_sub(before_lit)
-                    < 16
+                && self.body_literal_token_signals == before_lit_tok
+                && self.body_jsx_text_token_signals == before_jsx_tok
             {
                 self.profile.has_unsignaled_function_body = true;
             }
@@ -3291,18 +3360,16 @@ pub fn extract_small_wiring_ast_profile(
             let is_top_level_body = self.fn_body_depth == 0;
             let before_rt = self.body_runtime_signals;
             let before_imp = self.body_dynamic_import_signals;
-            let before_lit = self.profile.function_body_literal_bytes;
+            let before_lit_tok = self.body_literal_token_signals;
+            let before_jsx_tok = self.body_jsx_text_token_signals;
             self.fn_body_depth += 1;
             walk_arrow_function_body(self, it);
             self.fn_body_depth -= 1;
             if is_top_level_body
                 && self.body_runtime_signals == before_rt
                 && self.body_dynamic_import_signals == before_imp
-                && self
-                    .profile
-                    .function_body_literal_bytes
-                    .saturating_sub(before_lit)
-                    < 16
+                && self.body_literal_token_signals == before_lit_tok
+                && self.body_jsx_text_token_signals == before_jsx_tok
             {
                 self.profile.has_unsignaled_function_body = true;
             }
@@ -3314,18 +3381,16 @@ pub fn extract_small_wiring_ast_profile(
             let is_top_level_body = self.fn_body_depth == 0;
             let before_rt = self.body_runtime_signals;
             let before_imp = self.body_dynamic_import_signals;
-            let before_lit = self.profile.function_body_literal_bytes;
+            let before_lit_tok = self.body_literal_token_signals;
+            let before_jsx_tok = self.body_jsx_text_token_signals;
             self.fn_body_depth += 1;
             walk_static_block(self, it);
             self.fn_body_depth -= 1;
             if is_top_level_body
                 && self.body_runtime_signals == before_rt
                 && self.body_dynamic_import_signals == before_imp
-                && self
-                    .profile
-                    .function_body_literal_bytes
-                    .saturating_sub(before_lit)
-                    < 16
+                && self.body_literal_token_signals == before_lit_tok
+                && self.body_jsx_text_token_signals == before_jsx_tok
             {
                 self.profile.has_unsignaled_function_body = true;
             }
@@ -3386,13 +3451,23 @@ pub fn extract_small_wiring_ast_profile(
             if self.in_type_decl == 0 {
                 let trimmed = it.value.as_str().trim();
                 if !trimmed.is_empty() {
-                    self.record_literal_text(trimmed);
+                    self.record_jsx_text(trimmed);
                 }
             }
         }
         fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
             if self.in_type_decl > 0 || self.fn_body_depth == 0 {
                 self.record_structural(it.name.as_str());
+            }
+        }
+        fn visit_binding_property(&mut self, it: &BindingProperty<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if it.key.static_name().is_some() {
+                self.visit_binding_pattern(&it.value);
+            } else {
+                walk_binding_property(self, it);
             }
         }
         fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
@@ -3406,6 +3481,19 @@ pub fn extract_small_wiring_ast_profile(
                 self.visit_expression(&it.value);
             } else {
                 walk_object_property(self, it);
+            }
+        }
+        fn visit_object_method_property(&mut self, it: &ObjectMethodProperty<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if let Some(spn) = it.key.static_name() {
+                if let Some(name) = spn.as_str() {
+                    self.record_structural(name);
+                }
+                self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::Function);
+            } else {
+                walk_object_method_property(self, it);
             }
         }
         fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
@@ -3529,6 +3617,8 @@ pub fn extract_small_wiring_ast_profile(
             fn_body_depth: 0,
             body_runtime_signals: 0,
             body_dynamic_import_signals: 0,
+            body_literal_token_signals: 0,
+            body_jsx_text_token_signals: 0,
             in_type_decl: 0,
             stack_floor,
             stopped: false,
