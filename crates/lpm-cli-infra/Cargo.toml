@@ -44,7 +44,7 @@ httpdate = { workspace = true }
 jiff = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
-roxmltree = "=0.21.2"
+roxmltree = "=0.21.3"
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
