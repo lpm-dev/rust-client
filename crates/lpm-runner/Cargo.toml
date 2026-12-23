@@ -36,7 +36,7 @@ zeroize = { version = "1", features = ["std"] }
 
 parking_lot = { workspace = true }
 fd-lock = { workspace = true }
-oxc_allocator = "=0.161.0"
+oxc_allocator = "=0.163.0"
 oxc_parser = "=0.161.0"
 oxc_semantic = "=0.161.0"
 oxc_transformer = "=0.161.0"

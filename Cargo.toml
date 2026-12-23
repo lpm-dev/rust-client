@@ -274,7 +274,7 @@ diffy = "0.5"
 shlex = "2"
 
 # OXC parser crates MUST stay pinned to match vendor/oxc_parser/LPM-PATCH.md.
-oxc_allocator = "=0.161.0"
+oxc_allocator = "=0.163.0"
 oxc_ast = "=0.161.0"
 oxc_ast_visit = "=0.161.0"
 oxc_parser = "=0.161.0"
