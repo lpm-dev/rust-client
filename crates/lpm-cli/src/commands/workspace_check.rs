@@ -5958,8 +5958,9 @@ fn is_untracked_build_artifact_dir_name(name: &str) -> bool {
 
 /// Read the first-hop symbolic target (`ref: <target>`, or a filesystem symlink
 /// target under `core.preferSymlinkRefs`) directly from the repository's `HEAD`
-/// without recursing chained symrefs (used when Git is older than 2.39 and
-/// lacks `symbolic-ref --no-recurse`, where only the files ref backend exists).
+/// without recursing chained symrefs (used both for the Git < 2.39 fallback
+/// where `--no-recurse` is absent and to cross-check raw `HEAD` against NUL
+/// truncation on the files backend).
 fn read_head_first_hop_ref(git_toplevel: &Path) -> Result<Option<String>, LpmError> {
     use std::io::Read as _;
 
@@ -6013,13 +6014,18 @@ fn read_head_first_hop_ref(git_toplevel: &Path) -> Result<Option<String>, LpmErr
     if contents.contains('\0') {
         return Ok(None);
     }
-    let line = contents.trim_end_matches(['\r', '\n']);
+    let without_nl = contents.strip_suffix('\n').unwrap_or(contents);
+    let line = without_nl.strip_suffix('\r').unwrap_or(without_nl);
     if line.contains('\n') || line.contains('\r') {
         return Ok(None);
     }
+    // Match Git's ASCII-only whitespace trimming (`isspace` in C locale) so
+    // valid branch names ending in Unicode whitespace (e.g. U+00A0) are not
+    // corrupted.
+    let git_ws = [' ', '\t', '\x0b', '\x0c'];
     Ok(line
         .strip_prefix("ref:")
-        .map(|target| target.trim().to_owned()))
+        .map(|target| target.trim_matches(git_ws).to_owned()))
 }
 
 /// Returns `true` ONLY when `HEAD` is a genuinely unborn local branch
@@ -6667,11 +6673,12 @@ fn multiset_retains_two_thirds(
 /// files with `<= 3` non-import lines, `<= 300` code bytes, and `>= 4` total
 /// lines, when at least two-thirds of all non-comment lines AND two-thirds of
 /// every non-empty AST profile bucket — runtime references, function-body
-/// references, dynamic imports, body literals, JSX text, local value/type
-/// exports, large string/template/regex literals, value structural symbols, and
-/// type/ambient declarations — remain intact with no unsignaled non-empty
-/// function body; or, for pure barrel files with zero implementation lines,
-/// when at least one base line survives).
+/// references, dynamic imports, body literals, JSX presence and JSX text, local
+/// value/type exports, large string/template/regex literals, value structural
+/// symbols, destructuring/assignment binding keys, and type/ambient
+/// declarations — remain intact with no unsignaled non-empty function body; or,
+/// for pure barrel files with zero implementation lines, when at least one base
+/// line survives).
 fn source_retains_two_thirds_of(
     kept_bytes: &[u8],
     kept_path_hint: &str,
@@ -6814,8 +6821,14 @@ fn source_retains_two_thirds_of(
                 }
                 checked_any = true;
             }
+            if base_prof.has_jsx {
+                if !kept_prof.has_jsx {
+                    return false;
+                }
+                checked_any = true;
+            }
             if !base_prof.literal_tokens.is_empty()
-                && (base_prof.literal_bytes >= 16 || base_prof.has_jsx)
+                && (base_prof.literal_bytes >= 16 || base_prof.has_top_level_jsx)
             {
                 if !multiset_retains_two_thirds(
                     &kept_prof.literal_tokens,
@@ -14711,7 +14724,11 @@ deny = ["denied/*"]
                  export const b = require('../../denied/b' as const);\n\
                  export const c = import({parens_65}'../../denied/c65'{close_65});\n\
                  export const d = (require as any)('../../denied/d' as string);\n\
-                 export const e = (module as any).require('../../denied/e' as const);\n"
+                 export const e = (module as any).require('../../denied/e' as const);\n\
+                 export const f = (require<string>)('../../denied/f' as const);\n\
+                 export const g = (module.require<string>)('../../denied/g');\n\
+                 export const h = (module?.require)('../../denied/h');\n\
+                 export const i = (module as any)['require']('../../denied/i');\n"
             ),
         )
         .unwrap();
@@ -14726,8 +14743,12 @@ deny = ["denied/*"]
                 && specs.contains(&"../../denied/b")
                 && specs.contains(&"../../denied/c65")
                 && specs.contains(&"../../denied/d")
-                && specs.contains(&"../../denied/e"),
-            "boundary edge scanner must unwrap arbitrary parens and TypeScript casts around import/require specifiers and callees: {specs:?}"
+                && specs.contains(&"../../denied/e")
+                && specs.contains(&"../../denied/f")
+                && specs.contains(&"../../denied/g")
+                && specs.contains(&"../../denied/h")
+                && specs.contains(&"../../denied/i"),
+            "boundary edge scanner must unwrap arbitrary parens, TS casts, instantiation, chain, and computed module.require: {specs:?}"
         );
 
         // Destructuring/assignment keys stay in their own bucket (never inflating
@@ -14792,6 +14813,67 @@ deny = ["denied/*"]
                 "link.tsx"
             ),
             "hollowing a short attribute on a textless self-closing JSX element must not pass"
+        );
+
+        // JSX disappearing into non-JSX, wrapped numeric/regex/object static
+        // keys, and lone-surrogate static keys.
+        let stub_jsx_to_str = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const link = \"/pay/start\";\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_jsx_to_str,
+                "link.tsx",
+                base_self_closing_jsx,
+                "link.tsx"
+            ),
+            "replacing a JSX element with a plain string must not pass"
+        );
+        let base_jsx_hr = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const divider = <hr />;\n";
+        let stub_jsx_null = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const divider = null;\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_jsx_null, "hr.tsx", base_jsx_hr, "hr.tsx"),
+            "replacing a textless JSX element with `null` must not pass"
+        );
+
+        let base_num_key_cast = b"import { cfg } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport const { [0 as const]: x } = cfg;\n";
+        let stub_num_key_cast = b"import { cfg } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport const { [1 as const]: x } = cfg;\n";
+        let kept_num_key_plain = b"import { cfg } from 'c';\nimport { a } from 'a';\nimport { b } from 'b';\nexport const { 0: x } = cfg;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_num_key_cast,
+                "index.ts",
+                base_num_key_cast,
+                "index.ts"
+            ) && source_retains_two_thirds_of(
+                kept_num_key_plain,
+                "index.ts",
+                base_num_key_cast,
+                "index.ts"
+            ),
+            "wrapped numeric static binding keys must normalize identically to bare numeric keys"
+        );
+
+        let base_obj_cast_key = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fn1 = () => ({ ['object-key-long-name' as const]: 30_000 });\n";
+        let stub_obj_cast_key = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fn1 = () => 'object-key-long-name';\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_obj_cast_key,
+                "index.ts",
+                base_obj_cast_key,
+                "index.ts"
+            ),
+            "TS-cast computed object key must not leak into body literals"
+        );
+
+        let base_regex_cast_key = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fn2 = () => { ({ [(/regex-long-pattern-name/ as any)]: [] } = {}); return 30_000; };\n";
+        let stub_regex_cast_key = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fn2 = () => 'regex-long-pattern-name';\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_regex_cast_key,
+                "index.ts",
+                base_regex_cast_key,
+                "index.ts"
+            ),
+            "TS-cast regex assignment key must not leak into body literals"
         );
 
         // 3. Local dependency sharing a target path across `dependencies` and
@@ -15241,9 +15323,20 @@ deny = ["apps/*"]
             "dangling symbolic branch HEAD -> refs/heads/main -> refs/heads/missing on files backend must not be treated as unborn"
         );
 
-        // Corrupt `HEAD` variants (NUL bytes, multi-line, invalid ref format)
-        // must return `Ok(None)` / `Ok(false)` cleanly rather than failing or
-        // returning `true`.
+        // Remove the earlier dangling `refs/heads/main` symref so the corrupt
+        // `HEAD` assertions below test `HEAD` validation on a genuinely absent
+        // branch rather than relying on the leftover dangling symref.
+        let rm_dangling = std::process::Command::new("git")
+            .args(["symbolic-ref", "-d", "refs/heads/main"])
+            .current_dir(files_dir.path())
+            .output()
+            .unwrap();
+        assert!(rm_dangling.status.success());
+        assert!(is_git_head_unborn(files_dir.path()).unwrap());
+
+        // Corrupt `HEAD` variants (NUL bytes, multi-line, trailing blank line,
+        // invalid ref format) must return `Ok(None)` / `Ok(false)` cleanly,
+        // while valid Unicode-whitespace branch names and symlink `HEAD` work.
         let head_file = files_dir.path().join(".git/HEAD");
         std::fs::write(&head_file, b"ref: refs/heads/main\0evil\n").unwrap();
         assert_eq!(read_head_first_hop_ref(files_dir.path()).unwrap(), None);
@@ -15254,8 +15347,16 @@ deny = ["apps/*"]
         std::fs::write(&head_file, b"ref: refs/heads/main\nextra\n").unwrap();
         assert_eq!(read_head_first_hop_ref(files_dir.path()).unwrap(), None);
         assert!(!is_git_head_unborn(files_dir.path()).unwrap());
+        std::fs::write(&head_file, b"ref: refs/heads/main\n\n").unwrap();
+        assert_eq!(read_head_first_hop_ref(files_dir.path()).unwrap(), None);
+        assert!(!is_git_head_unborn(files_dir.path()).unwrap());
         std::fs::write(&head_file, b"ref: refs/heads/bad..name\n").unwrap();
         assert!(!is_git_head_unborn(files_dir.path()).unwrap());
+        std::fs::write(&head_file, "ref: refs/heads/topic\u{00A0}\n".as_bytes()).unwrap();
+        assert!(
+            is_git_head_unborn(files_dir.path()).unwrap(),
+            "valid unborn branch name ending in Unicode NBSP must not be corrupted by ASCII trimming"
+        );
         #[cfg(unix)]
         {
             std::fs::remove_file(&head_file).unwrap();

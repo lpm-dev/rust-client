@@ -26,18 +26,19 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{
     AccessorProperty, AccessorPropertyType, Argument, ArrowFunctionBody,
     AssignmentTargetPropertyIdentifier, AssignmentTargetPropertyProperty, BindingIdentifier,
-    BindingProperty, CallExpression, Class, Directive, ExportAllDeclaration, ExportFromDeclaration,
-    ExportNamedDeclaration, Expression, FormalParameters, Function, FunctionBody,
-    IdentifierReference, ImportDeclaration, ImportExpression, JSXFragment, JSXMemberExpression,
-    JSXOpeningElement, JSXText, MethodDefinition, MethodDefinitionType, ObjectMethodProperty,
-    ObjectProperty, PrivateFieldExpression, PropertyDefinition, PropertyDefinitionType,
-    PropertyKey, RegExpLiteral, Statement, StaticBlock, StaticMemberExpression, StringLiteral,
-    TSAsExpression, TSClassImplements, TSEnumDeclaration, TSEnumMember,
-    TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType,
-    TSInterfaceDeclaration, TSMethodSignature, TSModuleReference, TSNamespaceDeclaration,
-    TSPropertySignature, TSSatisfiesExpression, TSType, TSTypeAliasDeclaration, TSTypeAnnotation,
-    TSTypeAssertion, TSTypeName, TSTypeParameterDeclaration, TSTypeParameterInstantiation,
-    TemplateElement, ThrowStatement, VariableDeclaration,
+    BindingProperty, CallExpression, ChainElement, Class, Directive, ExportAllDeclaration,
+    ExportFromDeclaration, ExportNamedDeclaration, Expression, FormalParameters, Function,
+    FunctionBody, IdentifierReference, ImportDeclaration, ImportExpression, JSXFragment,
+    JSXMemberExpression, JSXOpeningElement, JSXText, MethodDefinition, MethodDefinitionType,
+    ObjectMethodProperty, ObjectProperty, PrivateFieldExpression, PropertyDefinition,
+    PropertyDefinitionType, PropertyKey, RegExpLiteral, Statement, StaticBlock,
+    StaticMemberExpression, StringLiteral, TSAsExpression, TSClassImplements, TSEnumDeclaration,
+    TSEnumMember, TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration,
+    TSImportType, TSInterfaceDeclaration, TSMethodSignature, TSModuleReference,
+    TSNamespaceDeclaration, TSPropertySignature, TSSatisfiesExpression, TSType,
+    TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeAssertion, TSTypeName,
+    TSTypeParameterDeclaration, TSTypeParameterInstantiation, TemplateElement, ThrowStatement,
+    VariableDeclaration,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
@@ -2798,9 +2799,12 @@ pub struct SmallWiringAstProfile {
     /// rejection so structural binding names alone cannot pass hollowed bodies.
     pub has_unsignaled_function_body: bool,
     /// `true` if the file contains any runtime JSX element or fragment, so
-    /// short top-level JSX attribute literals (e.g. `<a href="/pay/start" />`)
-    /// are checked even when `literal_bytes < 16` and no JSX text is present.
+    /// hollowing a JSX file into non-JSX fails closed.
     pub has_jsx: bool,
+    /// `true` if the file contains a top-level runtime JSX element or fragment
+    /// (outside any function body), so short top-level JSX attribute literals
+    /// (e.g. `<a href="/pay/start" />`) are checked even when `literal_bytes < 16`.
+    pub has_top_level_jsx: bool,
     /// Local value `export { a, b }` specifiers, tracked separately from
     /// `runtime_ids` so an export list cannot mask hollowed runtime calls and
     /// runtime calls cannot mask dropped exports.
@@ -3179,23 +3183,47 @@ pub fn extract_small_wiring_ast_profile(
             if self.in_type_decl == 0 || self.reached_floor() {
                 return;
             }
-            if let Some(spn) = it.key.static_name()
-                && let Some(name) = spn.as_str()
-            {
-                self.record_structural(name);
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                }
+                StaticPropertyKey::Dynamic => walk_ts_property_signature(self, it),
             }
-            walk_ts_property_signature(self, it);
         }
         fn visit_ts_method_signature(&mut self, it: &TSMethodSignature<'a>) {
             if self.in_type_decl == 0 || self.reached_floor() {
                 return;
             }
-            if let Some(spn) = it.key.static_name()
-                && let Some(name) = spn.as_str()
-            {
-                self.record_structural(name);
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    if let Some(tp) = &it.type_parameters {
+                        self.visit_ts_type_parameter_declaration(tp);
+                    }
+                    self.visit_formal_parameters(&it.params);
+                    if let Some(rt) = &it.return_type {
+                        self.visit_ts_type_annotation(rt);
+                    }
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    if let Some(tp) = &it.type_parameters {
+                        self.visit_ts_type_parameter_declaration(tp);
+                    }
+                    self.visit_formal_parameters(&it.params);
+                    if let Some(rt) = &it.return_type {
+                        self.visit_ts_type_annotation(rt);
+                    }
+                }
+                StaticPropertyKey::Dynamic => walk_ts_method_signature(self, it),
             }
-            walk_ts_method_signature(self, it);
         }
         fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
             if self.reached_floor() {
@@ -3241,25 +3269,28 @@ pub fn extract_small_wiring_ast_profile(
                 || it.value.body.is_none()
             {
                 self.in_type_decl += 1;
-                if let Some(spn) = it.key.static_name()
-                    && let Some(name) = spn.as_str()
-                {
-                    self.record_structural(name);
+                if let StaticPropertyKey::Name(name) = classify_static_property_key(&it.key) {
+                    self.record_structural(&name);
                 }
                 self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::empty());
                 self.in_type_decl -= 1;
                 return;
             }
-            if let Some(spn) = it.key.static_name() {
-                if let Some(name) = spn.as_str() {
-                    self.record_structural(name);
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::empty());
                 }
-                for dec in &it.decorators {
-                    self.visit_decorator(dec);
+                StaticPropertyKey::NonUtf8 => {
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::empty());
                 }
-                self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::empty());
-            } else {
-                walk_method_definition(self, it);
+                StaticPropertyKey::Dynamic => walk_method_definition(self, it),
             }
         }
         fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
@@ -3268,10 +3299,8 @@ pub fn extract_small_wiring_ast_profile(
             }
             if matches!(it.r#type, AccessorPropertyType::TSAbstractAccessorProperty) {
                 self.in_type_decl += 1;
-                if let Some(spn) = it.key.static_name()
-                    && let Some(name) = spn.as_str()
-                {
-                    self.record_structural(name);
+                if let StaticPropertyKey::Name(name) = classify_static_property_key(&it.key) {
+                    self.record_structural(&name);
                 }
                 if let Some(ta) = &it.type_annotation {
                     self.visit_ts_type_annotation(ta);
@@ -3279,21 +3308,31 @@ pub fn extract_small_wiring_ast_profile(
                 self.in_type_decl -= 1;
                 return;
             }
-            if let Some(spn) = it.key.static_name() {
-                if let Some(name) = spn.as_str() {
-                    self.record_structural(name);
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                    if let Some(val) = &it.value {
+                        self.visit_expression(val);
+                    }
                 }
-                for dec in &it.decorators {
-                    self.visit_decorator(dec);
+                StaticPropertyKey::NonUtf8 => {
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                    if let Some(val) = &it.value {
+                        self.visit_expression(val);
+                    }
                 }
-                if let Some(ta) = &it.type_annotation {
-                    self.visit_ts_type_annotation(ta);
-                }
-                if let Some(val) = &it.value {
-                    self.visit_expression(val);
-                }
-            } else {
-                walk_accessor_property(self, it);
+                StaticPropertyKey::Dynamic => walk_accessor_property(self, it),
             }
         }
         fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
@@ -3459,6 +3498,9 @@ pub fn extract_small_wiring_ast_profile(
             }
             if self.in_type_decl == 0 {
                 self.profile.has_jsx = true;
+                if self.fn_body_depth == 0 {
+                    self.profile.has_top_level_jsx = true;
+                }
             }
             walk_jsx_opening_element(self, it);
         }
@@ -3468,6 +3510,9 @@ pub fn extract_small_wiring_ast_profile(
             }
             if self.in_type_decl == 0 {
                 self.profile.has_jsx = true;
+                if self.fn_body_depth == 0 {
+                    self.profile.has_top_level_jsx = true;
+                }
             }
             walk_jsx_fragment(self, it);
         }
@@ -3488,11 +3533,15 @@ pub fn extract_small_wiring_ast_profile(
             if self.reached_floor() {
                 return;
             }
-            if let Some(name) = static_property_key_name(&it.key) {
-                self.record_binding_key(&name);
-                self.visit_binding_pattern(&it.value);
-            } else {
-                walk_binding_property(self, it);
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_binding_key(&name);
+                    self.visit_binding_pattern(&it.value);
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    self.visit_binding_pattern(&it.value);
+                }
+                StaticPropertyKey::Dynamic => walk_binding_property(self, it),
             }
         }
         fn visit_assignment_target_property_identifier(
@@ -3512,37 +3561,45 @@ pub fn extract_small_wiring_ast_profile(
             if self.reached_floor() {
                 return;
             }
-            if let Some(name) = static_property_key_name(&it.name) {
-                self.record_binding_key(&name);
-                self.visit_assignment_target_maybe_default(&it.binding);
-            } else {
-                walk_assignment_target_property_property(self, it);
+            match classify_static_property_key(&it.name) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_binding_key(&name);
+                    self.visit_assignment_target_maybe_default(&it.binding);
+                }
+                StaticPropertyKey::NonUtf8 => {
+                    self.visit_assignment_target_maybe_default(&it.binding);
+                }
+                StaticPropertyKey::Dynamic => walk_assignment_target_property_property(self, it),
             }
         }
         fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
             if self.reached_floor() {
                 return;
             }
-            if let Some(spn) = it.key.static_name() {
-                if let Some(name) = spn.as_str() {
-                    self.record_structural(name);
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    self.visit_expression(&it.value);
                 }
-                self.visit_expression(&it.value);
-            } else {
-                walk_object_property(self, it);
+                StaticPropertyKey::NonUtf8 => {
+                    self.visit_expression(&it.value);
+                }
+                StaticPropertyKey::Dynamic => walk_object_property(self, it),
             }
         }
         fn visit_object_method_property(&mut self, it: &ObjectMethodProperty<'a>) {
             if self.reached_floor() {
                 return;
             }
-            if let Some(spn) = it.key.static_name() {
-                if let Some(name) = spn.as_str() {
-                    self.record_structural(name);
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::Function);
                 }
-                self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::Function);
-            } else {
-                walk_object_method_property(self, it);
+                StaticPropertyKey::NonUtf8 => {
+                    self.visit_function(&it.value, oxc_syntax::scope::ScopeFlags::Function);
+                }
+                StaticPropertyKey::Dynamic => walk_object_method_property(self, it),
             }
         }
         fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
@@ -3556,10 +3613,8 @@ pub fn extract_small_wiring_ast_profile(
                 )
             {
                 self.in_type_decl += 1;
-                if let Some(spn) = it.key.static_name()
-                    && let Some(name) = spn.as_str()
-                {
-                    self.record_structural(name);
+                if let StaticPropertyKey::Name(name) = classify_static_property_key(&it.key) {
+                    self.record_structural(&name);
                 }
                 if let Some(ta) = &it.type_annotation {
                     self.visit_ts_type_annotation(ta);
@@ -3567,21 +3622,31 @@ pub fn extract_small_wiring_ast_profile(
                 self.in_type_decl -= 1;
                 return;
             }
-            if let Some(spn) = it.key.static_name() {
-                if let Some(name) = spn.as_str() {
-                    self.record_structural(name);
+            match classify_static_property_key(&it.key) {
+                StaticPropertyKey::Name(name) => {
+                    self.record_structural(&name);
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                    if let Some(val) = &it.value {
+                        self.visit_expression(val);
+                    }
                 }
-                for dec in &it.decorators {
-                    self.visit_decorator(dec);
+                StaticPropertyKey::NonUtf8 => {
+                    for dec in &it.decorators {
+                        self.visit_decorator(dec);
+                    }
+                    if let Some(ta) = &it.type_annotation {
+                        self.visit_ts_type_annotation(ta);
+                    }
+                    if let Some(val) = &it.value {
+                        self.visit_expression(val);
+                    }
                 }
-                if let Some(ta) = &it.type_annotation {
-                    self.visit_ts_type_annotation(ta);
-                }
-                if let Some(val) = &it.value {
-                    self.visit_expression(val);
-                }
-            } else {
-                walk_property_definition(self, it);
+                StaticPropertyKey::Dynamic => walk_property_definition(self, it),
             }
         }
         fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
@@ -4862,26 +4927,51 @@ fn parse_edges_from_source_inner(
     ))
 }
 
-fn static_property_key_name(key: &PropertyKey<'_>) -> Option<String> {
-    if let Some(spn) = key.static_name() {
-        return spn.as_str().map(str::to_owned);
-    }
-    key.as_expression()
-        .and_then(static_string_from_expr)
-        .map(str::to_owned)
+enum StaticPropertyKey {
+    Dynamic,
+    NonUtf8,
+    Name(String),
 }
 
-fn unwrap_ts_and_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
-    loop {
-        match expr {
-            Expression::ParenthesizedExpression(e) => expr = &e.expression,
-            Expression::TSAsExpression(e) => expr = &e.expression,
-            Expression::TSSatisfiesExpression(e) => expr = &e.expression,
-            Expression::TSNonNullExpression(e) => expr = &e.expression,
-            Expression::TSTypeAssertion(e) => expr = &e.expression,
-            _ => return expr,
-        }
+fn classify_static_property_key(key: &PropertyKey<'_>) -> StaticPropertyKey {
+    if let Some(spn) = key.static_name() {
+        return match spn.as_str() {
+            Some(name) => StaticPropertyKey::Name(name.to_owned()),
+            None => StaticPropertyKey::NonUtf8,
+        };
     }
+    let Some(expr) = key.as_expression() else {
+        return StaticPropertyKey::Dynamic;
+    };
+    match unwrap_ts_and_parens(expr) {
+        Expression::StringLiteral(lit) => match lit.value.as_str() {
+            Some(s) => StaticPropertyKey::Name(s.to_owned()),
+            None => StaticPropertyKey::NonUtf8,
+        },
+        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() && tpl.quasis.len() == 1 => {
+            match tpl.quasis[0].value.cooked.as_ref() {
+                Some(cooked) => match cooked.as_str() {
+                    Some(s) => StaticPropertyKey::Name(s.to_owned()),
+                    None => StaticPropertyKey::NonUtf8,
+                },
+                None => StaticPropertyKey::Name(tpl.quasis[0].value.raw.as_str().to_owned()),
+            }
+        }
+        Expression::NumericLiteral(num) => StaticPropertyKey::Name(num.value.to_string()),
+        Expression::BigIntLiteral(bi) => StaticPropertyKey::Name(bi.value.as_str().to_owned()),
+        Expression::BooleanLiteral(b) => {
+            StaticPropertyKey::Name(if b.value { "true" } else { "false" }.to_owned())
+        }
+        Expression::NullLiteral(_) => StaticPropertyKey::Name("null".to_owned()),
+        Expression::RegExpLiteral(re) => {
+            StaticPropertyKey::Name(format!("/{}/{}", re.regex.pattern.text, re.regex.flags))
+        }
+        _ => StaticPropertyKey::Dynamic,
+    }
+}
+
+fn unwrap_ts_and_parens<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a> {
+    expr.get_inner_expression()
 }
 
 fn static_string_from_expr<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
@@ -4899,13 +4989,40 @@ fn static_string_from_arg<'a>(arg: &'a Argument<'a>) -> Option<&'a str> {
 }
 
 fn is_require_callee(callee: &Expression<'_>) -> bool {
-    match unwrap_ts_and_parens(callee) {
+    let mut expr = unwrap_ts_and_parens(callee);
+    if let Expression::ChainExpression(chain) = expr {
+        match &chain.expression {
+            ChainElement::StaticMemberExpression(member) => {
+                return matches!(
+                    unwrap_ts_and_parens(&member.object),
+                    Expression::Identifier(obj) if obj.name.as_str() == "module"
+                ) && member.property.name.as_str() == "require";
+            }
+            ChainElement::ComputedMemberExpression(member) => {
+                return matches!(
+                    unwrap_ts_and_parens(&member.object),
+                    Expression::Identifier(obj) if obj.name.as_str() == "module"
+                ) && static_string_from_expr(&member.expression) == Some("require");
+            }
+            ChainElement::TSNonNullExpression(nn) => {
+                expr = unwrap_ts_and_parens(&nn.expression);
+            }
+            _ => return false,
+        }
+    }
+    match expr {
         Expression::Identifier(ident) => ident.name.as_str() == "require",
         Expression::StaticMemberExpression(member) => {
             matches!(
                 unwrap_ts_and_parens(&member.object),
                 Expression::Identifier(obj) if obj.name.as_str() == "module"
             ) && member.property.name.as_str() == "require"
+        }
+        Expression::ComputedMemberExpression(member) => {
+            matches!(
+                unwrap_ts_and_parens(&member.object),
+                Expression::Identifier(obj) if obj.name.as_str() == "module"
+            ) && static_string_from_expr(&member.expression) == Some("require")
         }
         _ => false,
     }
