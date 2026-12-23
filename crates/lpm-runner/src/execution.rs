@@ -210,6 +210,13 @@ impl ExecutionSignals {
         command: &mut Command,
         session: &mut lpm_common::process_output::CaptureSession,
     ) -> Result<crate::shell::CapturedOutput, LpmError> {
+        struct ClearEnvContractOnExit;
+        impl Drop for ClearEnvContractOnExit {
+            fn drop(&mut self) {
+                crate::lpm_json::clear_workspace_env_contract_cache();
+            }
+        }
+        let _clear_cache = ClearEnvContractOnExit;
         self.check()?;
         let _directory = crate::shell::reach_directory_through_drive(command)?;
         #[cfg(unix)]
@@ -316,7 +323,9 @@ impl ExecutionSignals {
         command: &mut Command,
         arg0: Option<&std::ffi::OsStr>,
     ) -> Result<ExitStatus, LpmError> {
-        crate::child_io::run_with_signals(command, self, arg0)
+        let res = crate::child_io::run_with_signals(command, self, arg0);
+        crate::lpm_json::clear_workspace_env_contract_cache();
+        res
     }
 
     pub(crate) fn run_with_arg0_observed(
@@ -325,7 +334,9 @@ impl ExecutionSignals {
         arg0: Option<&std::ffi::OsStr>,
         on_spawn: Option<&mut dyn FnMut(u32, bool)>,
     ) -> Result<ExitStatus, LpmError> {
-        crate::child_io::run_with_signals_observed(command, self, arg0, on_spawn)
+        let res = crate::child_io::run_with_signals_observed(command, self, arg0, on_spawn);
+        crate::lpm_json::clear_workspace_env_contract_cache();
+        res
     }
 
     /// Prepares to wait on a child that the caller spawns next. Created

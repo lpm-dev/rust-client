@@ -812,6 +812,72 @@ fn is_workspace_member_dir_under(ws_root: &Path, candidate: &Path) -> bool {
             .any(|c| c.as_os_str() == std::ffi::OsStr::new("node_modules"))
 }
 
+fn lexically_normalize_path(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(part) => out.push(part),
+        }
+    }
+    Some(out)
+}
+
+#[derive(Default)]
+struct TsFastResolveContext {
+    has_node_modules: HashMap<PathBuf, bool>,
+    verified_real_dirs: std::collections::HashSet<PathBuf>,
+}
+
+impl TsFastResolveContext {
+    fn dir_has_node_modules(&mut self, dir: &Path) -> bool {
+        if let Some(&cached) = self.has_node_modules.get(dir) {
+            return cached;
+        }
+        let exists = std::fs::symlink_metadata(dir.join("node_modules"))
+            .is_ok_and(|meta| meta.is_dir() || meta.file_type().is_symlink());
+        self.has_node_modules.insert(dir.to_path_buf(), exists);
+        exists
+    }
+
+    /// Verify that every component of `candidate` below `ws_root` is a real
+    /// non-symlink directory, memoizing verified ancestor directories so
+    /// shared parents like `packages/` are statted once across a chain.
+    fn is_real_dir_under_root(&mut self, ws_root: &Path, candidate: &Path) -> bool {
+        let Ok(rel) = candidate.strip_prefix(ws_root) else {
+            return false;
+        };
+        if rel.as_os_str().is_empty() {
+            return false;
+        }
+        let mut cursor = ws_root.to_path_buf();
+        for component in rel.components() {
+            let std::path::Component::Normal(name) = component else {
+                return false;
+            };
+            cursor.push(name);
+            if self.verified_real_dirs.contains(&cursor) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
+                return false;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return false;
+            }
+            self.verified_real_dirs.insert(cursor.clone());
+        }
+        true
+    }
+}
+
 /// Resolve a dependency edge from `owner_dir` using only local filesystem links
 /// (`link:`/`file:`/`portal:`/`workspace:./...` or installed `node_modules`)
 /// without enumerating the entire workspace.
@@ -825,6 +891,7 @@ fn try_resolve_dep_without_discovery(
     owner_dir: &Path,
     dep_name: &str,
     spec: &str,
+    ctx: &mut TsFastResolveContext,
 ) -> Result<Option<PathBuf>, ()> {
     let trimmed = spec.trim();
     if let Some(rel) = trimmed
@@ -844,13 +911,32 @@ fn try_resolve_dep_without_discovery(
     // Walk `owner_dir` up to `ws_root` checking `node_modules/<dep_name>`.
     let mut cur = owner_dir;
     loop {
-        let nm_dep = cur.join("node_modules").join(dep_name);
-        if std::fs::symlink_metadata(&nm_dep).is_ok() {
-            let target = plain_canonical_path(&nm_dep);
-            if target.is_dir() {
-                return Ok(is_workspace_member_dir_under(ws_root, &target).then_some(target));
+        if ctx.dir_has_node_modules(cur) {
+            let nm_dep = cur.join("node_modules").join(dep_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&nm_dep) {
+                if meta.file_type().is_symlink()
+                    && let Ok(link_target) = std::fs::read_link(&nm_dep)
+                {
+                    let joined = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        nm_dep
+                            .parent()
+                            .map_or(link_target.clone(), |p| p.join(&link_target))
+                    };
+                    if let Some(normalized) = lexically_normalize_path(&joined)
+                        && is_workspace_member_dir_under(ws_root, &normalized)
+                        && ctx.is_real_dir_under_root(ws_root, &normalized)
+                    {
+                        return Ok(Some(normalized));
+                    }
+                }
+                let target = plain_canonical_path(&nm_dep);
+                if target.is_dir() {
+                    return Ok(is_workspace_member_dir_under(ws_root, &target).then_some(target));
+                }
+                return Ok(None);
             }
-            return Ok(None);
         }
         if cur == ws_root {
             break;
@@ -862,6 +948,31 @@ fn try_resolve_dep_without_discovery(
     }
 
     Err(())
+}
+
+#[derive(Default, serde::Deserialize)]
+struct TsEligibilityDepEdges {
+    #[serde(default)]
+    dependencies: HashMap<String, String>,
+    #[serde(default, rename = "devDependencies")]
+    dev_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "optionalDependencies")]
+    optional_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "peerDependencies")]
+    peer_dependencies: HashMap<String, String>,
+}
+
+fn parse_ts_eligibility_deps(stripped: &str) -> Option<TsEligibilityDepEdges> {
+    if let Ok(fast) = serde_json::from_str::<TsEligibilityDepEdges>(stripped) {
+        return Some(fast);
+    }
+    let pkg = serde_json::from_str::<lpm_workspace::PackageJson>(stripped).ok()?;
+    Some(TsEligibilityDepEdges {
+        dependencies: pkg.dependencies,
+        dev_dependencies: pkg.dev_dependencies,
+        optional_dependencies: pkg.optional_dependencies,
+        peer_dependencies: pkg.peer_dependencies,
+    })
 }
 
 /// Fast O(reachable workspace members) eligibility check that avoids reading all
@@ -877,25 +988,35 @@ fn try_fast_workspace_ts_eligibility(ws_root: &Path, canonical_project: &Path) -
         start_dir = start_dir.parent()?.to_path_buf();
     }
 
+    let mut ctx = TsFastResolveContext::default();
     let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
     visited.insert(start_dir.clone());
     queue.push_back(start_dir.clone());
 
     while let Some(dir) = queue.pop_front() {
-        let (has_entry, has_bin) = dir_ts_flags_direct(&dir);
-        if has_entry || has_bin {
+        let raw = lpm_common::read_text_file_capped(
+            &dir.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()?;
+        let stripped = lpm_common::strip_utf8_bom_str(&raw);
+        if raw_manifest_might_contain_ts(stripped)
+            && let Ok(doc) = serde_json::from_str::<serde_json::Value>(stripped)
+            && (manifest_declares_executable_ts_entrypoint(&doc)
+                || manifest_declares_executable_ts_bin(&doc))
+        {
             return Some(true);
         }
-        let pkg = lpm_workspace::read_package_json(&dir.join("package.json")).ok()?;
-        for (dep_name, spec) in pkg
+        let deps = parse_ts_eligibility_deps(stripped)?;
+        for (dep_name, spec) in deps
             .dependencies
             .iter()
-            .chain(pkg.dev_dependencies.iter())
-            .chain(pkg.optional_dependencies.iter())
-            .chain(pkg.peer_dependencies.iter())
+            .chain(deps.dev_dependencies.iter())
+            .chain(deps.optional_dependencies.iter())
+            .chain(deps.peer_dependencies.iter())
         {
-            match try_resolve_dep_without_discovery(ws_root, &dir, dep_name, spec) {
+            match try_resolve_dep_without_discovery(ws_root, &dir, dep_name, spec, &mut ctx) {
                 Ok(Some(member_dir)) => {
                     if visited.insert(member_dir.clone()) {
                         queue.push_back(member_dir);
@@ -908,14 +1029,19 @@ fn try_fast_workspace_ts_eligibility(ws_root: &Path, canonical_project: &Path) -
     }
 
     if start_dir != ws_root {
-        let root_pkg = lpm_workspace::read_package_json(&ws_root.join("package.json")).ok()?;
-        for (dep_name, spec) in root_pkg
+        let root_raw = lpm_common::read_text_file_capped(
+            &ws_root.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()?;
+        let root_deps = parse_ts_eligibility_deps(lpm_common::strip_utf8_bom_str(&root_raw))?;
+        for (dep_name, spec) in root_deps
             .dependencies
             .iter()
-            .chain(root_pkg.dev_dependencies.iter())
-            .chain(root_pkg.optional_dependencies.iter())
+            .chain(root_deps.dev_dependencies.iter())
+            .chain(root_deps.optional_dependencies.iter())
         {
-            match try_resolve_dep_without_discovery(ws_root, ws_root, dep_name, spec) {
+            match try_resolve_dep_without_discovery(ws_root, ws_root, dep_name, spec, &mut ctx) {
                 Ok(Some(member_dir)) => {
                     if !visited.contains(&member_dir) {
                         let (_, has_bin) = dir_ts_flags_direct(&member_dir);

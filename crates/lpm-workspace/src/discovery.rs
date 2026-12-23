@@ -203,6 +203,7 @@ pub struct EnvContractWorkspace {
 fn read_env_contract_member(
     root: &Path,
     open_root: Option<&cap_std::fs::Dir>,
+    parent_cache: &mut OpenParentDirCache,
     canonical_root: &std::sync::OnceLock<PathBuf>,
     pkg_json_path: &Path,
     allow_symlink_in_root: bool,
@@ -225,14 +226,14 @@ fn read_env_contract_member(
         && let Some(root_dir) = open_root
         && let Ok(relative_member_dir) = member_dir.strip_prefix(root)
     {
-        match open_relative_directory_strict(root_dir, relative_member_dir) {
+        match parent_cache.open_dir_strict_cached(root_dir, relative_member_dir) {
             Ok(directory) => {
                 match read_text_from_open_dir_with_metadata(
                     &directory,
                     Path::new("package.json"),
                     pkg_json_path,
                     lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-                    false,
+                    true,
                 ) {
                     Ok(Some((content, _))) => {
                         let package = parse_with_fallback_name(&content)?;
@@ -244,10 +245,11 @@ fn read_env_contract_member(
                     Ok(None) => return Ok(None),
                     Err(WorkspaceError::Io(io_msg)) => {
                         match directory.symlink_metadata("package.json") {
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            Err(error) if is_missing_or_not_dir_error(&error) => {
                                 return Ok(None);
                             }
                             Ok(meta) if metadata_is_link_or_reparse(&meta) => {}
+                            Ok(meta) if !meta.is_file() => return Ok(None),
                             _ => return Err((WorkspaceError::Io(io_msg), None)),
                         }
                     }
@@ -272,7 +274,7 @@ fn read_env_contract_member(
             .get_or_init(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
         let canonical_match = match pkg_json_path.canonicalize() {
             Ok(canonical) => canonical,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if is_missing_or_not_dir_error(&error) => return Ok(None),
             Err(error) => {
                 return Err((
                     WorkspaceError::Io(format!(
@@ -283,6 +285,20 @@ fn read_env_contract_member(
                 ));
             }
         };
+        match std::fs::metadata(&canonical_match) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if is_missing_or_not_dir_error(&error) => return Ok(None),
+            Err(error) => {
+                return Err((
+                    WorkspaceError::Io(format!(
+                        "failed to inspect {}: {error}",
+                        pkg_json_path.display()
+                    )),
+                    None,
+                ));
+            }
+        }
         let Ok(canonical_rel) = canonical_match.strip_prefix(root_canon) else {
             return Ok(None);
         };
@@ -300,7 +316,7 @@ fn read_env_contract_member(
             Path::new(canonical_file),
             pkg_json_path,
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-            false,
+            true,
         )
         .map_err(|e| (e, None))?
         else {
@@ -357,7 +373,8 @@ pub fn discover_workspace_for_env_contracts(
         return Ok(None);
     }
     let (inclusions, exclusions) = compile_workspace_globs(&root, &globs)?;
-    let mut matched_manifests = collect_member_manifest_paths(&root, &inclusions, &exclusions)?;
+    let mut matched_manifests =
+        collect_member_manifest_paths_with_stat(&root, &inclusions, &exclusions, false)?;
     matched_manifests.sort_by(|left, right| left.0.cmp(&right.0));
     matched_manifests.dedup_by(|right, left| {
         if left.0 == right.0 {
@@ -378,45 +395,121 @@ pub fn discover_workspace_for_env_contracts(
         .or_else(|_| open_directory_nofollow(root_canon()))
         .ok();
 
+    type UnreadableEntry = (PathBuf, WorkspaceError, Option<String>);
+    let process_chunk =
+        |chunk: &[(PathBuf, bool)]| -> (Vec<WorkspaceMember>, Vec<UnreadableEntry>) {
+            let mut chunk_members = Vec::with_capacity(chunk.len());
+            let mut chunk_errors = Vec::new();
+            let mut parent_cache = OpenParentDirCache::default();
+            for (pkg_json_path, needs_canonical) in chunk {
+                let member_dir = pkg_json_path
+                    .parent()
+                    .expect("workspace manifest has a parent")
+                    .to_path_buf();
+                let must_canonicalize = *needs_canonical || open_root.is_none();
+                if must_canonicalize {
+                    match std::fs::symlink_metadata(pkg_json_path) {
+                        Ok(meta) if path_is_link_or_reparse(&meta) => {
+                            match std::fs::metadata(pkg_json_path) {
+                                Ok(target) if target.is_file() => {}
+                                Ok(_) => continue,
+                                Err(error) if is_missing_or_not_dir_error(&error) => continue,
+                                Err(error) => {
+                                    chunk_errors.push((
+                                        member_dir,
+                                        WorkspaceError::Io(format!(
+                                            "failed to inspect {}: {error}",
+                                            pkg_json_path.display()
+                                        )),
+                                        None,
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                        Ok(meta) if meta.file_type().is_file() => {}
+                        Ok(_) => continue,
+                        Err(error) if is_missing_or_not_dir_error(&error) => continue,
+                        Err(error) => {
+                            chunk_errors.push((
+                                member_dir,
+                                WorkspaceError::Io(format!(
+                                    "failed to inspect {}: {error}",
+                                    pkg_json_path.display()
+                                )),
+                                None,
+                            ));
+                            continue;
+                        }
+                    }
+                    let canonical_match = pkg_json_path
+                        .canonicalize()
+                        .unwrap_or_else(|_| pkg_json_path.clone());
+                    if !canonical_match.starts_with(root_canon()) {
+                        continue;
+                    }
+                }
+                match read_env_contract_member(
+                    &root,
+                    open_root.as_ref(),
+                    &mut parent_cache,
+                    &canonical_root,
+                    pkg_json_path,
+                    must_canonicalize,
+                ) {
+                    Ok(Some(member)) => chunk_members.push(member),
+                    Ok(None) => {}
+                    Err((error, recovered_name)) => {
+                        chunk_errors.push((member_dir, error, recovered_name));
+                    }
+                }
+            }
+            (chunk_members, chunk_errors)
+        };
+
+    let worker_count = if matched_manifests.len() >= 32 {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8)
+    } else {
+        1
+    };
+
     let mut members = Vec::with_capacity(matched_manifests.len());
     let mut unreadable_members = std::collections::BTreeMap::new();
     let mut unreadable_member_names: std::collections::BTreeMap<String, Vec<PathBuf>> =
         std::collections::BTreeMap::new();
-    for (pkg_json_path, needs_canonical) in matched_manifests {
-        let must_canonicalize = needs_canonical || open_root.is_none();
-        if must_canonicalize {
-            let canonical_match = pkg_json_path
-                .canonicalize()
-                .unwrap_or_else(|_| pkg_json_path.clone());
-            if !canonical_match.starts_with(root_canon()) {
-                continue;
+
+    let chunk_outputs: Vec<(Vec<WorkspaceMember>, Vec<UnreadableEntry>)> = if worker_count > 1 {
+        let chunk_size = matched_manifests.len().div_ceil(worker_count);
+        let mut collected = Vec::with_capacity(worker_count);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for chunk in matched_manifests.chunks(chunk_size) {
+                handles.push(scope.spawn(move || process_chunk(chunk)));
             }
-        }
-        let member_dir = pkg_json_path
-            .parent()
-            .expect("workspace manifest has a parent")
-            .to_path_buf();
-        match read_env_contract_member(
-            &root,
-            open_root.as_ref(),
-            &canonical_root,
-            &pkg_json_path,
-            must_canonicalize,
-        ) {
-            Ok(Some(member)) => members.push(member),
-            Ok(None) => {}
-            Err((error, recovered_name)) => {
-                if is_same_directory(&member_dir, start_dir) {
-                    return Err(error);
-                }
-                if let Some(name) = recovered_name {
-                    unreadable_member_names
-                        .entry(name)
-                        .or_default()
-                        .push(member_dir.clone());
-                }
-                unreadable_members.insert(member_dir, error.to_string());
+            for handle in handles {
+                collected.push(handle.join().expect("env contract member reader panicked"));
             }
+        });
+        collected
+    } else {
+        vec![process_chunk(&matched_manifests)]
+    };
+
+    for (chunk_members, chunk_errors) in chunk_outputs {
+        members.extend(chunk_members);
+        for (member_dir, error, recovered_name) in chunk_errors {
+            if is_same_directory(&member_dir, start_dir) {
+                return Err(error);
+            }
+            if let Some(name) = recovered_name {
+                unreadable_member_names
+                    .entry(name)
+                    .or_default()
+                    .push(member_dir.clone());
+            }
+            unreadable_members.insert(member_dir, error.to_string());
         }
     }
 
@@ -928,6 +1021,42 @@ impl OpenParentDirCache {
                 relative.display()
             ))),
         }
+    }
+
+    fn open_dir_strict_cached(
+        &mut self,
+        root_dir: &cap_std::fs::Dir,
+        relative: &Path,
+    ) -> Result<cap_std::fs::Dir, std::io::Error> {
+        use cap_fs_ext::DirExt as _;
+
+        if relative.as_os_str().is_empty() {
+            return root_dir.try_clone();
+        }
+        let parent_path = relative.parent().unwrap_or_else(|| Path::new(""));
+        let Some(leaf) = relative.file_name() else {
+            return open_relative_directory_strict(root_dir, relative);
+        };
+        if parent_path.as_os_str().is_empty() {
+            return root_dir.open_dir_nofollow(leaf);
+        }
+        let pos = self
+            .entries
+            .iter()
+            .position(|(cached, _)| cached == parent_path);
+        let parent_idx = if let Some(idx) = pos {
+            self.entries[idx..].rotate_left(1);
+            self.entries.len() - 1
+        } else {
+            let parent_dir = open_relative_directory_strict(root_dir, parent_path)?;
+            if self.entries.len() >= MAX_CACHED_PARENT_DIRS {
+                self.entries.remove(0);
+            }
+            self.entries.push((parent_path.to_path_buf(), parent_dir));
+            self.entries.len() - 1
+        };
+        let (_, parent_dir) = &self.entries[parent_idx];
+        parent_dir.open_dir_nofollow(leaf)
     }
 }
 
@@ -3609,6 +3738,15 @@ fn collect_member_manifest_paths(
     inclusions: &[WorkspaceGlob],
     exclusions: &[WorkspaceGlob],
 ) -> Result<Vec<(PathBuf, bool)>, WorkspaceError> {
+    collect_member_manifest_paths_with_stat(root, inclusions, exclusions, true)
+}
+
+fn collect_member_manifest_paths_with_stat(
+    root: &Path,
+    inclusions: &[WorkspaceGlob],
+    exclusions: &[WorkspaceGlob],
+    stat_manifest: bool,
+) -> Result<Vec<(PathBuf, bool)>, WorkspaceError> {
     if inclusions.is_empty() {
         return Ok(Vec::new());
     }
@@ -3664,7 +3802,15 @@ fn collect_member_manifest_paths(
                 continue;
             }
             if let Some(dir_has_symlink) = inspect_scan_root(root, &inclusion.scan_root)? {
-                push_manifest_if_present(&inclusion.scan_root, dir_has_symlink, &mut manifests)?;
+                if stat_manifest {
+                    push_manifest_if_present(
+                        &inclusion.scan_root,
+                        dir_has_symlink,
+                        &mut manifests,
+                    )?;
+                } else {
+                    manifests.push((inclusion.scan_root.join("package.json"), dir_has_symlink));
+                }
             }
         }
     }
@@ -3817,7 +3963,11 @@ fn collect_member_manifest_paths(
                             && inclusion.matches_directory(relative, match_options)
                     };
                     if matched && !is_excluded(relative) {
-                        push_manifest_if_present(&directory, dir_has_symlink, &mut manifests)?;
+                        if stat_manifest {
+                            push_manifest_if_present(&directory, dir_has_symlink, &mut manifests)?;
+                        } else {
+                            manifests.push((directory.join("package.json"), dir_has_symlink));
+                        }
                     }
                 }
             }

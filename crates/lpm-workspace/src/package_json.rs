@@ -2422,7 +2422,7 @@ impl<'de> Deserialize<'de> for StreamedUnshadowedPeerDeps<'de> {
 /// `name`, `version`, `dependencies`, `optionalDependencies`,
 /// `peerDependencies`, and `peerDependenciesMeta` without allocating unrelated
 /// manifest sections.
-pub(crate) fn parse_env_contract_package_json(
+pub fn parse_env_contract_package_json(
     content: &str,
     display_path: &Path,
 ) -> Result<PackageJson, WorkspaceError> {

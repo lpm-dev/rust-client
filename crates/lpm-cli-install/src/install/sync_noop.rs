@@ -832,6 +832,8 @@ pub struct WorkspaceSyncNoopTarget {
     lpm_toml_stamp: Option<FileStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pnpm_yaml_stamp: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    manifest_name_absent: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -1128,40 +1130,103 @@ fn check_workspace_fresh_fast_inner(
     };
     let lock_changed = lock_stamp != state.lockfile_stamp;
 
-    let mut changed_targets = Vec::new();
-    let mut changed_target_stamps = Vec::new();
-    for target in &state.targets {
-        let dir = if target.rel_path == "." {
-            workspace_root.to_path_buf()
-        } else {
-            workspace_root.join(&target.rel_path)
-        };
-        if crate::install_recovery::pending(&dir)
-            || (target.has_node_modules && !dir.join("node_modules").is_dir())
-            || (target.unbuilt_member_bins && !lpm_linker::v2::workspace_member_bins_ready(&dir))
-        {
-            return WorkspaceFastFreshness::Stale;
-        }
-        let Some(pkg_stamp) = FileStamp::from_path(&dir.join("package.json")) else {
-            return WorkspaceFastFreshness::Stale;
-        };
-        if target.rel_path != "." {
-            let Some(lpm_toml_stamp) = FileStamp::from_optional_path(&dir.join("lpm.toml")) else {
-                return WorkspaceFastFreshness::Stale;
-            };
-            let Some(pnpm_yaml_stamp) =
-                FileStamp::from_optional_path(&dir.join("pnpm-workspace.yaml"))
-            else {
-                return WorkspaceFastFreshness::Stale;
-            };
-            if lpm_toml_stamp != target.lpm_toml_stamp || pnpm_yaml_stamp != target.pnpm_yaml_stamp
+    type TargetCheckResult = Option<Vec<(std::path::PathBuf, String, FileStamp)>>;
+    let check_chunk = |chunk: &[WorkspaceSyncNoopTarget]| -> TargetCheckResult {
+        let mut changed = Vec::new();
+        let mut dir_buf = std::path::PathBuf::with_capacity(workspace_root.as_os_str().len() + 64);
+        for target in chunk {
+            dir_buf.clear();
+            dir_buf.push(workspace_root);
+            if target.rel_path != "." {
+                dir_buf.push(&target.rel_path);
+            }
+            let dir_len = dir_buf.as_os_str().len();
+
+            dir_buf.push(".lpm");
+            dir_buf.push(crate::install_recovery::DIRECTORY);
+            let pending = !matches!(
+                std::fs::symlink_metadata(&dir_buf),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            );
+            dir_buf.pop();
+            dir_buf.pop();
+            if pending {
+                return None;
+            }
+
+            if target.has_node_modules {
+                dir_buf.push("node_modules");
+                let has_nm = dir_buf.is_dir();
+                dir_buf.pop();
+                if !has_nm {
+                    return None;
+                }
+            }
+
+            if target.unbuilt_member_bins && !lpm_linker::v2::workspace_member_bins_ready(&dir_buf)
             {
-                return WorkspaceFastFreshness::Stale;
+                return None;
+            }
+
+            dir_buf.push("package.json");
+            let pkg_stamp = FileStamp::from_path(&dir_buf)?;
+            dir_buf.pop();
+
+            if target.rel_path != "." {
+                dir_buf.push("lpm.toml");
+                let lpm_toml_stamp = FileStamp::from_optional_path(&dir_buf)?;
+                dir_buf.pop();
+                dir_buf.push("pnpm-workspace.yaml");
+                let pnpm_yaml_stamp = FileStamp::from_optional_path(&dir_buf)?;
+                dir_buf.pop();
+                if lpm_toml_stamp != target.lpm_toml_stamp
+                    || pnpm_yaml_stamp != target.pnpm_yaml_stamp
+                {
+                    return None;
+                }
+            }
+
+            if pkg_stamp != target.pkg_stamp {
+                debug_assert_eq!(dir_buf.as_os_str().len(), dir_len);
+                changed.push((dir_buf.clone(), target.rel_path.clone(), pkg_stamp));
             }
         }
-        if pkg_stamp != target.pkg_stamp {
+        Some(changed)
+    };
+
+    let worker_count = if state.targets.len() >= 64 {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(4)
+    } else {
+        1
+    };
+    let chunk_results: Vec<TargetCheckResult> = if worker_count > 1 {
+        let chunk_size = state.targets.len().div_ceil(worker_count);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for chunk in state.targets.chunks(chunk_size) {
+                handles.push(scope.spawn(move || check_chunk(chunk)));
+            }
+            let mut collected = Vec::with_capacity(handles.len());
+            for handle in handles {
+                collected.push(handle.join().unwrap_or(None));
+            }
+            collected
+        })
+    } else {
+        vec![check_chunk(&state.targets)]
+    };
+
+    let mut changed_targets = Vec::new();
+    let mut changed_target_stamps = Vec::new();
+    for result in chunk_results {
+        let Some(entries) = result else {
+            return WorkspaceFastFreshness::Stale;
+        };
+        for (dir, rel_path, pkg_stamp) in entries {
             changed_targets.push(dir);
-            changed_target_stamps.push((target.rel_path.clone(), pkg_stamp));
+            changed_target_stamps.push((rel_path, pkg_stamp));
         }
     }
 
@@ -1237,8 +1302,27 @@ fn check_workspace_fresh_fast_inner(
             }),
             workspace: discovered_workspace.map(std::sync::Arc::new),
         }
-    } else if let Some(glob_parent_dirs) = updated_watch_dirs {
-        if !read_only {
+    } else {
+        let seed_entries = state
+            .targets
+            .into_iter()
+            .map(
+                |target| lpm_runner::lpm_json::VerifiedWorkspaceMemberEntry {
+                    name: (!target.manifest_name_absent && !target.name.is_empty())
+                        .then_some(target.name),
+                    rel_path: target.rel_path,
+                },
+            )
+            .collect();
+        lpm_runner::lpm_json::seed_verified_workspace_member_index(
+            lpm_runner::lpm_json::VerifiedWorkspaceMemberIndex {
+                root: workspace_root.to_path_buf(),
+                entries: seed_entries,
+            },
+        );
+        if let Some(glob_parent_dirs) = updated_watch_dirs
+            && !read_only
+        {
             restamp_workspace_sync_noop(
                 workspace_root,
                 &VerifiedWorkspaceStamps {
@@ -1249,8 +1333,6 @@ fn check_workspace_fresh_fast_inner(
                 },
             );
         }
-        WorkspaceFastFreshness::Fresh
-    } else {
         WorkspaceFastFreshness::Fresh
     }
 }
@@ -1669,6 +1751,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 .map(str::to_string),
                 lpm_toml_stamp,
                 pnpm_yaml_stamp,
+                manifest_name_absent: current_pkg.name.as_deref().is_none_or(str::is_empty),
             });
         }
 
