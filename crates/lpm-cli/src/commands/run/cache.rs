@@ -708,13 +708,9 @@ fn build_task_context(
             })
             .map(|(key, value)| (key.into(), value.into())),
     );
-    // Where a nested lpm reports what it uses differs every run and
-    // changes nothing a task builds, and `LPM_VERIFY_ACTIVE` is a recursion
-    // guard that must not split cache keys between `lpm run` and `lpm verify`.
-    child_env.retain(|key, _| {
-        !lpm_vault::override_marker::names_the_marker(key)
-            && key != std::ffi::OsStr::new(lpm_runner::script::LPM_VERIFY_ACTIVE_ENV)
-    });
+    // Internal LPM coordination markers differ per run or per process and
+    // change nothing a task builds, so they must never split cache keys.
+    child_env.retain(|key, _| !is_internal_lpm_marker_env(key));
     if !hidden_keys.is_empty() {
         #[cfg(windows)]
         {
@@ -749,7 +745,7 @@ fn build_task_context(
         // root, or after any `cd`. A task whose output depends on one lists
         // it in cacheEnv or sets cachePortable: false.
         child_env.retain(|key, _| {
-            !is_invocation_directory(key)
+            !is_invocation_directory(key) && !is_portable_worktree_path_env(key)
                 || cache_env
                     .as_ref()
                     .is_some_and(|names| names.contains(key.as_os_str()))
@@ -970,6 +966,44 @@ fn mask_cache_hit(
         hit.stderr = masked;
     }
     hit
+}
+
+fn is_internal_lpm_marker_env(key: &std::ffi::OsStr) -> bool {
+    if lpm_vault::override_marker::names_the_marker(key) {
+        return true;
+    }
+    [
+        lpm_runner::script::LPM_VERIFY_ACTIVE_ENV,
+        lpm_runner::script::LPM_DEPS_VERIFIED_ENV,
+        lpm_runner::script::LPM_PM_POLICY_WARNED_ENV,
+        lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV,
+    ]
+    .iter()
+    .any(|name| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case(name)
+        } else {
+            key == *name
+        }
+    })
+}
+
+/// Internal LPM TS runtime variables that hold absolute checkout paths and
+/// must not split portable task cache keys across git worktrees.
+fn is_portable_worktree_path_env(key: &std::ffi::OsStr) -> bool {
+    [
+        "LPM_TS_RUNTIME_PROJECT_DIR",
+        "LPM_TS_RUNTIME_WORKSPACE_ROOT",
+        "LPM_TS_RUNTIME_CACHE_DIR",
+    ]
+    .iter()
+    .any(|name| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case(name)
+        } else {
+            key == *name
+        }
+    })
 }
 
 /// The variables that name the directory a command was run from.
@@ -1912,5 +1946,84 @@ mod tests {
         let ov = lpm_vault::OverridesIdentity::of(b"override-bytes");
         assert_ne!(ov, ov.keyed(&key_a));
         assert_ne!(ov.keyed(&key_a), ov.keyed(&key_b));
+    }
+
+    #[test]
+    fn task_cache_key_ignores_per_run_deps_verified_and_pm_policy_markers() {
+        struct MarkerGuard {
+            prev_deps: Option<String>,
+            prev_pm: Option<String>,
+        }
+        impl Drop for MarkerGuard {
+            fn drop(&mut self) {
+                match self.prev_deps.take() {
+                    Some(v) => lpm_runner::script::set_verified_deps_marker(v),
+                    None => lpm_runner::script::clear_verified_deps_marker(),
+                }
+                match self.prev_pm.take() {
+                    Some(v) => lpm_runner::script::set_pm_warned_marker(v),
+                    None => lpm_runner::script::clear_pm_warned_marker(),
+                }
+            }
+        }
+
+        let _env_lock = crate::test_env::ScopedEnv::set(std::iter::empty::<(
+            &'static str,
+            std::ffi::OsString,
+        )>());
+        let _marker_guard = MarkerGuard {
+            prev_deps: lpm_runner::script::verified_deps_marker(),
+            prev_pm: lpm_runner::script::pm_warned_marker(),
+        };
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"cache-marker-test","version":"1.0.0","scripts":{"build":"echo ok"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("lpm.json"),
+            r#"{"tasks":{"build":{"cache":true,"outputs":["dist/**"],"inputs":["package.json"]}}}"#,
+        )
+        .unwrap();
+        let hint = lpm_runner::bin_path::ManagedRuntimeHint::default();
+
+        lpm_runner::script::set_verified_deps_marker("v1:111111:stamp-a".to_string());
+        lpm_runner::script::clear_pm_warned_marker();
+        let ctx_a = prepare_cache_context_with_config(
+            project.path(),
+            None,
+            &[],
+            "build",
+            None,
+            &[],
+            &hint,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("cache context a");
+
+        lpm_runner::script::set_verified_deps_marker("v1:999999:stamp-b".to_string());
+        lpm_runner::script::set_pm_warned_marker("warned-1".to_string());
+        let ctx_b = prepare_cache_context_with_config(
+            project.path(),
+            None,
+            &[],
+            "build",
+            None,
+            &[],
+            &hint,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("cache context b");
+
+        assert_eq!(
+            ctx_a.cache_key, ctx_b.cache_key,
+            "per-run LPM_DEPS_VERIFIED / LPM_PM_POLICY_WARNED markers must not split task cache keys"
+        );
     }
 }

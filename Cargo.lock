@@ -3459,6 +3459,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "lpm-ast"
+version = "0.90.0"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "dashmap",
+ "hex",
+ "libc",
+ "lpm-common",
+ "lpm-source-config",
+ "memchr",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
+ "oxc_syntax",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "stacker",
+ "tempfile",
+]
+
+[[package]]
 name = "lpm-audit-corpus"
 version = "0.90.0"
 dependencies = [
@@ -3616,6 +3642,7 @@ dependencies = [
  "jiff",
  "jsonschema",
  "libc",
+ "lpm-ast",
  "lpm-auth",
  "lpm-cert",
  "lpm-cli-approval",
@@ -3908,6 +3935,7 @@ dependencies = [
  "hmac 0.13.0",
  "indicatif",
  "libc",
+ "lpm-ast",
  "lpm-auth",
  "lpm-cli-approval",
  "lpm-cli-config",
@@ -3936,11 +3964,6 @@ dependencies = [
  "lpm-vault",
  "lpm-workspace",
  "memchr",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_parser",
- "oxc_span",
  "pathdiff",
  "rand 0.10.5",
  "rayon",

@@ -752,4 +752,10 @@ pub(crate) enum WorkspaceSubcommand {
         #[arg(long)]
         prune: bool,
     },
+    /// Show direct and transitive file/package impact for a workspace path.
+    Impact {
+        /// File or directory path inside the workspace.
+        #[arg(value_name = "PATH")]
+        path: String,
+    },
 }

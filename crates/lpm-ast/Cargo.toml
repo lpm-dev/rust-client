@@ -1,0 +1,37 @@
+[package]
+name = "lpm-ast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OXC-based source import scanner, member-sharded cache, phantom analyzer, and workspace boundary edge collector for LPM"
+
+[dependencies]
+lpm-common = { workspace = true }
+lpm-source-config = { workspace = true }
+cap-fs-ext = { workspace = true }
+cap-std = "4.0.2"
+dashmap = { workspace = true }
+hex = { workspace = true }
+memchr = "2"
+oxc_allocator = { workspace = true }
+oxc_ast = { workspace = true }
+oxc_ast_visit = { workspace = true }
+oxc_parser = { workspace = true }
+oxc_span = { workspace = true }
+oxc_syntax = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+stacker = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

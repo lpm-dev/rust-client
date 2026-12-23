@@ -1,0 +1,30 @@
+//! OXC-based source import scanning, member-sharded import/edge caching,
+//! unified phantom-dependency analysis, and 4-edge workspace boundary & impact
+//! collection.
+
+pub mod edges;
+pub mod phantom;
+pub mod scanner;
+
+pub use edges::{
+    DiscoveredSymlink, EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdge,
+    ModuleEdgeKind, ResolvedWorkspaceEdgeTarget, ScannedSourceFile, SkippedSourceFile,
+    SpecifierClass, TsconfigPathMapping, WorkspaceEdgeTarget, classify_specifier,
+    expand_wildcard_bounded, is_governance_skipped_member_subpath, is_governance_skipped_root_dir,
+    is_unc_or_device_path, is_unc_path_inside_allowed_root, resolve_absolute_path_in_workspace,
+    resolve_edge_targets, resolve_edge_targets_with_lexical_paths, resolve_edge_targets_with_root,
+    resolve_member_relative_to_workspace, resolve_relative_posix_path, resolve_subpath_import,
+    resolve_tsconfig_alias, run_in_scan_pool, safe_canonicalize_confined,
+    safe_canonicalize_unc_checked, scan_member_edges_checked, scan_member_edges_with_options,
+    scan_single_file_edges_in_dir, strip_windows_drive_verbatim_prefix,
+};
+pub use phantom::{
+    ImportVerification, PhantomDepResult, PhantomImport, UnresolvedImport,
+    analyze_phantom_deps_from_imports, analyze_phantom_summaries, detect_phantom_deps,
+    detect_phantom_deps_from_imports, verify_imports, verify_imports_from_imports,
+};
+pub use scanner::{
+    ProjectAliases, SourceImport, SourcePathFilter, extract_package_name, extract_package_name_str,
+    scan_dependency_imports_checked, scan_source_imports, scan_source_imports_cancellable,
+    scan_source_imports_checked,
+};

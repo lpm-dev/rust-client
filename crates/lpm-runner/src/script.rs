@@ -76,6 +76,12 @@ pub fn set_pm_warned_marker(marker: String) {
     }
 }
 
+pub fn clear_pm_warned_marker() {
+    if let Ok(mut guard) = PM_WARNED_MARKER.lock() {
+        *guard = None;
+    }
+}
+
 pub fn pm_warned_marker() -> Option<String> {
     PM_WARNED_MARKER.lock().ok().and_then(|guard| guard.clone())
 }

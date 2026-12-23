@@ -367,38 +367,40 @@ fn analyze_project(
 
     let declared_names: HashSet<&str> = declared.iter().map(|entry| entry.name.as_str()).collect();
     let workspace_names: HashSet<&str> = workspace_names.iter().map(String::as_str).collect();
+    let raw_phantoms = lpm_ast::analyze_phantom_summaries(
+        imports_by_package.iter().map(|(name, summary)| {
+            (
+                name.as_str(),
+                summary.first.file.as_ref(),
+                summary.first.line,
+                summary.count,
+            )
+        }),
+        &declared_names,
+        &workspace_names,
+        &installed,
+    );
     let mut phantoms = Vec::new();
-    for (name, summary) in &imports_by_package {
-        if declared_names.contains(name.as_str()) || workspace_names.contains(name.as_str()) {
-            continue;
-        }
-        if let Some(pattern) = config.match_phantom(name) {
+    for phantom in raw_phantoms {
+        if let Some(pattern) = config.match_phantom(&phantom.package_name) {
             ignored.push(IgnoredFinding {
                 kind: "phantom",
-                name: name.clone(),
+                name: phantom.package_name,
                 reason: format!("matched [tidy] ignore-phantom pattern `{pattern}`"),
             });
             continue;
         }
 
-        let first = &summary.first;
         phantoms.push(PhantomDependency {
-            name: name.clone(),
-            file: relative_display(project_dir, &first.file),
-            line: first.line,
-            import_count: summary.count,
-            available_via: installed
-                .contains(name)
-                .then(|| "available as a transitive dependency".to_string()),
+            name: phantom.package_name,
+            file: relative_display(project_dir, &phantom.file),
+            line: phantom.line,
+            import_count: phantom.import_count,
+            available_via: phantom.available_via,
         });
     }
 
     unused.sort_by(|a, b| a.section.cmp(b.section).then_with(|| a.name.cmp(&b.name)));
-    phantoms.sort_by(|a, b| {
-        b.import_count
-            .cmp(&a.import_count)
-            .then_with(|| a.name.cmp(&b.name))
-    });
     ignored.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.name.cmp(&b.name)));
 
     Ok(Analysis {
