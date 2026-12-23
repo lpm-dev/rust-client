@@ -1230,6 +1230,7 @@ pub fn resolve_edge_targets_with_lexical_paths(
         scan,
         canonical_workspace_root,
         None,
+        None,
         false,
     )
 }
@@ -1260,6 +1261,7 @@ pub fn resolve_edge_targets_with_nested_overlay(
         scan,
         canonical_workspace_root,
         extra_nested_imports,
+        regular_nested_norm_index,
         case_insensitive_dirs,
     )
     .into_iter()
@@ -1267,12 +1269,14 @@ pub fn resolve_edge_targets_with_nested_overlay(
     .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_edge_targets_with_nested_overlay_and_lexical_paths(
     member_rel_dir: &str,
     edge: &ModuleEdge,
     scan: &MemberEdgeScan,
     canonical_workspace_root: Option<&Path>,
     extra_nested_imports: Option<&NestedSubpathImportsOverlay>,
+    regular_nested_norm_index: Option<&HashMap<String, String>>,
     case_insensitive_dirs: bool,
 ) -> Vec<ResolvedWorkspaceEdgeTarget> {
     let source_workspace_rel = if member_rel_dir.is_empty() || member_rel_dir == "." {
