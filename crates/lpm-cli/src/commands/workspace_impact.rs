@@ -7,7 +7,7 @@ use std::path::Path;
 use lpm_ast::edges::{
     EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdgeKind, WorkspaceEdgeTarget,
     expand_wildcard_bounded, is_unc_or_device_path, is_unc_path_inside_allowed_root,
-    resolve_absolute_path_in_workspace, resolve_edge_targets_with_root,
+    resolve_absolute_path_in_workspace, resolve_edge_targets_with_lexical_paths,
     resolve_member_relative_to_workspace, run_in_scan_pool, safe_canonicalize_confined,
     safe_canonicalize_unc_checked, scan_member_edges_with_options,
     strip_windows_drive_verbatim_prefix,
@@ -380,10 +380,15 @@ pub fn compute_workspace_impact(
         for file in &scan.files {
             let src_ws_file = join_workspace_rel(src_rel_dir, &file.relative_path);
             for edge in &file.edges {
-                let resolved_targets =
-                    resolve_edge_targets_with_root(src_rel_dir, edge, scan, Some(&canonical_root));
-                for target in resolved_targets {
-                    match target {
+                let resolved_targets = resolve_edge_targets_with_lexical_paths(
+                    src_rel_dir,
+                    edge,
+                    scan,
+                    Some(&canonical_root),
+                );
+                for resolved_entry in resolved_targets {
+                    let tsconfig_lexical_path = resolved_entry.tsconfig_lexical_path;
+                    match resolved_entry.target {
                         WorkspaceEdgeTarget::WorkspacePath {
                             workspace_rel_path,
                             via,
@@ -447,30 +452,25 @@ pub fn compute_workspace_impact(
                                             && *dst_idx != s_idx
                                         {
                                             member_ast_reverse_edges[*dst_idx].insert(s_idx);
-                                        } else if !is_inside_rel_dir(&resolved_file, src_rel_dir)
+                                        } else if let Some(dst_idx) = find_owning_member_by_lookup(
+                                            &member_by_dir_lookup,
+                                            &resolved_file,
+                                        ) && dst_idx != s_idx
+                                        {
+                                            member_ast_reverse_edges[dst_idx].insert(s_idx);
+                                        }
+                                        // Preserve member-level dependency attribution for the
+                                        // exact pre-rewrite lexical path when a tsconfig target
+                                        // traversed a symlinked output dir (including confirmed
+                                        // `baseUrl` matches).
+                                        if let Some(ref lex_path) = tsconfig_lexical_path
                                             && let Some(dst_idx) = find_owning_member_by_lookup(
                                                 &member_by_dir_lookup,
-                                                &resolved_file,
+                                                lex_path,
                                             )
                                             && dst_idx != s_idx
                                         {
                                             member_ast_reverse_edges[dst_idx].insert(s_idx);
-                                        }
-                                        if via != EdgeResolutionVia::TsconfigBaseUrl {
-                                            for lex_alias in scan
-                                                .lexical_aliases_for_canonical_path(&resolved_file)
-                                            {
-                                                if !is_inside_rel_dir(lex_alias, src_rel_dir)
-                                                    && let Some(dst_idx) =
-                                                        find_owning_member_by_lookup(
-                                                            &member_by_dir_lookup,
-                                                            lex_alias,
-                                                        )
-                                                    && dst_idx != s_idx
-                                                {
-                                                    member_ast_reverse_edges[dst_idx].insert(s_idx);
-                                                }
-                                            }
                                         }
                                     }
                                     let bucket =
@@ -495,31 +495,24 @@ pub fn compute_workspace_impact(
                             } else if via != EdgeResolutionVia::TsconfigBaseUrl
                                 && let Some(s_idx) = src_idx
                             {
-                                if !is_inside_rel_dir(&workspace_rel_path, src_rel_dir)
+                                if let Some(dst_idx) = find_owning_member_by_lookup(
+                                    &member_by_dir_lookup,
+                                    &workspace_rel_path,
+                                ) && dst_idx != s_idx
+                                {
+                                    member_ast_reverse_edges[dst_idx].insert(s_idx);
+                                }
+                                // Always also attribute the exact pre-rewrite lexical owner
+                                // even when the canonical target lands inside another member
+                                // (e.g. `packages/ui/dist -> ../artifacts/dist/ui`).
+                                if let Some(ref lex_path) = tsconfig_lexical_path
                                     && let Some(dst_idx) = find_owning_member_by_lookup(
                                         &member_by_dir_lookup,
-                                        &workspace_rel_path,
+                                        lex_path,
                                     )
                                     && dst_idx != s_idx
                                 {
                                     member_ast_reverse_edges[dst_idx].insert(s_idx);
-                                } else {
-                                    // Preserve member-level dependency attribution when a
-                                    // symlinked output dir (e.g. `packages/ui/dist -> ../../out/ui`)
-                                    // rewrote the target outside the owning member.
-                                    for lex_alias in
-                                        scan.lexical_aliases_for_canonical_path(&workspace_rel_path)
-                                    {
-                                        if !is_inside_rel_dir(lex_alias, src_rel_dir)
-                                            && let Some(dst_idx) = find_owning_member_by_lookup(
-                                                &member_by_dir_lookup,
-                                                lex_alias,
-                                            )
-                                            && dst_idx != s_idx
-                                        {
-                                            member_ast_reverse_edges[dst_idx].insert(s_idx);
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -582,15 +575,13 @@ pub fn compute_workspace_impact(
                             }
                         }
                         WorkspaceEdgeTarget::EscapesWorkspace {
-                            raw_specifier,
                             via: EdgeResolutionVia::TsconfigPath,
+                            ..
                         } => {
                             if let Some(s_idx) = src_idx
-                                && !is_inside_rel_dir(&raw_specifier, src_rel_dir)
-                                && let Some(dst_idx) = find_owning_member_by_lookup(
-                                    &member_by_dir_lookup,
-                                    &raw_specifier,
-                                )
+                                && let Some(ref lex_path) = tsconfig_lexical_path
+                                && let Some(dst_idx) =
+                                    find_owning_member_by_lookup(&member_by_dir_lookup, lex_path)
                                 && dst_idx != s_idx
                             {
                                 member_ast_reverse_edges[dst_idx].insert(s_idx);
@@ -973,15 +964,6 @@ fn join_workspace_rel(member_rel_dir: &str, file_rel: &str) -> String {
     } else {
         format!("{}/{}", member_rel_dir.trim_end_matches('/'), file_rel)
     }
-}
-
-#[inline]
-fn is_inside_rel_dir(target_rel_posix: &str, rel_dir: &str) -> bool {
-    rel_dir == "."
-        || target_rel_posix == rel_dir
-        || target_rel_posix
-            .strip_prefix(rel_dir)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn normalize_dir_lookup_key(rel_dir: &str) -> String {
@@ -2198,6 +2180,209 @@ mod tests {
                 .any(|m| m.name == "@acme/app"),
             "out-of-tree dist symlink must still attribute @acme/app -> @acme/ui: {:#?}",
             report_out.affected_members
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn impact_attributes_symlinked_dist_in_third_member_nested_children_and_confirmed_base_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/ui/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/artifacts/dist/ui")).unwrap();
+        std::fs::create_dir_all(root.join("packages/app/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/app/ui/src")).unwrap();
+        std::fs::create_dir_all(root.join("out/baseui")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"attr-ws","private":true,"workspaces":["packages/*","packages/app/ui"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/ui/package.json"),
+            r#"{"name":"@acme/ui","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/ui/src/button.ts"),
+            "export const Button = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/artifacts/package.json"),
+            r#"{"name":"@acme/artifacts","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/ui/package.json"),
+            r#"{"name":"@acme/nested-ui","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/ui/src/card.ts"),
+            "export const Card = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/package.json"),
+            r#"{"name":"@acme/app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@ui/*":["../ui/dist/*"],"@nested/*":["./ui/dist/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/src/index.ts"),
+            "import '@ui/button';\nimport '@nested/card';\n",
+        )
+        .unwrap();
+
+        // 1. Symlinked output landing inside third member `@acme/artifacts/dist/ui`
+        std::os::unix::fs::symlink("../artifacts/dist/ui", root.join("packages/ui/dist")).unwrap();
+        // 2. Confirmed `baseUrl` import through symlinked dir `packages/ui/baseout -> ../../out/baseui`
+        std::os::unix::fs::symlink("../../out/baseui", root.join("packages/ui/baseout")).unwrap();
+        std::fs::write(
+            root.join("out/baseui/button.js"),
+            "export const Button = 1;\n",
+        )
+        .unwrap();
+
+        let ws = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+
+        // Unbuilt inside third member still attributes `@acme/app -> @acme/ui`.
+        let report_unbuilt =
+            compute_workspace_impact(&ws, root, "packages/ui/src/button.ts").unwrap();
+        assert!(
+            report_unbuilt
+                .affected_members
+                .iter()
+                .any(|m| m.name == "@acme/app"),
+            "symlinked dist inside third member (unbuilt) must attribute @acme/app: {:#?}",
+            report_unbuilt.affected_members
+        );
+
+        // Built inside third member still attributes `@acme/app -> @acme/ui`.
+        std::fs::write(
+            root.join("packages/artifacts/dist/ui/button.js"),
+            "export const Button = 1;\n",
+        )
+        .unwrap();
+        let report_built =
+            compute_workspace_impact(&ws, root, "packages/ui/src/button.ts").unwrap();
+        assert!(
+            report_built
+                .affected_members
+                .iter()
+                .any(|m| m.name == "@acme/app"),
+            "symlinked dist inside third member (built) must attribute @acme/app: {:#?}",
+            report_built.affected_members
+        );
+
+        // Nested child member `@acme/nested-ui` attributes parent `@acme/app`.
+        let report_nested =
+            compute_workspace_impact(&ws, root, "packages/app/ui/src/card.ts").unwrap();
+        assert!(
+            report_nested
+                .affected_members
+                .iter()
+                .any(|m| m.name == "@acme/app"),
+            "nested child member imported by parent must attribute @acme/app: {:#?}",
+            report_nested.affected_members
+        );
+
+        // Confirmed `baseUrl`-only import (without `@ui/*` paths) through symlinked output dir
+        // must still attribute `@acme/app -> @acme/ui`.
+        std::fs::write(
+            root.join("packages/app/tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"../.."}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/src/index.ts"),
+            "import 'packages/ui/baseout/button';\n",
+        )
+        .unwrap();
+        let report_bu = compute_workspace_impact(&ws, root, "packages/ui/src/button.ts").unwrap();
+        assert!(
+            report_bu
+                .affected_members
+                .iter()
+                .any(|m| m.name == "@acme/app"),
+            "confirmed baseUrl import through symlinked output dir must attribute @acme/app: {:#?}",
+            report_bu.affected_members
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn impact_does_not_misattribute_direct_imports_or_unnormalized_escaping_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/ui/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/shared/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/app/src")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"no-fp-ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/ui/package.json"),
+            r#"{"name":"@acme/ui","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/ui/src/btn.ts"),
+            "export const Btn = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/shared/package.json"),
+            r#"{"name":"@acme/shared","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/shared/tsconfig.base.json"),
+            r#"{"compilerOptions":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/shared/src/util.ts"),
+            "export const U = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/package.json"),
+            r#"{"name":"@acme/app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../shared", root.join("packages/ui/cfg_link")).unwrap();
+        std::fs::write(
+            root.join("packages/app/tsconfig.json"),
+            r#"{"extends":"../ui/cfg_link/tsconfig.base.json","compilerOptions":{"paths":{"@ext/*":["packages/ui/../../../../../outside/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/src/index.ts"),
+            "import { U } from '../../shared/src/util';\nimport '@ext/foo';\nexport const x = U;\n",
+        )
+        .unwrap();
+
+        let ws = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+        let report = compute_workspace_impact(&ws, root, "packages/ui/src/btn.ts").unwrap();
+        assert!(
+            !report
+                .affected_members
+                .iter()
+                .any(|m| m.name == "@acme/app"),
+            "direct import and escaping raw target must not falsely blame @acme/app on @acme/ui: {:#?}",
+            report.affected_members
         );
     }
 }
