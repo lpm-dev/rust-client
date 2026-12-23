@@ -5991,7 +5991,7 @@ fn compute_evicted_occupied_base_dirs(
 
     let mut occupied: HashSet<String> = HashSet::new();
     let mut candidates: Vec<VanishedCandidate<'_>> = Vec::new();
-    let mut seen_cand_norms: HashSet<String> = HashSet::new();
+    let mut seen_cand_rel_dirs: HashSet<&str> = HashSet::new();
     for bm in base_members {
         let bm_norm = normalize_dir_key(&bm.rel_dir, path_ci);
         if head_by_dir_norm.contains(&bm_norm) {
@@ -6009,7 +6009,7 @@ fn compute_evicted_occupied_base_dirs(
             occupied.insert(bm.rel_dir.clone());
             continue;
         }
-        if seen_cand_norms.insert(bm_norm.clone()) {
+        if seen_cand_rel_dirs.insert(bm.rel_dir.as_str()) {
             candidates.push(VanishedCandidate {
                 rel_dir: bm.rel_dir.as_str(),
                 dir_norm: bm_norm,
@@ -6022,15 +6022,17 @@ fn compute_evicted_occupied_base_dirs(
         return Ok(occupied);
     }
 
-    #[derive(Clone, Copy)]
     enum TrackedOwner {
-        Vanished(usize),
+        Vanished(Vec<usize>),
         LiveHead,
     }
 
-    // Longest-prefix ownership map combining vanished candidates and non-root
-    // live head members: a nested live child member overrides its vanished
-    // parent, while a vanished child overrides a live parent.
+    // Ownership map combining vanished candidates and non-root live head
+    // members. Walking ancestors from a tracked path stops at the first
+    // `LiveHead` (so files inside a live nested child member do not blame an
+    // enclosing vanished parent) and credits every enclosing `Vanished`
+    // candidate (so nested vanished base members and case-colliding base
+    // members on `path_ci` platforms are all evaluated).
     let mut owner_map: HashMap<String, TrackedOwner> =
         HashMap::with_capacity(candidates.len() + head_rel_dirs.len());
     for head_dir in head_rel_dirs {
@@ -6039,40 +6041,84 @@ fn compute_evicted_occupied_base_dirs(
         }
     }
     for (idx, cand) in candidates.iter().enumerate() {
-        owner_map.insert(cand.dir_norm.clone(), TrackedOwner::Vanished(idx));
+        match owner_map.get_mut(&cand.dir_norm) {
+            Some(TrackedOwner::Vanished(list)) => list.push(idx),
+            _ => {
+                owner_map.insert(cand.dir_norm.clone(), TrackedOwner::Vanished(vec![idx]));
+            }
+        }
     }
 
-    let find_tracked_owner = |ws_rel: &str| -> Option<TrackedOwner> {
+    let collect_tracked_vanished_owners = |ws_rel: &str, out_indices: &mut Vec<usize>| {
+        out_indices.clear();
         let lowered: std::borrow::Cow<'_, str> = if path_ci {
             std::borrow::Cow::Owned(ws_rel.to_ascii_lowercase())
         } else {
             std::borrow::Cow::Borrowed(ws_rel)
         };
-        if let Some(&owner) = owner_map.get(lowered.as_ref()) {
-            return Some(owner);
+        if let Some(owner) = owner_map.get(lowered.as_ref()) {
+            match owner {
+                TrackedOwner::LiveHead => return,
+                TrackedOwner::Vanished(list) => out_indices.extend_from_slice(list),
+            }
         }
         let mut cursor = lowered.rsplit_once('/').map(|(d, _)| d);
         while let Some(dir) = cursor {
-            if let Some(&owner) = owner_map.get(dir) {
-                return Some(owner);
+            if let Some(owner) = owner_map.get(dir) {
+                match owner {
+                    TrackedOwner::LiveHead => return,
+                    TrackedOwner::Vanished(list) => out_indices.extend_from_slice(list),
+                }
             }
             cursor = dir.rsplit_once('/').map(|(d, _)| d);
         }
-        None
     };
 
+    let non_root_head_git_prefixes: Vec<String> = head_rel_dirs
+        .iter()
+        .filter(|d| *d != "." && !d.is_empty())
+        .map(|d| {
+            if ws_git_prefix.is_empty() {
+                format!("{d}/")
+            } else {
+                format!("{ws_git_prefix}/{d}/")
+            }
+        })
+        .collect();
+
     // 1. Batched git check (at most two git calls total across all vanished dirs).
-    let ws_prefix_spec = (!ws_git_prefix.is_empty()).then(|| format!(":(literal){ws_git_prefix}"));
-    let mut ls_tree_args: Vec<&str> = vec!["ls-tree", "-r", "--name-only", "-z", "HEAD"];
-    let mut ls_files_args: Vec<&str> = vec!["ls-files", "--cached", "-z"];
+    //    Use `ls-tree -r -z` and `ls-files --cached --stage -z` so git entry
+    //    modes (`120000` symlink, `160000` gitlink) are preserved even when
+    //    `core.symlinks=false` materializes symlinks as regular files on disk.
+    //    Omit the case-sensitive `:(literal)` workspace prefix filter on
+    //    `path_ci` platforms so case-variant workspace prefixes still match.
+    let ws_prefix_spec =
+        (!ws_git_prefix.is_empty() && !path_ci).then(|| format!(":(literal){ws_git_prefix}"));
+    let mut ls_tree_args: Vec<&str> = vec!["ls-tree", "-r", "-z", "HEAD"];
+    let mut ls_files_args: Vec<&str> = vec!["ls-files", "--cached", "--stage", "-z"];
     if let Some(ref spec) = ws_prefix_spec {
         ls_tree_args.extend(["--", spec.as_str()]);
         ls_files_args.extend(["--", spec.as_str()]);
     }
 
+    let mut matched_cand_indices: Vec<usize> = Vec::new();
     for git_args in [ls_tree_args, ls_files_args] {
+        if candidates.iter().all(|c| occupied.contains(c.rel_dir)) {
+            break;
+        }
         let out = run_hardened_git_no_replace(git_toplevel, &git_args)?;
         if !out.status.success() {
+            // Allow an unborn `HEAD` (orphan branch with no commit yet) to
+            // fall through to `ls-files --cached --stage` instead of failing.
+            if git_args[0] == "ls-tree"
+                && !run_hardened_git_no_replace(
+                    git_toplevel,
+                    &["rev-parse", "--verify", "-q", "HEAD"],
+                )
+                .is_ok_and(|o| o.status.success())
+            {
+                continue;
+            }
             return Err(LpmError::Workspace(format!(
                 "failed to run `git {}` while verifying evicted workspace directories: {}",
                 git_args[0],
@@ -6080,9 +6126,26 @@ fn compute_evicted_occupied_base_dirs(
             )));
         }
         for rec in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-            let Ok(git_rel) = std::str::from_utf8(rec) else {
+            let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let meta_bytes = &rec[..tab_pos];
+            let path_bytes = &rec[tab_pos + 1..];
+            let mode_bytes = meta_bytes.split(|&b| b == b' ').next().unwrap_or_default();
+            let is_git_symlink_or_gitlink = mode_bytes == b"120000" || mode_bytes == b"160000";
+
+            let Ok(git_rel) = std::str::from_utf8(path_bytes) else {
                 // Fail closed if a non-UTF-8 tracked path sits inside a vanished
-                // candidate directory.
+                // candidate directory (while still respecting nested live head
+                // member ownership).
+                let bytes_has_prefix = |haystack: &[u8], prefix: &[u8]| -> bool {
+                    haystack.len() >= prefix.len()
+                        && if path_ci {
+                            haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+                        } else {
+                            &haystack[..prefix.len()] == prefix
+                        }
+                };
                 for cand in &candidates {
                     if occupied.contains(cand.rel_dir) {
                         continue;
@@ -6093,13 +6156,16 @@ fn compute_evicted_occupied_base_dirs(
                         format!("{ws_git_prefix}/{}/", cand.rel_dir)
                     };
                     let pbytes = prefix.as_bytes();
-                    let matches = rec.len() >= pbytes.len()
-                        && if path_ci {
-                            rec[..pbytes.len()].eq_ignore_ascii_case(pbytes)
-                        } else {
-                            &rec[..pbytes.len()] == pbytes
-                        };
-                    if matches {
+                    if !bytes_has_prefix(path_bytes, pbytes) {
+                        continue;
+                    }
+                    let inside_nested_live = non_root_head_git_prefixes.iter().any(|hp| {
+                        let hbytes = hp.as_bytes();
+                        hbytes.len() > pbytes.len()
+                            && bytes_has_prefix(hbytes, pbytes)
+                            && bytes_has_prefix(path_bytes, hbytes)
+                    });
+                    if !inside_nested_live {
                         occupied.insert(cand.rel_dir.to_owned());
                     }
                 }
@@ -6124,11 +6190,12 @@ fn compute_evicted_occupied_base_dirs(
             } else {
                 continue;
             };
-            let Some(TrackedOwner::Vanished(cand_idx)) = find_tracked_owner(ws_rel) else {
-                continue;
-            };
-            let cand = &candidates[cand_idx];
-            if occupied.contains(cand.rel_dir) {
+            collect_tracked_vanished_owners(ws_rel, &mut matched_cand_indices);
+            if matched_cand_indices.is_empty()
+                || matched_cand_indices
+                    .iter()
+                    .all(|&idx| occupied.contains(candidates[idx].rel_dir))
+            {
                 continue;
             }
             // Only count tracked entries that still exist in the working tree so
@@ -6138,17 +6205,20 @@ fn compute_evicted_occupied_base_dirs(
             let Ok(meta) = canonical_root.join(ws_rel).symlink_metadata() else {
                 continue;
             };
-            if !cand.same_name_exists_elsewhere {
-                occupied.insert(cand.rel_dir.to_owned());
-                continue;
-            }
             let file_name = ws_rel.rsplit('/').next().unwrap_or(ws_rel);
-            if meta.file_type().is_symlink()
+            let is_code_or_link = is_git_symlink_or_gitlink
+                || meta.file_type().is_symlink()
                 || meta.is_dir()
                 || file_name.eq_ignore_ascii_case("package.json")
-                || is_js_ts_file_name(file_name)
-            {
-                occupied.insert(cand.rel_dir.to_owned());
+                || is_js_ts_file_name(file_name);
+            for &cand_idx in &matched_cand_indices {
+                let cand = &candidates[cand_idx];
+                if occupied.contains(cand.rel_dir) {
+                    continue;
+                }
+                if !cand.same_name_exists_elsewhere || is_code_or_link {
+                    occupied.insert(cand.rel_dir.to_owned());
+                }
             }
         }
     }
@@ -6162,15 +6232,6 @@ fn compute_evicted_occupied_base_dirs(
         if occupied.contains(cand.rel_dir) {
             continue;
         }
-        let nested_head_norms: Vec<String> = head_rel_dirs
-            .iter()
-            .map(|d| normalize_dir_key(d, path_ci))
-            .filter(|d| {
-                d.strip_prefix(cand.dir_norm.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-            })
-            .collect();
-        let is_head_member = |norm_rel: &str| nested_head_norms.iter().any(|h| h == norm_rel);
         let mut stack: Vec<(PathBuf, String)> =
             vec![(canonical_root.join(cand.rel_dir), cand.rel_dir.to_owned())];
         let mut entries_seen = 0usize;
@@ -6194,7 +6255,7 @@ fn compute_evicted_occupied_base_dirs(
                 let name_str = name.to_string_lossy();
                 let child_rel = format!("{cur_rel}/{name_str}");
                 let child_norm = normalize_dir_key(&child_rel, path_ci);
-                if is_head_member(&child_norm) {
+                if head_by_dir_norm.contains(&child_norm) {
                     continue;
                 }
                 if matches!(name_str.as_ref(), "node_modules" | ".lpm") {
@@ -6322,8 +6383,8 @@ fn is_module_import_or_reexport_line(trimmed: &str) -> bool {
     }
     fn after_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
         let rest = s.strip_prefix(kw)?;
-        let first = rest.as_bytes().first().copied()?;
-        if first.is_ascii_alphanumeric() || first == b'_' || first == b'$' {
+        let first = rest.chars().next()?;
+        if first.is_alphanumeric() || first == '_' || first == '$' {
             return None;
         }
         Some(rest.trim_start())
@@ -6331,13 +6392,11 @@ fn is_module_import_or_reexport_line(trimmed: &str) -> bool {
     if let Some(rest) = after_kw(trimmed, "import") {
         // Match ES module import statements only (`import 'x'`, `import "x"`,
         // `import { ... }`, `import * as ...`, `import defaultName ...`,
-        // `import type ...`), rejecting `import(...)`, `import.meta`,
-        // `import: string;`, `import?: boolean;`, and `import<T>(...)`.
-        return rest.as_bytes().first().is_some_and(|&b| {
-            matches!(b, b'\'' | b'"' | b'{' | b'*')
-                || b.is_ascii_alphabetic()
-                || b == b'_'
-                || b == b'$'
+        // `import type ...`, including Unicode default identifiers), rejecting
+        // `import(...)`, `import.meta`, `import: string;`, `import?: boolean;`,
+        // and `import<T>(...)`.
+        return rest.chars().next().is_some_and(|ch| {
+            matches!(ch, '\'' | '"' | '{' | '*') || ch.is_alphabetic() || ch == '_' || ch == '$'
         });
     }
     let has_from_quote = |s: &str| -> bool {
@@ -6484,57 +6543,147 @@ fn is_js_structural_keyword(tok: &str) -> bool {
     )
 }
 
-fn extract_non_keyword_identifiers(lines: &HashSet<String>) -> HashSet<String> {
-    let mut ids = HashSet::new();
+fn extract_non_keyword_identifier_counts<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> HashMap<String, usize> {
+    enum LexMode {
+        Code(usize),
+        Quote(char),
+        Template,
+    }
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
     for line in lines {
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        let mut quote: Option<u8> = None;
+        let mut stack: Vec<LexMode> = vec![LexMode::Code(0)];
+        let mut chars = line.char_indices().peekable();
         let mut escaped = false;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == q {
-                    quote = None;
+        while let Some((idx, ch)) = chars.next() {
+            match stack.last_mut() {
+                Some(LexMode::Quote(q)) => {
+                    let quote = *q;
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == quote {
+                        stack.pop();
+                    }
                 }
-                i += 1;
-                continue;
-            }
-            if matches!(b, b'\'' | b'"' | b'`') {
-                quote = Some(b);
-                i += 1;
-                continue;
-            }
-            if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
-                let start = i;
-                i += 1;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-                {
-                    i += 1;
+                Some(LexMode::Template) => {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '`' {
+                        stack.pop();
+                    } else if ch == '$' && chars.peek().is_some_and(|&(_, next)| next == '{') {
+                        chars.next();
+                        stack.push(LexMode::Code(0));
+                    }
                 }
-                let tok = &line[start..i];
-                if !is_js_structural_keyword(tok) {
-                    ids.insert(tok.to_owned());
+                Some(LexMode::Code(brace_depth)) => {
+                    if matches!(ch, '\'' | '"') {
+                        stack.push(LexMode::Quote(ch));
+                    } else if ch == '`' {
+                        stack.push(LexMode::Template);
+                    } else if ch == '{' {
+                        *brace_depth += 1;
+                    } else if ch == '}' {
+                        if *brace_depth > 0 {
+                            *brace_depth -= 1;
+                        } else if stack.len() > 1 {
+                            stack.pop();
+                        }
+                    } else if ch.is_alphabetic() || ch == '_' || ch == '$' {
+                        let start = idx;
+                        let mut end = idx + ch.len_utf8();
+                        while let Some(&(n_idx, n_ch)) = chars.peek() {
+                            if n_ch.is_alphanumeric() || n_ch == '_' || n_ch == '$' {
+                                end = n_idx + n_ch.len_utf8();
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        let tok = &line[start..end];
+                        if !is_js_structural_keyword(tok) {
+                            *counts.entry(tok.to_owned()).or_default() += 1;
+                        }
+                    }
                 }
-            } else {
-                i += 1;
+                None => break,
             }
         }
     }
-    ids
+    counts
+}
+
+fn extract_function_body_slices(lines: &HashSet<String>) -> Vec<&str> {
+    let mut bodies = Vec::new();
+    for line in lines {
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut paren_depth = 0usize;
+        let mut saw_closed_params = false;
+        let mut chars = line.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if matches!(ch, '\'' | '"' | '`') {
+                quote = Some(ch);
+                continue;
+            }
+            if ch == '=' && chars.peek().is_some_and(|&(_, next)| next == '>') {
+                chars.next();
+                bodies.push(&line[idx + 2..]);
+                break;
+            }
+            if ch == '(' {
+                paren_depth += 1;
+            } else if ch == ')' && paren_depth > 0 {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    saw_closed_params = true;
+                }
+            } else if ch == '{' && saw_closed_params {
+                bodies.push(&line[idx + 1..]);
+                break;
+            }
+        }
+    }
+    bodies
+}
+
+fn multiset_retains_two_thirds(
+    kept: &HashMap<String, usize>,
+    base: &HashMap<String, usize>,
+) -> bool {
+    let total: usize = base.values().sum();
+    if total == 0 {
+        return false;
+    }
+    let retained: usize = base
+        .iter()
+        .map(|(k, &b_cnt)| kept.get(k).copied().unwrap_or(0).min(b_cnt))
+        .sum();
+    retained.saturating_mul(3) >= total.saturating_mul(2)
 }
 
 /// Returns `true` when at least two-thirds of the base file's significant
 /// implementation code lines remain intact (or, for tiny import-heavy wiring
 /// files with `<= 3` non-import lines, `<= 300` code bytes, and `>= 4` total
-/// lines, when at least two-thirds of all non-comment lines AND two-thirds of
-/// non-keyword code identifiers remain intact; or, for pure barrel files with
-/// zero implementation lines, when at least one base line survives).
+/// lines, when at least two-thirds of all non-comment lines, two-thirds of
+/// non-keyword identifier occurrences, and two-thirds of any function-body
+/// identifier occurrences remain intact; or, for pure barrel files with zero
+/// implementation lines, when at least one base line survives).
 fn lines_retain_two_thirds_of(
     kept_code: &HashSet<String>,
     kept_all: &HashSet<String>,
@@ -6557,13 +6706,26 @@ fn lines_retain_two_thirds_of(
             if shared_all.saturating_mul(3) < base_all.len().saturating_mul(2) {
                 return false;
             }
-            let base_ids = extract_non_keyword_identifiers(base_code);
-            let kept_ids = extract_non_keyword_identifiers(kept_code);
-            if base_ids.is_empty() {
+            let base_ids =
+                extract_non_keyword_identifier_counts(base_code.iter().map(String::as_str));
+            let kept_ids =
+                extract_non_keyword_identifier_counts(kept_code.iter().map(String::as_str));
+            if !multiset_retains_two_thirds(&kept_ids, &base_ids) {
                 return false;
             }
-            let retained_ids = base_ids.iter().filter(|id| kept_ids.contains(*id)).count();
-            return retained_ids.saturating_mul(3) >= base_ids.len().saturating_mul(2);
+            let base_bodies = extract_function_body_slices(base_code);
+            if !base_bodies.is_empty() {
+                let base_body_ids = extract_non_keyword_identifier_counts(base_bodies);
+                if !base_body_ids.is_empty() {
+                    let kept_body_ids = extract_non_keyword_identifier_counts(
+                        extract_function_body_slices(kept_code),
+                    );
+                    if !multiset_retains_two_thirds(&kept_body_ids, &base_body_ids) {
+                        return false;
+                    }
+                }
+            }
+            return true;
         }
         return false;
     }
@@ -6741,6 +6903,7 @@ fn detect_moved_and_renamed_members(
     const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
     const MAX_CRLF_READ_BYTES: u64 = MAX_FILE_BYTES + MAX_FILE_BYTES / 4;
     const MAX_TOTAL_BYTES_PER_MEMBER: u64 = 64 * 1024 * 1024;
+    const MAX_CRLF_PROBE_BYTES_PER_MEMBER: u64 = 256 * 1024 * 1024;
     let use_sha256 = base_commit.len() == 64;
 
     let walk_and_hash_member_dir = |member_dir: &str| -> Vec<(String, String)> {
@@ -6751,6 +6914,7 @@ fn detect_moved_and_renamed_members(
         let mut stack: Vec<(PathBuf, String)> = vec![(safe_dir, member_dir.to_owned())];
         let mut files_hashed = 0usize;
         let mut bytes_hashed = 0u64;
+        let mut crlf_probe_bytes = 0u64;
         'walk: while let Some((dir, cur_ws_rel)) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -6790,15 +6954,22 @@ fn detect_moved_and_renamed_members(
                 {
                     continue;
                 }
+                let is_crlf_headroom_probe = meta.len() > MAX_FILE_BYTES;
+                if is_crlf_headroom_probe && crlf_probe_bytes >= MAX_CRLF_PROBE_BYTES_PER_MEMBER {
+                    continue;
+                }
                 let Ok(bytes) = std::fs::read(&path) else {
                     continue;
                 };
-                files_hashed += 1;
-                bytes_hashed = bytes_hashed.saturating_add(bytes.len() as u64);
+                if is_crlf_headroom_probe {
+                    crlf_probe_bytes = crlf_probe_bytes.saturating_add(bytes.len() as u64);
+                }
                 let file_ws_rel = join_workspace_rel(&cur_ws_rel, &name_str);
+                let mut produced = false;
                 if bytes.len() as u64 <= MAX_FILE_BYTES {
                     let oid = hash_git_blob_bytes(&bytes, use_sha256);
                     hashed.push((oid, file_ws_rel.clone()));
+                    produced = true;
                 }
                 // Also record LF-normalized OID for CRLF checkouts (`i/lf w/crlf`),
                 // including files whose CRLF expansion nudges disk length past `MAX_FILE_BYTES`.
@@ -6807,6 +6978,11 @@ fn detect_moved_and_renamed_members(
                 {
                     let lf_oid = hash_git_blob_bytes(&lf_bytes, use_sha256);
                     hashed.push((lf_oid, file_ws_rel));
+                    produced = true;
+                }
+                if produced {
+                    files_hashed += 1;
+                    bytes_hashed = bytes_hashed.saturating_add(bytes.len() as u64);
                 }
             }
         }
@@ -7015,17 +7191,6 @@ fn detect_moved_and_renamed_members(
                     Ok(meta) if meta.len() > MAX_CRLF_READ_BYTES => {
                         OrigDiskState::Oversized(meta.len())
                     }
-                    Ok(meta) if meta.len() > MAX_FILE_BYTES => match std::fs::read(&safe_file) {
-                        Ok(bytes) => match normalize_crlf_to_lf(&bytes) {
-                            Some(lf_bytes) if lf_bytes.len() as u64 <= MAX_FILE_BYTES => {
-                                let raw = hash_git_blob_bytes(&bytes, use_sha256);
-                                let lf = Some(hash_git_blob_bytes(&lf_bytes, use_sha256));
-                                OrigDiskState::Hashed { raw, lf }
-                            }
-                            _ => OrigDiskState::Oversized(meta.len()),
-                        },
-                        Err(_) => OrigDiskState::Missing,
-                    },
                     Ok(_) => match std::fs::read(&safe_file) {
                         Ok(bytes) => {
                             let raw = hash_git_blob_bytes(&bytes, use_sha256);
@@ -13727,14 +13892,23 @@ deny = ["denied/*"]
         assert!(is_module_import_or_reexport_line(
             "import type { Foo } from './bar';"
         ));
+        assert!(is_module_import_or_reexport_line(
+            "import \u{0394} from 'delta';"
+        ));
+        assert!(!is_module_import_or_reexport_line("import\u{0394}();"));
 
-        // 2. Small-wiring fallback rejects hollowing a 1-line implementation to `null`
-        //    or deleting all code lines while keeping a legitimate wiring edit.
+        // 2. Small-wiring fallback rejects hollowing a 1-line implementation
+        //    even when parameters/signature stay intact, rejects template-literal
+        //    hollowing, and rejects deleting all code lines while keeping a
+        //    legitimate wiring edit.
         let (base_fn_code, base_fn_all) = extract_code_line_sets(
             b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const add = (a: number, b: number) => a + b;\n",
         );
         let (stub_null_code, stub_null_all) = extract_code_line_sets(
             b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const add = null;\n",
+        );
+        let (stub_sig_code, stub_sig_all) = extract_code_line_sets(
+            b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const add = (a: number, b: number) => null;\n",
         );
         let (dead_imports_code, dead_imports_all) = extract_code_line_sets(
             b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\n",
@@ -13749,6 +13923,10 @@ deny = ["denied/*"]
             "hollowing `add = (a, b) => a + b` to `add = null` must not pass small-wiring fallback"
         );
         assert!(
+            !lines_retain_two_thirds_of(&stub_sig_code, &stub_sig_all, &base_fn_code, &base_fn_all),
+            "hollowing `add = (a, b) => a + b` to `add = (a, b) => null` must not pass small-wiring fallback"
+        );
+        assert!(
             !lines_retain_two_thirds_of(
                 &dead_imports_code,
                 &dead_imports_all,
@@ -13756,6 +13934,21 @@ deny = ["denied/*"]
                 &base_fn_all
             ),
             "deleting all code while keeping dead imports must not pass small-wiring fallback"
+        );
+        let (base_tpl_code, base_tpl_all) = extract_code_line_sets(
+            b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fmt = `${a}:${b}:${c}`;\n",
+        );
+        let (stub_tpl_code, stub_tpl_all) = extract_code_line_sets(
+            b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fmt = \"\";\n",
+        );
+        assert!(
+            !lines_retain_two_thirds_of(
+                &stub_tpl_code,
+                &stub_tpl_all,
+                &base_tpl_code,
+                &base_tpl_all
+            ),
+            "hollowing template-literal interpolation `${{a}}:${{b}}:${{c}}` to empty string must not pass"
         );
 
         let (base_wire_code, base_wire_all) = extract_code_line_sets(
@@ -13848,7 +14041,7 @@ deny = ["packages/parent/child"]
 
     #[cfg(unix)]
     #[test]
-    fn check_batched_eviction_catches_committed_symlinks_and_case_renames_while_ignoring_nested_deleted_artifacts()
+    fn check_batched_eviction_catches_symlinks_nested_vanished_parents_and_padded_stubs_while_ignoring_deleted_artifacts()
      {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -14011,6 +14204,156 @@ deny = ["apps/*", "denied/*"]
                 .any(|t| t.base_value.contains("denied/huge")
                     && t.head_value.contains("libs/huge-dst")),
             "replacing a 4 MiB base blob with a 2.1 MiB padded stub (<2/3) must be caught: {report:#?}"
+        );
+
+        // 4. Nested vanished base members: when both parent `packages/outer` and
+        //    child `packages/outer/plugin` vanish while `packages/outer/plugin/dist/evil.js`
+        //    remains committed, the outer governed member must STILL be caught, and
+        //    tracked `120000` symlinks must be caught even under `core.symlinks=false`.
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path();
+        let git2 = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root2)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git2 {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git2(&["init", "-b", "main"]);
+        git2(&["config", "user.email", "test@example.com"]);
+        git2(&["config", "user.name", "Test"]);
+        git2(&["config", "core.symlinks", "false"]);
+
+        std::fs::create_dir_all(root2.join("packages/outer/src")).unwrap();
+        std::fs::create_dir_all(root2.join("packages/outer/plugin/dist")).unwrap();
+        std::fs::create_dir_all(root2.join("packages/nosym/src")).unwrap();
+        std::fs::create_dir_all(root2.join("apps/secret/src")).unwrap();
+        std::fs::write(
+            root2.join("package.json"),
+            r#"{"name":"nested-evict-ws","private":true,"workspaces":["packages/outer","packages/outer/plugin","packages/nosym","apps/*","libs/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root2.join("lpm.toml"),
+            r#"
+[[workspace.boundaries]]
+from = "packages/outer"
+deny = ["apps/*"]
+
+[[workspace.boundaries]]
+from = "packages/nosym"
+deny = ["apps/*"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root2.join("apps/secret/package.json"),
+            r#"{"name":"@acme/secret","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root2.join("apps/secret/src/index.ts"),
+            "export const S = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root2.join("packages/outer/package.json"),
+            r#"{"name":"@acme/outer","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root2.join("packages/outer/src/index.ts"),
+            "export const O = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root2.join("packages/outer/plugin/package.json"),
+            r#"{"name":"@acme/plugin","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root2.join("packages/outer/plugin/dist/evil.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root2.join("packages/nosym/package.json"),
+            r#"{"name":"@acme/nosym","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root2.join("packages/nosym/src/index.ts"),
+            "export const N = 1;\n",
+        )
+        .unwrap();
+        git2(&["add", "."]);
+        git2(&["commit", "-m", "base"]);
+        let base2 = git2(&["rev-parse", "HEAD"]);
+
+        // Drop both `packages/outer` and `packages/outer/plugin` while keeping
+        // `packages/outer/plugin/dist/evil.js` committed.
+        std::fs::remove_dir_all(root2.join("packages/outer/src")).unwrap();
+        std::fs::remove_file(root2.join("packages/outer/package.json")).unwrap();
+        std::fs::remove_file(root2.join("packages/outer/plugin/package.json")).unwrap();
+
+        // Move `@acme/nosym` to `libs/nosym-decoy` and materialize a git `120000`
+        // symlink as a regular file under `packages/nosym/node_modules/escape`.
+        std::fs::create_dir_all(root2.join("libs/nosym-decoy/src")).unwrap();
+        std::fs::write(
+            root2.join("libs/nosym-decoy/package.json"),
+            r#"{"name":"@acme/nosym","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root2.join("libs/nosym-decoy/src/index.ts"),
+            "export const decoy = 1;\n",
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root2.join("packages/nosym/src")).unwrap();
+        std::fs::remove_file(root2.join("packages/nosym/package.json")).unwrap();
+        std::fs::create_dir_all(root2.join("packages/nosym/node_modules")).unwrap();
+        std::fs::write(
+            root2.join("packages/nosym/node_modules/escape"),
+            "../../../apps/secret",
+        )
+        .unwrap();
+        let sym_blob = git2(&["hash-object", "-w", "packages/nosym/node_modules/escape"]);
+        git2(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{sym_blob},packages/nosym/node_modules/escape"),
+        ]);
+        git2(&["add", "-u"]);
+        git2(&["add", "libs/nosym-decoy"]);
+        git2(&["commit", "-m", "head"]);
+
+        let ws2 = lpm_workspace::discover_workspace(root2)
+            .unwrap()
+            .expect("workspace2");
+        let report2 = evaluate_workspace_check(&ws2, Some(&base2)).unwrap();
+        assert!(
+            report2
+                .policy_tampering
+                .iter()
+                .any(|t| t.base_value.contains("packages/outer")
+                    && t.head_value == "<not_in_workspaces>"),
+            "vanished nested child must not hide committed dist/ from its vanished governed parent: {report2:#?}"
+        );
+        assert!(
+            report2
+                .policy_tampering
+                .iter()
+                .any(|t| t.base_value.contains("packages/nosym")
+                    && t.head_value == "<not_in_workspaces>"),
+            "git mode 120000 symlink materialized as regular file under core.symlinks=false must be caught: {report2:#?}"
         );
     }
 }
