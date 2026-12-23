@@ -24,18 +24,23 @@ use cap_std::fs::{Dir, OpenOptions};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, CallExpression, ExportNamedDeclaration, Expression, FormalParameters,
-    IdentifierReference, ImportDeclaration, ImportExpression, JSXMemberExpression, Statement,
-    StaticMemberExpression, TSAsExpression, TSImportEqualsDeclaration, TSImportType,
-    TSInterfaceDeclaration, TSModuleReference, TSSatisfiesExpression, TSType,
-    TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeAssertion, TSTypeName,
-    TSTypeParameterDeclaration, TSTypeParameterInstantiation,
+    Argument, ArrowFunctionBody, BindingIdentifier, CallExpression, Class, ExportAllDeclaration,
+    ExportFromDeclaration, ExportNamedDeclaration, Expression, FormalParameters, Function,
+    FunctionBody, IdentifierReference, ImportDeclaration, ImportExpression, JSXMemberExpression,
+    ObjectProperty, PropertyDefinition, Statement, StaticMemberExpression, TSAsExpression,
+    TSClassImplements, TSEnumDeclaration, TSEnumMember, TSImportEqualsDeclaration, TSImportType,
+    TSInterfaceDeclaration, TSModuleReference, TSNamespaceDeclaration, TSPropertySignature,
+    TSSatisfiesExpression, TSType, TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeAssertion,
+    TSTypeName, TSTypeParameterDeclaration, TSTypeParameterInstantiation, VariableDeclaration,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
-    walk_call_expression, walk_expression, walk_import_expression, walk_jsx_member_expression,
-    walk_statement, walk_ts_import_equals_declaration, walk_ts_import_type, walk_ts_type,
-    walk_ts_type_name,
+    walk_arrow_function_body, walk_call_expression, walk_class, walk_expression, walk_function,
+    walk_function_body, walk_import_expression, walk_jsx_member_expression, walk_object_property,
+    walk_property_definition, walk_statement, walk_ts_enum_declaration, walk_ts_enum_member,
+    walk_ts_import_equals_declaration, walk_ts_import_type, walk_ts_interface_declaration,
+    walk_ts_namespace_declaration, walk_ts_property_signature, walk_ts_type,
+    walk_ts_type_alias_declaration, walk_ts_type_name, walk_variable_declaration,
 };
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
@@ -2732,36 +2737,208 @@ fn scan_member_edges_with_cache(
     }
 }
 
-/// Extract a multiset of runtime value identifier references (and static member
-/// property names) from a JS/TS source buffer using OXC, ignoring comments,
-/// imports/re-export specifiers, TypeScript type annotations, and function
-/// signatures/parameters (including default parameter expressions).
+/// AST-extracted identifier profile for small JS/TS wiring files.
+#[derive(Debug, Default)]
+pub struct SmallWiringAstProfile {
+    /// Multiset of runtime value identifier references (plus static member
+    /// property names and local value `export { a, b }` specifiers), excluding
+    /// comments, imports, `from` re-exports, TypeScript type annotations/clauses,
+    /// ambient `declare` declarations, and function formal parameters.
+    pub runtime_ids: HashMap<String, usize>,
+    /// Subset of `runtime_ids` occurring strictly inside function, arrow, or
+    /// method bodies so untouched top-level wiring cannot mask a hollowed body.
+    pub function_body_ids: HashMap<String, usize>,
+    /// Fallback declared/structural symbols (binding names, static object/class
+    /// property keys, enum members, and interface/type-alias references) used
+    /// only when `runtime_ids` is empty (type-only barrels, enums, literal
+    /// constants).
+    pub structural_ids: HashMap<String, usize>,
+}
+
+/// Extract a [`SmallWiringAstProfile`] from a JS/TS source buffer using OXC,
+/// running both parsing and AST traversal inside `with_oxc_stack_floor` and
+/// guarding every visited node against stack exhaustion.
 ///
 /// Returns `None` if parsing fails or hits stack/speculation limits.
-pub fn extract_runtime_identifier_counts(
+pub fn extract_small_wiring_ast_profile(
     source: &str,
     path_hint: &str,
-) -> Option<HashMap<String, usize>> {
-    struct RuntimeIdentifierCollector {
-        counts: HashMap<String, usize>,
+) -> Option<SmallWiringAstProfile> {
+    struct SmallWiringAstCollector {
+        profile: SmallWiringAstProfile,
+        fn_body_depth: usize,
+        in_type_decl: usize,
         stack_floor: usize,
+        stopped: bool,
     }
 
-    impl<'a> Visit<'a> for RuntimeIdentifierCollector {
+    impl SmallWiringAstCollector {
+        #[inline]
+        fn reached_floor(&mut self) -> bool {
+            if self.stopped {
+                return true;
+            }
+            if self.stack_floor != 0 && stack_address() < self.stack_floor {
+                self.stopped = true;
+            }
+            self.stopped
+        }
+
+        #[inline]
+        fn record_runtime(&mut self, name: &str) {
+            if !matches!(name, "undefined" | "NaN" | "Infinity" | "Error") {
+                *self.profile.runtime_ids.entry(name.to_owned()).or_default() += 1;
+                if self.fn_body_depth > 0 {
+                    *self
+                        .profile
+                        .function_body_ids
+                        .entry(name.to_owned())
+                        .or_default() += 1;
+                }
+            }
+        }
+
+        #[inline]
+        fn record_structural(&mut self, name: &str) {
+            if !name.is_empty() {
+                *self
+                    .profile
+                    .structural_ids
+                    .entry(name.to_owned())
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    impl<'a> Visit<'a> for SmallWiringAstCollector {
+        fn enter_node(&mut self, _kind: AstKind<'a>) {
+            if self.stack_floor != 0
+                && stack_address() < self.stack_floor.saturating_sub(OXC_UNWIND_BELOW_FLOOR)
+            {
+                std::panic::resume_unwind(Box::new(VisitorStackExhausted));
+            }
+        }
+
         fn visit_import_declaration(&mut self, _it: &ImportDeclaration<'a>) {}
-        fn visit_export_all_declaration(&mut self, _it: &oxc_ast::ast::ExportAllDeclaration<'a>) {}
-        fn visit_export_named_declaration(&mut self, _it: &ExportNamedDeclaration<'a>) {}
+        fn visit_export_all_declaration(&mut self, _it: &ExportAllDeclaration<'a>) {}
+        fn visit_export_from_declaration(&mut self, _it: &ExportFromDeclaration<'a>) {}
+        fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
+            if self.in_type_decl == 0 && it.export_kind.is_value() {
+                for spec in &it.specifiers {
+                    if spec.export_kind.is_value() {
+                        self.record_runtime(spec.local.name().as_str());
+                    }
+                }
+            }
+        }
         fn visit_formal_parameters(&mut self, _it: &FormalParameters<'a>) {}
-        fn visit_ts_type_annotation(&mut self, _it: &TSTypeAnnotation<'a>) {}
+        fn visit_ts_class_implements(&mut self, _it: &TSClassImplements<'a>) {}
+        fn visit_ts_import_equals_declaration(&mut self, _it: &TSImportEqualsDeclaration<'a>) {}
+        fn visit_ts_type_annotation(&mut self, it: &TSTypeAnnotation<'a>) {
+            if self.in_type_decl > 0 {
+                self.visit_ts_type(&it.type_annotation);
+            }
+        }
         fn visit_ts_type_parameter_declaration(&mut self, _it: &TSTypeParameterDeclaration<'a>) {}
         fn visit_ts_type_parameter_instantiation(
             &mut self,
             _it: &TSTypeParameterInstantiation<'a>,
         ) {
         }
-        fn visit_ts_interface_declaration(&mut self, _it: &TSInterfaceDeclaration<'a>) {}
-        fn visit_ts_type_alias_declaration(&mut self, _it: &TSTypeAliasDeclaration<'a>) {}
-        fn visit_ts_import_equals_declaration(&mut self, _it: &TSImportEqualsDeclaration<'a>) {}
+        fn visit_ts_type(&mut self, it: &TSType<'a>) {
+            if self.in_type_decl == 0 || self.reached_floor() {
+                return;
+            }
+            walk_ts_type(self, it);
+        }
+        fn visit_ts_type_name(&mut self, it: &TSTypeName<'a>) {
+            if self.in_type_decl == 0 || self.reached_floor() {
+                return;
+            }
+            walk_ts_type_name(self, it);
+        }
+        fn visit_ts_interface_declaration(&mut self, it: &TSInterfaceDeclaration<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            self.in_type_decl += 1;
+            walk_ts_interface_declaration(self, it);
+            self.in_type_decl -= 1;
+        }
+        fn visit_ts_type_alias_declaration(&mut self, it: &TSTypeAliasDeclaration<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            self.in_type_decl += 1;
+            walk_ts_type_alias_declaration(self, it);
+            self.in_type_decl -= 1;
+        }
+        fn visit_ts_property_signature(&mut self, it: &TSPropertySignature<'a>) {
+            if self.in_type_decl == 0 || self.reached_floor() {
+                return;
+            }
+            if let Some(spn) = it.key.static_name()
+                && let Some(name) = spn.as_str()
+            {
+                self.record_structural(name);
+            }
+            walk_ts_property_signature(self, it);
+        }
+        fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+            if it.declare || self.reached_floor() {
+                return;
+            }
+            walk_variable_declaration(self, it);
+        }
+        fn visit_function(&mut self, it: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+            if it.declare || self.reached_floor() {
+                return;
+            }
+            walk_function(self, it, flags);
+        }
+        fn visit_class(&mut self, it: &Class<'a>) {
+            if it.declare || self.reached_floor() {
+                return;
+            }
+            walk_class(self, it);
+        }
+        fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+            if it.declare || self.reached_floor() {
+                return;
+            }
+            walk_ts_enum_declaration(self, it);
+        }
+        fn visit_ts_enum_member(&mut self, it: &TSEnumMember<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if let Some(name) = it.id.static_name().as_str() {
+                self.record_structural(name);
+            }
+            walk_ts_enum_member(self, it);
+        }
+        fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
+            if it.declare || self.reached_floor() {
+                return;
+            }
+            walk_ts_namespace_declaration(self, it);
+        }
+        fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            self.fn_body_depth += 1;
+            walk_function_body(self, it);
+            self.fn_body_depth -= 1;
+        }
+        fn visit_arrow_function_body(&mut self, it: &ArrowFunctionBody<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            self.fn_body_depth += 1;
+            walk_arrow_function_body(self, it);
+            self.fn_body_depth -= 1;
+        }
         fn visit_ts_as_expression(&mut self, it: &TSAsExpression<'a>) {
             self.visit_expression(&it.expression);
         }
@@ -2772,29 +2949,65 @@ pub fn extract_runtime_identifier_counts(
             self.visit_expression(&it.expression);
         }
         fn visit_statement(&mut self, it: &Statement<'a>) {
-            if stack_address() < self.stack_floor {
-                std::panic::panic_any(VisitorStackExhausted);
+            if self.reached_floor() {
+                return;
             }
             walk_statement(self, it);
         }
         fn visit_expression(&mut self, it: &Expression<'a>) {
-            if stack_address() < self.stack_floor {
-                std::panic::panic_any(VisitorStackExhausted);
+            if self.reached_floor() {
+                return;
             }
             walk_expression(self, it);
         }
+        fn visit_jsx_member_expression(&mut self, it: &JSXMemberExpression<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            walk_jsx_member_expression(self, it);
+        }
+        fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
+            self.record_structural(it.name.as_str());
+        }
+        fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if let Some(spn) = it.key.static_name()
+                && let Some(name) = spn.as_str()
+            {
+                self.record_structural(name);
+            }
+            walk_object_property(self, it);
+        }
+        fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+            if it.declare || self.reached_floor() {
+                return;
+            }
+            if let Some(spn) = it.key.static_name()
+                && let Some(name) = spn.as_str()
+            {
+                self.record_structural(name);
+            }
+            walk_property_definition(self, it);
+        }
         fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-            let name = it.name.as_str();
-            if !matches!(name, "undefined" | "NaN" | "Infinity" | "Error") {
-                *self.counts.entry(name.to_owned()).or_default() += 1;
+            if self.in_type_decl > 0 {
+                self.record_structural(it.name.as_str());
+            } else {
+                self.record_runtime(it.name.as_str());
             }
         }
         fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+            if self.reached_floor() {
+                return;
+            }
             self.visit_expression(&it.object);
-            *self
-                .counts
-                .entry(it.property.name.as_str().to_owned())
-                .or_default() += 1;
+            if self.in_type_decl > 0 {
+                self.record_structural(it.property.name.as_str());
+            } else {
+                self.record_runtime(it.property.name.as_str());
+            }
         }
     }
 
@@ -2802,38 +3015,44 @@ pub fn extract_runtime_identifier_counts(
     if source_type.is_javascript() && !source_type.is_jsx() {
         source_type = source_type.with_jsx(true);
     }
-    let stack_floor = with_oxc_stack_floor(|floor| floor)?;
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, source_type)
-        .with_options(ParseOptions {
+    with_oxc_stack_floor(|stack_floor_opt| {
+        let stack_floor = stack_floor_opt?;
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, source, source_type)
+            .with_options(ParseOptions {
+                stack_floor,
+                speculation_budget: parse_speculation_budget(source),
+                ..ParseOptions::default()
+            })
+            .parse();
+        if parsed.speculation_budget_exhausted
+            || parsed.stack_exhausted
+            || parsed.diagnostics.errors().next().is_some()
+        {
+            return None;
+        }
+        let mut collector = SmallWiringAstCollector {
+            profile: SmallWiringAstProfile::default(),
+            fn_body_depth: 0,
+            in_type_decl: 0,
             stack_floor,
-            speculation_budget: parse_speculation_budget(source),
-            ..ParseOptions::default()
-        })
-        .parse();
-    if parsed.speculation_budget_exhausted
-        || parsed.stack_exhausted
-        || parsed.diagnostics.errors().next().is_some()
-    {
-        return None;
-    }
-    let mut collector = RuntimeIdentifierCollector {
-        counts: HashMap::new(),
-        stack_floor,
-    };
-    let walk_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        collector.visit_program(&parsed.program);
-    }));
-    match walk_res {
-        Ok(()) => Some(collector.counts),
-        Err(payload) => {
-            if payload.is::<VisitorStackExhausted>() {
-                None
-            } else {
-                std::panic::resume_unwind(payload);
+            stopped: false,
+        };
+        let walk_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            collector.visit_program(&parsed.program);
+        }));
+        match walk_res {
+            Ok(()) if !collector.stopped => Some(collector.profile),
+            Ok(()) => None,
+            Err(payload) => {
+                if payload.is::<VisitorStackExhausted>() {
+                    None
+                } else {
+                    std::panic::resume_unwind(payload);
+                }
             }
         }
-    }
+    })
 }
 
 /// Well-known tool/IDE/VCS dot-directories skipped at a member root in

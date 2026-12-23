@@ -5956,47 +5956,61 @@ fn is_untracked_build_artifact_dir_name(name: &str) -> bool {
     )
 }
 
-/// Returns `true` ONLY when `HEAD` is a genuinely unborn symbolic branch
-/// (orphan branch whose target ref does not exist on disk or in packed-refs),
-/// propagating subprocess spawn errors and returning `false` for detached or
-/// corrupt `HEAD`.
+/// Returns `true` ONLY when `HEAD` is a genuinely unborn local branch
+/// (`refs/heads/...` that does not exist in git's ref store or on disk),
+/// propagating subprocess spawn errors and returning `false` for non-branch
+/// symbolic targets, detached/corrupt `HEAD`, or filesystem errors other than
+/// `NotFound`.
 fn is_git_head_unborn(git_toplevel: &Path) -> Result<bool, LpmError> {
     let sym = run_hardened_git_no_replace(git_toplevel, &["symbolic-ref", "-q", "HEAD"])?;
     if !sym.status.success() {
         return Ok(false);
     }
-    let ref_name = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
-    if ref_name.is_empty() {
+    let Ok(ref_name_raw) = std::str::from_utf8(&sym.stdout) else {
+        return Ok(false);
+    };
+    let ref_name = ref_name_raw.trim();
+    if !ref_name.starts_with("refs/heads/") || ref_name.len() == "refs/heads/".len() {
         return Ok(false);
     }
     let rev = run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--verify", "-q", "HEAD"])?;
     if rev.status.success() {
         return Ok(false);
     }
-    let show_ref = run_hardened_git_no_replace(
-        git_toplevel,
-        &["show-ref", "--verify", "-q", ref_name.as_str()],
-    )?;
+    let show_ref =
+        run_hardened_git_no_replace(git_toplevel, &["show-ref", "--verify", "-q", ref_name])?;
     if show_ref.status.success() {
         return Ok(false);
     }
-    let git_path = run_hardened_git_no_replace(
-        git_toplevel,
-        &["rev-parse", "--git-path", ref_name.as_str()],
-    )?;
+    // On reftable repositories there are no loose ref files on disk, so
+    // `show-ref --verify` failing already proves the branch is unborn.
+    let fmt = run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--show-ref-format"])?;
+    if fmt.status.success()
+        && std::str::from_utf8(&fmt.stdout).is_ok_and(|s| s.trim() == "reftable")
+    {
+        return Ok(true);
+    }
+    let git_path =
+        run_hardened_git_no_replace(git_toplevel, &["rev-parse", "--git-path", ref_name])?;
     if !git_path.status.success() {
         return Ok(false);
     }
-    let rel_ref_path = String::from_utf8_lossy(&git_path.stdout).trim().to_owned();
+    let Ok(rel_ref_raw) = std::str::from_utf8(&git_path.stdout) else {
+        return Ok(false);
+    };
+    let rel_ref_path = rel_ref_raw.trim();
     if rel_ref_path.is_empty() {
         return Ok(false);
     }
-    let full_ref_path = if Path::new(&rel_ref_path).is_absolute() {
-        PathBuf::from(&rel_ref_path)
+    let full_ref_path = if Path::new(rel_ref_path).is_absolute() {
+        PathBuf::from(rel_ref_path)
     } else {
-        git_toplevel.join(&rel_ref_path)
+        git_toplevel.join(rel_ref_path)
     };
-    Ok(full_ref_path.symlink_metadata().is_err())
+    Ok(matches!(
+        full_ref_path.symlink_metadata(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    ))
 }
 
 /// Compute the set of vanished base member `rel_dir` values that are still
@@ -6555,11 +6569,17 @@ fn multiset_retains_two_thirds(
 /// implementation code lines remain intact (or, for tiny import-heavy wiring
 /// files with `<= 3` non-import lines, `<= 300` code bytes, and `>= 4` total
 /// lines, when at least two-thirds of all non-comment lines AND two-thirds of
-/// AST-extracted runtime value identifier references remain intact, ignoring
-/// comments, imports, TypeScript type annotations, and function signatures; or,
-/// for pure barrel files with zero implementation lines, when at least one base
-/// line survives).
-fn source_retains_two_thirds_of(kept_bytes: &[u8], base_bytes: &[u8], path_hint: &str) -> bool {
+/// AST-extracted runtime value identifier references — plus two-thirds of any
+/// function-body runtime references — remain intact, falling back to declared/
+/// structural symbols when the base has no runtime references; or, for pure
+/// barrel files with zero implementation lines, when at least one base line
+/// survives).
+fn source_retains_two_thirds_of(
+    kept_bytes: &[u8],
+    kept_path_hint: &str,
+    base_bytes: &[u8],
+    base_path_hint: &str,
+) -> bool {
     let (base_code, base_all) = extract_code_line_sets(base_bytes);
     let (kept_code, kept_all) = extract_code_line_sets(kept_bytes);
     if !base_code.is_empty() {
@@ -6580,13 +6600,30 @@ fn source_retains_two_thirds_of(kept_bytes: &[u8], base_bytes: &[u8], path_hint:
             }
             let base_text = String::from_utf8_lossy(base_bytes);
             let kept_text = String::from_utf8_lossy(kept_bytes);
-            let (Some(base_ids), Some(kept_ids)) = (
-                lpm_ast::edges::extract_runtime_identifier_counts(&base_text, path_hint),
-                lpm_ast::edges::extract_runtime_identifier_counts(&kept_text, path_hint),
+            let (Some(base_prof), Some(kept_prof)) = (
+                lpm_ast::edges::extract_small_wiring_ast_profile(&base_text, base_path_hint),
+                lpm_ast::edges::extract_small_wiring_ast_profile(&kept_text, kept_path_hint),
             ) else {
                 return false;
             };
-            return multiset_retains_two_thirds(&kept_ids, &base_ids);
+            if !base_prof.runtime_ids.is_empty() {
+                if !multiset_retains_two_thirds(&kept_prof.runtime_ids, &base_prof.runtime_ids) {
+                    return false;
+                }
+                if !base_prof.function_body_ids.is_empty()
+                    && !multiset_retains_two_thirds(
+                        &kept_prof.function_body_ids,
+                        &base_prof.function_body_ids,
+                    )
+                {
+                    return false;
+                }
+                return true;
+            }
+            return multiset_retains_two_thirds(
+                &kept_prof.structural_ids,
+                &base_prof.structural_ids,
+            );
         }
         return false;
     }
@@ -7109,7 +7146,7 @@ fn detect_moved_and_renamed_members(
             &oids,
             MAX_FILE_BYTES,
             |slot_idx, base_bytes| {
-                let (disk_ws_path, _, _) = batch[slot_idx];
+                let (disk_ws_path, base_ws_path, _) = batch[slot_idx];
                 let Some(safe_file) =
                     verified_no_symlink_file(canonical_root, disk_ws_path, MAX_CRLF_READ_BYTES)
                 else {
@@ -7118,7 +7155,7 @@ fn detect_moved_and_renamed_members(
                 let Ok(cur_bytes) = std::fs::read(&safe_file) else {
                     return false;
                 };
-                source_retains_two_thirds_of(&cur_bytes, base_bytes, disk_ws_path)
+                source_retains_two_thirds_of(&cur_bytes, disk_ws_path, base_bytes, base_ws_path)
             },
         )?;
         for ((disk_ws_path, base_ws_path, expected_oid), maybe_intact) in
@@ -13771,58 +13808,136 @@ deny = ["denied/*"]
         let dead_imports =
             b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\n";
         assert!(
-            !source_retains_two_thirds_of(stub_null, base_fn, "index.ts"),
+            !source_retains_two_thirds_of(stub_null, "index.ts", base_fn, "index.ts"),
             "hollowing `add = (a, b) => a + b` to `add = null` must not pass"
         );
         assert!(
-            !source_retains_two_thirds_of(stub_sig, base_fn, "index.ts"),
+            !source_retains_two_thirds_of(stub_sig, "index.ts", base_fn, "index.ts"),
             "hollowing `add = (a, b) => a + b` to `add = (a, b) => null` must not pass"
         );
         assert!(
-            !source_retains_two_thirds_of(dead_imports, base_fn, "index.ts"),
+            !source_retains_two_thirds_of(dead_imports, "index.ts", base_fn, "index.ts"),
             "deleting all code while keeping dead imports must not pass"
         );
 
         let base_multiline = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport function run(req: HttpRequest, ctx: AuthContext): Promise<Response> {\n  return handle(req, ctx);\n}\n";
         let stub_multiline = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport function run(req: HttpRequest, ctx: AuthContext): Promise<Response> {\n  return null as any;\n}\n";
         assert!(
-            !source_retains_two_thirds_of(stub_multiline, base_multiline, "index.ts"),
+            !source_retains_two_thirds_of(stub_multiline, "index.ts", base_multiline, "index.ts"),
             "hollowing a multi-line typed function body to `null as any` must not pass"
         );
 
         let base_ts_types = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const check = (fn: (u: User) => Profile, u: User): { ok: boolean; role: Role; scope: Scope } => verify(fn, u);\n";
         let stub_ts_types = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const check = (fn: (u: User) => Profile, u: User): { ok: boolean; role: Role; scope: Scope } => null as any;\n";
         assert!(
-            !source_retains_two_thirds_of(stub_ts_types, base_ts_types, "index.ts"),
+            !source_retains_two_thirds_of(stub_ts_types, "index.ts", base_ts_types, "index.ts"),
             "TypeScript callback and object return type annotations must not mask a hollowed body"
         );
 
         let base_comment_tpl = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const main = (x: number) => a(b(c(x)));\n";
         let stub_comment_tpl = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const main = (x: number) => `${/* a(b(c(x))) */ ''}`;\n";
         assert!(
-            !source_retains_two_thirds_of(stub_comment_tpl, base_comment_tpl, "index.ts"),
+            !source_retains_two_thirds_of(
+                stub_comment_tpl,
+                "index.ts",
+                base_comment_tpl,
+                "index.ts"
+            ),
             "commented identifiers inside template interpolation must not count as retained runtime code"
         );
 
         let base_tpl = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fmt = `${a}:${b}:${c}`;\n";
         let stub_tpl = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const fmt = \"\";\n";
         assert!(
-            !source_retains_two_thirds_of(stub_tpl, base_tpl, "index.ts"),
+            !source_retains_two_thirds_of(stub_tpl, "index.ts", base_tpl, "index.ts"),
             "hollowing template-literal interpolation `${{a}}:${{b}}:${{c}}` to empty string must not pass"
+        );
+
+        // Sibling top-level wiring and `implements` clauses must NOT mask a hollowed function body.
+        let base_sibling_fn = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const registry = { a, b, c, d };\nexport const run = (i: Input) => execute(i);\n";
+        let stub_sibling_fn = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport const registry = { a, b, c, d };\nexport const run = (i: Input) => null;\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_sibling_fn, "index.ts", base_sibling_fn, "index.ts"),
+            "untouched top-level wiring must not mask a hollowed function body"
+        );
+
+        let base_impl = b"import { A } from 'a';\nimport { B } from 'b';\nimport { C } from 'c';\nexport class Runner implements A, B, C { run() { return work(); } }\n";
+        let stub_impl = b"import { A } from 'a';\nimport { B } from 'b';\nimport { C } from 'c';\nexport class Runner implements A, B, C { run() { return null; } }\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_impl, "index.ts", base_impl, "index.ts"),
+            "erased TypeScript `implements` interface names must not mask a hollowed method body"
+        );
+
+        // Local `export { ... }`, literal constants, type barrels, enums, and `.ts` -> `.js` renames pass.
+        let base_local_exp = b"import { ex } from './ex';\nimport { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport { ex, a, b, c, d };\n";
+        let kept_local_exp = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nimport { d } from 'd';\nexport { a, b, c, d };\n";
+        assert!(
+            source_retains_two_thirds_of(kept_local_exp, "index.ts", base_local_exp, "index.ts"),
+            "local value `export {{ ... }}` wiring edit must pass"
+        );
+
+        let base_ver = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const VERSION = '1.2.3';\n";
+        let kept_ver = b"import { a } from 'a';\nimport { b } from 'b';\nimport { c } from 'c';\nexport const VERSION = '1.2.4';\n";
+        assert!(
+            source_retains_two_thirds_of(kept_ver, "index.ts", base_ver, "index.ts"),
+            "literal constant version bump must pass via structural symbols"
+        );
+
+        let base_type_barrel = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport type Combined = A & B & C;\n";
+        let kept_type_barrel = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport type Combined = A & B & C & { extra: true };\n";
+        assert!(
+            source_retains_two_thirds_of(
+                kept_type_barrel,
+                "index.ts",
+                base_type_barrel,
+                "index.ts"
+            ),
+            "type-only barrel edit must pass via structural symbols"
+        );
+
+        let base_ts_to_js = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const run = (x: number) => combine(x, d1, d2, d3);\n";
+        let kept_ts_to_js = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const run = (x) => combine(x, d1, d2, d3);\n";
+        assert!(
+            source_retains_two_thirds_of(kept_ts_to_js, "index.js", base_ts_to_js, "index.ts"),
+            "renaming a `.ts` wiring file to `.js` must parse base with `.ts` and kept with `.js`"
         );
 
         let base_wire = b"import { extracted } from './ex';\nimport { keepHelper } from './h';\nimport { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const toolkit = { extracted, keepHelper, d1, d2, d3 };\n";
         let kept_wire = b"import { keepHelper } from './h';\nimport { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const toolkit = { keepHelper, d1, d2, d3 };\n";
         assert!(
-            source_retains_two_thirds_of(kept_wire, base_wire, "index.ts"),
+            source_retains_two_thirds_of(kept_wire, "index.ts", base_wire, "index.ts"),
             "legitimate small wiring edit retaining >=2/3 of runtime identifiers must pass"
         );
 
         let base_one_liner = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const createToolkit = (input: Input) => combine(input, extracted, helper, runner);\n";
         let wrapped_block = b"import { d1 } from 'd1';\nimport { d2 } from 'd2';\nimport { d3 } from 'd3';\nexport const createToolkit = (input: Input) => {\n  return combine(input, helper, runner);\n};\n";
         assert!(
-            source_retains_two_thirds_of(wrapped_block, base_one_liner, "index.ts"),
+            source_retains_two_thirds_of(wrapped_block, "index.ts", base_one_liner, "index.ts"),
             "reflowing a one-line arrow wiring function into a multi-line block must pass"
+        );
+
+        // Deep nesting and deep JSX member chains on a small-stack (<512 KiB)
+        // thread must never abort (growing via `with_oxc_stack_floor` and failing
+        // closed cleanly to `None` when even the grown 8 MiB stack floor is hit).
+        let deep_parens = format!(
+            "export const x = {}1{};",
+            "(".repeat(40_000),
+            ")".repeat(40_000)
+        );
+        let deep_jsx = format!("export const x = <A{} />;", ".B".repeat(150_000));
+        let small_stack_ok = std::thread::Builder::new()
+            .stack_size(384 * 1024)
+            .spawn(move || {
+                let p1 = lpm_ast::edges::extract_small_wiring_ast_profile(&deep_parens, "a.ts");
+                let p2 = lpm_ast::edges::extract_small_wiring_ast_profile(&deep_jsx, "a.tsx");
+                p1.is_none() && p2.is_none()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(
+            small_stack_ok,
+            "deeply nested ASTs on a <512 KiB stack must fail closed cleanly inside `with_oxc_stack_floor`"
         );
 
         // 3. Local dependency sharing a target path across `dependencies` and
@@ -14212,6 +14327,24 @@ deny = ["apps/*"]
                 .any(|t| t.base_value.contains("packages/nosym")
                     && t.head_value == "<not_in_workspaces>"),
             "git mode 120000 symlink materialized as regular file under core.symlinks=false must be caught: {report2:#?}"
+        );
+
+        // 5. `is_git_head_unborn` returns `false` on a born branch, `false` on
+        //    non-branch symbolic target `refs/tags/absent`, and `true` on a genuine
+        //    orphan branch (where `--against` succeeds using the index).
+        assert!(!is_git_head_unborn(root2).unwrap());
+        git2(&["symbolic-ref", "HEAD", "refs/tags/absent"]);
+        assert!(!is_git_head_unborn(root2).unwrap());
+        git2(&["checkout", "--orphan", "unborn-branch"]);
+        assert!(is_git_head_unborn(root2).unwrap());
+        let report_unborn = evaluate_workspace_check(&ws2, Some(&base2)).unwrap();
+        assert!(
+            report_unborn
+                .policy_tampering
+                .iter()
+                .any(|t| t.base_value.contains("packages/outer")
+                    && t.head_value == "<not_in_workspaces>"),
+            "orphan branch with unborn HEAD must still detect staged evictions via index: {report_unborn:#?}"
         );
     }
 }
