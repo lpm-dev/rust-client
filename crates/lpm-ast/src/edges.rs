@@ -1035,17 +1035,14 @@ fn resolve_tsconfig_alias_with_index(
         && !clean.is_empty()
         && !clean.starts_with('.')
         && !clean.starts_with('/')
-        && clean.len() <= MAX_EXPANDED_SPECIFIER_BYTES
+        && let Some(joined) = join_base_url_bounded(Some(rel_base_url.as_str()), clean)
     {
-        let joined = join_base_url(Some(rel_base_url.as_str()), clean);
-        if joined.len() <= MAX_EXPANDED_SPECIFIER_BYTES {
-            return vec![(
-                cfg_base_dir.clone(),
-                base_url_kind,
-                joined,
-                EdgeResolutionVia::TsconfigBaseUrl,
-            )];
-        }
+        return vec![(
+            cfg_base_dir.clone(),
+            base_url_kind,
+            joined,
+            EdgeResolutionVia::TsconfigBaseUrl,
+        )];
     }
     Vec::new()
 }
@@ -1128,17 +1125,14 @@ fn resolve_tsconfig_alias_inner(
         && !clean.is_empty()
         && !clean.starts_with('.')
         && !clean.starts_with('/')
-        && clean.len() <= MAX_EXPANDED_SPECIFIER_BYTES
+        && let Some(joined) = join_base_url_bounded(Some(rel_base_url.as_str()), clean)
     {
-        let joined = join_base_url(Some(rel_base_url.as_str()), clean);
-        if joined.len() <= MAX_EXPANDED_SPECIFIER_BYTES {
-            return vec![(
-                cfg_base_dir.clone(),
-                base_url_kind,
-                joined,
-                EdgeResolutionVia::TsconfigBaseUrl,
-            )];
-        }
+        return vec![(
+            cfg_base_dir.clone(),
+            base_url_kind,
+            joined,
+            EdgeResolutionVia::TsconfigBaseUrl,
+        )];
     }
 
     Vec::new()
@@ -1155,6 +1149,28 @@ pub fn resolve_tsconfig_alias(
         .into_iter()
         .map(|(base_dir, _, target, via)| (base_dir, target, via))
         .collect()
+}
+
+fn join_base_url_bounded(base_url: Option<&str>, target: &str) -> Option<String> {
+    match base_url {
+        Some(base) if !base.is_empty() && base != "." && base != "./" => {
+            let trimmed_base = base.trim_end_matches('/');
+            let trimmed_target = target.strip_prefix("./").unwrap_or(target);
+            let joined_len = trimmed_base
+                .len()
+                .checked_add(1)?
+                .checked_add(trimmed_target.len())?;
+            if joined_len > MAX_EXPANDED_SPECIFIER_BYTES {
+                return None;
+            }
+            let mut out = String::with_capacity(joined_len);
+            out.push_str(trimmed_base);
+            out.push('/');
+            out.push_str(trimmed_target);
+            Some(out)
+        }
+        _ => (target.len() <= MAX_EXPANDED_SPECIFIER_BYTES).then(|| target.to_owned()),
+    }
 }
 
 fn join_base_url(base_url: Option<&str>, target: &str) -> String {
@@ -4317,6 +4333,8 @@ fn strip_ws_root_preserving_raw_tail(
     }
     if cfg!(target_os = "macos")
         && let Ok(rest) = ws_root.strip_prefix("/private")
+        && let Some(Component::Normal(first)) = rest.components().next()
+        && matches!(first.to_str(), Some("var" | "tmp" | "etc"))
     {
         let ws_unprefixed = Path::new("/").join(rest);
         if let Some(tail) = strip_unix_prefix_raw(target, &ws_unprefixed) {
@@ -4734,7 +4752,8 @@ fn record_ancestor_rewrites_top_down_inner(
             } else {
                 format!("{prev_canon_posix}/{seg_str}")
             };
-            if canon_posix != lex_prefix && canon_posix != expected_from_parent {
+            let recorded_rewrite = canon_posix != lex_prefix && canon_posix != expected_from_parent;
+            if recorded_rewrite {
                 let stored = if canon_posix.is_empty() {
                     ".".to_string()
                 } else {
@@ -4744,7 +4763,7 @@ fn record_ancestor_rewrites_top_down_inner(
                     .anchor_rewrites
                     .push((lex_prefix.clone(), Some(stored)));
             }
-            if !is_leaf_regular_file {
+            if !is_leaf_regular_file || recorded_rewrite {
                 state
                     .prefix_canon
                     .insert(lex_prefix.clone(), Some(next_canon.clone()));
@@ -7727,6 +7746,121 @@ import { d } from "./%2e%2e/%2e%2e/%2e%2e/packages/secret/src/x";
             strip_ws_root_preserving_raw_tail(Path::new("/build/out"), Path::new("/")),
             Some(vec![OsString::from("build"), OsString::from("out")])
         );
+        assert_eq!(
+            strip_ws_root_preserving_raw_tail(
+                Path::new("/Users/other/build"),
+                Path::new("/private")
+            ),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dense_regular_file_leaf_cache_preserves_symlinks_and_memoizes_case_variant_rewrites() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        std::fs::create_dir_all(root.join("packages/app/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/ui/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/ui/real")).unwrap();
+        std::fs::write(
+            root.join("packages/ui/real/inward.ts"),
+            "export const inward = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(outside.path().join("leak.ts"), "export const leak = 1;\n").unwrap();
+
+        // Populate >32 regular files so `ExactRegularFilesCache` transitions to `Loaded`
+        // on macOS/Windows, alongside a case-variant file, inward symlink, and outward symlink.
+        let mut imports = String::new();
+        for i in 0..45 {
+            std::fs::write(
+                root.join(format!("packages/ui/src/mod_{i:02}.js")),
+                format!("export const m{i} = {i};\n"),
+            )
+            .unwrap();
+            imports.push_str(&format!("import '@ui/mod_{i:02}.js';\n"));
+        }
+        std::fs::write(
+            root.join("packages/ui/src/Model.ts"),
+            "export const Model = 1;\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../real/inward.ts", root.join("packages/ui/src/in_link.ts"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("leak.ts"),
+            root.join("packages/ui/src/out_link.ts"),
+        )
+        .unwrap();
+
+        imports.push_str("import '@ui/in_link.ts';\nimport '@ui/out_link.ts';\n");
+        for i in 0..10 {
+            imports.push_str(&format!("import '@types/item_{i}';\n"));
+        }
+        std::fs::write(
+            root.join("packages/app/tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@ui/*":["../ui/src/*"],"@types/*":["../ui/src/model.ts"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("packages/app/src/index.ts"), imports).unwrap();
+
+        let canon_root = root.canonicalize().unwrap();
+        let opts = EdgeScanOptions {
+            workspace_root: Some(&canon_root),
+            member_rel_dir: "packages/app",
+            allow_parallel: false,
+            strict: true,
+            stop_at_nested_packages: false,
+            excluded_member_subdirs: &[],
+            collect_symlinks: false,
+        };
+        let scan = scan_member_edges_with_options(&root.join("packages/app"), &opts).unwrap();
+        let resolve = |spec: &str| {
+            let edge = scan.files[0]
+                .edges
+                .iter()
+                .find(|e| e.specifier == spec)
+                .unwrap();
+            resolve_edge_targets_with_root("packages/app", edge, &scan, Some(&canon_root))
+        };
+
+        assert!(
+            resolve("@ui/mod_40.js").contains(&WorkspaceEdgeTarget::WorkspacePath {
+                workspace_rel_path: "packages/ui/src/mod_40.js".to_string(),
+                via: EdgeResolutionVia::TsconfigPath,
+            })
+        );
+        assert!(
+            resolve("@ui/in_link.ts").contains(&WorkspaceEdgeTarget::WorkspacePath {
+                workspace_rel_path: "packages/ui/real/inward.ts".to_string(),
+                via: EdgeResolutionVia::TsconfigPath,
+            }),
+            "inward symlink leaf must still map after dense cache loads: {:?}",
+            resolve("@ui/in_link.ts")
+        );
+        assert!(
+            resolve("@ui/out_link.ts")
+                .iter()
+                .any(|t| matches!(t, WorkspaceEdgeTarget::EscapesWorkspace { .. })),
+            "outward symlink leaf must still escape after dense cache loads: {:?}",
+            resolve("@ui/out_link.ts")
+        );
+        if root
+            .join("packages/ui/src/model.ts")
+            .symlink_metadata()
+            .is_ok()
+        {
+            assert!(
+                resolve("@types/item_5").contains(&WorkspaceEdgeTarget::WorkspacePath {
+                    workspace_rel_path: "packages/ui/src/Model.ts".to_string(),
+                    via: EdgeResolutionVia::TsconfigPath,
+                }),
+                "case-variant regular-file leaf must still map after dense cache loads: {:?}",
+                resolve("@types/item_5")
+            );
+        }
     }
 
     #[test]
