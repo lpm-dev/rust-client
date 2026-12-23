@@ -29,16 +29,16 @@ use oxc_ast::ast::{
     BindingProperty, CallExpression, ChainElement, Class, Directive, ExportAllDeclaration,
     ExportFromDeclaration, ExportNamedDeclaration, Expression, FormalParameters, Function,
     FunctionBody, IdentifierReference, ImportDeclaration, ImportExpression, JSXAttribute,
-    JSXAttributeName, JSXElementName, JSXFragment, JSXMemberExpression, JSXOpeningElement, JSXText,
-    MethodDefinition, MethodDefinitionType, ObjectMethodProperty, ObjectProperty,
-    PrivateFieldExpression, PropertyDefinition, PropertyDefinitionType, PropertyKey, RegExpLiteral,
-    Statement, StaticBlock, StaticMemberExpression, StringLiteral, TSAsExpression,
-    TSClassImplements, TSEnumDeclaration, TSEnumMember, TSExternalModuleDeclaration,
-    TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType, TSInterfaceDeclaration,
-    TSMethodSignature, TSModuleReference, TSNamespaceDeclaration, TSPropertySignature,
-    TSSatisfiesExpression, TSType, TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeAssertion,
-    TSTypeName, TSTypeParameterDeclaration, TSTypeParameterInstantiation, TemplateElement,
-    ThrowStatement, VariableDeclaration,
+    JSXAttributeName, JSXElementName, JSXFragment, JSXMemberExpression, JSXMemberExpressionObject,
+    JSXOpeningElement, JSXText, MethodDefinition, MethodDefinitionType, ObjectMethodProperty,
+    ObjectProperty, PrivateFieldExpression, PropertyDefinition, PropertyDefinitionType,
+    PropertyKey, RegExpLiteral, Statement, StaticBlock, StaticMemberExpression, StringLiteral,
+    TSAsExpression, TSClassImplements, TSEnumDeclaration, TSEnumMember,
+    TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType,
+    TSInterfaceDeclaration, TSMethodSignature, TSModuleReference, TSNamespaceDeclaration,
+    TSPropertySignature, TSSatisfiesExpression, TSType, TSTypeAliasDeclaration, TSTypeAnnotation,
+    TSTypeAssertion, TSTypeName, TSTypeParameterDeclaration, TSTypeParameterInstantiation,
+    TemplateElement, ThrowStatement, VariableDeclaration,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
@@ -2792,12 +2792,13 @@ pub struct SmallWiringAstProfile {
     /// Total bytes across trimmed JSX text nodes inside function, arrow,
     /// method, or static-block bodies.
     pub function_body_jsx_text_bytes: usize,
-    /// Top-level intrinsic/namespaced JSX element tag names (outside any
-    /// function body), kept separate from attribute names and function-body JSX
-    /// so neither attributes nor unused helper functions can mask removed tags.
+    /// Top-level intrinsic, namespaced, and member-expression JSX element tag
+    /// names (outside any function body), kept separate from attribute names
+    /// and function-body JSX so neither attributes nor unused helper functions
+    /// can mask removed tags.
     pub jsx_tag_ids: HashMap<String, usize>,
-    /// Intrinsic/namespaced JSX element tag names inside function, arrow,
-    /// method, or static-block bodies.
+    /// Intrinsic, namespaced, and member-expression JSX element tag names
+    /// inside function, arrow, method, or static-block bodies.
     pub function_body_jsx_tag_ids: HashMap<String, usize>,
     /// Top-level JSX attribute names (outside any function body).
     pub jsx_attr_ids: HashMap<String, usize>,
@@ -3549,6 +3550,9 @@ pub fn extract_small_wiring_ast_profile(
                             ns.namespace.name.as_str(),
                             ns.name.name.as_str()
                         ));
+                    }
+                    JSXElementName::MemberExpression(me) => {
+                        self.record_jsx_tag(jsx_member_expr_path(me));
                     }
                     _ => {}
                 }
@@ -4996,6 +5000,26 @@ fn parse_edges_from_source_inner(
         raw_edges,
         raw_overflowed,
     ))
+}
+
+fn jsx_member_expr_path(mut me: &JSXMemberExpression<'_>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    loop {
+        parts.push(me.property.name.as_str());
+        match &me.object {
+            JSXMemberExpressionObject::MemberExpression(inner) => me = inner,
+            JSXMemberExpressionObject::IdentifierReference(ident) => {
+                parts.push(ident.name.as_str());
+                break;
+            }
+            JSXMemberExpressionObject::ThisExpression(_) => {
+                parts.push("this");
+                break;
+            }
+        }
+    }
+    parts.reverse();
+    parts.join(".")
 }
 
 enum StaticPropertyKey {

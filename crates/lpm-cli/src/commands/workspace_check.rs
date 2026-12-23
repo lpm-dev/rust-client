@@ -14968,7 +14968,7 @@ deny = ["denied/*"]
                 base_default_form,
                 "form.tsx"
             ),
-            "reformatting intrinsic JSX (parentheses/spacing) must pass via jsx_structural_ids"
+            "reformatting intrinsic JSX (parentheses/spacing) must pass via jsx_tag_ids and jsx_attr_ids"
         );
 
         let base_const_form = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Form = <form><input required /><button disabled /></form>;\n";
@@ -15020,6 +15020,58 @@ deny = ["denied/*"]
                 "frame.tsx"
             ),
             "replacing an intrinsic tag inside a function body must fail function_body_jsx_tag_ids even when attributes and URLs survive"
+        );
+
+        // Member-expression JSX tags (top-level, multi-level, function-body)
+        // and isolated top-level / function-body JSX attribute buckets.
+        let base_member_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <UI.PaymentForm />;\n";
+        let stub_member_jsx =
+            b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <UI.Stub />;\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_member_jsx, "pay.tsx", base_member_jsx, "pay.tsx"),
+            "swapping a top-level member-expression JSX tag must fail jsx_tag_ids"
+        );
+
+        let base_deep_member_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <UI.Forms.Payment mode=\"live-production\" />;\n";
+        let stub_deep_member_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <UI.Debug.Bypass mode=\"live-production\" />;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_deep_member_jsx,
+                "pay.tsx",
+                base_deep_member_jsx,
+                "pay.tsx"
+            ),
+            "swapping a multi-level member-expression JSX tag must fail jsx_tag_ids"
+        );
+
+        let base_fn_member_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <UI.Checkout href=\"https://pay.example/checkout\" />;\n";
+        let stub_fn_member_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const F = () => <UI.Stub href=\"https://pay.example/checkout\" />;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_fn_member_jsx,
+                "pay.tsx",
+                base_fn_member_jsx,
+                "pay.tsx"
+            ),
+            "swapping a member-expression JSX tag inside a function body must fail function_body_jsx_tag_ids"
+        );
+
+        let stub_top_attrs_removed = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <form><input /><button /></form>;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_top_attrs_removed,
+                "form.tsx",
+                base_default_form,
+                "form.tsx"
+            ),
+            "preserving intrinsic tags while stripping boolean attributes must fail jsx_attr_ids"
+        );
+
+        let base_fn_attrs = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Frame = () => <iframe src=\"https://pay.example/checkout\" sandbox=\"allow-scripts\" allowFullScreen />;\n";
+        let stub_fn_attrs = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Frame = () => <iframe src=\"https://pay.example/checkout\" />;\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_fn_attrs, "frame.tsx", base_fn_attrs, "frame.tsx"),
+            "preserving function-body tag while stripping attributes must fail function_body_jsx_attr_ids"
         );
 
         let base_this_sig = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport interface API { run(this: A & B & C): void; }\n";
