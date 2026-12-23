@@ -45,6 +45,39 @@ pub struct WorkspaceDiscoveryWatchTargets {
     pub member_paths: Vec<PathBuf>,
 }
 
+/// File or directory metadata stamp captured from an open handle during a single
+/// workspace watch scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceWatchTimestamp {
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub ctime_sec: i64,
+    pub ctime_nsec: u32,
+}
+
+/// A watched directory paired with the metadata stamp captured from its open
+/// directory handle immediately before its entries were enumerated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceWatchedDir {
+    pub rel_path: PathBuf,
+    pub stamp: WorkspaceWatchTimestamp,
+}
+
+/// Single-pass workspace watch snapshot capturing the merged root manifest,
+/// root config stamps, pre-enumeration directory stamps, absent scan roots, and
+/// discovered member paths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceDiscoveryWatchSnapshot {
+    pub root_package: PackageJson,
+    pub root_package_json_stamp: WorkspaceWatchTimestamp,
+    pub pnpm_workspace_yaml_stamp: Option<WorkspaceWatchTimestamp>,
+    pub yarnrc_yml_stamp: Option<WorkspaceWatchTimestamp>,
+    pub existing_dirs: Vec<WorkspaceWatchedDir>,
+    pub absent_scan_roots: Vec<PathBuf>,
+    pub member_paths: Vec<PathBuf>,
+}
+
 struct GenerationFileNode {
     name: std::ffi::OsString,
     relative_path: PathBuf,
@@ -75,6 +108,10 @@ struct WorkspaceMetadataGeneration {
     #[cfg(unix)]
     inode: u64,
     #[cfg(unix)]
+    modified_seconds: i64,
+    #[cfg(unix)]
+    modified_nanoseconds: i64,
+    #[cfg(unix)]
     changed_seconds: i64,
     #[cfg(unix)]
     changed_nanoseconds: i64,
@@ -82,6 +119,35 @@ struct WorkspaceMetadataGeneration {
     creation_time: u64,
     #[cfg(windows)]
     attributes: u32,
+}
+
+impl WorkspaceMetadataGeneration {
+    fn to_watch_timestamp(&self) -> Option<WorkspaceWatchTimestamp> {
+        #[cfg(unix)]
+        {
+            Some(WorkspaceWatchTimestamp {
+                size: self.len,
+                mtime_sec: self.modified_seconds,
+                mtime_nsec: u32::try_from(self.modified_nanoseconds).ok()?,
+                ctime_sec: self.changed_seconds,
+                ctime_nsec: u32::try_from(self.changed_nanoseconds).ok()?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let dur = self
+                .modified
+                .duration_since(cap_std::time::SystemClock::UNIX_EPOCH)
+                .ok()?;
+            Some(WorkspaceWatchTimestamp {
+                size: self.len,
+                mtime_sec: i64::try_from(dur.as_secs()).ok()?,
+                mtime_nsec: dur.subsec_nanos(),
+                ctime_sec: 0,
+                ctime_nsec: 0,
+            })
+        }
+    }
 }
 
 /// An opaque filesystem generation captured for release-publish revalidation.
@@ -761,6 +827,83 @@ pub fn workspace_manifest_paths_from_open_root(
     Ok(manifests)
 }
 
+/// Perform a single-pass workspace discovery scan that captures the merged root
+/// manifest, root config stamps, and each traversed directory's stamp from its
+/// open directory handle immediately before enumerating its entries.
+pub fn workspace_discovery_watch_snapshot(
+    root_path: &Path,
+) -> Result<WorkspaceDiscoveryWatchSnapshot, WorkspaceError> {
+    let canonical_root =
+        std::fs::canonicalize(root_path).map_err(|error| WorkspaceError::Io(error.to_string()))?;
+    let root_dir = open_directory_nofollow(&canonical_root)
+        .map_err(|error| WorkspaceError::Io(error.to_string()))?;
+    let (root_package, pnpm_workspace, root_generations) =
+        read_workspace_root_from_open_dir_with_generation(&canonical_root, &root_dir, true)?;
+    let root_generations = root_generations
+        .ok_or_else(|| WorkspaceError::Io("missing root workspace generations".into()))?;
+    let root_package_json_stamp = root_generations
+        .package_json
+        .to_watch_timestamp()
+        .ok_or_else(|| WorkspaceError::Io("invalid root package.json timestamp".into()))?;
+    let pnpm_workspace_yaml_stamp = root_generations
+        .pnpm_workspace
+        .map(|generation| {
+            generation
+                .to_watch_timestamp()
+                .ok_or_else(|| WorkspaceError::Io("invalid pnpm-workspace.yaml timestamp".into()))
+        })
+        .transpose()?;
+    let yarnrc_yml_stamp = root_generations
+        .yarnrc
+        .map(|generation| {
+            generation
+                .to_watch_timestamp()
+                .ok_or_else(|| WorkspaceError::Io("invalid .yarnrc.yml timestamp".into()))
+        })
+        .transpose()?;
+    let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
+    let (inclusions, exclusions) = compile_workspace_globs(&canonical_root, &globs)?;
+    let scan = discover_member_paths_from_open_root_with_options(
+        &canonical_root,
+        &root_dir,
+        &inclusions,
+        &exclusions,
+        true,
+    )?;
+    let mut existing_dir_paths = scan.directory_paths;
+    existing_dir_paths.sort_unstable();
+    existing_dir_paths.dedup();
+    let mut existing_dirs = Vec::with_capacity(existing_dir_paths.len());
+    for rel_path in existing_dir_paths {
+        let stamp = scan
+            .dir_generations
+            .get(&rel_path)
+            .and_then(WorkspaceMetadataGeneration::to_watch_timestamp)
+            .ok_or_else(|| {
+                WorkspaceError::Io(format!(
+                    "missing captured directory timestamp for {}",
+                    rel_path.display()
+                ))
+            })?;
+        existing_dirs.push(WorkspaceWatchedDir { rel_path, stamp });
+    }
+    let mut absent_scan_roots = scan.absent_scan_roots;
+    absent_scan_roots.sort_unstable();
+    absent_scan_roots.dedup();
+    let mut member_paths = scan.member_paths;
+    member_paths.sort_unstable();
+    member_paths.dedup();
+    Ok(WorkspaceDiscoveryWatchSnapshot {
+        root_package,
+        root_package_json_stamp,
+        pnpm_workspace_yaml_stamp,
+        yarnrc_yml_stamp,
+        existing_dirs,
+        absent_scan_roots,
+        member_paths,
+    })
+}
+
 /// Return every relative directory traversed when discovering workspace members
 /// under `root_path` plus every declared glob scan root that does not currently
 /// exist. A metadata change to any existing directory or the creation of any
@@ -1429,6 +1572,10 @@ fn workspace_metadata_generation(
         device: metadata.dev(),
         #[cfg(unix)]
         inode: metadata.ino(),
+        #[cfg(unix)]
+        modified_seconds: metadata.mtime(),
+        #[cfg(unix)]
+        modified_nanoseconds: metadata.mtime_nsec(),
         #[cfg(unix)]
         changed_seconds: metadata.ctime(),
         #[cfg(unix)]
@@ -6626,6 +6773,18 @@ catalogs:
             std::os::unix::fs::symlink("../target/package.json", inroot_dir.join("package.json"))
                 .unwrap();
             std::os::unix::fs::symlink(&outside_manifest, escape_dir.join("package.json")).unwrap();
+
+            let loop_0111 = root.join("packages/loop-0111");
+            fs::create_dir_all(&loop_0111).unwrap();
+            std::os::unix::fs::symlink("package.json", loop_0111.join("package.json")).unwrap();
+            fs::set_permissions(&loop_0111, fs::Permissions::from_mode(0o111)).unwrap();
+            let loop_0111_err = discover_workspace_for_env_contracts(&root.join("apps/web"));
+            fs::set_permissions(&loop_0111, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::remove_dir_all(&loop_0111).unwrap();
+            assert!(
+                loop_0111_err.is_err(),
+                "symlink loop manifest inside a 0111 directory must stay fatal"
+            );
 
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o111)).unwrap();
             fs::set_permissions(&inroot_dir, fs::Permissions::from_mode(0o111)).unwrap();

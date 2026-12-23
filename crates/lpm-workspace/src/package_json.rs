@@ -9,7 +9,7 @@ use lpm_common::{
     strip_utf8_bom_str,
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PackageJson {
     pub name: Option<String>,
 
@@ -1086,7 +1086,7 @@ fn bin_config_from_value(value: &serde_json::Value) -> Option<BinConfig> {
 }
 
 /// The package directory exposed to registry consumers and local workspace links.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublishConfig {
     /// Path relative to the package root that contains the publishable package tree.
     pub directory: Option<String>,
@@ -1098,7 +1098,7 @@ pub struct PublishConfig {
 /// `peerDependencies` (or, less commonly, declares a peer that's
 /// purely optional and not listed in `peerDependencies`). The value
 /// is an object with optional flags. Today LPM only reads `optional`.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PeerDependencyMeta {
     /// `true` iff this peer is optional — an unresolved peer is a
     /// silent skip rather than a resolution error.
@@ -1185,7 +1185,7 @@ impl<'a> WorkspaceInjection<'a> {
 /// any shape pnpm supports today (object-of-strings for overrides,
 /// nested catalog refs, etc.) deserializes successfully and is
 /// classified later by the planner / compat-gap helper.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct PnpmRaw {
     /// `pnpm.overrides` — string values are translatable to LPM's
     /// override grammar; other shapes are surfaced as structured
@@ -1228,7 +1228,7 @@ pub struct PnpmRaw {
 ///
 /// - String form: `"bin": "./cli.js"` — name defaults to package name
 /// - Object form: `"bin": { "my-cmd": "./cli.js", "other": "./other.js" }`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinConfig {
     /// Single binary: `"bin": "./cli.js"` — command name = package name.
     Single(String),
@@ -1271,7 +1271,7 @@ impl BinConfig {
 }
 
 /// Workspaces field can be an array of globs or an object with "packages" field.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum WorkspacesConfig {
     /// Simple array of glob patterns: `["packages/*", "apps/*"]`
@@ -1284,7 +1284,7 @@ pub enum WorkspacesConfig {
 }
 
 /// LPM-specific config in package.json `"lpm"` key.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct LpmConfig {
     /// Dependency isolation strictness: "strict", "warn", or "loose".
     #[serde(default, rename = "strictDeps")]

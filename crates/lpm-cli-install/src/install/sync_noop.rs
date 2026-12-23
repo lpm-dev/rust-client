@@ -730,6 +730,16 @@ struct FileStamp {
 }
 
 impl FileStamp {
+    fn from_watch_timestamp(ts: lpm_workspace::WorkspaceWatchTimestamp) -> Self {
+        Self {
+            size: ts.size,
+            mtime_sec: ts.mtime_sec,
+            mtime_nsec: ts.mtime_nsec,
+            ctime_sec: ts.ctime_sec,
+            ctime_nsec: ts.ctime_nsec,
+        }
+    }
+
     fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         if !meta.is_file() {
             return None;
@@ -769,6 +779,16 @@ struct DirStamp {
 }
 
 impl DirStamp {
+    fn from_watched_dir(dir: lpm_workspace::WorkspaceWatchedDir) -> Self {
+        Self {
+            rel_path: dir.rel_path.to_string_lossy().into_owned(),
+            mtime_sec: dir.stamp.mtime_sec,
+            mtime_nsec: dir.stamp.mtime_nsec,
+            ctime_sec: dir.stamp.ctime_sec,
+            ctime_nsec: dir.stamp.ctime_nsec,
+        }
+    }
+
     fn from_path(root: &Path, rel: &Path) -> Option<Self> {
         let full = if rel.as_os_str().is_empty() {
             root.to_path_buf()
@@ -1487,79 +1507,30 @@ pub(crate) fn remove_workspace_sync_noop_state(workspace_root: &Path) {
     }
 }
 
-fn peer_dependencies_meta_equal(
-    a: &std::collections::HashMap<String, lpm_workspace::PeerDependencyMeta>,
-    b: &std::collections::HashMap<String, lpm_workspace::PeerDependencyMeta>,
-) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .all(|(k, v)| b.get(k).is_some_and(|other| other.optional == v.optional))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WorkspaceRootConfigStamps {
+    package_json: FileStamp,
+    pnpm_workspace_yaml: Option<FileStamp>,
+    yarnrc_yml: Option<FileStamp>,
+    lpm_toml: Option<FileStamp>,
 }
 
-fn bin_config_equal(
-    a: Option<&lpm_workspace::BinConfig>,
-    b: Option<&lpm_workspace::BinConfig>,
-) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(lpm_workspace::BinConfig::Single(x)), Some(lpm_workspace::BinConfig::Single(y))) => {
-            x == y
-        }
-        (Some(lpm_workspace::BinConfig::Map(x)), Some(lpm_workspace::BinConfig::Map(y))) => x == y,
-        _ => false,
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InitialRootConfigCheck {
+    Unchecked,
+    Unstable,
+    Stable(WorkspaceRootConfigStamps),
 }
 
-fn root_overrides_unchanged(
-    current: &lpm_workspace::PackageJson,
-    expected: &lpm_workspace::PackageJson,
-) -> bool {
-    let expected_pkg_override_count = expected
-        .overrides
-        .keys()
-        .filter(|k| !expected.workspace_yaml_override_keys.contains(*k))
-        .count();
-    current.overrides.len() == expected_pkg_override_count
-        && current.overrides.iter().all(|(k, v)| {
-            !expected.workspace_yaml_override_keys.contains(k)
-                && expected.overrides.get(k) == Some(v)
-        })
-}
-
-fn manifest_install_fields_match(
-    current: &lpm_workspace::PackageJson,
-    expected: &lpm_workspace::PackageJson,
-    is_root: bool,
-) -> bool {
-    let base_equal = current.name.as_deref().filter(|s| !s.is_empty())
-        == expected.name.as_deref().filter(|s| !s.is_empty())
-        && current.version == expected.version
-        && current.dependencies == expected.dependencies
-        && current.dev_dependencies == expected.dev_dependencies
-        && current.optional_dependencies == expected.optional_dependencies
-        && current.peer_dependencies == expected.peer_dependencies
-        && peer_dependencies_meta_equal(
-            &current.peer_dependencies_meta,
-            &expected.peer_dependencies_meta,
-        )
-        && current.dependencies_meta == expected.dependencies_meta
-        && current.resolutions == expected.resolutions
-        && current.pnpm_overrides == expected.pnpm_overrides
-        && current.publish_config.directory == expected.publish_config.directory
-        && current.engines == expected.engines
-        && current.os == expected.os
-        && current.cpu == expected.cpu
-        && current.libc == expected.libc
-        && bin_config_equal(current.bin.as_ref(), expected.bin.as_ref())
-        && current.scripts == expected.scripts;
-    if !base_equal {
-        return false;
-    }
-    if is_root {
-        root_overrides_unchanged(current, expected)
-    } else {
-        current.overrides == expected.overrides && !member_has_custom_lpm_install_policy(current)
-    }
+pub(super) fn capture_workspace_root_config_stamps(
+    root: &Path,
+) -> Option<WorkspaceRootConfigStamps> {
+    Some(WorkspaceRootConfigStamps {
+        package_json: FileStamp::from_path(&root.join("package.json"))?,
+        pnpm_workspace_yaml: FileStamp::from_optional_path(&root.join("pnpm-workspace.yaml"))?,
+        yarnrc_yml: FileStamp::from_optional_path(&root.join(".yarnrc.yml"))?,
+        lpm_toml: FileStamp::from_optional_path(&root.join("lpm.toml"))?,
+    })
 }
 
 fn manifest_has_local_file_or_link(pkg_content: &str) -> bool {
@@ -1597,6 +1568,7 @@ pub(super) fn write_workspace_sync_noop_state(
         filters_empty,
         None,
         None,
+        InitialRootConfigCheck::Unchecked,
     );
 }
 
@@ -1607,6 +1579,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
     filters_empty: bool,
     precomputed_lockfile_flags: Option<(bool, bool)>,
     initial_engine_strict: Option<crate::engine_strict_config::ResolvedEngineStrict>,
+    initial_root_config: InitialRootConfigCheck,
 ) {
     let root = &workspace.root;
     let eligible = filters_empty
@@ -1647,6 +1620,9 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
     }
 
     let state = (|| -> Result<WorkspaceSyncNoopState, String> {
+        if matches!(initial_root_config, InitialRootConfigCheck::Unstable) {
+            return Err("workspace root config changed during discovery".into());
+        }
         let global = lpm_cli_config::GlobalConfig::load_checked()
             .map_err(|e| format!("global config: {e}"))?;
         crate::npm_firewall_config::config_policy_profile(&global)
@@ -1765,6 +1741,8 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 options.json_output,
             )
             .map_err(|e| format!("release age: {e}"))?;
+        let root_lpm_toml = FileStamp::from_optional_path(&root.join("lpm.toml"))
+            .ok_or_else(|| "lpm.toml stamp error".to_string())?;
         let resolution_mode_base =
             crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
                 root,
@@ -1818,32 +1796,50 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let watch_targets = lpm_workspace::workspace_discovery_watch_targets(root)
+        let watch_snapshot = lpm_workspace::workspace_discovery_watch_snapshot(root)
             .map_err(|e| format!("watch_dirs: {e}"))?;
-        let mut glob_parent_dirs = Vec::with_capacity(watch_targets.existing_dirs.len());
-        for rel in &watch_targets.existing_dirs {
-            glob_parent_dirs.push(
-                DirStamp::from_path(root, rel)
-                    .ok_or_else(|| format!("dir stamp missing for {}", rel.display()))?,
-            );
+        let root_pkg_stamp =
+            FileStamp::from_watch_timestamp(watch_snapshot.root_package_json_stamp);
+        let pnpm_workspace_yaml = watch_snapshot
+            .pnpm_workspace_yaml_stamp
+            .map(FileStamp::from_watch_timestamp);
+        let yarnrc_yml = watch_snapshot
+            .yarnrc_yml_stamp
+            .map(FileStamp::from_watch_timestamp);
+        if FileStamp::from_path(&root.join("package.json")) != Some(root_pkg_stamp)
+            || FileStamp::from_optional_path(&root.join("pnpm-workspace.yaml"))
+                != Some(pnpm_workspace_yaml)
+            || FileStamp::from_optional_path(&root.join(".yarnrc.yml")) != Some(yarnrc_yml)
+            || FileStamp::from_optional_path(&root.join("lpm.toml")) != Some(root_lpm_toml)
+        {
+            return Err("workspace root config changed concurrently during install".into());
         }
-        let absent_scan_roots: Vec<String> = watch_targets
+        if let InitialRootConfigCheck::Stable(expected_root_stamps) = initial_root_config {
+            let current_root_stamps = WorkspaceRootConfigStamps {
+                package_json: root_pkg_stamp,
+                pnpm_workspace_yaml,
+                yarnrc_yml,
+                lpm_toml: root_lpm_toml,
+            };
+            if current_root_stamps != expected_root_stamps {
+                return Err("workspace root config changed during install".into());
+            }
+        }
+        if watch_snapshot.root_package != workspace.root_package {
+            return Err("workspace root manifest changed during install".into());
+        }
+
+        let glob_parent_dirs: Vec<DirStamp> = watch_snapshot
+            .existing_dirs
+            .into_iter()
+            .map(DirStamp::from_watched_dir)
+            .collect();
+        let absent_scan_roots: Vec<String> = watch_snapshot
             .absent_scan_roots
-            .iter()
+            .into_iter()
             .map(|rel| rel.to_string_lossy().into_owned())
             .collect();
-
-        // Re-scan after capturing directory stamps so any member added or removed
-        // before stamping is observed here, while later mutations diverge from the
-        // captured directory stamps.
-        let verified_targets = lpm_workspace::workspace_discovery_watch_targets(root)
-            .map_err(|e| format!("watch_dirs verify: {e}"))?;
-        if verified_targets.existing_dirs != watch_targets.existing_dirs
-            || verified_targets.absent_scan_roots != watch_targets.absent_scan_roots
-        {
-            return Err("workspace watch targets changed during install".into());
-        }
-        let mut discovered_member_paths = verified_targets.member_paths;
+        let mut discovered_member_paths = watch_snapshot.member_paths;
         discovered_member_paths.sort_unstable();
         let mut expected_member_paths: Vec<std::path::PathBuf> =
             Vec::with_capacity(target_inputs.len());
@@ -1861,20 +1857,18 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         if discovered_member_paths != expected_member_paths {
             return Err("workspace members changed during install".into());
         }
-        let expected_packages_by_path: std::collections::HashMap<
+        let expected_members_by_path: std::collections::HashMap<
             &Path,
             &lpm_workspace::PackageJson,
-        > = std::iter::once((workspace.root.as_path(), &workspace.root_package))
-            .chain(
-                workspace
-                    .members
-                    .iter()
-                    .map(|member| (member.path.as_path(), &member.package)),
-            )
+        > = workspace
+            .members
+            .iter()
+            .map(|member| (member.path.as_path(), &member.package))
             .collect();
 
         let mut targets = Vec::with_capacity(target_inputs.len());
         for input in target_inputs {
+            let is_root = input.path == root;
             let pkg_path = input.path.join("package.json");
             let pre_pkg_stamp = FileStamp::from_path(&pkg_path)
                 .ok_or_else(|| format!("pkg stamp missing for {}", pkg_path.display()))?;
@@ -1888,6 +1882,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             if pkg_stamp != pre_pkg_stamp
                 || pkg_content.len() as u64 != pkg_stamp.size
                 || FileStamp::from_path(&pkg_path) != Some(pkg_stamp)
+                || (is_root && pkg_stamp != root_pkg_stamp)
             {
                 return Err(format!(
                     "manifest changed concurrently while writing sync-noop state for {}",
@@ -1897,22 +1892,32 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             if manifest_has_local_file_or_link(&pkg_content) {
                 return Err(format!("local file/link dep in {}", pkg_path.display()));
             }
-            let current_pkg = serde_json::from_str::<lpm_workspace::PackageJson>(
-                lpm_common::strip_utf8_bom_str(&pkg_content),
-            )
-            .map_err(|e| format!("parse pkg {}: {e}", pkg_path.display()))?;
+            let parsed_member_pkg;
+            let current_pkg: &lpm_workspace::PackageJson = if is_root {
+                &watch_snapshot.root_package
+            } else {
+                parsed_member_pkg = serde_json::from_str::<lpm_workspace::PackageJson>(
+                    lpm_common::strip_utf8_bom_str(&pkg_content),
+                )
+                .map_err(|e| format!("parse pkg {}: {e}", pkg_path.display()))?;
+                let expected_pkg = expected_members_by_path
+                    .get(input.path)
+                    .copied()
+                    .ok_or_else(|| {
+                        format!("unexpected target {} during install", input.path.display())
+                    })?;
+                if &parsed_member_pkg != expected_pkg {
+                    return Err(format!(
+                        "workspace manifest changed during install for {}",
+                        input.path.display()
+                    ));
+                }
+                &parsed_member_pkg
+            };
             let current_name = current_pkg.name.as_deref().filter(|s| !s.is_empty());
-            let expected_pkg = expected_packages_by_path
-                .get(input.path)
-                .copied()
-                .ok_or_else(|| {
-                    format!("unexpected target {} during install", input.path.display())
-                })?;
-            if !manifest_install_fields_match(&current_pkg, expected_pkg, input.path == root)
-                || current_name.is_some_and(|name| name != input.name)
-            {
+            if current_name.is_some_and(|name| name != input.name) {
                 return Err(format!(
-                    "workspace manifest changed during install for {}",
+                    "workspace member name changed during install for {}",
                     input.path.display()
                 ));
             }
@@ -1920,12 +1925,15 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             // and a member whose publish directory isn't built yet becomes a
             // copy once it is.
             if store_version.uses_virtual_store()
-                && !lpm_workspace::WorkspaceInjection::new(&workspace.root_package, &current_pkg)
-                    .is_none()
+                && !lpm_workspace::WorkspaceInjection::new(
+                    &watch_snapshot.root_package,
+                    current_pkg,
+                )
+                .is_none()
             {
                 return Err(format!("injected workspace dep in {}", pkg_path.display()));
             }
-            let rel_path = if input.path == root {
+            let rel_path = if is_root {
                 ".".to_string()
             } else {
                 input
@@ -1935,23 +1943,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                     .to_string_lossy()
                     .into_owned()
             };
-            let target_mode = resolution_mode_base
-                .resolve_for_member(input.path, Some(&current_pkg))
-                .map_err(|e| format!("target resolution mode {}: {e}", input.path.display()))?;
-            let expected_mode =
-                crate::resolution_mode_config::lockfile_resolution_mode(target_mode);
-            let importer_key = rel_path.replace('\\', "/");
-            let committed_mode = committed_lockfile
-                .importers
-                .get(&importer_key)
-                .and_then(|importer| importer.resolution_mode.as_deref());
-            if committed_mode != expected_mode {
-                return Err(format!(
-                    "target resolution mode for {} changed after lockfile commit",
-                    input.path.display()
-                ));
-            }
-            let (lpm_toml_stamp, pnpm_yaml_stamp) = if rel_path == "." {
+            let (lpm_toml_stamp, pnpm_yaml_stamp) = if is_root {
                 (None, None)
             } else {
                 let lpm_toml = FileStamp::from_optional_path(&input.path.join("lpm.toml"))
@@ -1966,6 +1958,33 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                         })?;
                 (lpm_toml, pnpm_yaml)
             };
+            let target_mode = resolution_mode_base
+                .resolve_for_member(input.path, Some(current_pkg))
+                .map_err(|e| format!("target resolution mode {}: {e}", input.path.display()))?;
+            if !is_root
+                && (FileStamp::from_optional_path(&input.path.join("lpm.toml"))
+                    != Some(lpm_toml_stamp)
+                    || FileStamp::from_optional_path(&input.path.join("pnpm-workspace.yaml"))
+                        != Some(pnpm_yaml_stamp))
+            {
+                return Err(format!(
+                    "member config changed concurrently while writing sync-noop state for {}",
+                    input.path.display()
+                ));
+            }
+            let expected_mode =
+                crate::resolution_mode_config::lockfile_resolution_mode(target_mode);
+            let importer_key = rel_path.replace('\\', "/");
+            let committed_mode = committed_lockfile
+                .importers
+                .get(&importer_key)
+                .and_then(|importer| importer.resolution_mode.as_deref());
+            if committed_mode != expected_mode {
+                return Err(format!(
+                    "target resolution mode for {} changed after lockfile commit",
+                    input.path.display()
+                ));
+            }
             targets.push(WorkspaceSyncNoopTarget {
                 name: input.name.to_string(),
                 rel_path,
@@ -1983,13 +2002,6 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 manifest_name_absent: current_pkg.name.as_deref().is_none_or(str::is_empty),
             });
         }
-
-        let pnpm_workspace_yaml = FileStamp::from_optional_path(&root.join("pnpm-workspace.yaml"))
-            .ok_or_else(|| "pnpm-workspace.yaml stamp error".to_string())?;
-        let yarnrc_yml = FileStamp::from_optional_path(&root.join(".yarnrc.yml"))
-            .ok_or_else(|| ".yarnrc.yml stamp error".to_string())?;
-        let root_lpm_toml = FileStamp::from_optional_path(&root.join("lpm.toml"))
-            .ok_or_else(|| "lpm.toml stamp error".to_string())?;
 
         Ok(WorkspaceSyncNoopState {
             schema: WORKSPACE_SYNC_NOOP_SCHEMA,
@@ -3779,6 +3791,116 @@ mod tests {
         assert!(
             !super::workspace_sync_noop_state_path(root).exists(),
             "writer must withhold state when a member dependency changed since workspace discovery"
+        );
+
+        // Mutating a member's `gypfile` or `lpm.overrides` must also withhold state.
+        std::fs::write(
+            pkg_b.join("package.json"),
+            r#"{"name":"@acme/b","version":"1.0.0","gypfile":false}"#,
+        )
+        .unwrap();
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+        assert!(
+            !super::workspace_sync_noop_state_path(root).exists(),
+            "writer must withhold state when a member gypfile flag changed since workspace discovery"
+        );
+        std::fs::write(
+            pkg_b.join("package.json"),
+            r#"{"name":"@acme/b","version":"1.0.0","lpm":{"overrides":{"is-odd":"3.0.1"}}}"#,
+        )
+        .unwrap();
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+        assert!(
+            !super::workspace_sync_noop_state_path(root).exists(),
+            "writer must withhold state when member lpm.overrides changed since workspace discovery"
+        );
+        std::fs::write(
+            pkg_b.join("package.json"),
+            r#"{"name":"@acme/b","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        // Mutating root `catalogs`, root `lpm.overrides`, `pnpm-workspace.yaml`
+        // overrides/catalog, or root `lpm.toml` (under initial root stamp check)
+        // must all withhold state.
+        let initial_root_stamps = super::capture_workspace_root_config_stamps(root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*","forks/*"],"catalogs":{"default":{"react":"^19.0.0"}}}"#,
+        )
+        .unwrap();
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+        assert!(
+            !super::workspace_sync_noop_state_path(root).exists(),
+            "writer must withhold state when root catalogs changed since workspace discovery"
+        );
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*","forks/*"],"lpm":{"overrides":{"is-odd":"3.0.1"}}}"#,
+        )
+        .unwrap();
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+        assert!(
+            !super::workspace_sync_noop_state_path(root).exists(),
+            "writer must withhold state when root lpm.overrides changed since workspace discovery"
+        );
+        std::fs::write(root.join("package.json"), root_pkg_raw).unwrap();
+
+        std::fs::write(
+            root.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\n  - forks/*\noverrides:\n  is-odd: '3.0.1'\n",
+        )
+        .unwrap();
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+        assert!(
+            !super::workspace_sync_noop_state_path(root).exists(),
+            "writer must withhold state when pnpm-workspace.yaml overrides changed since discovery"
+        );
+        std::fs::remove_file(root.join("pnpm-workspace.yaml")).unwrap();
+
+        // An unstable discovery root-config check or a newly created root lpm.toml
+        // must withhold state even when package.json content is unchanged.
+        super::write_workspace_sync_noop_state_with_flags(
+            &workspace,
+            &target_inputs,
+            &options,
+            true,
+            None,
+            None,
+            super::InitialRootConfigCheck::Unstable,
+        );
+        assert!(
+            !super::workspace_sync_noop_state_path(root).exists(),
+            "writer must withhold state when discovery observed unstable root config stamps"
+        );
+        std::fs::write(root.join("lpm.toml"), "resolution-mode = \"highest\"\n").unwrap();
+        super::write_workspace_sync_noop_state_with_flags(
+            &workspace,
+            &target_inputs,
+            &options,
+            true,
+            None,
+            None,
+            super::InitialRootConfigCheck::Stable(initial_root_stamps),
+        );
+        assert!(
+            !super::workspace_sync_noop_state_path(root).exists(),
+            "writer must withhold state when root lpm.toml appeared after workspace discovery"
+        );
+        std::fs::remove_file(root.join("lpm.toml")).unwrap();
+        let restored_root_stamps = super::capture_workspace_root_config_stamps(root).unwrap();
+        super::write_workspace_sync_noop_state_with_flags(
+            &workspace,
+            &target_inputs,
+            &options,
+            true,
+            None,
+            None,
+            super::InitialRootConfigCheck::Stable(restored_root_stamps),
+        );
+        assert!(
+            super::workspace_sync_noop_state_path(root).exists(),
+            "writer must record state when root config stamps and manifests match discovery"
         );
     }
 }
