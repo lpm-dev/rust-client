@@ -1796,13 +1796,15 @@ pub(crate) fn needs_runtime_import_ast_walk(bytes: &[u8]) -> bool {
 }
 
 /// Edge-scanner variant of `needs_runtime_import_ast_walk` that also triggers
-/// when `module.require(...)`, computed `module['require'](...)`, or `\x`-escaped
-/// strings appear without a bare `require(...)` call in the same file.
+/// when `module.require(...)`, computed `module['require'](...)`, or any
+/// backslash-escaped `module[...]` key appears without a bare `require(...)`
+/// call in the same file.
 pub(crate) fn needs_edge_runtime_import_ast_walk(bytes: &[u8]) -> bool {
     contains_require_call_candidate(bytes, true)
         || contains_keyword_before_any(bytes, b"import", b"(<-")
         || memchr::memmem::find(bytes, b"\\u").is_some()
-        || memchr::memmem::find(bytes, b"\\x").is_some()
+        || (memchr::memmem::find(bytes, b"module").is_some()
+            && memchr::memchr(b'\\', bytes).is_some())
 }
 
 #[inline]

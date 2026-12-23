@@ -28,24 +28,24 @@ use oxc_ast::ast::{
     AssignmentTargetPropertyIdentifier, AssignmentTargetPropertyProperty, BindingIdentifier,
     BindingProperty, CallExpression, ChainElement, Class, Directive, ExportAllDeclaration,
     ExportFromDeclaration, ExportNamedDeclaration, Expression, FormalParameters, Function,
-    FunctionBody, IdentifierReference, ImportDeclaration, ImportExpression, JSXFragment,
-    JSXMemberExpression, JSXOpeningElement, JSXText, MethodDefinition, MethodDefinitionType,
-    ObjectMethodProperty, ObjectProperty, PrivateFieldExpression, PropertyDefinition,
-    PropertyDefinitionType, PropertyKey, RegExpLiteral, Statement, StaticBlock,
-    StaticMemberExpression, StringLiteral, TSAsExpression, TSClassImplements, TSEnumDeclaration,
-    TSEnumMember, TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration,
-    TSImportType, TSInterfaceDeclaration, TSMethodSignature, TSModuleReference,
-    TSNamespaceDeclaration, TSPropertySignature, TSSatisfiesExpression, TSType,
-    TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeAssertion, TSTypeName,
-    TSTypeParameterDeclaration, TSTypeParameterInstantiation, TemplateElement, ThrowStatement,
-    VariableDeclaration,
+    FunctionBody, IdentifierReference, ImportDeclaration, ImportExpression, JSXAttribute,
+    JSXAttributeName, JSXElementName, JSXFragment, JSXMemberExpression, JSXOpeningElement, JSXText,
+    MethodDefinition, MethodDefinitionType, ObjectMethodProperty, ObjectProperty,
+    PrivateFieldExpression, PropertyDefinition, PropertyDefinitionType, PropertyKey, RegExpLiteral,
+    Statement, StaticBlock, StaticMemberExpression, StringLiteral, TSAsExpression,
+    TSClassImplements, TSEnumDeclaration, TSEnumMember, TSExternalModuleDeclaration,
+    TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType, TSInterfaceDeclaration,
+    TSMethodSignature, TSModuleReference, TSNamespaceDeclaration, TSPropertySignature,
+    TSSatisfiesExpression, TSType, TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeAssertion,
+    TSTypeName, TSTypeParameterDeclaration, TSTypeParameterInstantiation, TemplateElement,
+    ThrowStatement, VariableDeclaration,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
     walk_accessor_property, walk_arrow_function_body, walk_assignment_target_property_identifier,
     walk_assignment_target_property_property, walk_binding_property, walk_call_expression,
     walk_class, walk_expression, walk_formal_parameters, walk_function, walk_function_body,
-    walk_import_expression, walk_jsx_fragment, walk_jsx_member_expression,
+    walk_import_expression, walk_jsx_attribute, walk_jsx_fragment, walk_jsx_member_expression,
     walk_jsx_opening_element, walk_method_definition, walk_object_method_property,
     walk_object_property, walk_property_definition, walk_statement, walk_static_block,
     walk_throw_statement, walk_ts_enum_declaration, walk_ts_external_module_declaration,
@@ -2792,6 +2792,14 @@ pub struct SmallWiringAstProfile {
     /// Total bytes across trimmed JSX text nodes inside function, arrow,
     /// method, or static-block bodies.
     pub function_body_jsx_text_bytes: usize,
+    /// Intrinsic JSX element tag names (`tag:...`) and JSX attribute names
+    /// (`attr:...`), tracked in their own bucket so intrinsic-only JSX wiring
+    /// files can be compared cleanly on formatting edits while rejecting
+    /// hollowing to `<></>` or `<a />`.
+    pub jsx_structural_ids: HashMap<String, usize>,
+    /// Subset of `jsx_structural_ids` occurring inside function, arrow,
+    /// method, or static-block bodies.
+    pub function_body_jsx_structural_ids: HashMap<String, usize>,
     /// `true` if a top-level function, arrow, method, or class static-block
     /// body is non-empty yet produced no runtime identifier, no dynamic import,
     /// and fewer than 16 tokenized literal/JSX bytes (e.g. `() => 30_000`,
@@ -3051,6 +3059,20 @@ pub fn extract_small_wiring_ast_profile(
                         .entry(tok.to_owned())
                         .or_default() += 1;
                 }
+            }
+        }
+
+        #[inline]
+        fn record_jsx_structural(&mut self, key: String) {
+            if self.in_type_decl == 0 {
+                if self.fn_body_depth > 0 {
+                    *self
+                        .profile
+                        .function_body_jsx_structural_ids
+                        .entry(key.clone())
+                        .or_default() += 1;
+                }
+                *self.profile.jsx_structural_ids.entry(key).or_default() += 1;
             }
         }
 
@@ -3507,8 +3529,41 @@ pub fn extract_small_wiring_ast_profile(
                 if self.fn_body_depth == 0 {
                     self.profile.has_top_level_jsx = true;
                 }
+                match &it.name {
+                    JSXElementName::Identifier(ident) => {
+                        self.record_jsx_structural(format!("tag:{}", ident.name.as_str()));
+                    }
+                    JSXElementName::NamespacedName(ns) => {
+                        self.record_jsx_structural(format!(
+                            "tag:{}:{}",
+                            ns.namespace.name.as_str(),
+                            ns.name.name.as_str()
+                        ));
+                    }
+                    _ => {}
+                }
             }
             walk_jsx_opening_element(self, it);
+        }
+        fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
+            if self.reached_floor() {
+                return;
+            }
+            if self.in_type_decl == 0 {
+                match &it.name {
+                    JSXAttributeName::Identifier(ident) => {
+                        self.record_jsx_structural(format!("attr:{}", ident.name.as_str()));
+                    }
+                    JSXAttributeName::NamespacedName(ns) => {
+                        self.record_jsx_structural(format!(
+                            "attr:{}:{}",
+                            ns.namespace.name.as_str(),
+                            ns.name.name.as_str()
+                        ));
+                    }
+                }
+            }
+            walk_jsx_attribute(self, it);
         }
         fn visit_jsx_fragment(&mut self, it: &JSXFragment<'a>) {
             if self.reached_floor() {

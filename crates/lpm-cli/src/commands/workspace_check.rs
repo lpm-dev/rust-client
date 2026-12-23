@@ -6830,6 +6830,24 @@ fn source_retains_two_thirds_of(
             if base_prof.has_top_level_jsx && !kept_prof.has_top_level_jsx {
                 return false;
             }
+            if !base_prof.jsx_structural_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.jsx_structural_ids,
+                    &base_prof.jsx_structural_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.function_body_jsx_structural_ids.is_empty() {
+                if !multiset_retains_two_thirds(
+                    &kept_prof.function_body_jsx_structural_ids,
+                    &base_prof.function_body_jsx_structural_ids,
+                ) {
+                    return false;
+                }
+                checked_any = true;
+            }
             if !base_prof.literal_tokens.is_empty()
                 && (base_prof.literal_bytes >= 16 || base_prof.has_top_level_jsx)
             {
@@ -14764,12 +14782,18 @@ deny = ["denied/*"]
             "(module?.['require'])('../../denied/s4');\n",
             "module['require' as const]('../../denied/s5');\n",
             "module['\\x72equire']('../../denied/s6');\n",
+            "module['re\\quire']('../../denied/s7');\n",
+            "module[`requ\\ire`]('../../denied/s8');\n",
+            "module['req\\\nuire']('../../denied/s9');\n",
+            "module['require\\\n']('../../denied/s10');\n",
+            "module['\\162equire']('../../denied/s11');\n",
         ]
         .iter()
         .enumerate()
         {
             let solo_dir = tempfile::tempdir().unwrap();
-            std::fs::write(solo_dir.path().join("index.ts"), src).unwrap();
+            let ext = if idx == 10 { "js" } else { "ts" };
+            std::fs::write(solo_dir.path().join(format!("index.{ext}")), src).unwrap();
             let solo_scan = lpm_ast::edges::scan_member_edges_checked(solo_dir.path()).unwrap();
             let solo_specs: Vec<&str> = solo_scan
                 .files
@@ -14915,6 +14939,7 @@ deny = ["denied/*"]
         let base_default_form = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <form><input required /><button disabled /></form>;\n";
         let stub_empty_frag =
             b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <></>;\n";
+        let kept_reformatted_form = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default (<form><input required/><button disabled/></form>);\n";
         assert!(
             !source_retains_two_thirds_of(
                 stub_empty_frag,
@@ -14923,6 +14948,29 @@ deny = ["denied/*"]
                 "form.tsx"
             ),
             "boolean JSX presence must not satisfy intactness when default-exported JSX is hollowed to `<></>`"
+        );
+        assert!(
+            source_retains_two_thirds_of(
+                kept_reformatted_form,
+                "form.tsx",
+                base_default_form,
+                "form.tsx"
+            ),
+            "reformatting intrinsic JSX (parentheses/spacing) must pass via jsx_structural_ids"
+        );
+
+        let base_const_form = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Form = <form><input required /><button disabled /></form>;\n";
+        let stub_const_frag = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Form = <></>;\n";
+        let stub_const_a = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Form = <a />;\n";
+        assert!(
+            !source_retains_two_thirds_of(stub_const_frag, "form.tsx", base_const_form, "form.tsx")
+                && !source_retains_two_thirds_of(
+                    stub_const_a,
+                    "form.tsx",
+                    base_const_form,
+                    "form.tsx"
+                ),
+            "binding name must not mask hollowed intrinsic JSX tags/attributes"
         );
 
         let base_this_sig = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport interface API { run(this: A & B & C): void; }\n";
