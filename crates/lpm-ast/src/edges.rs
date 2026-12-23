@@ -1204,10 +1204,14 @@ pub fn resolve_edge_targets_with_root(
     scan: &MemberEdgeScan,
     canonical_workspace_root: Option<&Path>,
 ) -> Vec<WorkspaceEdgeTarget> {
-    resolve_edge_targets_with_lexical_paths(member_rel_dir, edge, scan, canonical_workspace_root)
-        .into_iter()
-        .map(|entry| entry.target)
-        .collect()
+    resolve_edge_targets_with_nested_overlay(
+        member_rel_dir,
+        edge,
+        scan,
+        canonical_workspace_root,
+        None,
+        false,
+    )
 }
 
 /// Resolve a single `ModuleEdge` and preserve the exact pre-rewrite normalized
@@ -1218,6 +1222,55 @@ pub fn resolve_edge_targets_with_lexical_paths(
     edge: &ModuleEdge,
     scan: &MemberEdgeScan,
     canonical_workspace_root: Option<&Path>,
+) -> Vec<ResolvedWorkspaceEdgeTarget> {
+    resolve_edge_targets_with_nested_overlay_and_lexical_paths(
+        member_rel_dir,
+        edge,
+        scan,
+        canonical_workspace_root,
+        None,
+        false,
+    )
+}
+
+/// Parsed `package.json#imports` map (`#pattern` -> `Some(targets)` or `None` for explicit `null`).
+pub type SubpathImportsMap = HashMap<String, Option<Vec<String>>>;
+
+/// Overlay of dynamically discovered nested `package.json#imports` maps keyed by directory.
+pub type NestedSubpathImportsOverlay = HashMap<String, Arc<SubpathImportsMap>>;
+
+/// Resolve a single `ModuleEdge` with an optional overlay of additional nested
+/// `package.json#imports` maps (such as skipped-directory manifests discovered
+/// on demand) without cloning `MemberEdgeScan`, supporting case-insensitive
+/// directory lookups on macOS and Windows.
+pub fn resolve_edge_targets_with_nested_overlay(
+    member_rel_dir: &str,
+    edge: &ModuleEdge,
+    scan: &MemberEdgeScan,
+    canonical_workspace_root: Option<&Path>,
+    extra_nested_imports: Option<&NestedSubpathImportsOverlay>,
+    case_insensitive_dirs: bool,
+) -> Vec<WorkspaceEdgeTarget> {
+    resolve_edge_targets_with_nested_overlay_and_lexical_paths(
+        member_rel_dir,
+        edge,
+        scan,
+        canonical_workspace_root,
+        extra_nested_imports,
+        case_insensitive_dirs,
+    )
+    .into_iter()
+    .map(|entry| entry.target)
+    .collect()
+}
+
+fn resolve_edge_targets_with_nested_overlay_and_lexical_paths(
+    member_rel_dir: &str,
+    edge: &ModuleEdge,
+    scan: &MemberEdgeScan,
+    canonical_workspace_root: Option<&Path>,
+    extra_nested_imports: Option<&NestedSubpathImportsOverlay>,
+    case_insensitive_dirs: bool,
 ) -> Vec<ResolvedWorkspaceEdgeTarget> {
     let source_workspace_rel = if member_rel_dir.is_empty() || member_rel_dir == "." {
         edge.source_file.clone()
@@ -1302,16 +1355,41 @@ pub fn resolve_edge_targets_with_lexical_paths(
             // `package.json`), AND always also emit any matching `tsconfig.json`
             // `paths` targets because TypeScript consults `compilerOptions.paths`
             // before `package.json#imports`.
+            let has_extra = extra_nested_imports.is_some_and(|m| !m.is_empty());
             let (active_imports, active_base_dir): (
                 &HashMap<String, Option<Vec<String>>>,
                 Cow<'_, str>,
-            ) = if scan.nested_subpath_imports.is_empty() {
+            ) = if scan.nested_subpath_imports.is_empty() && !has_extra {
                 (&scan.subpath_imports, Cow::Borrowed(member_rel_dir))
             } else {
                 let mut dir_cursor = edge.source_file.rsplit_once('/').map_or("", |(d, _)| d);
                 let mut found_nested = None;
                 while !dir_cursor.is_empty() {
-                    if let Some(map) = scan.nested_subpath_imports.get(dir_cursor) {
+                    let norm_cursor = if case_insensitive_dirs {
+                        Some(dir_cursor.to_ascii_lowercase())
+                    } else {
+                        None
+                    };
+                    let overlay_hit = extra_nested_imports.and_then(|extra| {
+                        extra
+                            .get(dir_cursor)
+                            .or_else(|| norm_cursor.as_deref().and_then(|norm| extra.get(norm)))
+                    });
+                    let base_hit = if overlay_hit.is_some() {
+                        None
+                    } else {
+                        scan.nested_subpath_imports.get(dir_cursor).or_else(|| {
+                            if case_insensitive_dirs {
+                                scan.nested_subpath_imports
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(dir_cursor))
+                                    .map(|(_, v)| v)
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(map) = overlay_hit.map(Arc::as_ref).or(base_hit) {
                         let base = if member_rel_dir.is_empty() || member_rel_dir == "." {
                             Cow::Borrowed(dir_cursor)
                         } else {
