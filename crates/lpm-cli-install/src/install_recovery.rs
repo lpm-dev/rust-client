@@ -17,7 +17,7 @@ mod moves;
 mod source;
 pub use cancellation::cancellation_flag;
 
-const DIRECTORY: &str = "install-recovery";
+pub(crate) const DIRECTORY: &str = "install-recovery";
 const COMMITTED: &str = "committed";
 const RECORD_LIMIT: u64 = 32 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 128 * 1024 * 1024;

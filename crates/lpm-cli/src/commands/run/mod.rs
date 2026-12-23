@@ -67,56 +67,60 @@ pub fn try_run_multi_sync(
         on_commit()?;
         return list_scripts(project_dir, json_output).map(Some);
     }
-    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
-    reject_direct_hidden_scripts(scripts)?;
-    let (pkg_content, package) = read_optional_package_with_content(project_dir);
-    let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
-    let plan = prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package.clone())?;
-    // Remote task cache requires an authenticated SessionManager and async
-    // background-upload drain (`finish_background_work`); fall back before
-    // probing runtimes so engine warnings are never emitted twice.
-    if !no_cache && crate::commands::remote_cache::remote_cache_requested(plan.config.as_ref()) {
-        return Ok(None);
-    }
-    // Refreshing injected copies installs, which runs async.
-    if sync_injected::may_follow(project_dir, &plan.task_names()) {
-        return Ok(None);
-    }
-    // Authorize the project folder before probing project-local `node_modules/.bin/node`
-    // or running dependency freshness checks.
-    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
-    let preloaded = pkg_content.as_deref().zip(package.as_ref());
-    if matches!(
-        crate::verify_deps::verify_deps_sync(
-            crate::verify_deps_config::VerifyDepsCommand::Run,
+    lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
+        crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
+        reject_direct_hidden_scripts(scripts)?;
+        let (pkg_content, package) = read_optional_package_with_content(project_dir);
+        let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
+        let plan =
+            prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package.clone())?;
+        // Remote task cache requires an authenticated SessionManager and async
+        // background-upload drain (`finish_background_work`); fall back before
+        // probing runtimes so engine warnings are never emitted twice.
+        if !no_cache && crate::commands::remote_cache::remote_cache_requested(plan.config.as_ref())
+        {
+            return Ok(None);
+        }
+        // Refreshing injected copies installs, which runs async.
+        if sync_injected::may_follow(project_dir, &plan.task_names()) {
+            return Ok(None);
+        }
+        // Authorize the project folder before probing project-local `node_modules/.bin/node`
+        // or running dependency freshness checks.
+        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        let preloaded = pkg_content.as_deref().zip(package.as_ref());
+        if matches!(
+            crate::verify_deps::verify_deps_sync(
+                crate::verify_deps_config::VerifyDepsCommand::Run,
+                project_dir,
+                no_verify_deps,
+                preloaded,
+            )?,
+            crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+        ) {
+            return Ok(None);
+        }
+        let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
+            return Ok(None);
+        };
+        on_commit()?;
+        run_single_package_plan_sync(
             project_dir,
-            no_verify_deps,
-            preloaded,
-        )?,
-        crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
-    ) {
-        return Ok(None);
-    }
-    let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
-        return Ok(None);
-    };
-    on_commit()?;
-    run_single_package_plan_sync(
-        project_dir,
-        scripts,
-        extra_args,
-        env_mode,
-        parallel,
-        continue_on_error,
-        stream,
-        no_cache,
-        json_output,
-        &bin_hint,
-        None,
-        &plan,
-    )
-    .finish()?;
-    Ok(Some(()))
+            scripts,
+            extra_args,
+            env_mode,
+            parallel,
+            continue_on_error,
+            stream,
+            no_cache,
+            json_output,
+            &bin_hint,
+            None,
+            &plan,
+        )
+        .finish()?;
+        Ok(Some(()))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -355,47 +359,37 @@ pub(crate) fn read_workspace_root_tasks_config(
     }
 }
 
-pub(super) fn read_effective_lpm_json_for_project(
+fn read_local_and_root_tasks_lpm_json_for_project(
     project_dir: &Path,
     package: Option<&lpm_workspace::PackageJson>,
-) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
+) -> Result<(Option<lpm_runner::lpm_json::LpmJsonConfig>, bool), LpmError> {
     let member_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
-    merge_effective_lpm_json_for_project(project_dir, member_config, package)
+    merge_local_and_root_tasks_lpm_json(project_dir, member_config, package)
 }
 
-pub(super) fn merge_effective_lpm_json_for_project(
+fn merge_local_and_root_tasks_lpm_json(
     project_dir: &Path,
     member_config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
     package: Option<&lpm_workspace::PackageJson>,
-) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
+) -> Result<(Option<lpm_runner::lpm_json::LpmJsonConfig>, bool), LpmError> {
     let Some(location) = lpm_workspace::find_workspace_location(project_dir)
         .map_err(|error| LpmError::Workspace(error.to_string()))?
     else {
-        return Ok(member_config);
+        return Ok((member_config, false));
     };
     if lpm_workspace::is_same_directory(&location.root, project_dir) {
-        return lpm_runner::lpm_json::apply_workspace_env_contract(
-            project_dir,
-            member_config,
-            None,
-        )
-        .map_err(LpmError::EnvValidation);
+        return Ok((member_config, true));
     }
     let Some(member_dir) = location.member else {
-        return Ok(member_config);
+        return Ok((member_config, false));
     };
     if location.undeclared_project.is_some()
         || !lpm_workspace::is_same_directory(member_dir, project_dir)
     {
-        return Ok(member_config);
+        return Ok((member_config, false));
     }
     let Some(root_config) = read_workspace_root_tasks_config(&location.root)? else {
-        return lpm_runner::lpm_json::apply_workspace_env_contract(
-            project_dir,
-            member_config,
-            None,
-        )
-        .map_err(LpmError::EnvValidation);
+        return Ok((member_config, true));
     };
     let empty_scripts = HashMap::new();
     let scripts = package.map_or(&empty_scripts, |pkg| &pkg.scripts);
@@ -405,8 +399,36 @@ pub(super) fn merge_effective_lpm_json_for_project(
         member_config,
         scripts,
     );
-    lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, merged, None)
-        .map_err(LpmError::EnvValidation)
+    Ok((merged, true))
+}
+
+pub(super) fn read_effective_lpm_json_for_project(
+    project_dir: &Path,
+    package: Option<&lpm_workspace::PackageJson>,
+) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
+    let (merged, in_declared_workspace) =
+        read_local_and_root_tasks_lpm_json_for_project(project_dir, package)?;
+    if in_declared_workspace {
+        lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, merged, None)
+            .map_err(LpmError::EnvValidation)
+    } else {
+        Ok(merged)
+    }
+}
+
+pub(super) fn merge_effective_lpm_json_for_project(
+    project_dir: &Path,
+    member_config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
+    package: Option<&lpm_workspace::PackageJson>,
+) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
+    let (merged, in_declared_workspace) =
+        merge_local_and_root_tasks_lpm_json(project_dir, member_config, package)?;
+    if in_declared_workspace {
+        lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, merged, None)
+            .map_err(LpmError::EnvValidation)
+    } else {
+        Ok(merged)
+    }
 }
 
 fn prepare_single_package_task_plan(
@@ -648,6 +670,16 @@ fn execute_single_package_task_plan(
 /// Returns `Ok(None)` when managed runtime download or remote task caching
 /// requires the async path.
 pub fn try_run_external_shortcut_sync(
+    project_dir: &Path,
+    args: &[String],
+    json_output: bool,
+) -> Result<Option<()>, LpmError> {
+    lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
+        try_run_external_shortcut_sync_inner(project_dir, args, json_output)
+    })
+}
+
+fn try_run_external_shortcut_sync_inner(
     project_dir: &Path,
     args: &[String],
     json_output: bool,

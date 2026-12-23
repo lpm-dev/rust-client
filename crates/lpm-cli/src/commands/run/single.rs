@@ -695,31 +695,33 @@ pub fn try_exec_sync(
     no_verify_deps: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
-    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
-    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
-    if matches!(
-        crate::verify_deps::verify_deps_sync(
-            crate::verify_deps_config::VerifyDepsCommand::Exec,
+    lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
+        crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
+        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        if matches!(
+            crate::verify_deps::verify_deps_sync(
+                crate::verify_deps_config::VerifyDepsCommand::Exec,
+                project_dir,
+                no_verify_deps,
+                None,
+            )?,
+            crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+        ) {
+            return Ok(None);
+        }
+        let Some(bin_hint) = super::runtime::try_prepare_runtime_sync(project_dir, false)? else {
+            return Ok(None);
+        };
+        exec_with_hint(
             project_dir,
-            no_verify_deps,
-            None,
-        )?,
-        crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
-    ) {
-        return Ok(None);
-    }
-    let Some(bin_hint) = super::runtime::try_prepare_runtime_sync(project_dir, false)? else {
-        return Ok(None);
-    };
-    exec_with_hint(
-        project_dir,
-        command_name,
-        extra_args,
-        env_mode,
-        no_env_check,
-        &bin_hint,
-    )?;
-    Ok(Some(()))
+            command_name,
+            extra_args,
+            env_mode,
+            no_env_check,
+            &bin_hint,
+        )?;
+        Ok(Some(()))
+    })
 }
 
 pub async fn exec(
@@ -792,26 +794,28 @@ pub fn try_run_file_sync(
     plain_node: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
-    check_file_target_within_focus(project_dir, file_path)?;
-    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
-    if matches!(
-        crate::verify_deps::verify_deps_sync(
-            crate::verify_deps_config::VerifyDepsCommand::Run,
-            project_dir,
-            no_verify_deps,
-            None,
-        )?,
-        crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
-    ) {
-        return Ok(None);
-    }
-    let Some(bin_hint) = super::runtime::try_prepare_runtime_sync(project_dir, false)? else {
-        return Ok(None);
-    };
-    lpm_runner::script::set_skip_env_validation(no_env_check);
-    let options = exec_options(env_mode, no_env_check, plain_node, bin_hint);
-    exec_once(project_dir, file_path, extra_args, &options)?;
-    Ok(Some(()))
+    lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
+        check_file_target_within_focus(project_dir, file_path)?;
+        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        if matches!(
+            crate::verify_deps::verify_deps_sync(
+                crate::verify_deps_config::VerifyDepsCommand::Run,
+                project_dir,
+                no_verify_deps,
+                None,
+            )?,
+            crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+        ) {
+            return Ok(None);
+        }
+        let Some(bin_hint) = super::runtime::try_prepare_runtime_sync(project_dir, false)? else {
+            return Ok(None);
+        };
+        lpm_runner::script::set_skip_env_validation(no_env_check);
+        let options = exec_options(env_mode, no_env_check, plain_node, bin_hint);
+        exec_once(project_dir, file_path, extra_args, &options)?;
+        Ok(Some(()))
+    })
 }
 
 /// Execute a source file directly, auto-detecting the runtime.

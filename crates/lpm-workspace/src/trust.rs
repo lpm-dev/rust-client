@@ -41,7 +41,7 @@ use std::collections::HashMap;
 ///   Existing entries in a Legacy array are preserved during the upgrade —
 ///   they become Rich entries with `binding: None` (name only, no integrity,
 ///   no script hash).
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum TrustedDependencies {
     /// Legacy form: `["esbuild", "sharp"]`. Bare package names with no

@@ -37,7 +37,8 @@ pub use compat::{
 pub use discovery::{
     DirectoryIdentity, EnvContractWorkspace, LpmHomeAtProjectState, OpenWorkspaceRoot,
     PnpmWorkspacePatchSettings, PublishProjectionContext, PublishWorkspaceGeneration, Workspace,
-    WorkspaceLocation, WorkspaceMember, WorkspaceMemberMatcher,
+    WorkspaceDiscoveryWatchSnapshot, WorkspaceDiscoveryWatchTargets, WorkspaceLocation,
+    WorkspaceMember, WorkspaceMemberMatcher, WorkspaceWatchTimestamp, WorkspaceWatchedDir,
     capture_publish_workspace_generation_from_open_root, collect_all_dependencies,
     directory_identity, discover_release_workspace_from_open_root,
     discover_release_workspace_with_generation_from_open_root, discover_workspace,
@@ -51,7 +52,8 @@ pub use discovery::{
     read_pnpm_workspace_patch_settings, read_pnpm_workspace_public_hoist_patterns,
     read_pnpm_workspace_resolution_mode, read_pnpm_workspace_verify_deps_before_run,
     read_publish_projection_from_open_root, read_workspace_root_package, workspace_declares_member,
-    workspace_discovery_watch_dirs, workspace_manifest_paths_from_open_root,
+    workspace_discovery_watch_dirs, workspace_discovery_watch_snapshot,
+    workspace_discovery_watch_targets, workspace_manifest_paths_from_open_root,
     yarnrc_defines_catalogs,
 };
 pub use error::WorkspaceError;
@@ -65,9 +67,9 @@ pub use package_json::{
     NamedQueryConfig, NamedQueryRule, PackageJson, PatchedDependencyEntry, PeerDependencyMeta,
     PeerDependencyRules, PeerDepsResult, PnpmRaw, WorkspaceInjection, WorkspacesConfig,
     manifest_bytes_may_contain_bin, package_json_from_value, parse_bin_field,
-    parse_dev_engines_package_manager, parse_name_and_bin_field, parse_named_queries_object,
-    parse_named_query_config, parse_peer_dependencies, parse_unshadowed_peer_dependencies,
-    read_package_json, read_peer_dependencies,
+    parse_dev_engines_package_manager, parse_env_contract_package_json, parse_name_and_bin_field,
+    parse_named_queries_object, parse_named_query_config, parse_peer_dependencies,
+    parse_unshadowed_peer_dependencies, read_package_json, read_peer_dependencies,
 };
 pub use protocols::{
     CatalogProtocolError, CatalogProtocolResolution, resolve_catalog_protocol,

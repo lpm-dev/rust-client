@@ -812,6 +812,131 @@ fn is_workspace_member_dir_under(ws_root: &Path, candidate: &Path) -> bool {
             .any(|c| c.as_os_str() == std::ffi::OsStr::new("node_modules"))
 }
 
+/// Return `true` only when `link_target` is a relative path of the form
+/// `(../)* (Normal)+` (optional `.`), with no `..` after any `Normal` segment.
+/// Because `..` only climbs through an already-verified canonical real parent
+/// directory and never collapses an unverified intermediate symlink component,
+/// lexical normalization is equivalent to filesystem canonicalization once the
+/// target components under `ws_root` are verified as real directories.
+fn is_simple_relative_link_target(link_target: &Path) -> bool {
+    let mut seen_normal = false;
+    for component in link_target.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => return false,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if seen_normal {
+                    return false;
+                }
+            }
+            std::path::Component::Normal(_) => {
+                seen_normal = true;
+            }
+        }
+    }
+    seen_normal
+}
+
+fn lexically_normalize_path(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(part) => out.push(part),
+        }
+    }
+    Some(out)
+}
+
+#[cfg(windows)]
+fn metadata_is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+#[cfg(not(windows))]
+fn metadata_is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeModulesDirKind {
+    Missing,
+    RealDir,
+    SymlinkOrOther,
+}
+
+#[derive(Default)]
+struct TsFastResolveContext {
+    node_modules_kind: HashMap<PathBuf, NodeModulesDirKind>,
+    verified_real_dirs: std::collections::HashSet<PathBuf>,
+}
+
+impl TsFastResolveContext {
+    fn node_modules_kind(&mut self, dir: &Path) -> NodeModulesDirKind {
+        if let Some(&cached) = self.node_modules_kind.get(dir) {
+            return cached;
+        }
+        let kind = match std::fs::symlink_metadata(dir.join("node_modules")) {
+            Ok(meta) if meta.is_dir() && !metadata_is_symlink_or_reparse(&meta) => {
+                NodeModulesDirKind::RealDir
+            }
+            Ok(meta) if meta.is_dir() || metadata_is_symlink_or_reparse(&meta) => {
+                NodeModulesDirKind::SymlinkOrOther
+            }
+            _ => NodeModulesDirKind::Missing,
+        };
+        self.node_modules_kind.insert(dir.to_path_buf(), kind);
+        kind
+    }
+
+    fn is_verified_real_dir(&mut self, path: &Path) -> bool {
+        if self.verified_real_dirs.contains(path) {
+            return true;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.is_dir() || metadata_is_symlink_or_reparse(&meta) {
+            return false;
+        }
+        self.verified_real_dirs.insert(path.to_path_buf());
+        true
+    }
+
+    /// Verify that every component of `candidate` below `ws_root` is a real
+    /// non-symlink, non-reparse directory, memoizing verified ancestor
+    /// directories so shared parents like `packages/` are statted once across a chain.
+    fn is_real_dir_under_root(&mut self, ws_root: &Path, candidate: &Path) -> bool {
+        let Ok(rel) = candidate.strip_prefix(ws_root) else {
+            return false;
+        };
+        if rel.as_os_str().is_empty() {
+            return false;
+        }
+        let mut cursor = ws_root.to_path_buf();
+        for component in rel.components() {
+            let std::path::Component::Normal(name) = component else {
+                return false;
+            };
+            cursor.push(name);
+            if !self.is_verified_real_dir(&cursor) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Resolve a dependency edge from `owner_dir` using only local filesystem links
 /// (`link:`/`file:`/`portal:`/`workspace:./...` or installed `node_modules`)
 /// without enumerating the entire workspace.
@@ -825,6 +950,7 @@ fn try_resolve_dep_without_discovery(
     owner_dir: &Path,
     dep_name: &str,
     spec: &str,
+    ctx: &mut TsFastResolveContext,
 ) -> Result<Option<PathBuf>, ()> {
     let trimmed = spec.trim();
     if let Some(rel) = trimmed
@@ -844,13 +970,38 @@ fn try_resolve_dep_without_discovery(
     // Walk `owner_dir` up to `ws_root` checking `node_modules/<dep_name>`.
     let mut cur = owner_dir;
     loop {
-        let nm_dep = cur.join("node_modules").join(dep_name);
-        if std::fs::symlink_metadata(&nm_dep).is_ok() {
-            let target = plain_canonical_path(&nm_dep);
-            if target.is_dir() {
-                return Ok(is_workspace_member_dir_under(ws_root, &target).then_some(target));
+        let nm_kind = ctx.node_modules_kind(cur);
+        if nm_kind != NodeModulesDirKind::Missing {
+            let nm_dir = cur.join("node_modules");
+            let nm_dep = nm_dir.join(dep_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&nm_dep) {
+                let lexical_parent_is_real = nm_kind == NodeModulesDirKind::RealDir
+                    && !dep_name.contains('\\')
+                    && match dep_name.split_once('/') {
+                        Some((scope, rest)) if !rest.contains('/') => {
+                            ctx.is_verified_real_dir(&nm_dir.join(scope))
+                        }
+                        Some(_) => false,
+                        None => true,
+                    };
+                if lexical_parent_is_real
+                    && metadata_is_symlink_or_reparse(&meta)
+                    && let Ok(link_target) = std::fs::read_link(&nm_dep)
+                    && is_simple_relative_link_target(&link_target)
+                    && let Some(nm_parent) = nm_dep.parent()
+                    && let Some(normalized) =
+                        lexically_normalize_path(&nm_parent.join(&link_target))
+                    && is_workspace_member_dir_under(ws_root, &normalized)
+                    && ctx.is_real_dir_under_root(ws_root, &normalized)
+                {
+                    return Ok(Some(normalized));
+                }
+                let target = plain_canonical_path(&nm_dep);
+                if target.is_dir() {
+                    return Ok(is_workspace_member_dir_under(ws_root, &target).then_some(target));
+                }
+                return Ok(None);
             }
-            return Ok(None);
         }
         if cur == ws_root {
             break;
@@ -862,6 +1013,31 @@ fn try_resolve_dep_without_discovery(
     }
 
     Err(())
+}
+
+#[derive(Default, serde::Deserialize)]
+struct TsEligibilityDepEdges {
+    #[serde(default)]
+    dependencies: HashMap<String, String>,
+    #[serde(default, rename = "devDependencies")]
+    dev_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "optionalDependencies")]
+    optional_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "peerDependencies")]
+    peer_dependencies: HashMap<String, String>,
+}
+
+fn parse_ts_eligibility_deps(stripped: &str) -> Option<TsEligibilityDepEdges> {
+    if let Ok(fast) = serde_json::from_str::<TsEligibilityDepEdges>(stripped) {
+        return Some(fast);
+    }
+    let pkg = serde_json::from_str::<lpm_workspace::PackageJson>(stripped).ok()?;
+    Some(TsEligibilityDepEdges {
+        dependencies: pkg.dependencies,
+        dev_dependencies: pkg.dev_dependencies,
+        optional_dependencies: pkg.optional_dependencies,
+        peer_dependencies: pkg.peer_dependencies,
+    })
 }
 
 /// Fast O(reachable workspace members) eligibility check that avoids reading all
@@ -877,25 +1053,35 @@ fn try_fast_workspace_ts_eligibility(ws_root: &Path, canonical_project: &Path) -
         start_dir = start_dir.parent()?.to_path_buf();
     }
 
+    let mut ctx = TsFastResolveContext::default();
     let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
     visited.insert(start_dir.clone());
     queue.push_back(start_dir.clone());
 
     while let Some(dir) = queue.pop_front() {
-        let (has_entry, has_bin) = dir_ts_flags_direct(&dir);
-        if has_entry || has_bin {
+        let raw = lpm_common::read_text_file_capped(
+            &dir.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()?;
+        let stripped = lpm_common::strip_utf8_bom_str(&raw);
+        if raw_manifest_might_contain_ts(stripped)
+            && let Ok(doc) = serde_json::from_str::<serde_json::Value>(stripped)
+            && (manifest_declares_executable_ts_entrypoint(&doc)
+                || manifest_declares_executable_ts_bin(&doc))
+        {
             return Some(true);
         }
-        let pkg = lpm_workspace::read_package_json(&dir.join("package.json")).ok()?;
-        for (dep_name, spec) in pkg
+        let deps = parse_ts_eligibility_deps(stripped)?;
+        for (dep_name, spec) in deps
             .dependencies
             .iter()
-            .chain(pkg.dev_dependencies.iter())
-            .chain(pkg.optional_dependencies.iter())
-            .chain(pkg.peer_dependencies.iter())
+            .chain(deps.dev_dependencies.iter())
+            .chain(deps.optional_dependencies.iter())
+            .chain(deps.peer_dependencies.iter())
         {
-            match try_resolve_dep_without_discovery(ws_root, &dir, dep_name, spec) {
+            match try_resolve_dep_without_discovery(ws_root, &dir, dep_name, spec, &mut ctx) {
                 Ok(Some(member_dir)) => {
                     if visited.insert(member_dir.clone()) {
                         queue.push_back(member_dir);
@@ -908,14 +1094,19 @@ fn try_fast_workspace_ts_eligibility(ws_root: &Path, canonical_project: &Path) -
     }
 
     if start_dir != ws_root {
-        let root_pkg = lpm_workspace::read_package_json(&ws_root.join("package.json")).ok()?;
-        for (dep_name, spec) in root_pkg
+        let root_raw = lpm_common::read_text_file_capped(
+            &ws_root.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()?;
+        let root_deps = parse_ts_eligibility_deps(lpm_common::strip_utf8_bom_str(&root_raw))?;
+        for (dep_name, spec) in root_deps
             .dependencies
             .iter()
-            .chain(root_pkg.dev_dependencies.iter())
-            .chain(root_pkg.optional_dependencies.iter())
+            .chain(root_deps.dev_dependencies.iter())
+            .chain(root_deps.optional_dependencies.iter())
         {
-            match try_resolve_dep_without_discovery(ws_root, ws_root, dep_name, spec) {
+            match try_resolve_dep_without_discovery(ws_root, ws_root, dep_name, spec, &mut ctx) {
                 Ok(Some(member_dir)) => {
                     if !visited.contains(&member_dir) {
                         let (_, has_bin) = dir_ts_flags_direct(&member_dir);
@@ -1963,5 +2154,126 @@ mod tests {
             r#"{"exports":"./src/index.%74s"}"#
         ));
         assert!(eligible_workspace_root_for_project(&app_dir).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ts_eligibility_resolves_relative_links_through_symlinked_node_modules_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let web_dir = root.join("apps/web");
+        let decoy_dir = root.join("apps/web/lib");
+        let shared_nm = root.join("shared/node_modules");
+        let real_lib = root.join("shared/lib");
+        let scope_store = root.join("store/deep/scope");
+        let scoped_ts = root.join("store/packages/tsdep");
+        let scoped_decoy = root.join("apps/packages/tsdep");
+        for p in [
+            &web_dir,
+            &decoy_dir,
+            &shared_nm,
+            &real_lib,
+            &scope_store,
+            &scoped_ts,
+            &scoped_decoy,
+        ] {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["apps/*","shared/*","store/packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            decoy_dir.join("package.json"),
+            r#"{"name":"decoy","version":"1.0.0","main":"./index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            real_lib.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0","main":"./index.ts"}"#,
+        )
+        .unwrap();
+        fs::write(
+            web_dir.join("package.json"),
+            r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"lib":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../../shared/node_modules", web_dir.join("node_modules"))
+            .unwrap();
+        std::os::unix::fs::symlink("../lib", shared_nm.join("lib")).unwrap();
+
+        assert_eq!(
+            try_fast_workspace_ts_eligibility(&root, &web_dir),
+            Some(true),
+            "symlinked node_modules must resolve relative link against physical directory"
+        );
+
+        // Now test a real node_modules containing a symlinked @scope directory.
+        let app2 = root.join("apps/scoped");
+        fs::create_dir_all(app2.join("node_modules")).unwrap();
+        fs::write(
+            scoped_decoy.join("package.json"),
+            r#"{"name":"@acme/tsdep","version":"1.0.0","main":"./index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            scoped_ts.join("package.json"),
+            r#"{"name":"@acme/tsdep","version":"1.0.0","main":"./index.ts"}"#,
+        )
+        .unwrap();
+        fs::write(
+            app2.join("package.json"),
+            r#"{"name":"@acme/scoped","version":"1.0.0","dependencies":{"@acme/tsdep":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../../../store/deep/scope", app2.join("node_modules/@acme"))
+            .unwrap();
+        std::os::unix::fs::symlink("../../packages/tsdep", scope_store.join("tsdep")).unwrap();
+
+        assert_eq!(
+            try_fast_workspace_ts_eligibility(&root, &app2),
+            Some(true),
+            "symlinked @scope directory must resolve relative link against physical directory"
+        );
+
+        // Relative link with `..` after a symlinked intermediate component
+        // (`../../../alias/../lib`) must fall back to filesystem canonicalization
+        // rather than lexically cancelling `alias/..`.
+        let app3 = root.join("apps/midlink");
+        let packages_child = root.join("packages/child");
+        let packages_lib = root.join("packages/lib");
+        let root_decoy_lib = root.join("lib");
+        for p in [
+            app3.join("node_modules"),
+            packages_child,
+            packages_lib.clone(),
+            root_decoy_lib.clone(),
+        ] {
+            fs::create_dir_all(&p).unwrap();
+        }
+        fs::write(
+            root_decoy_lib.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0","main":"./index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            packages_lib.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0","main":"./index.ts"}"#,
+        )
+        .unwrap();
+        fs::write(
+            app3.join("package.json"),
+            r#"{"name":"@acme/midlink","version":"1.0.0","dependencies":{"lib":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("packages/child", root.join("alias")).unwrap();
+        std::os::unix::fs::symlink("../../../alias/../lib", app3.join("node_modules/lib")).unwrap();
+
+        assert_eq!(
+            try_fast_workspace_ts_eligibility(&root, &app3),
+            Some(true),
+            "relative link with `..` after a symlink component must canonicalize rather than cancel lexically"
+        );
     }
 }

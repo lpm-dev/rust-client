@@ -486,12 +486,23 @@ async fn run_selected_workspace_install(
                 async {
         let discovery_started = Instant::now();
         let pre_discovery_root_stamp = capture_root_manifest_stamp(&workspace_root);
+        let pre_discovery_root_config_stamps =
+            sync_noop::capture_workspace_root_config_stamps(&workspace_root);
         let workspace = Arc::new(discover_recursive_workspace(cwd)?);
         let post_discovery_root_stamp = capture_root_manifest_stamp(&workspace.root);
+        let post_discovery_root_config_stamps =
+            sync_noop::capture_workspace_root_config_stamps(&workspace.root);
         let root_manifest_stamp = stable_discovery_root_manifest_stamp(
             pre_discovery_root_stamp,
             post_discovery_root_stamp,
         );
+        let initial_root_config_check = match (
+            pre_discovery_root_config_stamps,
+            post_discovery_root_config_stamps,
+        ) {
+            (Some(pre), Some(post)) if pre == post => sync_noop::InitialRootConfigCheck::Stable(pre),
+            _ => sync_noop::InitialRootConfigCheck::Unstable,
+        };
         if workspace.root != workspace_root {
             return Err(LpmError::Workspace(format!(
                 "workspace root changed while waiting for the install transaction ({} -> {}); \
@@ -1555,6 +1566,7 @@ async fn run_selected_workspace_install(
                 effective_selection.selects_everything(),
                 workspace_lockfile_coordinator.sync_noop_lockfile_flags(),
                 Some(initial_engine_strict),
+                initial_root_config_check,
             );
         }
 
