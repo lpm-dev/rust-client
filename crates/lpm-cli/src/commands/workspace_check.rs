@@ -6676,9 +6676,9 @@ fn multiset_retains_two_thirds(
 /// files with `<= 3` non-import lines, `<= 300` code bytes, and `>= 4` total
 /// lines, when at least two-thirds of all non-comment lines AND two-thirds of
 /// every non-empty AST profile bucket — runtime references, function-body
-/// references, dynamic imports, body literals, JSX presence and JSX text, local
-/// value/type exports, large string/template/regex literals, value structural
-/// symbols, destructuring/assignment binding keys, and type/ambient
+/// references, dynamic imports, body literals, JSX presence, JSX tags/attributes,
+/// JSX text, local value/type exports, large string/template/regex literals, value
+/// structural symbols, destructuring/assignment binding keys, and type/ambient
 /// declarations — remain intact with no unsignaled non-empty function body; or,
 /// for pure barrel files with zero implementation lines, when at least one base
 /// line survives).
@@ -6830,19 +6830,31 @@ fn source_retains_two_thirds_of(
             if base_prof.has_top_level_jsx && !kept_prof.has_top_level_jsx {
                 return false;
             }
-            if !base_prof.jsx_structural_ids.is_empty() {
+            if !base_prof.jsx_tag_ids.is_empty() {
+                if !multiset_retains_two_thirds(&kept_prof.jsx_tag_ids, &base_prof.jsx_tag_ids) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.function_body_jsx_tag_ids.is_empty() {
                 if !multiset_retains_two_thirds(
-                    &kept_prof.jsx_structural_ids,
-                    &base_prof.jsx_structural_ids,
+                    &kept_prof.function_body_jsx_tag_ids,
+                    &base_prof.function_body_jsx_tag_ids,
                 ) {
                     return false;
                 }
                 checked_any = true;
             }
-            if !base_prof.function_body_jsx_structural_ids.is_empty() {
+            if !base_prof.jsx_attr_ids.is_empty() {
+                if !multiset_retains_two_thirds(&kept_prof.jsx_attr_ids, &base_prof.jsx_attr_ids) {
+                    return false;
+                }
+                checked_any = true;
+            }
+            if !base_prof.function_body_jsx_attr_ids.is_empty() {
                 if !multiset_retains_two_thirds(
-                    &kept_prof.function_body_jsx_structural_ids,
-                    &base_prof.function_body_jsx_structural_ids,
+                    &kept_prof.function_body_jsx_attr_ids,
+                    &base_prof.function_body_jsx_attr_ids,
                 ) {
                     return false;
                 }
@@ -14971,6 +14983,43 @@ deny = ["denied/*"]
                     "form.tsx"
                 ),
             "binding name must not mask hollowed intrinsic JSX tags/attributes"
+        );
+
+        // JSX tag names and attribute names must be checked independently, and
+        // top-level JSX tags/attributes must stay disjoint from function-body JSX.
+        let base_attr_heavy_form = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <form hidden noValidate><input autoFocus required /><button disabled formNoValidate /></form>;\n";
+        let stub_attrs_only_a = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <a hidden noValidate autoFocus required disabled formNoValidate />;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_attrs_only_a,
+                "form.tsx",
+                base_attr_heavy_form,
+                "form.tsx"
+            ),
+            "surviving JSX attribute names must not mask complete removal of intrinsic tags"
+        );
+
+        let stub_unused_fn_jsx = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport default <></>; function unused() { return <form><input required /><button disabled /></form>; }\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_unused_fn_jsx,
+                "form.tsx",
+                base_default_form,
+                "form.tsx"
+            ),
+            "JSX inside an unused function body must not mask hollowed top-level JSX"
+        );
+
+        let base_fn_jsx_iframe = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Frame = () => <iframe src=\"https://pay.example/checkout\" sandbox=\"allow-scripts\" />;\n";
+        let stub_fn_jsx_div = b"import './a.css';\nimport './b.css';\nimport './c.css';\nexport const Frame = () => <div src=\"https://pay.example/checkout\" sandbox=\"allow-scripts\" />;\n";
+        assert!(
+            !source_retains_two_thirds_of(
+                stub_fn_jsx_div,
+                "frame.tsx",
+                base_fn_jsx_iframe,
+                "frame.tsx"
+            ),
+            "replacing an intrinsic tag inside a function body must fail function_body_jsx_tag_ids even when attributes and URLs survive"
         );
 
         let base_this_sig = b"import type { A } from 'a';\nimport type { B } from 'b';\nimport type { C } from 'c';\nexport interface API { run(this: A & B & C): void; }\n";

@@ -2792,14 +2792,18 @@ pub struct SmallWiringAstProfile {
     /// Total bytes across trimmed JSX text nodes inside function, arrow,
     /// method, or static-block bodies.
     pub function_body_jsx_text_bytes: usize,
-    /// Intrinsic JSX element tag names (`tag:...`) and JSX attribute names
-    /// (`attr:...`), tracked in their own bucket so intrinsic-only JSX wiring
-    /// files can be compared cleanly on formatting edits while rejecting
-    /// hollowing to `<></>` or `<a />`.
-    pub jsx_structural_ids: HashMap<String, usize>,
-    /// Subset of `jsx_structural_ids` occurring inside function, arrow,
+    /// Top-level intrinsic/namespaced JSX element tag names (outside any
+    /// function body), kept separate from attribute names and function-body JSX
+    /// so neither attributes nor unused helper functions can mask removed tags.
+    pub jsx_tag_ids: HashMap<String, usize>,
+    /// Intrinsic/namespaced JSX element tag names inside function, arrow,
     /// method, or static-block bodies.
-    pub function_body_jsx_structural_ids: HashMap<String, usize>,
+    pub function_body_jsx_tag_ids: HashMap<String, usize>,
+    /// Top-level JSX attribute names (outside any function body).
+    pub jsx_attr_ids: HashMap<String, usize>,
+    /// JSX attribute names inside function, arrow, method, or static-block
+    /// bodies.
+    pub function_body_jsx_attr_ids: HashMap<String, usize>,
     /// `true` if a top-level function, arrow, method, or class static-block
     /// body is non-empty yet produced no runtime identifier, no dynamic import,
     /// and fewer than 16 tokenized literal/JSX bytes (e.g. `() => 30_000`,
@@ -3063,17 +3067,23 @@ pub fn extract_small_wiring_ast_profile(
         }
 
         #[inline]
-        fn record_jsx_structural(&mut self, key: String) {
-            if self.in_type_decl == 0 {
-                if self.fn_body_depth > 0 {
-                    *self
-                        .profile
-                        .function_body_jsx_structural_ids
-                        .entry(key.clone())
-                        .or_default() += 1;
-                }
-                *self.profile.jsx_structural_ids.entry(key).or_default() += 1;
-            }
+        fn record_jsx_tag(&mut self, name: String) {
+            let map = if self.fn_body_depth > 0 {
+                &mut self.profile.function_body_jsx_tag_ids
+            } else {
+                &mut self.profile.jsx_tag_ids
+            };
+            *map.entry(name).or_default() += 1;
+        }
+
+        #[inline]
+        fn record_jsx_attr(&mut self, name: String) {
+            let map = if self.fn_body_depth > 0 {
+                &mut self.profile.function_body_jsx_attr_ids
+            } else {
+                &mut self.profile.jsx_attr_ids
+            };
+            *map.entry(name).or_default() += 1;
         }
 
         #[inline]
@@ -3531,11 +3541,11 @@ pub fn extract_small_wiring_ast_profile(
                 }
                 match &it.name {
                     JSXElementName::Identifier(ident) => {
-                        self.record_jsx_structural(format!("tag:{}", ident.name.as_str()));
+                        self.record_jsx_tag(ident.name.as_str().to_owned());
                     }
                     JSXElementName::NamespacedName(ns) => {
-                        self.record_jsx_structural(format!(
-                            "tag:{}:{}",
+                        self.record_jsx_tag(format!(
+                            "{}:{}",
                             ns.namespace.name.as_str(),
                             ns.name.name.as_str()
                         ));
@@ -3552,11 +3562,11 @@ pub fn extract_small_wiring_ast_profile(
             if self.in_type_decl == 0 {
                 match &it.name {
                     JSXAttributeName::Identifier(ident) => {
-                        self.record_jsx_structural(format!("attr:{}", ident.name.as_str()));
+                        self.record_jsx_attr(ident.name.as_str().to_owned());
                     }
                     JSXAttributeName::NamespacedName(ns) => {
-                        self.record_jsx_structural(format!(
-                            "attr:{}:{}",
+                        self.record_jsx_attr(format!(
+                            "{}:{}",
                             ns.namespace.name.as_str(),
                             ns.name.name.as_str()
                         ));
