@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import { gunzipSync } from "node:zlib";
@@ -430,6 +430,131 @@ test("a Linux release binary without hardening or with symbols is refused", {
       const refused = check(change);
       assert.equal(refused.status, 1);
       assert.match(refused.stderr, reason);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("every release build target enforces a release binary size budget", async () => {
+  const { MAX_BINARY_MIB_BY_TARGET } = await import(
+    pathToFileURL(path.join(repoRoot, "scripts/release/check-release-size.mjs")).href
+  );
+  const workflow = read(".github/workflows/release.yml");
+  const jobs = new Map(jobsOf(workflow));
+  const unixSteps = stepsOf(jobs.get("build"));
+  const windowsSteps = stepsOf(jobs.get("build-windows"));
+
+  const macBuild = unixSteps.findIndex((step) => step.startsWith("name: Build (PGO + macOS temporal order_file)\n"));
+  const macSizeCheck = unixSteps.findIndex((step) => step.startsWith("name: Verify macOS binary size budget\n"));
+  const macUpload = unixSteps.findIndex((step) => step.startsWith("name: Preserve app-bundle macOS binary\n"));
+  assert.ok(
+    macBuild >= 0 && macBuild < macSizeCheck && macSizeCheck < macUpload,
+    "macOS size check must run after building and before uploading",
+  );
+  assert.match(unixSteps[macSizeCheck], /^        if: runner\.os == 'macOS'$/m);
+  assert.match(unixSteps[macSizeCheck], /scripts\/release\/check-release-size\.mjs/);
+  assert.doesNotMatch(unixSteps[macSizeCheck], /--max-mib/);
+
+  const linuxStage = unixSteps.findIndex((step) => step.startsWith("name: Stage non-macOS binary\n"));
+  const linuxSizeCheck = unixSteps.findIndex((step) => step.startsWith("name: Verify non-macOS binary size budget\n"));
+  const linuxUpload = unixSteps.findIndex((step) => step.startsWith("name: Upload non-macOS artifact\n"));
+  assert.ok(
+    linuxStage >= 0 && linuxStage < linuxSizeCheck && linuxSizeCheck < linuxUpload,
+    "Linux size check must run after staging and before uploading",
+  );
+  assert.match(unixSteps[linuxSizeCheck], /^        if: runner\.os != 'macOS'$/m);
+  assert.match(unixSteps[linuxSizeCheck], /scripts\/release\/check-release-size\.mjs/);
+  assert.doesNotMatch(unixSteps[linuxSizeCheck], /--max-mib/);
+
+  const winStage = windowsSteps.findIndex((step) => step.startsWith("name: Stage unsigned binaries\n"));
+  const winSizeCheck = windowsSteps.findIndex((step) => step.startsWith("name: Verify Windows binary size budget\n"));
+  const winUpload = windowsSteps.findIndex((step) => step.startsWith("name: Upload immutable unsigned binaries\n"));
+  assert.ok(
+    winStage >= 0 && winStage < winSizeCheck && winSizeCheck < winUpload,
+    "Windows size check must run after staging and before uploading",
+  );
+  assert.match(windowsSteps[winSizeCheck], /scripts\/release\/check-release-size\.mjs/);
+  assert.doesNotMatch(windowsSteps[winSizeCheck], /--max-mib/);
+
+  const expectedTargets = [
+    ...jobs.get("build").matchAll(/^\s+- target: ([a-z0-9_-]+)$/gm),
+    ...jobs.get("build-windows").matchAll(/^\s+- target: ([a-z0-9_-]+)$/gm),
+  ].map((match) => match[1]);
+  assert.ok(expectedTargets.length >= 7, "expected all release target triples");
+  for (const target of expectedTargets) {
+    assert.ok(
+      Object.hasOwn(MAX_BINARY_MIB_BY_TARGET, target) &&
+        Number.isFinite(MAX_BINARY_MIB_BY_TARGET[target]) &&
+        MAX_BINARY_MIB_BY_TARGET[target] > 0,
+      `missing size budget for release target ${target}`,
+    );
+  }
+});
+
+test("release binary size check accepts within-budget binaries and refuses empty, oversized, symlinked-oversized, or invalid inputs", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-release-size-"));
+  const script = path.join(repoRoot, "scripts/release/check-release-size.mjs");
+  try {
+    const small = path.join(root, "small-bin");
+    fs.writeFileSync(small, Buffer.alloc(1024));
+    const empty = path.join(root, "empty-bin");
+    fs.writeFileSync(empty, Buffer.alloc(0));
+
+    const ok = spawnSync(process.execPath, [script, "--target", "aarch64-apple-darwin", "--binary", small], {
+      encoding: "utf8",
+    });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, /Release binary size OK for aarch64-apple-darwin:/);
+
+    const emptyRun = spawnSync(process.execPath, [script, "--target", "aarch64-apple-darwin", "--binary", empty], {
+      encoding: "utf8",
+    });
+    assert.equal(emptyRun.status, 1);
+    assert.match(emptyRun.stderr, /Release binary is empty/);
+
+    const tooBig = spawnSync(
+      process.execPath,
+      [script, "--target", "aarch64-apple-darwin", "--binary", small, "--max-mib", "0.0005"],
+      { encoding: "utf8" },
+    );
+    assert.equal(tooBig.status, 1);
+    assert.match(tooBig.stderr, /exceeds its 0\.0005 MiB budget/);
+
+    const unknown = spawnSync(
+      process.execPath,
+      [script, "--target", "riscv64-unknown-none", "--binary", small],
+      { encoding: "utf8" },
+    );
+    assert.equal(unknown.status, 1);
+    assert.match(unknown.stderr, /No release binary size budget is configured/);
+
+    const proto = spawnSync(
+      process.execPath,
+      [script, "--target", "toString", "--binary", small],
+      { encoding: "utf8" },
+    );
+    assert.equal(proto.status, 1);
+    assert.match(proto.stderr, /No release binary size budget is configured/);
+
+    const missingValue = spawnSync(
+      process.execPath,
+      [script, "--target", "--binary", small],
+      { encoding: "utf8" },
+    );
+    assert.equal(missingValue.status, 1);
+    assert.match(missingValue.stderr, /--target requires a value/);
+
+    if (process.platform !== "win32") {
+      const symlinkedScript = path.join(root, "check-release-size-link.mjs");
+      fs.symlinkSync(script, symlinkedScript);
+      const viaSymlink = spawnSync(
+        process.execPath,
+        [symlinkedScript, "--target", "aarch64-apple-darwin", "--binary", small, "--max-mib", "0.0005"],
+        { encoding: "utf8" },
+      );
+      assert.equal(viaSymlink.status, 1);
+      assert.match(viaSymlink.stderr, /exceeds its 0\.0005 MiB budget/);
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

@@ -294,6 +294,12 @@ strip = true
 # Tokio/rayon tasks remain isolated instead of aborting the whole process.
 panic = "unwind"
 
+[profile.release.package.aes-gcm]
+opt-level = "z"
+
+[profile.release.package.asn1-rs]
+opt-level = "z"
+
 [profile.release.package.axum]
 opt-level = "z"
 
@@ -318,13 +324,40 @@ opt-level = "z"
 [profile.release.package.crossterm]
 opt-level = "z"
 
+[profile.release.package.crypto_box]
+opt-level = "z"
+
 [profile.release.package.cvss]
 opt-level = "z"
 
 [profile.release.package.dbus]
 opt-level = "z"
 
+[profile.release.package.der]
+opt-level = "z"
+
+[profile.release.package.der-parser]
+opt-level = "z"
+
 [profile.release.package.diffy]
+opt-level = "z"
+
+[profile.release.package.fancy-regex]
+opt-level = "z"
+
+[profile.release.package.icu_collections]
+opt-level = "z"
+
+[profile.release.package.icu_locale_core]
+opt-level = "z"
+
+[profile.release.package.icu_normalizer]
+opt-level = "z"
+
+[profile.release.package.icu_properties]
+opt-level = "z"
+
+[profile.release.package.icu_provider]
 opt-level = "z"
 
 [profile.release.package.indicatif]
@@ -348,10 +381,19 @@ opt-level = "z"
 [profile.release.package.libsqlite3-sys]
 opt-level = "z"
 
+[profile.release.package.litemap]
+opt-level = "z"
+
 [profile.release.package.lpm-auth]
 opt-level = "z"
 
 [profile.release.package.lpm-cert]
+opt-level = "z"
+
+[profile.release.package.lpm-cli-cache]
+opt-level = "z"
+
+[profile.release.package.lpm-cli-config]
 opt-level = "z"
 
 [profile.release.package.lpm-cli-core]
@@ -453,10 +495,25 @@ opt-level = "z"
 [profile.release.package.objc2-foundation]
 opt-level = "z"
 
+[profile.release.package.oid-registry]
+opt-level = "z"
+
 [profile.release.package.oxc_diagnostics]
 opt-level = "z"
 
 [profile.release.package.oxc_sourcemap]
+opt-level = "z"
+
+[profile.release.package.pem]
+opt-level = "z"
+
+[profile.release.package.pem-rfc7468]
+opt-level = "z"
+
+[profile.release.package.pkcs5]
+opt-level = "z"
+
+[profile.release.package.pkcs8]
 opt-level = "z"
 
 [profile.release.package.ratatui]
@@ -468,13 +525,13 @@ opt-level = "z"
 [profile.release.package.ratatui-crossterm]
 opt-level = "z"
 
-[profile.release.package.ratatui-termina]
-opt-level = "z"
-
-[profile.release.package.ratatui-termwiz]
-opt-level = "z"
-
 [profile.release.package.ratatui-widgets]
+opt-level = "z"
+
+[profile.release.package.rcgen]
+opt-level = "z"
+
+[profile.release.package.referencing]
 opt-level = "z"
 
 [profile.release.package.rmcp]
@@ -489,13 +546,46 @@ opt-level = "z"
 [profile.release.package.schemars]
 opt-level = "z"
 
+[profile.release.package.serde_path_to_error]
+opt-level = "z"
+
 [profile.release.package.serde_yaml]
 opt-level = "z"
 
 [profile.release.package.spdx]
 opt-level = "z"
 
+[profile.release.package.spki]
+opt-level = "z"
+
+[profile.release.package.tinystr]
+opt-level = "z"
+
 [profile.release.package.toml_edit]
+opt-level = "z"
+
+[profile.release.package.x25519-dalek]
+opt-level = "z"
+
+[profile.release.package.x509-parser]
+opt-level = "z"
+
+[profile.release.package.yasna]
+opt-level = "z"
+
+[profile.release.package.yoke]
+opt-level = "z"
+
+[profile.release.package.zerofrom]
+opt-level = "z"
+
+[profile.release.package.zerotrie]
+opt-level = "z"
+
+[profile.release.package.zerovec]
+opt-level = "z"
+
+[profile.release.package.zip]
 opt-level = "z"
 
 [profile.release.package.zxcvbn]
