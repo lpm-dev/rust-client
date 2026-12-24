@@ -2680,6 +2680,12 @@ impl Store {
         let Some(prior_paths) = &self.migration_paths else {
             return Ok(false);
         };
+        // Never materialize an inactive sibling store tier (for example
+        // `store/v3/build-entry-locks/`) when no prior `objects/` directory
+        // exists to migrate from.
+        if !super::integrity::is_real_directory(&prior_paths.objects_root()) {
+            return Ok(false);
+        }
         let source_dir = prior_paths.object_dir(source_sri)?;
         // Hold the prior store's shared per-SRI adopt lock across BOTH the
         // canonical check AND the copy so a concurrent prior-store install
