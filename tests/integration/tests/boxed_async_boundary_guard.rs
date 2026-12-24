@@ -288,25 +288,54 @@ fn resolve_module_file(base: &Path, name: &str) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+fn module_file_for_dir(src_dir: &Path, dir: &Path) -> Option<PathBuf> {
+    if dir == src_dir {
+        let lib_rs = src_dir.join("lib.rs");
+        return lib_rs.is_file().then_some(lib_rs);
+    }
+    let parent = dir.parent()?;
+    let name = dir.file_name()?.to_str()?;
+    resolve_module_file(parent, name).map(|(file, _)| file)
+}
+
 fn resolve_reexported_module_file(
     src_dir: &Path,
-    parent_dir: &Path,
     sub_base: &Path,
     segments: &[String],
 ) -> Option<PathBuf> {
-    let (mut dir, rest) = match segments.first().map(String::as_str) {
-        Some("crate") => (src_dir.to_path_buf(), &segments[1..]),
-        Some("self") => (sub_base.to_path_buf(), &segments[1..]),
-        Some("super") => (
-            parent_dir.parent().unwrap_or(src_dir).to_path_buf(),
-            &segments[1..],
-        ),
-        Some(_) => (sub_base.to_path_buf(), segments),
+    let mut dir = sub_base.to_path_buf();
+    let mut idx = 0;
+    let used_anchor = match segments.first().map(String::as_str) {
+        Some("crate") => {
+            dir = src_dir.to_path_buf();
+            idx = 1;
+            true
+        }
+        Some("self") => {
+            idx = 1;
+            true
+        }
+        Some("super") => {
+            while segments.get(idx).map(String::as_str) == Some("super") {
+                if dir != src_dir
+                    && let Some(parent) = dir.parent()
+                {
+                    dir = parent.to_path_buf();
+                }
+                idx += 1;
+            }
+            true
+        }
+        Some(_) => false,
         None => return None,
     };
 
-    let mut deepest = None;
-    for seg in rest {
+    let mut deepest = if used_anchor {
+        module_file_for_dir(src_dir, &dir)
+    } else {
+        None
+    };
+    for seg in &segments[idx..] {
         if let Some((file, next_dir)) = resolve_module_file(&dir, seg) {
             deepest = Some(file);
             dir = next_dir;
@@ -315,6 +344,58 @@ fn resolve_reexported_module_file(
         }
     }
     deepest
+}
+
+fn collect_public_targets_from_items(
+    items: &[syn::Item],
+    relative: &str,
+    src_dir: &Path,
+    sub_base: &Path,
+    queue: &mut Vec<PathBuf>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Mod(item_mod)
+                if matches!(item_mod.vis, Visibility::Public(_))
+                    && !has_cfg_test(&item_mod.attrs) =>
+            {
+                let name = item_mod.ident.to_string();
+                if let Some((_, inline_items)) = &item_mod.content {
+                    collect_public_targets_from_items(
+                        inline_items,
+                        relative,
+                        src_dir,
+                        &sub_base.join(&name),
+                        queue,
+                    );
+                } else {
+                    let (mod_file, _) = resolve_module_file(sub_base, &name).unwrap_or_else(|| {
+                        panic!(
+                            "public module `pub mod {name};` declared in {relative} has no matching \
+                             {name}.rs or {name}/mod.rs under {}",
+                            sub_base.display()
+                        )
+                    });
+                    queue.push(mod_file);
+                }
+            }
+            syn::Item::Use(item_use)
+                if matches!(item_use.vis, Visibility::Public(_))
+                    && !has_cfg_test(&item_use.attrs) =>
+            {
+                let mut paths = Vec::new();
+                collect_use_paths(&item_use.tree, &mut Vec::new(), &mut paths);
+                for segments in paths {
+                    if let Some(target) =
+                        resolve_reexported_module_file(src_dir, sub_base, &segments)
+                    {
+                        queue.push(target);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn scan_public_module_tree_at(root: &Path, src_dir: &Path, violations: &mut Vec<String>) {
@@ -357,40 +438,7 @@ fn scan_public_module_tree_at(root: &Path, src_dir: &Path, violations: &mut Vec<
         } else {
             parent_dir.join(stem)
         };
-        for item in &parsed.items {
-            match item {
-                syn::Item::Mod(item_mod)
-                    if matches!(item_mod.vis, Visibility::Public(_))
-                        && item_mod.content.is_none()
-                        && !has_cfg_test(&item_mod.attrs) =>
-                {
-                    let name = item_mod.ident.to_string();
-                    let (mod_file, _) = resolve_module_file(&sub_base, &name).unwrap_or_else(|| {
-                        panic!(
-                            "public module `pub mod {name};` declared in {relative} has no matching \
-                             {name}.rs or {name}/mod.rs under {}",
-                            sub_base.display()
-                        )
-                    });
-                    queue.push(mod_file);
-                }
-                syn::Item::Use(item_use)
-                    if matches!(item_use.vis, Visibility::Public(_))
-                        && !has_cfg_test(&item_use.attrs) =>
-                {
-                    let mut paths = Vec::new();
-                    collect_use_paths(&item_use.tree, &mut Vec::new(), &mut paths);
-                    for segments in paths {
-                        if let Some(target) = resolve_reexported_module_file(
-                            src_dir, parent_dir, &sub_base, &segments,
-                        ) {
-                            queue.push(target);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        collect_public_targets_from_items(&parsed.items, &relative, src_dir, &sub_base, &mut queue);
     }
 }
 
@@ -403,6 +451,10 @@ fn scan_public_module_tree(root: &Path, crate_name: &str, violations: &mut Vec<S
 fn guarded_crates_box_concrete_public_async_entry_points() {
     let root = repo_root();
     let mut crates = opt_level_z_workspace_crates(&root);
+    assert!(
+        !crates.is_empty(),
+        "expected workspace opt-level = \"z\" crates in root Cargo.toml"
+    );
     for name in ALWAYS_GUARDED_CRATES {
         crates.insert((*name).to_string());
     }
@@ -593,4 +645,60 @@ fn public_module_tree_guard_fails_closed_when_pub_mod_file_is_missing() {
 
     let mut violations = Vec::new();
     scan_public_module_tree_at(temp.path(), &src, &mut violations);
+}
+
+#[test]
+fn public_module_tree_guard_resolves_flat_super_chained_super_and_inline_pub_mod() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let src = temp.path().join("src");
+    std::fs::create_dir_all(src.join("outer")).expect("create outer dir");
+    std::fs::write(
+        src.join("lib.rs"),
+        r#"
+            mod sibling;
+            mod deep_target;
+            mod inline_target;
+            pub mod flat_api;
+            pub mod outer;
+            pub mod inline_api {
+                pub use crate::inline_target::from_inline;
+            }
+        "#,
+    )
+    .expect("write lib.rs");
+    std::fs::write(
+        src.join("flat_api.rs"),
+        "pub use super::sibling::from_flat;",
+    )
+    .expect("write flat_api.rs");
+    std::fs::write(src.join("sibling.rs"), "pub async fn from_flat() {}")
+        .expect("write sibling.rs");
+    std::fs::write(src.join("outer/mod.rs"), "pub mod inner;").expect("write outer/mod.rs");
+    std::fs::write(
+        src.join("outer/inner.rs"),
+        "pub use super::super::deep_target::from_chained_super;",
+    )
+    .expect("write outer/inner.rs");
+    std::fs::write(
+        src.join("deep_target.rs"),
+        "pub async fn from_chained_super() {}",
+    )
+    .expect("write deep_target.rs");
+    std::fs::write(
+        src.join("inline_target.rs"),
+        "pub async fn from_inline() {}",
+    )
+    .expect("write inline_target.rs");
+
+    let mut violations = Vec::new();
+    scan_public_module_tree_at(temp.path(), &src, &mut violations);
+    violations.sort();
+    assert_eq!(
+        violations,
+        vec![
+            "src/deep_target.rs: `pub async fn from_chained_super`".to_string(),
+            "src/inline_target.rs: `pub async fn from_inline`".to_string(),
+            "src/sibling.rs: `pub async fn from_flat`".to_string(),
+        ]
+    );
 }

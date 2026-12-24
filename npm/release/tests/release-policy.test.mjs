@@ -34,9 +34,9 @@ test("release verification reruns every release-critical CI policy gate", () => 
     /cargo nextest run --locked --workspace --features lpm-cli\/internal-test-sigstore-mock --no-run/,
     /scripts\/ci\/with-hermetic-workflow-cli\.sh --prebuilt python3 scripts\/ci\/nextest-run\.py --locked --workspace --features lpm-cli\/internal-test-sigstore-mock --ignore-default-filter/,
     /cargo build --locked -p lpm-cli --bin lpm-rs/,
-    /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-cli --bin lpm-rs --no-fail-fast/,
-    /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-cli-core --lib --no-fail-fast/,
-    /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-sigstore --lib --no-fail-fast/,
+    /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-cli --bin lpm-rs --no-fail-fast(?![^\n]*(?:--features|with-hermetic-workflow-cli))/,
+    /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-cli-core --lib --no-fail-fast(?![^\n]*(?:--features|with-hermetic-workflow-cli))/,
+    /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-sigstore --lib --no-fail-fast(?![^\n]*(?:--features|with-hermetic-workflow-cli))/,
   ]) {
     assert.match(verify, required);
   }

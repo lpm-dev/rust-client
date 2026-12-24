@@ -24,12 +24,12 @@ fn compress_embedded_asset(relative_src: &str, output_name: &str) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        // Reserve an 8 MiB main-thread stack for unit tests so deeply nested
+        // Reserve an 8 MiB stack for unit-test harnesses so deeply nested
         // command/manifest tests do not overflow Windows' 1 MiB default stack.
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-            println!("cargo:rustc-link-arg-tests=/STACK:8388608");
+            println!("cargo:rustc-link-arg=/STACK:8388608");
         } else {
-            println!("cargo:rustc-link-arg-tests=-Wl,--stack,8388608");
+            println!("cargo:rustc-link-arg=-Wl,--stack,8388608");
         }
     }
     compress_embedded_asset(
