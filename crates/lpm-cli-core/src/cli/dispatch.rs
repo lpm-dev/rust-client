@@ -370,94 +370,41 @@ fn init_tracing_once(command: &Commands, verbose: bool) {
         use tracing_subscriber::util::SubscriberInitExt as _;
 
         let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
-        let env_filter = env_filter_from_rust_log(
-            rust_log.as_deref(),
-            filter,
-            tracing::level_filters::STATIC_MAX_LEVEL,
-        );
+        let env_filter = env_filter_from_rust_log(rust_log.as_deref(), filter);
         let _ = log_subscriber(env_filter, super::install_timeline::start(command)).try_init();
     });
 }
 
-/// Clamps `trace` directives in `RUST_LOG` to `debug` when release builds cap
-/// tracing statically at `DEBUG`, preventing `tracing-subscriber` from writing
-/// a multi-line warning to stderr while keeping the child environment intact.
-fn clamp_env_filter_directives_to_max_level(
-    raw: &str,
-    static_max: tracing::level_filters::LevelFilter,
-) -> std::borrow::Cow<'_, str> {
-    use std::str::FromStr as _;
-
-    if static_max >= tracing::level_filters::LevelFilter::TRACE {
-        return std::borrow::Cow::Borrowed(raw);
-    }
-
-    let mut out = String::new();
-    let mut changed = false;
-    for (idx, part) in raw.split(',').enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        if part.is_empty() {
-            continue;
-        }
-        let trimmed = part.trim();
-        let leading_ws = part.len() != part.trim_start().len();
-        // `tracing-subscriber`'s `Directive::parse` iterates `from.trim()` but
-        // slices the untrimmed `from`, which rejects or panics when leading
-        // whitespace precedes `=` or `[`. Preserve upstream's rejection on
-        // those inputs while safely validating and clamping bare directives.
-        if leading_ws && part.contains(['=', '[']) {
-            return std::borrow::Cow::Borrowed(raw);
-        }
-        let Ok(directive) = tracing_subscriber::filter::Directive::from_str(trimmed) else {
-            return std::borrow::Cow::Borrowed(raw);
-        };
-        let formatted = directive.to_string();
-        if formatted == "trace" {
-            out.push_str("debug");
-            changed = true;
-        } else if formatted.ends_with("=trace") {
-            let eq_after_bracket = trimmed
-                .rfind('=')
-                .filter(|&eq| trimmed.rfind(']').is_none_or(|close| eq > close));
-            match eq_after_bracket {
-                Some(eq) => {
-                    out.push_str(&trimmed[..=eq]);
-                    out.push_str("debug");
-                }
-                None => {
-                    out.push_str(trimmed);
-                    out.push_str("=debug");
-                }
-            }
-            changed = true;
-        } else if leading_ws {
-            out.push_str(trimmed);
-            changed = true;
-        } else {
-            out.push_str(part);
-        }
-    }
-
-    if changed {
-        std::borrow::Cow::Owned(out)
-    } else {
-        std::borrow::Cow::Borrowed(raw)
-    }
-}
-
+/// Builds an `EnvFilter` from `RUST_LOG` via `EnvFilter::add_directive` rather
+/// than `EnvFilter::try_new`, so release builds capped by
+/// `tracing/release_max_level_debug` do not print `tracing-subscriber`'s
+/// multi-line static-max-level warning to stderr while preserving exact
+/// `Directive::from_str` parsing and leaving child process `RUST_LOG` intact.
 fn env_filter_from_rust_log(
     rust_log: Option<&str>,
     default_filter: &str,
-    static_max: tracing::level_filters::LevelFilter,
 ) -> tracing_subscriber::EnvFilter {
-    rust_log
-        .and_then(|raw| {
-            let clamped = clamp_env_filter_directives_to_max_level(raw, static_max);
-            tracing_subscriber::EnvFilter::try_new(clamped.as_ref()).ok()
-        })
-        .unwrap_or_else(|| default_filter.into())
+    use std::str::FromStr as _;
+
+    let parsed = rust_log.and_then(|raw| {
+        let mut filter = tracing_subscriber::EnvFilter::default();
+        for part in raw.split(',').filter(|part| !part.is_empty()) {
+            // `tracing-subscriber` 0.3.23 iterates `from.trim().char_indices()`
+            // but slices untrimmed `from[start..i]`, which panics on a UTF-8
+            // boundary when leading whitespace precedes non-ASCII text and a
+            // directive delimiter.
+            if part.len() != part.trim_start().len()
+                && !part.is_ascii()
+                && part.contains(['=', '[', '{'])
+            {
+                return None;
+            }
+            let directive = tracing_subscriber::filter::Directive::from_str(part).ok()?;
+            filter = filter.add_directive(directive);
+        }
+        Some(filter)
+    });
+    parsed.unwrap_or_else(|| default_filter.into())
 }
 
 fn check_lpm_home_guard(command: &Commands, json: bool) {
@@ -5062,115 +5009,75 @@ mod log_layer_tests {
     }
 
     #[test]
-    fn rust_log_trace_directives_clamp_to_debug_when_static_max_is_debug() {
-        for (input, expected) in [
-            ("trace", "debug"),
-            ("TRACE", "debug"),
-            ("5", "debug"),
-            ("my_app", "my_app=debug"),
-            ("my_app=", "my_app=debug"),
-            ("my_app=5", "my_app=debug"),
-            ("my_app=trace", "my_app=debug"),
-            ("my_app=TRACE,lpm=info", "my_app=debug,lpm=info"),
-            ("info,my_app", "info,my_app=debug"),
-            ("[req]", "[req]=debug"),
-            ("my_app[req]", "my_app[req]=debug"),
-            (
-                "my_app[req{id=1}]=trace,other=warn",
-                "my_app[req{id=1}]=debug,other=warn",
-            ),
-            (
-                "my_app[req{ratio=1.0}]=trace",
-                "my_app[req{ratio=1.0}]=debug",
-            ),
-            ("[s{ratio=1.0}]=trace", "[s{ratio=1.0}]=debug"),
-            ("lpm=debug, hyper", "lpm=debug,hyper=debug"),
-            ("info, my_app", "info,my_app=debug"),
-            ("lpm=debug, info", "lpm=debug,info"),
-            ("lpm=info,\tmy_app", "lpm=info,my_app=debug"),
-            ("info, trace", "info,debug"),
-            (" trace,lpm=debug", "debug,lpm=debug"),
-            ("info, é", "info,é=debug"),
-            (" é", "é=debug"),
-            ("lpm=debug", "lpm=debug"),
-            ("", ""),
-        ] {
-            assert_eq!(
-                super::clamp_env_filter_directives_to_max_level(input, LevelFilter::DEBUG),
-                expected,
-                "clamping {input:?}"
-            );
-        }
-        assert_eq!(
-            super::clamp_env_filter_directives_to_max_level("my_app=trace", LevelFilter::TRACE),
-            "my_app=trace"
-        );
-        // Malformed directives must short-circuit unchanged so EnvFilter falls back.
-        for malformed in ["my_app= trace", "info, my_app=trace", "xxx=invalid, β=info"] {
-            assert_eq!(
-                super::clamp_env_filter_directives_to_max_level(malformed, LevelFilter::DEBUG),
-                malformed,
-                "malformed {malformed:?} must pass through unchanged"
-            );
-            let fallback =
-                super::env_filter_from_rust_log(Some(malformed), "lpm=warn", LevelFilter::DEBUG);
-            assert_eq!(
-                fallback.max_level_hint(),
-                Some(LevelFilter::WARN),
-                "malformed {malformed:?} must fall back to default filter"
-            );
-        }
-
+    fn rust_log_env_filter_matches_upstream_parsing_without_panicking_or_mangling_matchers() {
         for raw in [
+            "trace",
+            "TRACE",
+            "5",
             "my_app",
             "my_app=",
-            "5",
             "my_app=5",
+            "my_app=trace",
+            "my_app=TRACE,lpm=info",
+            "info,my_app",
             "[req]",
             "my_app[req]",
-            "my_app=trace",
+            "my_app[req{id=1}]=trace,other=warn",
+            "my_app[req{ratio=1.0}]=trace",
+            "[s{ratio=1.0}]=trace",
             "lpm=debug, hyper",
             "info, my_app",
             "lpm=debug, info",
+            "lpm=info,\tmy_app",
             "info, trace",
             " trace,lpm=debug",
             "info, é",
             " é",
+            "info ",
+            "lpm=debug,info ",
+            "lpm=trace, [req]",
+            "lpm=debug",
+            "",
         ] {
-            let clamped = super::clamp_env_filter_directives_to_max_level(raw, LevelFilter::DEBUG);
-            assert!(
-                tracing_subscriber::EnvFilter::try_new(clamped.as_ref()).is_ok(),
-                "clamped {raw:?} -> {clamped:?} must parse cleanly"
-            );
-            let clamped_filter =
-                super::env_filter_from_rust_log(Some(raw), "lpm=warn", LevelFilter::DEBUG);
+            let expected = tracing_subscriber::EnvFilter::try_new(raw)
+                .unwrap_or_else(|err| panic!("upstream EnvFilter rejected {raw:?}: {err}"));
+            let actual = super::env_filter_from_rust_log(Some(raw), "lpm=warn");
             assert_eq!(
-                clamped_filter.max_level_hint(),
-                Some(LevelFilter::DEBUG),
-                "max_level_hint for {raw:?}"
+                actual.to_string(),
+                expected.to_string(),
+                "filter representation must match upstream for {raw:?}"
+            );
+            assert_eq!(
+                actual.max_level_hint(),
+                expected.max_level_hint(),
+                "max_level_hint must match upstream for {raw:?}"
             );
         }
 
-        // Verify `lpm=debug` survives alongside a leading-whitespace bare target,
-        // and that whole-number float field matchers keep their F64 type.
-        let kept_filter = super::env_filter_from_rust_log(
-            Some("lpm=debug, hyper"),
-            "lpm=warn",
-            LevelFilter::DEBUG,
-        );
-        assert!(
-            kept_filter.to_string().contains("lpm=debug"),
-            "lpm=debug must survive clamping: {kept_filter}"
-        );
+        // Malformed directives and leading-whitespace non-ASCII delimiters must
+        // fall back cleanly to the default filter without panicking.
+        for malformed in [
+            "my_app= trace",
+            "my_app=trace ",
+            "my_app= ",
+            "info, my_app=trace",
+            "xxx=invalid, β=info",
+            "info, β=info",
+            " β=info",
+        ] {
+            let fallback = super::env_filter_from_rust_log(Some(malformed), "lpm=warn");
+            assert_eq!(
+                fallback.to_string(),
+                "lpm=warn",
+                "malformed {malformed:?} must fall back to default filter"
+            );
+        }
 
+        // Verify whole-number float field matchers keep their F64 type.
         let float_capture = CaptureLayer::default();
         let float_subscriber = tracing_subscriber::registry().with(super::lpm_events(
             float_capture.clone(),
-            super::env_filter_from_rust_log(
-                Some("[s{ratio=1.0}]=trace"),
-                "lpm=warn",
-                LevelFilter::DEBUG,
-            ),
+            super::env_filter_from_rust_log(Some("[s{ratio=1.0}]=trace"), "lpm=warn"),
         ));
         tracing::subscriber::with_default(float_subscriber, || {
             let _f64_span = tracing::debug_span!("s", ratio = 1.0_f64).entered();
@@ -5179,10 +5086,10 @@ mod log_layer_tests {
         assert_eq!(
             float_capture.targets.lock().unwrap().as_slice(),
             &["lpm::float_match"],
-            "clamped whole-number float matcher must still match f64 span fields"
+            "whole-number float matcher must still match f64 span fields"
         );
 
-        let fallback_filter = super::env_filter_from_rust_log(None, "lpm=warn", LevelFilter::DEBUG);
+        let fallback_filter = super::env_filter_from_rust_log(None, "lpm=warn");
         assert_eq!(fallback_filter.max_level_hint(), Some(LevelFilter::WARN));
     }
 }
