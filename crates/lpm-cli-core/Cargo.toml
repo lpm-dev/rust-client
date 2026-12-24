@@ -132,7 +132,7 @@ rayon = { workspace = true }
 # X.509 cert parsing for Swift registry package signing.
 x509-parser = "0.18"
 
-roxmltree = "=0.21.2"
+roxmltree = "=0.21.3"
 spdx = { version = "0.13.5", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
