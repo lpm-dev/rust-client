@@ -153,10 +153,15 @@ impl ShallowPackageGuard {
     }
 
     /// Returns true iff `self` (the current filesystem observation) matches
-    /// `recorded` AND `recorded` was captured safely after both mtimes (outside
-    /// the racily-clean window).
+    /// `recorded`, `recorded` was captured safely after both mtimes (outside
+    /// the racily-clean window), and `recorded` was not captured in the future
+    /// relative to `self`.
     pub(crate) fn matches_non_racy(&self, recorded: &ShallowPackageGuard) -> bool {
-        self.observes_the_same_package_root(recorded) && recorded.is_non_racy()
+        let not_future = match (recorded.captured_at_nanos, self.captured_at_nanos) {
+            (Some(captured_at), Some(observed_at)) => captured_at <= observed_at,
+            _ => false,
+        };
+        self.observes_the_same_package_root(recorded) && recorded.is_non_racy() && not_future
     }
 
     /// Returns true iff `self` (the current filesystem observation) matches

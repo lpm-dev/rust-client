@@ -12192,13 +12192,16 @@ fn ext4_fine_ctime_strict_snapshot_reuses_immediately_and_detects_immediate_tamp
         br#"{"name":"fine-ctime-pkg","version":"9.9.9"}"#,
     )
     .unwrap();
-    let third = store.populate_link_entry(LinkEntryRequest {
-        graph_key: Arc::clone(&key),
-        source_sri: sri,
-        object_dir: canonical_object_dir,
-        deps: vec![],
-        platform: Arc::new(sample_meta_platform()),
-    });
+    let third = {
+        let _trust = crate::v2::override_trust_restored_store_for_test(Some(false));
+        store.populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri,
+            object_dir: canonical_object_dir,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+    };
     assert!(
         third.is_err() || third.unwrap().freshly_populated,
         "immediate tamper to package.json must invalidate fine-ctime shallow guard"
@@ -12477,8 +12480,10 @@ fn strict_non_racy_shallow_guard_reuses_without_fine_ctime_volume_and_does_not_d
         })
         .unwrap();
     let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    // Wait past the 2-second racily-clean window so both mtime and ctime are
+    // genuinely settled before `captured_at_nanos <= observed_at`.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
     let actual = compute_object_tree_integrities(&pkg_dir).unwrap();
-    // Write a settled (>2s old) strict snapshot with shallow guard.
     let mut snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
     snapshot.content_integrity = source_object_integrity(&sri);
     snapshot.layout_content_integrity = None;
@@ -12487,19 +12492,17 @@ fn strict_non_racy_shallow_guard_reuses_without_fine_ctime_volume_and_does_not_d
     snapshot.metadata_basis = MetadataBasis::Strict;
     snapshot.cloned_after_nanos = None;
     let guard = read_shallow_package_guard(&pkg_dir).unwrap();
-    let settled_capture = guard
-        .package_dir_mtime_nanos
-        .max(guard.package_json_mtime_nanos)
-        .max(guard.package_dir_ctime_nanos.unwrap_or(0))
-        .max(guard.package_json_ctime_nanos.unwrap_or(0))
-        + 5_000_000_000;
+    assert!(
+        guard.is_non_racy(),
+        "settled guard after 2.1s must be non-racy"
+    );
     snapshot.package_dir_mtime_nanos = Some(guard.package_dir_mtime_nanos);
     snapshot.package_dir_ctime_nanos = guard.package_dir_ctime_nanos;
     snapshot.package_json_size = Some(guard.package_json_size);
     snapshot.package_json_mtime_nanos = Some(guard.package_json_mtime_nanos);
     snapshot.package_json_ctime_nanos = guard.package_json_ctime_nanos;
     snapshot.package_dir_entry_count = guard.package_dir_entry_count;
-    snapshot.snapshot_captured_at_nanos = Some(settled_capture);
+    snapshot.snapshot_captured_at_nanos = guard.captured_at_nanos;
     std::fs::write(
         entry
             .link_dir
@@ -12594,12 +12597,20 @@ fn object_adopt_lock_forces_concurrent_process_to_copy_instead_of_clobbering_obj
         .unwrap();
     let canonical_object_dir = object.path;
 
-    // Hold the cross-process per-SRI adoption lock exclusively (simulating
-    // another `lpm` process adopting this SRI concurrently).
+    // Hold the cross-process per-SRI adoption lock exclusively on a background
+    // thread (simulating another `lpm` process adopting this SRI concurrently),
+    // then release it after a short delay. The concurrent `populate_link_entry`
+    // must fail the non-blocking adopt try-lock, block cleanly on the shared
+    // adopt lock until the holder finishes, and copy without clobbering
+    // `object.json` or failing with ENOENT.
     let held_adopt_lock = store
         .try_acquire_object_adopt_lock(&sri)
         .unwrap()
         .expect("initial adopt lock must succeed");
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        drop(held_adopt_lock);
+    });
 
     let key = arc_key("adopt-race", "1.0.0");
     let entry = store
@@ -12611,6 +12622,7 @@ fn object_adopt_lock_forces_concurrent_process_to_copy_instead_of_clobbering_obj
             platform: Arc::new(sample_meta_platform()),
         })
         .unwrap();
+    releaser.join().unwrap();
     assert!(entry.freshly_populated);
     // Because the cross-process adopt lock was held, populate fell back to
     // copying and left `objects/<sri>` + its canonical ObjectRecord untouched!
@@ -12623,7 +12635,6 @@ fn object_adopt_lock_forces_concurrent_process_to_copy_instead_of_clobbering_obj
         rec.adopted_link_pkg_dir.is_none(),
         "ObjectRecord must not be overwritten with adopted_link_pkg_dir while another process holds adopt lock"
     );
-    drop(held_adopt_lock);
 }
 
 #[cfg(target_os = "linux")]

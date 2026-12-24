@@ -15,9 +15,9 @@ fn cache_dir_avoids_inline_stat(dir: &std::path::Path) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
-    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, bool>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(&cached) = cache
+    static PATH_CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, bool>>> = OnceLock::new();
+    let path_cache = PATH_CACHE.get_or_init(Default::default);
+    if let Some(&cached) = path_cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(dir)
@@ -34,6 +34,31 @@ fn cache_dir_avoids_inline_stat(dir: &std::path::Path) -> bool {
                 break;
             }
         }
+    }
+
+    #[cfg(unix)]
+    let dev_id = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(probe).ok().map(|meta| meta.dev())
+    };
+    #[cfg(unix)]
+    static DEV_CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+    #[cfg(unix)]
+    if let Some(dev) = dev_id
+        && let Some(&cached) = DEV_CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&dev)
+    {
+        let mut guard = path_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(dir.to_path_buf(), cached);
+        return cached;
     }
 
     #[allow(unused_mut)]
@@ -58,12 +83,21 @@ fn cache_dir_avoids_inline_stat(dir: &std::path::Path) -> bool {
         }
     }
 
-    let mut guard = cache
+    #[cfg(unix)]
+    if let Some(dev) = dev_id {
+        DEV_CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dev, remote);
+    }
+    let mut guard = path_cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() < 64 {
-        guard.insert(dir.to_path_buf(), remote);
+    if guard.len() >= 256 {
+        guard.clear();
     }
+    guard.insert(dir.to_path_buf(), remote);
     remote
 }
 

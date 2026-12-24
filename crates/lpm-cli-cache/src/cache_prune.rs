@@ -1084,6 +1084,13 @@ fn remove_orphaned_build_locks_in(
             continue;
         }
         let name = entry.file_name();
+        if let Some(name_str) = name.to_str()
+            && name_str.starts_with("adopt-")
+            && name_str.ends_with(".lock")
+        {
+            locks.remove_file(name)?;
+            continue;
+        }
         let Some(key) = advisory_lock_key(Path::new(&name)) else {
             continue;
         };
@@ -1121,6 +1128,13 @@ fn remove_orphaned_build_entry_locks_in(
             continue;
         }
         let name = entry.file_name();
+        if let Some(name_str) = name.to_str()
+            && name_str.starts_with("adopt-")
+            && name_str.ends_with(".lock")
+        {
+            locks.remove_file(name)?;
+            continue;
+        }
         let Some(key) = advisory_lock_key(Path::new(&name)) else {
             continue;
         };

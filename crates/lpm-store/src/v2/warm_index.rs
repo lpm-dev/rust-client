@@ -255,9 +255,15 @@ impl WarmLinkRecord {
 
     #[inline]
     pub(crate) fn max_recorded_change_nanos(&self) -> i128 {
-        self.pkg_json_stamp
+        let base = self
+            .pkg_json_stamp
             .latest_change_nanos()
-            .max(self.pkg_dir_stamp.latest_change_nanos())
+            .max(self.pkg_dir_stamp.latest_change_nanos());
+        if self.is_self_adopted() {
+            base.max(self.object_record_stamp.latest_change_nanos())
+        } else {
+            base
+        }
     }
 
     /// True iff no unknown flag bits are set and the record was captured

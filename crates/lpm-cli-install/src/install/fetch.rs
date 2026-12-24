@@ -391,20 +391,31 @@ impl FetchCoordinator {
             false,
             source_sri.to_string(),
         );
-        let mut entry = self.fresh_v2_objects.get_mut(&key)?;
-        if entry.path.is_dir() {
-            return Some(entry.value().clone());
+        // Clone and release the DashMap shard lock BEFORE doing any filesystem
+        // I/O or acquiring `object_move_lock` inside `resolved_object_dir`.
+        let mut reusable = self
+            .fresh_v2_objects
+            .get(&key)
+            .map(|entry| entry.value().clone())?;
+        if std::fs::symlink_metadata(&reusable.path)
+            .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
+        {
+            return Some(reusable);
         }
         // On direct-rename Linux volumes (ext4/xfs/btrfs/zfs/bcachefs/f2fs/
         // overlayfs/tmpfs), the object may have been adopted directly into its
         // first link entry since extraction. Persist the resolved adopted path
-        // so subsequent workspace/peer lookups skip repeated ENOENT statx +
-        // object.json probes.
+        // under a brief write lock so subsequent lookups skip repeated ENOENT
+        // statx + object.json probes.
         if let Ok(resolved) = store.resolved_object_dir(source_sri)
-            && resolved.is_dir()
+            && std::fs::symlink_metadata(&resolved)
+                .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
         {
-            entry.path = resolved;
-            return Some(entry.value().clone());
+            reusable.path = resolved.clone();
+            if let Some(mut entry) = self.fresh_v2_objects.get_mut(&key) {
+                entry.path = resolved;
+            }
+            return Some(reusable);
         }
         None
     }
