@@ -692,6 +692,15 @@ jobs:
             bash scripts/ci/smoke-macos-frameworks.sh "$SMOKE_BIN"
           fi
 
+      - name: Verify macOS binary size budget
+        if: runner.os == 'macOS'
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: >-
+          node scripts/release/check-release-size.mjs
+          --target "${MATRIX_TARGET}"
+          --binary "target/${MATRIX_TARGET}/release/lpm-rs"
+
       - name: Preserve app-bundle macOS binary
         id: upload
         if: runner.os == 'macOS'
@@ -727,15 +736,6 @@ jobs:
           if b"LPM_ACCEPTANCE_BROKER_SOCKET" in data:
               sys.exit("ERROR: release macOS binary must not include acceptance-test broker socket hook")
           PY
-
-      - name: Verify macOS binary size budget
-        if: runner.os == 'macOS'
-        env:
-          MATRIX_TARGET: ${{ matrix.target }}
-        run: >-
-          node scripts/release/check-release-size.mjs
-          --target "${MATRIX_TARGET}"
-          --binary "target/${MATRIX_TARGET}/release/lpm-rs"
 
       - name: Build portable GNU Linux binary
         if: matrix.portable_glibc == true

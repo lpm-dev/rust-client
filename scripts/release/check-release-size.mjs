@@ -14,21 +14,25 @@ import { fileURLToPath } from "node:url";
 const MIB = 1024 * 1024;
 
 // Per-target ceilings in MiB for the stripped release binary.
-// Leave generous headroom above current PGO/non-PGO builds for normal feature
-// growth while catching multi-MiB codegen or stripping regressions.
+// Set below pre-stack nightlies with ~10-15 MiB headroom for normal feature
+// growth while catching multi-MiB codegen, stripping, or monomorphization regressions.
 export const MAX_BINARY_MIB_BY_TARGET = Object.freeze({
-  "aarch64-apple-darwin": 85,
-  "x86_64-apple-darwin": 90,
-  "aarch64-unknown-linux-gnu": 85,
-  "x86_64-unknown-linux-gnu": 125,
-  "x86_64-unknown-linux-musl": 100,
-  "x86_64-pc-windows-msvc": 125,
-  "aarch64-pc-windows-msvc": 100,
+  "aarch64-apple-darwin": 75,
+  "x86_64-apple-darwin": 85,
+  "aarch64-unknown-linux-gnu": 75,
+  "x86_64-unknown-linux-gnu": 105,
+  "x86_64-unknown-linux-musl": 85,
+  "x86_64-pc-windows-msvc": 105,
+  "aarch64-pc-windows-msvc": 90,
 });
 
 export function checkReleaseBinarySize({ target, binaryPath, maxMibOverride = null }) {
   const ceilingMib =
-    maxMibOverride !== null ? maxMibOverride : MAX_BINARY_MIB_BY_TARGET[target];
+    maxMibOverride !== null
+      ? maxMibOverride
+      : Object.hasOwn(MAX_BINARY_MIB_BY_TARGET, target)
+        ? MAX_BINARY_MIB_BY_TARGET[target]
+        : undefined;
   if (!Number.isFinite(ceilingMib) || ceilingMib <= 0) {
     throw new Error(`No release binary size budget is configured for target: ${target}`);
   }
@@ -37,6 +41,9 @@ export function checkReleaseBinarySize({ target, binaryPath, maxMibOverride = nu
     throw new Error(`Release binary path is not a regular file: ${binaryPath}`);
   }
   const bytes = stat.size;
+  if (bytes <= 0) {
+    throw new Error(`Release binary is empty (0 bytes): ${binaryPath}`);
+  }
   const maxBytes = Math.round(ceilingMib * MIB);
   const actualMib = bytes / MIB;
   if (bytes > maxBytes) {
@@ -48,6 +55,14 @@ export function checkReleaseBinarySize({ target, binaryPath, maxMibOverride = nu
   return { target, binaryPath, bytes, actualMib, ceilingMib, maxBytes };
 }
 
+function nextValue(argv, index, flag) {
+  const value = argv[index];
+  if (value === undefined || value.startsWith("-")) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return value;
+}
+
 function parseArgs(argv) {
   let target = null;
   let binaryPath = null;
@@ -55,11 +70,11 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--target") {
-      target = argv[++i] ?? null;
+      target = nextValue(argv, ++i, "--target");
     } else if (arg === "--binary") {
-      binaryPath = argv[++i] ?? null;
+      binaryPath = nextValue(argv, ++i, "--binary");
     } else if (arg === "--max-mib") {
-      const parsed = Number(argv[++i]);
+      const parsed = Number(nextValue(argv, ++i, "--max-mib"));
       if (!Number.isFinite(parsed) || parsed <= 0) {
         throw new Error("--max-mib must be a positive number");
       }
@@ -76,9 +91,17 @@ function parseArgs(argv) {
   return { target, binaryPath, maxMibOverride };
 }
 
+function canonicalPath(filePath) {
+  try {
+    return fs.realpathSync.native(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
 const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  Boolean(process.argv[1]) &&
+  canonicalPath(process.argv[1]) === canonicalPath(fileURLToPath(import.meta.url));
 
 if (isMain) {
   try {

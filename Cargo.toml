@@ -342,7 +342,7 @@ opt-level = "z"
 [profile.release.package.diffy]
 opt-level = "z"
 
-[profile.release.package."fancy-regex@0.20.2"]
+[profile.release.package.fancy-regex]
 opt-level = "z"
 
 [profile.release.package.icu_collections]
@@ -471,9 +471,6 @@ opt-level = "z"
 [profile.release.package.lpm-sessions]
 opt-level = "z"
 
-[profile.release.package.lpm-sigstore]
-opt-level = "z"
-
 [profile.release.package.lpm-skill]
 opt-level = "z"
 
@@ -564,16 +561,7 @@ opt-level = "z"
 [profile.release.package.tinystr]
 opt-level = "z"
 
-[profile.release.package.tokio-tungstenite]
-opt-level = "z"
-
 [profile.release.package.toml_edit]
-opt-level = "z"
-
-[profile.release.package.tower]
-opt-level = "z"
-
-[profile.release.package.tungstenite]
 opt-level = "z"
 
 [profile.release.package.x25519-dalek]
