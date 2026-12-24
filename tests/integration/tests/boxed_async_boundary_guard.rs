@@ -339,6 +339,8 @@ fn resolve_reexported_module_file(
         if let Some((file, next_dir)) = resolve_module_file(&dir, seg) {
             deepest = Some(file);
             dir = next_dir;
+        } else if dir.join(seg).is_dir() {
+            dir = dir.join(seg);
         } else {
             break;
         }
@@ -652,16 +654,22 @@ fn public_module_tree_guard_resolves_flat_super_chained_super_and_inline_pub_mod
     let temp = tempfile::tempdir().expect("tempdir");
     let src = temp.path().join("src");
     std::fs::create_dir_all(src.join("outer")).expect("create outer dir");
+    std::fs::create_dir_all(src.join("parent_box")).expect("create parent_box dir");
+    std::fs::create_dir_all(src.join("inline_api")).expect("create inline_api dir");
     std::fs::write(
         src.join("lib.rs"),
         r#"
             mod sibling;
             mod deep_target;
             mod inline_target;
+            mod parent_box;
             pub mod flat_api;
             pub mod outer;
+            pub use parent_box::leaf::reexported_parent_item;
             pub mod inline_api {
+                mod child;
                 pub use crate::inline_target::from_inline;
+                pub use crate::inline_api::child::from_inline_child;
             }
         "#,
     )
@@ -685,10 +693,25 @@ fn public_module_tree_guard_resolves_flat_super_chained_super_and_inline_pub_mod
     )
     .expect("write deep_target.rs");
     std::fs::write(
+        src.join("parent_box/mod.rs"),
+        "pub mod leaf;\npub async fn parent_item() {}",
+    )
+    .expect("write parent_box/mod.rs");
+    std::fs::write(
+        src.join("parent_box/leaf.rs"),
+        "pub use super::parent_item as reexported_parent_item;",
+    )
+    .expect("write parent_box/leaf.rs");
+    std::fs::write(
         src.join("inline_target.rs"),
         "pub async fn from_inline() {}",
     )
     .expect("write inline_target.rs");
+    std::fs::write(
+        src.join("inline_api/child.rs"),
+        "pub async fn from_inline_child() {}",
+    )
+    .expect("write inline_api/child.rs");
 
     let mut violations = Vec::new();
     scan_public_module_tree_at(temp.path(), &src, &mut violations);
@@ -697,7 +720,9 @@ fn public_module_tree_guard_resolves_flat_super_chained_super_and_inline_pub_mod
         violations,
         vec![
             "src/deep_target.rs: `pub async fn from_chained_super`".to_string(),
+            "src/inline_api/child.rs: `pub async fn from_inline_child`".to_string(),
             "src/inline_target.rs: `pub async fn from_inline`".to_string(),
+            "src/parent_box/mod.rs: `pub async fn parent_item`".to_string(),
             "src/sibling.rs: `pub async fn from_flat`".to_string(),
         ]
     );
