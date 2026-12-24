@@ -826,16 +826,20 @@ impl Drop for PooledDecodeScratch {
     }
 }
 
-fn decode_zstd_msgpack_with_dctx<R, T, S>(
-    mut reader: R,
-    seed: S,
-    dctx: &mut zstd::zstd_safe::DCtx<'static>,
+enum ZstdScratchDecode<'a> {
+    InScratch,
+    Overflow {
+        extra: [u8; 1],
+        extra_read: usize,
+        limited: std::io::Take<zstd::stream::read::Decoder<'a, &'a mut dyn std::io::BufRead>>,
+    },
+}
+
+fn decode_zstd_prefix_into_scratch<'a>(
+    reader: &'a mut dyn std::io::BufRead,
+    dctx: &'a mut zstd::zstd_safe::DCtx<'static>,
     scratch: &mut Vec<u8>,
-) -> Option<T>
-where
-    R: std::io::BufRead,
-    S: for<'de> serde::de::DeserializeSeed<'de, Value = T>,
-{
+) -> Option<ZstdScratchDecode<'a>> {
     use std::io::Read as _;
 
     scratch.clear();
@@ -865,37 +869,96 @@ where
     let mut extra = [0u8; 1];
     let extra_read = limited.read(&mut extra).ok()?;
     if extra_read == 0 {
-        let slice = scratch.as_slice();
-        let mut deserializer = rmp_serde::Deserializer::from_read_ref(slice);
-        let value = seed.deserialize(&mut deserializer).ok()?;
-        // Non-recursive marker probe: rejects every non-empty trailing byte
-        // sequence (including truncated containers like 0x91 / 0x81) and accepts
-        // only clean EOF before the next marker.
-        match <u8 as serde::Deserialize>::deserialize(&mut deserializer) {
-            Err(rmp_serde::decode::Error::InvalidMarkerRead(error))
-                if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
-            _ => return None,
-        }
-        return Some(value);
+        Some(ZstdScratchDecode::InScratch)
+    } else {
+        Some(ZstdScratchDecode::Overflow {
+            extra,
+            extra_read,
+            limited,
+        })
     }
+}
 
-    let buffered_tail = std::io::BufReader::with_capacity(ZSTD_STREAM_OUTPUT_BUF_BYTES, limited);
-    let mut chained = std::io::Read::chain(
-        std::io::Read::chain(scratch.as_slice(), &extra[..extra_read]),
-        buffered_tail,
-    );
-    let mut deserializer = rmp_serde::Deserializer::new(&mut chained);
+fn decode_msgpack_slice_with_seed<T, S>(slice: &[u8], seed: S) -> Option<T>
+where
+    S: for<'de> serde::de::DeserializeSeed<'de, Value = T>,
+{
+    let mut deserializer = rmp_serde::Deserializer::from_read_ref(slice);
+    let value = seed.deserialize(&mut deserializer).ok()?;
+    // Non-recursive marker probe: rejects every non-empty trailing byte
+    // sequence (including truncated containers like 0x91 / 0x81) and accepts
+    // only clean EOF before the next marker.
+    match <u8 as serde::Deserialize>::deserialize(&mut deserializer) {
+        Err(rmp_serde::decode::Error::InvalidMarkerRead(error))
+            if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        _ => return None,
+    }
+    Some(value)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_msgpack_stream_with_seed<T, S>(reader: &mut dyn std::io::Read, seed: S) -> Option<T>
+where
+    S: for<'de> serde::de::DeserializeSeed<'de, Value = T>,
+{
+    let mut deserializer = rmp_serde::Deserializer::new(&mut *reader);
     let value = seed.deserialize(&mut deserializer).ok()?;
     let mut trailing = [0u8; 1];
-    if chained.read(&mut trailing).ok()? != 0 || chained.into_inner().1.into_inner().limit() == 0 {
+    if reader.read(&mut trailing).ok()? != 0 {
         return None;
     }
     Some(value)
 }
 
-pub(super) fn decode_zstd_msgpack_with_seed<R, T, S>(reader: R, seed: S) -> Option<T>
+#[cold]
+#[inline(never)]
+fn decode_json_stream_with_seed<T, S>(reader: &mut dyn std::io::Read, seed: S) -> Option<T>
 where
-    R: std::io::BufRead,
+    S: for<'de> serde::de::DeserializeSeed<'de, Value = T>,
+{
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let value = seed.deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    Some(value)
+}
+
+fn decode_zstd_msgpack_with_dctx<T, S>(
+    reader: &mut dyn std::io::BufRead,
+    seed: S,
+    dctx: &mut zstd::zstd_safe::DCtx<'static>,
+    scratch: &mut Vec<u8>,
+) -> Option<T>
+where
+    S: for<'de> serde::de::DeserializeSeed<'de, Value = T>,
+{
+    match decode_zstd_prefix_into_scratch(reader, dctx, scratch)? {
+        ZstdScratchDecode::InScratch => decode_msgpack_slice_with_seed(scratch.as_slice(), seed),
+        ZstdScratchDecode::Overflow {
+            extra,
+            extra_read,
+            limited,
+        } => {
+            let buffered_tail =
+                std::io::BufReader::with_capacity(ZSTD_STREAM_OUTPUT_BUF_BYTES, limited);
+            let mut chained = std::io::Read::chain(
+                std::io::Read::chain(scratch.as_slice(), &extra[..extra_read]),
+                buffered_tail,
+            );
+            let value = decode_msgpack_stream_with_seed(&mut chained, seed)?;
+            if chained.into_inner().1.into_inner().limit() == 0 {
+                return None;
+            }
+            Some(value)
+        }
+    }
+}
+
+pub(super) fn decode_zstd_msgpack_with_seed<T, S>(
+    reader: &mut dyn std::io::BufRead,
+    seed: S,
+) -> Option<T>
+where
     S: for<'de> serde::de::DeserializeSeed<'de, Value = T>,
 {
     let mut dctx = PooledZstdDCtx::acquire();
@@ -905,9 +968,57 @@ where
 
 #[cfg(test)]
 pub(super) fn decode_zstd_msgpack_payload<T: serde::de::DeserializeOwned>(
-    data: &[u8],
+    mut data: &[u8],
 ) -> Option<T> {
-    decode_zstd_msgpack_with_seed(data, std::marker::PhantomData::<T>)
+    decode_zstd_msgpack_with_seed(&mut data, std::marker::PhantomData::<T>)
+}
+
+const ZSTD_FRAME_HEADER_MAX_BYTES: usize = 18;
+
+enum MetadataCacheEncoding {
+    Zstd {
+        head: [u8; ZSTD_FRAME_HEADER_MAX_BYTES],
+        read_len: usize,
+    },
+    Json {
+        head: [u8; ZSTD_FRAME_HEADER_MAX_BYTES],
+        read_len: usize,
+    },
+    LegacyMsgpack,
+}
+
+fn sniff_metadata_cache_encoding(
+    reader: &mut MetadataCacheReader,
+) -> Option<MetadataCacheEncoding> {
+    use std::io::{BufRead as _, Read as _};
+
+    if reader.fill_buf().ok()?.first() != Some(&METADATA_CACHE_JSON_MARKER) {
+        return Some(MetadataCacheEncoding::LegacyMsgpack);
+    }
+    reader.consume(1);
+    let mut head = [0u8; ZSTD_FRAME_HEADER_MAX_BYTES];
+    let mut read_len = 0usize;
+    while read_len < ZSTD_FRAME_MAGIC.len() {
+        match reader.read(&mut head[read_len..ZSTD_FRAME_MAGIC.len()]) {
+            Ok(0) => break,
+            Ok(n) => read_len += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if read_len == ZSTD_FRAME_MAGIC.len() && head[..ZSTD_FRAME_MAGIC.len()] == *ZSTD_FRAME_MAGIC {
+        while read_len < head.len() {
+            match reader.read(&mut head[read_len..]) {
+                Ok(0) => break,
+                Ok(n) => read_len += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        Some(MetadataCacheEncoding::Zstd { head, read_len })
+    } else {
+        Some(MetadataCacheEncoding::Json { head, read_len })
+    }
 }
 
 pub(super) fn decode_metadata_cache_payload_with_seed<T, S>(
@@ -917,51 +1028,21 @@ pub(super) fn decode_metadata_cache_payload_with_seed<T, S>(
 where
     S: for<'de> serde::de::DeserializeSeed<'de, Value = T>,
 {
-    use std::io::{BufRead as _, Read as _};
-
-    if reader.fill_buf().ok()?.first() == Some(&METADATA_CACHE_JSON_MARKER) {
-        reader.consume(1);
-        const ZSTD_FRAME_HEADER_MAX_BYTES: usize = 18;
-        let mut head = [0u8; ZSTD_FRAME_HEADER_MAX_BYTES];
-        let mut read_len = 0usize;
-        while read_len < ZSTD_FRAME_MAGIC.len() {
-            match reader.read(&mut head[read_len..ZSTD_FRAME_MAGIC.len()]) {
-                Ok(0) => break,
-                Ok(n) => read_len += n,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-            }
-        }
-        if read_len == ZSTD_FRAME_MAGIC.len() && head[..ZSTD_FRAME_MAGIC.len()] == *ZSTD_FRAME_MAGIC
-        {
-            while read_len < head.len() {
-                match reader.read(&mut head[read_len..]) {
-                    Ok(0) => break,
-                    Ok(n) => read_len += n,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return None,
-                }
-            }
+    match sniff_metadata_cache_encoding(reader)? {
+        MetadataCacheEncoding::Zstd { head, read_len } => {
             let chained = std::io::Read::chain(&head[..read_len], reader);
-            let buffered = std::io::BufReader::with_capacity(16 * 1024, chained);
-            decode_zstd_msgpack_with_seed(buffered, seed)
-        } else {
+            let mut buffered = std::io::BufReader::with_capacity(16 * 1024, chained);
+            decode_zstd_msgpack_with_seed(&mut buffered, seed)
+        }
+        MetadataCacheEncoding::Json { head, read_len } => {
             let chained = std::io::Read::chain(&head[..read_len], reader);
-            let buffered = std::io::BufReader::with_capacity(16 * 1024, chained);
-            let mut deserializer = serde_json::Deserializer::from_reader(buffered);
-            let value = seed.deserialize(&mut deserializer).ok()?;
-            deserializer.end().ok()?;
-            Some(value)
+            let mut buffered = std::io::BufReader::with_capacity(16 * 1024, chained);
+            decode_json_stream_with_seed(&mut buffered, seed)
         }
-    } else {
-        let mut buffered = std::io::BufReader::with_capacity(16 * 1024, &mut *reader);
-        let mut deserializer = rmp_serde::Deserializer::new(&mut buffered);
-        let value = seed.deserialize(&mut deserializer).ok()?;
-        let mut trailing = [0u8; 1];
-        if buffered.read(&mut trailing).ok()? != 0 {
-            return None;
+        MetadataCacheEncoding::LegacyMsgpack => {
+            let mut buffered = std::io::BufReader::with_capacity(16 * 1024, &mut *reader);
+            decode_msgpack_stream_with_seed(&mut buffered, seed)
         }
-        Some(value)
     }
 }
 
