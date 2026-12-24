@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Two-pass Profile-Guided Optimization (PGO) build for `lpm-rs`, with optional
-# macOS temporal `-order_file` (default on macOS) and Linux LLVM BOLT (`ENABLE_BOLT=1`).
+# macOS temporal `-order_file` (default on macOS).
 #
 #   1. Instrumented build with thin LTO on the CLI executable.
 #   2. Offline hermetic training via `scripts/release/pgo-train.mjs` (startup, cold,
 #      fresh-warm, ci-warm, ci-cold, up-to-date, workspace monorepo + catalogs, run).
 #   3. Merge `.profraw` -> `.profdata` using the active toolchain's `llvm-profdata`.
 #   4. Optimized release build (`-Cprofile-use`) with full LTO from `[profile.release]`.
-#   5. Optional post-link LLVM BOLT on Linux (`ENABLE_BOLT=1`).
 #
 # Prereqs:
 #   rustup component add llvm-tools
@@ -16,7 +15,6 @@
 # Usage:
 #   ./scripts/pgo-build.sh
 #   OUT_DIR=/tmp/lpm-pgo ./scripts/pgo-build.sh
-#   ENABLE_BOLT=1 OUT_DIR=/tmp/lpm-pgo ./scripts/pgo-build.sh
 #   TARGET=aarch64-apple-darwin OUT_DIR=/tmp/lpm-pgo ./scripts/pgo-build.sh
 set -euo pipefail
 
@@ -39,8 +37,11 @@ TARGET="${TARGET:-}"
 FEATURES="${FEATURES:-}"
 EXTRA_RUSTFLAGS="${RUSTFLAGS:-}"
 PASS1_LTO="${PGO_PASS1_LTO:-thin}"
-ENABLE_BOLT="${ENABLE_BOLT:-0}"
 ENABLE_MACOS_ORDER="${ENABLE_MACOS_ORDER:-1}"
+if [[ -n "${ENABLE_BOLT:-}" && "${ENABLE_BOLT}" != "0" ]]; then
+	echo "error: BOLT support has been removed; unset ENABLE_BOLT" >&2
+	exit 1
+fi
 PROFRAW_DIR="$OUT_DIR/pgo-profraw"
 PROFDATA_DIR="$OUT_DIR/pgo-profdata"
 PROFDATA="$PROFDATA_DIR/merged.profdata"
@@ -89,10 +90,6 @@ EFFECTIVE_TARGET="${TARGET:-$HOST_TRIPLE}"
 USE_MACOS_ORDER=0
 if [[ "$ENABLE_MACOS_ORDER" == "1" && "$EFFECTIVE_TARGET" == *-apple-darwin ]]; then
 	USE_MACOS_ORDER=1
-fi
-USE_LINUX_BOLT=0
-if [[ "$ENABLE_BOLT" == "1" && "$EFFECTIVE_TARGET" == *-unknown-linux-gnu ]]; then
-	USE_LINUX_BOLT=1
 fi
 
 # A Cargo profile override changes crate hashes between passes. A global rustc
@@ -154,11 +151,6 @@ if [[ "$USE_MACOS_ORDER" -eq 1 ]]; then
 		"LPM_MACOS_RAW_ORDER_FILE=$RAW_ORDER"
 	)
 fi
-if [[ "$USE_LINUX_BOLT" -eq 1 ]]; then
-	# Keep symbols via -Cstrip=none in RUSTFLAGS (not CARGO_PROFILE_RELEASE_STRIP)
-	# so Cargo's -C metadata hashes still match Pass 1.
-	PASS2_RUSTFLAGS="$PASS2_RUSTFLAGS -Cstrip=none -C link-arg=-Wl,--emit-relocs"
-fi
 env ${PASS2_ENV[@]+"${PASS2_ENV[@]}"} RUSTFLAGS="$PASS2_RUSTFLAGS" cargo build "${CARGO_ARGS[@]}"
 
 FINAL_BIN="$PASS2_TARGET_DIR/$BIN_REL"
@@ -175,14 +167,7 @@ fi
 
 mkdir -p "$OUT_DIR/release"
 OUT_BIN="$OUT_DIR/release/$(basename "$FINAL_BIN")"
-if [[ "$USE_LINUX_BOLT" -eq 1 ]]; then
-	echo "▶ pass 5: post-link LLVM BOLT optimization"
-	bash "$REPO_ROOT/scripts/release/bolt-optimize.sh" \
-		--input "$FINAL_BIN" \
-		--output "$OUT_BIN"
-else
-	cp "$FINAL_BIN" "$OUT_BIN"
-fi
+cp "$FINAL_BIN" "$OUT_BIN"
 BINARY_SIZE=$(wc -c < "$OUT_BIN" | tr -d ' ')
 
 echo

@@ -384,7 +384,6 @@ jobs:
           node scripts/release/pgo-train.mjs --self-test
           node scripts/release/macos-order-linker.mjs --self-test
           node scripts/release/check-macos-delay-load.mjs --self-test
-          bash scripts/release/test-bolt-optimize.sh
 
       - name: Portable env decoder regression
         run: python3 -m unittest discover -s scripts/tests -p test_export_env_validator.py
@@ -539,9 +538,6 @@ jobs:
             binary: lpm-linux-x64
             timeout_minutes: 180
             portable_glibc: true
-            # BOLT ships a second copy of the code it moves, about 20 MiB. On
-            # arm64 it made installs neither faster nor lighter.
-            bolt: true
             build_image: quay.io/pypa/manylinux_2_28_x86_64@sha256:d5f19b5957cf25df7ac15465924cafe2358754a187e510af386bf9596598a372
             runtime_image: rockylinux/rockylinux:8.10-minimal@sha256:af5fbd460188a87059557422b2c00978f488ac6bc6b78d63a02e2fad040d7733
             train_image: node:22-bookworm-slim@sha256:7d44e1134e45410e9d513b5b0ca605e0d5b2140eee40fcf77e85f3dded87e4ce
@@ -561,8 +557,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Both the arm64 link and x64 BOLT instrumentation can exceed the
-      # runner's 16 GiB of RAM and 3 GiB of default swap.
+      # GNU Linux fat-LTO release links can exceed the runner's 16 GiB of RAM and
+      # default swap.
       - name: Add swap for the release link
         if: runner.os == 'Linux'
         env:
@@ -618,16 +614,6 @@ jobs:
           test "$(dpkg-query -W -f='${Version}' musl-tools)" = "1.2.4-2"
           echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc' >> "$GITHUB_ENV"
           echo 'CC_x86_64_unknown_linux_musl=musl-gcc' >> "$GITHUB_ENV"
-
-      - name: Install LLVM BOLT for Linux post-link optimization
-        if: matrix.bolt == true
-        env:
-          LPM_CI_APT_INSTALL_TIMEOUT_SECONDS: "180"
-        run: |
-          bash scripts/ci/install-apt-packages.sh bolt-20 libbolt-20-dev
-          test -f /usr/lib/llvm-20/lib/libbolt_rt_instr.a
-          llvm-bolt-20 --version
-          merge-fdata-20 --version
 
       - name: Build (PGO + macOS temporal order_file)
         if: matrix.target != 'x86_64-unknown-linux-musl' && matrix.portable_glibc != true
@@ -741,7 +727,6 @@ jobs:
         if: matrix.portable_glibc == true
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/docker-public
-          MATRIX_BOLT: ${{ matrix.bolt }}
           MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
           MATRIX_TARGET: ${{ matrix.target }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
@@ -811,11 +796,6 @@ jobs:
           rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw" "$PGO_DIR/train-work"
 
           PASS2_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-use=/pgo/merged.profdata"
-          if [ "$MATRIX_BOLT" = true ]; then
-            # Keep symbols via -Cstrip=none in RUSTFLAGS (not CARGO_PROFILE_RELEASE_STRIP)
-            # so Cargo's -C metadata hashes still match Pass 1.
-            PASS2_RUSTFLAGS="$PASS2_RUSTFLAGS -Cstrip=none -C link-arg=-Wl,--emit-relocs"
-          fi
           RUSTFLAGS="$PASS2_RUSTFLAGS" docker run --rm \
             --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work" \
@@ -842,35 +822,6 @@ jobs:
                 --bin lpm-rs \
                 --features portable-linux
             '
-
-      - name: Optimize GNU Linux binary with BOLT
-        if: matrix.bolt == true
-        env:
-          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
-          MATRIX_TARGET: ${{ matrix.target }}
-          MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
-        run: |
-          set -euo pipefail
-          BOLT_DIR=$(mktemp -d "$RUNNER_TEMP/bolt.XXXXXX")
-          trap 'rm -rf "$BOLT_DIR"' EXIT
-          SYSROOT="$(rustc --print sysroot)"
-          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
-          # BOLT runs on the host, outside the build container. Reserve RAM
-          # for the runner so it can keep reporting while BOLT uses swap.
-          sudo systemd-run --wait --pipe --collect \
-            --uid="$(id -un)" --working-directory="$PWD" \
-            --property=MemoryMax=13G --property=MemorySwapMax=12G env \
-            DOCKER_CONFIG="$DOCKER_CONFIG" \
-            LLVM_BOLT=llvm-bolt-20 \
-            MERGE_FDATA=merge-fdata-20 \
-            LLVM_STRIP="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-strip" \
-            bash scripts/release/bolt-optimize.sh \
-              --input "target/${MATRIX_TARGET}/release/lpm-rs" \
-              --output "$BOLT_DIR/lpm-rs-bolt" \
-              --work-dir "$BOLT_DIR/bolt-work" \
-              --train-docker-image "${MATRIX_TRAIN_IMAGE}" \
-              --skip-smoke
-          mv -f "$BOLT_DIR/lpm-rs-bolt" "target/${MATRIX_TARGET}/release/lpm-rs"
 
       - name: Build static musl binary
         if: matrix.target == 'x86_64-unknown-linux-musl'

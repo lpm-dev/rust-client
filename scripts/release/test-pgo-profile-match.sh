@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regression test verifying that two-pass PGO keeps Cargo `-C metadata` hashes
-# identical between Pass 1 (`-Clto=thin` on the binary) and Pass 2 (`-Cstrip=none`
+# identical between Pass 1 (`-Clto=thin` on the binary) and Pass 2 (`-Cprofile-use`
 # in RUSTFLAGS) with `[profile.release]` unchanged.
 set -euo pipefail
 
@@ -36,7 +36,7 @@ members = ["dep", "app"]
 [profile.release]
 lto = "fat"
 codegen-units = 1
-strip = "symbols"
+strip = true
 EOF
 
 cat >"$WS_DIR/dep/Cargo.toml" <<'EOF'
@@ -113,7 +113,7 @@ EOF
 
 	PASS2_LOG="$TMP_DIR/pass2.log"
 	CARGO_TARGET_DIR="$TMP_DIR/pass2-target" \
-		RUSTFLAGS="-Cprofile-use=$PROFDATA -Cstrip=none -Cllvm-args=-pgo-warn-missing-function" \
+		RUSTFLAGS="-Cprofile-use=$PROFDATA -Cllvm-args=-pgo-warn-missing-function" \
 		cargo build --release --bin pgo_app 2>"$PASS2_LOG"
 
 	if grep -E 'no profile data available.*(hot_dep|local_fn)' "$PASS2_LOG"; then

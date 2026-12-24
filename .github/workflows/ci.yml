@@ -334,7 +334,6 @@ jobs:
           node scripts/release/pgo-train.mjs --self-test
           node scripts/release/macos-order-linker.mjs --self-test
           node scripts/release/check-macos-delay-load.mjs --self-test
-          bash scripts/release/test-bolt-optimize.sh
 
       - name: PGO metadata-parity regression test
         run: bash scripts/release/test-pgo-profile-match.sh

@@ -28,7 +28,6 @@ function parseArgs(argv) {
   const opts = {
     lpmBin: null,
     profrawDir: null,
-    boltFdataDir: null,
     workDir: null,
     keepWork: false,
     selfTest: false,
@@ -50,9 +49,6 @@ function parseArgs(argv) {
       case '--profraw-dir':
         opts.profrawDir = path.resolve(next());
         break;
-      case '--bolt-fdata-dir':
-        opts.boltFdataDir = path.resolve(next());
-        break;
       case '--work-dir':
         opts.workDir = path.resolve(next());
         break;
@@ -71,14 +67,13 @@ function parseArgs(argv) {
           [
             'Usage: node scripts/release/pgo-train.mjs --lpm-bin <path> [options]',
             '',
-            'Runs a hermetic, offline PGO/BOLT training workload against a local 127.0.0.1',
+            'Runs a hermetic, offline PGO training workload against a local 127.0.0.1',
             'synthetic npm registry (single-package + workspace monorepo with catalogs across',
             'cold, fresh-warm, ci-warm, ci-cold, up-to-date, why, run, and startup paths).',
             '',
             'Options:',
             '  --lpm-bin PATH         Executable to train',
             '  --profraw-dir DIR      Directory for LLVM_PROFILE_FILE (*.profraw)',
-            '  --bolt-fdata-dir DIR   Directory expected to receive BOLT *.fdata files',
             '  --work-dir DIR         Scratch directory (default: temporary directory)',
             '  --keep-work            Preserve scratch directory on exit',
             '  --quiet                Suppress per-step progress output',
@@ -904,9 +899,6 @@ async function main() {
   if (opts.profrawDir) {
     fs.mkdirSync(opts.profrawDir, { recursive: true });
   }
-  if (opts.boltFdataDir) {
-    fs.mkdirSync(opts.boltFdataDir, { recursive: true });
-  }
 
   const log = (msg) => {
     if (!opts.quiet) {
@@ -1057,14 +1049,6 @@ async function main() {
         throw new Error(`No .profraw files written to ${opts.profrawDir}`);
       }
       log(`collected ${files.length} .profraw file(s) in ${opts.profrawDir}`);
-    }
-
-    if (opts.boltFdataDir) {
-      const files = fs.readdirSync(opts.boltFdataDir).filter((f) => f.endsWith('.fdata'));
-      if (files.length === 0) {
-        throw new Error(`No .fdata files written to ${opts.boltFdataDir}`);
-      }
-      log(`collected ${files.length} .fdata file(s) in ${opts.boltFdataDir}`);
     }
 
     const secs = ((Date.now() - t0) / 1000).toFixed(2);
