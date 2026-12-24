@@ -317,7 +317,7 @@ test("public container pulls in CI and release use a clean Docker client configu
   for (const file of ["ci", "release"]) {
     const jobs = jobsOf(read(`.github/workflows/${file}.yml`));
     const pulls = jobs.flatMap(([, job]) => stepsOf(job))
-      .filter((step) => /(?:^|[\s(])docker\s+[\w-]+|--train-docker-image\b/m.test(step));
+      .filter((step) => /(?:^|[\s(])docker\s+[\w-]+/m.test(step));
     assert.ok(pulls.length > 0);
     for (const step of pulls) {
       assert.ok(step.includes("DOCKER_CONFIG: ${{ runner.temp }}/docker-public\n"), step.split("\n")[0]);
@@ -326,9 +326,16 @@ test("public container pulls in CI and release use a clean Docker client configu
 });
 
 test("no release build runs BOLT", () => {
-  const workflow = read(".github/workflows/release.yml");
-  assert.doesNotMatch(workflow, /\bbolt:\s*true\b/);
-  assert.doesNotMatch(workflow, /\bllvm-bolt\b|bolt-optimize\.sh/);
+  const boltWorkflowPattern =
+    /\bbolt:\s*true\b|\bllvm-bolt\b|\bperf2bolt\b|\bmerge-fdata\b|bolt-optimize\.sh|--emit-relocs|\bENABLE_BOLT\b|\bMATRIX_BOLT\b|--bolt-fdata-dir/i;
+  for (const file of [".github/workflows/release.yml", ".github/workflows/ci.yml"]) {
+    assert.doesNotMatch(read(file), boltWorkflowPattern, `${file} must not reference BOLT`);
+  }
+  assert.doesNotMatch(
+    read("scripts/pgo-build.sh"),
+    /\bllvm-bolt\b|\bperf2bolt\b|\bmerge-fdata\b|bolt-optimize\.sh|--emit-relocs|--bolt-fdata-dir/i,
+    "scripts/pgo-build.sh must not invoke BOLT",
+  );
   assert.equal(fs.existsSync(path.join(repoRoot, "scripts/release/bolt-optimize.sh")), false);
   assert.equal(fs.existsSync(path.join(repoRoot, "scripts/release/test-bolt-optimize.sh")), false);
 });
@@ -350,7 +357,30 @@ test("GNU Linux release builds link stripped binaries without BOLT relocations",
   try {
     write("bin/rustc", `if [ "$1" = --print ]; then echo "${root}/sysroot"; else echo "host: triple"; fi`);
     write("sysroot/lib/rustlib/triple/bin/llvm-profdata", "exit 0");
-    write("bin/docker", 'echo "${RUSTFLAGS:-}" >> "$FLAGS_LOG"');
+    write(
+      "bin/docker",
+      [
+        "forwarded=0",
+        'while [ "$#" -gt 0 ]; do',
+        '  case "$1" in',
+        '    --env|-e)',
+        '      if [ "${2:-}" = "RUSTFLAGS" ]; then forwarded=1; fi',
+        '      shift 2',
+        '      continue',
+        '      ;;',
+        '    --env=RUSTFLAGS|-e=RUSTFLAGS)',
+        '      forwarded=1',
+        '      ;;',
+        '  esac',
+        '  shift',
+        'done',
+        'if [ "$forwarded" -eq 1 ]; then',
+        '  echo "${RUSTFLAGS:-}" >> "$FLAGS_LOG"',
+        'else',
+        '  echo "<unforwarded>" >> "$FLAGS_LOG"',
+        'fi',
+      ].join("\n"),
+    );
     for (const target of ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]) {
       const log = path.join(root, `flags-${target}`);
       const run = spawnSync("bash", ["-c", script], {
@@ -361,7 +391,11 @@ test("GNU Linux release builds link stripped binaries without BOLT relocations",
           MATRIX_BUILD_IMAGE: "build", MATRIX_TRAIN_IMAGE: "node", RUST_TOOLCHAIN: "1" },
       });
       assert.equal(run.status, 0, run.stderr);
-      const flags = fs.readFileSync(log, "utf8").trim().split("\n").at(-1);
+      const lines = fs.readFileSync(log, "utf8").trim().split("\n");
+      assert.equal(lines.length, 3, "expected Pass 1 build, training, and Pass 2 build docker calls");
+      assert.match(lines[0], /^-D warnings -Cprofile-generate=\/pgo\/profraw/);
+      assert.equal(lines[1], "<unforwarded>");
+      const flags = lines[2];
       assert.match(flags, /^-D warnings -Cprofile-use=\/pgo\/merged\.profdata$/);
       assert.doesNotMatch(flags, /-Cstrip=none|--emit-relocs/);
     }

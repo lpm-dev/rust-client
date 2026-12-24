@@ -38,6 +38,10 @@ FEATURES="${FEATURES:-}"
 EXTRA_RUSTFLAGS="${RUSTFLAGS:-}"
 PASS1_LTO="${PGO_PASS1_LTO:-thin}"
 ENABLE_MACOS_ORDER="${ENABLE_MACOS_ORDER:-1}"
+if [[ -n "${ENABLE_BOLT:-}" && "${ENABLE_BOLT}" != "0" ]]; then
+	echo "error: BOLT support has been removed; unset ENABLE_BOLT" >&2
+	exit 1
+fi
 PROFRAW_DIR="$OUT_DIR/pgo-profraw"
 PROFDATA_DIR="$OUT_DIR/pgo-profdata"
 PROFDATA="$PROFDATA_DIR/merged.profdata"

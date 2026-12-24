@@ -557,8 +557,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The GNU Linux arm64 link can exceed the runner's 16 GiB of RAM and 3 GiB
-      # of default swap.
+      # GNU Linux fat-LTO release links can exceed the runner's 16 GiB of RAM and
+      # default swap.
       - name: Add swap for the release link
         if: runner.os == 'Linux'
         env:
