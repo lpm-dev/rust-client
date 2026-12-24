@@ -401,21 +401,42 @@ fn clamp_env_filter_directives_to_max_level(
         if part.is_empty() {
             continue;
         }
-        match tracing_subscriber::filter::Directive::from_str(part) {
-            Ok(directive) => {
-                let formatted = directive.to_string();
-                if formatted == "trace" {
+        let trimmed = part.trim();
+        let leading_ws = part.len() != part.trim_start().len();
+        // `tracing-subscriber`'s `Directive::parse` iterates `from.trim()` but
+        // slices the untrimmed `from`, which rejects or panics when leading
+        // whitespace precedes `=` or `[`. Preserve upstream's rejection on
+        // those inputs while safely validating and clamping bare directives.
+        if leading_ws && part.contains(['=', '[']) {
+            return std::borrow::Cow::Borrowed(raw);
+        }
+        let Ok(directive) = tracing_subscriber::filter::Directive::from_str(trimmed) else {
+            return std::borrow::Cow::Borrowed(raw);
+        };
+        let formatted = directive.to_string();
+        if formatted == "trace" {
+            out.push_str("debug");
+            changed = true;
+        } else if formatted.ends_with("=trace") {
+            let eq_after_bracket = trimmed
+                .rfind('=')
+                .filter(|&eq| trimmed.rfind(']').is_none_or(|close| eq > close));
+            match eq_after_bracket {
+                Some(eq) => {
+                    out.push_str(&trimmed[..=eq]);
                     out.push_str("debug");
-                    changed = true;
-                } else if let Some(prefix) = formatted.strip_suffix("=trace") {
-                    out.push_str(prefix);
+                }
+                None => {
+                    out.push_str(trimmed);
                     out.push_str("=debug");
-                    changed = true;
-                } else {
-                    out.push_str(part);
                 }
             }
-            Err(_) => out.push_str(part),
+            changed = true;
+        } else if leading_ws {
+            out.push_str(trimmed);
+            changed = true;
+        } else {
+            out.push_str(part);
         }
     }
 
@@ -4955,6 +4976,24 @@ mod log_layer_tests {
     use tracing::level_filters::LevelFilter;
     use tracing_subscriber::layer::SubscriberExt as _;
 
+    #[derive(Clone, Default)]
+    struct CaptureLayer {
+        targets: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.targets
+                .lock()
+                .unwrap()
+                .push(event.metadata().target().to_owned());
+        }
+    }
+
     #[test]
     fn the_subscriber_s_level_hint_is_the_log_filter_s() {
         for (filter, level) in [
@@ -4969,24 +5008,6 @@ mod log_layer_tests {
 
     #[test]
     fn verbose_log_filter_disables_install_timeline_without_dropping_subsequent_warnings() {
-        #[derive(Clone, Default)]
-        struct CaptureLayer {
-            targets: Arc<Mutex<Vec<String>>>,
-        }
-
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _ctx: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                self.targets
-                    .lock()
-                    .unwrap()
-                    .push(event.metadata().target().to_owned());
-            }
-        }
-
         use tracing::callsite::Callsite as _;
 
         // Check callsite interest directly on the production `log_subscriber`
@@ -5058,6 +5079,19 @@ mod log_layer_tests {
                 "my_app[req{id=1}]=trace,other=warn",
                 "my_app[req{id=1}]=debug,other=warn",
             ),
+            (
+                "my_app[req{ratio=1.0}]=trace",
+                "my_app[req{ratio=1.0}]=debug",
+            ),
+            ("[s{ratio=1.0}]=trace", "[s{ratio=1.0}]=debug"),
+            ("lpm=debug, hyper", "lpm=debug,hyper=debug"),
+            ("info, my_app", "info,my_app=debug"),
+            ("lpm=debug, info", "lpm=debug,info"),
+            ("lpm=info,\tmy_app", "lpm=info,my_app=debug"),
+            ("info, trace", "info,debug"),
+            (" trace,lpm=debug", "debug,lpm=debug"),
+            ("info, é", "info,é=debug"),
+            (" é", "é=debug"),
             ("lpm=debug", "lpm=debug"),
             ("", ""),
         ] {
@@ -5071,11 +5105,21 @@ mod log_layer_tests {
             super::clamp_env_filter_directives_to_max_level("my_app=trace", LevelFilter::TRACE),
             "my_app=trace"
         );
-        // Malformed whitespace-padded directive must stay unparsed so EnvFilter falls back.
-        assert_eq!(
-            super::clamp_env_filter_directives_to_max_level("my_app= trace", LevelFilter::DEBUG),
-            "my_app= trace"
-        );
+        // Malformed directives must short-circuit unchanged so EnvFilter falls back.
+        for malformed in ["my_app= trace", "info, my_app=trace", "xxx=invalid, β=info"] {
+            assert_eq!(
+                super::clamp_env_filter_directives_to_max_level(malformed, LevelFilter::DEBUG),
+                malformed,
+                "malformed {malformed:?} must pass through unchanged"
+            );
+            let fallback =
+                super::env_filter_from_rust_log(Some(malformed), "lpm=warn", LevelFilter::DEBUG);
+            assert_eq!(
+                fallback.max_level_hint(),
+                Some(LevelFilter::WARN),
+                "malformed {malformed:?} must fall back to default filter"
+            );
+        }
 
         for raw in [
             "my_app",
@@ -5085,7 +5129,19 @@ mod log_layer_tests {
             "[req]",
             "my_app[req]",
             "my_app=trace",
+            "lpm=debug, hyper",
+            "info, my_app",
+            "lpm=debug, info",
+            "info, trace",
+            " trace,lpm=debug",
+            "info, é",
+            " é",
         ] {
+            let clamped = super::clamp_env_filter_directives_to_max_level(raw, LevelFilter::DEBUG);
+            assert!(
+                tracing_subscriber::EnvFilter::try_new(clamped.as_ref()).is_ok(),
+                "clamped {raw:?} -> {clamped:?} must parse cleanly"
+            );
             let clamped_filter =
                 super::env_filter_from_rust_log(Some(raw), "lpm=warn", LevelFilter::DEBUG);
             assert_eq!(
@@ -5095,9 +5151,36 @@ mod log_layer_tests {
             );
         }
 
-        let malformed_fallback =
-            super::env_filter_from_rust_log(Some("my_app= trace"), "lpm=warn", LevelFilter::DEBUG);
-        assert_eq!(malformed_fallback.max_level_hint(), Some(LevelFilter::WARN));
+        // Verify `lpm=debug` survives alongside a leading-whitespace bare target,
+        // and that whole-number float field matchers keep their F64 type.
+        let kept_filter = super::env_filter_from_rust_log(
+            Some("lpm=debug, hyper"),
+            "lpm=warn",
+            LevelFilter::DEBUG,
+        );
+        assert!(
+            kept_filter.to_string().contains("lpm=debug"),
+            "lpm=debug must survive clamping: {kept_filter}"
+        );
+
+        let float_capture = CaptureLayer::default();
+        let float_subscriber = tracing_subscriber::registry().with(super::lpm_events(
+            float_capture.clone(),
+            super::env_filter_from_rust_log(
+                Some("[s{ratio=1.0}]=trace"),
+                "lpm=warn",
+                LevelFilter::DEBUG,
+            ),
+        ));
+        tracing::subscriber::with_default(float_subscriber, || {
+            let _f64_span = tracing::debug_span!("s", ratio = 1.0_f64).entered();
+            tracing::debug!(target: "lpm::float_match", "matches f64");
+        });
+        assert_eq!(
+            float_capture.targets.lock().unwrap().as_slice(),
+            &["lpm::float_match"],
+            "clamped whole-number float matcher must still match f64 span fields"
+        );
 
         let fallback_filter = super::env_filter_from_rust_log(None, "lpm=warn", LevelFilter::DEBUG);
         assert_eq!(fallback_filter.max_level_hint(), Some(LevelFilter::WARN));
