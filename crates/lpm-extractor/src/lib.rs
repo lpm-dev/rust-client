@@ -1971,6 +1971,7 @@ where
     // verification wrap the network reader with `HashingReader`: bytes read
     // into the prefix buffer are hashed once, and any remaining bytes are read
     // from the original reader by the fallback decoder.
+    let mut inspector = inspector;
     match read_compressed_input(reader, limits.max_buffered_compressed_size)? {
         CompressedInput::Buffered(compressed) => extract_buffered_gzip_tarball(
             CompressedBytes::Owned(compressed),
@@ -1978,17 +1979,17 @@ where
             limits,
             &EXTRACT_BUDGET,
             compute_blake3,
-            buffer_predicate,
-            inspector,
+            &buffer_predicate,
+            &mut inspector,
             inspection_mode,
         ),
-        CompressedInput::Stream(reader) => extract_streaming_gzip_tarball(
-            reader,
+        CompressedInput::Stream(mut reader) => extract_streaming_gzip_tarball(
+            &mut reader,
             target_dir,
             limits,
             compute_blake3,
-            buffer_predicate,
-            inspector,
+            &buffer_predicate,
+            &mut inspector,
             inspection_mode,
         ),
     }
@@ -2009,14 +2010,16 @@ where
     E: ExtractionRecord,
 {
     let _span = tracing::info_span!("extractor.extract").entered();
+    let mut inspector = inspector;
     if data.len() as u64 > limits.max_buffered_compressed_size {
+        let mut cursor = std::io::Cursor::new(data);
         return extract_streaming_gzip_tarball(
-            std::io::Cursor::new(data),
+            &mut cursor,
             target_dir,
             limits,
             compute_blake3,
-            buffer_predicate,
-            inspector,
+            &buffer_predicate,
+            &mut inspector,
             inspection_mode,
         );
     }
@@ -2027,8 +2030,8 @@ where
         limits,
         &EXTRACT_BUDGET,
         compute_blake3,
-        buffer_predicate,
-        inspector,
+        &buffer_predicate,
+        &mut inspector,
         inspection_mode,
     )
 }
@@ -2037,19 +2040,17 @@ where
     clippy::too_many_arguments,
     reason = "The decode paths forward independent limits, hashing, and inspection controls."
 )]
-fn extract_buffered_gzip_tarball<P, I, E>(
+fn extract_buffered_gzip_tarball<E>(
     compressed: CompressedBytes<'_>,
     target_dir: &Path,
     limits: ExtractionLimits,
     budget: &AllocBudget,
     compute_blake3: bool,
-    buffer_predicate: P,
-    inspector: I,
+    buffer_predicate: &dyn Fn(&Path, u64) -> bool,
+    inspector: &mut dyn for<'a> FnMut(EntryInfo<'a>),
     inspection_mode: InspectionMode,
 ) -> Result<Extraction<E>, LpmError>
 where
-    P: Fn(&Path, u64) -> bool,
-    I: for<'a> FnMut(EntryInfo<'a>),
     E: ExtractionRecord,
 {
     let decoded = {
@@ -2065,26 +2066,36 @@ where
                     ._budget
                     .shrink_to(decompressed.data.capacity() as u64);
             }
-            extract_tar_archive_with_inspector(
-                std::io::Cursor::new(decompressed),
+            let writer_setup = if inspection_mode.is_private_staging() {
+                writers::WriterSetup::configured().with_minimum_files(64)
+            } else {
+                writers::WriterSetup::configured()
+            };
+            extract_tar_archive_until(
+                Box::new(std::io::Cursor::new(decompressed)),
                 target_dir,
                 limits,
                 compute_blake3,
                 buffer_predicate,
                 inspector,
                 inspection_mode,
-                |_| Ok(()),
+                &mut |_| Ok(()),
+                writer_setup,
+                ArchiveEnd::FirstZeroBlock,
             )
         }
-        BufferedGzipDecode::NeedsStreaming => extract_streaming_gzip_tarball(
-            ReleasingPrefix(std::io::Cursor::new(compressed)),
-            target_dir,
-            limits,
-            compute_blake3,
-            buffer_predicate,
-            inspector,
-            inspection_mode,
-        ),
+        BufferedGzipDecode::NeedsStreaming => {
+            let mut prefix = ReleasingPrefix(std::io::Cursor::new(compressed));
+            extract_streaming_gzip_tarball(
+                &mut prefix,
+                target_dir,
+                limits,
+                compute_blake3,
+                buffer_predicate,
+                inspector,
+                inspection_mode,
+            )
+        }
     }
 }
 
@@ -2182,19 +2193,16 @@ fn read_compressed_input<R: std::io::Read>(
     }
 }
 
-fn extract_streaming_gzip_tarball<R, P, I, E>(
-    reader: R,
+fn extract_streaming_gzip_tarball<E>(
+    reader: &mut dyn std::io::Read,
     target_dir: &Path,
     limits: ExtractionLimits,
     compute_blake3: bool,
-    buffer_predicate: P,
-    inspector: I,
+    buffer_predicate: &dyn Fn(&Path, u64) -> bool,
+    inspector: &mut dyn for<'a> FnMut(EntryInfo<'a>),
     inspection_mode: InspectionMode,
 ) -> Result<Extraction<E>, LpmError>
 where
-    R: std::io::Read,
-    P: Fn(&Path, u64) -> bool,
-    I: for<'a> FnMut(EntryInfo<'a>),
     E: ExtractionRecord,
 {
     let decoder = GzDecoder::new(timeline::TimelineReader::input(reader));
@@ -2204,20 +2212,21 @@ where
     );
     // Tar headers and small files otherwise re-enter inflate for each short read.
     let buffered = std::io::BufReader::with_capacity(64 * 1024, limited);
-    extract_tar_archive_with_writers(
-        buffered,
+    extract_tar_archive_until(
+        Box::new(buffered),
         target_dir,
         limits,
         compute_blake3,
         buffer_predicate,
         inspector,
         inspection_mode,
-        |mut reader| {
-            std::io::copy(&mut reader, &mut std::io::sink())
+        &mut |reader| {
+            std::io::copy(reader, &mut std::io::sink())
                 .map(|_| ())
                 .map_err(LpmError::Io)
         },
         writers::WriterSetup::Disabled,
+        ArchiveEnd::FirstZeroBlock,
     )
 }
 
@@ -2271,6 +2280,7 @@ impl<R: std::io::Read> std::io::Read for DecompressedLimitReader<R> {
     }
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "The decode paths forward independent limits, hashing, and inspection controls."
@@ -2289,7 +2299,7 @@ where
     R: std::io::Read,
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
-    D: FnOnce(R) -> Result<(), LpmError>,
+    D: FnOnce(&mut dyn std::io::Read) -> Result<(), LpmError>,
     E: ExtractionRecord,
 {
     let writer_setup = if inspection_mode.is_private_staging() {
@@ -2320,6 +2330,7 @@ enum ArchiveEnd {
     EndOfInput,
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Extraction forwards independent limits, inspection and writer controls."
@@ -2330,7 +2341,7 @@ fn extract_tar_archive_with_writers<R, P, I, D, E>(
     limits: ExtractionLimits,
     compute_blake3: bool,
     buffer_predicate: P,
-    inspector: I,
+    mut inspector: I,
     inspection_mode: InspectionMode,
     drain_after_entries: D,
     writer_setup: writers::WriterSetup,
@@ -2339,18 +2350,23 @@ where
     R: std::io::Read,
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
-    D: FnOnce(R) -> Result<(), LpmError>,
+    D: FnOnce(&mut dyn std::io::Read) -> Result<(), LpmError>,
     E: ExtractionRecord,
 {
+    let mut drain = Some(drain_after_entries);
     extract_tar_archive_until(
-        reader,
+        Box::new(reader),
         target_dir,
         limits,
         compute_blake3,
-        buffer_predicate,
-        inspector,
+        &buffer_predicate,
+        &mut inspector,
         inspection_mode,
-        drain_after_entries,
+        &mut |inner| {
+            drain
+                .take()
+                .expect("drain_after_entries invoked at most once")(inner)
+        },
         writer_setup,
         ArchiveEnd::FirstZeroBlock,
     )
@@ -2366,23 +2382,19 @@ where
     name = "tar_materialization",
     skip_all
 )]
-fn extract_tar_archive_until<R, P, I, D, E>(
-    reader: R,
+fn extract_tar_archive_until<E>(
+    reader: Box<dyn std::io::Read + '_>,
     target_dir: &Path,
     limits: ExtractionLimits,
     compute_blake3: bool,
-    buffer_predicate: P,
-    mut inspector: I,
+    buffer_predicate: &dyn Fn(&Path, u64) -> bool,
+    inspector: &mut dyn for<'a> FnMut(EntryInfo<'a>),
     inspection_mode: InspectionMode,
-    drain_after_entries: D,
+    drain_after_entries: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), LpmError>,
     mut writer_setup: writers::WriterSetup,
     end: ArchiveEnd,
 ) -> Result<Extraction<E>, LpmError>
 where
-    R: std::io::Read,
-    P: Fn(&Path, u64) -> bool,
-    I: for<'a> FnMut(EntryInfo<'a>),
-    D: FnOnce(R) -> Result<(), LpmError>,
     E: ExtractionRecord,
 {
     if matches!(inspection_mode, InspectionMode::WithCallback) {
@@ -2408,7 +2420,7 @@ where
         max_entry_bytes: limits.max_file_size,
         ..TarArchiveLimits::new(limits.max_file_count)
     };
-    let visitor = |mut entry: BoundedTarEntry<'_, R>| {
+    let visitor = |mut entry: BoundedTarEntry<'_, Box<dyn std::io::Read + '_>>| {
         let size = entry.size();
         if size > limits.max_file_size {
             return Err(LpmError::Archive(format!(
@@ -2653,7 +2665,7 @@ where
     };
     let result = writers_result
         .and(visit_result)
-        .and_then(|(inner, _)| drain_after_entries(inner))
+        .and_then(|(mut inner, _)| drain_after_entries(&mut *inner))
         .and_then(|()| output.validate());
     match result {
         Ok(directories) => Ok(Extraction {
@@ -2677,7 +2689,7 @@ fn write_entry_here(
     output: &OutputTree,
     relative_path: &Path,
     duplicate_path: bool,
-    entry: &mut impl Read,
+    entry: &mut BoundedTarEntry<'_, Box<dyn std::io::Read + '_>>,
     bytes: EntryBytes<'_>,
     exec_bits: u32,
     compute_blake3: bool,
@@ -2706,7 +2718,7 @@ fn write_entry_here(
 }
 
 fn stream_entry_to_disk(
-    entry: &mut impl Read,
+    entry: &mut BoundedTarEntry<'_, Box<dyn std::io::Read + '_>>,
     file: &mut std::fs::File,
     compute_blake3: bool,
     mut remaining: u64,
@@ -3383,8 +3395,8 @@ mod tests {
             DEFAULT_EXTRACTION_LIMITS,
             &budget,
             false,
-            |_, _| false,
-            |_| {
+            &|_, _| false,
+            &mut |_| {
                 inspected = true;
                 assert_eq!(
                     *budget.lock_available(),
@@ -3413,8 +3425,8 @@ mod tests {
             DEFAULT_EXTRACTION_LIMITS,
             &budget,
             false,
-            |_, _| false,
-            |_| {
+            &|_, _| false,
+            &mut |_| {
                 inspected = true;
                 assert_eq!(
                     *budget.lock_available(),

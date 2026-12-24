@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[cfg(test)]
 use super::extract_tar_archive_with_writers;
 use super::{
     ArchiveEnd, DecompressedLimitReader, ExtractedFileDigest, ExtractionLimits, ExtractionRecord,
@@ -275,15 +276,15 @@ pub(super) fn extract_private_staging<E: ExtractionRecord>(
                 },
             );
             extract_tar_archive_until(
-                decoded,
+                Box::new(decoded),
                 target_dir,
                 limits,
                 compute_blake3,
-                |_, _| false,
-                |_| {},
+                &|_, _| false,
+                &mut |_| {},
                 InspectionMode::PrivateStagingWithoutCallback,
-                |mut reader| {
-                    io::copy(&mut reader, &mut io::sink())
+                &mut |reader| {
+                    io::copy(reader, &mut io::sink())
                         .map(|_| ())
                         .map_err(LpmError::Io)
                 },
@@ -307,6 +308,7 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(super::EntryInfo<'a>),
 {
+    let mut inspector = inspector;
     with_decoder(
         reader,
         StreamFormat::Gzip,
@@ -322,15 +324,15 @@ where
                 },
             );
             extract_tar_archive_until(
-                decoded,
+                Box::new(decoded),
                 target_dir,
                 limits,
                 compute_blake3,
-                buffer_predicate,
-                inspector,
+                &buffer_predicate,
+                &mut inspector,
                 InspectionMode::PrivateStagingInMemory,
-                |mut reader| {
-                    io::copy(&mut reader, &mut io::sink())
+                &mut |reader| {
+                    io::copy(reader, &mut io::sink())
                         .map(|_| ())
                         .map_err(LpmError::Io)
                 },
@@ -353,6 +355,7 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(super::EntryInfo<'a>),
 {
+    let mut inspector = inspector;
     with_decoder(
         reader,
         StreamFormat::Gzip,
@@ -360,15 +363,15 @@ where
         cancel_input,
         |decoded| {
             extract_tar_archive_until(
-                decoded,
+                Box::new(decoded),
                 target_dir,
                 limits,
                 true,
-                buffer_predicate,
-                inspector,
+                &buffer_predicate,
+                &mut inspector,
                 InspectionMode::WithCallback,
-                |mut reader| {
-                    io::copy(&mut reader, &mut io::sink())
+                &mut |reader| {
+                    io::copy(reader, &mut io::sink())
                         .map(|_| ())
                         .map_err(LpmError::Io)
                 },
@@ -397,15 +400,15 @@ pub(super) fn extract_stream<E: ExtractionRecord>(
             },
         );
         extract_tar_archive_until(
-            decoded,
+            Box::new(decoded),
             target_dir,
             limits,
             compute_blake3,
-            |_, _| false,
-            |_| {},
+            &|_, _| false,
+            &mut |_| {},
             InspectionMode::WithoutCallback,
-            |mut reader| {
-                io::copy(&mut reader, &mut io::sink())
+            &mut |reader| {
+                io::copy(reader, &mut io::sink())
                     .map(|_| ())
                     .map_err(LpmError::Io)
             },
@@ -1301,16 +1304,16 @@ mod tests {
                 };
                 let pool = crate::writers::WriterPool::new_with_hooks(1, hooks, Some(failure))?;
                 *in_flight_slot.lock().unwrap() = Some(pool.in_flight_batches());
-                extract_tar_archive_until::<_, _, _, _, std::path::PathBuf>(
-                    decoded,
+                extract_tar_archive_until::<std::path::PathBuf>(
+                    Box::new(decoded),
                     root.path(),
                     DEFAULT_EXTRACTION_LIMITS,
                     false,
-                    |_, _| false,
-                    |_| {},
+                    &|_, _| false,
+                    &mut |_| {},
                     InspectionMode::WithoutCallback,
-                    |mut reader| {
-                        io::copy(&mut reader, &mut io::sink())
+                    &mut |reader| {
+                        io::copy(reader, &mut io::sink())
                             .map(|_| ())
                             .map_err(LpmError::Io)
                     },
