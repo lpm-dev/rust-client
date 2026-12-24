@@ -52,6 +52,9 @@ static ALLOC: macos_allocator::SystemWithMappedLargeBlocks =
 /// `MALLOC_TRIM_THRESHOLD_` overrides set by the caller.
 #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")))]
 fn configure_process_allocator() {
+    // Route >=256 KiB packument/graph buffers straight through mmap/munmap so
+    // transient resolution spikes return to the OS immediately instead of being
+    // pinned across glibc arenas, and keep per-arena top-chunk retention <= 1 MiB.
     const FIXED_MMAP_THRESHOLD_BYTES: libc::c_int = 256 * 1024;
     const FIXED_TRIM_THRESHOLD_BYTES: libc::c_int = 1024 * 1024;
 
@@ -81,6 +84,9 @@ fn trim_allocator_after_phase() {
             libc::malloc_trim(0);
         }
     }
+    // The trim walks every arena under its lock for a few milliseconds; on
+    // the blocking pool it doesn't stall the runtime worker that dropped the
+    // last of the metadata, which other tasks may be waiting on.
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => drop(runtime.spawn_blocking(trim)),
         Err(_) => trim(),
@@ -242,6 +248,8 @@ fn format_masked_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: Option<&
 fn install_masking_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Restore raw outer terminal mode and halt stdin forwarding before any
+        // panic report prints to stderr.
         lpm_runner::child_io::restore_terminal_on_panic();
         if !lpm_common::secret_mask::has_active_patterns() {
             default_hook(info);
@@ -300,6 +308,8 @@ fn enforce_macos_minimum_version() {
         )
     };
     if rc != 0 || len == 0 {
+        // Fail open if a restrictive sandbox denies `kern.osrelease` so
+        // supported macOS hosts are not blocked.
         return;
     }
     let slice = &buf[..len.min(buf.len())];

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use syn::visit::{self, Visit};
 use syn::{
     Attribute, ImplItemFn, ItemFn, ItemImpl, ItemMod, ReturnType, Signature, Type, TypeParamBound,
-    Visibility,
+    UseTree, Visibility,
 };
 
 // Hot cross-crate boundaries that stay at `opt-level = 3` (or are not yet at
@@ -246,12 +246,79 @@ fn scan_source(relative: &str, source: &str) -> Vec<String> {
     visitor.violations
 }
 
-fn scan_public_module_tree(root: &Path, crate_name: &str, violations: &mut Vec<String>) {
-    let lib_rs = root
-        .join("crates")
-        .join(crate_name)
-        .join("src")
-        .join("lib.rs");
+fn collect_use_paths(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    match tree {
+        UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            collect_use_paths(&path.tree, prefix, out);
+            prefix.pop();
+        }
+        UseTree::Name(name) => {
+            let mut full = prefix.clone();
+            full.push(name.ident.to_string());
+            out.push(full);
+        }
+        UseTree::Rename(rename) => {
+            let mut full = prefix.clone();
+            full.push(rename.ident.to_string());
+            out.push(full);
+        }
+        UseTree::Glob(_) => {
+            if !prefix.is_empty() {
+                out.push(prefix.clone());
+            }
+        }
+        UseTree::Group(group) => {
+            for item in &group.items {
+                collect_use_paths(item, prefix, out);
+            }
+        }
+    }
+}
+
+fn resolve_module_file(base: &Path, name: &str) -> Option<(PathBuf, PathBuf)> {
+    let file_cand = base.join(format!("{name}.rs"));
+    if file_cand.is_file() {
+        return Some((file_cand, base.join(name)));
+    }
+    let dir_cand = base.join(name).join("mod.rs");
+    if dir_cand.is_file() {
+        return Some((dir_cand, base.join(name)));
+    }
+    None
+}
+
+fn resolve_reexported_module_file(
+    src_dir: &Path,
+    parent_dir: &Path,
+    sub_base: &Path,
+    segments: &[String],
+) -> Option<PathBuf> {
+    let (mut dir, rest) = match segments.first().map(String::as_str) {
+        Some("crate") => (src_dir.to_path_buf(), &segments[1..]),
+        Some("self") => (sub_base.to_path_buf(), &segments[1..]),
+        Some("super") => (
+            parent_dir.parent().unwrap_or(src_dir).to_path_buf(),
+            &segments[1..],
+        ),
+        Some(_) => (sub_base.to_path_buf(), segments),
+        None => return None,
+    };
+
+    let mut deepest = None;
+    for seg in rest {
+        if let Some((file, next_dir)) = resolve_module_file(&dir, seg) {
+            deepest = Some(file);
+            dir = next_dir;
+        } else {
+            break;
+        }
+    }
+    deepest
+}
+
+fn scan_public_module_tree_at(root: &Path, src_dir: &Path, violations: &mut Vec<String>) {
+    let lib_rs = src_dir.join("lib.rs");
     assert!(
         lib_rs.is_file(),
         "guarded crate lib.rs missing: {}",
@@ -266,15 +333,18 @@ fn scan_public_module_tree(root: &Path, crate_name: &str, violations: &mut Vec<S
         }
         let relative = file
             .strip_prefix(root)
-            .expect("file under repo root")
+            .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
         let source = std::fs::read_to_string(&file)
             .unwrap_or_else(|err| panic!("failed to read {relative}: {err}"));
         let parsed = syn::parse_file(&source)
             .unwrap_or_else(|err| panic!("failed to parse {relative}: {err}"));
+        if has_cfg_test(&parsed.attrs) {
+            continue;
+        }
         let mut visitor = UnboxedPubAsyncVisitor {
-            file: relative,
+            file: relative.clone(),
             violations: Vec::new(),
         };
         visitor.visit_file(&parsed);
@@ -288,22 +358,45 @@ fn scan_public_module_tree(root: &Path, crate_name: &str, violations: &mut Vec<S
             parent_dir.join(stem)
         };
         for item in &parsed.items {
-            if let syn::Item::Mod(item_mod) = item
-                && matches!(item_mod.vis, Visibility::Public(_))
-                && item_mod.content.is_none()
-                && !has_cfg_test(&item_mod.attrs)
-            {
-                let name = item_mod.ident.to_string();
-                let file_cand = sub_base.join(format!("{name}.rs"));
-                let dir_cand = sub_base.join(&name).join("mod.rs");
-                if file_cand.is_file() {
-                    queue.push(file_cand);
-                } else if dir_cand.is_file() {
-                    queue.push(dir_cand);
+            match item {
+                syn::Item::Mod(item_mod)
+                    if matches!(item_mod.vis, Visibility::Public(_))
+                        && item_mod.content.is_none()
+                        && !has_cfg_test(&item_mod.attrs) =>
+                {
+                    let name = item_mod.ident.to_string();
+                    let (mod_file, _) = resolve_module_file(&sub_base, &name).unwrap_or_else(|| {
+                        panic!(
+                            "public module `pub mod {name};` declared in {relative} has no matching \
+                             {name}.rs or {name}/mod.rs under {}",
+                            sub_base.display()
+                        )
+                    });
+                    queue.push(mod_file);
                 }
+                syn::Item::Use(item_use)
+                    if matches!(item_use.vis, Visibility::Public(_))
+                        && !has_cfg_test(&item_use.attrs) =>
+                {
+                    let mut paths = Vec::new();
+                    collect_use_paths(&item_use.tree, &mut Vec::new(), &mut paths);
+                    for segments in paths {
+                        if let Some(target) = resolve_reexported_module_file(
+                            src_dir, parent_dir, &sub_base, &segments,
+                        ) {
+                            queue.push(target);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
+}
+
+fn scan_public_module_tree(root: &Path, crate_name: &str, violations: &mut Vec<String>) {
+    let src_dir = root.join("crates").join(crate_name).join("src");
+    scan_public_module_tree_at(root, &src_dir, violations);
 }
 
 #[test]
@@ -446,4 +539,58 @@ fn guard_allows_generic_wrappers_generic_impls_and_all_cfg_test_forms() {
         pub async fn file_test_helper() {}
     "#;
     assert!(scan_source("file_test.rs", file_level_test).is_empty());
+}
+
+#[test]
+fn public_module_tree_guard_catches_pub_mod_and_pub_use_reexports() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let src = temp.path().join("src");
+    std::fs::create_dir_all(src.join("internal")).expect("create internal dir");
+    std::fs::write(
+        src.join("lib.rs"),
+        r#"
+            mod private_only;
+            mod internal;
+            pub mod exposed;
+            pub use internal::reexported::leaked_entry;
+        "#,
+    )
+    .expect("write lib.rs");
+    std::fs::write(
+        src.join("private_only.rs"),
+        "pub async fn unreachable_internal() {}",
+    )
+    .expect("write private_only.rs");
+    std::fs::write(src.join("internal/mod.rs"), "pub mod reexported;")
+        .expect("write internal/mod.rs");
+    std::fs::write(
+        src.join("internal/reexported.rs"),
+        "pub async fn leaked_entry() {}",
+    )
+    .expect("write internal/reexported.rs");
+    std::fs::write(src.join("exposed.rs"), "pub async fn direct_entry() {}")
+        .expect("write exposed.rs");
+
+    let mut violations = Vec::new();
+    scan_public_module_tree_at(temp.path(), &src, &mut violations);
+    violations.sort();
+    assert_eq!(
+        violations,
+        vec![
+            "src/exposed.rs: `pub async fn direct_entry`".to_string(),
+            "src/internal/reexported.rs: `pub async fn leaked_entry`".to_string(),
+        ]
+    );
+}
+
+#[test]
+#[should_panic(expected = "has no matching missing.rs or missing/mod.rs")]
+fn public_module_tree_guard_fails_closed_when_pub_mod_file_is_missing() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let src = temp.path().join("src");
+    std::fs::create_dir_all(&src).expect("create src dir");
+    std::fs::write(src.join("lib.rs"), "pub mod missing;").expect("write lib.rs");
+
+    let mut violations = Vec::new();
+    scan_public_module_tree_at(temp.path(), &src, &mut violations);
 }

@@ -31,7 +31,7 @@ The production bundle is static and same-origin by construction:
   computed in JS is a CSS custom property or a CSS Module class, so the app
   runs under a CSP without `style-src 'unsafe-inline'`.
 - Vite writes stable `assets/dashboard.js` and `assets/dashboard.css` names
-  into `../src/commands/skills/dashboard/`. Cargo embeds those committed files
+  into `../../lpm-cli-core/src/commands/skills/dashboard/`. Cargo embeds those committed files
   and never invokes Node during a Rust build.
 
 ## Theming

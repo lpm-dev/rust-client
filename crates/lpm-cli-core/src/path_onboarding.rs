@@ -119,6 +119,7 @@ impl ShellKind {
 /// production should prefer the full version so a default Windows
 /// host (where `$SHELL` is unset) doesn't fall to `Unknown` and
 /// receive POSIX-shaped onboarding instructions.
+#[cfg(test)]
 pub fn detect_shell_kind_from_env(shell_env: Option<&str>) -> ShellKind {
     detect_shell_kind_from_envs(shell_env, None, None)
 }
