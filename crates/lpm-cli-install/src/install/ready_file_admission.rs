@@ -75,7 +75,7 @@ impl ReadyFileAdmission {
 
     #[tracing::instrument(
         target = "lpm_install_timeline",
-        level = "trace",
+        level = "debug",
         name = "ready_file_admission",
         skip_all
     )]

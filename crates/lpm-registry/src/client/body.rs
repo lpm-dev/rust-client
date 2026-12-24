@@ -525,7 +525,7 @@ where
 
 #[tracing::instrument(
     target = "lpm_install_timeline",
-    level = "trace",
+    level = "debug",
     name = "metadata_body",
     skip_all
 )]
@@ -542,7 +542,7 @@ where
     let body_start = std::time::Instant::now();
     let mut buf = Vec::new();
     let (read, guard) = read_metadata_body(response.into(), cap, &mut buf).await;
-    tracing::event!(name: "body_end", target: "lpm_install_timeline", tracing::Level::TRACE, bytes = buf.len() as u64, success = read.is_ok());
+    tracing::event!(name: "body_end", target: "lpm_install_timeline", tracing::Level::DEBUG, bytes = buf.len() as u64, success = read.is_ok());
     let mut timings = MetadataBodyTimings {
         body_read_ms: body_start.elapsed().as_millis(),
         body_bytes: buf.len() as u64,
@@ -556,13 +556,13 @@ where
         return (Err(error), timings);
     }
     if buf.len() < BLOCKING_METADATA_PARSE_THRESHOLD {
-        let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_parse", blocking = false);
+        let span = tracing::debug_span!(target: "lpm_install_timeline", "metadata_parse", blocking = false);
         let _entered = span.enter();
-        tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let parse_start = std::time::Instant::now();
         let parsed = parse(buf).map_err(|error| json_parse_error(context, &error));
         timings.json_parse_ms = parse_start.elapsed().as_millis();
-        tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = parsed.is_ok());
+        tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = parsed.is_ok());
         return (parsed, timings);
     }
 
@@ -570,8 +570,8 @@ where
     let retained_bytes = buf.capacity().min(cap).max(buf_len);
     let context_owned = context.to_string();
     let span =
-        tracing::trace_span!(target: "lpm_install_timeline", "metadata_parse", blocking = true);
-    tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+        tracing::debug_span!(target: "lpm_install_timeline", "metadata_parse", blocking = true);
+    tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
     let worker_span = span.clone();
     let result = run_blocking_metadata_parse_with_guard(
         large_metadata_parse_limiter(),
@@ -581,15 +581,15 @@ where
         guard,
         move || {
             let _entered = worker_span.enter();
-            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let parse_start = std::time::Instant::now();
             let parsed = parse(buf).map_err(|error| json_parse_error(&context_owned, &error));
-            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = parsed.is_ok());
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = parsed.is_ok());
             (parsed, parse_start.elapsed().as_millis())
         },
     )
     .await;
-    tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
+    tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, success = result.is_ok());
     match result {
         Ok((parsed, json_parse_ms)) => {
             timings.json_parse_ms = json_parse_ms;

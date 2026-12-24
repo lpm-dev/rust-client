@@ -495,10 +495,10 @@ impl OrderedMetadataFetches {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if timeline.len() < MAX_METADATA_TIMELINE_REQUESTS {
-                let span = tracing::trace_span!(target: "lpm_install_timeline", "resolver_metadata", sequence);
+                let span = tracing::debug_span!(target: "lpm_install_timeline", "resolver_metadata", sequence);
                 timeline.insert(request.clone(), span);
             } else {
-                tracing::event!(name: "metadata_correlation_dropped", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                tracing::event!(name: "metadata_correlation_dropped", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             }
         }
         self.sequences.insert(request.clone(), sequence);
@@ -536,7 +536,7 @@ impl OrderedMetadataFetches {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(span) = guard.get(&request) {
-                tracing::event!(name: "resolver_observed", target: "lpm_install_timeline", parent: span, tracing::Level::TRACE, cached = source == MetadataCompletionSource::Cached);
+                tracing::event!(name: "resolver_observed", target: "lpm_install_timeline", parent: span, tracing::Level::DEBUG, cached = source == MetadataCompletionSource::Cached);
             }
         }
         if let Some((_, _, existing_source)) = self.ready.get(&sequence) {
@@ -630,9 +630,9 @@ impl OrderedMetadataFetches {
                         .remove(&request)
                 })
                 .unwrap_or_else(tracing::Span::none);
-            tracing::event!(name: "graph_commit_start", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+            tracing::event!(name: "graph_commit_start", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
             let completed = complete_metadata_fetch(request, result, completion);
-            tracing::event!(name: "graph_commit_end", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = completed.is_ok());
+            tracing::event!(name: "graph_commit_end", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, success = completed.is_ok());
             if completed? {
                 self.committed.insert(canonical);
             }
@@ -1740,7 +1740,7 @@ impl MetadataFetchScheduler {
                     .cloned()
             })
             .unwrap_or_else(tracing::Span::none);
-        tracing::event!(name: "metadata_enqueued", target: "lpm_install_timeline", parent: &timeline, tracing::Level::TRACE, {});
+        tracing::event!(name: "metadata_enqueued", target: "lpm_install_timeline", parent: &timeline, tracing::Level::DEBUG, {});
         let client = dispatch.client.clone();
         let route_table = dispatch.route_table.clone();
         let policy = dispatch.policy.clone();
@@ -1810,7 +1810,7 @@ impl MetadataFetchScheduler {
                 include_speculation,
             )
         {
-            tracing::event!(name: "metadata_memory_hit", target: "lpm_install_timeline", parent: &timeline, tracing::Level::TRACE, {});
+            tracing::event!(name: "metadata_memory_hit", target: "lpm_install_timeline", parent: &timeline, tracing::Level::DEBUG, {});
             self.ready.push_back((request_key, Ok(fetched)));
             return;
         }
@@ -1890,7 +1890,7 @@ impl MetadataFetchScheduler {
         let fallback_metadata = Arc::clone(&self.fallback_metadata);
         let timeline = pending.timeline.clone();
         self.jobs.spawn(async move {
-            tracing::event!(name: "metadata_task_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "metadata_task_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let active_fetch = pending.telemetry.enter();
             let result = if exact_document_lane {
                 let version = pending
@@ -2017,7 +2017,7 @@ impl MetadataFetchScheduler {
                 )
                 .await
             };
-            tracing::event!(name: "metadata_task_finished", target: "lpm_install_timeline", tracing::Level::TRACE, success = result.is_ok());
+            tracing::event!(name: "metadata_task_finished", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result.is_ok());
             (
                 MetadataFetchKey::for_request(
                     pending.canonical,
@@ -3595,7 +3595,7 @@ pub fn resolve_greedy_fused_with_cache_options_policy_and_selected_events(
 )]
 #[tracing::instrument(
     target = "lpm_install_timeline",
-    level = "trace",
+    level = "debug",
     name = "resolver",
     skip_all
 )]
@@ -3881,7 +3881,7 @@ pub(super) async fn resolve_fused_pass(
         trace_metadata_fetches,
     };
     let metadata_fetch_telemetry = Arc::new(MetadataFetchTelemetry::default());
-    let timeline = tracing::enabled!(target: "lpm_install_timeline", tracing::Level::TRACE)
+    let timeline = tracing::enabled!(target: "lpm_install_timeline", tracing::Level::DEBUG)
         .then(|| Arc::new(MetadataTimeline::default()));
     memory.new_failures = 0;
     memory.refreshes.begin_pass();

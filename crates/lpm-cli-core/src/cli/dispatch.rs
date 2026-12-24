@@ -369,10 +369,52 @@ fn init_tracing_once(command: &Commands, verbose: bool) {
         };
         use tracing_subscriber::util::SubscriberInitExt as _;
 
-        let env_filter =
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into());
+        let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
+        let env_filter = env_filter_from_rust_log(rust_log.as_deref(), filter);
         let _ = log_subscriber(env_filter, super::install_timeline::start(command)).try_init();
     });
+}
+
+/// Builds an `EnvFilter` from `RUST_LOG` without printing
+/// `tracing-subscriber`'s multi-line static-max-level stderr warning in
+/// release builds capped by `tracing/release_max_level_debug`, while leaving
+/// child process `RUST_LOG` intact.
+fn env_filter_from_rust_log(
+    rust_log: Option<&str>,
+    default_filter: &str,
+) -> tracing_subscriber::EnvFilter {
+    use std::str::FromStr as _;
+
+    let parsed = rust_log.and_then(|raw| {
+        let mut filter = tracing_subscriber::EnvFilter::default();
+        let mut has_trace = false;
+        for part in raw.split(',').filter(|part| !part.is_empty()) {
+            // `tracing-subscriber` 0.3.23 iterates `from.trim().char_indices()`
+            // but slices untrimmed `from[start..i]`, which panics on a UTF-8
+            // boundary when leading whitespace precedes non-ASCII text and a
+            // directive delimiter.
+            if part.len() != part.trim_start().len()
+                && !part.is_ascii()
+                && part.contains(['=', '['])
+            {
+                return None;
+            }
+            let directive = tracing_subscriber::filter::Directive::from_str(part).ok()?;
+            let formatted = directive.to_string();
+            if formatted == "trace" || formatted.ends_with("=trace") {
+                has_trace = true;
+            }
+            filter = filter.add_directive(directive);
+        }
+        // Only bypass `EnvFilter::try_new` when a TRACE directive would emit
+        // the static-level warning; non-TRACE inputs keep `make_tables` parity
+        // for field-only directives like `[{id}]=debug`.
+        if !has_trace {
+            return tracing_subscriber::EnvFilter::try_new(raw).ok();
+        }
+        Some(filter)
+    });
+    parsed.unwrap_or_else(|| default_filter.into())
 }
 
 fn check_lpm_home_guard(command: &Commands, json: bool) {
@@ -4656,21 +4698,15 @@ fn release_selection(args: ReleaseSelectionArgs) -> commands::release::ReleaseSe
 /// The subscriber that logs lpm's own events: on stderr and, with
 /// `--features tracy`, in the Tracy GUI; and the install timeline's events,
 /// when it records them, in `timeline`.
+///
+/// The timeline layer is omitted entirely when disabled rather than layered as
+/// `Option::None`, because `Option<L>::register_callsite` returns
+/// `Interest::always()` for `None` and overrides per-layer `Interest::never()`.
 fn log_subscriber(
     filter: tracing_subscriber::EnvFilter,
     timeline: Option<super::install_timeline::TimelineLayer>,
-) -> impl tracing::Subscriber
-+ for<'span> tracing_subscriber::registry::LookupSpan<'span>
-+ Send
-+ Sync
-+ 'static {
+) -> Box<dyn tracing::Subscriber + Send + Sync + 'static> {
     use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
-
-    let timeline = timeline.map(|layer| {
-        layer.with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
-            metadata.target() == super::install_timeline::TARGET
-        }))
-    });
 
     #[cfg(feature = "tracy")]
     let registry = tracing_subscriber::registry().with(lpm_events(
@@ -4679,22 +4715,145 @@ fn log_subscriber(
     ));
     #[cfg(not(feature = "tracy"))]
     let registry = tracing_subscriber::registry();
-    registry
-        .with(lpm_events(
-            tracing_subscriber::fmt::layer()
-                .with_writer(crate::live_region::TracingEvent::default)
-                .with_target(false)
-                .fmt_fields(crate::terminal_output::SanitizedTracingFields::default())
-                .without_time(),
-            filter,
-        ))
-        .with(timeline)
+    let base = registry.with(lpm_events(
+        tracing_subscriber::fmt::layer()
+            .with_writer(crate::live_region::TracingEvent::default)
+            .with_target(false)
+            .fmt_fields(crate::terminal_output::SanitizedTracingFields::default())
+            .without_time(),
+        filter,
+    ));
+    match timeline {
+        Some(layer) => Box::new(base.with(layer.with_filter(
+            tracing_subscriber::filter::filter_fn(|metadata| {
+                metadata.target() == super::install_timeline::TARGET
+            }),
+        ))),
+        None => Box::new(base),
+    }
+}
+
+/// Single composite filter combining `EnvFilter` with target exclusions so
+/// `tracing-subscriber` never stacks two per-layer `Filtered` wrappers.
+/// Stacking two per-layer filters on one layer leaves `enabled!` probes
+/// returning `true` for excluded targets and corrupts thread-local filter
+/// state for the following event.
+struct LpmEventsFilter {
+    inner: tracing_subscriber::EnvFilter,
+}
+
+impl LpmEventsFilter {
+    fn is_excluded(metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == super::install_timeline::TARGET || is_mcp_peer_detail(metadata)
+    }
+}
+
+impl<S> tracing_subscriber::layer::Filter<S> for LpmEventsFilter
+where
+    S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
+{
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        !Self::is_excluded(meta)
+            && <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::enabled(
+                &self.inner,
+                meta,
+                cx,
+            )
+    }
+
+    fn callsite_enabled(
+        &self,
+        meta: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if Self::is_excluded(meta) {
+            tracing::subscriber::Interest::never()
+        } else {
+            <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::callsite_enabled(
+                &self.inner,
+                meta,
+            )
+        }
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::max_level_hint(
+            &self.inner,
+        )
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        !Self::is_excluded(event.metadata())
+            && <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::event_enabled(
+                &self.inner,
+                event,
+                cx,
+            )
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::on_new_span(
+            &self.inner,
+            attrs,
+            id,
+            ctx,
+        );
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::on_record(
+            &self.inner,
+            id,
+            values,
+            ctx,
+        );
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::on_enter(
+            &self.inner,
+            id,
+            ctx,
+        );
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::on_exit(
+            &self.inner,
+            id,
+            ctx,
+        );
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::on_close(
+            &self.inner,
+            id,
+            ctx,
+        );
+    }
 }
 
 /// `layer` with lpm's own events at the level `filter` allows, never the
-/// install timeline's. The level filter is outermost, so its level hint
-/// becomes the subscriber's, and code can skip work for a level nothing
-/// logs at.
+/// install timeline's. The composite filter preserves `filter`'s level hint so
+/// callers can skip work for a level nothing logs at.
 fn lpm_events<S>(
     layer: impl tracing_subscriber::Layer<S>,
     filter: tracing_subscriber::EnvFilter,
@@ -4702,13 +4861,7 @@ fn lpm_events<S>(
 where
     S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
 {
-    use tracing_subscriber::layer::Layer as _;
-
-    layer
-        .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
-            metadata.target() != super::install_timeline::TARGET && !is_mcp_peer_detail(metadata)
-        }))
-        .with_filter(filter)
+    layer.with_filter(LpmEventsFilter { inner: filter })
 }
 
 /// Whether an event or span comes from the MCP SDK at a level it uses to
@@ -4775,8 +4928,28 @@ fn preflight_focus_before_verify_deps(
 
 #[cfg(test)]
 mod log_layer_tests {
+    use std::sync::{Arc, Mutex};
     use tracing::Subscriber as _;
     use tracing::level_filters::LevelFilter;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone, Default)]
+    struct CaptureLayer {
+        targets: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.targets
+                .lock()
+                .unwrap()
+                .push(event.metadata().target().to_owned());
+        }
+    }
 
     #[test]
     fn the_subscriber_s_level_hint_is_the_log_filter_s() {
@@ -4788,6 +4961,149 @@ mod log_layer_tests {
                 super::log_subscriber(tracing_subscriber::EnvFilter::new(filter), None);
             assert_eq!(subscriber.max_level_hint(), Some(level), "{filter}");
         }
+    }
+
+    #[test]
+    fn verbose_log_filter_disables_install_timeline_without_dropping_subsequent_warnings() {
+        use tracing::callsite::Callsite as _;
+
+        // Check callsite interest directly on the production `log_subscriber`
+        // (with timeline capture disabled) so both the optional timeline layer
+        // wiring and `LpmEventsFilter` are exercised without interference from
+        // parallel tests in the same process.
+        let prod_subscriber = super::log_subscriber(
+            tracing_subscriber::EnvFilter::new("lpm=debug,reqwest=debug"),
+            None,
+        );
+        static __CALLSITE: tracing::callsite::DefaultCallsite = tracing::callsite2! {
+            name: "test_timeline_debug_probe",
+            kind: tracing::metadata::Kind::HINT,
+            target: super::super::install_timeline::TARGET,
+            level: tracing::Level::DEBUG,
+            fields:
+        };
+        assert!(
+            prod_subscriber
+                .register_callsite(__CALLSITE.metadata())
+                .is_never(),
+            "production log_subscriber(..., None) must register Interest::never() for lpm_install_timeline under lpm=debug"
+        );
+        assert_eq!(prod_subscriber.max_level_hint(), Some(LevelFilter::DEBUG));
+
+        let capture = CaptureLayer::default();
+        let subscriber = tracing_subscriber::registry().with(super::lpm_events(
+            capture.clone(),
+            tracing_subscriber::EnvFilter::new("lpm=debug,reqwest=debug"),
+        ));
+        assert!(
+            subscriber
+                .register_callsite(__CALLSITE.metadata())
+                .is_never(),
+            "lpm_events must register Interest::never() for lpm_install_timeline under lpm=debug"
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(
+                target: super::super::install_timeline::TARGET,
+                "must be filtered out"
+            );
+            tracing::warn!(target: "lpm::test_after_timeline_probe", "must not be dropped");
+        });
+
+        let targets = capture.targets.lock().unwrap();
+        assert_eq!(
+            targets.as_slice(),
+            &["lpm::test_after_timeline_probe"],
+            "subsequent warning must be delivered and timeline event must stay suppressed"
+        );
+    }
+
+    #[test]
+    fn rust_log_env_filter_matches_upstream_parsing_without_panicking_or_mangling_matchers() {
+        for raw in [
+            "trace",
+            "TRACE",
+            "5",
+            "my_app",
+            "my_app=",
+            "my_app=5",
+            "my_app=trace",
+            "my_app=TRACE,lpm=info",
+            "info,my_app",
+            "[req]",
+            "my_app[req]",
+            "my_app[req{id=1}]=trace,other=warn",
+            "my_app[req{ratio=1.0}]=trace",
+            "[s{ratio=1.0}]=trace",
+            "lpm=debug, hyper",
+            "info, my_app",
+            "lpm=debug, info",
+            "lpm=info,\tmy_app",
+            "info, trace",
+            " trace,lpm=debug",
+            "info, é",
+            " é",
+            "info ",
+            "lpm=debug,info ",
+            "lpm=trace, [req]",
+            "[{id}]=debug",
+            "app[{id}]=debug",
+            "warn,[{id}]=debug",
+            "lpm=debug",
+            "",
+        ] {
+            let expected = tracing_subscriber::EnvFilter::try_new(raw)
+                .unwrap_or_else(|err| panic!("upstream EnvFilter rejected {raw:?}: {err}"));
+            let actual = super::env_filter_from_rust_log(Some(raw), "lpm=warn");
+            assert_eq!(
+                actual.to_string(),
+                expected.to_string(),
+                "filter representation must match upstream for {raw:?}"
+            );
+            assert_eq!(
+                actual.max_level_hint(),
+                expected.max_level_hint(),
+                "max_level_hint must match upstream for {raw:?}"
+            );
+        }
+
+        // Malformed directives and leading-whitespace non-ASCII delimiters must
+        // fall back cleanly to the default filter without panicking.
+        for malformed in [
+            "my_app= trace",
+            "my_app=trace ",
+            "my_app= ",
+            "info, my_app=trace",
+            "xxx=invalid, β=info",
+            "info, β=info",
+            " β=info",
+        ] {
+            let fallback = super::env_filter_from_rust_log(Some(malformed), "lpm=warn");
+            assert_eq!(
+                fallback.to_string(),
+                "lpm=warn",
+                "malformed {malformed:?} must fall back to default filter"
+            );
+        }
+
+        // Verify whole-number float field matchers keep their F64 type.
+        let float_capture = CaptureLayer::default();
+        let float_subscriber = tracing_subscriber::registry().with(super::lpm_events(
+            float_capture.clone(),
+            super::env_filter_from_rust_log(Some("[s{ratio=1.0}]=trace"), "lpm=warn"),
+        ));
+        tracing::subscriber::with_default(float_subscriber, || {
+            let _f64_span = tracing::debug_span!("s", ratio = 1.0_f64).entered();
+            tracing::debug!(target: "lpm::float_match", "matches f64");
+        });
+        assert_eq!(
+            float_capture.targets.lock().unwrap().as_slice(),
+            &["lpm::float_match"],
+            "whole-number float matcher must still match f64 span fields"
+        );
+
+        let fallback_filter = super::env_filter_from_rust_log(None, "lpm=warn");
+        assert_eq!(fallback_filter.max_level_hint(), Some(LevelFilter::WARN));
     }
 }
 

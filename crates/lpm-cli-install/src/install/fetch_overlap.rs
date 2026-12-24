@@ -115,7 +115,7 @@ impl WorkspaceFetchOverlapHub {
     ) -> tokio::sync::oneshot::Receiver<WorkspaceFetchCompletion> {
         let (completion, rx) = tokio::sync::oneshot::channel();
         let request = WorkspaceFetchRequest {
-            timeline: tracing::trace_span!(target: "lpm_install_timeline", "workspace_fetch_task"),
+            timeline: tracing::debug_span!(target: "lpm_install_timeline", "workspace_fetch_task"),
             package,
             context,
             completion,
@@ -555,7 +555,7 @@ pub(super) fn spawn_fetch_overlap_dispatcher(
         FetchOverlapDrain { outcomes, stats }
     };
     let handle = tokio::spawn(task.instrument(
-        tracing::trace_span!(target: "lpm_install_timeline", "selected_fetch_dispatch"),
+        tracing::debug_span!(target: "lpm_install_timeline", "selected_fetch_dispatch"),
     ));
 
     FetchOverlapJoin {
@@ -666,7 +666,7 @@ pub(super) fn spawn_workspace_fetch_overlap_dispatcher(
         FetchOverlapDrain { outcomes, stats }
     };
     let handle = tokio::spawn(task.instrument(
-        tracing::trace_span!(target: "lpm_install_timeline", "workspace_fetch_dispatch"),
+        tracing::debug_span!(target: "lpm_install_timeline", "workspace_fetch_dispatch"),
     ));
 
     FetchOverlapJoin {
@@ -902,7 +902,7 @@ pub(super) fn spawn_fetch_overlap_for_packages(
         FetchOverlapDrain { outcomes, stats }
     };
     let handle = tokio::spawn(task.instrument(
-        tracing::trace_span!(target: "lpm_install_timeline", "package_fetch_dispatch"),
+        tracing::debug_span!(target: "lpm_install_timeline", "package_fetch_dispatch"),
     ));
 
     FetchOverlapJoin {
@@ -1062,7 +1062,7 @@ fn dispatch_install_package(
             streaming_fetch,
             artifact_selection,
         )
-        .instrument(tracing::trace_span!(target: "lpm_install_timeline", "overlap_fetch_task")),
+        .instrument(tracing::debug_span!(target: "lpm_install_timeline", "overlap_fetch_task")),
     );
 }
 
@@ -1381,7 +1381,7 @@ mod tests {
                     .await
                 }
                 .instrument(
-                    tracing::trace_span!(target: "lpm_install_timeline", "install_pipeline"),
+                    tracing::debug_span!(target: "lpm_install_timeline", "install_pipeline"),
                 );
                 let result = tokio::time::timeout(std::time::Duration::from_secs(5), drain)
                     .await

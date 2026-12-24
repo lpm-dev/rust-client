@@ -34,7 +34,7 @@ async fn assert_install_skips_source_analysis(config: &str) {
             let mut command = lpm_with_registry(&project, &mock.url());
             command
                 .env("LPM_STORE_VERSION", store)
-                .env("RUST_LOG", "lpm_rs::security_check=trace");
+                .env("RUST_LOG", "lpm_rs::security_check=debug");
             if verbose {
                 command.arg("--verbose");
             }
@@ -86,7 +86,7 @@ async fn firewall_modes_do_not_enable_disabled_source_analysis() {
             &format!("install-time-source-analysis = false\n[firewall]\nmode = \"{mode}\"\n"),
         );
         let output = lpm_with_registry(&project, &mock.url())
-            .env("RUST_LOG", "lpm_rs::security_check=trace")
+            .env("RUST_LOG", "lpm_rs::security_check=debug")
             .args(["--verbose", "install", "--no-skills"])
             .output()
             .unwrap();
@@ -116,7 +116,7 @@ async fn disabling_source_analysis_skips_warm_install_scan_but_preserves_explici
 
     let enabled = lpm_with_registry(&project, &mock.url())
         .env("LPM_STORE_VERSION", "v2")
-        .env("RUST_LOG", "lpm_rs::security_check=trace")
+        .env("RUST_LOG", "lpm_rs::security_check=debug")
         .args(["--verbose", "install", "--no-skills"])
         .output()
         .unwrap();
@@ -139,7 +139,7 @@ async fn disabling_source_analysis_skips_warm_install_scan_but_preserves_explici
 
     let disabled = lpm_with_registry(&project, &mock.url())
         .env("LPM_STORE_VERSION", "v2")
-        .env("RUST_LOG", "lpm_rs::security_check=trace")
+        .env("RUST_LOG", "lpm_rs::security_check=debug")
         .args(["--verbose", "install", "--no-skills"])
         .output()
         .unwrap();
@@ -196,7 +196,7 @@ async fn disabled_source_analysis_preserves_independent_registry_insights() {
             ),
         );
         let output = lpm_with_registry(&project, &mock.url())
-            .env("RUST_LOG", "lpm_rs::security_check=trace")
+            .env("RUST_LOG", "lpm_rs::security_check=debug")
             .args(["--verbose", "install", "--no-skills"])
             .output()
             .unwrap();

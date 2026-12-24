@@ -362,7 +362,7 @@ impl RegistryClient {
     /// pathway.
     #[tracing::instrument(
         target = "lpm_install_timeline",
-        level = "trace",
+        level = "debug",
         name = "tarball_headers",
         skip_all
     )]
@@ -406,7 +406,7 @@ impl RegistryClient {
     /// failure is the caller's to retry, typically with [`TarballBodyRetry`].
     #[tracing::instrument(
         target = "lpm_install_timeline",
-        level = "trace",
+        level = "debug",
         name = "tarball_spool",
         skip_all
     )]
@@ -425,7 +425,7 @@ impl RegistryClient {
     /// to a temporary file spool for larger archives or when memory budget is full.
     #[tracing::instrument(
         target = "lpm_install_timeline",
-        level = "trace",
+        level = "debug",
         name = "tarball_spool",
         skip_all
     )]

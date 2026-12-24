@@ -675,7 +675,7 @@ impl WriterPool {
 
     #[tracing::instrument(
         target = "lpm_install_timeline",
-        level = "trace",
+        level = "debug",
         name = "tar_entry_writer_pool",
         skip_all,
         fields(writer_count = count)

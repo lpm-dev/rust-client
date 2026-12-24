@@ -127,7 +127,7 @@ impl TakenCopy {
         destination: &Path,
     ) -> Option<TreeMetadataDigests> {
         let staged = self.staged.take()?;
-        let _span = tracing::trace_span!(
+        let _span = tracing::debug_span!(
             target: "lpm_install_timeline",
             "link_preclone_adopt",
             sequence = staged.sequence
@@ -136,7 +136,7 @@ impl TakenCopy {
         let unchanged = directory_identity(&staged.path) == Some(staged.identity)
             && directory_identity(object_dir) == Some(staged.object_identity);
         let adopted = unchanged && std::fs::rename(&staged.path, destination).is_ok();
-        tracing::event!(name: "adopt_result", target: "lpm_install_timeline", tracing::Level::TRACE, success = adopted);
+        tracing::event!(name: "adopt_result", target: "lpm_install_timeline", tracing::Level::DEBUG, success = adopted);
         if !adopted {
             let _ = std::fs::remove_dir_all(&staged.path);
         }
@@ -295,7 +295,7 @@ impl LinkPreclones {
             }
         }
         let sequence = self.shared.next_sequence.fetch_add(1, Ordering::Relaxed);
-        tracing::event!(name: "link_preclone_queued", target: "lpm_install_timeline", tracing::Level::TRACE, sequence);
+        tracing::event!(name: "link_preclone_queued", target: "lpm_install_timeline", tracing::Level::DEBUG, sequence);
         let _ = jobs.send(Job {
             object_dir: Arc::from(object_dir),
             key,
@@ -347,7 +347,7 @@ impl LinkPreclones {
                         break None;
                     }
                     if waited_for.is_none() {
-                        tracing::event!(name: "link_preclone_wait", target: "lpm_install_timeline", tracing::Level::TRACE, sequence);
+                        tracing::event!(name: "link_preclone_wait", target: "lpm_install_timeline", tracing::Level::DEBUG, sequence);
                         waited_for = Some(sequence);
                         wait_started = Some(std::time::Instant::now());
                     }
@@ -512,7 +512,7 @@ fn copy_job(shared: &Shared, job: &Job) {
     };
     // A root span: parenting it to the publish that queued it would hold
     // that span open, and skew its duration, until the copy finished.
-    let _span = tracing::trace_span!(
+    let _span = tracing::debug_span!(
         target: "lpm_install_timeline",
         parent: None,
         "link_preclone",
@@ -527,7 +527,7 @@ fn copy_job(shared: &Shared, job: &Job) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Some(writer_slot),
     );
-    tracing::event!(name: "copy_result", target: "lpm_install_timeline", tracing::Level::TRACE, success = staged.is_some());
+    tracing::event!(name: "copy_result", target: "lpm_install_timeline", tracing::Level::DEBUG, success = staged.is_some());
     copy.finish(staged);
 }
 

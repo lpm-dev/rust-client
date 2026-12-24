@@ -25,7 +25,7 @@ pub use config::{
 pub use files::{
     destination, fallback_copies, select_sources, starts_with_drive, with_forward_slashes,
 };
-pub use schema::{SCHEMA_TEXT, SchemaError, validate};
+pub use schema::{SchemaError, schema_text, validate};
 pub use template::{
     Case, MAX_TEMPLATE_FILE_BYTES, MAX_TEMPLATE_VALUE, Token, Tokens, is_template_value, tokens,
 };

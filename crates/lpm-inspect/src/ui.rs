@@ -16,11 +16,52 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use rust_embed::Embed;
+use std::sync::OnceLock;
 
 #[derive(Embed)]
 #[folder = "ui/dist"]
 #[allow(clippy::upper_case_acronyms)]
 struct Assets;
+
+fn inspector_ui_html() -> &'static str {
+    static HTML: OnceLock<String> = OnceLock::new();
+    HTML.get_or_init(|| {
+        use std::io::Read as _;
+        const GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inspector_ui.html.gz"));
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(GZ)
+            .read_to_string(&mut out)
+            .expect("embedded inspector_ui.html.gz must decompress cleanly");
+        out
+    })
+}
+
+fn content_type_for_path(path: &str) -> &'static str {
+    let ext = path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .filter(|(stem, _)| !stem.is_empty())
+        .map(|(_, ext)| ext);
+    match ext.map(str::to_ascii_lowercase).as_deref() {
+        Some("html" | "htm") => "text/html",
+        Some("js" | "mjs" | "cjs") => "text/javascript",
+        Some("css") => "text/css",
+        Some("json" | "map") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("wasm") => "application/wasm",
+        Some("txt") => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
 
 /// Serve an embedded static file by path. Falls back to `index.html`
 /// for SPA client-side routing, and to the built-in page when no UI is
@@ -34,18 +75,21 @@ pub async fn serve_ui(uri: axum::http::Uri) -> Response {
     };
 
     let Some(content) = file else {
-        return html_response(include_str!("inspector_ui.html"));
+        return html_response(inspector_ui_html());
     };
-    let mime = mime_guess::from_path(served).first_or_octet_stream();
+    let mime = content_type_for_path(served);
     let bytes = content.data.into_owned();
-    if mime.type_() == mime_guess::mime::TEXT && mime.subtype() == mime_guess::mime::HTML {
+    if mime == "text/html" {
         return html_response(&String::from_utf8_lossy(&bytes));
     }
     (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, mime.to_string()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
         ],
         bytes,
     )
@@ -332,7 +376,7 @@ mod tests {
 
     #[test]
     fn every_control_in_the_page_names_an_action_the_page_defines() {
-        let page = include_str!("inspector_ui.html");
+        let page = inspector_ui_html();
         let used: std::collections::BTreeSet<&str> = page
             .match_indices("data-action=\"")
             .map(|(at, marker)| {
@@ -359,6 +403,29 @@ mod tests {
             first
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        );
+    }
+
+    #[test]
+    fn content_type_for_path_maps_web_assets_case_insensitively_and_defaults_to_octet_stream() {
+        assert_eq!(content_type_for_path("index.html"), "text/html");
+        assert_eq!(content_type_for_path("dir/PAGE.HTM"), "text/html");
+        assert_eq!(content_type_for_path("assets/app.js"), "text/javascript");
+        assert_eq!(content_type_for_path("assets/style.css"), "text/css");
+        assert_eq!(content_type_for_path("assets/logo.svg"), "image/svg+xml");
+        assert_eq!(content_type_for_path("assets/app.wasm"), "application/wasm");
+        assert_eq!(
+            content_type_for_path("assets/unknown.bin"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            content_type_for_path("no-extension"),
+            "application/octet-stream"
+        );
+        assert_eq!(content_type_for_path(".html"), "application/octet-stream");
+        assert_eq!(
+            content_type_for_path("dir/.html"),
+            "application/octet-stream"
         );
     }
 }

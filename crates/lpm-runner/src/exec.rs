@@ -19,9 +19,32 @@ use std::sync::{Mutex, OnceLock};
 
 const SUPPORTED_FILE_TYPES: &str = ".js, .mjs, .cjs, .ts, .tsx, .mts, .cts";
 const LPM_TS_RUNTIME_LOADER_VERSION: &str = "4";
-const LPM_TS_RUNTIME_LOADER_SOURCE: &str = include_str!("lpm_ts_runtime_loader.cjs");
-const LPM_TS_RUNTIME_WORKER_SOURCE: &str = include_str!("lpm_ts_runtime_worker.cjs");
 const LPM_TS_RUNTIME_NODE_OPTIONS_PREFIX: &str = "--disable-warning=ExperimentalWarning";
+
+fn decompress_embedded_cjs(gz: &[u8], name: &str) -> String {
+    use std::io::Read as _;
+    let mut out = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut out)
+        .unwrap_or_else(|error| panic!("embedded {name} must decompress cleanly: {error}"));
+    out
+}
+
+fn lpm_ts_runtime_loader_source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        const GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lpm_ts_runtime_loader.cjs.gz"));
+        decompress_embedded_cjs(GZ, "lpm_ts_runtime_loader.cjs.gz")
+    })
+}
+
+fn lpm_ts_runtime_worker_source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        const GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lpm_ts_runtime_worker.cjs.gz"));
+        decompress_embedded_cjs(GZ, "lpm_ts_runtime_worker.cjs.gz")
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct ExecTargetDescription {
@@ -518,13 +541,15 @@ fn ensure_lpm_ts_runtime_loader(runtime_root: &Path) -> Result<PathBuf, LpmError
     let loader_path = ensure_lpm_ts_runtime_asset(
         runtime_root,
         "lpm-ts-runtime-loader.cjs",
-        LPM_TS_RUNTIME_LOADER_SOURCE,
+        env!("LPM_TS_RUNTIME_LOADER_SHA256"),
+        lpm_ts_runtime_loader_source,
         "loader",
     )?;
     ensure_lpm_ts_runtime_asset(
         runtime_root,
         "lpm-ts-runtime-worker.cjs",
-        LPM_TS_RUNTIME_WORKER_SOURCE,
+        env!("LPM_TS_RUNTIME_WORKER_SHA256"),
+        lpm_ts_runtime_worker_source,
         "worker",
     )?;
 
@@ -538,11 +563,11 @@ fn ensure_lpm_ts_runtime_loader(runtime_root: &Path) -> Result<PathBuf, LpmError
 fn ensure_lpm_ts_runtime_asset(
     runtime_root: &Path,
     file_name: &str,
-    source: &str,
+    desired_hash: &str,
+    source: impl FnOnce() -> &'static str,
     label: &str,
 ) -> Result<PathBuf, LpmError> {
     let asset_path = runtime_root.join(file_name);
-    let desired_hash = sha256_hex(source.as_bytes());
     let needs_write = match fs::read(&asset_path) {
         Ok(existing) => sha256_hex(&existing) != desired_hash,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -555,6 +580,7 @@ fn ensure_lpm_ts_runtime_asset(
     };
 
     if needs_write {
+        let source = source();
         lpm_common::write_file_atomic(&asset_path, source.as_bytes()).map_err(|e| {
             LpmError::Exec(format!(
                 "failed to install LPM TS runtime {label} at {}: {e}",
@@ -2275,5 +2301,41 @@ mod tests {
             Some(true),
             "relative link with `..` after a symlink component must canonicalize rather than cancel lexically"
         );
+    }
+
+    #[test]
+    fn ts_runtime_build_time_sha256_constants_match_decompressed_assets() {
+        assert_eq!(
+            env!("LPM_TS_RUNTIME_LOADER_SHA256"),
+            sha256_hex(lpm_ts_runtime_loader_source().as_bytes())
+        );
+        assert_eq!(
+            env!("LPM_TS_RUNTIME_WORKER_SHA256"),
+            sha256_hex(lpm_ts_runtime_worker_source().as_bytes())
+        );
+    }
+
+    #[test]
+    fn ensure_lpm_ts_runtime_asset_skips_source_decompression_when_disk_hash_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ensure_lpm_ts_runtime_asset(
+            dir.path(),
+            "lpm-ts-runtime-loader.cjs",
+            env!("LPM_TS_RUNTIME_LOADER_SHA256"),
+            lpm_ts_runtime_loader_source,
+            "loader",
+        )
+        .unwrap();
+        assert!(path.is_file());
+
+        let warm = ensure_lpm_ts_runtime_asset(
+            dir.path(),
+            "lpm-ts-runtime-loader.cjs",
+            env!("LPM_TS_RUNTIME_LOADER_SHA256"),
+            || panic!("warm run must not decompress embedded asset when disk hash matches"),
+            "loader",
+        )
+        .unwrap();
+        assert_eq!(warm, path);
     }
 }

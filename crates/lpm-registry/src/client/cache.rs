@@ -2390,20 +2390,20 @@ impl RegistryClient {
     ) -> Option<MetadataCacheEntry<T>> {
         let path = self.existing_cache_path(key)?;
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
-        let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
-        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+        let span = tracing::debug_span!(target: "lpm_install_timeline", "metadata_cache_read");
+        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
         let worker_span = span.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _entered = worker_span.enter();
-            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let result = Self::read_metadata_cache_path_entry_with_staleness_as::<T>(
                 &path,
                 prefer_offline_max_staleness,
             );
-            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, cached = result.is_some());
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, cached = result.is_some());
             result
         }).await;
-        tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
+        tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, success = result.is_ok());
         result.ok().flatten()
     }
 
@@ -2515,12 +2515,12 @@ impl RegistryClient {
         let path = self.existing_cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
-        let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
-        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+        let span = tracing::debug_span!(target: "lpm_install_timeline", "metadata_cache_read");
+        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
         let worker_span = span.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _entered = worker_span.enter();
-            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let content_revision = mutation
                 .content_revision
                 .load(std::sync::atomic::Ordering::Acquire);
@@ -2534,11 +2534,11 @@ impl RegistryClient {
                     remaining_freshness,
                 })
             });
-            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, cached = result.is_some());
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, cached = result.is_some());
             result
         })
         .await;
-        tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
+        tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, success = result.is_ok());
         result.ok().flatten()
     }
 
@@ -2562,12 +2562,12 @@ impl RegistryClient {
         let path = self.existing_cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
-        let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
-        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+        let span = tracing::debug_span!(target: "lpm_install_timeline", "metadata_cache_read");
+        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
         let worker_span = span.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _entered = worker_span.enter();
-            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let content_revision = mutation
                 .content_revision
                 .load(std::sync::atomic::Ordering::Acquire);
@@ -2590,11 +2590,11 @@ impl RegistryClient {
                     state,
                 ))
             });
-            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, cached = result.is_some());
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, cached = result.is_some());
             result
         })
         .await;
-        tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
+        tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, success = result.is_ok());
         result.ok().flatten()
     }
 
@@ -2992,13 +2992,13 @@ impl RegistryClient {
         let key_owned = key.to_owned();
         let budget = Arc::clone(&self.pending_cache_write_bytes);
         let pending_guard = self.pending_cache_writes.enter();
-        let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_write");
-        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+        let span = tracing::debug_span!(target: "lpm_install_timeline", "metadata_cache_write");
+        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
         prepared.handed_out_projection_source = true;
         handle.spawn_blocking(move || {
             let _pending_guard = pending_guard;
             let _entered = span.enter();
-            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             finish_metadata_cache_write(
                 &key_owned,
                 content,
@@ -3007,7 +3007,7 @@ impl RegistryClient {
                 &budget,
                 &mut prepared,
             );
-            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         });
         Some(written)
     }
@@ -3124,8 +3124,8 @@ impl RegistryClient {
         let pending_guard = self.pending_cache_writes.enter();
         let metadata_for_bg = Arc::clone(&metadata);
         prepared.handed_out_projection_source = true;
-        let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_write");
-        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+        let span = tracing::debug_span!(target: "lpm_install_timeline", "metadata_cache_write");
+        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
         handle.spawn(async move {
             let _pending_guard = pending_guard;
             let Ok(slot_permit) = arc_write_slots.acquire_owned().await else {
@@ -3137,7 +3137,7 @@ impl RegistryClient {
                     let mut prepared = prepared;
                     let metadata_for_bg = metadata_for_bg;
                     let _entered = span.enter();
-                    tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                    tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
                     let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         encode_metadata_cache_buffer(
                             &budget,
@@ -3172,7 +3172,7 @@ impl RegistryClient {
                             );
                         }
                     }
-                    tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                    tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
                 })
                 .await;
         });
@@ -3352,13 +3352,13 @@ impl RegistryClient {
         let key_owned = key.to_owned();
         let budget = Arc::clone(&self.pending_cache_write_bytes);
         let pending_guard = self.pending_cache_writes.enter();
-        let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_write");
-        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+        let span = tracing::debug_span!(target: "lpm_install_timeline", "metadata_cache_write");
+        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
         let (tx, rx) = tokio::sync::oneshot::channel();
         handle.spawn_blocking(move || {
             let _pending_guard = pending_guard;
             let _entered = span.enter();
-            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 encode_metadata_cache_buffer(
                     &budget,
@@ -3416,7 +3416,7 @@ impl RegistryClient {
                     let _ = tx.send((metadata, None));
                 }
             }
-            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         });
         rx.await.map_err(|error| {
             LpmError::Internal(format!(
@@ -3855,7 +3855,7 @@ fn encode_metadata_cache_buffer<T: serde::Serialize + 'static>(
     let prefix_len: usize = prefix.iter().map(|part| part.len()).sum();
     let mut content = MetadataCacheBuffer::new(budget, &prefix).map_err(Some)?;
     let serialization =
-        tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_serialization")
+        tracing::debug_span!(target: "lpm_install_timeline", "metadata_cache_serialization")
             .entered();
     let mut used_json_fallback = false;
     let any_value: &dyn std::any::Any = metadata;
@@ -3891,7 +3891,7 @@ fn encode_metadata_cache_buffer<T: serde::Serialize + 'static>(
         return Err(None);
     }
 
-    tracing::event!(name: "serialized", target: "lpm_install_timeline", tracing::Level::TRACE, bytes = content.len() as u64);
+    tracing::event!(name: "serialized", target: "lpm_install_timeline", tracing::Level::DEBUG, bytes = content.len() as u64);
     drop(serialization);
     Ok((content, prefix_len, used_json_fallback))
 }

@@ -635,9 +635,18 @@ jobs:
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
           test -x "$LLVM_PROFDATA"
 
+          BASE_RUSTFLAGS="$RUSTFLAGS"
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          if [[ ! "$PWD" =~ [[:space:]] ]]; then
+            BASE_RUSTFLAGS="$BASE_RUSTFLAGS --remap-path-prefix=$PWD=/lpm"
+          fi
+          if [[ ! "$CARGO_HOME_DIR" =~ [[:space:]] ]]; then
+            BASE_RUSTFLAGS="$BASE_RUSTFLAGS --remap-path-prefix=$CARGO_HOME_DIR=/c"
+          fi
+
           # Keep Cargo's profile hashes stable. A global LTO flag also reaches
           # dependencies that emit both a Rust library and a cdylib, which rustc rejects.
-          PASS1_RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw"
+          PASS1_RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw"
           if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
             PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -Cllvm-args=-pgo-temporal-instrumentation"
           fi
@@ -669,7 +678,7 @@ jobs:
           fi
 
           env ${PASS2_ENV[@]+"${PASS2_ENV[@]}"} \
-            RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
+            RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
             cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs
 
           if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
@@ -745,7 +754,7 @@ jobs:
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
           test -x "$LLVM_PROFDATA"
 
-          ORIG_RUSTFLAGS="$RUSTFLAGS"
+          ORIG_RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=/work=/lpm --remap-path-prefix=/cargo=/c"
           PASS1_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-generate=/pgo/profraw"
           if [[ "$MATRIX_TARGET" == aarch64-* ]]; then
             # Instrumented pass-1 .text can exceed AArch64's 128 MiB BL range under GNU ld.bfd.
@@ -844,9 +853,18 @@ jobs:
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
           test -x "$LLVM_PROFDATA"
 
+          BASE_RUSTFLAGS="$RUSTFLAGS"
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          if [[ ! "$PWD" =~ [[:space:]] ]]; then
+            BASE_RUSTFLAGS="$BASE_RUSTFLAGS --remap-path-prefix=$PWD=/lpm"
+          fi
+          if [[ ! "$CARGO_HOME_DIR" =~ [[:space:]] ]]; then
+            BASE_RUSTFLAGS="$BASE_RUSTFLAGS --remap-path-prefix=$CARGO_HOME_DIR=/c"
+          fi
+
           CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
             LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
-            RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw" \
+            RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw" \
             cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -Clto=thin -C link-arg=-static
 
           docker run --rm --network none \
@@ -862,7 +880,7 @@ jobs:
           "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
           rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw" "$PGO_DIR/train-work"
 
-          RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
+          RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
             cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -C link-arg=-static
 
       - name: Stage non-macOS binary
@@ -1523,6 +1541,16 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+
+      - name: Configure release path remapping
+        shell: pwsh
+        run: |
+          $rustflags = $env:RUSTFLAGS
+          $repoDir = (Get-Location).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          if ($repoDir -notmatch '\s') { $rustflags = "$rustflags --remap-path-prefix=$repoDir=/lpm" }
+          if ($cargoHome -notmatch '\s') { $rustflags = "$rustflags --remap-path-prefix=$cargoHome=/c" }
+          "RUSTFLAGS=$rustflags" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build CLI (PGO)
         if: matrix.pgo == true

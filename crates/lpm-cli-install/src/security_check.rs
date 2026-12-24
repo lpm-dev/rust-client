@@ -133,6 +133,11 @@ pub fn post_install_security_summary<'fut>(
                     .map(|package| package.destination.as_path()),
             );
             let materializations = Materializations::new(materialized);
+            tracing::debug!(
+                target: "lpm_rs::security_check",
+                package_count = packages.len(),
+                "Scanning live package source for install security summary"
+            );
             let analyses: Vec<_> = packages
                 .par_iter()
                 .filter_map(|package| {
@@ -262,12 +267,6 @@ fn analyze_live_package(
     materializations: &Materializations<'_>,
     nested: &HashMap<&Path, Vec<PathBuf>>,
 ) -> Option<PackageAnalysis> {
-    tracing::trace!(
-        target: "lpm_rs::security_check",
-        package = %package.name,
-        version = %package.version,
-        "Scanning live package source for install security summary"
-    );
     let selected = materializations.select(package)?;
     let (source, contents) = match selected.analysis_source.as_deref() {
         Some(source) => (source, PackageDirectory::LocalSource),

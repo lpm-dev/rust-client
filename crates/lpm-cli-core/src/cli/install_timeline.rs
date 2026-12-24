@@ -364,7 +364,7 @@ mod tests {
                 directory.path(),
             )
             .unwrap();
-            tracing::event!(name: "finalization_complete", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "finalization_complete", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         });
         let artifact = capture.freeze("success").unwrap();
         assert_eq!(artifact.dropped_records, 0);
@@ -412,9 +412,9 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(ordinary).with(layer);
         crate::test_tracing::with_default(subscriber, || {
             let ordinary = tracing::info_span!(target: "ordinary", "ordinary_parent");
-            let diagnostic = tracing::trace_span!(target: "lpm_install_timeline", "unrelated");
+            let diagnostic = tracing::debug_span!(target: "lpm_install_timeline", "unrelated");
             let _entered = diagnostic.enter();
-            tracing::event!(name: "explicit", target: "lpm_install_timeline", parent: &ordinary, tracing::Level::TRACE, {});
+            tracing::event!(name: "explicit", target: "lpm_install_timeline", parent: &ordinary, tracing::Level::DEBUG, {});
         });
         let artifact = capture.freeze("success").unwrap();
         let explicit = artifact
@@ -430,15 +430,15 @@ mod tests {
         let capture = capture(2);
         let subscriber = tracing_subscriber::registry().with(TimelineLayer(Arc::clone(&capture)));
         crate::test_tracing::with_default(subscriber, || {
-            let span = tracing::trace_span!(target: "lpm_install_timeline", "work");
+            let span = tracing::debug_span!(target: "lpm_install_timeline", "work");
             let _entered = span.enter();
-            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
-            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let artifact = capture.freeze("success").unwrap();
             assert_eq!(artifact.records.len(), 2);
             assert_eq!(artifact.dropped_records, 1);
             assert_eq!(artifact.open_spans, 1);
-            tracing::event!(name: "late", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "late", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             assert!(capture.freeze("success").is_none());
         });
         assert!(capture.state.lock().unwrap().records.is_empty());
@@ -450,7 +450,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(TimelineLayer(Arc::clone(&capture)));
         crate::test_tracing::with_default(subscriber, || {
             for _ in 0..3 {
-                tracing::event!(name: "metadata_correlation_dropped", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                tracing::event!(name: "metadata_correlation_dropped", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             }
         });
         let artifact = capture.freeze("success").unwrap();
@@ -463,7 +463,7 @@ mod tests {
         let capture = capture(10);
         let subscriber = tracing_subscriber::registry().with(TimelineLayer(Arc::clone(&capture)));
         crate::test_tracing::with_default(subscriber, || {
-            tracing::event!(name: "safe", target: "lpm_install_timeline", tracing::Level::TRACE,
+            tracing::event!(name: "safe", target: "lpm_install_timeline", tracing::Level::DEBUG,
                 bytes = 12u64, status = 200u64, success = true, token = "secret", path = "/private", unknown = 123u64);
         });
         let artifact = capture.freeze("success").unwrap();
@@ -488,7 +488,7 @@ mod tests {
                 .with(ordinary)
                 .with(diagnostic);
             crate::test_tracing::with_default(subscriber, || {
-                tracing::event!(name: "captured", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                tracing::event!(name: "captured", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             });
             assert_eq!(capture.freeze("success").unwrap().records.len(), 1);
         }
@@ -500,7 +500,7 @@ mod tests {
             tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::OFF);
         let evaluated = std::cell::Cell::new(false);
         crate::test_tracing::with_default(subscriber, || {
-            tracing::trace!(target: "lpm_install_timeline", bytes = { evaluated.set(true); 1u64 });
+            tracing::debug!(target: "lpm_install_timeline", bytes = { evaluated.set(true); 1u64 });
         });
         assert!(!evaluated.get());
     }
@@ -571,22 +571,22 @@ mod tests {
                 worker_gate.wait();
             });
             gate.wait();
-            let span = tracing::trace_span!(target: "lpm_install_timeline", "blocking_operation");
+            let span = tracing::debug_span!(target: "lpm_install_timeline", "blocking_operation");
             let retained = span.clone();
             let worker_span = span.clone();
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
-            tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+            tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
             let job = runtime.spawn_blocking(move || tracing::dispatcher::with_default(&dispatch, || {
                 let _entered = worker_span.enter();
-                tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
-                tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
+                tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             }));
             gate.wait();
             runtime.block_on(async {
                 occupied.await.unwrap();
                 job.await.unwrap();
             });
-            tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+            tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
             drop(span);
             let artifact = capture.freeze("success").unwrap();
             assert_eq!(artifact.open_spans, 1);

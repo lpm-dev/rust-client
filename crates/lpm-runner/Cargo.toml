@@ -24,6 +24,7 @@ lpm-runtime = { path = "../lpm-runtime" }
 lpm-vault = { path = "../lpm-vault" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+flate2 = { workspace = true }
 serde_path_to_error = "0.1"
 schemars = { workspace = true }
 sha2 = { workspace = true }
@@ -43,6 +44,10 @@ oxc_transformer = "=0.161.0"
 oxc_codegen = "=0.161.0"
 oxc_span = "=0.161.0"
 oxc_ast = "=0.161.0"
+
+[build-dependencies]
+flate2 = { workspace = true }
+sha2 = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

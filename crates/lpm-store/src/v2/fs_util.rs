@@ -318,7 +318,7 @@ pub(crate) fn materialize_into(src: &Path, dst: &Path) -> Result<(), LpmError> {
 
 #[tracing::instrument(
     target = "lpm_install_timeline",
-    level = "trace",
+    level = "debug",
     name = "link_materialize",
     skip_all
 )]
@@ -2332,7 +2332,7 @@ fn try_clonefile(src: &Path, dst: &Path) -> bool {
         return false;
     };
 
-    let _span = tracing::trace_span!(target: "lpm_install_timeline", "clonefile").entered();
+    let _span = tracing::debug_span!(target: "lpm_install_timeline", "clonefile").entered();
 
     // SAFETY: clonefile takes two NUL-terminated C strings and a flags
     // word. Both pointers are valid for the duration of the call (the
@@ -2340,7 +2340,7 @@ fn try_clonefile(src: &Path, dst: &Path) -> bool {
     // through a symlinked source directory. Returns 0 on success, -1 on failure.
     const CLONE_NOFOLLOW: u32 = 0x0001;
     let result = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
-    tracing::event!(name: "clone_result", target: "lpm_install_timeline", tracing::Level::TRACE, success = result == 0);
+    tracing::event!(name: "clone_result", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result == 0);
     if result == 0 {
         tracing::debug!(
             src = %src.display(),

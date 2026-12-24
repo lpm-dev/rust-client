@@ -148,21 +148,21 @@ pub(super) fn spawn_v2_link_task(
             .dispatch_link(plan, target, store)
             .map(V2LinkHandle::Workspace);
     }
-    let span = tracing::trace_span!(target: "lpm_install_timeline", "v2_link_task");
+    let span = tracing::debug_span!(target: "lpm_install_timeline", "v2_link_task");
     let dispatched = Instant::now();
     Ok(V2LinkHandle::Task(tokio::spawn(async move {
-        tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let _permit = semaphore
             .acquire_owned()
             .await
             .map_err(|_| LpmError::Internal("virtual-store link semaphore closed".into()))?;
         let admitted = Instant::now();
-        tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let worker_span = tracing::Span::current();
-        tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         tokio::task::spawn_blocking(move || {
             let _entered = worker_span.enter();
-            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let work_start = Instant::now();
             let waits = super::timing::LinkTaskWaits {
                 permit_ns: super::timing::nanos_between(dispatched, admitted),
@@ -177,7 +177,7 @@ pub(super) fn spawn_v2_link_task(
                 waits,
                 joined: false,
             });
-            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = result.is_ok());
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result.is_ok());
             result
         })
         .await

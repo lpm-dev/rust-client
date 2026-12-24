@@ -1197,23 +1197,23 @@ impl WorkspaceMaterializationCoordinator {
         if performed {
             let task_operation = Arc::clone(&operation);
             let semaphore = Arc::clone(&self.v2_link_task_semaphore);
-            let span = tracing::trace_span!(target: "lpm_install_timeline", "v2_link_task");
+            let span = tracing::debug_span!(target: "lpm_install_timeline", "v2_link_task");
             let dispatched = std::time::Instant::now();
             tokio::spawn(async move {
                 let result = async {
-                    tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                    tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
                     let _permit = semaphore.acquire_owned().await.map_err(|_| {
                         SharedMaterializationError::from(LpmError::Internal(
                             "virtual-store link semaphore closed".to_string(),
                         ))
                     })?;
                     let admitted = std::time::Instant::now();
-                    tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                    tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
                     let worker_span = tracing::Span::current();
-                    tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                    tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
                     tokio::task::spawn_blocking(move || {
                         let _entered = worker_span.enter();
-                        tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                        tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
                         let work_start = std::time::Instant::now();
                         let waits = super::timing::LinkTaskWaits {
                             permit_ns: super::timing::nanos_between(dispatched, admitted),
@@ -1229,7 +1229,7 @@ impl WorkspaceMaterializationCoordinator {
                                 waits,
                             },
                         );
-                        tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = result.is_ok());
+                        tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result.is_ok());
                         result
                     })
                     .await
@@ -1306,13 +1306,13 @@ impl WorkspaceMaterializationCoordinator {
                 let plan = Arc::clone(&plan);
                 let store = Arc::clone(&store);
                 let worker_span =
-                    tracing::trace_span!(target: "lpm_install_timeline", "v2_link_task");
+                    tracing::debug_span!(target: "lpm_install_timeline", "v2_link_task");
                 tokio::spawn(
                     async move {
                         tracing::event!(
                             name: "admission_start",
                             target: "lpm_install_timeline",
-                            tracing::Level::TRACE,
+                            tracing::Level::DEBUG,
                             {}
                         );
                         let permit = match semaphore.acquire_owned().await {
@@ -1339,14 +1339,14 @@ impl WorkspaceMaterializationCoordinator {
                         tracing::event!(
                             name: "admission_end",
                             target: "lpm_install_timeline",
-                            tracing::Level::TRACE,
+                            tracing::Level::DEBUG,
                             {}
                         );
                         let blocking_span = tracing::Span::current();
                         tracing::event!(
                             name: "enqueue",
                             target: "lpm_install_timeline",
-                            tracing::Level::TRACE,
+                            tracing::Level::DEBUG,
                             {}
                         );
                         let queue_for_blocking = Arc::clone(&work_queue);
@@ -1355,7 +1355,7 @@ impl WorkspaceMaterializationCoordinator {
                             tracing::event!(
                                 name: "work_start",
                                 target: "lpm_install_timeline",
-                                tracing::Level::TRACE,
+                                tracing::Level::DEBUG,
                                 {}
                             );
                             let worker_started = std::time::Instant::now();
@@ -1407,7 +1407,7 @@ impl WorkspaceMaterializationCoordinator {
                             tracing::event!(
                                 name: "work_end",
                                 target: "lpm_install_timeline",
-                                tracing::Level::TRACE,
+                                tracing::Level::DEBUG,
                                 success = all_ok
                             );
                         })

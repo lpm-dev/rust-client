@@ -653,7 +653,7 @@ type PostStageHook<'a> = &'a mut dyn FnMut(&Path, &Path) -> Result<bool, LpmErro
 
 #[tracing::instrument(
     target = "lpm_install_timeline",
-    level = "trace",
+    level = "debug",
     name = "link_one",
     skip_all
 )]

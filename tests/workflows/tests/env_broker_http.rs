@@ -35,7 +35,7 @@ use lpm_env_companion::brokered::{
 use lpm_env_companion::protection::{BrokeredKeyEntry, BrokeredMirror, EffectiveBrokered};
 #[cfg(unix)]
 use lpm_runner::broker_session::{
-    BROKER_PRELOAD_SCRIPT, BrokerPolicy, BrokerRuntimeGuard, create_per_run_broker_dir,
+    BrokerPolicy, BrokerRuntimeGuard, broker_preload_script, create_per_run_broker_dir,
     merge_trusted_node_options, write_session_https_files,
 };
 use lpm_runner::broker_session::{
@@ -984,8 +984,8 @@ function doWsUpgrade(opts) {
     );
 
     // Preload script must only use `node:` builtins.
-    assert!(!BROKER_PRELOAD_SCRIPT.contains("require('http')"));
-    assert!(!BROKER_PRELOAD_SCRIPT.contains("require(\"http\")"));
+    assert!(!broker_preload_script().contains("require('http')"));
+    assert!(!broker_preload_script().contains("require(\"http\")"));
 
     server.shutdown().await;
     assert_ws_upgrades_completed(&upgrade_handles, 1).await;
@@ -1152,7 +1152,7 @@ async fn https_broker_node_preload_verifies_ip_literal_ws_tls_certificate_agains
     let tmp = tempfile::tempdir().unwrap();
     let preload_path = tmp.path().join("lpm-proxy-preload.cjs");
     let ca_path = tmp.path().join("ip-ca.pem");
-    fs::write(&preload_path, BROKER_PRELOAD_SCRIPT).unwrap();
+    fs::write(&preload_path, broker_preload_script()).unwrap();
     fs::write(&ca_path, ca_pem).unwrap();
 
     let node_options = merge_trusted_node_options(None, &preload_path);
@@ -1391,7 +1391,7 @@ async fn https_broker_node_preload_cancels_and_times_out_stalled_ws_tls_handshak
     let tmp = tempfile::tempdir().unwrap();
     let preload_path = tmp.path().join("lpm-proxy-preload.cjs");
     let ca_path = tmp.path().join("stalled-ca.pem");
-    fs::write(&preload_path, BROKER_PRELOAD_SCRIPT).unwrap();
+    fs::write(&preload_path, broker_preload_script()).unwrap();
     fs::write(&ca_path, ca_pem).unwrap();
 
     let node_options = merge_trusted_node_options(None, &preload_path);

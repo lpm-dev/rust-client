@@ -334,7 +334,7 @@ pub(super) fn maybe_spawn_fetch(
     };
     let handle =
         tokio::spawn(task.instrument(
-            tracing::trace_span!(target: "lpm_install_timeline", "resolver_fetch_task"),
+            tracing::debug_span!(target: "lpm_install_timeline", "resolver_fetch_task"),
         ));
     fetch_handles.insert(insert_key, handle);
 }

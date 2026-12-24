@@ -2073,7 +2073,7 @@ where
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
     target = "lpm_install_timeline",
-    level = "trace",
+    level = "debug",
     name = "install_pipeline",
     skip_all
 )]

@@ -2151,7 +2151,7 @@ fn validate_publish_workspace_names_from_open_root(
     expected_member_paths: &[PathBuf],
 ) -> Result<HashMap<PathBuf, WorkspaceMetadataGeneration>, WorkspaceError> {
     let capture_file_generations = current_project.is_none();
-    tracing::trace!(target: "lpm_workspace::publish_name_scan", member_count = current_member_paths.len(), "publish workspace name scan");
+    tracing::debug!(target: "lpm_workspace::publish_name_scan", member_count = current_member_paths.len(), "publish workspace name scan");
     let expected_relative_paths = expected_member_paths
         .iter()
         .map(|path| {
