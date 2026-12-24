@@ -652,13 +652,17 @@ pub struct NpmFirewallPreflightJoin {
 }
 
 impl NpmFirewallPreflightJoin {
-    pub async fn drain(mut self) -> Result<NpmFirewallPreflightResult, LpmError> {
-        let handle = self.handle.as_mut().ok_or_else(|| {
-            LpmError::Internal("npm firewall preflight task was already drained".into())
-        })?;
-        handle.await.map_err(|error| {
-            LpmError::Internal(format!("npm firewall preflight task panicked: {error}"))
-        })?
+    pub fn drain(
+        mut self,
+    ) -> lpm_common::BoxFuture<'static, Result<NpmFirewallPreflightResult, LpmError>> {
+        Box::pin(async move {
+            let handle = self.handle.as_mut().ok_or_else(|| {
+                LpmError::Internal("npm firewall preflight task was already drained".into())
+            })?;
+            handle.await.map_err(|error| {
+                LpmError::Internal(format!("npm firewall preflight task panicked: {error}"))
+            })?
+        })
     }
 }
 
@@ -2164,24 +2168,26 @@ fn collect_monitor_cache_updates(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub async fn request_npm_firewall_preflight(
+pub fn request_npm_firewall_preflight(
     mode: NpmFirewallMode,
     lookup_mode: NpmFirewallLookupMode,
     policy_profile: NpmFirewallPolicyProfile,
     client: Arc<RegistryClient>,
     verdict_packages: Vec<NpmFirewallBatchPackage>,
     offline: bool,
-) -> Result<NpmFirewallPreflightResult, LpmError> {
-    request_npm_firewall_preflight_with_force(
-        mode,
-        lookup_mode,
-        policy_profile,
-        client,
-        verdict_packages,
-        offline,
-        false,
-    )
-    .await
+) -> lpm_common::BoxFuture<'static, Result<NpmFirewallPreflightResult, LpmError>> {
+    Box::pin(async move {
+        request_npm_firewall_preflight_with_force(
+            mode,
+            lookup_mode,
+            policy_profile,
+            client,
+            verdict_packages,
+            offline,
+            false,
+        )
+        .await
+    })
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -3790,24 +3796,26 @@ struct SettledMaterialization {
 
 impl NpmFirewallMaterializationVerdict {
     /// Waits for a pending verdict and reports it.
-    pub async fn settle(
+    pub fn settle(
         self,
         json_output: bool,
-    ) -> Result<NpmFirewallMaterializationJson, LpmError> {
-        Ok(self.settled(json_output).await?.json)
+    ) -> lpm_common::BoxFuture<'static, Result<NpmFirewallMaterializationJson, LpmError>> {
+        Box::pin(async move { Ok(self.settled(json_output).await?.json) })
     }
 
     /// [`Self::settle`], also handing what bypass rules let through to the
     /// command's `report`, as `lpm add` reports its source package with the
     /// installs it runs.
-    pub async fn settle_into(
+    pub fn settle_into<'fut>(
         self,
         json_output: bool,
-        report: &super::FirewallBypassReport,
-    ) -> Result<NpmFirewallMaterializationJson, LpmError> {
-        let settled = self.settled(json_output).await?;
-        report.record(&settled.stats);
-        Ok(settled.json)
+        report: &'fut super::FirewallBypassReport,
+    ) -> lpm_common::BoxFuture<'fut, Result<NpmFirewallMaterializationJson, LpmError>> {
+        Box::pin(async move {
+            let settled = self.settled(json_output).await?;
+            report.record(&settled.stats);
+            Ok(settled.json)
+        })
     }
 
     async fn settled(self, json_output: bool) -> Result<SettledMaterialization, LpmError> {
@@ -3823,34 +3831,36 @@ impl NpmFirewallMaterializationVerdict {
 /// Starts the verdict request for a materialization. Enforce mode waits for
 /// the verdict here, before any package bytes are downloaded; monitor mode
 /// requests it in the background.
-pub async fn begin_prepared_npm_firewall_materialization_preflight(
-    client: &RegistryClient,
+pub fn begin_prepared_npm_firewall_materialization_preflight<'fut>(
+    client: &'fut RegistryClient,
     preflight: NpmFirewallMaterializationPreflight,
     json_output: bool,
-) -> Result<NpmFirewallMaterializationVerdict, LpmError> {
-    let request = request_npm_firewall_preflight_with_bypass(
-        PreflightSettings {
-            mode: preflight.mode,
-            lookup_mode: preflight.lookup_mode,
-            policy_profile: preflight.policy_profile,
-            offline: false,
-            force: false,
-            bypass: preflight.bypass,
-        },
-        Arc::new(client.clone_with_config()),
-        preflight.verdict_packages,
-    );
-    let state = if matches!(preflight.mode, NpmFirewallMode::Monitor) {
-        MaterializationVerdictState::Pending(NpmFirewallPreflightJoin {
-            handle: Some(tokio::spawn(request)),
-        })
-    } else {
-        MaterializationVerdictState::Settled(Box::new(finish_npm_firewall_materialization(
-            request.await?,
-            json_output,
-        )?))
-    };
-    Ok(NpmFirewallMaterializationVerdict(state))
+) -> lpm_common::BoxFuture<'fut, Result<NpmFirewallMaterializationVerdict, LpmError>> {
+    Box::pin(async move {
+        let request = request_npm_firewall_preflight_with_bypass(
+            PreflightSettings {
+                mode: preflight.mode,
+                lookup_mode: preflight.lookup_mode,
+                policy_profile: preflight.policy_profile,
+                offline: false,
+                force: false,
+                bypass: preflight.bypass,
+            },
+            Arc::new(client.clone_with_config()),
+            preflight.verdict_packages,
+        );
+        let state = if matches!(preflight.mode, NpmFirewallMode::Monitor) {
+            MaterializationVerdictState::Pending(NpmFirewallPreflightJoin {
+                handle: Some(tokio::spawn(request)),
+            })
+        } else {
+            MaterializationVerdictState::Settled(Box::new(finish_npm_firewall_materialization(
+                request.await?,
+                json_output,
+            )?))
+        };
+        Ok(NpmFirewallMaterializationVerdict(state))
+    })
 }
 
 fn finish_npm_firewall_materialization(

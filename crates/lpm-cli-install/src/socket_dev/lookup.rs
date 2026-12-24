@@ -78,78 +78,80 @@ pub struct Lookup {
 /// Asks Socket.dev about `packages`, npm names and versions, `batch_size`
 /// at a time, until `deadline`, with `client`, which must belong to the
 /// runtime the lookup runs on, as its pooled connections do.
-pub async fn lookup_in_batches(
-    client: &reqwest::Client,
-    endpoint: &Endpoint,
-    packages: &[(String, String)],
+pub fn lookup_in_batches<'fut>(
+    client: &'fut reqwest::Client,
+    endpoint: &'fut Endpoint,
+    packages: &'fut [(String, String)],
     batch_size: usize,
     deadline: tokio::time::Instant,
-) -> Result<Lookup, String> {
-    let mut lookup = Lookup {
-        answers: HashMap::with_capacity(packages.len()),
-        failure: None,
-        requests: 0,
-    };
-    if packages.is_empty() {
-        return Ok(lookup);
-    }
-    let organization = match organization::slug(client, endpoint, deadline).await {
-        Ok(organization) => organization,
-        Err(failure) => {
-            lookup.failure = Some(failure);
+) -> lpm_common::BoxFuture<'fut, Result<Lookup, String>> {
+    Box::pin(async move {
+        let mut lookup = Lookup {
+            answers: HashMap::with_capacity(packages.len()),
+            failure: None,
+            requests: 0,
+        };
+        if packages.is_empty() {
             return Ok(lookup);
         }
-    };
-    let url = format!(
-        "{}/orgs/{}/purl?{QUERY}",
-        endpoint.base,
-        urlencoding::encode(&organization),
-    );
-    for batch in packages.chunks(batch_size.max(1)) {
-        let purls = purls(batch);
-        let answer = match remaining(deadline) {
-            Ok(timeout) => {
-                lookup.requests += 1;
-                match client
-                    .post(&url)
-                    .bearer_auth(endpoint.token())
-                    .timeout(timeout)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(request_body(&purls))
-                    .send()
-                    .await
-                {
-                    Ok(response) => {
-                        let status = response.status();
-                        let body = read_body(response, MAX_RESPONSE_BYTES).await;
-                        if matches!(
-                            status,
-                            reqwest::StatusCode::UNAUTHORIZED
-                                | reqwest::StatusCode::FORBIDDEN
-                                | reqwest::StatusCode::NOT_FOUND
-                        ) {
-                            organization::forget(endpoint).await;
-                        }
-                        body
-                    }
-                    Err(error) => Err(unreachable(error)),
-                }
-            }
-            Err(failure) => Err(failure),
-        };
-        match answer {
-            Ok(body) => {
-                for (package, answer) in batch.iter().zip(parse_answer(&body, &purls)) {
-                    lookup.answers.insert(package.clone(), answer);
-                }
-            }
+        let organization = match organization::slug(client, endpoint, deadline).await {
+            Ok(organization) => organization,
             Err(failure) => {
                 lookup.failure = Some(failure);
-                break;
+                return Ok(lookup);
+            }
+        };
+        let url = format!(
+            "{}/orgs/{}/purl?{QUERY}",
+            endpoint.base,
+            urlencoding::encode(&organization),
+        );
+        for batch in packages.chunks(batch_size.max(1)) {
+            let purls = purls(batch);
+            let answer = match remaining(deadline) {
+                Ok(timeout) => {
+                    lookup.requests += 1;
+                    match client
+                        .post(&url)
+                        .bearer_auth(endpoint.token())
+                        .timeout(timeout)
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(request_body(&purls))
+                        .send()
+                        .await
+                    {
+                        Ok(response) => {
+                            let status = response.status();
+                            let body = read_body(response, MAX_RESPONSE_BYTES).await;
+                            if matches!(
+                                status,
+                                reqwest::StatusCode::UNAUTHORIZED
+                                    | reqwest::StatusCode::FORBIDDEN
+                                    | reqwest::StatusCode::NOT_FOUND
+                            ) {
+                                organization::forget(endpoint).await;
+                            }
+                            body
+                        }
+                        Err(error) => Err(unreachable(error)),
+                    }
+                }
+                Err(failure) => Err(failure),
+            };
+            match answer {
+                Ok(body) => {
+                    for (package, answer) in batch.iter().zip(parse_answer(&body, &purls)) {
+                        lookup.answers.insert(package.clone(), answer);
+                    }
+                }
+                Err(failure) => {
+                    lookup.failure = Some(failure);
+                    break;
+                }
             }
         }
-    }
-    Ok(lookup)
+        Ok(lookup)
+    })
 }
 
 /// The PURL of each of `batch`, in its order.

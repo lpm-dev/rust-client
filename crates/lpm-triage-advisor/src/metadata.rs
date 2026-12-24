@@ -260,10 +260,13 @@ pub fn binary_path(provider: Provider) -> Option<PathBuf> {
 /// Ollama: returns the CLI binary version, not the daemon's loaded
 /// model. The model setting lives on
 /// [`crate::OllamaAdapter::model`].
-pub async fn provider_version(provider: Provider) -> Option<String> {
-    let binary = binary_path(provider)?;
-    let cache_path = default_version_cache_path();
-    provider_version_for_binary(provider, &binary, cache_path.as_deref(), now_unix_nanos()).await
+pub fn provider_version(provider: Provider) -> lpm_common::BoxFuture<'static, Option<String>> {
+    Box::pin(async move {
+        let binary = binary_path(provider)?;
+        let cache_path = default_version_cache_path();
+        provider_version_for_binary(provider, &binary, cache_path.as_deref(), now_unix_nanos())
+            .await
+    })
 }
 
 fn is_cacheable_version_output(provider: Provider, version: &str) -> bool {

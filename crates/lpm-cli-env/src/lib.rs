@@ -84,16 +84,18 @@ pub fn is_account_action(extra: &[String]) -> bool {
 /// `push`, `share`, `pair`, `diff`, `validate`), platform integrations
 /// (`push --to <platform>`, `pull --from <platform>`, `connect`,
 /// `status`), and OIDC policies (`oidc allow`, `oidc list`, `oidc pull`).
-pub async fn run(
-    client: &RegistryClient,
-    project_dir: &std::path::Path,
-    extra: &[String],
+pub fn run<'fut>(
+    client: &'fut RegistryClient,
+    project_dir: &'fut std::path::Path,
+    extra: &'fut [String],
     json_output: bool,
-    host: &dyn EnvHost,
-) -> Result<(), LpmError> {
-    run_action(client, project_dir, extra, json_output, host)
-        .await
-        .map_err(env_error)
+    host: &'fut dyn EnvHost,
+) -> lpm_common::LocalBoxFuture<'fut, Result<(), LpmError>> {
+    Box::pin(async move {
+        run_action(client, project_dir, extra, json_output, host)
+            .await
+            .map_err(env_error)
+    })
 }
 
 /// `lpm env` runs no scripts or tasks, so a script or task error from a

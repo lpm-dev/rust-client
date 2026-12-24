@@ -195,141 +195,143 @@ struct RecursiveSetupTiming {
 /// project when both are empty), then the members their installs linked
 /// from their graphs and this command hasn't installed.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_recursive_workspace_install(
-    client: &RegistryClient,
-    cwd: &Path,
-    filters: &[String],
-    filter_prod: &[String],
-    changed_files_ignore_pattern: &[String],
-    test_pattern: &[String],
+pub fn run_recursive_workspace_install<'fut>(
+    client: &'fut RegistryClient,
+    cwd: &'fut Path,
+    filters: &'fut [String],
+    filter_prod: &'fut [String],
+    changed_files_ignore_pattern: &'fut [String],
+    test_pattern: &'fut [String],
     fail_if_no_match: bool,
     options: RecursiveInstallOptions,
-) -> Result<InstallCompletion, LpmError> {
-    let total_started = Instant::now();
-    if options.respect_focus
-        && filters.is_empty()
-        && filter_prod.is_empty()
-        && options.dedupe_options.is_none()
-        && crate::workspace_focus::has_potential_focus_near(cwd)
-        && let Ok(workspace) = discover_recursive_workspace(cwd)
-    {
-        let graph = WorkspaceGraph::from_workspace(&workspace);
-        let focus = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
-        if focus.active {
-            let workspace_frozen = options.frozen_lockfile == super::FrozenLockfileMode::Always
-                || (options.frozen_lockfile == super::FrozenLockfileMode::Auto
-                    && super::install_running_in_ci()
-                    && workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file());
-            let mut pass2_options = options.clone();
-            // Cold, `--force`, or stale-lockfile installs under focus still compute
-            // the exact complete workspace `lpm.lock` via a LockfileOnly pass before
-            // linking only the focused closure, so lockfile bytes stay focus-independent
-            // (including under `--offline` and `--force`).
-            let is_dedupe_bypass = options
-                .dedupe_options
-                .as_ref()
-                .is_some_and(|d| d.bypass_lockfile_reuse);
-            if !workspace_frozen
-                && (options.force
-                    || is_dedupe_bypass
-                    || !lockfile_already_covers_complete_workspace(&workspace, &options))
-            {
-                let mut lockfile_only_options = options.clone();
-                lockfile_only_options.respect_focus = false;
-                lockfile_only_options.emit_summary = false;
-                lockfile_only_options.skip_root_lifecycle = true;
-                lockfile_only_options.dedupe_options = match options.dedupe_options.as_ref() {
-                    Some(existing) => Some(super::DedupeInstallOptions {
-                        bypass_lockfile_reuse: existing.bypass_lockfile_reuse,
-                        reuse_fresh_lockfile: false,
-                        pin_unchanged_locked_roots: existing.pin_unchanged_locked_roots,
-                        preferred_versions: existing.preferred_versions.clone(),
-                        output_mode: super::InstallOutputMode::LockfileOnly,
-                        captured_lockfile: existing.captured_lockfile.clone(),
-                        updated_lockfile: Arc::clone(&existing.updated_lockfile),
-                        linked_node_modules: Arc::new(AtomicBool::new(false)),
-                    }),
-                    None => Some(super::DedupeInstallOptions {
-                        bypass_lockfile_reuse: false,
-                        reuse_fresh_lockfile: false,
-                        pin_unchanged_locked_roots: false,
-                        preferred_versions: None,
-                        output_mode: super::InstallOutputMode::LockfileOnly,
-                        captured_lockfile: None,
-                        updated_lockfile: Arc::new(AtomicBool::new(false)),
-                        linked_node_modules: Arc::new(AtomicBool::new(false)),
-                    }),
-                };
-                let lockfile_completion = run_selected_workspace_install(
+) -> lpm_common::BoxFuture<'fut, Result<InstallCompletion, LpmError>> {
+    Box::pin(async move {
+        let total_started = Instant::now();
+        if options.respect_focus
+            && filters.is_empty()
+            && filter_prod.is_empty()
+            && options.dedupe_options.is_none()
+            && crate::workspace_focus::has_potential_focus_near(cwd)
+            && let Ok(workspace) = discover_recursive_workspace(cwd)
+        {
+            let graph = WorkspaceGraph::from_workspace(&workspace);
+            let focus = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
+            if focus.active {
+                let workspace_frozen = options.frozen_lockfile == super::FrozenLockfileMode::Always
+                    || (options.frozen_lockfile == super::FrozenLockfileMode::Auto
+                        && super::install_running_in_ci()
+                        && workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file());
+                let mut pass2_options = options.clone();
+                // Cold, `--force`, or stale-lockfile installs under focus still compute
+                // the exact complete workspace `lpm.lock` via a LockfileOnly pass before
+                // linking only the focused closure, so lockfile bytes stay focus-independent
+                // (including under `--offline` and `--force`).
+                let is_dedupe_bypass = options
+                    .dedupe_options
+                    .as_ref()
+                    .is_some_and(|d| d.bypass_lockfile_reuse);
+                if !workspace_frozen
+                    && (options.force
+                        || is_dedupe_bypass
+                        || !lockfile_already_covers_complete_workspace(&workspace, &options))
+                {
+                    let mut lockfile_only_options = options.clone();
+                    lockfile_only_options.respect_focus = false;
+                    lockfile_only_options.emit_summary = false;
+                    lockfile_only_options.skip_root_lifecycle = true;
+                    lockfile_only_options.dedupe_options = match options.dedupe_options.as_ref() {
+                        Some(existing) => Some(super::DedupeInstallOptions {
+                            bypass_lockfile_reuse: existing.bypass_lockfile_reuse,
+                            reuse_fresh_lockfile: false,
+                            pin_unchanged_locked_roots: existing.pin_unchanged_locked_roots,
+                            preferred_versions: existing.preferred_versions.clone(),
+                            output_mode: super::InstallOutputMode::LockfileOnly,
+                            captured_lockfile: existing.captured_lockfile.clone(),
+                            updated_lockfile: Arc::clone(&existing.updated_lockfile),
+                            linked_node_modules: Arc::new(AtomicBool::new(false)),
+                        }),
+                        None => Some(super::DedupeInstallOptions {
+                            bypass_lockfile_reuse: false,
+                            reuse_fresh_lockfile: false,
+                            pin_unchanged_locked_roots: false,
+                            preferred_versions: None,
+                            output_mode: super::InstallOutputMode::LockfileOnly,
+                            captured_lockfile: None,
+                            updated_lockfile: Arc::new(AtomicBool::new(false)),
+                            linked_node_modules: Arc::new(AtomicBool::new(false)),
+                        }),
+                    };
+                    let lockfile_completion = run_selected_workspace_install(
+                        client,
+                        cwd,
+                        TargetSelection::Filtered {
+                            filters: &[],
+                            filter_prod: &[],
+                            changed_files_ignore_pattern: &[],
+                            test_pattern: &[],
+                        },
+                        false,
+                        lockfile_only_options,
+                        total_started,
+                    )
+                    .await?;
+                    lockfile_completion
+                        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
+                    // Pass 1 just wrote the complete lockfile; replay it in Pass 2
+                    // without re-resolving from the registry while keeping `force`
+                    // intact so `--force` still re-downloads and re-links.
+                    if let Some(existing) = options.dedupe_options.as_ref() {
+                        pass2_options.dedupe_options = Some(super::DedupeInstallOptions {
+                            bypass_lockfile_reuse: false,
+                            reuse_fresh_lockfile: true,
+                            pin_unchanged_locked_roots: false,
+                            preferred_versions: None,
+                            output_mode: super::InstallOutputMode::Full,
+                            captured_lockfile: None,
+                            updated_lockfile: Arc::clone(&existing.updated_lockfile),
+                            linked_node_modules: Arc::clone(&existing.linked_node_modules),
+                        });
+                    } else if options.force && !options.offline {
+                        pass2_options.dedupe_options = Some(super::DedupeInstallOptions {
+                            bypass_lockfile_reuse: false,
+                            reuse_fresh_lockfile: true,
+                            pin_unchanged_locked_roots: false,
+                            preferred_versions: None,
+                            output_mode: super::InstallOutputMode::Full,
+                            captured_lockfile: None,
+                            updated_lockfile: Arc::new(AtomicBool::new(false)),
+                            linked_node_modules: Arc::new(AtomicBool::new(false)),
+                        });
+                    }
+                }
+
+                return run_selected_workspace_install(
                     client,
                     cwd,
-                    TargetSelection::Filtered {
-                        filters: &[],
-                        filter_prod: &[],
-                        changed_files_ignore_pattern: &[],
-                        test_pattern: &[],
-                    },
-                    false,
-                    lockfile_only_options,
+                    TargetSelection::FocusedActive,
+                    fail_if_no_match,
+                    pass2_options,
                     total_started,
                 )
-                .await?;
-                lockfile_completion
-                    .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
-                // Pass 1 just wrote the complete lockfile; replay it in Pass 2
-                // without re-resolving from the registry while keeping `force`
-                // intact so `--force` still re-downloads and re-links.
-                if let Some(existing) = options.dedupe_options.as_ref() {
-                    pass2_options.dedupe_options = Some(super::DedupeInstallOptions {
-                        bypass_lockfile_reuse: false,
-                        reuse_fresh_lockfile: true,
-                        pin_unchanged_locked_roots: false,
-                        preferred_versions: None,
-                        output_mode: super::InstallOutputMode::Full,
-                        captured_lockfile: None,
-                        updated_lockfile: Arc::clone(&existing.updated_lockfile),
-                        linked_node_modules: Arc::clone(&existing.linked_node_modules),
-                    });
-                } else if options.force && !options.offline {
-                    pass2_options.dedupe_options = Some(super::DedupeInstallOptions {
-                        bypass_lockfile_reuse: false,
-                        reuse_fresh_lockfile: true,
-                        pin_unchanged_locked_roots: false,
-                        preferred_versions: None,
-                        output_mode: super::InstallOutputMode::Full,
-                        captured_lockfile: None,
-                        updated_lockfile: Arc::new(AtomicBool::new(false)),
-                        linked_node_modules: Arc::new(AtomicBool::new(false)),
-                    });
-                }
+                .await;
             }
-
-            return run_selected_workspace_install(
-                client,
-                cwd,
-                TargetSelection::FocusedActive,
-                fail_if_no_match,
-                pass2_options,
-                total_started,
-            )
-            .await;
         }
-    }
 
-    run_selected_workspace_install(
-        client,
-        cwd,
-        TargetSelection::Filtered {
-            filters,
-            filter_prod,
-            changed_files_ignore_pattern,
-            test_pattern,
-        },
-        fail_if_no_match,
-        options,
-        total_started,
-    )
-    .await
+        run_selected_workspace_install(
+            client,
+            cwd,
+            TargetSelection::Filtered {
+                filters,
+                filter_prod,
+                changed_files_ignore_pattern,
+                test_pattern,
+            },
+            fail_if_no_match,
+            options,
+            total_started,
+        )
+        .await
+    })
 }
 
 /// Install exactly the workspace projects at `dirs` (members, or the root),

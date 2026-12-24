@@ -48,56 +48,58 @@ fn is_safe_replay_path(path: &str) -> bool {
 ///
 /// Accepts a shared `reqwest::Client` to avoid creating a new client per replay
 /// (connection pool reuse, TLS session caching, etc.).
-pub async fn replay_webhook(
-    client: &reqwest::Client,
-    webhook: &CapturedWebhook,
-    local_target: &lpm_common::LocalTarget,
-) -> Result<ReplayResult, LpmError> {
-    crate::validate_forward_target(local_target)?;
-    if !is_safe_replay_path(&webhook.path) {
-        return Err(LpmError::Tunnel(format!(
-            "unsafe replay path rejected: {:?}",
-            webhook.path
-        )));
-    }
+pub fn replay_webhook<'fut>(
+    client: &'fut reqwest::Client,
+    webhook: &'fut CapturedWebhook,
+    local_target: &'fut lpm_common::LocalTarget,
+) -> lpm_common::BoxFuture<'fut, Result<ReplayResult, LpmError>> {
+    Box::pin(async move {
+        crate::validate_forward_target(local_target)?;
+        if !is_safe_replay_path(&webhook.path) {
+            return Err(LpmError::Tunnel(format!(
+                "unsafe replay path rejected: {:?}",
+                webhook.path
+            )));
+        }
 
-    let method: reqwest::Method = webhook
-        .method
-        .parse()
-        .map_err(|e| LpmError::Tunnel(format!("invalid method '{}': {e}", webhook.method)))?;
+        let method: reqwest::Method = webhook
+            .method
+            .parse()
+            .map_err(|e| LpmError::Tunnel(format!("invalid method '{}': {e}", webhook.method)))?;
 
-    let start = std::time::Instant::now();
-    // A refused connection never reached the server, so the replay is safe to
-    // retry on the other loopback family.
-    let resp = match replay_request(client, webhook, local_target, &method)
-        .send()
-        .await
-    {
-        Err(error) if error.is_connect() => match local_target.loopback_sibling() {
-            Some(sibling) => {
-                replay_request(client, webhook, &sibling, &method)
-                    .send()
-                    .await
-            }
-            None => Err(error),
-        },
-        sent => sent,
-    }
-    .map_err(|e| LpmError::Tunnel(format!("replay failed: {}", lpm_http::display_error(&e))))?;
+        let start = std::time::Instant::now();
+        // A refused connection never reached the server, so the replay is safe to
+        // retry on the other loopback family.
+        let resp = match replay_request(client, webhook, local_target, &method)
+            .send()
+            .await
+        {
+            Err(error) if error.is_connect() => match local_target.loopback_sibling() {
+                Some(sibling) => {
+                    replay_request(client, webhook, &sibling, &method)
+                        .send()
+                        .await
+                }
+                None => Err(error),
+            },
+            sent => sent,
+        }
+        .map_err(|e| LpmError::Tunnel(format!("replay failed: {}", lpm_http::display_error(&e))))?;
 
-    let status = resp.status().as_u16();
-    let response_content_encoding = resp
-        .headers()
-        .get(reqwest::header::CONTENT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let body = read_capped_replay_body(resp).await?;
+        let status = resp.status().as_u16();
+        let response_content_encoding = resp
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = read_capped_replay_body(resp).await?;
 
-    Ok(ReplayResult {
-        status,
-        duration_ms: start.elapsed().as_millis() as u64,
-        response_body: body,
-        response_content_encoding,
+        Ok(ReplayResult {
+            status,
+            duration_ms: start.elapsed().as_millis() as u64,
+            response_body: body,
+            response_content_encoding,
+        })
     })
 }
 

@@ -68,39 +68,43 @@ pub enum PoolInstallReport {
 
 impl RegistryClient {
     /// Report a complete successful install atomically, without caller-supplied depths.
-    pub async fn report_managed_pool_install(
-        &self,
-        graph: &ManagedInstallGraph,
+    pub fn report_managed_pool_install<'fut>(
+        &'fut self,
+        graph: &'fut ManagedInstallGraph,
         _accounting: ManagedInstallAccounting,
-    ) -> Result<PoolInstallReport, LpmError> {
-        if graph.nodes.is_empty() {
-            return Ok(PoolInstallReport::Recorded);
-        }
-        if let Some(reason) = pool_accounting_limit_exceeded(graph) {
-            return Ok(PoolInstallReport::OverLimit { reason });
-        }
-        let url = format!("{}/api/registry/pool/install-report", self.base_url);
-        let body = serde_json::json!({ "graph": graph });
-        let result = self
-            .execute_with_recovery(AuthPosture::PackageRead, || self.post_json_raw(&url, &body))
-            .await;
-        match result {
-            Ok(_) => return Ok(PoolInstallReport::Recorded),
-            Err(LpmError::RegistryHttp(ref answer))
-                if answer.status == 400
-                    && answer.message == "Request body must contain only a roots array" => {}
-            Err(error) => return Err(error),
-        }
-        let roots = legacy_pool_roots(graph)?;
-        for chunk in roots.chunks(200) {
-            let body = serde_json::json!({ "roots": chunk });
-            self.execute_with_recovery(AuthPosture::PackageRead, || {
-                self.post_json_raw(&url, &body)
-            })
-            .await?;
-        }
-        tracing::warn!("Registry uses legacy Pool accounting; dependency credit may be incomplete");
-        Ok(PoolInstallReport::Recorded)
+    ) -> lpm_common::BoxFuture<'fut, Result<PoolInstallReport, LpmError>> {
+        Box::pin(async move {
+            if graph.nodes.is_empty() {
+                return Ok(PoolInstallReport::Recorded);
+            }
+            if let Some(reason) = pool_accounting_limit_exceeded(graph) {
+                return Ok(PoolInstallReport::OverLimit { reason });
+            }
+            let url = format!("{}/api/registry/pool/install-report", self.base_url);
+            let body = serde_json::json!({ "graph": graph });
+            let result = self
+                .execute_with_recovery(AuthPosture::PackageRead, || self.post_json_raw(&url, &body))
+                .await;
+            match result {
+                Ok(_) => return Ok(PoolInstallReport::Recorded),
+                Err(LpmError::RegistryHttp(ref answer))
+                    if answer.status == 400
+                        && answer.message == "Request body must contain only a roots array" => {}
+                Err(error) => return Err(error),
+            }
+            let roots = legacy_pool_roots(graph)?;
+            for chunk in roots.chunks(200) {
+                let body = serde_json::json!({ "roots": chunk });
+                self.execute_with_recovery(AuthPosture::PackageRead, || {
+                    self.post_json_raw(&url, &body)
+                })
+                .await?;
+            }
+            tracing::warn!(
+                "Registry uses legacy Pool accounting; dependency credit may be incomplete"
+            );
+            Ok(PoolInstallReport::Recorded)
+        })
     }
 }
 
@@ -204,102 +208,107 @@ impl From<LpmError> for InstallCheckError {
 impl RegistryClient {
     /// Check whether exact releases can be installed without a credential.
     /// A protected or older registry response keeps authenticated Swift setup enabled.
-    pub async fn can_install_anonymously(
-        &self,
-        packages: &[ManagedInstallRoot],
-    ) -> Result<bool, InstallCheckError> {
-        if packages.is_empty() {
-            return Ok(true);
-        }
-        let mut packages = packages.to_vec();
-        packages.sort_unstable();
-        packages.dedup();
-        let url = format!("{}/api/registry/install-check", self.base_url);
-        for chunk in packages.chunks(200) {
-            let request = self
-                .http
-                .for_url(&url)
-                .await?
-                .post(&url)
-                .json(&serde_json::json!({ "packages": chunk }));
-            let response = self.send_once_following_in_scope_redirects(request).await?;
-            if matches!(response.status().as_u16(), 401 | 403 | 404) {
-                return Ok(false);
+    pub fn can_install_anonymously<'fut>(
+        &'fut self,
+        packages: &'fut [ManagedInstallRoot],
+    ) -> lpm_common::BoxFuture<'fut, Result<bool, InstallCheckError>> {
+        Box::pin(async move {
+            if packages.is_empty() {
+                return Ok(true);
             }
-            if !response.status().is_success() {
-                let origin = self.registry_origin(response.url());
-                let refusal = super::transport::answer_refusal(
-                    &origin,
-                    response,
-                    &reqwest::header::HeaderMap::new(),
-                )
-                .await;
-                let (error, unreported_note) =
-                    refusal.with_note("anonymous install access could not be verified");
-                return Err(InstallCheckError {
-                    error,
-                    unreported_note,
-                });
-            }
-            let response: InstallAccessResponse =
-                parse_capped_api_json(response, "anonymous install access check").await?;
-            let expected: std::collections::BTreeSet<_> = chunk
-                .iter()
-                .map(|package| (&package.name, &package.version))
-                .collect();
-            let mut received = std::collections::BTreeSet::new();
-            let mut allowed = true;
-            for decision in &response.packages {
-                let identity = (&decision.name, &decision.version);
-                if !expected.contains(&identity) || !received.insert(identity) {
+            let mut packages = packages.to_vec();
+            packages.sort_unstable();
+            packages.dedup();
+            let url = format!("{}/api/registry/install-check", self.base_url);
+            for chunk in packages.chunks(200) {
+                let request = self
+                    .http
+                    .for_url(&url)
+                    .await?
+                    .post(&url)
+                    .json(&serde_json::json!({ "packages": chunk }));
+                let response = self.send_once_following_in_scope_redirects(request).await?;
+                if matches!(response.status().as_u16(), 401 | 403 | 404) {
+                    return Ok(false);
+                }
+                if !response.status().is_success() {
+                    let origin = self.registry_origin(response.url());
+                    let refusal = super::transport::answer_refusal(
+                        &origin,
+                        response,
+                        &reqwest::header::HeaderMap::new(),
+                    )
+                    .await;
+                    let (error, unreported_note) =
+                        refusal.with_note("anonymous install access could not be verified");
+                    return Err(InstallCheckError {
+                        error,
+                        unreported_note,
+                    });
+                }
+                let response: InstallAccessResponse =
+                    parse_capped_api_json(response, "anonymous install access check").await?;
+                let expected: std::collections::BTreeSet<_> = chunk
+                    .iter()
+                    .map(|package| (&package.name, &package.version))
+                    .collect();
+                let mut received = std::collections::BTreeSet::new();
+                let mut allowed = true;
+                for decision in &response.packages {
+                    let identity = (&decision.name, &decision.version);
+                    if !expected.contains(&identity) || !received.insert(identity) {
+                        return Err(LpmError::Registry(
+                            "Invalid anonymous install access decision".into(),
+                        )
+                        .into());
+                    }
+                    allowed &= decision.allowed;
+                }
+                if received.len() != expected.len() {
                     return Err(LpmError::Registry(
-                        "Invalid anonymous install access decision".into(),
+                        "Incomplete anonymous install access response".into(),
                     )
                     .into());
                 }
-                allowed &= decision.allowed;
+                if !allowed {
+                    return Ok(false);
+                }
             }
-            if received.len() != expected.len() {
-                return Err(LpmError::Registry(
-                    "Incomplete anonymous install access response".into(),
-                )
-                .into());
-            }
-            if !allowed {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            Ok(true)
+        })
     }
 
     /// Check current installation rights for every exact registry dependency.
     /// Local artifacts and metadata never stand in for this online check.
-    pub async fn check_install_access(
-        &self,
-        packages: &[ManagedInstallRoot],
-    ) -> Result<Vec<String>, LpmError> {
-        if packages.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut packages = packages.to_vec();
-        packages.sort_unstable();
-        packages.dedup();
-        let url = format!("{}/api/registry/install-check", self.base_url);
-        let mut warnings = Vec::new();
-        for chunk in packages.chunks(200) {
-            let body = serde_json::json!({ "packages": chunk });
-            let chunk_warnings = self
-                .execute_with_package_access_recovery(|| async {
-                    let (response, credentials) =
-                        self.post_json_raw_with_credentials(&url, &body).await?;
-                    let response: InstallAccessResponse =
-                        parse_capped_api_json(response, "registry install access check").await?;
-                    validate_install_access(chunk, response, &credentials.secrets())
-                })
-                .await?;
-            warnings.extend(chunk_warnings);
-        }
-        Ok(warnings)
+    pub fn check_install_access<'fut>(
+        &'fut self,
+        packages: &'fut [ManagedInstallRoot],
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<String>, LpmError>> {
+        Box::pin(async move {
+            if packages.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut packages = packages.to_vec();
+            packages.sort_unstable();
+            packages.dedup();
+            let url = format!("{}/api/registry/install-check", self.base_url);
+            let mut warnings = Vec::new();
+            for chunk in packages.chunks(200) {
+                let body = serde_json::json!({ "packages": chunk });
+                let chunk_warnings = self
+                    .execute_with_package_access_recovery(|| async {
+                        let (response, credentials) =
+                            self.post_json_raw_with_credentials(&url, &body).await?;
+                        let response: InstallAccessResponse =
+                            parse_capped_api_json(response, "registry install access check")
+                                .await?;
+                        validate_install_access(chunk, response, &credentials.secrets())
+                    })
+                    .await?;
+                warnings.extend(chunk_warnings);
+            }
+            Ok(warnings)
+        })
     }
 }
 

@@ -1193,33 +1193,35 @@ fn spawn_background(work: impl Future<Output = ()> + Send + 'static) {
 /// Waits for the remote cache uploads and local cache fills the command
 /// started, so it doesn't exit while they run. Says so when that takes a
 /// moment, unless the command prints JSON.
-pub async fn finish_background_work(json: bool) {
-    const QUIET_WAIT: Duration = Duration::from_millis(500);
-    let mut announced = json;
-    loop {
-        let pending = std::mem::take(
-            &mut *BACKGROUND_WORK
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        if pending.is_empty() {
-            return;
-        }
-        let wait = async {
-            for handle in pending {
-                let _ = handle.await;
+pub fn finish_background_work(json: bool) -> lpm_common::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        const QUIET_WAIT: Duration = Duration::from_millis(500);
+        let mut announced = json;
+        loop {
+            let pending = std::mem::take(
+                &mut *BACKGROUND_WORK
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            if pending.is_empty() {
+                return;
             }
-        };
-        tokio::pin!(wait);
-        if !announced && tokio::time::timeout(QUIET_WAIT, &mut wait).await.is_ok() {
-            continue;
+            let wait = async {
+                for handle in pending {
+                    let _ = handle.await;
+                }
+            };
+            tokio::pin!(wait);
+            if !announced && tokio::time::timeout(QUIET_WAIT, &mut wait).await.is_ok() {
+                continue;
+            }
+            if !announced {
+                install_ui::phase("finishing remote cache uploads");
+                announced = true;
+            }
+            wait.await;
         }
-        if !announced {
-            install_ui::phase("finishing remote cache uploads");
-            announced = true;
-        }
-        wait.await;
-    }
+    })
 }
 
 fn fill_local_cache_in_background(key: String, artifact: tempfile::NamedTempFile) {

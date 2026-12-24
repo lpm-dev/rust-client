@@ -156,88 +156,90 @@ impl AdvisorSession {
     ///   triageAdvisor` if present.
     /// - The global config (`~/.lpm/config.toml`) `triage-advisor`
     ///   key.
-    pub async fn preflight(
-        cli_override: Option<&str>,
-        package_json_triage_advisor: Option<&str>,
-        global_config_triage_advisor: Option<&str>,
+    pub fn preflight<'fut>(
+        cli_override: Option<&'fut str>,
+        package_json_triage_advisor: Option<&'fut str>,
+        global_config_triage_advisor: Option<&'fut str>,
         json_output: bool,
-    ) -> Self {
-        let resolved = cli_override
-            .or(package_json_triage_advisor)
-            .or(global_config_triage_advisor);
-        let slug = match resolved {
-            None | Some("") | Some("none") => return Self::none(None),
-            Some(s) => s,
-        };
-        let Some(provider) = Provider::from_slug(slug) else {
-            // Unknown slug: degrade to none with a one-line warning.
-            // Don't fail the install — invalid config is an
-            // operator issue, not a runtime hard stop.
-            warn_once(
-                json_output,
-                &format!(
-                    "triage-advisor = \"{slug}\" is not a known provider; \
+    ) -> lpm_common::BoxFuture<'fut, Self> {
+        Box::pin(async move {
+            let resolved = cli_override
+                .or(package_json_triage_advisor)
+                .or(global_config_triage_advisor);
+            let slug = match resolved {
+                None | Some("") | Some("none") => return Self::none(None),
+                Some(s) => s,
+            };
+            let Some(provider) = Provider::from_slug(slug) else {
+                // Unknown slug: degrade to none with a one-line warning.
+                // Don't fail the install — invalid config is an
+                // operator issue, not a runtime hard stop.
+                warn_once(
+                    json_output,
+                    &format!(
+                        "triage-advisor = \"{slug}\" is not a known provider; \
                      install continues without advisor (portable L1-3)."
-                ),
-            );
-            return Self::none(Some(slug.to_string()));
-        };
-        let adapter: Box<dyn Advisor> = match provider {
-            Provider::ClaudeCli => Box::new(ClaudeCliAdapter),
-            Provider::Codex => Box::new(CodexAdapter),
-            Provider::Ollama => Box::new(OllamaAdapter::default()),
-        };
-        if !adapter.detect().await {
-            warn_once(
-                json_output,
-                &format!(
-                    "triage-advisor = \"{slug}\" not available on this machine; \
+                    ),
+                );
+                return Self::none(Some(slug.to_string()));
+            };
+            let adapter: Box<dyn Advisor> = match provider {
+                Provider::ClaudeCli => Box::new(ClaudeCliAdapter),
+                Provider::Codex => Box::new(CodexAdapter),
+                Provider::Ollama => Box::new(OllamaAdapter::default()),
+            };
+            if !adapter.detect().await {
+                warn_once(
+                    json_output,
+                    &format!(
+                        "triage-advisor = \"{slug}\" not available on this machine; \
                      install continues without advisor (portable L1-3)."
-                ),
-            );
-            return Self::degraded(slug.to_string());
-        }
-        match adapter.test_invoke().await {
-            Ok(_) => {
-                // — open the L4 cache once at preflight.
-                // Probe provider_version + prompt_template_hash here
-                // so the per-package classify path doesn't repeat
-                // them. Cache-open failure is non-fatal: the install
-                // continues without a cache.
-                let cache = open_cache_or_warn(json_output);
-                let model_version = provider_version(provider).await.unwrap_or_default();
-                let template_hash = prompt_template_hash();
-                Self {
-                    adapter: Some(adapter),
-                    configured_slug: Some(slug.to_string()),
-                    approvals: HashSet::new(),
-                    warned_about_unavailable: false,
-                    cache,
-                    prompt_template_hash: template_hash,
-                    model_version,
+                    ),
+                );
+                return Self::degraded(slug.to_string());
+            }
+            match adapter.test_invoke().await {
+                Ok(_) => {
+                    // — open the L4 cache once at preflight.
+                    // Probe provider_version + prompt_template_hash here
+                    // so the per-package classify path doesn't repeat
+                    // them. Cache-open failure is non-fatal: the install
+                    // continues without a cache.
+                    let cache = open_cache_or_warn(json_output);
+                    let model_version = provider_version(provider).await.unwrap_or_default();
+                    let template_hash = prompt_template_hash();
+                    Self {
+                        adapter: Some(adapter),
+                        configured_slug: Some(slug.to_string()),
+                        approvals: HashSet::new(),
+                        warned_about_unavailable: false,
+                        cache,
+                        prompt_template_hash: template_hash,
+                        model_version,
+                    }
+                }
+                Err(AdvisorFailure::EnvironmentNotReady(msg)) => {
+                    warn_once(
+                        json_output,
+                        &format!(
+                            "triage-advisor = \"{slug}\" is configured but not ready ({msg}); \
+                         install continues without advisor (portable L1-3)."
+                        ),
+                    );
+                    Self::degraded(slug.to_string())
+                }
+                Err(AdvisorFailure::IntegrationFailure(msg)) => {
+                    warn_once(
+                        json_output,
+                        &format!(
+                            "triage-advisor = \"{slug}\" returned an unparseable verdict on the \
+                         pre-flight probe ({msg}); install continues without advisor."
+                        ),
+                    );
+                    Self::degraded(slug.to_string())
                 }
             }
-            Err(AdvisorFailure::EnvironmentNotReady(msg)) => {
-                warn_once(
-                    json_output,
-                    &format!(
-                        "triage-advisor = \"{slug}\" is configured but not ready ({msg}); \
-                         install continues without advisor (portable L1-3)."
-                    ),
-                );
-                Self::degraded(slug.to_string())
-            }
-            Err(AdvisorFailure::IntegrationFailure(msg)) => {
-                warn_once(
-                    json_output,
-                    &format!(
-                        "triage-advisor = \"{slug}\" returned an unparseable verdict on the \
-                         pre-flight probe ({msg}); install continues without advisor."
-                    ),
-                );
-                Self::degraded(slug.to_string())
-            }
-        }
+        })
     }
 
     /// Resolve the configured advisor slug without probing any provider.
@@ -282,35 +284,37 @@ impl AdvisorSession {
     /// calls when every candidate hits `L4Cache`. For uncached misses, probes
     /// availability via `detect()` and classifies directly without spending an
     /// extra LLM round-trip on `test_invoke()`.
-    pub async fn classify_for_provider(
+    pub fn classify_for_provider<'fut>(
         slug: String,
         provider: Provider,
         json_output: bool,
-        candidates: &[AmberPackageRequest],
-    ) -> Self {
-        if candidates.is_empty() {
-            return Self::none(Some(slug));
-        }
+        candidates: &'fut [AmberPackageRequest],
+    ) -> lpm_common::BoxFuture<'fut, Self> {
+        Box::pin(async move {
+            if candidates.is_empty() {
+                return Self::none(Some(slug));
+            }
 
-        let adapter: Box<dyn Advisor> = match provider {
-            Provider::ClaudeCli => Box::new(ClaudeCliAdapter),
-            Provider::Codex => Box::new(CodexAdapter),
-            Provider::Ollama => Box::new(OllamaAdapter::default()),
-        };
-        let cache = open_cache_or_warn(json_output);
-        let model_version = provider_version(provider).await.unwrap_or_default();
-        let template_hash = prompt_template_hash();
+            let adapter: Box<dyn Advisor> = match provider {
+                Provider::ClaudeCli => Box::new(ClaudeCliAdapter),
+                Provider::Codex => Box::new(CodexAdapter),
+                Provider::Ollama => Box::new(OllamaAdapter::default()),
+            };
+            let cache = open_cache_or_warn(json_output);
+            let model_version = provider_version(provider).await.unwrap_or_default();
+            let template_hash = prompt_template_hash();
 
-        Self::classify_lazy_with_parts(
-            slug,
-            adapter,
-            cache,
-            template_hash,
-            model_version,
-            json_output,
-            candidates,
-        )
-        .await
+            Self::classify_lazy_with_parts(
+                slug,
+                adapter,
+                cache,
+                template_hash,
+                model_version,
+                json_output,
+                candidates,
+            )
+            .await
+        })
     }
 
     async fn classify_lazy_with_parts(
@@ -660,9 +664,14 @@ impl AdvisorSession {
     /// `candidates` should be deduplicated by `(name, version)` —
     /// duplicate invocations waste tokens / wall-clock without
     /// changing the outcome.
-    pub async fn classify_amber(&mut self, candidates: &[AmberPackageRequest]) {
-        self.classify_candidates_inner(candidates, true, false)
-            .await;
+    pub fn classify_amber<'fut>(
+        &'fut mut self,
+        candidates: &'fut [AmberPackageRequest],
+    ) -> lpm_common::BoxFuture<'fut, ()> {
+        Box::pin(async move {
+            self.classify_candidates_inner(candidates, true, false)
+                .await;
+        })
     }
 
     /// Borrow the immutable approval set. The trust-evaluation path

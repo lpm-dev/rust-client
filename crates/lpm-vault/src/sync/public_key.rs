@@ -114,62 +114,67 @@ pub struct UploadPublicKeyResponse {
 ///
 /// Callers that pass `None` should expect the server to refuse any
 /// mutating write with HTTP 403.
-pub async fn upload_public_key(
-    registry_url: &str,
-    auth_token: &str,
-    expected_principal_id: &str,
-    public_key_b64: &str,
-    step_up_proof: Option<&str>,
-) -> Result<UploadPublicKeyResponse, SyncError> {
-    let client = sync_http_client()?;
-    let response = upload_public_key_with_client(
-        client,
-        registry_url,
-        auth_token,
-        expected_principal_id,
-        public_key_b64,
-        step_up_proof,
-    )
-    .await?;
-    let authoritative =
-        get_my_public_key_state_with_client(client, registry_url, auth_token).await?;
-    if authoritative.principal_id != expected_principal_id
-        || authoritative.public_key_b64() != Some(public_key_b64)
-    {
-        return Err("server did not confirm the uploaded sharing key".into());
-    }
-    Ok(response)
+pub fn upload_public_key<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    expected_principal_id: &'fut str,
+    public_key_b64: &'fut str,
+    step_up_proof: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<UploadPublicKeyResponse, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        let response = upload_public_key_with_client(
+            client,
+            registry_url,
+            auth_token,
+            expected_principal_id,
+            public_key_b64,
+            step_up_proof,
+        )
+        .await?;
+        let authoritative =
+            get_my_public_key_state_with_client(client, registry_url, auth_token).await?;
+        if authoritative.principal_id != expected_principal_id
+            || authoritative.public_key_b64() != Some(public_key_b64)
+        {
+            return Err("server did not confirm the uploaded sharing key".into());
+        }
+        Ok(response)
+    })
 }
 
-pub async fn upload_public_key_for_org(
-    registry_url: &str,
-    auth_token: &str,
-    org_slug: &str,
-    expected_principal_id: &str,
-    public_key_b64: &str,
-    step_up_proof: &str,
-) -> Result<OrgMemberKeyAccess, SyncError> {
-    let client = sync_http_client()?;
-    upload_public_key_with_client(
-        client,
-        registry_url,
-        auth_token,
-        expected_principal_id,
-        public_key_b64,
-        Some(step_up_proof),
-    )
-    .await?;
-    let access =
-        get_org_member_key_access_with_client(client, registry_url, auth_token, org_slug).await?;
-    if access.caller_user_id != expected_principal_id {
-        return Err("organization member inventory changed the authenticated caller".into());
-    }
-    if authenticated_caller_public_key(&access)? != Some(public_key_b64) {
-        return Err(
-            "organization member inventory did not confirm the uploaded sharing key".into(),
-        );
-    }
-    Ok(access)
+pub fn upload_public_key_for_org<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    org_slug: &'fut str,
+    expected_principal_id: &'fut str,
+    public_key_b64: &'fut str,
+    step_up_proof: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<OrgMemberKeyAccess, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        upload_public_key_with_client(
+            client,
+            registry_url,
+            auth_token,
+            expected_principal_id,
+            public_key_b64,
+            Some(step_up_proof),
+        )
+        .await?;
+        let access =
+            get_org_member_key_access_with_client(client, registry_url, auth_token, org_slug)
+                .await?;
+        if access.caller_user_id != expected_principal_id {
+            return Err("organization member inventory changed the authenticated caller".into());
+        }
+        if authenticated_caller_public_key(&access)? != Some(public_key_b64) {
+            return Err(
+                "organization member inventory did not confirm the uploaded sharing key".into(),
+            );
+        }
+        Ok(access)
+    })
 }
 
 async fn upload_public_key_with_client(
@@ -246,17 +251,19 @@ async fn upload_public_key_with_client(
 /// outcome returns the canonical public key, while a signed `absent` outcome
 /// returns `None`. Malformed, unsigned, mismatched, or non-success responses
 /// return an error.
-pub async fn get_my_public_key(
-    registry_url: &str,
-    auth_token: &str,
-) -> Result<Option<String>, SyncError> {
-    let client = sync_http_client()?;
-    Ok(
-        get_my_public_key_state_with_client(client, registry_url, auth_token)
-            .await?
-            .public_key_b64()
-            .map(str::to_owned),
-    )
+pub fn get_my_public_key<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<Option<String>, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        Ok(
+            get_my_public_key_state_with_client(client, registry_url, auth_token)
+                .await?
+                .public_key_b64()
+                .map(str::to_owned),
+        )
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,53 +340,58 @@ pub(super) fn is_sharing_key_step_up_scope(scope: &str) -> bool {
     )
 }
 
-pub async fn get_my_public_key_state(
-    registry_url: &str,
-    auth_token: &str,
-) -> Result<MyPublicKeyState, SyncError> {
-    let client = sync_http_client()?;
-    get_my_public_key_state_with_client(client, registry_url, auth_token).await
+pub fn get_my_public_key_state<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<MyPublicKeyState, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        get_my_public_key_state_with_client(client, registry_url, auth_token).await
+    })
 }
 
 /// [`get_my_public_key_state`] over `client`, for a caller that builds its
 /// own client, such as one with `.npmrc` TLS settings.
-pub async fn get_my_public_key_state_with_client(
-    client: &reqwest::Client,
-    registry_url: &str,
-    auth_token: &str,
-) -> Result<MyPublicKeyState, SyncError> {
-    let url = format!("{registry_url}/api/users/me/public-key");
-    let request_nonce = generate_request_nonce()?;
+pub fn get_my_public_key_state_with_client<'fut>(
+    client: &'fut reqwest::Client,
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<MyPublicKeyState, SyncError>> {
+    Box::pin(async move {
+        let url = format!("{registry_url}/api/users/me/public-key");
+        let request_nonce = generate_request_nonce()?;
 
-    let response = client
-        .get(&url)
-        .bearer_auth(auth_token)
-        .header(REQUEST_NONCE_HEADER, &request_nonce)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(super::http::network_error)?;
+        let response = client
+            .get(&url)
+            .bearer_auth(auth_token)
+            .header(REQUEST_NONCE_HEADER, &request_nonce)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(super::http::network_error)?;
 
-    let (status, body) = read_verified_response(response).await?;
-    if status == reqwest::StatusCode::UNAUTHORIZED && body.is_empty() {
-        return Err(SyncError::http(
-            status,
-            "get public key: authentication failed".into(),
-        ));
-    }
-    let envelope = parse_sharing_key_response(&body, status.as_u16(), &request_nonce, false, None)?;
-    if !status.is_success() {
-        return Err(SyncError::http(
-            status,
-            format!(
-                "get public key: {status}: {}",
-                envelope.message.unwrap_or_else(|| "request failed".into())
-            ),
-        ));
-    }
-    Ok(MyPublicKeyState {
-        principal_id: envelope.principal_id,
-        key: envelope.sharing_key,
+        let (status, body) = read_verified_response(response).await?;
+        if status == reqwest::StatusCode::UNAUTHORIZED && body.is_empty() {
+            return Err(SyncError::http(
+                status,
+                "get public key: authentication failed".into(),
+            ));
+        }
+        let envelope =
+            parse_sharing_key_response(&body, status.as_u16(), &request_nonce, false, None)?;
+        if !status.is_success() {
+            return Err(SyncError::http(
+                status,
+                format!(
+                    "get public key: {status}: {}",
+                    envelope.message.unwrap_or_else(|| "request failed".into())
+                ),
+            ));
+        }
+        Ok(MyPublicKeyState {
+            principal_id: envelope.principal_id,
+            key: envelope.sharing_key,
+        })
     })
 }
 
@@ -530,24 +542,26 @@ pub enum PublicKeyRegistrationState {
 /// All server errors propagate as `Err(...)` — a 401, 403, or 5xx will
 /// NOT be misclassified as "no key on server" the way the old
 /// `get_my_public_key` `Ok(None)` collapse did.
-pub async fn classify_public_key_state(
-    registry_url: &str,
-    auth_token: &str,
-) -> Result<PublicKeyRegistrationState, SyncError> {
-    let server = get_my_public_key_state(registry_url, auth_token).await?;
-    let scope = SharingKeyScope::new(registry_url, &server.principal_id)?;
-    let local = resolve_local_public_key_state(&scope)?;
+pub fn classify_public_key_state<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<PublicKeyRegistrationState, SyncError>> {
+    Box::pin(async move {
+        let server = get_my_public_key_state(registry_url, auth_token).await?;
+        let scope = SharingKeyScope::new(registry_url, &server.principal_id)?;
+        let local = resolve_local_public_key_state(&scope)?;
 
-    match server.public_key_b64() {
-        None => Ok(PublicKeyRegistrationState::NeedsInitialSet(local)),
-        Some(server) if server == local.public_key_b64 => {
-            Ok(PublicKeyRegistrationState::Matches(local))
+        match server.public_key_b64() {
+            None => Ok(PublicKeyRegistrationState::NeedsInitialSet(local)),
+            Some(server) if server == local.public_key_b64 => {
+                Ok(PublicKeyRegistrationState::Matches(local))
+            }
+            Some(server) => Ok(PublicKeyRegistrationState::RotationRequired {
+                server_public_key_b64: server.to_owned(),
+                local,
+            }),
         }
-        Some(server) => Ok(PublicKeyRegistrationState::RotationRequired {
-            server_public_key_b64: server.to_owned(),
-            local,
-        }),
-    }
+    })
 }
 
 /// Load or create the sharing keypair for one Registry and authenticated principal.
@@ -929,26 +943,30 @@ fn authenticated_caller_public_key(access: &OrgMemberKeyAccess) -> Result<Option
 }
 
 /// Fetch all org members' public keys.
-pub async fn get_org_member_keys(
-    registry_url: &str,
-    auth_token: &str,
-    org_slug: &str,
-) -> Result<Vec<MemberPublicKey>, SyncError> {
-    Ok(
-        get_org_member_key_access(registry_url, auth_token, org_slug)
-            .await?
-            .members,
-    )
+pub fn get_org_member_keys<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    org_slug: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<Vec<MemberPublicKey>, SyncError>> {
+    Box::pin(async move {
+        Ok(
+            get_org_member_key_access(registry_url, auth_token, org_slug)
+                .await?
+                .members,
+        )
+    })
 }
 
 /// Fetch member keys and the caller's wrapped-key write capability.
-pub async fn get_org_member_key_access(
-    registry_url: &str,
-    auth_token: &str,
-    org_slug: &str,
-) -> Result<OrgMemberKeyAccess, SyncError> {
-    let client = sync_http_client()?;
-    get_org_member_key_access_with_client(client, registry_url, auth_token, org_slug).await
+pub fn get_org_member_key_access<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    org_slug: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<OrgMemberKeyAccess, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        get_org_member_key_access_with_client(client, registry_url, auth_token, org_slug).await
+    })
 }
 
 pub(super) async fn get_org_member_key_access_with_client(

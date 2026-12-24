@@ -162,11 +162,11 @@ pub trait RebuildQueryMatcher: Send + Sync {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run(
-    project_dir: &Path,
-    specific_packages: &[String],
+pub fn run<'fut>(
+    project_dir: &'fut Path,
+    specific_packages: &'fut [String],
     all: bool,
-    query_filter: Option<&dyn RebuildQueryMatcher>,
+    query_filter: Option<&'fut dyn RebuildQueryMatcher>,
     dry_run: bool,
     force: bool,
     timeout_secs: Option<u64>,
@@ -201,42 +201,44 @@ pub async fn run(
     // approved this run can execute their scripts without a
     // persistent `trustedDependencies` entry.
     advisor_approvals: Option<
-        &std::collections::HashSet<crate::triage_advisor_session::AdvisorApprovalKey>,
+        &'fut std::collections::HashSet<crate::triage_advisor_session::AdvisorApprovalKey>,
     >,
-) -> Result<(), LpmError> {
-    crate::commands::install::workspace_lockfile::scope_member_project_mutation(
-        project_dir,
-        async move {
-            run_with_report_and_query(
-                project_dir,
-                specific_packages,
-                all,
-                query_filter,
-                dry_run,
-                force,
-                timeout_secs,
-                json_output,
-                deny_all,
-                no_sandbox,
-                strict_sandbox,
-                sandbox_log,
-                effective_policy,
-                advisor_approvals,
-                true,
-                None,
-                ProvenanceCheck::Lockfile,
-            )
-            .await
-        },
-    )
-    .await
-    .map(|_| ())
+) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+    Box::pin(async move {
+        crate::commands::install::workspace_lockfile::scope_member_project_mutation(
+            project_dir,
+            async move {
+                run_with_report_and_query(
+                    project_dir,
+                    specific_packages,
+                    all,
+                    query_filter,
+                    dry_run,
+                    force,
+                    timeout_secs,
+                    json_output,
+                    deny_all,
+                    no_sandbox,
+                    strict_sandbox,
+                    sandbox_log,
+                    effective_policy,
+                    advisor_approvals,
+                    true,
+                    None,
+                    ProvenanceCheck::Lockfile,
+                )
+                .await
+            },
+        )
+        .await
+        .map(|_| ())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_with_report(
-    project_dir: &Path,
-    specific_packages: &[String],
+pub fn run_with_report<'fut>(
+    project_dir: &'fut Path,
+    specific_packages: &'fut [String],
     all: bool,
     dry_run: bool,
     force: bool,
@@ -248,32 +250,34 @@ pub async fn run_with_report(
     sandbox_log: bool,
     effective_policy: ScriptPolicy,
     advisor_approvals: Option<
-        &std::collections::HashSet<crate::triage_advisor_session::AdvisorApprovalKey>,
+        &'fut std::collections::HashSet<crate::triage_advisor_session::AdvisorApprovalKey>,
     >,
     emit_summary: bool,
-    policy_project_dir: Option<&Path>,
+    policy_project_dir: Option<&'fut Path>,
     provenance_check: ProvenanceCheck,
-) -> Result<RebuildRunReport, LpmError> {
-    run_with_report_and_query(
-        project_dir,
-        specific_packages,
-        all,
-        None,
-        dry_run,
-        force,
-        timeout_secs,
-        json_output,
-        deny_all,
-        no_sandbox,
-        strict_sandbox,
-        sandbox_log,
-        effective_policy,
-        advisor_approvals,
-        emit_summary,
-        policy_project_dir,
-        provenance_check,
-    )
-    .await
+) -> lpm_common::BoxFuture<'fut, Result<RebuildRunReport, LpmError>> {
+    Box::pin(async move {
+        run_with_report_and_query(
+            project_dir,
+            specific_packages,
+            all,
+            None,
+            dry_run,
+            force,
+            timeout_secs,
+            json_output,
+            deny_all,
+            no_sandbox,
+            strict_sandbox,
+            sandbox_log,
+            effective_policy,
+            advisor_approvals,
+            emit_summary,
+            policy_project_dir,
+            provenance_check,
+        )
+        .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

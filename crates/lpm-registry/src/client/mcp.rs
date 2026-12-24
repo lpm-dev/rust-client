@@ -60,61 +60,63 @@ impl RegistryClient {
     /// [`LpmError::AuthRequired`], [`LpmError::SessionExpired`], or
     /// [`LpmError::EnvTokenRejected`]. Every other answer, including an
     /// anonymous request's 401, is returned for the caller to read.
-    pub async fn post_hosted_mcp(
-        &self,
-        request: HostedMcpRequest<'_>,
-    ) -> Result<HostedMcpAnswer, LpmError> {
-        let url = self.hosted_mcp_url();
-        let name = request.name.map(mcp_header_value);
-        self.execute_with_recovery(request.posture, || async {
-            let bearer = self.current_bearer(request.posture)?;
-            let mut builder = self
-                .http
-                .for_url(&url)
-                .await?
-                .post(&url)
-                .timeout(HOSTED_MCP_TIMEOUT)
-                .header(CONTENT_TYPE, "application/json")
-                .header(ACCEPT, "application/json, text/event-stream")
-                .header("MCP-Protocol-Version", request.protocol_version)
-                .header("Mcp-Method", request.method)
-                .body(request.body.to_vec());
-            if let Some(name) = &name {
-                builder = builder.header("Mcp-Name", name.as_ref());
-            }
-            if let Some(bearer) = &bearer {
-                builder = builder.bearer_auth(bearer);
-            }
-            let response = self.send_once_preserving_status(builder).await?;
-            let status = response.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED && bearer.is_some() {
-                return Err(LpmError::AuthRequired);
-            }
-            let header = |name| {
-                response
-                    .headers()
-                    .get(name)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned)
-            };
-            let content_type = header(CONTENT_TYPE);
-            let retry_after_secs = header(reqwest::header::RETRY_AFTER).and_then(|value| {
-                super::error_body::retry_after_secs(&value, std::time::SystemTime::now())
-            });
-            let body = read_capped_body(
-                response,
-                request.max_response_bytes,
-                "the hosted MCP server's answer",
-            )
-            .await?;
-            Ok(HostedMcpAnswer {
-                status: status.as_u16(),
-                content_type,
-                retry_after_secs,
-                body,
+    pub fn post_hosted_mcp<'fut>(
+        &'fut self,
+        request: HostedMcpRequest<'fut>,
+    ) -> lpm_common::BoxFuture<'fut, Result<HostedMcpAnswer, LpmError>> {
+        Box::pin(async move {
+            let url = self.hosted_mcp_url();
+            let name = request.name.map(mcp_header_value);
+            self.execute_with_recovery(request.posture, || async {
+                let bearer = self.current_bearer(request.posture)?;
+                let mut builder = self
+                    .http
+                    .for_url(&url)
+                    .await?
+                    .post(&url)
+                    .timeout(HOSTED_MCP_TIMEOUT)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ACCEPT, "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", request.protocol_version)
+                    .header("Mcp-Method", request.method)
+                    .body(request.body.to_vec());
+                if let Some(name) = &name {
+                    builder = builder.header("Mcp-Name", name.as_ref());
+                }
+                if let Some(bearer) = &bearer {
+                    builder = builder.bearer_auth(bearer);
+                }
+                let response = self.send_once_preserving_status(builder).await?;
+                let status = response.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED && bearer.is_some() {
+                    return Err(LpmError::AuthRequired);
+                }
+                let header = |name| {
+                    response
+                        .headers()
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned)
+                };
+                let content_type = header(CONTENT_TYPE);
+                let retry_after_secs = header(reqwest::header::RETRY_AFTER).and_then(|value| {
+                    super::error_body::retry_after_secs(&value, std::time::SystemTime::now())
+                });
+                let body = read_capped_body(
+                    response,
+                    request.max_response_bytes,
+                    "the hosted MCP server's answer",
+                )
+                .await?;
+                Ok(HostedMcpAnswer {
+                    status: status.as_u16(),
+                    content_type,
+                    retry_after_secs,
+                    body,
+                })
             })
+            .await
         })
-        .await
     }
 }
 

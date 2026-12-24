@@ -285,69 +285,73 @@ fn configure_read_context_for_origins(
     })
 }
 
-pub async fn fetch_routed_package_metadata(
-    context: &RoutedReadContext,
-    package: &str,
-) -> Result<(RoutedPackageRef, PackageMetadata), LpmError> {
-    if package.starts_with("@lpm.dev/") {
-        let lpm_package = PackageName::parse(package)?;
-        let metadata = context.client.get_package_metadata(&lpm_package).await?;
-        return Ok((RoutedPackageRef::Lpm(lpm_package), metadata));
-    }
+pub fn fetch_routed_package_metadata<'fut>(
+    context: &'fut RoutedReadContext,
+    package: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(RoutedPackageRef, PackageMetadata), LpmError>> {
+    Box::pin(async move {
+        if package.starts_with("@lpm.dev/") {
+            let lpm_package = PackageName::parse(package)?;
+            let metadata = context.client.get_package_metadata(&lpm_package).await?;
+            return Ok((RoutedPackageRef::Lpm(lpm_package), metadata));
+        }
 
-    let route = context.route_table.route_for_package(package);
-    let metadata = context
-        .client
-        .get_npm_metadata_routed(package, route)
-        .await?;
-    Ok((RoutedPackageRef::Registry(package.to_string()), metadata))
-}
-
-pub async fn revalidate_routed_package_metadata(
-    context: &RoutedReadContext,
-    package: &str,
-) -> Result<(RoutedPackageRef, TimedPackageMetadata), LpmError> {
-    if package.starts_with("@lpm.dev/") {
-        let lpm_package = PackageName::parse(package)?;
-        validate_metadata_registry_base(context.client.base_url())?;
+        let route = context.route_table.route_for_package(package);
         let metadata = context
             .client
-            .revalidate_package_metadata_with_timings(&lpm_package)
+            .get_npm_metadata_routed(package, route)
             .await?;
-        return Ok((RoutedPackageRef::Lpm(lpm_package), metadata));
-    }
+        Ok((RoutedPackageRef::Registry(package.to_string()), metadata))
+    })
+}
 
-    let route = context.route_table.route_for_package(package);
-    let result = match route {
-        UpstreamRoute::NpmDirect | UpstreamRoute::LpmWorker => {
-            validate_metadata_registry_base(context.client.npm_registry_url())?;
-            context
+pub fn revalidate_routed_package_metadata<'fut>(
+    context: &'fut RoutedReadContext,
+    package: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(RoutedPackageRef, TimedPackageMetadata), LpmError>> {
+    Box::pin(async move {
+        if package.starts_with("@lpm.dev/") {
+            let lpm_package = PackageName::parse(package)?;
+            validate_metadata_registry_base(context.client.base_url())?;
+            let metadata = context
                 .client
-                .revalidate_npm_metadata_direct_with_timings(package)
-                .await
+                .revalidate_package_metadata_with_timings(&lpm_package)
+                .await?;
+            return Ok((RoutedPackageRef::Lpm(lpm_package), metadata));
         }
-        UpstreamRoute::Custom { target, auth } => {
-            validate_metadata_registry_base(&target.base_url)?;
-            context
-                .client
-                .revalidate_npm_metadata_from_with_timings(
-                    &target.base_url,
-                    package,
-                    auth.as_deref(),
-                )
-                .await
-        }
-    };
-    // These reads send the .npmrc credential for their registry, never the
-    // LPM session, so even when that registry is the LPM host a missing
-    // credential is .npmrc's to supply.
-    let metadata = result.map_err(|error| match error {
+
+        let route = context.route_table.route_for_package(package);
+        let result = match route {
+            UpstreamRoute::NpmDirect | UpstreamRoute::LpmWorker => {
+                validate_metadata_registry_base(context.client.npm_registry_url())?;
+                context
+                    .client
+                    .revalidate_npm_metadata_direct_with_timings(package)
+                    .await
+            }
+            UpstreamRoute::Custom { target, auth } => {
+                validate_metadata_registry_base(&target.base_url)?;
+                context
+                    .client
+                    .revalidate_npm_metadata_from_with_timings(
+                        &target.base_url,
+                        package,
+                        auth.as_deref(),
+                    )
+                    .await
+            }
+        };
+        // These reads send the .npmrc credential for their registry, never the
+        // LPM session, so even when that registry is the LPM host a missing
+        // credential is .npmrc's to supply.
+        let metadata = result.map_err(|error| match error {
         LpmError::AuthRequired => LpmError::CredentialRequired(
             "info authentication failed. Configure credentials in .npmrc for the selected npm-compatible registry.".into(),
         ),
         error => error,
     })?;
-    Ok((RoutedPackageRef::Registry(package.to_string()), metadata))
+        Ok((RoutedPackageRef::Registry(package.to_string()), metadata))
+    })
 }
 
 fn validate_metadata_registry_base(base_url: &str) -> Result<(), LpmError> {

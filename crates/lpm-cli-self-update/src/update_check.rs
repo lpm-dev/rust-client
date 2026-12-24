@@ -148,26 +148,28 @@ fn update_checks_disabled() -> bool {
 /// `internal-update-check` subcommand spawned as a detached child.
 /// The parent already checked staleness — this just does the network
 /// call and persists the result (success OR failure).
-pub async fn refresh_cache_now() {
-    let account_home = match canonical_account_home() {
-        Ok(home) => home,
-        Err(_) => return,
-    };
-    let Some(refresh) = prepare_background_refresh(&account_home) else {
-        return;
-    };
+pub fn refresh_cache_now() -> lpm_common::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let account_home = match canonical_account_home() {
+            Ok(home) => home,
+            Err(_) => return,
+        };
+        let Some(refresh) = prepare_background_refresh(&account_home) else {
+            return;
+        };
 
-    let channel = ReleaseChannel::from_installed_version(crate::build_version::version());
-    // `probe_release` mutates `cache` in-place on every outcome:
-    // fresh / not-modified bumps `last_check`; failure bumps
-    // `last_failure_check`. Either way, persist so the next
-    // invocation's staleness gate sees the new state.
-    //
-    // npm registry is the primary source; GitHub Releases is the
-    // fallback. See `release_lookup::probe_release` for cascade rules.
-    let mut probed = refresh.cache.clone();
-    let _ = probe_release(channel, &mut probed).await;
-    publish_background_refresh(&account_home, &refresh, &probed);
+        let channel = ReleaseChannel::from_installed_version(crate::build_version::version());
+        // `probe_release` mutates `cache` in-place on every outcome:
+        // fresh / not-modified bumps `last_check`; failure bumps
+        // `last_failure_check`. Either way, persist so the next
+        // invocation's staleness gate sees the new state.
+        //
+        // npm registry is the primary source; GitHub Releases is the
+        // fallback. See `release_lookup::probe_release` for cascade rules.
+        let mut probed = refresh.cache.clone();
+        let _ = probe_release(channel, &mut probed).await;
+        publish_background_refresh(&account_home, &refresh, &probed);
+    })
 }
 
 struct BackgroundRefresh {

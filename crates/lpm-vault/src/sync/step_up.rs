@@ -59,37 +59,39 @@ pub struct CliStepUpApproval {
 /// `policy` is the CI access policy a `vault:oidc-policy` scope stands for.
 /// The scope carries only its digest, so the server needs the policy to show
 /// the user what they approve, and refuses one the digest doesn't match.
-pub async fn request_cli_step_up_approval(
-    registry_url: &str,
-    auth_token: &str,
-    scope: &str,
-    policy: Option<&serde_json::Value>,
-) -> Result<CliStepUpApproval, SyncError> {
-    let client = sync_http_client()?;
-    let url = format!("{registry_url}/api/auth/cli-step-up");
-    let mut request = serde_json::json!({ "scope": scope, "method": "approval" });
-    if let Some(policy) = policy {
-        request["policy"] = policy.clone();
-    }
+pub fn request_cli_step_up_approval<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    scope: &'fut str,
+    policy: Option<&'fut serde_json::Value>,
+) -> lpm_common::BoxFuture<'fut, Result<CliStepUpApproval, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        let url = format!("{registry_url}/api/auth/cli-step-up");
+        let mut request = serde_json::json!({ "scope": scope, "method": "approval" });
+        if let Some(policy) = policy {
+            request["policy"] = policy.clone();
+        }
 
-    let response = client
-        .post(&url)
-        .bearer_auth(auth_token)
-        .json(&request)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(super::http::network_error)?;
+        let response = client
+            .post(&url)
+            .bearer_auth(auth_token)
+            .json(&request)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(super::http::network_error)?;
 
-    let status = response.status();
-    if status != reqwest::StatusCode::ACCEPTED {
-        let body = read_capped_error_text(response).await;
-        return Err(SyncError::http(
-            status,
-            refusal("step-up approval", status, &body),
-        ));
-    }
-    Ok(read_capped_json::<CliStepUpApproval>(response).await?)
+        let status = response.status();
+        if status != reqwest::StatusCode::ACCEPTED {
+            let body = read_capped_error_text(response).await;
+            return Err(SyncError::http(
+                status,
+                refusal("step-up approval", status, &body),
+            ));
+        }
+        Ok(read_capped_json::<CliStepUpApproval>(response).await?)
+    })
 }
 
 /// What a refused step-up request tells the user: the sentence the server
@@ -113,31 +115,33 @@ fn refusal(request: &str, status: reqwest::StatusCode, body: &str) -> String {
 /// user — does not consume any credential, no rate-limit cost beyond
 /// the per-IP shield. Used by the CLI to decide what to prompt for
 /// before asking the user to type a password / TOTP.
-pub async fn discover_cli_step_up_policy(
-    registry_url: &str,
-    auth_token: &str,
-) -> Result<CliStepUpPolicy, SyncError> {
-    let client = sync_http_client()?;
-    let url = format!("{registry_url}/api/auth/cli-step-up");
+pub fn discover_cli_step_up_policy<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<CliStepUpPolicy, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        let url = format!("{registry_url}/api/auth/cli-step-up");
 
-    let response = client
-        .get(&url)
-        .bearer_auth(auth_token)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(super::http::network_error)?;
+        let response = client
+            .get(&url)
+            .bearer_auth(auth_token)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(super::http::network_error)?;
 
-    let status = response.status();
-    if !status.is_success() {
-        let body = read_capped_error_text(response).await;
-        return Err(SyncError::http(
-            status,
-            refusal("step-up policy", status, &body),
-        ));
-    }
+        let status = response.status();
+        if !status.is_success() {
+            let body = read_capped_error_text(response).await;
+            return Err(SyncError::http(
+                status,
+                refusal("step-up policy", status, &body),
+            ));
+        }
 
-    Ok(read_capped_json::<CliStepUpPolicy>(response).await?)
+        Ok(read_capped_json::<CliStepUpPolicy>(response).await?)
+    })
 }
 
 /// Successful mint response from `POST /api/auth/cli-step-up`.
@@ -157,70 +161,72 @@ struct MintCliStepUpResponse {
 /// A refusal carries the server's sentence for the user. A refused
 /// password or code (`code: wrong_credential`) is a
 /// `SyncError::CredentialRejected`, which doesn't sign the CLI out.
-pub async fn mint_cli_step_up_proof(
-    registry_url: &str,
-    auth_token: &str,
-    scope: &str,
-    credential: &CliStepUpCredential<'_>,
-) -> Result<String, SyncError> {
-    let client = sync_http_client()?;
-    let url = format!("{registry_url}/api/auth/cli-step-up");
+pub fn mint_cli_step_up_proof<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    scope: &'fut str,
+    credential: &'fut CliStepUpCredential<'fut>,
+) -> lpm_common::BoxFuture<'fut, Result<String, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        let url = format!("{registry_url}/api/auth/cli-step-up");
 
-    let body = match credential {
-        CliStepUpCredential::Password { password } => serde_json::json!({
-            "scope": scope,
-            "method": "password",
-            "password": password,
-        }),
-        CliStepUpCredential::Totp { password, code } => serde_json::json!({
-            "scope": scope,
-            "method": "totp",
-            "password": password,
-            "totpCode": code,
-        }),
-        CliStepUpCredential::Approval { token } => serde_json::json!({
-            "scope": scope,
-            "method": "approval",
-            "approvalToken": token,
-        }),
-    };
+        let body = match credential {
+            CliStepUpCredential::Password { password } => serde_json::json!({
+                "scope": scope,
+                "method": "password",
+                "password": password,
+            }),
+            CliStepUpCredential::Totp { password, code } => serde_json::json!({
+                "scope": scope,
+                "method": "totp",
+                "password": password,
+                "totpCode": code,
+            }),
+            CliStepUpCredential::Approval { token } => serde_json::json!({
+                "scope": scope,
+                "method": "approval",
+                "approvalToken": token,
+            }),
+        };
 
-    let response = client
-        .post(&url)
-        .bearer_auth(auth_token)
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(super::http::network_error)?;
+        let response = client
+            .post(&url)
+            .bearer_auth(auth_token)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(super::http::network_error)?;
 
-    let status = response.status();
-    if !status.is_success() {
-        let body = read_capped_error_text(response).await;
-        let message = refusal("step-up mint", status, &body);
-        let rejects_submitted_credential = status == reqwest::StatusCode::UNAUTHORIZED
-            && serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .is_some_and(|value| {
-                    value.get("code").and_then(serde_json::Value::as_str)
-                        == Some("wrong_credential")
-                });
-        return Err(if rejects_submitted_credential {
-            SyncError::credential_rejected(status, message)
-        } else {
-            SyncError::http(status, message)
-        });
-    }
+        let status = response.status();
+        if !status.is_success() {
+            let body = read_capped_error_text(response).await;
+            let message = refusal("step-up mint", status, &body);
+            let rejects_submitted_credential = status == reqwest::StatusCode::UNAUTHORIZED
+                && serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .is_some_and(|value| {
+                        value.get("code").and_then(serde_json::Value::as_str)
+                            == Some("wrong_credential")
+                    });
+            return Err(if rejects_submitted_credential {
+                SyncError::credential_rejected(status, message)
+            } else {
+                SyncError::http(status, message)
+            });
+        }
 
-    let parsed = read_capped_json::<MintCliStepUpResponse>(response).await?;
-    if parsed.ok != Some(true) {
-        return Err(SyncError::from(
-            "step-up mint: server returned ok=false on 2xx response (unexpected)",
-        ));
-    }
-    parsed
-        .proof
-        .ok_or_else(|| SyncError::from("step-up mint: server response missing proof"))
+        let parsed = read_capped_json::<MintCliStepUpResponse>(response).await?;
+        if parsed.ok != Some(true) {
+            return Err(SyncError::from(
+                "step-up mint: server returned ok=false on 2xx response (unexpected)",
+            ));
+        }
+        parsed
+            .proof
+            .ok_or_else(|| SyncError::from("step-up mint: server response missing proof"))
+    })
 }
 
 #[cfg(test)]

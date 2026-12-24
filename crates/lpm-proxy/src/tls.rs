@@ -142,15 +142,17 @@ pub(crate) async fn start_tls_proxy(
 }
 
 /// Terminate TLS on an already-bound listener and forward to a plain HTTP loopback target.
-pub async fn start_tls_frontend_on_listener(
+pub fn start_tls_frontend_on_listener<'fut>(
     listener: tokio::net::TcpListener,
-    cert_path: &Path,
-    key_path: &Path,
+    cert_path: &'fut Path,
+    key_path: &'fut Path,
     upstream: lpm_common::LocalTarget,
-) -> Result<HttpProxyHandle, ProxyError> {
-    let upstream = super::http::FrontendUpstream::new(upstream)?;
-    let key = load_certified_key(cert_path, key_path)?;
-    start_tls_frontend_with_key(listener, key, upstream).await
+) -> lpm_common::BoxFuture<'fut, Result<HttpProxyHandle, ProxyError>> {
+    Box::pin(async move {
+        let upstream = super::http::FrontendUpstream::new(upstream)?;
+        let key = load_certified_key(cert_path, key_path)?;
+        start_tls_frontend_with_key(listener, key, upstream).await
+    })
 }
 
 async fn start_tls_frontend_with_key(
@@ -178,26 +180,30 @@ async fn start_tls_frontend_with_key(
 }
 
 /// Terminate TLS with already verified in-memory PEM material.
-pub async fn start_tls_frontend_on_listener_with_pem(
+pub fn start_tls_frontend_on_listener_with_pem<'fut>(
     listener: tokio::net::TcpListener,
-    cert_pem: &[u8],
-    key_pem: &[u8],
+    cert_pem: &'fut [u8],
+    key_pem: &'fut [u8],
     upstream: lpm_common::LocalTarget,
-) -> Result<HttpProxyHandle, ProxyError> {
-    let upstream = super::http::FrontendUpstream::new(upstream)?;
-    let key = load_certified_key_bytes(cert_pem, key_pem, "project certificate")?;
-    start_tls_frontend_with_key(listener, key, upstream).await
+) -> lpm_common::BoxFuture<'fut, Result<HttpProxyHandle, ProxyError>> {
+    Box::pin(async move {
+        let upstream = super::http::FrontendUpstream::new(upstream)?;
+        let key = load_certified_key_bytes(cert_pem, key_pem, "project certificate")?;
+        start_tls_frontend_with_key(listener, key, upstream).await
+    })
 }
 
 /// Terminate TLS with verified PEM material and a shared upstream target.
-pub async fn start_tls_frontend_on_listener_with_pem_and_upstream(
+pub fn start_tls_frontend_on_listener_with_pem_and_upstream<'fut>(
     listener: tokio::net::TcpListener,
-    cert_pem: &[u8],
-    key_pem: &[u8],
+    cert_pem: &'fut [u8],
+    key_pem: &'fut [u8],
     upstream: super::http::FrontendUpstream,
-) -> Result<HttpProxyHandle, ProxyError> {
-    let key = load_certified_key_bytes(cert_pem, key_pem, "project certificate")?;
-    start_tls_frontend_with_key(listener, key, upstream).await
+) -> lpm_common::BoxFuture<'fut, Result<HttpProxyHandle, ProxyError>> {
+    Box::pin(async move {
+        let key = load_certified_key_bytes(cert_pem, key_pem, "project certificate")?;
+        start_tls_frontend_with_key(listener, key, upstream).await
+    })
 }
 
 fn start_tls_proxy_on_listener(

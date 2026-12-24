@@ -14,51 +14,53 @@ pub struct ExtraArgs {
 }
 
 /// Run the `lpm cert` subcommand.
-pub async fn run(
-    action: &str,
-    project_dir: &Path,
-    extra_hosts: &[String],
+pub fn run<'fut>(
+    action: &'fut str,
+    project_dir: &'fut Path,
+    extra_hosts: &'fut [String],
     json_output: bool,
     extras: ExtraArgs,
-) -> Result<(), LpmError> {
-    for (present, flag, required_action) in [
-        (!extra_hosts.is_empty(), "--host", "generate"),
-        (!extras.extra_projects.is_empty(), "--project", "rotate"),
-        (
-            extras.keep_old_trusted_days.is_some(),
-            "--keep-old-trusted",
-            "rotate",
-        ),
-        (extras.fail_on_missing, "--fail-on-missing", "rotate"),
-        (
-            extras.name_constraints == Some(true),
-            "--name-constraints",
-            "rotate",
-        ),
-        (
-            extras.name_constraints == Some(false),
-            "--no-name-constraints",
-            "rotate",
-        ),
-        (extras.dry_run, "--dry-run", "reconcile"),
-    ] {
-        if present && action != required_action {
-            return Err(LpmError::Cert(format!(
-                "{flag} is only valid for `lpm cert {required_action}`"
-            )));
+) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+    Box::pin(async move {
+        for (present, flag, required_action) in [
+            (!extra_hosts.is_empty(), "--host", "generate"),
+            (!extras.extra_projects.is_empty(), "--project", "rotate"),
+            (
+                extras.keep_old_trusted_days.is_some(),
+                "--keep-old-trusted",
+                "rotate",
+            ),
+            (extras.fail_on_missing, "--fail-on-missing", "rotate"),
+            (
+                extras.name_constraints == Some(true),
+                "--name-constraints",
+                "rotate",
+            ),
+            (
+                extras.name_constraints == Some(false),
+                "--no-name-constraints",
+                "rotate",
+            ),
+            (extras.dry_run, "--dry-run", "reconcile"),
+        ] {
+            if present && action != required_action {
+                return Err(LpmError::Cert(format!(
+                    "{flag} is only valid for `lpm cert {required_action}`"
+                )));
+            }
         }
-    }
-    match action {
-        "status" => run_status(project_dir, json_output),
-        "trust" => run_trust(json_output),
-        "uninstall" => run_uninstall(json_output),
-        "generate" => run_generate(project_dir, extra_hosts, json_output),
-        "rotate" => run_rotate(extras, json_output).await,
-        "reconcile" => run_reconcile(extras, json_output).await,
-        _ => Err(LpmError::Cert(format!(
-            "unknown action '{action}'. Available: status, trust, uninstall, generate, rotate, reconcile"
-        ))),
-    }
+        match action {
+            "status" => run_status(project_dir, json_output),
+            "trust" => run_trust(json_output),
+            "uninstall" => run_uninstall(json_output),
+            "generate" => run_generate(project_dir, extra_hosts, json_output),
+            "rotate" => run_rotate(extras, json_output).await,
+            "reconcile" => run_reconcile(extras, json_output).await,
+            _ => Err(LpmError::Cert(format!(
+                "unknown action '{action}'. Available: status, trust, uninstall, generate, rotate, reconcile"
+            ))),
+        }
+    })
 }
 
 fn run_status(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {

@@ -26,114 +26,86 @@ pub use session_bridge::{emit_internal_tunnel_error, run_internal_session_tunnel
 ///   replay    — replay a captured webhook
 ///   log/logs  — browse webhook event log
 #[allow(clippy::too_many_arguments)]
-pub async fn run(
-    client: &RegistryClient,
-    action: &str,
-    token: Option<&str>,
+pub fn run<'fut>(
+    client: &'fut RegistryClient,
+    action: &'fut str,
+    token: Option<&'fut str>,
     port: Option<u16>,
-    domain: Option<&str>,
-    org: Option<&str>,
+    domain: Option<&'fut str>,
+    org: Option<&'fut str>,
     json_output: bool,
-    project_dir: &Path,
-    extra_args: &[String],
+    project_dir: &'fut Path,
+    extra_args: &'fut [String],
     tunnel_auth: bool,
     no_inspect: bool,
     inspect_port: Option<u16>,
     auto_ack: bool,
-    session_name: Option<&str>,
-    relay_url: Option<&str>,
-) -> Result<(), LpmError> {
-    // `Option<u16>` carries the user's intent through every layer: `None` →
-    // auto-pick a free port via `bind(127.0.0.1:0)`, treat any failure as
-    // non-fatal (the inspector is best-effort). `Some(n)` → bind exactly
-    // that port and propagate `AddrInUse` as fatal — that's the documented
-    // contract of `--inspect-port N`.
-    match action {
-        "claim" => {
-            reject_local_options(action, extra_args)?;
-            run_claim(client, domain, org, json_output).await
-        }
-        "unclaim" | "release" => {
-            reject_local_options(action, extra_args)?;
-            run_unclaim(client, domain, org, json_output).await
-        }
-        "list" | "ls" => {
-            reject_local_options(action, extra_args)?;
-            run_list(client, org, json_output).await
-        }
-        "domains" => {
-            reject_local_options(action, extra_args)?;
-            run_domains(client, json_output).await
-        }
-        "inspect" => {
-            let local_args = normalized_local_action_args(domain, extra_args);
-            validate_local_action_args(action, &local_args)?;
-            let ui = local_args.iter().any(|arg| arg == "--ui");
-            if inspect_port.is_some() && !ui {
-                return Err(LpmError::Tunnel(
-                    "`--inspect-port` is not valid without `inspect --ui`".into(),
-                ));
+    session_name: Option<&'fut str>,
+    relay_url: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+    Box::pin(async move {
+        // `Option<u16>` carries the user's intent through every layer: `None` →
+        // auto-pick a free port via `bind(127.0.0.1:0)`, treat any failure as
+        // non-fatal (the inspector is best-effort). `Some(n)` → bind exactly
+        // that port and propagate `AddrInUse` as fatal — that's the documented
+        // contract of `--inspect-port N`.
+        match action {
+            "claim" => {
+                reject_local_options(action, extra_args)?;
+                run_claim(client, domain, org, json_output).await
             }
-            if ui && json_output {
-                return Err(LpmError::Tunnel(
-                    "`--json` is not valid with `inspect --ui`".into(),
-                ));
+            "unclaim" | "release" => {
+                reject_local_options(action, extra_args)?;
+                run_unclaim(client, domain, org, json_output).await
             }
-            // `lpm tunnel inspect --ui` opens the browser inspector on historical data
-            if local_args.contains(&"--ui".to_string()) {
-                return run_inspect_ui(project_dir, inspect_port).await;
+            "list" | "ls" => {
+                reject_local_options(action, extra_args)?;
+                run_list(client, org, json_output).await
             }
-            run_inspect(project_dir, &local_args, json_output).await
-        }
-        "replay" => {
-            let local_args = normalized_local_action_args(domain, extra_args);
-            validate_local_action_args(action, &local_args)?;
-            run_replay(project_dir, &local_args, port, json_output).await
-        }
-        "log" | "logs" => {
-            let local_args = normalized_local_action_args(domain, extra_args);
-            validate_local_action_args(action, &local_args)?;
-            run_log(project_dir, &local_args, json_output).await
-        }
-        "start" | "" => {
-            reject_local_options("start", extra_args)?;
-            let local_target = resolve_local_target(port)?;
-            let effective_relay_url =
-                relay_url.map_or_else(lpm_tunnel::resolve_relay_url, str::to_owned);
-            let token_provider =
-                crate::tunnel_session_auth::refresh_backed_provider(client, &effective_relay_url)?;
-            run_start(
-                token,
-                local_target,
-                domain,
-                json_output,
-                project_dir,
-                tunnel_auth,
-                no_inspect,
-                inspect_port,
-                auto_ack,
-                session_name,
-                Some(&effective_relay_url),
-                token_provider,
-                !json_output,
-                TunnelView::Live,
-                None,
-                None,
-            )
-            .await
-        }
-        _ => {
-            // If action looks like a port number, treat as start
-            if let Ok(p) = action.parse::<u16>() {
+            "domains" => {
+                reject_local_options(action, extra_args)?;
+                run_domains(client, json_output).await
+            }
+            "inspect" => {
+                let local_args = normalized_local_action_args(domain, extra_args);
+                validate_local_action_args(action, &local_args)?;
+                let ui = local_args.iter().any(|arg| arg == "--ui");
+                if inspect_port.is_some() && !ui {
+                    return Err(LpmError::Tunnel(
+                        "`--inspect-port` is not valid without `inspect --ui`".into(),
+                    ));
+                }
+                if ui && json_output {
+                    return Err(LpmError::Tunnel(
+                        "`--json` is not valid with `inspect --ui`".into(),
+                    ));
+                }
+                // `lpm tunnel inspect --ui` opens the browser inspector on historical data
+                if local_args.contains(&"--ui".to_string()) {
+                    return run_inspect_ui(project_dir, inspect_port).await;
+                }
+                run_inspect(project_dir, &local_args, json_output).await
+            }
+            "replay" => {
+                let local_args = normalized_local_action_args(domain, extra_args);
+                validate_local_action_args(action, &local_args)?;
+                run_replay(project_dir, &local_args, port, json_output).await
+            }
+            "log" | "logs" => {
+                let local_args = normalized_local_action_args(domain, extra_args);
+                validate_local_action_args(action, &local_args)?;
+                run_log(project_dir, &local_args, json_output).await
+            }
+            "start" | "" => {
                 reject_local_options("start", extra_args)?;
-                let local_target = resolve_local_target(Some(p))?;
+                let local_target = resolve_local_target(port)?;
                 let effective_relay_url =
                     relay_url.map_or_else(lpm_tunnel::resolve_relay_url, str::to_owned);
                 let token_provider = crate::tunnel_session_auth::refresh_backed_provider(
                     client,
                     &effective_relay_url,
                 )?;
-                return run_start(
+                run_start(
                     token,
                     local_target,
                     domain,
@@ -151,13 +123,45 @@ pub async fn run(
                     None,
                     None,
                 )
-                .await;
+                .await
             }
-            Err(LpmError::Tunnel(format!(
-                "unknown action '{action}'. Available: claim, unclaim, list, domains, inspect, replay, log, or a port number"
-            )))
+            _ => {
+                // If action looks like a port number, treat as start
+                if let Ok(p) = action.parse::<u16>() {
+                    reject_local_options("start", extra_args)?;
+                    let local_target = resolve_local_target(Some(p))?;
+                    let effective_relay_url =
+                        relay_url.map_or_else(lpm_tunnel::resolve_relay_url, str::to_owned);
+                    let token_provider = crate::tunnel_session_auth::refresh_backed_provider(
+                        client,
+                        &effective_relay_url,
+                    )?;
+                    return run_start(
+                        token,
+                        local_target,
+                        domain,
+                        json_output,
+                        project_dir,
+                        tunnel_auth,
+                        no_inspect,
+                        inspect_port,
+                        auto_ack,
+                        session_name,
+                        Some(&effective_relay_url),
+                        token_provider,
+                        !json_output,
+                        TunnelView::Live,
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+                Err(LpmError::Tunnel(format!(
+                    "unknown action '{action}'. Available: claim, unclaim, list, domains, inspect, replay, log, or a port number"
+                )))
+            }
         }
-    }
+    })
 }
 
 fn resolve_local_target(port: Option<u16>) -> Result<lpm_common::LocalTarget, LpmError> {
@@ -453,380 +457,388 @@ pub enum TunnelView {
 pub type TunnelConnectedHook = Arc<dyn Fn(&lpm_tunnel::TunnelSession) + Send + Sync>;
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_start(
-    token: Option<&str>,
+pub fn run_start<'fut>(
+    token: Option<&'fut str>,
     local_target: lpm_common::LocalTarget,
-    domain: Option<&str>,
+    domain: Option<&'fut str>,
     json_output: bool,
-    project_dir: &Path,
+    project_dir: &'fut Path,
     tunnel_auth: bool,
     no_inspect: bool,
     inspect_port: Option<u16>,
     auto_ack: bool,
-    session_name: Option<&str>,
-    relay_url: Option<&str>,
+    session_name: Option<&'fut str>,
+    relay_url: Option<&'fut str>,
     token_provider: Option<lpm_tunnel::client::TunnelTokenProvider>,
     show_capture_warning: bool,
     view: TunnelView,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
     on_connected: Option<TunnelConnectedHook>,
-) -> Result<(), LpmError> {
-    let token = token.ok_or_else(|| {
-        LpmError::Tunnel("authentication required. Run `lpm login` first.".into())
-    })?;
+) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+    Box::pin(async move {
+        let token = token.ok_or_else(|| {
+            LpmError::Tunnel("authentication required. Run `lpm login` first.".into())
+        })?;
 
-    // Reject bare subdomain without base domain (e.g., "acme" instead of "acme.lpm.llc")
-    if let Some(d) = domain
-        && !d.contains('.')
-    {
-        install_ui::warn("Missing base domain.");
-        install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
-            "  {} {}",
-            install_ui::dim("Available:"),
-            install_ui::yellow("lpm.fyi, lpm.llc")
-        ));
-        install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
-            "  {} {}",
-            install_ui::dim("Example:"),
-            install_ui::yellow(&format!("lpm tunnel start {d}.lpm.llc"))
-        ));
-        return Err(LpmError::Tunnel("missing base domain".into()));
-    }
+        // Reject bare subdomain without base domain (e.g., "acme" instead of "acme.lpm.llc")
+        if let Some(d) = domain
+            && !d.contains('.')
+        {
+            install_ui::warn("Missing base domain.");
+            install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
+                "  {} {}",
+                install_ui::dim("Available:"),
+                install_ui::yellow("lpm.fyi, lpm.llc")
+            ));
+            install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
+                "  {} {}",
+                install_ui::dim("Example:"),
+                install_ui::yellow(&format!("lpm tunnel start {d}.lpm.llc"))
+            ));
+            return Err(LpmError::Tunnel("missing base domain".into()));
+        }
 
-    // Generate tunnel auth token if requested (random 32-byte hex, one per session)
-    let tunnel_auth_token = if tunnel_auth {
-        use rand::RngExt;
-        let mut bytes = [0u8; 32];
-        rand::rng().fill(&mut bytes);
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        Some(hex)
-    } else {
-        None
-    };
-
-    let local_target = settle_local_target(local_target, json_output).await;
-    let inspector_db = open_inspector_db(project_dir)?;
-    let store = CaptureStore::of(&inspector_db);
-    let inspector_state =
-        lpm_inspect::state::InspectorState::with_db_for_target(local_target.clone(), inspector_db);
-    let project_dir_for_mask = project_dir.to_path_buf();
-    match tokio::task::spawn_blocking(move || {
-        lpm_runner::script::load_project_mask_patterns(&project_dir_for_mask, None, None, true)
-    })
-    .await
-    {
-        Ok(lpm_runner::script::ProjectMaskingState::Unprotected)
-        | Ok(lpm_runner::script::ProjectMaskingState::Protected(None)) => {}
-        Ok(lpm_runner::script::ProjectMaskingState::Protected(Some(patterns))) => {
-            inspector_state.set_mask_patterns(Some(Arc::clone(&patterns)));
-            let _ = lpm_common::secret_mask::activate_for_session(patterns);
-        }
-        Ok(lpm_runner::script::ProjectMaskingState::FailClosed { reason, .. }) => {
-            tracing::warn!(
-                "could not load secret-masking patterns for tunnel inspector ({reason}); failing closed"
-            );
-            inspector_state.set_fail_closed_masking();
-        }
-        Err(error) => {
-            tracing::warn!("secret-masking pattern loader task failed ({error}); failing closed");
-            inspector_state.set_fail_closed_masking();
-        }
-    }
-    warn_capture_persistence(project_dir, store, show_capture_warning).await;
-    let inspector_handle = if no_inspect {
-        None
-    } else {
-        // Strict-vs-best-effort split: an explicit `--inspect-port N` is a
-        // user contract — fail loudly if we can't honor it. The default
-        // (auto-pick) is best-effort — the tunnel itself is the load-bearing
-        // surface, the inspector is a convenience.
-        let (port_to_bind, strict) = match inspect_port {
-            Some(n) => (n, true),
-            None => (0, false),
+        // Generate tunnel auth token if requested (random 32-byte hex, one per session)
+        let tunnel_auth_token = if tunnel_auth {
+            use rand::RngExt;
+            let mut bytes = [0u8; 32];
+            rand::rng().fill(&mut bytes);
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            Some(hex)
+        } else {
+            None
         };
-        match lpm_inspect::start(inspector_state.clone(), port_to_bind).await {
-            Ok(handle) => Some(handle),
-            Err(e) if strict => return Err(e),
-            Err(e) => {
-                if !json_output {
-                    install_ui::warn_untrusted(&format!("inspector failed to start: {e}"));
-                }
-                None
+
+        let local_target = settle_local_target(local_target, json_output).await;
+        let inspector_db = open_inspector_db(project_dir)?;
+        let store = CaptureStore::of(&inspector_db);
+        let inspector_state = lpm_inspect::state::InspectorState::with_db_for_target(
+            local_target.clone(),
+            inspector_db,
+        );
+        let project_dir_for_mask = project_dir.to_path_buf();
+        match tokio::task::spawn_blocking(move || {
+            lpm_runner::script::load_project_mask_patterns(&project_dir_for_mask, None, None, true)
+        })
+        .await
+        {
+            Ok(lpm_runner::script::ProjectMaskingState::Unprotected)
+            | Ok(lpm_runner::script::ProjectMaskingState::Protected(None)) => {}
+            Ok(lpm_runner::script::ProjectMaskingState::Protected(Some(patterns))) => {
+                inspector_state.set_mask_patterns(Some(Arc::clone(&patterns)));
+                let _ = lpm_common::secret_mask::activate_for_session(patterns);
             }
-        }
-    };
-
-    let (panel, panel_renderer) = if view == TunnelView::Live && !json_output {
-        panel::TunnelPanel::open(
-            inspector_handle.is_some(),
-            inspector_state.local_target_slot(),
-        )
-        .unzip()
-    } else {
-        (None, None)
-    };
-
-    // Create webhook capture channel.
-    let (webhook_tx, mut webhook_rx) =
-        tokio::sync::mpsc::channel::<lpm_tunnel::client::CapturedWebhookEvent>(8);
-
-    // Create WebSocket capture channel
-    let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel::<lpm_tunnel::ws_capture::WsEvent>(256);
-
-    // Spawn webhook consumer: pushes to inspector state for real-time SSE streaming
-    let inspector_state_consumer = inspector_state.clone();
-    let request_panel = panel.clone();
-    let print_request_lines = !json_output && panel.is_none();
-    let webhook_consumer = tokio::spawn(async move {
-        while let Some(captured) = webhook_rx.recv().await {
-            let webhook = inspector_state_consumer.push_captured(captured).await;
-            if let Some(panel) = &request_panel {
-                panel.request(&webhook);
-            } else if print_request_lines {
-                print_tunnel_request(&webhook);
-            }
-        }
-    });
-
-    // Spawn WS event consumer: pushes to inspector state
-    let inspector_state_ws = inspector_state.clone();
-    let websocket_panel = panel.clone();
-    let ws_consumer = tokio::spawn(async move {
-        while let Some(event) = ws_rx.recv().await {
-            let event = inspector_state_ws.push_ws_event(event).await;
-            if let Some(panel) = &websocket_panel {
-                panel.websocket(&event);
-            }
-        }
-    });
-
-    let tunnel_cancel = tokio_util::sync::CancellationToken::new();
-    let options = lpm_tunnel::client::TunnelOptions {
-        relay_url: relay_url.map_or_else(lpm_tunnel::resolve_relay_url, str::to_owned),
-        token: token.to_string(),
-        token_provider,
-        pin_provider: Some(crate::relay_trust::pin_provider()),
-        local_target: local_target.clone(),
-        live_local_target: Some(inspector_state.local_target_slot()),
-        domain: domain.map(|s| s.to_string()),
-        tunnel_auth: tunnel_auth_token.clone(),
-        webhook_tx: Some(webhook_tx),
-        no_pin: false,
-        auto_ack,
-        ws_tx: Some(ws_tx),
-        forwarding_admission: None,
-        shutdown: Some(tunnel_cancel.clone()),
-    };
-
-    if !json_output {
-        install_ui::phase_line(lpm_cli_ui::install_ui::terminal_line!(
-            "Opening tunnel for {}",
-            install_ui::yellow(&local_target.url())
-        ));
-    }
-
-    let tunnel_auth_display = tunnel_auth_token.clone();
-    let inspector_url = inspector_handle.as_ref().map(|h| h.url.clone());
-    let control_inspector_url = inspector_url.clone();
-    let inspector_state_for_connect = inspector_state.clone();
-    let session_name_owned = session_name.map(|s| s.to_string());
-    let latest_usage = Arc::new(Mutex::new(None::<lpm_tunnel::TunnelUsageMetadata>));
-    let usage_for_connect = latest_usage.clone();
-    let usage_for_notices = latest_usage.clone();
-    let connect_panel = panel.clone();
-    let retry_panel = panel.clone();
-    let usage_panel = panel.clone();
-    let control_panel = panel.clone();
-
-    let connect = lpm_tunnel::client::connect_with_usage_fallible(
-        &options,
-        move |session| {
-            // Update inspector state with the tunnel URL and start a session
-            let url = session.tunnel_url.clone();
-            let session_id = session.session_id.clone();
-            let domain = Some(session.domain.clone());
-            let local = session.local_port;
-            let state = inspector_state_for_connect.clone();
-            let name = session_name_owned.clone();
-            state
-                .start_session_immediate(session_id, domain, local, name)
-                .map_err(|error| inspector_write_error("persist inspector session start", error))?;
-            if let Some(on_connected) = on_connected.as_ref() {
-                on_connected(session);
-            }
-            tokio::spawn(async move {
-                state.set_tunnel_url(url).await;
-            });
-
-            let usage = usage_for_connect
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            let local_target_url = inspector_state_for_connect.local_target().url();
-
-            if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&tunnel_ready_json(
-                        session,
-                        &local_target_url,
-                        usage.as_ref(),
-                        tunnel_auth_display.as_deref(),
-                        inspector_url.as_deref(),
-                        auto_ack,
-                    ))
-                    .unwrap()
+            Ok(lpm_runner::script::ProjectMaskingState::FailClosed { reason, .. }) => {
+                tracing::warn!(
+                    "could not load secret-masking patterns for tunnel inspector ({reason}); failing closed"
                 );
-            } else {
-                let details = panel::ReadyDetails {
-                    public_url: session.tunnel_url.clone(),
-                    inspector_url: inspector_url.clone(),
-                    plan: session.plan.clone(),
-                    limits: tunnel_limit_summary(session.limits.as_ref()),
-                    session_id: session.session_id.clone(),
-                    auto_ack,
-                    auth: tunnel_auth_display.as_deref().map(|auth| {
-                        tunnel_auth_header_summary(auth, std::io::stderr().is_terminal())
-                    }),
-                    domain: session.domain.clone(),
-                };
-                if let Some(panel) = &connect_panel {
-                    panel.connected(details);
-                } else {
-                    install_ui::phase("Tunnel ready");
-                    for row in details.rows(usage.as_ref(), &local_target_url) {
-                        install_ui::detail_line(row);
+                inspector_state.set_fail_closed_masking();
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "secret-masking pattern loader task failed ({error}); failing closed"
+                );
+                inspector_state.set_fail_closed_masking();
+            }
+        }
+        warn_capture_persistence(project_dir, store, show_capture_warning).await;
+        let inspector_handle = if no_inspect {
+            None
+        } else {
+            // Strict-vs-best-effort split: an explicit `--inspect-port N` is a
+            // user contract — fail loudly if we can't honor it. The default
+            // (auto-pick) is best-effort — the tunnel itself is the load-bearing
+            // surface, the inspector is a convenience.
+            let (port_to_bind, strict) = match inspect_port {
+                Some(n) => (n, true),
+                None => (0, false),
+            };
+            match lpm_inspect::start(inspector_state.clone(), port_to_bind).await {
+                Ok(handle) => Some(handle),
+                Err(e) if strict => return Err(e),
+                Err(e) => {
+                    if !json_output {
+                        install_ui::warn_untrusted(&format!("inspector failed to start: {e}"));
                     }
-                    install_ui::detail("");
-                    install_ui::done("Listening for requests");
-                    install_ui::detail_line(format_tunnel_footer(inspector_url.is_some()));
+                    None
                 }
             }
-            Ok(())
-        },
-        |msg| {
-            if json_output {
-                let event = serde_json::json!({
-                    "schema_version": 1,
-                    "success": false,
-                    "event": "retry",
-                    "error_code": "tunnel_retry",
-                    "error": lpm_common::sanitize_terminal_inline(msg),
-                    "retrying": true,
+        };
+
+        let (panel, panel_renderer) = if view == TunnelView::Live && !json_output {
+            panel::TunnelPanel::open(
+                inspector_handle.is_some(),
+                inspector_state.local_target_slot(),
+            )
+            .unzip()
+        } else {
+            (None, None)
+        };
+
+        // Create webhook capture channel.
+        let (webhook_tx, mut webhook_rx) =
+            tokio::sync::mpsc::channel::<lpm_tunnel::client::CapturedWebhookEvent>(8);
+
+        // Create WebSocket capture channel
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel::<lpm_tunnel::ws_capture::WsEvent>(256);
+
+        // Spawn webhook consumer: pushes to inspector state for real-time SSE streaming
+        let inspector_state_consumer = inspector_state.clone();
+        let request_panel = panel.clone();
+        let print_request_lines = !json_output && panel.is_none();
+        let webhook_consumer = tokio::spawn(async move {
+            while let Some(captured) = webhook_rx.recv().await {
+                let webhook = inspector_state_consumer.push_captured(captured).await;
+                if let Some(panel) = &request_panel {
+                    panel.request(&webhook);
+                } else if print_request_lines {
+                    print_tunnel_request(&webhook);
+                }
+            }
+        });
+
+        // Spawn WS event consumer: pushes to inspector state
+        let inspector_state_ws = inspector_state.clone();
+        let websocket_panel = panel.clone();
+        let ws_consumer = tokio::spawn(async move {
+            while let Some(event) = ws_rx.recv().await {
+                let event = inspector_state_ws.push_ws_event(event).await;
+                if let Some(panel) = &websocket_panel {
+                    panel.websocket(&event);
+                }
+            }
+        });
+
+        let tunnel_cancel = tokio_util::sync::CancellationToken::new();
+        let options = lpm_tunnel::client::TunnelOptions {
+            relay_url: relay_url.map_or_else(lpm_tunnel::resolve_relay_url, str::to_owned),
+            token: token.to_string(),
+            token_provider,
+            pin_provider: Some(crate::relay_trust::pin_provider()),
+            local_target: local_target.clone(),
+            live_local_target: Some(inspector_state.local_target_slot()),
+            domain: domain.map(|s| s.to_string()),
+            tunnel_auth: tunnel_auth_token.clone(),
+            webhook_tx: Some(webhook_tx),
+            no_pin: false,
+            auto_ack,
+            ws_tx: Some(ws_tx),
+            forwarding_admission: None,
+            shutdown: Some(tunnel_cancel.clone()),
+        };
+
+        if !json_output {
+            install_ui::phase_line(lpm_cli_ui::install_ui::terminal_line!(
+                "Opening tunnel for {}",
+                install_ui::yellow(&local_target.url())
+            ));
+        }
+
+        let tunnel_auth_display = tunnel_auth_token.clone();
+        let inspector_url = inspector_handle.as_ref().map(|h| h.url.clone());
+        let control_inspector_url = inspector_url.clone();
+        let inspector_state_for_connect = inspector_state.clone();
+        let session_name_owned = session_name.map(|s| s.to_string());
+        let latest_usage = Arc::new(Mutex::new(None::<lpm_tunnel::TunnelUsageMetadata>));
+        let usage_for_connect = latest_usage.clone();
+        let usage_for_notices = latest_usage.clone();
+        let connect_panel = panel.clone();
+        let retry_panel = panel.clone();
+        let usage_panel = panel.clone();
+        let control_panel = panel.clone();
+
+        let connect = lpm_tunnel::client::connect_with_usage_fallible(
+            &options,
+            move |session| {
+                // Update inspector state with the tunnel URL and start a session
+                let url = session.tunnel_url.clone();
+                let session_id = session.session_id.clone();
+                let domain = Some(session.domain.clone());
+                let local = session.local_port;
+                let state = inspector_state_for_connect.clone();
+                let name = session_name_owned.clone();
+                state
+                    .start_session_immediate(session_id, domain, local, name)
+                    .map_err(|error| {
+                        inspector_write_error("persist inspector session start", error)
+                    })?;
+                if let Some(on_connected) = on_connected.as_ref() {
+                    on_connected(session);
+                }
+                tokio::spawn(async move {
+                    state.set_tunnel_url(url).await;
                 });
-                println!("{event:#}");
+
+                let usage = usage_for_connect
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let local_target_url = inspector_state_for_connect.local_target().url();
+
+                if json_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&tunnel_ready_json(
+                            session,
+                            &local_target_url,
+                            usage.as_ref(),
+                            tunnel_auth_display.as_deref(),
+                            inspector_url.as_deref(),
+                            auto_ack,
+                        ))
+                        .unwrap()
+                    );
+                } else {
+                    let details = panel::ReadyDetails {
+                        public_url: session.tunnel_url.clone(),
+                        inspector_url: inspector_url.clone(),
+                        plan: session.plan.clone(),
+                        limits: tunnel_limit_summary(session.limits.as_ref()),
+                        session_id: session.session_id.clone(),
+                        auto_ack,
+                        auth: tunnel_auth_display.as_deref().map(|auth| {
+                            tunnel_auth_header_summary(auth, std::io::stderr().is_terminal())
+                        }),
+                        domain: session.domain.clone(),
+                    };
+                    if let Some(panel) = &connect_panel {
+                        panel.connected(details);
+                    } else {
+                        install_ui::phase("Tunnel ready");
+                        for row in details.rows(usage.as_ref(), &local_target_url) {
+                            install_ui::detail_line(row);
+                        }
+                        install_ui::detail("");
+                        install_ui::done("Listening for requests");
+                        install_ui::detail_line(format_tunnel_footer(inspector_url.is_some()));
+                    }
+                }
+                Ok(())
+            },
+            |msg| {
+                if json_output {
+                    let event = serde_json::json!({
+                        "schema_version": 1,
+                        "success": false,
+                        "event": "retry",
+                        "error_code": "tunnel_retry",
+                        "error": lpm_common::sanitize_terminal_inline(msg),
+                        "retrying": true,
+                    });
+                    println!("{event:#}");
+                } else {
+                    install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(msg));
+                    if let Some(panel) = &retry_panel {
+                        panel.reconnecting();
+                    }
+                }
+            },
+            move |usage, update| {
+                *usage_for_notices
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(usage.clone());
+                if let Some(panel) = &usage_panel {
+                    panel.usage(usage);
+                }
+                if update == lpm_tunnel::UsageUpdate::Notice
+                    && !json_output
+                    && let Some(summary) = tunnel_usage_summary(Some(usage))
+                {
+                    install_ui::warn_untrusted(&format!("Tunnel usage: {summary}"));
+                }
+            },
+        );
+
+        let connect_result = if json_output {
+            tokio::pin!(connect);
+            if let Some(mut shutdown) = shutdown {
+                tokio::select! {
+                    result = &mut connect => result,
+                    _ = &mut shutdown => {
+                        tunnel_cancel.cancel();
+                        connect.await
+                    }
+                }
             } else {
-                install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(msg));
-                if let Some(panel) = &retry_panel {
-                    panel.reconnecting();
-                }
-            }
-        },
-        move |usage, update| {
-            *usage_for_notices
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(usage.clone());
-            if let Some(panel) = &usage_panel {
-                panel.usage(usage);
-            }
-            if update == lpm_tunnel::UsageUpdate::Notice
-                && !json_output
-                && let Some(summary) = tunnel_usage_summary(Some(usage))
-            {
-                install_ui::warn_untrusted(&format!("Tunnel usage: {summary}"));
-            }
-        },
-    );
-
-    let connect_result = if json_output {
-        tokio::pin!(connect);
-        if let Some(mut shutdown) = shutdown {
-            tokio::select! {
-                result = &mut connect => result,
-                _ = &mut shutdown => {
-                    tunnel_cancel.cancel();
-                    connect.await
+                // Without the interactive controls, a stop signal would end the
+                // process before the capture session closes and its last batch
+                // of captured requests is written.
+                tokio::select! {
+                    result = &mut connect => result,
+                    () = wait_for_stop_signal() => {
+                        tunnel_cancel.cancel();
+                        connect.await
+                    }
                 }
             }
         } else {
-            // Without the interactive controls, a stop signal would end the
-            // process before the capture session closes and its last batch
-            // of captured requests is written.
-            tokio::select! {
-                result = &mut connect => result,
-                () = wait_for_stop_signal() => {
-                    tunnel_cancel.cancel();
-                    connect.await
+            tokio::pin!(connect);
+            if let Some(mut shutdown) = shutdown {
+                // `lpm dev`'s own handlers stop the session, and the tunnel with
+                // it. A Ctrl+C listener here would hide them on Windows: tokio's
+                // console handler, registered later, answers the event first.
+                let interrupted = std::future::pending();
+                tokio::select! {
+                    result = &mut connect => result,
+                    control_result = wait_for_tunnel_controls(control_inspector_url, redraw_panel(control_panel), interrupted) => {
+                        tunnel_cancel.cancel();
+                        compose_tunnel_control_and_connect(control_result, connect.await)
+                    },
+                    _ = &mut shutdown => {
+                        tunnel_cancel.cancel();
+                        connect.await
+                    }
+                }
+            } else {
+                let handled = lpm_common::termination::HandledSignals::enter(&[
+                    lpm_common::termination::Signal::Interrupt,
+                ]);
+                // Listening before the terminal setup, so a Ctrl+C meanwhile
+                // reaches the tunnel rather than neither it nor LPM's handler.
+                let interrupted = lpm_common::termination::interrupt_listener();
+                tokio::select! {
+                    result = &mut connect => result,
+                    control_result = wait_for_tunnel_controls(control_inspector_url, redraw_panel(control_panel), interrupted) => {
+                        // A second Ctrl+C while the tunnel closes ends lpm.
+                        drop(handled);
+                        tunnel_cancel.cancel();
+                        compose_tunnel_control_and_connect(control_result, connect.await)
+                    },
                 }
             }
+        };
+
+        drop(options);
+        let webhook_result = webhook_consumer
+            .await
+            .map_err(|error| LpmError::Tunnel(format!("capture task failed: {error}")));
+        let websocket_result = ws_consumer
+            .await
+            .map_err(|error| LpmError::Tunnel(format!("WebSocket capture task failed: {error}")));
+        if let (Some(panel), Some(renderer)) = (panel, panel_renderer) {
+            panel.close(renderer).await;
         }
-    } else {
-        tokio::pin!(connect);
-        if let Some(mut shutdown) = shutdown {
-            // `lpm dev`'s own handlers stop the session, and the tunnel with
-            // it. A Ctrl+C listener here would hide them on Windows: tokio's
-            // console handler, registered later, answers the event first.
-            let interrupted = std::future::pending();
-            tokio::select! {
-                result = &mut connect => result,
-                control_result = wait_for_tunnel_controls(control_inspector_url, redraw_panel(control_panel), interrupted) => {
-                    tunnel_cancel.cancel();
-                    compose_tunnel_control_and_connect(control_result, connect.await)
-                },
-                _ = &mut shutdown => {
-                    tunnel_cancel.cancel();
-                    connect.await
-                }
-            }
-        } else {
-            let handled = lpm_common::termination::HandledSignals::enter(&[
-                lpm_common::termination::Signal::Interrupt,
-            ]);
-            // Listening before the terminal setup, so a Ctrl+C meanwhile
-            // reaches the tunnel rather than neither it nor LPM's handler.
-            let interrupted = lpm_common::termination::interrupt_listener();
-            tokio::select! {
-                result = &mut connect => result,
-                control_result = wait_for_tunnel_controls(control_inspector_url, redraw_panel(control_panel), interrupted) => {
-                    // A second Ctrl+C while the tunnel closes ends lpm.
-                    drop(handled);
-                    tunnel_cancel.cancel();
-                    compose_tunnel_control_and_connect(control_result, connect.await)
-                },
+        let (session_result, flush_result) = finish_capture_session(&inspector_state).await;
+        let inspector_result = match inspector_handle {
+            Some(handle) => handle.shutdown().await,
+            None => Ok(()),
+        };
+
+        let cleanup_result = webhook_result
+            .and(websocket_result)
+            .and(session_result)
+            .and(flush_result)
+            .and(inspector_result);
+        match (connect_result, cleanup_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(cleanup_error)) => Err(cleanup_error),
+            (Err(primary), Ok(())) => Err(primary),
+            (Err(primary), Err(cleanup_error)) => {
+                tracing::warn!("tunnel capture cleanup failed: {cleanup_error}");
+                Err(primary)
             }
         }
-    };
-
-    drop(options);
-    let webhook_result = webhook_consumer
-        .await
-        .map_err(|error| LpmError::Tunnel(format!("capture task failed: {error}")));
-    let websocket_result = ws_consumer
-        .await
-        .map_err(|error| LpmError::Tunnel(format!("WebSocket capture task failed: {error}")));
-    if let (Some(panel), Some(renderer)) = (panel, panel_renderer) {
-        panel.close(renderer).await;
-    }
-    let (session_result, flush_result) = finish_capture_session(&inspector_state).await;
-    let inspector_result = match inspector_handle {
-        Some(handle) => handle.shutdown().await,
-        None => Ok(()),
-    };
-
-    let cleanup_result = webhook_result
-        .and(websocket_result)
-        .and(session_result)
-        .and(flush_result)
-        .and(inspector_result);
-    match (connect_result, cleanup_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(cleanup_error)) => Err(cleanup_error),
-        (Err(primary), Ok(())) => Err(primary),
-        (Err(primary), Err(cleanup_error)) => {
-            tracing::warn!("tunnel capture cleanup failed: {cleanup_error}");
-            Err(primary)
-        }
-    }
+    })
 }
 
 /// Point a port-only target at the loopback family that is listening now,
@@ -851,15 +863,17 @@ async fn settle_local_target(
 }
 
 /// Warns that captures persist, and says how git treats them.
-pub async fn warn_capture_persistence(
-    project_dir: &Path,
+pub fn warn_capture_persistence<'fut>(
+    project_dir: &'fut Path,
     store: CaptureStore,
     show_human_warning: bool,
-) {
-    let state = capture_git_state(project_dir).await;
-    for warning in capture_warnings(state.as_ref(), ignore_file_git_skips(project_dir), store) {
-        capture_warning(&warning, show_human_warning);
-    }
+) -> lpm_common::BoxFuture<'fut, ()> {
+    Box::pin(async move {
+        let state = capture_git_state(project_dir).await;
+        for warning in capture_warnings(state.as_ref(), ignore_file_git_skips(project_dir), store) {
+            capture_warning(&warning, show_human_warning);
+        }
+    })
 }
 
 /// The capture warnings: that captures persist, kept out of git only where
@@ -2414,18 +2428,20 @@ async fn clear_captures(db: &lpm_inspect::db::InspectorDb) -> Result<(), LpmErro
 
 /// Ends the inspector session and commits the captures still queued: the
 /// session end's result, then the commit's.
-pub async fn finish_capture_session(
-    state: &lpm_inspect::state::InspectorState,
-) -> (Result<(), LpmError>, Result<(), LpmError>) {
-    let ended = state
-        .end_session()
-        .await
-        .map_err(|error| inspector_write_error("persist inspector session end", error));
-    let committed = state
-        .flush()
-        .await
-        .map_err(|error| inspector_write_error("commit captures to .lpm/inspector.db", error));
-    (ended, committed)
+pub fn finish_capture_session<'fut>(
+    state: &'fut lpm_inspect::state::InspectorState,
+) -> lpm_common::BoxFuture<'fut, (Result<(), LpmError>, Result<(), LpmError>)> {
+    Box::pin(async move {
+        let ended = state
+            .end_session()
+            .await
+            .map_err(|error| inspector_write_error("persist inspector session end", error));
+        let committed = state
+            .flush()
+            .await
+            .map_err(|error| inspector_write_error("commit captures to .lpm/inspector.db", error));
+        (ended, committed)
+    })
 }
 
 async fn read_capture_entries(

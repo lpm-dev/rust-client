@@ -22,40 +22,42 @@ pub struct AuditEntry {
 }
 
 /// Get the vault audit log.
-pub async fn get_audit_log(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    cursor: Option<&str>,
-) -> Result<AuditResponse, SyncError> {
-    let client = sync_http_client()?;
-    let mut url = format!(
-        "{registry_url}/api/vaults/{}/audit",
-        url_path_segment(vault_id)
-    );
-    if let Some(c) = cursor {
-        url = format!("{url}?cursor={}", url_path_segment(c));
-    }
+pub fn get_audit_log<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    cursor: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<AuditResponse, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        let mut url = format!(
+            "{registry_url}/api/vaults/{}/audit",
+            url_path_segment(vault_id)
+        );
+        if let Some(c) = cursor {
+            url = format!("{url}?cursor={}", url_path_segment(c));
+        }
 
-    let response = client
-        .get(&url)
-        .bearer_auth(auth_token)
-        .timeout(sync_request_timeout(std::time::Duration::from_secs(30)))
-        .send()
-        .await
-        .map_err(super::http::network_error)?;
+        let response = client
+            .get(&url)
+            .bearer_auth(auth_token)
+            .timeout(sync_request_timeout(std::time::Duration::from_secs(30)))
+            .send()
+            .await
+            .map_err(super::http::network_error)?;
 
-    let status = response.status();
-    let result: AuditResponse = read_capped_json(response).await?;
+        let status = response.status();
+        let result: AuditResponse = read_capped_json(response).await?;
 
-    if !status.is_success() {
-        let message = result
-            .error
-            .unwrap_or_else(|| format!("server error: {status}"));
-        return Err(SyncError::http(status, message));
-    }
+        if !status.is_success() {
+            let message = result
+                .error
+                .unwrap_or_else(|| format!("server error: {status}"));
+            return Err(SyncError::http(status, message));
+        }
 
-    Ok(result)
+        Ok(result)
+    })
 }
 
 #[cfg(test)]

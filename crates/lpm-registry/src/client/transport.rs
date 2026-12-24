@@ -90,12 +90,12 @@ impl RegistryClient {
     }
 
     /// POST JSON with auth, returning the raw response (for callers that need status/headers).
-    pub async fn post_json_raw(
-        &self,
-        url: &str,
-        body: &serde_json::Value,
-    ) -> Result<reqwest::Response, LpmError> {
-        Ok(self.post_json_raw_with_credentials(url, body).await?.0)
+    pub fn post_json_raw<'fut>(
+        &'fut self,
+        url: &'fut str,
+        body: &'fut serde_json::Value,
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Response, LpmError>> {
+        Box::pin(async move { Ok(self.post_json_raw_with_credentials(url, body).await?.0) })
     }
 
     /// [`Self::post_json_raw`], with the credentials the request carried,
@@ -124,18 +124,20 @@ impl RegistryClient {
     /// Second-factor challenges remain command errors and never trigger a
     /// refresh. Returns the bearer from the successful attempt, including
     /// any automatic refresh.
-    pub async fn post_json_with_second_factor_and_bearer(
-        &self,
-        url: &str,
-        body: &serde_json::Value,
-        proof: Option<SecondFactorProof<'_>>,
+    pub fn post_json_with_second_factor_and_bearer<'fut>(
+        &'fut self,
+        url: &'fut str,
+        body: &'fut serde_json::Value,
+        proof: Option<SecondFactorProof<'fut>>,
         command: &'static str,
         operation: &'static str,
-    ) -> Result<(serde_json::Value, SecretString), LpmError> {
-        let (answer, bearer, ()) = self
-            .post_json_with_second_factor_holding(url, body, proof, command, operation, || ())
-            .await?;
-        Ok((answer, bearer))
+    ) -> lpm_common::BoxFuture<'fut, Result<(serde_json::Value, SecretString), LpmError>> {
+        Box::pin(async move {
+            let (answer, bearer, ()) = self
+                .post_json_with_second_factor_holding(url, body, proof, command, operation, || ())
+                .await?;
+            Ok((answer, bearer))
+        })
     }
 
     /// [`Self::post_json_with_second_factor_and_bearer`] for a request whose
@@ -146,30 +148,35 @@ impl RegistryClient {
     /// to drop once it has stored what the answer gave.
     ///
     /// [`DeferredTermination`]: lpm_common::termination::DeferredTermination
-    pub async fn post_json_with_second_factor_and_bearer_deferring(
-        &self,
-        url: &str,
-        body: &serde_json::Value,
-        proof: Option<SecondFactorProof<'_>>,
+    pub fn post_json_with_second_factor_and_bearer_deferring<'fut>(
+        &'fut self,
+        url: &'fut str,
+        body: &'fut serde_json::Value,
+        proof: Option<SecondFactorProof<'fut>>,
         command: &'static str,
         operation: &'static str,
-    ) -> Result<
-        (
-            serde_json::Value,
-            SecretString,
-            lpm_common::termination::DeferredTermination,
-        ),
-        LpmError,
+    ) -> lpm_common::BoxFuture<
+        'fut,
+        Result<
+            (
+                serde_json::Value,
+                SecretString,
+                lpm_common::termination::DeferredTermination,
+            ),
+            LpmError,
+        >,
     > {
-        self.post_json_with_second_factor_holding(
-            url,
-            body,
-            proof,
-            command,
-            operation,
-            lpm_common::termination::DeferredTermination::begin,
-        )
-        .await
+        Box::pin(async move {
+            self.post_json_with_second_factor_holding(
+                url,
+                body,
+                proof,
+                command,
+                operation,
+                lpm_common::termination::DeferredTermination::begin,
+            )
+            .await
+        })
     }
 
     /// The POST of [`Self::post_json_with_second_factor_and_bearer`], calling
@@ -291,13 +298,15 @@ impl RegistryClient {
     /// distinguish a bounded 4xx rejection from an ambiguous transport or
     /// server failure. Network failures are returned without an automatic
     /// retry so the caller's durable recovery record remains authoritative.
-    pub async fn post_json_raw_status(
-        &self,
-        url: &str,
-        body: &serde_json::Value,
-    ) -> Result<reqwest::Response, LpmError> {
-        let request = self.post_json_request(url, body).await?;
-        self.send_built_once_preserving_status(request).await
+    pub fn post_json_raw_status<'fut>(
+        &'fut self,
+        url: &'fut str,
+        body: &'fut serde_json::Value,
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Response, LpmError>> {
+        Box::pin(async move {
+            let request = self.post_json_request(url, body).await?;
+            self.send_built_once_preserving_status(request).await
+        })
     }
 
     /// A POST of `body` as JSON to `url`, with the bearer.
@@ -394,25 +403,30 @@ impl RegistryClient {
 
     /// Issue one anonymous health request without install-grade retries.
     /// Diagnostic callers apply their own whole-operation deadline.
-    pub async fn diagnostic_health_check_once(&self) -> Result<bool, LpmError> {
-        let raw_url = format!("{}/api/registry/health", self.base_url);
-        let mut parsed = reqwest::Url::parse(&raw_url)
-            .map_err(|error| LpmError::Network(format!("invalid registry health URL: {error}")))?;
-        parsed
-            .set_username("")
-            .map_err(|_| LpmError::Network("registry health URL cannot contain userinfo".into()))?;
-        parsed
-            .set_password(None)
-            .map_err(|_| LpmError::Network("registry health URL cannot contain userinfo".into()))?;
-        let url = parsed.to_string();
-        let request = self
-            .build_get_with_posture(&url, AuthPosture::AnonymousOnly)
-            .await?;
-        Ok(self
-            .send_once_following_in_scope_redirects(request)
-            .await?
-            .status()
-            .is_success())
+    pub fn diagnostic_health_check_once<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<bool, LpmError>> {
+        Box::pin(async move {
+            let raw_url = format!("{}/api/registry/health", self.base_url);
+            let mut parsed = reqwest::Url::parse(&raw_url).map_err(|error| {
+                LpmError::Network(format!("invalid registry health URL: {error}"))
+            })?;
+            parsed.set_username("").map_err(|_| {
+                LpmError::Network("registry health URL cannot contain userinfo".into())
+            })?;
+            parsed.set_password(None).map_err(|_| {
+                LpmError::Network("registry health URL cannot contain userinfo".into())
+            })?;
+            let url = parsed.to_string();
+            let request = self
+                .build_get_with_posture(&url, AuthPosture::AnonymousOnly)
+                .await?;
+            Ok(self
+                .send_once_following_in_scope_redirects(request)
+                .await?
+                .status()
+                .is_success())
+        })
     }
 
     /// POST JSON once, refresh on a bearer 401, then retry the operation once.
@@ -422,27 +436,29 @@ impl RegistryClient {
     /// carries that no answer may repeat, such as a token it hands over,
     /// which those credentials hold too; a 401's refusal leaves them all
     /// out.
-    pub async fn post_json_raw_status_with_recovery(
-        &self,
-        url: &str,
-        body: &serde_json::Value,
-        body_secrets: &[&str],
-    ) -> Result<(reqwest::Response, SentCredentials), LpmError> {
-        self.execute_with_recovery(AuthPosture::AuthRequired, || async {
-            let request = self.post_json_request(url, body).await?;
-            let credentials =
-                SentCredentials::of(request.headers()).with(body_secrets.iter().copied());
-            let response = self.send_built_once_preserving_status(request).await?;
-            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-                let origin = self.registry_origin(response.url());
-                let secrets = credentials.secrets();
-                let facts = AnswerFacts::from_headers(response.headers(), &secrets);
-                let text = read_capped_error_text(response).await;
-                return Err(unauthorized(&facts, &text, &origin, &secrets));
-            }
-            Ok((response, credentials))
+    pub fn post_json_raw_status_with_recovery<'fut>(
+        &'fut self,
+        url: &'fut str,
+        body: &'fut serde_json::Value,
+        body_secrets: &'fut [&'fut str],
+    ) -> lpm_common::BoxFuture<'fut, Result<(reqwest::Response, SentCredentials), LpmError>> {
+        Box::pin(async move {
+            self.execute_with_recovery(AuthPosture::AuthRequired, || async {
+                let request = self.post_json_request(url, body).await?;
+                let credentials =
+                    SentCredentials::of(request.headers()).with(body_secrets.iter().copied());
+                let response = self.send_built_once_preserving_status(request).await?;
+                if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    let origin = self.registry_origin(response.url());
+                    let secrets = credentials.secrets();
+                    let facts = AnswerFacts::from_headers(response.headers(), &secrets);
+                    let text = read_capped_error_text(response).await;
+                    return Err(unauthorized(&facts, &text, &origin, &secrets));
+                }
+                Ok((response, credentials))
+            })
+            .await
         })
-        .await
     }
 
     /// Build a GET request with auth headers (defaults to `AuthRequired`
@@ -570,29 +586,33 @@ impl RegistryClient {
     /// checks do. Whether this client now sends one; never when it has a
     /// credential of its own. An exchange that failed is
     /// [`LpmError::CiReadExchangeFailed`], with its reason.
-    pub async fn obtain_ci_read_token_for_reads(&self) -> Result<bool, LpmError> {
-        if self.has_bearer_for_posture(AuthPosture::AuthRequired)? {
-            return Ok(false);
-        }
-        let upfront = match self
-            .ci_read
-            .as_ref()
-            .filter(|credential| credential.serves(&self.base_url))
-        {
-            Some(credential) => {
-                credential
-                    .obtain(self, None, super::ci_read::CiReadPurpose::Upfront)
-                    .await
+    pub fn obtain_ci_read_token_for_reads<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<bool, LpmError>> {
+        Box::pin(async move {
+            if self.has_bearer_for_posture(AuthPosture::AuthRequired)? {
+                return Ok(false);
             }
-            None => false,
-        };
-        if upfront {
-            return Ok(true);
-        }
-        match self.ci_read_exchange_failure() {
-            Some(reason) => Err(LpmError::CiReadExchangeFailed(reason)),
-            None => Ok(false),
-        }
+            let upfront = match self
+                .ci_read
+                .as_ref()
+                .filter(|credential| credential.serves(&self.base_url))
+            {
+                Some(credential) => {
+                    credential
+                        .obtain(self, None, super::ci_read::CiReadPurpose::Upfront)
+                        .await
+                }
+                None => false,
+            };
+            if upfront {
+                return Ok(true);
+            }
+            match self.ci_read_exchange_failure() {
+                Some(reason) => Err(LpmError::CiReadExchangeFailed(reason)),
+                None => Ok(false),
+            }
+        })
     }
 
     /// Exchanges the CI job's OIDC identity for a read token after a package

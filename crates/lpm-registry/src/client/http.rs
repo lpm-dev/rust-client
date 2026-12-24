@@ -384,48 +384,50 @@ impl HttpClients {
     ///
     /// An origin with `.npmrc` TLS settings of its own reads their files on
     /// each call.
-    pub async fn tls_client_builder_for(
-        &self,
-        url: &str,
-    ) -> Result<reqwest::ClientBuilder, LpmError> {
-        let configured = OriginKey::from_request_url(url).and_then(|origin| {
-            let per_origin = self.tls_overrides.per_origin.get(&origin)?.clone();
-            Some((origin, per_origin))
-        });
-        let Some((origin, per_origin)) = configured else {
-            return RegistryClient::tls_client_builder(
-                &self.tls_overrides,
-                self.global_identity
-                    .as_ref()
-                    .map(|loaded| loaded.identity.clone()),
-            );
-        };
-        let preloaded_cert_pem = match self.lazy_identity_material(&origin) {
-            Some(Ok(material)) => Some(Arc::clone(&material.cert_pem)),
-            Some(Err(error)) => return Err(LpmError::Cert(error.to_string())),
-            None => None,
-        };
-        let global = Arc::clone(&self.tls_overrides);
-        let passphrase = Arc::clone(&self.passphrase);
-        let global_identity = self.global_identity.clone();
-        let material_budget = Arc::clone(&self.tls_material_budget);
-        tokio::task::spawn_blocking(move || {
-            let material = read_origin_tls_material(
-                &global,
-                &per_origin,
-                &origin,
-                passphrase.as_ref(),
-                global_identity.as_deref(),
-                preloaded_cert_pem.as_ref(),
-                &material_budget,
-            )?;
-            RegistryClient::tls_client_builder(
-                &material.overrides,
-                material.identity.map(|loaded| loaded.identity),
-            )
+    pub fn tls_client_builder_for<'fut>(
+        &'fut self,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::ClientBuilder, LpmError>> {
+        Box::pin(async move {
+            let configured = OriginKey::from_request_url(url).and_then(|origin| {
+                let per_origin = self.tls_overrides.per_origin.get(&origin)?.clone();
+                Some((origin, per_origin))
+            });
+            let Some((origin, per_origin)) = configured else {
+                return RegistryClient::tls_client_builder(
+                    &self.tls_overrides,
+                    self.global_identity
+                        .as_ref()
+                        .map(|loaded| loaded.identity.clone()),
+                );
+            };
+            let preloaded_cert_pem = match self.lazy_identity_material(&origin) {
+                Some(Ok(material)) => Some(Arc::clone(&material.cert_pem)),
+                Some(Err(error)) => return Err(LpmError::Cert(error.to_string())),
+                None => None,
+            };
+            let global = Arc::clone(&self.tls_overrides);
+            let passphrase = Arc::clone(&self.passphrase);
+            let global_identity = self.global_identity.clone();
+            let material_budget = Arc::clone(&self.tls_material_budget);
+            tokio::task::spawn_blocking(move || {
+                let material = read_origin_tls_material(
+                    &global,
+                    &per_origin,
+                    &origin,
+                    passphrase.as_ref(),
+                    global_identity.as_deref(),
+                    preloaded_cert_pem.as_ref(),
+                    &material_budget,
+                )?;
+                RegistryClient::tls_client_builder(
+                    &material.overrides,
+                    material.identity.map(|loaded| loaded.identity),
+                )
+            })
+            .await
+            .map_err(|error| LpmError::Cert(format!("TLS client builder task failed: {error}")))?
         })
-        .await
-        .map_err(|error| LpmError::Cert(format!("TLS client builder task failed: {error}")))?
     }
 
     /// Look up (or lazily build) a client for `url`. Returns the eager
@@ -440,8 +442,11 @@ impl HttpClients {
     ///
     /// Single-flight is keyed by origin, so matching callers share one build
     /// while unrelated origins can build independently.
-    pub async fn for_url(&self, url: &str) -> Result<reqwest::Client, LpmError> {
-        self.for_url_pool(url, ClientPool::General).await
+    pub fn for_url<'fut>(
+        &'fut self,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Client, LpmError>> {
+        Box::pin(async move { self.for_url_pool(url, ClientPool::General).await })
     }
 
     pub(super) async fn for_destination(
@@ -471,27 +476,40 @@ impl HttpClients {
     /// Resolve the configuration-equivalent client from the dedicated
     /// policy metadata connection pool, rotating across lanes to avoid
     /// single-connection HTTP/2 flow-control serialization on large packuments.
-    pub async fn for_policy_metadata_url(&self, url: &str) -> Result<reqwest::Client, LpmError> {
-        let lane = self.next_policy_lane();
-        self.for_policy_metadata_url_lane(url, lane).await
+    pub fn for_policy_metadata_url<'fut>(
+        &'fut self,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Client, LpmError>> {
+        Box::pin(async move {
+            let lane = self.next_policy_lane();
+            self.for_policy_metadata_url_lane(url, lane).await
+        })
     }
 
     /// Resolve the redirect-disabled client for a request that moves a
     /// tarball. It has no read timeout, which in reqwest also bounds the
     /// wait for response headers while the body uploads; the request's own
     /// total timeout bounds it instead.
-    pub async fn for_transfer_url(&self, url: &str) -> Result<reqwest::Client, LpmError> {
-        self.for_url_pool(url, ClientPool::Transfer).await
+    pub fn for_transfer_url<'fut>(
+        &'fut self,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Client, LpmError>> {
+        Box::pin(async move { self.for_url_pool(url, ClientPool::Transfer).await })
     }
 
     /// Resolve a redirect-disabled client for one explicit redirect hop.
     /// Successive requests rotate across the origin's request lanes.
-    pub async fn for_manual_redirect_url(&self, url: &str) -> Result<reqwest::Client, LpmError> {
-        let lane = self
-            .next_request_lane
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.for_url_pool(url, ClientPool::ManualRedirect(lane))
-            .await
+    pub fn for_manual_redirect_url<'fut>(
+        &'fut self,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Client, LpmError>> {
+        Box::pin(async move {
+            let lane = self
+                .next_request_lane
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.for_url_pool(url, ClientPool::ManualRedirect(lane))
+                .await
+        })
     }
 
     /// Resolve the redirect-disabled client that carries every LPM Firewall
@@ -832,11 +850,8 @@ fn read_origin_tls_material<'a>(
 impl lpm_http::ReplayableHttpClientProvider for HttpClients {
     type Error = LpmError;
 
-    fn client_for_url(
-        &self,
-        url: &reqwest::Url,
-    ) -> impl std::future::Future<Output = Result<reqwest::Client, Self::Error>> + Send {
-        self.for_manual_redirect_url(url.as_str())
+    async fn client_for_url(&self, url: &reqwest::Url) -> Result<reqwest::Client, Self::Error> {
+        self.for_manual_redirect_url(url.as_str()).await
     }
 }
 
@@ -909,11 +924,8 @@ pub(super) struct TransferClientProvider<'a>(pub(super) &'a HttpClients);
 impl lpm_http::ReplayableHttpClientProvider for TransferClientProvider<'_> {
     type Error = LpmError;
 
-    fn client_for_url(
-        &self,
-        url: &reqwest::Url,
-    ) -> impl std::future::Future<Output = Result<reqwest::Client, Self::Error>> + Send {
-        self.0.for_transfer_url(url.as_str())
+    async fn client_for_url(&self, url: &reqwest::Url) -> Result<reqwest::Client, Self::Error> {
+        self.0.for_transfer_url(url.as_str()).await
     }
 }
 

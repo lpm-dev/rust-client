@@ -172,35 +172,39 @@ pub(super) async fn list_remote_from_url(
 }
 
 /// List all cloud env projects for the authenticated user.
-pub async fn list_remote(
-    registry_url: &str,
-    auth_token: &str,
-) -> Result<Vec<RemoteVault>, SyncError> {
-    list_remote_from_url(&format!("{registry_url}/api/vaults"), auth_token).await
+pub fn list_remote<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<Vec<RemoteVault>, SyncError>> {
+    Box::pin(async move {
+        list_remote_from_url(&format!("{registry_url}/api/vaults"), auth_token).await
+    })
 }
 
 /// Push a vault to the cloud (personal sync).
-pub async fn push(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    secrets: &HashMap<String, String>,
+pub fn push<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    secrets: &'fut HashMap<String, String>,
     expected_version: Option<i32>,
     force: bool,
-) -> Result<PushResponse, SyncError> {
-    let secrets_json =
-        serde_json::to_string(secrets).map_err(|e| format!("failed to serialize secrets: {e}"))?;
+) -> lpm_common::BoxFuture<'fut, Result<PushResponse, SyncError>> {
+    Box::pin(async move {
+        let secrets_json = serde_json::to_string(secrets)
+            .map_err(|e| format!("failed to serialize secrets: {e}"))?;
 
-    push_raw(
-        registry_url,
-        auth_token,
-        vault_id,
-        &secrets_json,
-        expected_version,
-        force,
-        None,
-    )
-    .await
+        push_raw(
+            registry_url,
+            auth_token,
+            vault_id,
+            &secrets_json,
+            expected_version,
+            force,
+            None,
+        )
+        .await
+    })
 }
 
 /// Optional metadata sent alongside a vault push.
@@ -337,107 +341,117 @@ async fn read_current_push_version(
     }
 }
 
-pub async fn personal_version_preflight(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-) -> Result<Option<RemoteVaultRevision>, SyncError> {
-    let client = sync_http_client()?;
-    let url = format!(
-        "{registry_url}/api/vaults/{}/sync",
-        url_path_segment(vault_id)
-    );
-    read_current_push_version(client, &url, auth_token, vault_id).await
+pub fn personal_version_preflight<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<Option<RemoteVaultRevision>, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        let url = format!(
+            "{registry_url}/api/vaults/{}/sync",
+            url_path_segment(vault_id)
+        );
+        read_current_push_version(client, &url, auth_token, vault_id).await
+    })
 }
 
 /// Push pre-serialized JSON to the cloud. Used when pushing all environments.
-pub async fn push_raw(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    secrets_json: &str,
+pub fn push_raw<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    secrets_json: &'fut str,
     expected_version: Option<i32>,
     force: bool,
-    metadata: Option<&PushMetadata<'_>>,
-) -> Result<PushResponse, SyncError> {
-    push_raw_with_options(
-        registry_url,
-        auth_token,
-        vault_id,
-        secrets_json,
-        PersonalPushOptions {
-            expected_version,
-            expected_principal_id: None,
-            force,
-            metadata,
-        },
-    )
-    .await
+    metadata: Option<&'fut PushMetadata<'fut>>,
+) -> lpm_common::BoxFuture<'fut, Result<PushResponse, SyncError>> {
+    Box::pin(async move {
+        push_raw_with_options(
+            registry_url,
+            auth_token,
+            vault_id,
+            secrets_json,
+            PersonalPushOptions {
+                expected_version,
+                expected_principal_id: None,
+                force,
+                metadata,
+            },
+        )
+        .await
+    })
 }
 
-pub async fn push_raw_with_options(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    secrets_json: &str,
-    options: PersonalPushOptions<'_>,
-) -> Result<PushResponse, SyncError> {
-    push_raw_with_project_rotation(
-        registry_url,
-        auth_token,
-        vault_id,
-        secrets_json,
-        options,
-        false,
-    )
-    .await
+pub fn push_raw_with_options<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    secrets_json: &'fut str,
+    options: PersonalPushOptions<'fut>,
+) -> lpm_common::BoxFuture<'fut, Result<PushResponse, SyncError>> {
+    Box::pin(async move {
+        push_raw_with_project_rotation(
+            registry_url,
+            auth_token,
+            vault_id,
+            secrets_json,
+            options,
+            false,
+        )
+        .await
+    })
 }
 
-pub async fn push_raw_with_project_rotation(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    secrets_json: &str,
-    options: PersonalPushOptions<'_>,
+pub fn push_raw_with_project_rotation<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    secrets_json: &'fut str,
+    options: PersonalPushOptions<'fut>,
     rotate_project_key: bool,
-) -> Result<PushResponse, SyncError> {
-    push_raw_inner(
-        registry_url,
-        auth_token,
-        vault_id,
-        secrets_json,
-        options,
-        rotate_project_key,
-        None,
-    )
-    .await
+) -> lpm_common::BoxFuture<'fut, Result<PushResponse, SyncError>> {
+    Box::pin(async move {
+        push_raw_inner(
+            registry_url,
+            auth_token,
+            vault_id,
+            secrets_json,
+            options,
+            rotate_project_key,
+            None,
+        )
+        .await
+    })
 }
 
 /// Rewrites `pulled`, the vault as this principal just pulled it, under a new
 /// project key. The write is conditional on `pulled`'s version on the server,
 /// so the vault isn't pulled and decrypted a second time to check it.
-pub async fn push_rotated_project_key(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    pulled: &PulledPersonalVault,
+pub fn push_rotated_project_key<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    pulled: &'fut PulledPersonalVault,
     revoke_ci: bool,
-) -> Result<PushResponse, SyncError> {
-    push_raw_inner(
-        registry_url,
-        auth_token,
-        vault_id,
-        &pulled.raw_json,
-        PersonalPushOptions {
-            expected_version: Some(pulled.version),
-            expected_principal_id: Some(&pulled.principal_id),
-            force: false,
-            metadata: None,
-        },
-        revoke_ci,
-        Some(pulled),
-    )
-    .await
+) -> lpm_common::BoxFuture<'fut, Result<PushResponse, SyncError>> {
+    Box::pin(async move {
+        push_raw_inner(
+            registry_url,
+            auth_token,
+            vault_id,
+            &pulled.raw_json,
+            PersonalPushOptions {
+                expected_version: Some(pulled.version),
+                expected_principal_id: Some(&pulled.principal_id),
+                force: false,
+                metadata: None,
+            },
+            revoke_ci,
+            Some(pulled),
+        )
+        .await
+    })
 }
 
 async fn push_raw_inner(
@@ -700,29 +714,33 @@ async fn push_raw_inner(
     Err("force push exhausted its bounded conflict retries".into())
 }
 
+pub type PulledPersonalSecrets = (HashMap<String, String>, i32);
+
 /// Pull a vault from the cloud (personal sync).
-pub async fn pull(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-) -> Result<(HashMap<String, String>, i32), SyncError> {
-    pull_bound_to_principal(registry_url, auth_token, vault_id, None).await
+pub fn pull<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<PulledPersonalSecrets, SyncError>> {
+    Box::pin(async move { pull_bound_to_principal(registry_url, auth_token, vault_id, None).await })
 }
 
-pub async fn pull_bound_to_principal(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    expected_principal_id: Option<&str>,
-) -> Result<(HashMap<String, String>, i32), SyncError> {
-    let pulled =
-        pull_raw_bound_to_principal(registry_url, auth_token, vault_id, expected_principal_id)
-            .await?;
-    let secrets = crate::selected_environment::parse(&pulled.raw_json, "default")
-        .map_err(|error| format!("failed to parse decrypted secrets: {error}"))?
-        .into_selected()
-        .unwrap_or_default();
-    Ok((secrets, pulled.version))
+pub fn pull_bound_to_principal<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    expected_principal_id: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<PulledPersonalSecrets, SyncError>> {
+    Box::pin(async move {
+        let pulled =
+            pull_raw_bound_to_principal(registry_url, auth_token, vault_id, expected_principal_id)
+                .await?;
+        let secrets = crate::selected_environment::parse(&pulled.raw_json, "default")
+            .map_err(|error| format!("failed to parse decrypted secrets: {error}"))?
+            .into_selected()
+            .unwrap_or_default();
+        Ok((secrets, pulled.version))
+    })
 }
 
 #[derive(Debug)]
@@ -734,59 +752,71 @@ pub struct PulledPersonalVault {
 }
 
 /// Pull and return the raw decrypted JSON (for callers that handle environments themselves).
-pub async fn pull_raw(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-) -> Result<(zeroize::Zeroizing<String>, i32), SyncError> {
-    let pulled = pull_raw_bound(registry_url, auth_token, vault_id).await?;
-    Ok((pulled.raw_json, pulled.version))
+pub fn pull_raw<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(zeroize::Zeroizing<String>, i32), SyncError>> {
+    Box::pin(async move {
+        let pulled = pull_raw_bound(registry_url, auth_token, vault_id).await?;
+        Ok((pulled.raw_json, pulled.version))
+    })
 }
 
-pub async fn pull_raw_bound(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-) -> Result<PulledPersonalVault, SyncError> {
-    pull_raw_bound_to_principal(registry_url, auth_token, vault_id, None).await
+pub fn pull_raw_bound<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<PulledPersonalVault, SyncError>> {
+    Box::pin(
+        async move { pull_raw_bound_to_principal(registry_url, auth_token, vault_id, None).await },
+    )
 }
 
-pub async fn pull_raw_bound_to_principal(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    expected_principal_id: Option<&str>,
-) -> Result<PulledPersonalVault, SyncError> {
-    pull_raw_authenticated(registry_url, auth_token, vault_id, expected_principal_id).await
+pub fn pull_raw_bound_to_principal<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    expected_principal_id: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<PulledPersonalVault, SyncError>> {
+    Box::pin(async move {
+        pull_raw_authenticated(registry_url, auth_token, vault_id, expected_principal_id).await
+    })
 }
 
 /// Pull the authoritative plaintext and version without an implicit migration
 /// write. Rotation must perform exactly one CAS write against the version it
 /// just read.
-pub async fn pull_raw_for_rotation(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-) -> Result<(zeroize::Zeroizing<String>, i32), SyncError> {
-    let pulled = pull_raw_for_rotation_bound(registry_url, auth_token, vault_id).await?;
-    Ok((pulled.raw_json, pulled.version))
+pub fn pull_raw_for_rotation<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(zeroize::Zeroizing<String>, i32), SyncError>> {
+    Box::pin(async move {
+        let pulled = pull_raw_for_rotation_bound(registry_url, auth_token, vault_id).await?;
+        Ok((pulled.raw_json, pulled.version))
+    })
 }
 
-pub async fn pull_raw_for_rotation_bound(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-) -> Result<PulledPersonalVault, SyncError> {
-    pull_raw_for_rotation_bound_to_principal(registry_url, auth_token, vault_id, None).await
+pub fn pull_raw_for_rotation_bound<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<PulledPersonalVault, SyncError>> {
+    Box::pin(async move {
+        pull_raw_for_rotation_bound_to_principal(registry_url, auth_token, vault_id, None).await
+    })
 }
 
-pub async fn pull_raw_for_rotation_bound_to_principal(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    expected_principal_id: Option<&str>,
-) -> Result<PulledPersonalVault, SyncError> {
-    pull_raw_authenticated(registry_url, auth_token, vault_id, expected_principal_id).await
+pub fn pull_raw_for_rotation_bound_to_principal<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    expected_principal_id: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<PulledPersonalVault, SyncError>> {
+    Box::pin(async move {
+        pull_raw_authenticated(registry_url, auth_token, vault_id, expected_principal_id).await
+    })
 }
 
 async fn pull_raw_authenticated(
@@ -902,33 +932,37 @@ async fn pull_raw_authenticated_with_key(
 /// Unlike [`pull`] which always returns "default", this extracts the
 /// requested environment from the multi-env payload. Returns an empty
 /// map if the requested env doesn't exist in the cloud vault.
-pub async fn pull_env(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    env_name: &str,
-) -> Result<(HashMap<String, String>, i32), SyncError> {
-    pull_env_bound_to_principal(registry_url, auth_token, vault_id, env_name, None).await
+pub fn pull_env<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    env_name: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<PulledPersonalSecrets, SyncError>> {
+    Box::pin(async move {
+        pull_env_bound_to_principal(registry_url, auth_token, vault_id, env_name, None).await
+    })
 }
 
-pub async fn pull_env_bound_to_principal(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    env_name: &str,
-    expected_principal_id: Option<&str>,
-) -> Result<(HashMap<String, String>, i32), SyncError> {
-    let pulled =
-        pull_raw_bound_to_principal(registry_url, auth_token, vault_id, expected_principal_id)
-            .await?;
-    let raw_json = pulled.raw_json;
-    let version = pulled.version;
+pub fn pull_env_bound_to_principal<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    env_name: &'fut str,
+    expected_principal_id: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<PulledPersonalSecrets, SyncError>> {
+    Box::pin(async move {
+        let pulled =
+            pull_raw_bound_to_principal(registry_url, auth_token, vault_id, expected_principal_id)
+                .await?;
+        let raw_json = pulled.raw_json;
+        let version = pulled.version;
 
-    let secrets = crate::selected_environment::parse(&raw_json, env_name)
-        .map_err(|error| format!("failed to parse decrypted secrets: {error}"))?
-        .into_selected()
-        .unwrap_or_default();
-    Ok((secrets, version))
+        let secrets = crate::selected_environment::parse(&raw_json, env_name)
+            .map_err(|error| format!("failed to parse decrypted secrets: {error}"))?
+            .into_selected()
+            .unwrap_or_default();
+        Ok((secrets, version))
+    })
 }
 
 fn validate_expected_principal(

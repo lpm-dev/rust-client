@@ -385,19 +385,21 @@ impl BfsWalker {
     ///
     /// `LPM_WALKER=stream` selects the continuous-stream walker;
     /// default is the level-step BFS walker.
-    pub async fn run(mut self) -> Result<WalkerSummary, WalkerError> {
-        // Allow overriding the npm fan-out at runtime via `LPM_NPM_FANOUT`.
-        if let Ok(s) = std::env::var("LPM_NPM_FANOUT")
-            && let Ok(n) = s.parse::<usize>()
-            && n > 0
-        {
-            self.npm_fanout = n.min(MAX_NPM_FANOUT);
-        }
-        if std::env::var("LPM_WALKER").as_deref() == Ok("stream") {
-            self.run_stream().await
-        } else {
-            self.run_bfs().await
-        }
+    pub fn run(mut self) -> lpm_common::BoxFuture<'static, Result<WalkerSummary, WalkerError>> {
+        Box::pin(async move {
+            // Allow overriding the npm fan-out at runtime via `LPM_NPM_FANOUT`.
+            if let Ok(s) = std::env::var("LPM_NPM_FANOUT")
+                && let Ok(n) = s.parse::<usize>()
+                && n > 0
+            {
+                self.npm_fanout = n.min(MAX_NPM_FANOUT);
+            }
+            if std::env::var("LPM_WALKER").as_deref() == Ok("stream") {
+                self.run_stream().await
+            } else {
+                self.run_bfs().await
+            }
+        })
     }
 
     /// Level-step BFS walker. Each level partitions names by route,

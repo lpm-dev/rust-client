@@ -148,13 +148,13 @@ pub(crate) fn global() -> &'static TrustStore {
 
 /// Verify `body` like [`super::verify_sigstore_bundle`], fetching
 /// Sigstore's current trust root as `refresh` says.
-pub async fn verify_sigstore_bundle_refreshing(
-    body: &[u8],
-    expectations: &IdentityExpectations,
+pub fn verify_sigstore_bundle_refreshing<'fut>(
+    body: &'fut [u8],
+    expectations: &'fut IdentityExpectations,
     options: VerifyOptions,
     refresh: TrustRefresh,
-) -> Result<VerifiedProvenance, VerifyError> {
-    global().verify(body, expectations, options, refresh).await
+) -> lpm_common::BoxFuture<'fut, Result<VerifiedProvenance, VerifyError>> {
+    Box::pin(async move { global().verify(body, expectations, options, refresh).await })
 }
 
 /// Verify `body` against the trust root built into this binary, ignoring

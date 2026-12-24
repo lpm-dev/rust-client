@@ -96,22 +96,27 @@ impl TarballBodyRetry {
     /// Waits out the backoff and returns `Ok` when the tarball should be
     /// requested again. Returns the failure itself when it is not a transport
     /// failure or when [`TARBALL_BODY_ATTEMPTS`] are spent.
-    pub async fn before_retry(&mut self, error: TarballBodyError) -> Result<(), LpmError> {
-        let TarballBodyError::Transport(error) = error else {
-            return Err(error.into());
-        };
-        self.failures += 1;
-        if self.failures >= TARBALL_BODY_ATTEMPTS {
-            return Err(error);
-        }
-        let delay = super::transport::body_retry_delay(self.failures);
-        tracing::debug!(
-            failures = self.failures,
-            delay_ms = delay.as_millis() as u64,
-            "requesting tarball again after its body failed: {error}"
-        );
-        tokio::time::sleep(delay).await;
-        Ok(())
+    pub fn before_retry<'fut>(
+        &'fut mut self,
+        error: TarballBodyError,
+    ) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+        Box::pin(async move {
+            let TarballBodyError::Transport(error) = error else {
+                return Err(error.into());
+            };
+            self.failures += 1;
+            if self.failures >= TARBALL_BODY_ATTEMPTS {
+                return Err(error);
+            }
+            let delay = super::transport::body_retry_delay(self.failures);
+            tracing::debug!(
+                failures = self.failures,
+                delay_ms = delay.as_millis() as u64,
+                "requesting tarball again after its body failed: {error}"
+            );
+            tokio::time::sleep(delay).await;
+            Ok(())
+        })
     }
 }
 
@@ -169,15 +174,18 @@ impl CompressedTarballSpoolBudget {
 /// several incomplete downloads cannot deadlock while incrementally competing
 /// for the remaining capacity. Excess capacity is returned after the spool
 /// completes and its actual size is known.
-pub async fn reserve_compressed_tarball_spool(
+pub fn reserve_compressed_tarball_spool(
     content_length: Option<u64>,
     per_archive_limit: u64,
-) -> Result<CompressedTarballSpoolReservation, LpmError> {
-    static BUDGET: std::sync::OnceLock<CompressedTarballSpoolBudget> = std::sync::OnceLock::new();
-    BUDGET
-        .get_or_init(|| CompressedTarballSpoolBudget::new(MAX_COMPRESSED_TARBALL_SPOOL_BYTES))
-        .reserve(content_length, per_archive_limit)
-        .await
+) -> lpm_common::BoxFuture<'static, Result<CompressedTarballSpoolReservation, LpmError>> {
+    Box::pin(async move {
+        static BUDGET: std::sync::OnceLock<CompressedTarballSpoolBudget> =
+            std::sync::OnceLock::new();
+        BUDGET
+            .get_or_init(|| CompressedTarballSpoolBudget::new(MAX_COMPRESSED_TARBALL_SPOOL_BYTES))
+            .reserve(content_length, per_archive_limit)
+            .await
+    })
 }
 
 impl RegistryClient {
@@ -216,19 +224,24 @@ impl RegistryClient {
     ///
     /// Note: This method buffers the entire tarball in memory. For install flows,
     /// prefer `download_tarball_to_file()` which spools to disk with bounded memory.
-    pub async fn download_tarball(&self, url: &str) -> Result<Vec<u8>, LpmError> {
-        self.check_tarball_url_scheme(url)?;
+    pub fn download_tarball<'fut>(
+        &'fut self,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<u8>, LpmError>> {
+        Box::pin(async move {
+            self.check_tarball_url_scheme(url)?;
 
-        let mut retry = TarballBodyRetry::default();
-        loop {
-            let response = self.send_lpm_tarball_with_recovery(url, None).await?;
-            match read_buffered_tarball_response(response, MAX_COMPRESSED_TARBALL_SIZE as usize)
-                .await
-            {
-                Ok(bytes) => return Ok(bytes),
-                Err(error) => retry.before_retry(error).await?,
+            let mut retry = TarballBodyRetry::default();
+            loop {
+                let response = self.send_lpm_tarball_with_recovery(url, None).await?;
+                match read_buffered_tarball_response(response, MAX_COMPRESSED_TARBALL_SIZE as usize)
+                    .await
+                {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(error) => retry.before_retry(error).await?,
+                }
             }
-        }
+        })
     }
 
     /// Download a tarball to a temp file, computing SHA-512 as chunks arrive.
@@ -241,9 +254,14 @@ impl RegistryClient {
     /// Enforces `MAX_COMPRESSED_TARBALL_SIZE` (500 MB) during download.
     /// The temp file is created with restrictive permissions (0600) and is deleted
     /// when the `DownloadedTarball` is dropped.
-    pub async fn download_tarball_to_file(&self, url: &str) -> Result<DownloadedTarball, LpmError> {
-        self.download_tarball_to_file_with_limit(url, MAX_COMPRESSED_TARBALL_SIZE)
-            .await
+    pub fn download_tarball_to_file<'fut>(
+        &'fut self,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<DownloadedTarball, LpmError>> {
+        Box::pin(async move {
+            self.download_tarball_to_file_with_limit(url, MAX_COMPRESSED_TARBALL_SIZE)
+                .await
+        })
     }
 
     /// Download a tarball using an `.npmrc`-derived credential.
@@ -260,24 +278,32 @@ impl RegistryClient {
     /// caller is responsible for routing to the correct method
     /// (this one for npm-style tarballs; `download_tarball_to_file`
     /// for LPM tarballs that need the session bearer).
-    pub async fn download_tarball_to_file_with_auth(
-        &self,
-        url: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<DownloadedTarball, LpmError> {
-        self.download_tarball_to_file_with_auth_and_limit(url, auth, MAX_COMPRESSED_TARBALL_SIZE)
+    pub fn download_tarball_to_file_with_auth<'fut>(
+        &'fut self,
+        url: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<DownloadedTarball, LpmError>> {
+        Box::pin(async move {
+            self.download_tarball_to_file_with_auth_and_limit(
+                url,
+                auth,
+                MAX_COMPRESSED_TARBALL_SIZE,
+            )
             .await
+        })
     }
 
     /// Download a tarball with route-scoped npm auth and verify its SRI.
-    pub async fn download_tarball_to_file_with_auth_and_integrity(
-        &self,
-        url: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-        expected_integrity: &str,
-    ) -> Result<DownloadedTarball, LpmError> {
-        let downloaded = self.download_tarball_to_file_with_auth(url, auth).await?;
-        verify_downloaded_tarball_integrity(downloaded, expected_integrity).await
+    pub fn download_tarball_to_file_with_auth_and_integrity<'fut>(
+        &'fut self,
+        url: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+        expected_integrity: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<DownloadedTarball, LpmError>> {
+        Box::pin(async move {
+            let downloaded = self.download_tarball_to_file_with_auth(url, auth).await?;
+            verify_downloaded_tarball_integrity(downloaded, expected_integrity).await
+        })
     }
 
     pub(super) async fn download_tarball_to_file_with_auth_and_limit(
@@ -340,14 +366,16 @@ impl RegistryClient {
         name = "tarball_headers",
         skip_all
     )]
-    pub async fn download_tarball_streaming_with_auth(
-        &self,
-        url: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<reqwest::Response, LpmError> {
-        let destination = self.parse_and_check_tarball_destination(url)?;
-        self.download_tarball_streaming_with_auth_destination(&destination, auth)
-            .await
+    pub fn download_tarball_streaming_with_auth<'fut>(
+        &'fut self,
+        url: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Response, LpmError>> {
+        Box::pin(async move {
+            let destination = self.parse_and_check_tarball_destination(url)?;
+            self.download_tarball_streaming_with_auth_destination(&destination, auth)
+                .await
+        })
     }
 
     async fn download_tarball_streaming_with_auth_destination(
@@ -382,12 +410,14 @@ impl RegistryClient {
         name = "tarball_spool",
         skip_all
     )]
-    pub async fn spool_tarball_response(
-        &self,
+    pub fn spool_tarball_response<'fut>(
+        &'fut self,
         response: reqwest::Response,
-    ) -> Result<DownloadedTarball, TarballBodyError> {
-        self.spool_tarball_response_with_limit(response, MAX_COMPRESSED_TARBALL_SIZE)
-            .await
+    ) -> lpm_common::BoxFuture<'fut, Result<DownloadedTarball, TarballBodyError>> {
+        Box::pin(async move {
+            self.spool_tarball_response_with_limit(response, MAX_COMPRESSED_TARBALL_SIZE)
+                .await
+        })
     }
 
     /// Drain an already-authenticated tarball response into bounded memory for
@@ -399,12 +429,14 @@ impl RegistryClient {
         name = "tarball_spool",
         skip_all
     )]
-    pub async fn spool_tarball_response_adaptive(
-        &self,
+    pub fn spool_tarball_response_adaptive<'fut>(
+        &'fut self,
         response: reqwest::Response,
-    ) -> Result<AdaptiveDownloadedTarball, TarballBodyError> {
-        self.spool_tarball_response_adaptive_with_limit(response, MAX_COMPRESSED_TARBALL_SIZE)
-            .await
+    ) -> lpm_common::BoxFuture<'fut, Result<AdaptiveDownloadedTarball, TarballBodyError>> {
+        Box::pin(async move {
+            self.spool_tarball_response_adaptive_with_limit(response, MAX_COMPRESSED_TARBALL_SIZE)
+                .await
+        })
     }
 
     pub(super) async fn spool_tarball_response_adaptive_with_limit(
@@ -563,13 +595,15 @@ impl RegistryClient {
     ///
     /// `download_tarball_to_file()` uses the default `MAX_COMPRESSED_TARBALL_SIZE` (500 MB).
     /// This variant is exposed for testing the rejection path with smaller limits.
-    pub async fn download_tarball_to_file_with_limit(
-        &self,
-        url: &str,
+    pub fn download_tarball_to_file_with_limit<'fut>(
+        &'fut self,
+        url: &'fut str,
         max_compressed_size: u64,
-    ) -> Result<DownloadedTarball, LpmError> {
-        self.download_tarball_to_file_with_limit_and_accounting(url, max_compressed_size, None)
-            .await
+    ) -> lpm_common::BoxFuture<'fut, Result<DownloadedTarball, LpmError>> {
+        Box::pin(async move {
+            self.download_tarball_to_file_with_limit_and_accounting(url, max_compressed_size, None)
+                .await
+        })
     }
 
     async fn download_tarball_to_file_with_limit_and_accounting(
@@ -611,12 +645,14 @@ impl RegistryClient {
     /// [`TarballBodyRetry`]); cleanup of the partial staging directory is
     /// the store's responsibility (see
     /// `lpm_store::PackageStore::stream_and_store_package`).
-    pub async fn download_tarball_streaming(
-        &self,
-        url: &str,
-    ) -> Result<reqwest::Response, LpmError> {
-        self.download_tarball_streaming_with_accounting(url, None)
-            .await
+    pub fn download_tarball_streaming<'fut>(
+        &'fut self,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Response, LpmError>> {
+        Box::pin(async move {
+            self.download_tarball_streaming_with_accounting(url, None)
+                .await
+        })
     }
 
     async fn download_tarball_streaming_with_accounting(
@@ -685,109 +721,120 @@ impl RegistryClient {
     /// [`MAX_COMPRESSED_TARBALL_SIZE`] (500 MB). The streaming sibling
     /// [`Self::download_tarball_streaming_routed`] is preferable when the
     /// consumer can stream-extract.
-    pub async fn download_tarball_routed(
-        &self,
-        route_table: &crate::route::RouteTable,
-        name: &str,
-        url: &str,
-    ) -> Result<DownloadedTarball, LpmError> {
-        match route_table.route_for_package(name) {
-            crate::route::UpstreamRoute::Custom { target, auth } => {
-                let destination = self.parse_and_check_tarball_destination(url)?;
-                let auth = Self::custom_route_tarball_auth_parsed(
-                    &target.base_url,
-                    auth.as_deref(),
-                    destination.as_url(),
-                );
-                self.download_tarball_to_file_with_auth_destination(
-                    &destination,
-                    auth,
-                    MAX_COMPRESSED_TARBALL_SIZE,
-                )
-                .await
+    pub fn download_tarball_routed<'fut>(
+        &'fut self,
+        route_table: &'fut crate::route::RouteTable,
+        name: &'fut str,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<DownloadedTarball, LpmError>> {
+        Box::pin(async move {
+            match route_table.route_for_package(name) {
+                crate::route::UpstreamRoute::Custom { target, auth } => {
+                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let auth = Self::custom_route_tarball_auth_parsed(
+                        &target.base_url,
+                        auth.as_deref(),
+                        destination.as_url(),
+                    );
+                    self.download_tarball_to_file_with_auth_destination(
+                        &destination,
+                        auth,
+                        MAX_COMPRESSED_TARBALL_SIZE,
+                    )
+                    .await
+                }
+                crate::route::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
+                    self.ensure_lpm_tarball_origin(url)?;
+                    self.download_tarball_to_file(url).await
+                }
+                crate::route::UpstreamRoute::LpmWorker => {
+                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
+                    self.download_tarball_to_file_with_auth_destination(
+                        &destination,
+                        None,
+                        MAX_COMPRESSED_TARBALL_SIZE,
+                    )
+                    .await
+                }
+                crate::route::UpstreamRoute::NpmDirect => {
+                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
+                    let auth = self.npm_direct_tarball_auth_parsed(
+                        route_table,
+                        name,
+                        destination.as_url(),
+                    );
+                    self.download_tarball_to_file_with_auth_destination(
+                        &destination,
+                        auth,
+                        MAX_COMPRESSED_TARBALL_SIZE,
+                    )
+                    .await
+                }
             }
-            crate::route::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
-                self.ensure_lpm_tarball_origin(url)?;
-                self.download_tarball_to_file(url).await
-            }
-            crate::route::UpstreamRoute::LpmWorker => {
-                let destination = self.parse_and_check_tarball_destination(url)?;
-                self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
-                self.download_tarball_to_file_with_auth_destination(
-                    &destination,
-                    None,
-                    MAX_COMPRESSED_TARBALL_SIZE,
-                )
-                .await
-            }
-            crate::route::UpstreamRoute::NpmDirect => {
-                let destination = self.parse_and_check_tarball_destination(url)?;
-                self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
-                let auth =
-                    self.npm_direct_tarball_auth_parsed(route_table, name, destination.as_url());
-                self.download_tarball_to_file_with_auth_destination(
-                    &destination,
-                    auth,
-                    MAX_COMPRESSED_TARBALL_SIZE,
-                )
-                .await
-            }
-        }
+        })
     }
 
     /// Download a registry tarball with route-appropriate auth and verify its SRI.
-    pub async fn download_tarball_routed_with_integrity(
-        &self,
-        route_table: &crate::route::RouteTable,
-        name: &str,
-        url: &str,
-        expected_integrity: &str,
-    ) -> Result<DownloadedTarball, LpmError> {
-        let downloaded = self.download_tarball_routed(route_table, name, url).await?;
-        verify_downloaded_tarball_integrity(downloaded, expected_integrity).await
+    pub fn download_tarball_routed_with_integrity<'fut>(
+        &'fut self,
+        route_table: &'fut crate::route::RouteTable,
+        name: &'fut str,
+        url: &'fut str,
+        expected_integrity: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<DownloadedTarball, LpmError>> {
+        Box::pin(async move {
+            let downloaded = self.download_tarball_routed(route_table, name, url).await?;
+            verify_downloaded_tarball_integrity(downloaded, expected_integrity).await
+        })
     }
 
     /// Download a routed install tarball and mark only LPM-origin requests as managed.
-    pub async fn download_tarball_routed_managed(
-        &self,
-        route_table: &crate::route::RouteTable,
-        name: &str,
-        url: &str,
+    pub fn download_tarball_routed_managed<'fut>(
+        &'fut self,
+        route_table: &'fut crate::route::RouteTable,
+        name: &'fut str,
+        url: &'fut str,
         accounting: ManagedInstallAccounting,
-    ) -> Result<DownloadedTarball, LpmError> {
-        match route_table.route_for_package(name) {
-            crate::route::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
-                self.ensure_lpm_tarball_origin(url)?;
-                self.download_tarball_to_file_with_limit_and_accounting(
-                    url,
-                    MAX_COMPRESSED_TARBALL_SIZE,
-                    Some(accounting),
-                )
-                .await
+    ) -> lpm_common::BoxFuture<'fut, Result<DownloadedTarball, LpmError>> {
+        Box::pin(async move {
+            match route_table.route_for_package(name) {
+                crate::route::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
+                    self.ensure_lpm_tarball_origin(url)?;
+                    self.download_tarball_to_file_with_limit_and_accounting(
+                        url,
+                        MAX_COMPRESSED_TARBALL_SIZE,
+                        Some(accounting),
+                    )
+                    .await
+                }
+                _ => self.download_tarball_routed(route_table, name, url).await,
             }
-            _ => self.download_tarball_routed(route_table, name, url).await,
-        }
+        })
     }
 
     /// Adaptive variant of [`Self::download_tarball_routed_managed`] that keeps
     /// small compressed archives in bounded memory and spools larger ones to disk.
-    pub async fn download_tarball_routed_managed_adaptive(
-        &self,
-        route_table: &crate::route::RouteTable,
-        name: &str,
-        url: &str,
+    pub fn download_tarball_routed_managed_adaptive<'fut>(
+        &'fut self,
+        route_table: &'fut crate::route::RouteTable,
+        name: &'fut str,
+        url: &'fut str,
         accounting: ManagedInstallAccounting,
-    ) -> Result<AdaptiveDownloadedTarball, LpmError> {
-        let mut retry = TarballBodyRetry::default();
-        loop {
-            let response = self
-                .download_tarball_streaming_routed_managed(route_table, name, url, accounting)
-                .await?;
-            match self.spool_tarball_response_adaptive(response).await {
-                Ok(downloaded) => return Ok(downloaded),
-                Err(error) => retry.before_retry(error).await?,
+    ) -> lpm_common::BoxFuture<'fut, Result<AdaptiveDownloadedTarball, LpmError>> {
+        Box::pin(async move {
+            let mut retry = TarballBodyRetry::default();
+            loop {
+                let response = self
+                    .download_tarball_streaming_routed_managed(route_table, name, url, accounting)
+                    .await?;
+                match self.spool_tarball_response_adaptive(response).await {
+                    Ok(downloaded) => return Ok(downloaded),
+                    Err(error) => retry.before_retry(error).await?,
+                }
             }
-        }
+        })
     }
 
     fn ensure_lpm_tarball_origin(&self, url: &str) -> Result<(), LpmError> {
@@ -845,63 +892,70 @@ impl RegistryClient {
     /// npm_registry_url)` pair `is_configured_origin` knows about;
     /// the H2 auth-mismatch gate on `apply_npmrc_auth` already
     /// enforces destination/credential parity for that flow.
-    pub async fn download_tarball_streaming_routed(
-        &self,
-        route_table: &crate::route::RouteTable,
-        name: &str,
-        url: &str,
-    ) -> Result<reqwest::Response, LpmError> {
-        match route_table.route_for_package(name) {
-            crate::route::UpstreamRoute::Custom { target, auth } => {
-                let destination = self.parse_and_check_tarball_destination(url)?;
-                let auth = Self::custom_route_tarball_auth_parsed(
-                    &target.base_url,
-                    auth.as_deref(),
-                    destination.as_url(),
-                );
-                self.download_tarball_streaming_with_auth_destination(&destination, auth)
-                    .await
+    pub fn download_tarball_streaming_routed<'fut>(
+        &'fut self,
+        route_table: &'fut crate::route::RouteTable,
+        name: &'fut str,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Response, LpmError>> {
+        Box::pin(async move {
+            match route_table.route_for_package(name) {
+                crate::route::UpstreamRoute::Custom { target, auth } => {
+                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let auth = Self::custom_route_tarball_auth_parsed(
+                        &target.base_url,
+                        auth.as_deref(),
+                        destination.as_url(),
+                    );
+                    self.download_tarball_streaming_with_auth_destination(&destination, auth)
+                        .await
+                }
+                crate::route::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
+                    self.ensure_lpm_tarball_origin(url)?;
+                    self.download_tarball_streaming(url).await
+                }
+                crate::route::UpstreamRoute::LpmWorker => {
+                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
+                    self.download_tarball_streaming_with_auth_destination(&destination, None)
+                        .await
+                }
+                crate::route::UpstreamRoute::NpmDirect => {
+                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
+                    let auth = self.npm_direct_tarball_auth_parsed(
+                        route_table,
+                        name,
+                        destination.as_url(),
+                    );
+                    self.download_tarball_streaming_with_auth_destination(&destination, auth)
+                        .await
+                }
             }
-            crate::route::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
-                self.ensure_lpm_tarball_origin(url)?;
-                self.download_tarball_streaming(url).await
-            }
-            crate::route::UpstreamRoute::LpmWorker => {
-                let destination = self.parse_and_check_tarball_destination(url)?;
-                self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
-                self.download_tarball_streaming_with_auth_destination(&destination, None)
-                    .await
-            }
-            crate::route::UpstreamRoute::NpmDirect => {
-                let destination = self.parse_and_check_tarball_destination(url)?;
-                self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
-                let auth =
-                    self.npm_direct_tarball_auth_parsed(route_table, name, destination.as_url());
-                self.download_tarball_streaming_with_auth_destination(&destination, auth)
-                    .await
-            }
-        }
+        })
     }
 
     /// Stream a routed install tarball and mark only LPM-origin requests as managed.
-    pub async fn download_tarball_streaming_routed_managed(
-        &self,
-        route_table: &crate::route::RouteTable,
-        name: &str,
-        url: &str,
+    pub fn download_tarball_streaming_routed_managed<'fut>(
+        &'fut self,
+        route_table: &'fut crate::route::RouteTable,
+        name: &'fut str,
+        url: &'fut str,
         accounting: ManagedInstallAccounting,
-    ) -> Result<reqwest::Response, LpmError> {
-        match route_table.route_for_package(name) {
-            crate::route::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
-                self.ensure_lpm_tarball_origin(url)?;
-                self.download_tarball_streaming_with_accounting(url, Some(accounting))
-                    .await
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Response, LpmError>> {
+        Box::pin(async move {
+            match route_table.route_for_package(name) {
+                crate::route::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
+                    self.ensure_lpm_tarball_origin(url)?;
+                    self.download_tarball_streaming_with_accounting(url, Some(accounting))
+                        .await
+                }
+                _ => {
+                    self.download_tarball_streaming_routed(route_table, name, url)
+                        .await
+                }
             }
-            _ => {
-                self.download_tarball_streaming_routed(route_table, name, url)
-                    .await
-            }
-        }
+        })
     }
 
     /// Download a tarball and compute its SHA-512 hash, returning bytes in memory.
@@ -909,18 +963,20 @@ impl RegistryClient {
     /// **Deprecated in favor of `download_tarball_to_file()`** which uses bounded
     /// memory. This variant is kept for backward compatibility with callers that
     /// need the raw bytes (e.g., `lpm publish` verification).
-    pub async fn download_tarball_with_hash(
-        &self,
-        url: &str,
-    ) -> Result<(Vec<u8>, String), LpmError> {
-        let mut downloaded = self.download_tarball_to_file(url).await?;
-        let data = std::fs::read(downloaded.file.path()).map_err(|e| {
-            LpmError::Io(std::io::Error::new(
-                e.kind(),
-                format!("failed to read downloaded tarball: {e}"),
-            ))
-        })?;
-        Ok((data, std::mem::take(&mut downloaded.sri)))
+    pub fn download_tarball_with_hash<'fut>(
+        &'fut self,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<(Vec<u8>, String), LpmError>> {
+        Box::pin(async move {
+            let mut downloaded = self.download_tarball_to_file(url).await?;
+            let data = std::fs::read(downloaded.file.path()).map_err(|e| {
+                LpmError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("failed to read downloaded tarball: {e}"),
+                ))
+            })?;
+            Ok((data, std::mem::take(&mut downloaded.sri)))
+        })
     }
 
     /// Download a tarball from an arbitrary URL and verify its content
@@ -942,62 +998,66 @@ impl RegistryClient {
     /// [`Self::download_tarball_with_hash`]. This is the non-registry-
     /// routed path: the URL points directly at the tarball, NOT at a
     /// packument.
-    pub async fn download_tarball_with_integrity(
-        &self,
-        url: &str,
-        expected_integrity: Option<&str>,
-    ) -> Result<(Vec<u8>, String), LpmError> {
-        use lpm_common::integrity::{HashAlgorithm, Integrity};
+    pub fn download_tarball_with_integrity<'fut>(
+        &'fut self,
+        url: &'fut str,
+        expected_integrity: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<(Vec<u8>, String), LpmError>> {
+        Box::pin(async move {
+            use lpm_common::integrity::{HashAlgorithm, Integrity};
 
-        let (data, computed_sha512_sri) = self.download_tarball_with_hash(url).await?;
+            let (data, computed_sha512_sri) = self.download_tarball_with_hash(url).await?;
 
-        let Some(expected) = expected_integrity else {
-            // Trust-on-first-use: return the streaming sha512 hash.
-            return Ok((data, computed_sha512_sri));
-        };
+            let Some(expected) = expected_integrity else {
+                // Trust-on-first-use: return the streaming sha512 hash.
+                return Ok((data, computed_sha512_sri));
+            };
 
-        // Parse the declared SRI to learn its algorithm. Then re-hash (or
-        // reuse the existing sha512) as appropriate and compare raw hash
-        // bytes. String comparison breaks for sha256 declarations against
-        // the streaming sha512 hash.
-        let expected_int = Integrity::parse(expected)?;
-        let actual_int = match expected_int.algorithm {
-            HashAlgorithm::Sha512 => {
-                // Reuse the streaming sha512 we already have —
-                // re-hashing 100 MB just to bytes-compare when we
-                // already have a string SRI would be wasteful.
-                Integrity::parse(&computed_sha512_sri)?
+            // Parse the declared SRI to learn its algorithm. Then re-hash (or
+            // reuse the existing sha512) as appropriate and compare raw hash
+            // bytes. String comparison breaks for sha256 declarations against
+            // the streaming sha512 hash.
+            let expected_int = Integrity::parse(expected)?;
+            let actual_int = match expected_int.algorithm {
+                HashAlgorithm::Sha512 => {
+                    // Reuse the streaming sha512 we already have —
+                    // re-hashing 100 MB just to bytes-compare when we
+                    // already have a string SRI would be wasteful.
+                    Integrity::parse(&computed_sha512_sri)?
+                }
+                HashAlgorithm::Sha256 => {
+                    // Re-hash with sha256. O(n) extra cost, but only
+                    // when the caller's algorithm differs from the
+                    // streaming default — rare.
+                    Integrity::from_bytes(HashAlgorithm::Sha256, &data)
+                }
+                HashAlgorithm::Sha1 => Integrity::from_bytes(HashAlgorithm::Sha1, &data),
+            };
+            if expected_int.hash != actual_int.hash {
+                return Err(LpmError::IntegrityMismatch {
+                    subject: None,
+                    expected: expected.to_string(),
+                    actual: actual_int.to_string(),
+                });
             }
-            HashAlgorithm::Sha256 => {
-                // Re-hash with sha256. O(n) extra cost, but only
-                // when the caller's algorithm differs from the
-                // streaming default — rare.
-                Integrity::from_bytes(HashAlgorithm::Sha256, &data)
-            }
-            HashAlgorithm::Sha1 => Integrity::from_bytes(HashAlgorithm::Sha1, &data),
-        };
-        if expected_int.hash != actual_int.hash {
-            return Err(LpmError::IntegrityMismatch {
-                subject: None,
-                expected: expected.to_string(),
-                actual: actual_int.to_string(),
-            });
-        }
-        // Match — return the SRI in the same algorithm the caller
-        // declared so downstream record-keeping stays algorithm-
-        // consistent.
-        Ok((data, actual_int.to_string()))
+            // Match — return the SRI in the same algorithm the caller
+            // declared so downstream record-keeping stays algorithm-
+            // consistent.
+            Ok((data, actual_int.to_string()))
+        })
     }
 
     /// Download a tarball to disk and verify it against the declared SRI
     /// without buffering the compressed archive in memory.
-    pub async fn download_tarball_to_file_with_integrity(
-        &self,
-        url: &str,
-        expected_integrity: &str,
-    ) -> Result<DownloadedTarball, LpmError> {
-        let downloaded = self.download_tarball_to_file(url).await?;
-        verify_downloaded_tarball_integrity(downloaded, expected_integrity).await
+    pub fn download_tarball_to_file_with_integrity<'fut>(
+        &'fut self,
+        url: &'fut str,
+        expected_integrity: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<DownloadedTarball, LpmError>> {
+        Box::pin(async move {
+            let downloaded = self.download_tarball_to_file(url).await?;
+            verify_downloaded_tarball_integrity(downloaded, expected_integrity).await
+        })
     }
 }
 

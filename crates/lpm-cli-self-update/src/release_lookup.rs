@@ -908,102 +908,106 @@ pub struct GithubRelease {
 /// for the underlying network failures (kept identical to `probe_one`'s
 /// shape so the wrapping `LpmError::SelfUpdate` mapping at the call site
 /// stays uniform).
-pub async fn fetch_github_release(version: &str) -> Result<GithubRelease, LookupError> {
-    let url = github_release_by_tag_url(version);
+pub fn fetch_github_release<'fut>(
+    version: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<GithubRelease, LookupError>> {
+    Box::pin(async move {
+        let url = github_release_by_tag_url(version);
 
-    let client = lpm_http::client_builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|e| LookupError::Transport(format!("failed to build HTTP client: {e}")))?;
+        let client = lpm_http::client_builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| LookupError::Transport(format!("failed to build HTTP client: {e}")))?;
 
-    let mut req = client
-        .get(&url)
-        .header("User-Agent", "lpm-cli")
-        .header("Accept", "application/vnd.github.v3+json");
-    if let Some(token) = github_token_for_url(&url) {
-        req = req.header("Authorization", format!("Bearer {token}"));
-    }
+        let mut req = client
+            .get(&url)
+            .header("User-Agent", "lpm-cli")
+            .header("Accept", "application/vnd.github.v3+json");
+        if let Some(token) = github_token_for_url(&url) {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
 
-    let resp = req.send().await.map_err(|e| {
-        LookupError::Transport(lpm_http::display_error(&e.without_url()).to_string())
-    })?;
-
-    let status = resp.status();
-
-    if status.as_u16() == 404 {
-        return Err(LookupError::NotFound(format!(
-            "GitHub has no release at tag v{version}"
-        )));
-    }
-
-    if status.as_u16() == 403
-        && resp
-            .headers()
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            == Some("0")
-    {
-        let reset_at = resp
-            .headers()
-            .get("x-ratelimit-reset")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
-        return Err(LookupError::RateLimited { reset_at });
-    }
-
-    if !status.is_success() {
-        let excerpt = release_error_excerpt(resp).await;
-        return Err(LookupError::HttpStatus {
-            status: status.as_u16(),
-            body_excerpt: excerpt,
-        });
-    }
-
-    let body = parse_release_json(resp, "release-by-tag body").await?;
-
-    let expected_tag = format!("v{version}");
-    let tag_name = body
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            LookupError::MalformedResponse(format!(
-                "release v{version} response missing string `tag_name`"
-            ))
-        })?;
-    if tag_name != expected_tag {
-        return Err(LookupError::MalformedResponse(format!(
-            "release-by-tag response returned `{tag_name}` for requested tag `{expected_tag}`"
-        )));
-    }
-
-    let published_at_str = body
-        .get("published_at")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            LookupError::MalformedResponse(format!(
-                "release v{version} response missing string `published_at`"
-            ))
+        let resp = req.send().await.map_err(|e| {
+            LookupError::Transport(lpm_http::display_error(&e.without_url()).to_string())
         })?;
 
-    let published_at = lpm_common::Timestamp::parse_rfc3339(published_at_str).map_err(|e| {
-        LookupError::MalformedResponse(format!(
-            "release v{version} `published_at` not RFC 3339: {e}"
-        ))
-    })?;
+        let status = resp.status();
 
-    let target_commitish = match body.get("target_commitish") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(target)) => Some(target.clone()),
-        Some(_) => {
-            return Err(LookupError::MalformedResponse(format!(
-                "release v{version} `target_commitish` is not a string"
+        if status.as_u16() == 404 {
+            return Err(LookupError::NotFound(format!(
+                "GitHub has no release at tag v{version}"
             )));
         }
-    };
 
-    Ok(GithubRelease {
-        published_at,
-        target_commitish,
+        if status.as_u16() == 403
+            && resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                == Some("0")
+        {
+            let reset_at = resp
+                .headers()
+                .get("x-ratelimit-reset")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            return Err(LookupError::RateLimited { reset_at });
+        }
+
+        if !status.is_success() {
+            let excerpt = release_error_excerpt(resp).await;
+            return Err(LookupError::HttpStatus {
+                status: status.as_u16(),
+                body_excerpt: excerpt,
+            });
+        }
+
+        let body = parse_release_json(resp, "release-by-tag body").await?;
+
+        let expected_tag = format!("v{version}");
+        let tag_name = body
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                LookupError::MalformedResponse(format!(
+                    "release v{version} response missing string `tag_name`"
+                ))
+            })?;
+        if tag_name != expected_tag {
+            return Err(LookupError::MalformedResponse(format!(
+                "release-by-tag response returned `{tag_name}` for requested tag `{expected_tag}`"
+            )));
+        }
+
+        let published_at_str = body
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                LookupError::MalformedResponse(format!(
+                    "release v{version} response missing string `published_at`"
+                ))
+            })?;
+
+        let published_at = lpm_common::Timestamp::parse_rfc3339(published_at_str).map_err(|e| {
+            LookupError::MalformedResponse(format!(
+                "release v{version} `published_at` not RFC 3339: {e}"
+            ))
+        })?;
+
+        let target_commitish = match body.get("target_commitish") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(target)) => Some(target.clone()),
+            Some(_) => {
+                return Err(LookupError::MalformedResponse(format!(
+                    "release v{version} `target_commitish` is not a string"
+                )));
+            }
+        };
+
+        Ok(GithubRelease {
+            published_at,
+            target_commitish,
+        })
     })
 }
 

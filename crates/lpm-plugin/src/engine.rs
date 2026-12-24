@@ -519,52 +519,54 @@ pub fn try_cached_engine_sync(
     }
 }
 
-pub async fn ensure_engine(
-    engine_name: &str,
-    pinned_version: Option<&str>,
+pub fn ensure_engine<'fut>(
+    engine_name: &'fut str,
+    pinned_version: Option<&'fut str>,
     quiet: bool,
-) -> Result<PathBuf, LpmError> {
-    let def = get_engine(engine_name)
-        .ok_or_else(|| LpmError::Engine(format!("unknown engine: '{engine_name}'")))?;
-    let platform = current_engine_platform()?;
-    let platform_str = platform.to_string();
-    let version = resolve_engine_version(def, pinned_version, &platform_str)?;
-    let asset = resolve_engine_asset(def, &version, &platform_str)?;
-    let platform_dir = engine_platform_dir(def.name, &version, &platform_str)?;
-    let entry_path = platform_dir.join(&asset.entry_rel_path);
-    let sidecar_path = platform_dir.join(ENGINE_SIDECAR_FILE_NAME);
+) -> lpm_common::BoxFuture<'fut, Result<PathBuf, LpmError>> {
+    Box::pin(async move {
+        let def = get_engine(engine_name)
+            .ok_or_else(|| LpmError::Engine(format!("unknown engine: '{engine_name}'")))?;
+        let platform = current_engine_platform()?;
+        let platform_str = platform.to_string();
+        let version = resolve_engine_version(def, pinned_version, &platform_str)?;
+        let asset = resolve_engine_asset(def, &version, &platform_str)?;
+        let platform_dir = engine_platform_dir(def.name, &version, &platform_str)?;
+        let entry_path = platform_dir.join(&asset.entry_rel_path);
+        let sidecar_path = platform_dir.join(ENGINE_SIDECAR_FILE_NAME);
 
-    let lock_path = engine_install_lock_path(def.name, &version)?;
-    let decision = lpm_common::with_shared_lock_async(lock_path.clone(), async {
-        Ok(validate_for_reuse(
-            &sidecar_path,
-            &platform_dir,
-            def.name,
-            &version,
-            &platform_str,
-            &asset.entry_rel_path,
-            &asset.packages,
-        ))
-    })
-    .await?;
-    if matches!(decision, EngineReuseDecision::Hit) {
-        return Ok(entry_path);
-    }
+        let lock_path = engine_install_lock_path(def.name, &version)?;
+        let decision = lpm_common::with_shared_lock_async(lock_path.clone(), async {
+            Ok(validate_for_reuse(
+                &sidecar_path,
+                &platform_dir,
+                def.name,
+                &version,
+                &platform_str,
+                &asset.entry_rel_path,
+                &asset.packages,
+            ))
+        })
+        .await?;
+        if matches!(decision, EngineReuseDecision::Hit) {
+            return Ok(entry_path);
+        }
 
-    let engine_name_owned = def.name.to_string();
-    let version_owned = version.clone();
-    let platform_owned = platform_str.clone();
-    lpm_common::with_exclusive_lock_async(lock_path, async move {
-        install_under_lock(
-            &engine_name_owned,
-            &version_owned,
-            &platform_owned,
-            asset,
-            quiet,
-        )
+        let engine_name_owned = def.name.to_string();
+        let version_owned = version.clone();
+        let platform_owned = platform_str.clone();
+        lpm_common::with_exclusive_lock_async(lock_path, async move {
+            install_under_lock(
+                &engine_name_owned,
+                &version_owned,
+                &platform_owned,
+                asset,
+                quiet,
+            )
+            .await
+        })
         .await
     })
-    .await
 }
 
 impl EngineDef {
@@ -1003,49 +1005,56 @@ async fn download_tarball(url: &str) -> Result<Vec<u8>, LpmError> {
     crate::io::read_response(resp, MAX_ENGINE_DOWNLOAD_SIZE, "engine download").await
 }
 
-pub async fn peek_latest_engine_version(engine_name: &str) -> Result<String, String> {
-    match engine_name {
-        "rolldown" => {
-            let client = npm_client().map_err(|e| e.to_string())?;
-            let base = managed_tool_npm_registry_base().map_err(|e| e.to_string())?;
-            let metadata = fetch_npm_version_metadata(&client, &base, "rolldown", "latest")
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(metadata.version)
-        }
-        "tsgo" => {
-            let client = npm_client().map_err(|e| e.to_string())?;
-            let base = managed_tool_npm_registry_base().map_err(|e| e.to_string())?;
-            let platform = current_engine_platform()
-                .map_err(|e| e.to_string())?
-                .to_string();
-            let (pkg_name, _) = tsgo_package_for_platform(&platform).map_err(|e| e.to_string())?;
-            let metadata = fetch_npm_version_metadata(&client, &base, "typescript", "latest")
-                .await
-                .map_err(|e| e.to_string())?;
-            if !metadata.optional_dependencies.contains_key(pkg_name) {
-                return Err(format!(
-                    "typescript@{} does not publish native binary package {pkg_name} for {platform}",
-                    metadata.version
-                ));
+pub fn peek_latest_engine_version<'fut>(
+    engine_name: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<String, String>> {
+    Box::pin(async move {
+        match engine_name {
+            "rolldown" => {
+                let client = npm_client().map_err(|e| e.to_string())?;
+                let base = managed_tool_npm_registry_base().map_err(|e| e.to_string())?;
+                let metadata = fetch_npm_version_metadata(&client, &base, "rolldown", "latest")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(metadata.version)
             }
-            Ok(metadata.version)
+            "tsgo" => {
+                let client = npm_client().map_err(|e| e.to_string())?;
+                let base = managed_tool_npm_registry_base().map_err(|e| e.to_string())?;
+                let platform = current_engine_platform()
+                    .map_err(|e| e.to_string())?
+                    .to_string();
+                let (pkg_name, _) =
+                    tsgo_package_for_platform(&platform).map_err(|e| e.to_string())?;
+                let metadata = fetch_npm_version_metadata(&client, &base, "typescript", "latest")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !metadata.optional_dependencies.contains_key(pkg_name) {
+                    return Err(format!(
+                        "typescript@{} does not publish native binary package {pkg_name} for {platform}",
+                        metadata.version
+                    ));
+                }
+                Ok(metadata.version)
+            }
+            _ => Err(format!(
+                "managed engine '{engine_name}' is not exposed through `lpm plugin update`"
+            )),
         }
-        _ => Err(format!(
-            "managed engine '{engine_name}' is not exposed through `lpm plugin update`"
-        )),
-    }
+    })
 }
 
-pub async fn update_engine_with_observer(
-    engine_name: &str,
-    observer: &mut (dyn FnMut(EngineInstallEvent) + Send),
-) -> Result<String, LpmError> {
-    update_engine_with_optional_observer(engine_name, Some(observer)).await
+pub fn update_engine_with_observer<'fut>(
+    engine_name: &'fut str,
+    observer: &'fut mut (dyn FnMut(EngineInstallEvent) + Send),
+) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+    Box::pin(async move { update_engine_with_optional_observer(engine_name, Some(observer)).await })
 }
 
-pub async fn update_engine(engine_name: &str) -> Result<String, LpmError> {
-    update_engine_with_optional_observer(engine_name, None).await
+pub fn update_engine<'fut>(
+    engine_name: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+    Box::pin(async move { update_engine_with_optional_observer(engine_name, None).await })
 }
 
 async fn update_engine_with_optional_observer(

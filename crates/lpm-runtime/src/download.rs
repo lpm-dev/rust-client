@@ -303,141 +303,147 @@ fn collect_bun_shasums(body: &str) -> std::collections::BTreeMap<String, String>
 /// 1. Download the tarball from nodejs.org
 /// 2. Extract to a temp directory
 /// 3. Move the inner directory to `~/.lpm/runtimes/node/{version}/`
-pub async fn install_node(
-    client: &reqwest::Client,
-    release: &NodeRelease,
-    platform: &Platform,
-) -> Result<String, LpmError> {
-    Ok(install_node_with_report(client, release, platform)
-        .await?
-        .version)
+pub fn install_node<'fut>(
+    client: &'fut reqwest::Client,
+    release: &'fut NodeRelease,
+    platform: &'fut Platform,
+) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+    Box::pin(async move {
+        Ok(install_node_with_report(client, release, platform)
+            .await?
+            .version)
+    })
 }
 
 /// Download, verify, extract, and install a Node.js release, returning
 /// the facts useful for human progress output.
-pub async fn install_node_with_report(
-    client: &reqwest::Client,
-    release: &NodeRelease,
-    platform: &Platform,
-) -> Result<RuntimeInstallReport, LpmError> {
-    install_node_with_expected_sha256(client, release, platform, None).await
+pub fn install_node_with_report<'fut>(
+    client: &'fut reqwest::Client,
+    release: &'fut NodeRelease,
+    platform: &'fut Platform,
+) -> lpm_common::BoxFuture<'fut, Result<RuntimeInstallReport, LpmError>> {
+    Box::pin(
+        async move { install_node_with_expected_sha256(client, release, platform, None).await },
+    )
 }
 
 /// Download, verify (against both upstream `SHASUMS256.txt` and an optional
 /// lockfile-pinned SHA-256), extract, and install a Node.js release.
-pub async fn install_node_with_expected_sha256(
-    client: &reqwest::Client,
-    release: &NodeRelease,
-    platform: &Platform,
-    expected_sha256: Option<&str>,
-) -> Result<RuntimeInstallReport, LpmError> {
-    if let Some(reason) = platform.node_unavailable_reason() {
-        return Err(LpmError::Runtime(format!(
-            "cannot install Node.js: {reason}"
-        )));
-    }
-    let version = release.version_bare();
-    let target_dir = node::node_version_dir(version)?;
-    let executable_relative_path = Path::new(if cfg!(windows) {
-        "node.exe"
-    } else {
-        "bin/node"
-    });
-
-    if runtime_is_complete(&target_dir, executable_relative_path) {
-        verify_installed_sidecar_against_expected_sha256(
-            crate::detect::RuntimeKind::Node,
-            version,
-            expected_sha256,
-        )?;
-        tracing::debug!(
-            "node {version} already installed at {}",
-            target_dir.display()
-        );
-        return Ok(RuntimeInstallReport::already_installed(version));
-    }
-
-    let lock_path = runtime_install_lock_path(&target_dir)?;
-    let _install_lock = lpm_common::acquire_single_file_exclusive_lock_async(lock_path).await?;
-    if runtime_is_complete(&target_dir, executable_relative_path) {
-        verify_installed_sidecar_against_expected_sha256(
-            crate::detect::RuntimeKind::Node,
-            version,
-            expected_sha256,
-        )?;
-        return Ok(RuntimeInstallReport::already_installed(version));
-    }
-    if target_dir.exists() {
-        std::fs::remove_dir_all(&target_dir)?;
-    }
-    let parent = target_dir
-        .parent()
-        .ok_or_else(|| LpmError::Internal("invalid runtime path".into()))?;
-    remove_stale_runtime_staging_dirs(parent, version)?;
-
-    let url = release.download_url(platform)?;
-    tracing::debug!("downloading node {version} from {url}");
-
-    // Download
-    let resp = client.get(url.clone()).send().await.map_err(|e| {
-        LpmError::Network(format!(
-            "failed to download node {version}: {}",
-            lpm_http::display_error(&e)
-        ))
-    })?;
-
-    if !resp.status().is_success() {
-        return Err(LpmError::Http {
-            status: resp.status().as_u16(),
-            message: format!("failed to download node {version} from {url}"),
+pub fn install_node_with_expected_sha256<'fut>(
+    client: &'fut reqwest::Client,
+    release: &'fut NodeRelease,
+    platform: &'fut Platform,
+    expected_sha256: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<RuntimeInstallReport, LpmError>> {
+    Box::pin(async move {
+        if let Some(reason) = platform.node_unavailable_reason() {
+            return Err(LpmError::Runtime(format!(
+                "cannot install Node.js: {reason}"
+            )));
+        }
+        let version = release.version_bare();
+        let target_dir = node::node_version_dir(version)?;
+        let executable_relative_path = Path::new(if cfg!(windows) {
+            "node.exe"
+        } else {
+            "bin/node"
         });
-    }
 
-    let (bytes, total_size) = read_download_body(resp, "node", version).await?;
+        if runtime_is_complete(&target_dir, executable_relative_path) {
+            verify_installed_sidecar_against_expected_sha256(
+                crate::detect::RuntimeKind::Node,
+                version,
+                expected_sha256,
+            )?;
+            tracing::debug!(
+                "node {version} already installed at {}",
+                target_dir.display()
+            );
+            return Ok(RuntimeInstallReport::already_installed(version));
+        }
 
-    tracing::debug!(
-        "downloaded {} bytes (expected {:?})",
-        bytes.len(),
-        total_size
-    );
+        let lock_path = runtime_install_lock_path(&target_dir)?;
+        let _install_lock = lpm_common::acquire_single_file_exclusive_lock_async(lock_path).await?;
+        if runtime_is_complete(&target_dir, executable_relative_path) {
+            verify_installed_sidecar_against_expected_sha256(
+                crate::detect::RuntimeKind::Node,
+                version,
+                expected_sha256,
+            )?;
+            return Ok(RuntimeInstallReport::already_installed(version));
+        }
+        if target_dir.exists() {
+            std::fs::remove_dir_all(&target_dir)?;
+        }
+        let parent = target_dir
+            .parent()
+            .ok_or_else(|| LpmError::Internal("invalid runtime path".into()))?;
+        remove_stale_runtime_staging_dirs(parent, version)?;
 
-    // Verify SHA-256 checksum — hard failure on mismatch
-    let (sha256, platform_checksums) =
-        verify_checksum_with_shasums(client, release, platform, &bytes).await?;
-    let archive_filename = node_archive_filename(release, platform);
-    verify_locked_expected_sha256(expected_sha256, &sha256, &archive_filename)?;
+        let url = release.download_url(platform)?;
+        tracing::debug!("downloading node {version} from {url}");
 
-    // Extract tarball
-    let staging = RuntimeStagingDir::create(parent, version)?;
-    let temp_dir = staging.path();
+        // Download
+        let resp = client.get(url.clone()).send().await.map_err(|e| {
+            LpmError::Network(format!(
+                "failed to download node {version}: {}",
+                lpm_http::display_error(&e)
+            ))
+        })?;
 
-    // Windows uses .zip, others use .tar.gz
-    if platform.os == "win" {
-        extract_zip(&bytes, temp_dir)?;
-    } else {
-        extract_tarball(&bytes, temp_dir)?;
-    }
+        if !resp.status().is_success() {
+            return Err(LpmError::Http {
+                status: resp.status().as_u16(),
+                message: format!("failed to download node {version} from {url}"),
+            });
+        }
 
-    // The tarball contains a single top-level directory like "node-v22.5.0-darwin-arm64/"
-    // We need to move its contents to the final location.
-    let inner_dir = find_single_subdir(temp_dir)?;
-    if !runtime_is_complete(&inner_dir, executable_relative_path) {
-        return Err(LpmError::Runtime(
-            "Node archive does not contain a valid runtime executable".into(),
-        ));
-    }
-    write_runtime_archive_metadata(&inner_dir, &archive_filename, &sha256, platform_checksums);
+        let (bytes, total_size) = read_download_body(resp, "node", version).await?;
 
-    // Rename with TOCTOU race recovery
-    rename_with_fallback(&inner_dir, &target_dir)?;
+        tracing::debug!(
+            "downloaded {} bytes (expected {:?})",
+            bytes.len(),
+            total_size
+        );
 
-    // Clean up temp dir
-    tracing::debug!("installed node {version} to {}", target_dir.display());
-    Ok(RuntimeInstallReport {
-        version: version.to_string(),
-        downloaded_bytes: Some(bytes.len() as u64),
-        total_bytes: total_size,
-        sha256: Some(sha256),
+        // Verify SHA-256 checksum — hard failure on mismatch
+        let (sha256, platform_checksums) =
+            verify_checksum_with_shasums(client, release, platform, &bytes).await?;
+        let archive_filename = node_archive_filename(release, platform);
+        verify_locked_expected_sha256(expected_sha256, &sha256, &archive_filename)?;
+
+        // Extract tarball
+        let staging = RuntimeStagingDir::create(parent, version)?;
+        let temp_dir = staging.path();
+
+        // Windows uses .zip, others use .tar.gz
+        if platform.os == "win" {
+            extract_zip(&bytes, temp_dir)?;
+        } else {
+            extract_tarball(&bytes, temp_dir)?;
+        }
+
+        // The tarball contains a single top-level directory like "node-v22.5.0-darwin-arm64/"
+        // We need to move its contents to the final location.
+        let inner_dir = find_single_subdir(temp_dir)?;
+        if !runtime_is_complete(&inner_dir, executable_relative_path) {
+            return Err(LpmError::Runtime(
+                "Node archive does not contain a valid runtime executable".into(),
+            ));
+        }
+        write_runtime_archive_metadata(&inner_dir, &archive_filename, &sha256, platform_checksums);
+
+        // Rename with TOCTOU race recovery
+        rename_with_fallback(&inner_dir, &target_dir)?;
+
+        // Clean up temp dir
+        tracing::debug!("installed node {version} to {}", target_dir.display());
+        Ok(RuntimeInstallReport {
+            version: version.to_string(),
+            downloaded_bytes: Some(bytes.len() as u64),
+            total_bytes: total_size,
+            sha256: Some(sha256),
+        })
     })
 }
 
@@ -445,146 +451,150 @@ pub async fn install_node_with_expected_sha256(
 ///
 /// Bun archives contain a single `bun-<target>/bun` (or `bun.exe`) binary.
 /// LPM stores it under `~/.lpm/runtimes/bun/<version>/bin/`.
-pub async fn install_bun(
-    client: &reqwest::Client,
-    release: &BunRelease,
-    asset: &BunAsset,
-) -> Result<String, LpmError> {
-    Ok(install_bun_with_report(client, release, asset)
-        .await?
-        .version)
+pub fn install_bun<'fut>(
+    client: &'fut reqwest::Client,
+    release: &'fut BunRelease,
+    asset: &'fut BunAsset,
+) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+    Box::pin(async move {
+        Ok(install_bun_with_report(client, release, asset)
+            .await?
+            .version)
+    })
 }
 
 /// Download, verify, extract, and install a Bun release, returning the
 /// facts useful for human progress output.
-pub async fn install_bun_with_report(
-    client: &reqwest::Client,
-    release: &BunRelease,
-    asset: &BunAsset,
-) -> Result<RuntimeInstallReport, LpmError> {
-    install_bun_with_expected_sha256(client, release, asset, None).await
+pub fn install_bun_with_report<'fut>(
+    client: &'fut reqwest::Client,
+    release: &'fut BunRelease,
+    asset: &'fut BunAsset,
+) -> lpm_common::BoxFuture<'fut, Result<RuntimeInstallReport, LpmError>> {
+    Box::pin(async move { install_bun_with_expected_sha256(client, release, asset, None).await })
 }
 
 /// Download, verify (against upstream GitHub digest / `SHASUMS256.txt` AND an
 /// optional lockfile-pinned SHA-256), extract, and install a Bun release.
-pub async fn install_bun_with_expected_sha256(
-    client: &reqwest::Client,
-    release: &BunRelease,
-    asset: &BunAsset,
-    expected_sha256: Option<&str>,
-) -> Result<RuntimeInstallReport, LpmError> {
-    let version = release.version_bare();
-    let target_dir = bun::bun_version_dir(version)?;
-    let binary_name = if cfg!(windows) { "bun.exe" } else { "bun" };
-    let executable_relative_path = Path::new(if cfg!(windows) {
-        "bin/bun.exe"
-    } else {
-        "bin/bun"
-    });
+pub fn install_bun_with_expected_sha256<'fut>(
+    client: &'fut reqwest::Client,
+    release: &'fut BunRelease,
+    asset: &'fut BunAsset,
+    expected_sha256: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<RuntimeInstallReport, LpmError>> {
+    Box::pin(async move {
+        let version = release.version_bare();
+        let target_dir = bun::bun_version_dir(version)?;
+        let binary_name = if cfg!(windows) { "bun.exe" } else { "bun" };
+        let executable_relative_path = Path::new(if cfg!(windows) {
+            "bin/bun.exe"
+        } else {
+            "bin/bun"
+        });
 
-    if runtime_is_complete(&target_dir, executable_relative_path) {
-        verify_installed_sidecar_against_expected_sha256(
-            crate::detect::RuntimeKind::Bun,
-            version,
-            expected_sha256,
-        )?;
+        if runtime_is_complete(&target_dir, executable_relative_path) {
+            verify_installed_sidecar_against_expected_sha256(
+                crate::detect::RuntimeKind::Bun,
+                version,
+                expected_sha256,
+            )?;
+            tracing::debug!(
+                "bun {version} already installed at {}",
+                target_dir.display()
+            );
+            return Ok(RuntimeInstallReport::already_installed(version));
+        }
+
+        let lock_path = runtime_install_lock_path(&target_dir)?;
+        let _install_lock = lpm_common::acquire_single_file_exclusive_lock_async(lock_path).await?;
+        if runtime_is_complete(&target_dir, executable_relative_path) {
+            verify_installed_sidecar_against_expected_sha256(
+                crate::detect::RuntimeKind::Bun,
+                version,
+                expected_sha256,
+            )?;
+            return Ok(RuntimeInstallReport::already_installed(version));
+        }
+        if target_dir.exists() {
+            std::fs::remove_dir_all(&target_dir)?;
+        }
+        let parent = target_dir
+            .parent()
+            .ok_or_else(|| LpmError::Internal("invalid runtime path".into()))?;
+        remove_stale_runtime_staging_dirs(parent, version)?;
+
         tracing::debug!(
-            "bun {version} already installed at {}",
-            target_dir.display()
+            "downloading bun {version} from {}",
+            asset.browser_download_url
         );
-        return Ok(RuntimeInstallReport::already_installed(version));
-    }
+        let resp = client
+            .get(&asset.browser_download_url)
+            .header(reqwest::header::USER_AGENT, "lpm-runtime")
+            .send()
+            .await
+            .map_err(|e| {
+                LpmError::Network(format!(
+                    "failed to download bun {version}: {}",
+                    lpm_http::display_error(&e)
+                ))
+            })?;
 
-    let lock_path = runtime_install_lock_path(&target_dir)?;
-    let _install_lock = lpm_common::acquire_single_file_exclusive_lock_async(lock_path).await?;
-    if runtime_is_complete(&target_dir, executable_relative_path) {
-        verify_installed_sidecar_against_expected_sha256(
-            crate::detect::RuntimeKind::Bun,
-            version,
-            expected_sha256,
-        )?;
-        return Ok(RuntimeInstallReport::already_installed(version));
-    }
-    if target_dir.exists() {
-        std::fs::remove_dir_all(&target_dir)?;
-    }
-    let parent = target_dir
-        .parent()
-        .ok_or_else(|| LpmError::Internal("invalid runtime path".into()))?;
-    remove_stale_runtime_staging_dirs(parent, version)?;
+        if !resp.status().is_success() {
+            return Err(LpmError::Http {
+                status: resp.status().as_u16(),
+                message: format!(
+                    "failed to download bun {version} from {}",
+                    asset.browser_download_url
+                ),
+            });
+        }
 
-    tracing::debug!(
-        "downloading bun {version} from {}",
-        asset.browser_download_url
-    );
-    let resp = client
-        .get(&asset.browser_download_url)
-        .header(reqwest::header::USER_AGENT, "lpm-runtime")
-        .send()
-        .await
-        .map_err(|e| {
-            LpmError::Network(format!(
-                "failed to download bun {version}: {}",
-                lpm_http::display_error(&e)
-            ))
+        let (bytes, total_size) = read_download_body(resp, "bun", version).await?;
+
+        let (sha256, platform_checksums) =
+            verify_bun_checksum_with_shasums(client, release, asset, &bytes).await?;
+        verify_locked_expected_sha256(expected_sha256, &sha256, &asset.name)?;
+
+        let staging = RuntimeStagingDir::create(parent, version)?;
+        let temp_dir = staging.path();
+
+        let extract_dir = temp_dir.join("extract");
+        create_restricted_dir(&extract_dir)?;
+        extract_zip(&bytes, &extract_dir)?;
+
+        let inner_dir = find_single_subdir(&extract_dir)?;
+        let stage_dir = temp_dir.join("stage");
+        let bin_dir = stage_dir.join("bin");
+        create_restricted_dir(&bin_dir)?;
+
+        let source_binary = inner_dir.join(binary_name);
+        if !std::fs::symlink_metadata(&source_binary).is_ok_and(|metadata| metadata.is_file()) {
+            return Err(LpmError::Runtime(format!(
+                "Bun archive {} did not contain {binary_name}",
+                asset.name
+            )));
+        }
+        let staged_binary = bin_dir.join(binary_name);
+        std::fs::rename(&source_binary, &staged_binary).or_else(|_| {
+            std::fs::copy(&source_binary, &staged_binary).map(|_| {
+                let _ = std::fs::remove_file(&source_binary);
+            })
         })?;
 
-    if !resp.status().is_success() {
-        return Err(LpmError::Http {
-            status: resp.status().as_u16(),
-            message: format!(
-                "failed to download bun {version} from {}",
-                asset.browser_download_url
-            ),
-        });
-    }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged_binary, std::fs::Permissions::from_mode(0o755))?;
+        }
 
-    let (bytes, total_size) = read_download_body(resp, "bun", version).await?;
-
-    let (sha256, platform_checksums) =
-        verify_bun_checksum_with_shasums(client, release, asset, &bytes).await?;
-    verify_locked_expected_sha256(expected_sha256, &sha256, &asset.name)?;
-
-    let staging = RuntimeStagingDir::create(parent, version)?;
-    let temp_dir = staging.path();
-
-    let extract_dir = temp_dir.join("extract");
-    create_restricted_dir(&extract_dir)?;
-    extract_zip(&bytes, &extract_dir)?;
-
-    let inner_dir = find_single_subdir(&extract_dir)?;
-    let stage_dir = temp_dir.join("stage");
-    let bin_dir = stage_dir.join("bin");
-    create_restricted_dir(&bin_dir)?;
-
-    let source_binary = inner_dir.join(binary_name);
-    if !std::fs::symlink_metadata(&source_binary).is_ok_and(|metadata| metadata.is_file()) {
-        return Err(LpmError::Runtime(format!(
-            "Bun archive {} did not contain {binary_name}",
-            asset.name
-        )));
-    }
-    let staged_binary = bin_dir.join(binary_name);
-    std::fs::rename(&source_binary, &staged_binary).or_else(|_| {
-        std::fs::copy(&source_binary, &staged_binary).map(|_| {
-            let _ = std::fs::remove_file(&source_binary);
+        write_runtime_archive_metadata(&stage_dir, &asset.name, &sha256, platform_checksums);
+        rename_with_fallback(&stage_dir, &target_dir)?;
+        tracing::debug!("installed bun {version} to {}", target_dir.display());
+        Ok(RuntimeInstallReport {
+            version: version.to_string(),
+            downloaded_bytes: Some(bytes.len() as u64),
+            total_bytes: total_size,
+            sha256: Some(sha256),
         })
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged_binary, std::fs::Permissions::from_mode(0o755))?;
-    }
-
-    write_runtime_archive_metadata(&stage_dir, &asset.name, &sha256, platform_checksums);
-    rename_with_fallback(&stage_dir, &target_dir)?;
-    tracing::debug!("installed bun {version} to {}", target_dir.display());
-    Ok(RuntimeInstallReport {
-        version: version.to_string(),
-        downloaded_bytes: Some(bytes.len() as u64),
-        total_bytes: total_size,
-        sha256: Some(sha256),
     })
 }
 

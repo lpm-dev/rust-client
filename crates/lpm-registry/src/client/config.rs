@@ -738,11 +738,11 @@ impl RegistryClient {
     /// A client builder for requests to `url` with this client's `.npmrc`
     /// TLS settings for `url`'s origin, for a request that needs its own
     /// redirect policy or timeouts. See [`HttpClients::tls_client_builder_for`].
-    pub async fn tls_client_builder_for(
-        &self,
-        url: &str,
-    ) -> Result<reqwest::ClientBuilder, LpmError> {
-        self.http.tls_client_builder_for(url).await
+    pub fn tls_client_builder_for<'fut>(
+        &'fut self,
+        url: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<reqwest::ClientBuilder, LpmError>> {
+        Box::pin(async move { self.http.tls_client_builder_for(url).await })
     }
 
     /// Apply `.npmrc`-derived TLS overrides to this client.

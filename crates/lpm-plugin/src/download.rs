@@ -64,168 +64,171 @@ pub fn allow_unverified_override() -> bool {
 /// The download is cleaned up on any failure path; a partial install
 /// never leaves a binary or sidecar behind that a future run might
 /// trust.
-pub async fn download_plugin(
-    def: &PluginDef,
-    version: &str,
-    platform: &Platform,
-) -> Result<DownloadReport, LpmError> {
-    let platform_str = platform.to_string();
-    let asset_name = registry::resolve_platform_asset(def, &platform_str).ok_or_else(|| {
-        LpmError::Plugin(format!(
-            "plugin '{}' has no binary for platform {}",
-            def.name, platform_str
-        ))
-    })?;
-
-    let url = def.asset_url(version, asset_name);
-
-    tracing::debug!("downloading plugin {}@{} from {}", def.name, version, url);
-
-    let client = lpm_http::artifact_download_client_builder()
-        .build()
-        .map_err(|e| LpmError::Network(format!("failed to create HTTP client: {e}")))?;
-
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "lpm-cli")
-        .send()
-        .await
-        .map_err(|e| {
-            LpmError::Network(format!(
-                "failed to download {}: {}",
-                def.name,
-                lpm_http::display_error(&e)
+pub fn download_plugin<'fut>(
+    def: &'fut PluginDef,
+    version: &'fut str,
+    platform: &'fut Platform,
+) -> lpm_common::BoxFuture<'fut, Result<DownloadReport, LpmError>> {
+    Box::pin(async move {
+        let platform_str = platform.to_string();
+        let asset_name = registry::resolve_platform_asset(def, &platform_str).ok_or_else(|| {
+            LpmError::Plugin(format!(
+                "plugin '{}' has no binary for platform {}",
+                def.name, platform_str
             ))
         })?;
 
-    if !resp.status().is_success() {
-        return Err(LpmError::Http {
-            status: resp.status().as_u16(),
-            message: format!("failed to download {} from {}", def.name, url),
-        });
-    }
+        let url = def.asset_url(version, asset_name);
 
-    if let Some(content_length) = resp.content_length()
-        && content_length as usize > MAX_PLUGIN_DOWNLOAD_SIZE
-    {
-        return Err(LpmError::Plugin(format!(
-            "plugin '{}' download size ({} bytes) exceeds maximum allowed size ({} bytes)",
-            def.name, content_length, MAX_PLUGIN_DOWNLOAD_SIZE
-        )));
-    }
+        tracing::debug!("downloading plugin {}@{} from {}", def.name, version, url);
 
-    let bytes = crate::io::read_response(resp, MAX_PLUGIN_DOWNLOAD_SIZE, "plugin download").await?;
+        let client = lpm_http::artifact_download_client_builder()
+            .build()
+            .map_err(|e| LpmError::Network(format!("failed to create HTTP client: {e}")))?;
 
-    validate_download_size(def.name, bytes.len())?;
+        let resp = client
+            .get(&url)
+            .header("User-Agent", "lpm-cli")
+            .send()
+            .await
+            .map_err(|e| {
+                LpmError::Network(format!(
+                    "failed to download {}: {}",
+                    def.name,
+                    lpm_http::display_error(&e)
+                ))
+            })?;
 
-    let asset_sha256 = compute_sha256(&bytes);
-    tracing::debug!("downloaded {} bytes, sha256: {}", bytes.len(), asset_sha256);
-
-    // --- Verification gate ---
-    let allow_override = allow_unverified_override();
-    let verification = resolve_verification(
-        def,
-        version,
-        &platform_str,
-        &url,
-        &asset_sha256,
-        &client,
-        allow_override,
-    )
-    .await?;
-    match &verification {
-        VerificationSource::Bundled => {
-            tracing::debug!(
-                "plugin {} {} verified against bundled checksum",
-                def.name,
-                platform_str
-            );
+        if !resp.status().is_success() {
+            return Err(LpmError::Http {
+                status: resp.status().as_u16(),
+                message: format!("failed to download {} from {}", def.name, url),
+            });
         }
-        VerificationSource::Upstream => {
-            tracing::debug!(
-                "plugin {} {} verified against upstream checksum",
-                def.name,
-                platform_str
-            );
+
+        if let Some(content_length) = resp.content_length()
+            && content_length as usize > MAX_PLUGIN_DOWNLOAD_SIZE
+        {
+            return Err(LpmError::Plugin(format!(
+                "plugin '{}' download size ({} bytes) exceeds maximum allowed size ({} bytes)",
+                def.name, content_length, MAX_PLUGIN_DOWNLOAD_SIZE
+            )));
         }
-        VerificationSource::UnverifiedOverride => {
-            // Loud warning — we want this visible in CI logs and dev
-            // sessions so an unverified install is never invisible.
-            eprintln!(
-                "  \x1b[33m!\x1b[0m {}@{} installed WITHOUT checksum verification \
+
+        let bytes =
+            crate::io::read_response(resp, MAX_PLUGIN_DOWNLOAD_SIZE, "plugin download").await?;
+
+        validate_download_size(def.name, bytes.len())?;
+
+        let asset_sha256 = compute_sha256(&bytes);
+        tracing::debug!("downloaded {} bytes, sha256: {}", bytes.len(), asset_sha256);
+
+        // --- Verification gate ---
+        let allow_override = allow_unverified_override();
+        let verification = resolve_verification(
+            def,
+            version,
+            &platform_str,
+            &url,
+            &asset_sha256,
+            &client,
+            allow_override,
+        )
+        .await?;
+        match &verification {
+            VerificationSource::Bundled => {
+                tracing::debug!(
+                    "plugin {} {} verified against bundled checksum",
+                    def.name,
+                    platform_str
+                );
+            }
+            VerificationSource::Upstream => {
+                tracing::debug!(
+                    "plugin {} {} verified against upstream checksum",
+                    def.name,
+                    platform_str
+                );
+            }
+            VerificationSource::UnverifiedOverride => {
+                // Loud warning — we want this visible in CI logs and dev
+                // sessions so an unverified install is never invisible.
+                eprintln!(
+                    "  \x1b[33m!\x1b[0m {}@{} installed WITHOUT checksum verification \
                  ({}=1). The binary's SHA-256 is recorded as {} for audit; \
                  reuse will require {}=1 on every subsequent run.",
-                def.name, version, ALLOW_UNVERIFIED_ENV, asset_sha256, ALLOW_UNVERIFIED_ENV,
-            );
-        }
-    }
-
-    // --- Materialize the binary ---
-    let platform_dir = store::plugin_platform_dir(def.name, version, &platform_str)?;
-    let version_dir = store::plugin_version_dir(def.name, version)?;
-    std::fs::create_dir_all(&version_dir)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".lpm-plugin-stage-")
-        .tempdir_in(&version_dir)?;
-    let payload = staging.path().join("payload");
-    std::fs::create_dir(&payload)?;
-    let bin_path = payload.join(def.binary_name);
-    let binary_sha256 = lpm_common::write_file_atomic_with(
-        &bin_path,
-        lpm_common::AtomicWriteOptions::new().unix_mode(0o755),
-        |temporary| -> Result<String, LpmError> {
-            if def.is_archive {
-                let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, temporary);
-                let mut writer = HashingWriter::new(&mut buffered);
-                if asset_name.ends_with(".zip") || is_zip_magic(&bytes) {
-                    extract_binary_from_zip(&bytes, &mut writer, def.binary_name)?;
-                } else {
-                    extract_binary_from_tarball(&bytes, &mut writer, def.binary_name)?;
-                }
-                writer.flush()?;
-                Ok(writer.finish())
-            } else {
-                temporary
-                    .write_all(&bytes)
-                    .map_err(|e| LpmError::Plugin(format!("failed to write plugin binary: {e}")))?;
-                temporary.flush()?;
-                Ok(asset_sha256.clone())
+                    def.name, version, ALLOW_UNVERIFIED_ENV, asset_sha256, ALLOW_UNVERIFIED_ENV,
+                );
             }
-        },
-    )?;
+        }
 
-    // --- Write sidecar AFTER binary replacement succeeds ---
-    let sidecar_path = payload.join(sidecar::SIDECAR_FILE_NAME);
-    let sidecar = Sidecar::new(
-        def.name,
-        version,
-        &platform_str,
-        asset_name,
-        &url,
-        &asset_sha256,
-        &binary_sha256,
-        verification,
-    )
-    .with_current_binary_snapshot(&bin_path);
-    sidecar::write_atomic(&sidecar_path, &sidecar)?;
-    crate::storage::publish(&payload, &platform_dir)?;
+        // --- Materialize the binary ---
+        let platform_dir = store::plugin_platform_dir(def.name, version, &platform_str)?;
+        let version_dir = store::plugin_version_dir(def.name, version)?;
+        std::fs::create_dir_all(&version_dir)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".lpm-plugin-stage-")
+            .tempdir_in(&version_dir)?;
+        let payload = staging.path().join("payload");
+        std::fs::create_dir(&payload)?;
+        let bin_path = payload.join(def.binary_name);
+        let binary_sha256 = lpm_common::write_file_atomic_with(
+            &bin_path,
+            lpm_common::AtomicWriteOptions::new().unix_mode(0o755),
+            |temporary| -> Result<String, LpmError> {
+                if def.is_archive {
+                    let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, temporary);
+                    let mut writer = HashingWriter::new(&mut buffered);
+                    if asset_name.ends_with(".zip") || is_zip_magic(&bytes) {
+                        extract_binary_from_zip(&bytes, &mut writer, def.binary_name)?;
+                    } else {
+                        extract_binary_from_tarball(&bytes, &mut writer, def.binary_name)?;
+                    }
+                    writer.flush()?;
+                    Ok(writer.finish())
+                } else {
+                    temporary.write_all(&bytes).map_err(|e| {
+                        LpmError::Plugin(format!("failed to write plugin binary: {e}"))
+                    })?;
+                    temporary.flush()?;
+                    Ok(asset_sha256.clone())
+                }
+            },
+        )?;
 
-    // --- Cleanup legacy unscoped binary (only after success) ---
-    store::finalize_legacy_cleanup(def.name, version, def.binary_name);
+        // --- Write sidecar AFTER binary replacement succeeds ---
+        let sidecar_path = payload.join(sidecar::SIDECAR_FILE_NAME);
+        let sidecar = Sidecar::new(
+            def.name,
+            version,
+            &platform_str,
+            asset_name,
+            &url,
+            &asset_sha256,
+            &binary_sha256,
+            verification,
+        )
+        .with_current_binary_snapshot(&bin_path);
+        sidecar::write_atomic(&sidecar_path, &sidecar)?;
+        crate::storage::publish(&payload, &platform_dir)?;
 
-    tracing::debug!(
-        "installed plugin {}@{} ({}) to {} (asset sha256: {}, binary sha256: {})",
-        def.name,
-        version,
-        platform_str,
-        bin_path.display(),
-        asset_sha256,
-        binary_sha256,
-    );
+        // --- Cleanup legacy unscoped binary (only after success) ---
+        store::finalize_legacy_cleanup(def.name, version, def.binary_name);
 
-    Ok(DownloadReport {
-        asset_sha256,
-        verification_source: verification,
+        tracing::debug!(
+            "installed plugin {}@{} ({}) to {} (asset sha256: {}, binary sha256: {})",
+            def.name,
+            version,
+            platform_str,
+            bin_path.display(),
+            asset_sha256,
+            binary_sha256,
+        );
+
+        Ok(DownloadReport {
+            asset_sha256,
+            verification_source: verification,
+        })
     })
 }
 

@@ -223,11 +223,13 @@ fn match_locked_node_release_against_index<'a>(
 /// Each `Ready` or `Installed` result carries a bin dir for PATH injection.
 ///
 /// Auto-install is enabled by default. Set `LPM_NO_AUTO_INSTALL=true` to disable.
-pub async fn ensure_runtime(
-    project_dir: &std::path::Path,
-) -> detect::DetectionResult<Vec<RuntimeStatus>> {
-    let detected = detect::detect_runtime_versions(project_dir)?;
-    Ok(ensure_detected_runtimes(detected).await)
+pub fn ensure_runtime<'fut>(
+    project_dir: &'fut std::path::Path,
+) -> lpm_common::BoxFuture<'fut, detect::DetectionResult<Vec<RuntimeStatus>>> {
+    Box::pin(async move {
+        let detected = detect::detect_runtime_versions(project_dir)?;
+        Ok(ensure_detected_runtimes(detected).await)
+    })
 }
 
 /// Auto-install already-detected managed runtime requirements if needed.
@@ -386,31 +388,35 @@ pub fn try_ensure_detected_runtimes_sync_with_options(
     Some(statuses)
 }
 
-pub async fn ensure_detected_runtimes(
+pub fn ensure_detected_runtimes(
     detected: Vec<detect::DetectedRuntimeVersion>,
-) -> Vec<RuntimeStatus> {
-    ensure_detected_runtimes_with_options(detected, &RuntimeEnsureOptions::default()).await
+) -> lpm_common::BoxFuture<'static, Vec<RuntimeStatus>> {
+    Box::pin(async move {
+        ensure_detected_runtimes_with_options(detected, &RuntimeEnsureOptions::default()).await
+    })
 }
 
-pub async fn ensure_detected_runtimes_with_options(
+pub fn ensure_detected_runtimes_with_options<'fut>(
     detected: Vec<detect::DetectedRuntimeVersion>,
-    options: &RuntimeEnsureOptions,
-) -> Vec<RuntimeStatus> {
-    if detected.is_empty() {
-        return Vec::new();
-    }
+    options: &'fut RuntimeEnsureOptions,
+) -> lpm_common::BoxFuture<'fut, Vec<RuntimeStatus>> {
+    Box::pin(async move {
+        if detected.is_empty() {
+            return Vec::new();
+        }
 
-    let mut install_context = RuntimeInstallContext::default();
-    let mut statuses = Vec::with_capacity(detected.len());
-    for runtime in detected {
-        if !runtime.is_runtime_selector() {
-            continue;
+        let mut install_context = RuntimeInstallContext::default();
+        let mut statuses = Vec::with_capacity(detected.len());
+        for runtime in detected {
+            if !runtime.is_runtime_selector() {
+                continue;
+            }
+            if let Some(status) = ensure_one_runtime(runtime, &mut install_context, options).await {
+                statuses.push(status);
+            }
         }
-        if let Some(status) = ensure_one_runtime(runtime, &mut install_context, options).await {
-            statuses.push(status);
-        }
-    }
-    statuses
+        statuses
+    })
 }
 
 #[derive(Default)]

@@ -30,89 +30,111 @@ impl RouteLease {
         self.lease_id
     }
 
-    pub async fn replace_routes(&mut self, routes: Vec<Route>) -> Result<(), ProxyError> {
-        self.finish_pending_operation().await?;
-        let lease_id = self.lease_id.ok_or_else(|| {
-            ProxyError::RequestRejected("proxy route lease is no longer active".to_string())
-        })?;
-        if let Some(mut connection) = self.connection.take() {
+    pub fn replace_routes<'fut>(
+        &'fut mut self,
+        routes: Vec<Route>,
+    ) -> lpm_common::BoxFuture<'fut, Result<(), ProxyError>> {
+        Box::pin(async move {
+            self.finish_pending_operation().await?;
+            let lease_id = self.lease_id.ok_or_else(|| {
+                ProxyError::RequestRejected("proxy route lease is no longer active".to_string())
+            })?;
+            if let Some(mut connection) = self.connection.take() {
+                self.pending_operation = Some(PendingConnectionOperation {
+                    lease_id,
+                    task: tokio::spawn(async move {
+                        let result =
+                            replace_lease_on_connection(&mut connection, lease_id, routes).await;
+                        (connection, result)
+                    }),
+                });
+                return self.finish_pending_operation().await;
+            }
+            let _ = routes;
+            Err(ProxyError::Ipc(
+            "proxy route lease cleanup is unconfirmed; release the lease before publishing more routes"
+                .to_string(),
+        ))
+        })
+    }
+
+    pub fn stage_routes<'fut>(
+        &'fut mut self,
+        publication_id: u64,
+        routes: Vec<Route>,
+    ) -> lpm_common::BoxFuture<'fut, Result<(), ProxyError>> {
+        Box::pin(async move {
+            self.finish_pending_operation().await?;
+            let lease_id = self.active_lease_id()?;
+            let Some(mut connection) = self.connection.take() else {
+                return Err(ProxyError::Ipc(
+                    "staged proxy publication lost its lease connection".to_string(),
+                ));
+            };
+            self.pending_operation = Some(PendingConnectionOperation {
+                lease_id,
+                task: tokio::spawn(async move {
+                    let result = stage_lease_on_connection(
+                        &mut connection,
+                        lease_id,
+                        publication_id,
+                        routes,
+                    )
+                    .await;
+                    (connection, result)
+                }),
+            });
+            self.finish_pending_operation().await
+        })
+    }
+
+    pub fn commit_routes<'fut>(
+        &'fut mut self,
+        publication_id: u64,
+    ) -> lpm_common::BoxFuture<'fut, Result<(), ProxyError>> {
+        Box::pin(async move {
+            self.finish_pending_operation().await?;
+            let lease_id = self.active_lease_id()?;
+            let Some(mut connection) = self.connection.take() else {
+                return Err(ProxyError::Ipc(
+                    "staged proxy publication lost its lease connection".to_string(),
+                ));
+            };
             self.pending_operation = Some(PendingConnectionOperation {
                 lease_id,
                 task: tokio::spawn(async move {
                     let result =
-                        replace_lease_on_connection(&mut connection, lease_id, routes).await;
+                        commit_lease_on_connection(&mut connection, lease_id, publication_id).await;
                     (connection, result)
                 }),
             });
-            return self.finish_pending_operation().await;
-        }
-        let _ = routes;
-        Err(ProxyError::Ipc(
-            "proxy route lease cleanup is unconfirmed; release the lease before publishing more routes"
-                .to_string(),
-        ))
+            self.finish_pending_operation().await
+        })
     }
 
-    pub async fn stage_routes(
-        &mut self,
+    pub fn rollback_routes<'fut>(
+        &'fut mut self,
         publication_id: u64,
-        routes: Vec<Route>,
-    ) -> Result<(), ProxyError> {
-        self.finish_pending_operation().await?;
-        let lease_id = self.active_lease_id()?;
-        let Some(mut connection) = self.connection.take() else {
-            return Err(ProxyError::Ipc(
-                "staged proxy publication lost its lease connection".to_string(),
-            ));
-        };
-        self.pending_operation = Some(PendingConnectionOperation {
-            lease_id,
-            task: tokio::spawn(async move {
-                let result =
-                    stage_lease_on_connection(&mut connection, lease_id, publication_id, routes)
-                        .await;
-                (connection, result)
-            }),
-        });
-        self.finish_pending_operation().await
-    }
-
-    pub async fn commit_routes(&mut self, publication_id: u64) -> Result<(), ProxyError> {
-        self.finish_pending_operation().await?;
-        let lease_id = self.active_lease_id()?;
-        let Some(mut connection) = self.connection.take() else {
-            return Err(ProxyError::Ipc(
-                "staged proxy publication lost its lease connection".to_string(),
-            ));
-        };
-        self.pending_operation = Some(PendingConnectionOperation {
-            lease_id,
-            task: tokio::spawn(async move {
-                let result =
-                    commit_lease_on_connection(&mut connection, lease_id, publication_id).await;
-                (connection, result)
-            }),
-        });
-        self.finish_pending_operation().await
-    }
-
-    pub async fn rollback_routes(&mut self, publication_id: u64) -> Result<(), ProxyError> {
-        self.finish_pending_operation().await?;
-        let lease_id = self.active_lease_id()?;
-        let Some(mut connection) = self.connection.take() else {
-            return Err(ProxyError::Ipc(
-                "staged proxy publication lost its lease connection".to_string(),
-            ));
-        };
-        self.pending_operation = Some(PendingConnectionOperation {
-            lease_id,
-            task: tokio::spawn(async move {
-                let result =
-                    rollback_lease_on_connection(&mut connection, lease_id, publication_id).await;
-                (connection, result)
-            }),
-        });
-        self.finish_pending_operation().await
+    ) -> lpm_common::BoxFuture<'fut, Result<(), ProxyError>> {
+        Box::pin(async move {
+            self.finish_pending_operation().await?;
+            let lease_id = self.active_lease_id()?;
+            let Some(mut connection) = self.connection.take() else {
+                return Err(ProxyError::Ipc(
+                    "staged proxy publication lost its lease connection".to_string(),
+                ));
+            };
+            self.pending_operation = Some(PendingConnectionOperation {
+                lease_id,
+                task: tokio::spawn(async move {
+                    let result =
+                        rollback_lease_on_connection(&mut connection, lease_id, publication_id)
+                            .await;
+                    (connection, result)
+                }),
+            });
+            self.finish_pending_operation().await
+        })
     }
 
     fn active_lease_id(&self) -> Result<RouteLeaseId, ProxyError> {
@@ -162,45 +184,47 @@ impl RouteLease {
         }
     }
 
-    pub async fn release(&mut self) -> Result<usize, ProxyError> {
-        let pending_error = self.finish_pending_operation().await.err();
-        let Some(lease_id) = self.lease_id else {
-            return pending_error.map_or(Ok(0), Err);
-        };
-        let result = if let Some(mut connection) = self.connection.take() {
-            match tokio::time::timeout(
-                CONTROL_CONNECTION_RELEASE_TIMEOUT,
-                release_lease_on_connection(&mut connection, lease_id),
-            )
-            .await
-            {
-                Err(_) => match self.release_via_endpoint(lease_id).await {
-                    Ok(removed) => Ok(removed),
-                    Err(endpoint_err) => Err(ProxyError::Ipc(format!(
-                        "connection release timed out; endpoint release failed: {endpoint_err}"
-                    ))),
-                },
-                Ok(Ok(removed)) => Ok(removed),
-                Ok(Err(connection_err)) => match self.release_via_endpoint(lease_id).await {
-                    Ok(removed) => Ok(removed),
-                    Err(endpoint_err) => Err(ProxyError::Ipc(format!(
-                        "connection release failed: {connection_err}; endpoint release failed: {endpoint_err}"
-                    ))),
-                },
+    pub fn release<'fut>(&'fut mut self) -> lpm_common::BoxFuture<'fut, Result<usize, ProxyError>> {
+        Box::pin(async move {
+            let pending_error = self.finish_pending_operation().await.err();
+            let Some(lease_id) = self.lease_id else {
+                return pending_error.map_or(Ok(0), Err);
+            };
+            let result = if let Some(mut connection) = self.connection.take() {
+                match tokio::time::timeout(
+                    CONTROL_CONNECTION_RELEASE_TIMEOUT,
+                    release_lease_on_connection(&mut connection, lease_id),
+                )
+                .await
+                {
+                    Err(_) => match self.release_via_endpoint(lease_id).await {
+                        Ok(removed) => Ok(removed),
+                        Err(endpoint_err) => Err(ProxyError::Ipc(format!(
+                            "connection release timed out; endpoint release failed: {endpoint_err}"
+                        ))),
+                    },
+                    Ok(Ok(removed)) => Ok(removed),
+                    Ok(Err(connection_err)) => match self.release_via_endpoint(lease_id).await {
+                        Ok(removed) => Ok(removed),
+                        Err(endpoint_err) => Err(ProxyError::Ipc(format!(
+                            "connection release failed: {connection_err}; endpoint release failed: {endpoint_err}"
+                        ))),
+                    },
+                }
+            } else {
+                self.release_via_endpoint(lease_id).await
+            };
+            if result.is_ok() {
+                self.lease_id = None;
             }
-        } else {
-            self.release_via_endpoint(lease_id).await
-        };
-        if result.is_ok() {
-            self.lease_id = None;
-        }
-        match (pending_error, result) {
-            (None, result) => result,
-            (Some(error), Ok(_)) => Err(error),
-            (Some(error), Err(release_error)) => Err(ProxyError::Ipc(format!(
-                "pending proxy operation failed: {error}; lease release failed: {release_error}"
-            ))),
-        }
+            match (pending_error, result) {
+                (None, result) => result,
+                (Some(error), Ok(_)) => Err(error),
+                (Some(error), Err(release_error)) => Err(ProxyError::Ipc(format!(
+                    "pending proxy operation failed: {error}; lease release failed: {release_error}"
+                ))),
+            }
+        })
     }
 
     async fn release_via_endpoint(&self, lease_id: RouteLeaseId) -> Result<usize, ProxyError> {
@@ -238,88 +262,96 @@ impl Drop for RouteLease {
     }
 }
 
-pub async fn status() -> Result<ProxyStatus, ProxyError> {
-    match send_request(ProxyRequest::Status).await {
-        Ok(ProxyResponse::Status { status }) => Ok(status),
-        Ok(ProxyResponse::Error { message }) => Ok(ProxyStatus::stale(
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(message),
-        )),
-        Ok(other) => Err(ProxyError::IpcProtocol(format!(
-            "expected status response, got {other:?}"
-        ))),
-        Err(ProxyError::IpcUnavailable(_)) | Err(ProxyError::IpcUnsupported) => read_status(),
-        Err(err) => Err(err),
-    }
+pub fn status() -> lpm_common::BoxFuture<'static, Result<ProxyStatus, ProxyError>> {
+    Box::pin(async move {
+        match send_request(ProxyRequest::Status).await {
+            Ok(ProxyResponse::Status { status }) => Ok(status),
+            Ok(ProxyResponse::Error { message }) => Ok(ProxyStatus::stale(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(message),
+            )),
+            Ok(other) => Err(ProxyError::IpcProtocol(format!(
+                "expected status response, got {other:?}"
+            ))),
+            Err(ProxyError::IpcUnavailable(_)) | Err(ProxyError::IpcUnsupported) => read_status(),
+            Err(err) => Err(err),
+        }
+    })
 }
 
-pub async fn register(routes: Vec<Route>) -> Result<RouteLease, ProxyError> {
-    #[cfg(unix)]
-    {
-        let socket_path = proxy_socket_path_from_env()?;
-        let (lease_id, stream) = register_lease_to_path(&socket_path, routes).await?;
-        Ok(RouteLease {
-            lease_id: Some(lease_id),
-            connection: Some(LeaseConnection::Unix(stream)),
-            pending_operation: None,
-            socket_path: Some(socket_path),
-        })
-    }
+pub fn register(
+    routes: Vec<Route>,
+) -> lpm_common::BoxFuture<'static, Result<RouteLease, ProxyError>> {
+    Box::pin(async move {
+        #[cfg(unix)]
+        {
+            let socket_path = proxy_socket_path_from_env()?;
+            let (lease_id, stream) = register_lease_to_path(&socket_path, routes).await?;
+            Ok(RouteLease {
+                lease_id: Some(lease_id),
+                connection: Some(LeaseConnection::Unix(stream)),
+                pending_operation: None,
+                socket_path: Some(socket_path),
+            })
+        }
 
-    #[cfg(windows)]
-    {
-        let pipe_names = proxy_pipe_names_from_env()?;
-        let (client, pipe_name) = connect_first_named_pipe_client(&pipe_names).await?;
-        let (lease_id, client) = register_lease_on_stream(client, routes).await?;
-        Ok(RouteLease {
-            lease_id: Some(lease_id),
-            connection: Some(LeaseConnection::NamedPipe(client)),
-            pending_operation: None,
-            pipe_name: Some(pipe_name.to_owned()),
-        })
-    }
+        #[cfg(windows)]
+        {
+            let pipe_names = proxy_pipe_names_from_env()?;
+            let (client, pipe_name) = connect_first_named_pipe_client(&pipe_names).await?;
+            let (lease_id, client) = register_lease_on_stream(client, routes).await?;
+            Ok(RouteLease {
+                lease_id: Some(lease_id),
+                connection: Some(LeaseConnection::NamedPipe(client)),
+                pending_operation: None,
+                pipe_name: Some(pipe_name.to_owned()),
+            })
+        }
 
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = routes;
-        Err(ProxyError::IpcUnsupported)
-    }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = routes;
+            Err(ProxyError::IpcUnsupported)
+        }
+    })
 }
 
-pub async fn register_staged() -> Result<RouteLease, ProxyError> {
-    #[cfg(unix)]
-    {
-        let socket_path = proxy_socket_path_from_env()?;
-        let (lease_id, stream) = register_staged_lease_to_path(&socket_path).await?;
-        Ok(RouteLease {
-            lease_id: Some(lease_id),
-            connection: Some(LeaseConnection::Unix(stream)),
-            pending_operation: None,
-            socket_path: Some(socket_path),
-        })
-    }
+pub fn register_staged() -> lpm_common::BoxFuture<'static, Result<RouteLease, ProxyError>> {
+    Box::pin(async move {
+        #[cfg(unix)]
+        {
+            let socket_path = proxy_socket_path_from_env()?;
+            let (lease_id, stream) = register_staged_lease_to_path(&socket_path).await?;
+            Ok(RouteLease {
+                lease_id: Some(lease_id),
+                connection: Some(LeaseConnection::Unix(stream)),
+                pending_operation: None,
+                socket_path: Some(socket_path),
+            })
+        }
 
-    #[cfg(windows)]
-    {
-        let pipe_names = proxy_pipe_names_from_env()?;
-        let (client, pipe_name) = connect_first_named_pipe_client(&pipe_names).await?;
-        let (lease_id, client) = register_staged_lease_on_stream(client).await?;
-        Ok(RouteLease {
-            lease_id: Some(lease_id),
-            connection: Some(LeaseConnection::NamedPipe(client)),
-            pending_operation: None,
-            pipe_name: Some(pipe_name.to_owned()),
-        })
-    }
+        #[cfg(windows)]
+        {
+            let pipe_names = proxy_pipe_names_from_env()?;
+            let (client, pipe_name) = connect_first_named_pipe_client(&pipe_names).await?;
+            let (lease_id, client) = register_staged_lease_on_stream(client).await?;
+            Ok(RouteLease {
+                lease_id: Some(lease_id),
+                connection: Some(LeaseConnection::NamedPipe(client)),
+                pending_operation: None,
+                pipe_name: Some(pipe_name.to_owned()),
+            })
+        }
 
-    #[cfg(not(any(unix, windows)))]
-    {
-        Err(ProxyError::IpcUnsupported)
-    }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(ProxyError::IpcUnsupported)
+        }
+    })
 }
 
 pub(crate) async fn release_lease(lease_id: RouteLeaseId) -> Result<usize, ProxyError> {
@@ -677,44 +709,52 @@ pub(crate) fn release_lease_best_effort(
         });
 }
 
-pub async fn send_request(request: ProxyRequest) -> Result<ProxyResponse, ProxyError> {
-    #[cfg(unix)]
-    {
-        return send_request_to_path(&proxy_socket_path_from_env()?, request).await;
-    }
+pub fn send_request(
+    request: ProxyRequest,
+) -> lpm_common::BoxFuture<'static, Result<ProxyResponse, ProxyError>> {
+    Box::pin(async move {
+        #[cfg(unix)]
+        {
+            return send_request_to_path(&proxy_socket_path_from_env()?, request).await;
+        }
 
-    #[cfg(windows)]
-    {
-        let pipe_names = proxy_pipe_names_from_env()?;
-        let (client, _) = connect_first_named_pipe_client(&pipe_names).await?;
-        send_request_on_stream(client, request).await
-    }
+        #[cfg(windows)]
+        {
+            let pipe_names = proxy_pipe_names_from_env()?;
+            let (client, _) = connect_first_named_pipe_client(&pipe_names).await?;
+            send_request_on_stream(client, request).await
+        }
 
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = request;
-        Err(ProxyError::IpcUnsupported)
-    }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = request;
+            Err(ProxyError::IpcUnsupported)
+        }
+    })
 }
 
 #[cfg(unix)]
-pub async fn send_request_to_path(
-    socket_path: &Path,
+pub fn send_request_to_path<'fut>(
+    socket_path: &'fut Path,
     request: ProxyRequest,
-) -> Result<ProxyResponse, ProxyError> {
-    use tokio::net::UnixStream;
+) -> lpm_common::BoxFuture<'fut, Result<ProxyResponse, ProxyError>> {
+    Box::pin(async move {
+        use tokio::net::UnixStream;
 
-    let stream = UnixStream::connect(socket_path)
-        .await
-        .map_err(|err| ipc_connect_error(err, socket_path))?;
-    send_request_on_stream(stream, request).await
+        let stream = UnixStream::connect(socket_path)
+            .await
+            .map_err(|err| ipc_connect_error(err, socket_path))?;
+        send_request_on_stream(stream, request).await
+    })
 }
 
 #[cfg(windows)]
-pub async fn send_request_to_pipe(
-    pipe_name: &str,
+pub fn send_request_to_pipe<'fut>(
+    pipe_name: &'fut str,
     request: ProxyRequest,
-) -> Result<ProxyResponse, ProxyError> {
-    let client = connect_named_pipe_client(pipe_name).await?;
-    send_request_on_stream(client, request).await
+) -> lpm_common::BoxFuture<'fut, Result<ProxyResponse, ProxyError>> {
+    Box::pin(async move {
+        let client = connect_named_pipe_client(pipe_name).await?;
+        send_request_on_stream(client, request).await
+    })
 }

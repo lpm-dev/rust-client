@@ -141,17 +141,19 @@ fn forwards_request_header(name: &str, nominated: &[String]) -> bool {
 }
 
 /// Forward an HTTP request to the local dev server and return the response.
-pub async fn forward_request(
-    http_client: &reqwest::Client,
-    local_target: &lpm_common::LocalTarget,
-    request: &ServerMessage,
-) -> Result<ClientMessage, LpmError> {
-    Ok(
-        forward_request_inner(http_client, local_target, None, request, None, None, None)
-            .await?
-            .payload
-            .into_client_message(),
-    )
+pub fn forward_request<'fut>(
+    http_client: &'fut reqwest::Client,
+    local_target: &'fut lpm_common::LocalTarget,
+    request: &'fut ServerMessage,
+) -> lpm_common::BoxFuture<'fut, Result<ClientMessage, LpmError>> {
+    Box::pin(async move {
+        Ok(
+            forward_request_inner(http_client, local_target, None, request, None, None, None)
+                .await?
+                .payload
+                .into_client_message(),
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -590,36 +592,38 @@ pub struct LocalWebSocketConnection {
 /// Connects to the target's complete WebSocket endpoint, including its address
 /// and base path, falling back to the other loopback family when the target
 /// allows either, and returns the split stream used for HMR frame forwarding.
-pub async fn connect_local_websocket(
-    local_target: &lpm_common::LocalTarget,
-    url: &str,
-    headers: &HashMap<String, String>,
-) -> Result<LocalWebSocketConnection, LpmError> {
-    crate::validate_forward_target(local_target)?;
-    let (socket, sibling_target) = connect_loopback(local_target).await?;
-    let connected = sibling_target.as_ref().unwrap_or(local_target);
-    let request = build_local_websocket_request(connected, url, headers)?;
+pub fn connect_local_websocket<'fut>(
+    local_target: &'fut lpm_common::LocalTarget,
+    url: &'fut str,
+    headers: &'fut HashMap<String, String>,
+) -> lpm_common::BoxFuture<'fut, Result<LocalWebSocketConnection, LpmError>> {
+    Box::pin(async move {
+        crate::validate_forward_target(local_target)?;
+        let (socket, sibling_target) = connect_loopback(local_target).await?;
+        let connected = sibling_target.as_ref().unwrap_or(local_target);
+        let request = build_local_websocket_request(connected, url, headers)?;
 
-    let (stream, response) = tokio_tungstenite::client_async_with_config(
-        request,
-        tokio_tungstenite::MaybeTlsStream::Plain(socket),
-        Some(local_websocket_config()),
-    )
-    .await
-    .map_err(|e| LpmError::Tunnel(format!("failed to connect local WebSocket: {e}")))?;
-    let protocol = response
-        .headers()
-        .get(SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+        let (stream, response) = tokio_tungstenite::client_async_with_config(
+            request,
+            tokio_tungstenite::MaybeTlsStream::Plain(socket),
+            Some(local_websocket_config()),
+        )
+        .await
+        .map_err(|e| LpmError::Tunnel(format!("failed to connect local WebSocket: {e}")))?;
+        let protocol = response
+            .headers()
+            .get(SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
 
-    use futures_util::StreamExt;
-    let (write, read) = stream.split();
-    Ok(LocalWebSocketConnection {
-        write,
-        read,
-        sibling_target,
-        protocol,
+        use futures_util::StreamExt;
+        let (write, read) = stream.split();
+        Ok(LocalWebSocketConnection {
+            write,
+            read,
+            sibling_target,
+            protocol,
+        })
     })
 }
 
@@ -635,28 +639,30 @@ const LOCAL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_milli
 ///
 /// Returns `target` when its own address accepts a connection, its other
 /// loopback family when only that one does, and `None` when nothing accepts.
-pub async fn probe_local_target(
-    target: &lpm_common::LocalTarget,
-) -> Option<lpm_common::LocalTarget> {
-    async fn accepts(target: &lpm_common::LocalTarget) -> bool {
-        matches!(
-            tokio::time::timeout(
-                LOCAL_PROBE_TIMEOUT,
-                tokio::net::TcpStream::connect((target.address, target.port)),
+pub fn probe_local_target<'fut>(
+    target: &'fut lpm_common::LocalTarget,
+) -> lpm_common::BoxFuture<'fut, Option<lpm_common::LocalTarget>> {
+    Box::pin(async move {
+        async fn accepts(target: &lpm_common::LocalTarget) -> bool {
+            matches!(
+                tokio::time::timeout(
+                    LOCAL_PROBE_TIMEOUT,
+                    tokio::net::TcpStream::connect((target.address, target.port)),
+                )
+                .await,
+                Ok(Ok(_))
             )
-            .await,
-            Ok(Ok(_))
-        )
-    }
+        }
 
-    match target.loopback_sibling() {
-        None => accepts(target).await.then(|| target.clone()),
-        Some(sibling) => match tokio::join!(accepts(target), accepts(&sibling)) {
-            (true, _) => Some(target.clone()),
-            (false, true) => Some(sibling),
-            (false, false) => None,
-        },
-    }
+        match target.loopback_sibling() {
+            None => accepts(target).await.then(|| target.clone()),
+            Some(sibling) => match tokio::join!(accepts(target), accepts(&sibling)) {
+                (true, _) => Some(target.clone()),
+                (false, true) => Some(sibling),
+                (false, false) => None,
+            },
+        }
+    })
 }
 
 /// Open a TCP connection to `target`, or to its other loopback family when

@@ -48,53 +48,59 @@ impl ManifestPackument {
 
 impl RegistryClient {
     /// Fetch current full manifest declarations from an explicit npm registry.
-    pub async fn get_manifest_metadata_from(
-        &self,
-        base_url: &str,
-        name: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<HashMap<String, ManifestVersionMetadata>, LpmError> {
-        validate_manifest_registry_base(base_url)?;
-        let destination =
-            RequestDestination::parse(&format!("{}/{name}", base_url.trim_end_matches('/')))?;
-        let request = self
-            .http
-            .for_destination(&destination)
-            .await?
-            .get(destination.as_url().clone())
-            .header("Accept", "application/json");
-        let request = apply_npmrc_auth_to_destination(request, &destination, auth)?;
-        let response = self
-            .send_package_metadata_request_with_npmrc_auth(request, auth)
-            .await?;
-        let metadata: ManifestPackument =
-            parse_capped_metadata(response, &format!("manifest metadata for {name}")).await?;
-        metadata.into_versions(name)
+    pub fn get_manifest_metadata_from<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        name: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<HashMap<String, ManifestVersionMetadata>, LpmError>>
+    {
+        Box::pin(async move {
+            validate_manifest_registry_base(base_url)?;
+            let destination =
+                RequestDestination::parse(&format!("{}/{name}", base_url.trim_end_matches('/')))?;
+            let request = self
+                .http
+                .for_destination(&destination)
+                .await?
+                .get(destination.as_url().clone())
+                .header("Accept", "application/json");
+            let request = apply_npmrc_auth_to_destination(request, &destination, auth)?;
+            let response = self
+                .send_package_metadata_request_with_npmrc_auth(request, auth)
+                .await?;
+            let metadata: ManifestPackument =
+                parse_capped_metadata(response, &format!("manifest metadata for {name}")).await?;
+            metadata.into_versions(name)
+        })
     }
 
     /// Fetch locked manifest versions, with one stored-session recovery for hidden private history.
-    pub async fn get_package_manifest_metadata(
-        &self,
-        name: &PackageName,
-        required_versions: &[&str],
-    ) -> Result<HashMap<String, ManifestVersionMetadata>, LpmError> {
-        validate_manifest_registry_base(&self.base_url)?;
-        let bearer = self.current_bearer(AuthPosture::PackageRead)?;
-        let metadata = self.fetch_package_manifest_metadata(name).await?;
-        if required_versions
-            .iter()
-            .any(|version| !metadata.contains_key(*version))
-            && self
-                .recover_package_read_session(
-                    bearer.as_deref(),
-                    super::transport::PackageRefusal::Package,
-                )
-                .await?
-                == super::transport::ReadRecovery::Retry
-        {
-            return self.fetch_package_manifest_metadata(name).await;
-        }
-        Ok(metadata)
+    pub fn get_package_manifest_metadata<'fut>(
+        &'fut self,
+        name: &'fut PackageName,
+        required_versions: &'fut [&'fut str],
+    ) -> lpm_common::BoxFuture<'fut, Result<HashMap<String, ManifestVersionMetadata>, LpmError>>
+    {
+        Box::pin(async move {
+            validate_manifest_registry_base(&self.base_url)?;
+            let bearer = self.current_bearer(AuthPosture::PackageRead)?;
+            let metadata = self.fetch_package_manifest_metadata(name).await?;
+            if required_versions
+                .iter()
+                .any(|version| !metadata.contains_key(*version))
+                && self
+                    .recover_package_read_session(
+                        bearer.as_deref(),
+                        super::transport::PackageRefusal::Package,
+                    )
+                    .await?
+                    == super::transport::ReadRecovery::Retry
+            {
+                return self.fetch_package_manifest_metadata(name).await;
+            }
+            Ok(metadata)
+        })
     }
 
     /// Fetch current full manifest declarations from the configured LPM.dev Registry.

@@ -489,46 +489,48 @@ pub(super) async fn run_policy_extensions(
     Ok(stats)
 }
 
-pub async fn run_policy_extension_test(
-    config: &PolicyExtensionConfig,
-    project_dir: &Path,
-    name: &str,
-    version: &str,
-) -> Result<PolicyExtensionTestOutcome, LpmError> {
-    let package = PolicyExtensionPackage {
-        name: name.to_string(),
-        version: version.to_string(),
-        source: "registry+https://registry.npmjs.org".to_string(),
-        source_kind: "registry",
-        integrity: None,
-        registry_published_at: None,
-        is_direct: true,
-        is_lpm: false,
-        optional: false,
-    };
-    let packages = [package];
-    let request = serde_json::to_vec(&PolicyExtensionRequest {
-        schema_version: POLICY_EXTENSION_SCHEMA_VERSION,
-        event: POLICY_EXTENSION_EVENT_PACKAGE_CANDIDATE,
-        packages: &packages,
-    })
-    .map_err(|error| {
-        LpmError::Internal(format!(
-            "failed to encode policy extension test request: {error}"
-        ))
-    })?;
-    let known_packages = known_policy_package_set(&packages);
-    let run = run_policy_extension(config, project_dir, &request, &known_packages)
-        .await
+pub fn run_policy_extension_test<'fut>(
+    config: &'fut PolicyExtensionConfig,
+    project_dir: &'fut Path,
+    name: &'fut str,
+    version: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<PolicyExtensionTestOutcome, LpmError>> {
+    Box::pin(async move {
+        let package = PolicyExtensionPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            source: "registry+https://registry.npmjs.org".to_string(),
+            source_kind: "registry",
+            integrity: None,
+            registry_published_at: None,
+            is_direct: true,
+            is_lpm: false,
+            optional: false,
+        };
+        let packages = [package];
+        let request = serde_json::to_vec(&PolicyExtensionRequest {
+            schema_version: POLICY_EXTENSION_SCHEMA_VERSION,
+            event: POLICY_EXTENSION_EVENT_PACKAGE_CANDIDATE,
+            packages: &packages,
+        })
         .map_err(|error| {
-            LpmError::InstallPolicy(format!(
-                "policy extension `{}` test failed: {error}",
-                config.name
+            LpmError::Internal(format!(
+                "failed to encode policy extension test request: {error}"
             ))
         })?;
-    Ok(PolicyExtensionTestOutcome {
-        duration_ms: run.duration_ms,
-        decisions: run.decisions,
+        let known_packages = known_policy_package_set(&packages);
+        let run = run_policy_extension(config, project_dir, &request, &known_packages)
+            .await
+            .map_err(|error| {
+                LpmError::InstallPolicy(format!(
+                    "policy extension `{}` test failed: {error}",
+                    config.name
+                ))
+            })?;
+        Ok(PolicyExtensionTestOutcome {
+            duration_ms: run.duration_ms,
+            decisions: run.decisions,
+        })
     })
 }
 

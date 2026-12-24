@@ -210,13 +210,16 @@ impl RegistrySignatureReport {
     }
 }
 
-pub async fn verify_packages(
+pub fn verify_packages(
     client: Arc<RegistryClient>,
     route_table: RouteTable,
     inputs: Vec<RegistrySignatureInput>,
     allow_metadata_hydration: bool,
-) -> RegistrySignatureReport {
-    verify_packages_with_timings(client, route_table, inputs, allow_metadata_hydration, None).await
+) -> lpm_common::BoxFuture<'static, RegistrySignatureReport> {
+    Box::pin(async move {
+        verify_packages_with_timings(client, route_table, inputs, allow_metadata_hydration, None)
+            .await
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -248,89 +251,91 @@ impl SignatureDedupKey {
     }
 }
 
-pub async fn verify_packages_with_timings(
+pub fn verify_packages_with_timings(
     client: Arc<RegistryClient>,
     route_table: RouteTable,
     inputs: Vec<RegistrySignatureInput>,
     allow_metadata_hydration: bool,
     timings: Option<Arc<RegistrySignatureTimings>>,
-) -> RegistrySignatureReport {
-    let total_start = std::time::Instant::now();
-    let route_table = Arc::new(route_table);
+) -> lpm_common::BoxFuture<'static, RegistrySignatureReport> {
+    Box::pin(async move {
+        let total_start = std::time::Instant::now();
+        let route_table = Arc::new(route_table);
 
-    let mut seen: std::collections::HashMap<SignatureDedupKey, usize> =
-        std::collections::HashMap::with_capacity(inputs.len());
-    let mut unique_inputs = Vec::with_capacity(inputs.len());
-    let mut index_map = Vec::with_capacity(inputs.len());
-    let mut unique_counts = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let key = SignatureDedupKey::from_input(&input);
-        let unique_idx = match seen.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let idx = *entry.get();
-                unique_counts[idx] += 1;
-                idx
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let idx = unique_inputs.len();
-                entry.insert(idx);
-                unique_inputs.push(input);
-                unique_counts.push(1usize);
-                idx
-            }
-        };
-        index_map.push(unique_idx);
-    }
-    drop(seen);
-
-    let unique_results: Vec<RegistrySignaturePackageResult> =
-        futures::stream::iter(unique_inputs.into_iter().map(|input| {
-            let client = Arc::clone(&client);
-            let route_table = Arc::clone(&route_table);
-            let timings = timings.clone();
-            async move {
-                verify_one_package(
-                    client,
-                    route_table,
-                    input,
-                    allow_metadata_hydration,
-                    timings.as_deref(),
-                )
-                .await
-            }
-        }))
-        .buffered(VERIFY_CONCURRENCY)
-        .collect()
-        .await;
-
-    let packages = if unique_results.len() == index_map.len() {
-        unique_results
-    } else {
-        let mut slots: Vec<Option<RegistrySignaturePackageResult>> =
-            unique_results.into_iter().map(Some).collect();
-        let mut packages = Vec::with_capacity(index_map.len());
-        for idx in index_map {
-            unique_counts[idx] -= 1;
-            let row = if unique_counts[idx] == 0 {
-                slots[idx]
-                    .take()
-                    .expect("unique signature result present for last consumer")
-            } else {
-                slots[idx]
-                    .as_ref()
-                    .expect("unique signature result present for shared consumer")
-                    .clone()
+        let mut seen: std::collections::HashMap<SignatureDedupKey, usize> =
+            std::collections::HashMap::with_capacity(inputs.len());
+        let mut unique_inputs = Vec::with_capacity(inputs.len());
+        let mut index_map = Vec::with_capacity(inputs.len());
+        let mut unique_counts = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let key = SignatureDedupKey::from_input(&input);
+            let unique_idx = match seen.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let idx = *entry.get();
+                    unique_counts[idx] += 1;
+                    idx
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let idx = unique_inputs.len();
+                    entry.insert(idx);
+                    unique_inputs.push(input);
+                    unique_counts.push(1usize);
+                    idx
+                }
             };
-            packages.push(row);
+            index_map.push(unique_idx);
         }
-        packages
-    };
+        drop(seen);
 
-    if let Some(timings) = &timings {
-        timings.record_total_wall(total_start.elapsed());
-    }
+        let unique_results: Vec<RegistrySignaturePackageResult> =
+            futures::stream::iter(unique_inputs.into_iter().map(|input| {
+                let client = Arc::clone(&client);
+                let route_table = Arc::clone(&route_table);
+                let timings = timings.clone();
+                async move {
+                    verify_one_package(
+                        client,
+                        route_table,
+                        input,
+                        allow_metadata_hydration,
+                        timings.as_deref(),
+                    )
+                    .await
+                }
+            }))
+            .buffered(VERIFY_CONCURRENCY)
+            .collect()
+            .await;
 
-    RegistrySignatureReport { packages }
+        let packages = if unique_results.len() == index_map.len() {
+            unique_results
+        } else {
+            let mut slots: Vec<Option<RegistrySignaturePackageResult>> =
+                unique_results.into_iter().map(Some).collect();
+            let mut packages = Vec::with_capacity(index_map.len());
+            for idx in index_map {
+                unique_counts[idx] -= 1;
+                let row = if unique_counts[idx] == 0 {
+                    slots[idx]
+                        .take()
+                        .expect("unique signature result present for last consumer")
+                } else {
+                    slots[idx]
+                        .as_ref()
+                        .expect("unique signature result present for shared consumer")
+                        .clone()
+                };
+                packages.push(row);
+            }
+            packages
+        };
+
+        if let Some(timings) = &timings {
+            timings.record_total_wall(total_start.elapsed());
+        }
+
+        RegistrySignatureReport { packages }
+    })
 }
 
 fn package_result_to_json(package: &RegistrySignaturePackageResult) -> serde_json::Value {
@@ -819,81 +824,83 @@ async fn registry_signing_keys_matching_or_refresh(
     }
 }
 
-pub async fn registry_signing_keys_for_route(
-    client: &RegistryClient,
-    route: &UpstreamRoute,
-    signatures: &[RegistrySignature],
-) -> Result<Arc<[RegistrySigningKey]>, LpmError> {
-    match route {
-        UpstreamRoute::Custom { target, auth } => {
-            match registry_signing_keys_matching_or_refresh(
-                client,
-                target.base_url.as_ref(),
-                auth.as_deref(),
-                signatures,
-            )
-            .await
-            {
-                Ok(keys) => {
-                    if registry_signatures_have_matching_key(signatures, &keys) {
-                        return Ok(keys);
-                    }
-                    let npm_keys = registry_signing_keys_matching_or_refresh(
-                        client,
-                        client.npm_registry_url(),
-                        None,
-                        signatures,
-                    )
-                    .await?;
-                    if keys.is_empty() {
-                        return Ok(npm_keys);
-                    }
-                    let mut combined = Vec::with_capacity(keys.len() + npm_keys.len());
-                    combined.extend_from_slice(&keys);
-                    combined.extend_from_slice(&npm_keys);
-                    Ok(Arc::from(combined))
-                }
-                Err(custom_error) => {
-                    let npm_keys = match registry_signing_keys_matching_or_refresh(
-                        client,
-                        client.npm_registry_url(),
-                        None,
-                        signatures,
-                    )
-                    .await
-                    {
-                        Ok(keys) => keys,
-                        Err(npm_error) => {
-                            return Err(LpmError::Registry(format!(
-                                "custom registry signing keys unavailable ({custom_error}); \
-                                 npm signing-key fallback failed ({npm_error})"
-                            )));
+pub fn registry_signing_keys_for_route<'fut>(
+    client: &'fut RegistryClient,
+    route: &'fut UpstreamRoute,
+    signatures: &'fut [RegistrySignature],
+) -> lpm_common::BoxFuture<'fut, Result<Arc<[RegistrySigningKey]>, LpmError>> {
+    Box::pin(async move {
+        match route {
+            UpstreamRoute::Custom { target, auth } => {
+                match registry_signing_keys_matching_or_refresh(
+                    client,
+                    target.base_url.as_ref(),
+                    auth.as_deref(),
+                    signatures,
+                )
+                .await
+                {
+                    Ok(keys) => {
+                        if registry_signatures_have_matching_key(signatures, &keys) {
+                            return Ok(keys);
                         }
-                    };
-                    if registry_signatures_have_matching_key(signatures, &npm_keys) {
-                        tracing::debug!(
-                            target: "lpm_cli::registry_signatures",
-                            custom_registry = %target.base_url,
-                            error = %custom_error,
-                            "custom registry signing keys unavailable; using npm public keys for npm registry signatures"
-                        );
-                        Ok(npm_keys)
-                    } else {
-                        Err(custom_error)
+                        let npm_keys = registry_signing_keys_matching_or_refresh(
+                            client,
+                            client.npm_registry_url(),
+                            None,
+                            signatures,
+                        )
+                        .await?;
+                        if keys.is_empty() {
+                            return Ok(npm_keys);
+                        }
+                        let mut combined = Vec::with_capacity(keys.len() + npm_keys.len());
+                        combined.extend_from_slice(&keys);
+                        combined.extend_from_slice(&npm_keys);
+                        Ok(Arc::from(combined))
+                    }
+                    Err(custom_error) => {
+                        let npm_keys = match registry_signing_keys_matching_or_refresh(
+                            client,
+                            client.npm_registry_url(),
+                            None,
+                            signatures,
+                        )
+                        .await
+                        {
+                            Ok(keys) => keys,
+                            Err(npm_error) => {
+                                return Err(LpmError::Registry(format!(
+                                    "custom registry signing keys unavailable ({custom_error}); \
+                                 npm signing-key fallback failed ({npm_error})"
+                                )));
+                            }
+                        };
+                        if registry_signatures_have_matching_key(signatures, &npm_keys) {
+                            tracing::debug!(
+                                target: "lpm_cli::registry_signatures",
+                                custom_registry = %target.base_url,
+                                error = %custom_error,
+                                "custom registry signing keys unavailable; using npm public keys for npm registry signatures"
+                            );
+                            Ok(npm_keys)
+                        } else {
+                            Err(custom_error)
+                        }
                     }
                 }
             }
+            UpstreamRoute::LpmWorker | UpstreamRoute::NpmDirect => {
+                registry_signing_keys_matching_or_refresh(
+                    client,
+                    client.npm_registry_url(),
+                    None,
+                    signatures,
+                )
+                .await
+            }
         }
-        UpstreamRoute::LpmWorker | UpstreamRoute::NpmDirect => {
-            registry_signing_keys_matching_or_refresh(
-                client,
-                client.npm_registry_url(),
-                None,
-                signatures,
-            )
-            .await
-        }
-    }
+    })
 }
 
 pub fn registry_signatures_have_matching_key(

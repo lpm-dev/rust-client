@@ -59,22 +59,24 @@ pub fn get_latest_version_sync(def: &PluginDef) -> String {
 }
 
 /// Async wrapper around [`get_latest_version_sync`] kept for existing callers.
-pub async fn get_latest_version(def: &PluginDef) -> String {
-    get_latest_version_sync(def)
+pub fn get_latest_version<'fut>(def: &'fut PluginDef) -> lpm_common::BoxFuture<'fut, String> {
+    Box::pin(async move { get_latest_version_sync(def) })
 }
 
 /// Latest-known version per plugin, for `lpm plugin list`. Read-only —
 /// reflects what the cache currently believes, NOT what GitHub reports
 /// right now. (A separate freshness-check surface would be needed for
 /// "is an update available?" UX.)
-pub async fn get_all_latest_versions() -> HashMap<String, String> {
-    let plugins = crate::registry::list_plugins();
-    let mut map = HashMap::with_capacity(plugins.len());
-    for def in plugins {
-        let version = get_latest_version(def).await;
-        map.insert(def.name.to_string(), version);
-    }
-    map
+pub fn get_all_latest_versions() -> lpm_common::BoxFuture<'static, HashMap<String, String>> {
+    Box::pin(async move {
+        let plugins = crate::registry::list_plugins();
+        let mut map = HashMap::with_capacity(plugins.len());
+        for def in plugins {
+            let version = get_latest_version(def).await;
+            map.insert(def.name.to_string(), version);
+        }
+        map
+    })
 }
 
 /// Compare two plugin versions. Returns `true` if `a` is strictly newer than `b`.
@@ -254,9 +256,13 @@ fn check_rate_limit(resp: &reqwest::Response) -> Option<String> {
 ///
 /// Supports `GITHUB_TOKEN` / `GH_TOKEN` env vars for authenticated requests
 /// (5000 req/hr vs 60 unauthenticated).
-pub async fn peek_latest_from_github(def: &PluginDef) -> Result<String, String> {
-    let client = github_client()?;
-    peek_latest_from_github_with_client(def, &client).await
+pub fn peek_latest_from_github<'fut>(
+    def: &'fut PluginDef,
+) -> lpm_common::BoxFuture<'fut, Result<String, String>> {
+    Box::pin(async move {
+        let client = github_client()?;
+        peek_latest_from_github_with_client(def, &client).await
+    })
 }
 
 pub fn github_client() -> Result<reqwest::Client, String> {
@@ -266,28 +272,34 @@ pub fn github_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("http client error: {e}"))
 }
 
-pub async fn peek_latest_from_github_with_client(
-    def: &PluginDef,
-    client: &reqwest::Client,
-) -> Result<String, String> {
-    peek_latest_from_github_at(def, client, &github_api_base()).await
+pub fn peek_latest_from_github_with_client<'fut>(
+    def: &'fut PluginDef,
+    client: &'fut reqwest::Client,
+) -> lpm_common::BoxFuture<'fut, Result<String, String>> {
+    Box::pin(async move { peek_latest_from_github_at(def, client, &github_api_base()).await })
 }
 
 /// Probe latest GitHub releases for multiple plugins, fetching each unique
 /// `(owner, repo)` only once when plugins share a monorepo (such as `oxlint`
 /// and `oxfmt` in `oxc-project/oxc`).
-pub async fn peek_latest_from_github_batch_with_client(
-    defs: &[&PluginDef],
-    client: &reqwest::Client,
-) -> Vec<Result<String, String>> {
-    peek_latest_from_github_batch_at(defs, client, &github_api_base()).await
+pub fn peek_latest_from_github_batch_with_client<'fut>(
+    defs: &'fut [&'fut PluginDef],
+    client: &'fut reqwest::Client,
+) -> lpm_common::BoxFuture<'fut, Vec<Result<String, String>>> {
+    Box::pin(
+        async move { peek_latest_from_github_batch_at(defs, client, &github_api_base()).await },
+    )
 }
 
-pub async fn peek_latest_from_github_batch(defs: &[&PluginDef]) -> Vec<Result<String, String>> {
-    match github_client() {
-        Ok(client) => peek_latest_from_github_batch_with_client(defs, &client).await,
-        Err(error) => defs.iter().map(|_| Err(error.clone())).collect(),
-    }
+pub fn peek_latest_from_github_batch<'fut>(
+    defs: &'fut [&'fut PluginDef],
+) -> lpm_common::BoxFuture<'fut, Vec<Result<String, String>>> {
+    Box::pin(async move {
+        match github_client() {
+            Ok(client) => peek_latest_from_github_batch_with_client(defs, &client).await,
+            Err(error) => defs.iter().map(|_| Err(error.clone())).collect(),
+        }
+    })
 }
 
 async fn stream_latest_releases_for_repo_at(

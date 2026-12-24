@@ -100,6 +100,17 @@ pub use bounded_read::{
     windows_regular_file_stamp_from_open_file, windows_regular_file_stamp_from_path,
 };
 pub use command_name::{PortableCommandNameError, validate_portable_command_name};
+
+/// Heap-boxed `Send` future for cross-crate public async entry points.
+///
+/// Returning a concrete `BoxFuture` forces the async coroutine to instantiate
+/// once inside its defining crate at that crate's configured `opt-level`,
+/// preventing LTO cross-crate re-monomorphization and `opt-level = "z"` leakage.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Non-`Send` variant of [`BoxFuture`] for top-level CLI command entry points
+/// that intentionally hold `!Send` thread-local guards (e.g. `EnvAccessBinding`).
+pub type LocalBoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
 pub use error::{
     ArtifactUnavailableErrorContext, ArtifactUnavailableKind, ENV_BROKER_APPROVAL_CANCELLED,
     ENV_BROKER_APPROVAL_DECLINED, ENV_BROKER_APPROVAL_UNAVAILABLE, ENV_BROKER_CLIENT_UNSUPPORTED,

@@ -149,9 +149,13 @@ pub fn list_installed() -> Result<Vec<String>, LpmError> {
 /// Fetch Bun releases from GitHub.
 ///
 /// Caches to `~/.lpm/runtimes/bun-index-cache.json` with a 1-hour TTL.
-pub async fn fetch_releases(client: &reqwest::Client) -> Result<Vec<BunRelease>, LpmError> {
-    let cache_path = node::runtimes_dir()?.join("bun-index-cache.json");
-    fetch_releases_at(client, &cache_path, BUN_RELEASES_URL).await
+pub fn fetch_releases<'fut>(
+    client: &'fut reqwest::Client,
+) -> lpm_common::BoxFuture<'fut, Result<Vec<BunRelease>, LpmError>> {
+    Box::pin(async move {
+        let cache_path = node::runtimes_dir()?.join("bun-index-cache.json");
+        fetch_releases_at(client, &cache_path, BUN_RELEASES_URL).await
+    })
 }
 
 #[derive(Deserialize, Serialize)]

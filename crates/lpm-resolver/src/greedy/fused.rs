@@ -3425,7 +3425,7 @@ fn cached_info_satisfies_peer_requirements(
 /// **`auto_install_peers`** — see the doc on [`resolve_greedy`] for
 /// the contract. Same semantic on the fused arm.
 #[allow(clippy::too_many_arguments)] // mirrors resolve_with_shared_cache's plumbing surface
-pub async fn resolve_greedy_fused(
+pub fn resolve_greedy_fused(
     client: Arc<RegistryClient>,
     dependencies: HashMap<String, String>,
     overrides: OverrideSet,
@@ -3433,23 +3433,25 @@ pub async fn resolve_greedy_fused(
     npm_fanout: usize,
     spec_tx: Option<tokio::sync::mpsc::Sender<(String, SpeculativePackageMetadata)>>,
     auto_install_peers: bool,
-) -> Result<ResolveResult, ResolveError> {
-    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
-    resolve_greedy_fused_with_cache(
-        client,
-        dependencies,
-        overrides,
-        route_table,
-        npm_fanout,
-        spec_tx,
-        shared_cache,
-        auto_install_peers,
-    )
-    .await
+) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
+    Box::pin(async move {
+        let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+        resolve_greedy_fused_with_cache(
+            client,
+            dependencies,
+            overrides,
+            route_table,
+            npm_fanout,
+            spec_tx,
+            shared_cache,
+            auto_install_peers,
+        )
+        .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)] // mirrors resolve_greedy_fused plus an install-owned cache
-pub async fn resolve_greedy_fused_with_cache(
+pub fn resolve_greedy_fused_with_cache(
     client: Arc<RegistryClient>,
     dependencies: HashMap<String, String>,
     overrides: OverrideSet,
@@ -3458,23 +3460,25 @@ pub async fn resolve_greedy_fused_with_cache(
     spec_tx: Option<tokio::sync::mpsc::Sender<(String, SpeculativePackageMetadata)>>,
     shared_cache: SharedCache,
     auto_install_peers: bool,
-) -> Result<ResolveResult, ResolveError> {
-    resolve_greedy_fused_with_cache_options(
-        client,
-        dependencies,
-        overrides,
-        route_table,
-        npm_fanout,
-        spec_tx,
-        shared_cache,
-        auto_install_peers,
-        true,
-    )
-    .await
+) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
+    Box::pin(async move {
+        resolve_greedy_fused_with_cache_options(
+            client,
+            dependencies,
+            overrides,
+            route_table,
+            npm_fanout,
+            spec_tx,
+            shared_cache,
+            auto_install_peers,
+            true,
+        )
+        .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_greedy_fused_with_cache_options(
+pub fn resolve_greedy_fused_with_cache_options(
     client: Arc<RegistryClient>,
     dependencies: HashMap<String, String>,
     overrides: OverrideSet,
@@ -3484,24 +3488,26 @@ pub async fn resolve_greedy_fused_with_cache_options(
     shared_cache: SharedCache,
     auto_install_peers: bool,
     include_optional_dependencies: bool,
-) -> Result<ResolveResult, ResolveError> {
-    resolve_greedy_fused_with_cache_options_and_policy(
-        client,
-        dependencies,
-        overrides,
-        route_table,
-        npm_fanout,
-        spec_tx,
-        shared_cache,
-        auto_install_peers,
-        include_optional_dependencies,
-        ResolverPolicy::default(),
-    )
-    .await
+) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
+    Box::pin(async move {
+        resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            dependencies,
+            overrides,
+            route_table,
+            npm_fanout,
+            spec_tx,
+            shared_cache,
+            auto_install_peers,
+            include_optional_dependencies,
+            ResolverPolicy::default(),
+        )
+        .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_greedy_fused_with_cache_options_and_policy(
+pub fn resolve_greedy_fused_with_cache_options_and_policy(
     client: Arc<RegistryClient>,
     dependencies: HashMap<String, String>,
     overrides: OverrideSet,
@@ -3512,25 +3518,27 @@ pub async fn resolve_greedy_fused_with_cache_options_and_policy(
     auto_install_peers: bool,
     include_optional_dependencies: bool,
     policy: ResolverPolicy,
-) -> Result<ResolveResult, ResolveError> {
-    resolve_greedy_fused_with_cache_options_policy_and_selected_events(
-        client,
-        dependencies,
-        overrides,
-        route_table,
-        npm_fanout,
-        spec_tx,
-        shared_cache,
-        auto_install_peers,
-        include_optional_dependencies,
-        policy,
-        None,
-    )
-    .await
+) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
+    Box::pin(async move {
+        resolve_greedy_fused_with_cache_options_policy_and_selected_events(
+            client,
+            dependencies,
+            overrides,
+            route_table,
+            npm_fanout,
+            spec_tx,
+            shared_cache,
+            auto_install_peers,
+            include_optional_dependencies,
+            policy,
+            None,
+        )
+        .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_greedy_fused_with_cache_options_and_policy_roots(
+pub fn resolve_greedy_fused_with_cache_options_and_policy_roots(
     client: Arc<RegistryClient>,
     root_dependencies: crate::resolve::RootDependencies,
     overrides: OverrideSet,
@@ -3541,27 +3549,29 @@ pub async fn resolve_greedy_fused_with_cache_options_and_policy_roots(
     auto_install_peers: bool,
     include_optional_dependencies: bool,
     policy: ResolverPolicy,
-) -> Result<ResolveResult, ResolveError> {
-    resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
-        client,
-        root_dependencies,
-        overrides,
-        route_table,
-        npm_fanout,
-        spec_tx,
-        shared_cache,
-        auto_install_peers,
-        include_optional_dependencies,
-        policy,
-        None,
-        None,
-        None,
-    )
-    .await
+) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
+    Box::pin(async move {
+        resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+            client,
+            root_dependencies,
+            overrides,
+            route_table,
+            npm_fanout,
+            spec_tx,
+            shared_cache,
+            auto_install_peers,
+            include_optional_dependencies,
+            policy,
+            None,
+            None,
+            None,
+        )
+        .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events(
+pub fn resolve_greedy_fused_with_cache_options_policy_and_selected_events(
     client: Arc<RegistryClient>,
     dependencies: HashMap<String, String>,
     overrides: OverrideSet,
@@ -3573,23 +3583,25 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events(
     include_optional_dependencies: bool,
     policy: ResolverPolicy,
     selected_package_tx: Option<tokio::sync::mpsc::Sender<SelectedPackageEvent>>,
-) -> Result<ResolveResult, ResolveError> {
-    resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
-        client,
-        crate::resolve::RootDependencies::required(dependencies),
-        overrides,
-        route_table,
-        npm_fanout,
-        spec_tx,
-        shared_cache,
-        auto_install_peers,
-        include_optional_dependencies,
-        policy,
-        selected_package_tx,
-        None,
-        None,
-    )
-    .await
+) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
+    Box::pin(async move {
+        resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+            client,
+            crate::resolve::RootDependencies::required(dependencies),
+            overrides,
+            route_table,
+            npm_fanout,
+            spec_tx,
+            shared_cache,
+            auto_install_peers,
+            include_optional_dependencies,
+            policy,
+            selected_package_tx,
+            None,
+            None,
+        )
+        .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3605,7 +3617,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events(
     name = "resolver",
     skip_all
 )]
-pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+pub fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
     client: Arc<RegistryClient>,
     root_dependencies: crate::resolve::RootDependencies,
     overrides: OverrideSet,
@@ -3619,85 +3631,89 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
     selected_package_tx: Option<tokio::sync::mpsc::Sender<SelectedPackageEvent>>,
     shared_fact_cache: Option<SharedCache>,
     shared_metadata_concurrency: Option<SharedMetadataConcurrency>,
-) -> Result<ResolveResult, ResolveError> {
-    let mut memory = PassMemory::default();
-    if !commit_in_arrival_order(&policy) {
-        return resolve_fused_pass(
+) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
+    Box::pin(async move {
+        let mut memory = PassMemory::default();
+        if !commit_in_arrival_order(&policy) {
+            return resolve_fused_pass(
+                client,
+                root_dependencies,
+                overrides,
+                route_table,
+                npm_fanout,
+                spec_tx,
+                shared_cache,
+                auto_install_peers,
+                include_optional_dependencies,
+                policy,
+                selected_package_tx,
+                shared_fact_cache,
+                shared_metadata_concurrency,
+                &mut memory,
+                false,
+            )
+            .await;
+        }
+        // Held until the outcome, so a failed first pass doesn't close the
+        // install's streams while the rerun decides which failure to report.
+        let _held_senders = (spec_tx.clone(), selected_package_tx.clone());
+        let arrival = resolve_fused_pass(
+            Arc::clone(&client),
+            root_dependencies.clone(),
+            overrides.clone(),
+            route_table.clone(),
+            npm_fanout,
+            spec_tx,
+            Arc::clone(&shared_cache),
+            auto_install_peers,
+            include_optional_dependencies,
+            policy.clone(),
+            selected_package_tx,
+            shared_fact_cache.clone(),
+            shared_metadata_concurrency.clone(),
+            &mut memory,
+            true,
+        )
+        .await;
+        let arrival_error = match arrival {
+            Ok(result) => return Ok(result),
+            Err(error)
+                if !memory.failed_at_fixed_point && rerun_failure_in_request_order(&error) =>
+            {
+                error
+            }
+            Err(error) => return Err(error),
+        };
+        // Which failure commits first follows the order answers arrived in, so
+        // the pass runs again in request order and reports the failure that
+        // order reaches first. It replays the first pass's failed requests and
+        // reads its cached and refreshed metadata; it announces nothing, since
+        // the install has already acted on the first pass's announcements and
+        // its streaming firewall check sees only those.
+        let request_order = resolve_fused_pass(
             client,
             root_dependencies,
             overrides,
             route_table,
             npm_fanout,
-            spec_tx,
+            None,
             shared_cache,
             auto_install_peers,
             include_optional_dependencies,
             policy,
-            selected_package_tx,
+            None,
             shared_fact_cache,
             shared_metadata_concurrency,
             &mut memory,
             false,
         )
         .await;
-    }
-    // Held until the outcome, so a failed first pass doesn't close the
-    // install's streams while the rerun decides which failure to report.
-    let _held_senders = (spec_tx.clone(), selected_package_tx.clone());
-    let arrival = resolve_fused_pass(
-        Arc::clone(&client),
-        root_dependencies.clone(),
-        overrides.clone(),
-        route_table.clone(),
-        npm_fanout,
-        spec_tx,
-        Arc::clone(&shared_cache),
-        auto_install_peers,
-        include_optional_dependencies,
-        policy.clone(),
-        selected_package_tx,
-        shared_fact_cache.clone(),
-        shared_metadata_concurrency.clone(),
-        &mut memory,
-        true,
-    )
-    .await;
-    let arrival_error = match arrival {
-        Ok(result) => return Ok(result),
-        Err(error) if !memory.failed_at_fixed_point && rerun_failure_in_request_order(&error) => {
-            error
-        }
-        Err(error) => return Err(error),
-    };
-    // Which failure commits first follows the order answers arrived in, so
-    // the pass runs again in request order and reports the failure that
-    // order reaches first. It replays the first pass's failed requests and
-    // reads its cached and refreshed metadata; it announces nothing, since
-    // the install has already acted on the first pass's announcements and
-    // its streaming firewall check sees only those.
-    let request_order = resolve_fused_pass(
-        client,
-        root_dependencies,
-        overrides,
-        route_table,
-        npm_fanout,
-        None,
-        shared_cache,
-        auto_install_peers,
-        include_optional_dependencies,
-        policy,
-        None,
-        shared_fact_cache,
-        shared_metadata_concurrency,
-        &mut memory,
-        false,
-    )
-    .await;
-    Err(failure_after_request_order_rerun(
-        arrival_error,
-        request_order,
-        memory.new_failures == 0 && memory.refreshes.new_failures == 0,
-    ))
+        Err(failure_after_request_order_rerun(
+            arrival_error,
+            request_order,
+            memory.new_failures == 0 && memory.refreshes.new_failures == 0,
+        ))
+    })
 }
 
 /// Like [`resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots`]
@@ -3705,7 +3721,7 @@ pub async fn resolve_greedy_fused_with_cache_options_policy_and_selected_events_
 /// resolution: a failed pass returns at once, without the request-order
 /// rerun that only decides which failure to report.
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_greedy_fused_attempt_roots(
+pub fn resolve_greedy_fused_attempt_roots(
     client: Arc<RegistryClient>,
     root_dependencies: crate::resolve::RootDependencies,
     overrides: OverrideSet,
@@ -3717,26 +3733,28 @@ pub async fn resolve_greedy_fused_attempt_roots(
     policy: ResolverPolicy,
     shared_fact_cache: Option<SharedCache>,
     shared_metadata_concurrency: Option<SharedMetadataConcurrency>,
-) -> Result<ResolveResult, ResolveError> {
-    let arrival_order = commit_in_arrival_order(&policy);
-    resolve_fused_pass(
-        client,
-        root_dependencies,
-        overrides,
-        route_table,
-        npm_fanout,
-        None,
-        shared_cache,
-        auto_install_peers,
-        include_optional_dependencies,
-        policy,
-        None,
-        shared_fact_cache,
-        shared_metadata_concurrency,
-        &mut PassMemory::default(),
-        arrival_order,
-    )
-    .await
+) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
+    Box::pin(async move {
+        let arrival_order = commit_in_arrival_order(&policy);
+        resolve_fused_pass(
+            client,
+            root_dependencies,
+            overrides,
+            route_table,
+            npm_fanout,
+            None,
+            shared_cache,
+            auto_install_peers,
+            include_optional_dependencies,
+            policy,
+            None,
+            shared_fact_cache,
+            shared_metadata_concurrency,
+            &mut PassMemory::default(),
+            arrival_order,
+        )
+        .await
+    })
 }
 
 /// The failure a failed arrival-order pass reports once request order has

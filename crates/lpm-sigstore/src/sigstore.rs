@@ -558,14 +558,16 @@ where
 
 /// Run the complete Sigstore signing flow against the public Fulcio /
 /// Rekor instances. Thin shim around [`sign_and_record_with_endpoints`].
-pub async fn sign_and_record(
-    oidc_token: &str,
-    slsa_statement_json: &[u8],
-) -> Result<SigstoreBundle, LpmError> {
-    let endpoints =
-        SigstoreEndpoints::from_internal_test_env()?.unwrap_or_else(SigstoreEndpoints::production);
+pub fn sign_and_record<'fut>(
+    oidc_token: &'fut str,
+    slsa_statement_json: &'fut [u8],
+) -> lpm_common::BoxFuture<'fut, Result<SigstoreBundle, LpmError>> {
+    Box::pin(async move {
+        let endpoints = SigstoreEndpoints::from_internal_test_env()?
+            .unwrap_or_else(SigstoreEndpoints::production);
 
-    sign_and_record_with_endpoints(oidc_token, slsa_statement_json, &endpoints).await
+        sign_and_record_with_endpoints(oidc_token, slsa_statement_json, &endpoints).await
+    })
 }
 
 /// Run the complete Sigstore signing flow against caller-supplied endpoints.
@@ -575,86 +577,91 @@ pub async fn sign_and_record(
 /// 3. Sign the SLSA statement as a DSSE envelope
 /// 4. Upload to Rekor transparency log
 /// 5. Return the complete Sigstore bundle
-pub async fn sign_and_record_with_endpoints(
-    oidc_token: &str,
-    slsa_statement_json: &[u8],
-    endpoints: &SigstoreEndpoints,
-) -> Result<SigstoreBundle, LpmError> {
-    // Step 1: Generate ephemeral ECDSA P-256 keypair
-    let signing_key = SigningKey::generate();
-    let verifying_key = VerifyingKey::from(&signing_key);
+pub fn sign_and_record_with_endpoints<'fut>(
+    oidc_token: &'fut str,
+    slsa_statement_json: &'fut [u8],
+    endpoints: &'fut SigstoreEndpoints,
+) -> lpm_common::BoxFuture<'fut, Result<SigstoreBundle, LpmError>> {
+    Box::pin(async move {
+        // Step 1: Generate ephemeral ECDSA P-256 keypair
+        let signing_key = SigningKey::generate();
+        let verifying_key = VerifyingKey::from(&signing_key);
 
-    // Encode public key as PEM (SPKI format) for Fulcio v2
-    let public_key_pem = verifying_key
-        .to_public_key_pem(p256::pkcs8::LineEnding::LF)
-        .map_err(|e| LpmError::Internal(format!("failed to encode public key: {e}")))?;
+        // Encode public key as PEM (SPKI format) for Fulcio v2
+        let public_key_pem = verifying_key
+            .to_public_key_pem(p256::pkcs8::LineEnding::LF)
+            .map_err(|e| LpmError::Internal(format!("failed to encode public key: {e}")))?;
 
-    // Step 2: Extract subject from OIDC JWT and sign it as proof-of-possession
-    // Fulcio verifies that we control the private key by checking this signature
-    // against the subject ("sub") claim from the OIDC token
-    let subject = extract_jwt_subject(oidc_token)?;
-    let proof_signature: p256::ecdsa::Signature = signing_key.sign(subject.as_bytes());
-    let proof_b64 = BASE64.encode(proof_signature.to_der().as_bytes());
+        // Step 2: Extract subject from OIDC JWT and sign it as proof-of-possession
+        // Fulcio verifies that we control the private key by checking this signature
+        // against the subject ("sub") claim from the OIDC token
+        let subject = extract_jwt_subject(oidc_token)?;
+        let proof_signature: p256::ecdsa::Signature = signing_key.sign(subject.as_bytes());
+        let proof_b64 = BASE64.encode(proof_signature.to_der().as_bytes());
 
-    // Step 3: Exchange OIDC token for Fulcio signing certificate (v2 API)
-    let (cert_pem, cert_chain_der) =
-        fulcio_get_certificate(&endpoints.fulcio, oidc_token, &public_key_pem, &proof_b64).await?;
+        // Step 3: Exchange OIDC token for Fulcio signing certificate (v2 API)
+        let (cert_pem, cert_chain_der) =
+            fulcio_get_certificate(&endpoints.fulcio, oidc_token, &public_key_pem, &proof_b64)
+                .await?;
 
-    // Step 4: Create DSSE envelope
-    let payload_type = "application/vnd.in-toto+json";
-    let payload_b64 = BASE64.encode(slsa_statement_json);
+        // Step 4: Create DSSE envelope
+        let payload_type = "application/vnd.in-toto+json";
+        let payload_b64 = BASE64.encode(slsa_statement_json);
 
-    // Node's `crypto.sign` and sigstore-js emit DER ECDSA signatures.
-    // Matching that encoding keeps npm provenance attachments compatible
-    // while the verifier still accepts older raw bundles.
-    let pae_bytes = crate::sigstore_verify::pae(payload_type, slsa_statement_json);
-    let signature: p256::ecdsa::Signature = signing_key.sign(&pae_bytes);
-    let signature_b64 = BASE64.encode(signature.to_der().as_bytes());
+        // Node's `crypto.sign` and sigstore-js emit DER ECDSA signatures.
+        // Matching that encoding keeps npm provenance attachments compatible
+        // while the verifier still accepts older raw bundles.
+        let pae_bytes = crate::sigstore_verify::pae(payload_type, slsa_statement_json);
+        let signature: p256::ecdsa::Signature = signing_key.sign(&pae_bytes);
+        let signature_b64 = BASE64.encode(signature.to_der().as_bytes());
 
-    let dsse_envelope = DsseEnvelope {
-        payload_type: payload_type.into(),
-        payload: payload_b64,
-        signatures: vec![DsseSignature {
-            keyid: String::new(),
-            sig: signature_b64,
-        }],
-    };
+        let dsse_envelope = DsseEnvelope {
+            payload_type: payload_type.into(),
+            payload: payload_b64,
+            signatures: vec![DsseSignature {
+                keyid: String::new(),
+                sig: signature_b64,
+            }],
+        };
 
-    // Step 4: Upload to Rekor
-    let tlog_entry = rekor_upload(&endpoints.rekor, &dsse_envelope, &cert_pem).await?;
-    // Rekor answers with the entry it logged. One that doesn't record this
-    // envelope, its signer and its signature would make a bundle no verifier
-    // accepts, on a version that can't be published again.
-    let leaf_der = cert_chain_der
-        .first()
-        .ok_or_else(|| LpmError::Internal("Fulcio returned no certificate".into()))?;
-    crate::sigstore_verify::verify_rekor_body(
-        &tlog_entry,
-        &dsse_envelope,
-        leaf_der,
-        signature.to_der().as_bytes(),
-    )
-    .map_err(|e| {
-        LpmError::ProvenanceSigning(format!("Rekor logged another entry than LPM uploaded: {e}"))
-    })?;
+        // Step 4: Upload to Rekor
+        let tlog_entry = rekor_upload(&endpoints.rekor, &dsse_envelope, &cert_pem).await?;
+        // Rekor answers with the entry it logged. One that doesn't record this
+        // envelope, its signer and its signature would make a bundle no verifier
+        // accepts, on a version that can't be published again.
+        let leaf_der = cert_chain_der
+            .first()
+            .ok_or_else(|| LpmError::Internal("Fulcio returned no certificate".into()))?;
+        crate::sigstore_verify::verify_rekor_body(
+            &tlog_entry,
+            &dsse_envelope,
+            leaf_der,
+            signature.to_der().as_bytes(),
+        )
+        .map_err(|e| {
+            LpmError::ProvenanceSigning(format!(
+                "Rekor logged another entry than LPM uploaded: {e}"
+            ))
+        })?;
 
-    // Step 5: Build the bundle
-    let verification_material = VerificationMaterial {
-        x509_certificate_chain: CertificateChain {
-            certificates: cert_chain_der
-                .iter()
-                .map(|der| Certificate {
-                    raw_bytes: BASE64.encode(der),
-                })
-                .collect(),
-        },
-        tlog_entries: vec![tlog_entry],
-    };
+        // Step 5: Build the bundle
+        let verification_material = VerificationMaterial {
+            x509_certificate_chain: CertificateChain {
+                certificates: cert_chain_der
+                    .iter()
+                    .map(|der| Certificate {
+                        raw_bytes: BASE64.encode(der),
+                    })
+                    .collect(),
+            },
+            tlog_entries: vec![tlog_entry],
+        };
 
-    Ok(SigstoreBundle {
-        media_type: SIGSTORE_BUNDLE_MEDIA_TYPE.to_string(),
-        dsse_envelope,
-        verification_material,
+        Ok(SigstoreBundle {
+            media_type: SIGSTORE_BUNDLE_MEDIA_TYPE.to_string(),
+            dsse_envelope,
+            verification_material,
+        })
     })
 }
 

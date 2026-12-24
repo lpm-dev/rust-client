@@ -759,13 +759,18 @@ pub fn clear_login_state(registry_url: &str) -> Result<(), String> {
 
 /// Asynchronously clear all local login state under the per-registry session
 /// lock used by access-token refresh and login persistence.
-pub async fn clear_login_state_async(registry_url: &str) -> Result<(), String> {
-    let lock_path = session_lock_path(registry_url)?;
-    lpm_common::paths::with_exclusive_lock_async(lock_path, async {
-        clear_login_state_unlocked(registry_url).map_err(lpm_common::LpmError::CredentialStorage)
+pub fn clear_login_state_async<'fut>(
+    registry_url: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(), String>> {
+    Box::pin(async move {
+        let lock_path = session_lock_path(registry_url)?;
+        lpm_common::paths::with_exclusive_lock_async(lock_path, async {
+            clear_login_state_unlocked(registry_url)
+                .map_err(lpm_common::LpmError::CredentialStorage)
+        })
+        .await
+        .map_err(credential_storage_error_message)
     })
-    .await
-    .map_err(credential_storage_error_message)
 }
 
 /// Clear a server-rejected legacy session only if its access credential is
@@ -2322,48 +2327,59 @@ pub(crate) fn persist_refresh_backed_session_unlocked(
 
 /// Store a complete refresh-backed session under the same per-registry lock
 /// used by silent refreshes.
-pub async fn store_refresh_backed_session(
-    registry: &str,
-    access_token: &str,
-    refresh_token: &str,
-    expires_at: &str,
-) -> Result<AuthStorageStatus, lpm_common::LpmError> {
-    validate_refresh_backed_session(access_token, refresh_token, expires_at)
-        .map_err(lpm_common::LpmError::Registry)?;
-    let lock_path = session_lock_path(registry).map_err(|error| {
-        lpm_common::LpmError::CredentialStorage(format!("failed to resolve session lock: {error}"))
-    })?;
+pub fn store_refresh_backed_session<'fut>(
+    registry: &'fut str,
+    access_token: &'fut str,
+    refresh_token: &'fut str,
+    expires_at: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<AuthStorageStatus, lpm_common::LpmError>> {
+    Box::pin(async move {
+        validate_refresh_backed_session(access_token, refresh_token, expires_at)
+            .map_err(lpm_common::LpmError::Registry)?;
+        let lock_path = session_lock_path(registry).map_err(|error| {
+            lpm_common::LpmError::CredentialStorage(format!(
+                "failed to resolve session lock: {error}"
+            ))
+        })?;
 
-    lpm_common::paths::with_exclusive_lock_async(lock_path, async {
-        persist_refresh_backed_session_unlocked(registry, access_token, refresh_token, expires_at)
+        lpm_common::paths::with_exclusive_lock_async(lock_path, async {
+            persist_refresh_backed_session_unlocked(
+                registry,
+                access_token,
+                refresh_token,
+                expires_at,
+            )
             .map_err(|error| {
                 lpm_common::LpmError::CredentialStorage(format!(
                     "failed to store refresh session: {error}"
                 ))
             })
+        })
+        .await
     })
-    .await
 }
 
 /// Store a rotated access token only while the submitted credential is still current.
 /// Preserve the refresh credential and MFA preferences, and report metadata failures.
-pub async fn store_rotated_access_token_if_current(
-    registry: &str,
-    submitted_bearer: &str,
-    replacement: &str,
-    expires_at: Option<&str>,
-) -> Result<AuthStorageStatus, lpm_common::LpmError> {
-    let parsed_expiry = expires_at
-        .map(lpm_common::Timestamp::parse_rfc3339)
-        .transpose()
-        .map_err(|_| lpm_common::LpmError::Registry("invalid token rotation expiry".into()))?;
-    if replacement.trim().is_empty() {
-        return Err(lpm_common::LpmError::Registry(
-            "invalid token rotation credential or expiry".into(),
-        ));
-    }
-    let lock_path = session_lock_path(registry).map_err(lpm_common::LpmError::CredentialStorage)?;
-    lpm_common::paths::with_exclusive_lock_async(lock_path, async {
+pub fn store_rotated_access_token_if_current<'fut>(
+    registry: &'fut str,
+    submitted_bearer: &'fut str,
+    replacement: &'fut str,
+    expires_at: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<AuthStorageStatus, lpm_common::LpmError>> {
+    Box::pin(async move {
+        let parsed_expiry = expires_at
+            .map(lpm_common::Timestamp::parse_rfc3339)
+            .transpose()
+            .map_err(|_| lpm_common::LpmError::Registry("invalid token rotation expiry".into()))?;
+        if replacement.trim().is_empty() {
+            return Err(lpm_common::LpmError::Registry(
+                "invalid token rotation credential or expiry".into(),
+            ));
+        }
+        let lock_path =
+            session_lock_path(registry).map_err(lpm_common::LpmError::CredentialStorage)?;
+        lpm_common::paths::with_exclusive_lock_async(lock_path, async {
         with_credential_store_lock(|| -> Result<_, String> {
             let current = get_stored_credential_with_backend_unlocked(registry, CredentialKind::Access, || {})?;
             if current.is_none_or(|credential| credential.token != submitted_bearer) {
@@ -2396,6 +2412,7 @@ pub async fn store_rotated_access_token_if_current(
             "the Registry rotated the token, but local persistence did not complete: {error}. Run `lpm whoami` to check the current session; sign in again if needed"
         )))
     }).await
+    })
 }
 
 /// Store a refresh token for a registry (keychain first, encrypted file fallback).

@@ -248,9 +248,14 @@ impl RegistryClient {
     /// session needs refreshing first, after a verdict request or after an
     /// earlier warm-up. Verdict requests sent meanwhile wait for its answer,
     /// at most two seconds.
-    pub async fn warm_npm_firewall_connection(&self, posture: AuthPosture) -> Result<(), LpmError> {
-        self.warm_npm_firewall_connection_within(posture, FIREWALL_WARM_UP_TIMEOUT)
-            .await
+    pub fn warm_npm_firewall_connection<'fut>(
+        &'fut self,
+        posture: AuthPosture,
+    ) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+        Box::pin(async move {
+            self.warm_npm_firewall_connection_within(posture, FIREWALL_WARM_UP_TIMEOUT)
+                .await
+        })
     }
 
     pub(super) async fn warm_npm_firewall_connection_within(
@@ -316,21 +321,25 @@ impl RegistryClient {
         }
     }
 
-    pub async fn npm_firewall_batch_verdicts(
-        &self,
-        packages: &[NpmFirewallBatchPackage],
-    ) -> Result<NpmFirewallBatchResponse, LpmError> {
-        self.npm_firewall_batch_verdicts_with_posture(packages, AuthPosture::AuthRequired)
-            .await
+    pub fn npm_firewall_batch_verdicts<'fut>(
+        &'fut self,
+        packages: &'fut [NpmFirewallBatchPackage],
+    ) -> lpm_common::BoxFuture<'fut, Result<NpmFirewallBatchResponse, LpmError>> {
+        Box::pin(async move {
+            self.npm_firewall_batch_verdicts_with_posture(packages, AuthPosture::AuthRequired)
+                .await
+        })
     }
 
-    pub async fn npm_firewall_batch_verdicts_with_posture(
-        &self,
-        packages: &[NpmFirewallBatchPackage],
+    pub fn npm_firewall_batch_verdicts_with_posture<'fut>(
+        &'fut self,
+        packages: &'fut [NpmFirewallBatchPackage],
         posture: AuthPosture,
-    ) -> Result<NpmFirewallBatchResponse, LpmError> {
-        self.npm_firewall_batch_verdicts_with_posture_and_policy(packages, posture, None)
-            .await
+    ) -> lpm_common::BoxFuture<'fut, Result<NpmFirewallBatchResponse, LpmError>> {
+        Box::pin(async move {
+            self.npm_firewall_batch_verdicts_with_posture_and_policy(packages, posture, None)
+                .await
+        })
     }
 
     /// [`Self::npm_firewall_batch_verdicts_with_posture_and_policy`] that
@@ -340,25 +349,29 @@ impl RegistryClient {
     /// silent refresh, is never cut short: the Registry spends the stored
     /// refresh token once it answers one, so a refresh dropped then would
     /// lose the rotated session and sign the user out.
-    pub async fn npm_firewall_batch_verdicts_within(
-        &self,
-        packages: &[NpmFirewallBatchPackage],
+    pub fn npm_firewall_batch_verdicts_within<'fut>(
+        &'fut self,
+        packages: &'fut [NpmFirewallBatchPackage],
         posture: AuthPosture,
         policy_profile: Option<NpmFirewallPolicyProfile>,
         timeout: Option<std::time::Duration>,
-    ) -> Result<NpmFirewallBatchResponse, LpmError> {
-        self.npm_firewall_batch_verdicts_bounded(packages, posture, policy_profile, timeout)
-            .await
+    ) -> lpm_common::BoxFuture<'fut, Result<NpmFirewallBatchResponse, LpmError>> {
+        Box::pin(async move {
+            self.npm_firewall_batch_verdicts_bounded(packages, posture, policy_profile, timeout)
+                .await
+        })
     }
 
-    pub async fn npm_firewall_batch_verdicts_with_posture_and_policy(
-        &self,
-        packages: &[NpmFirewallBatchPackage],
+    pub fn npm_firewall_batch_verdicts_with_posture_and_policy<'fut>(
+        &'fut self,
+        packages: &'fut [NpmFirewallBatchPackage],
         posture: AuthPosture,
         policy_profile: Option<NpmFirewallPolicyProfile>,
-    ) -> Result<NpmFirewallBatchResponse, LpmError> {
-        self.npm_firewall_batch_verdicts_bounded(packages, posture, policy_profile, None)
-            .await
+    ) -> lpm_common::BoxFuture<'fut, Result<NpmFirewallBatchResponse, LpmError>> {
+        Box::pin(async move {
+            self.npm_firewall_batch_verdicts_bounded(packages, posture, policy_profile, None)
+                .await
+        })
     }
 
     async fn npm_firewall_batch_verdicts_bounded(

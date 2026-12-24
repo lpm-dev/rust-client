@@ -178,14 +178,17 @@ pub struct CommandProfileScope {
 }
 
 /// Starts an exclusive command aggregate and suppresses resolver resets.
-pub async fn command_scope() -> CommandProfileScope {
-    let lock = Arc::clone(COMMAND_SCOPE_LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(()))));
-    let exclusive = lock.lock_owned().await;
-    reset_all_unscoped();
-    COMMAND_SCOPE_ACTIVE.store(true, Ordering::Release);
-    CommandProfileScope {
-        _exclusive: exclusive,
-    }
+pub fn command_scope() -> lpm_common::BoxFuture<'static, CommandProfileScope> {
+    Box::pin(async move {
+        let lock =
+            Arc::clone(COMMAND_SCOPE_LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(()))));
+        let exclusive = lock.lock_owned().await;
+        reset_all_unscoped();
+        COMMAND_SCOPE_ACTIVE.store(true, Ordering::Release);
+        CommandProfileScope {
+            _exclusive: exclusive,
+        }
+    })
 }
 
 impl Drop for CommandProfileScope {

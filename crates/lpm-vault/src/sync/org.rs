@@ -97,129 +97,139 @@ struct OrgUpdateRequest<'a> {
 }
 
 /// List all shared vaults for an org.
-pub async fn list_org_vaults(
-    registry_url: &str,
-    auth_token: &str,
-    org_slug: &str,
-) -> Result<Vec<RemoteVault>, SyncError> {
-    let url = format!(
-        "{registry_url}/api/orgs/{}/vaults",
-        url_path_segment(org_slug)
-    );
-    list_remote_from_url(&url, auth_token).await
+pub fn list_org_vaults<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    org_slug: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<Vec<RemoteVault>, SyncError>> {
+    Box::pin(async move {
+        let url = format!(
+            "{registry_url}/api/orgs/{}/vaults",
+            url_path_segment(org_slug)
+        );
+        list_remote_from_url(&url, auth_token).await
+    })
 }
 
-pub async fn org_version_preflight_bound_to_principal(
-    registry_url: &str,
-    auth_token: &str,
-    org_slug: &str,
-    vault_id: &str,
-    expected_principal_id: &str,
-) -> Result<Option<i32>, SyncError> {
-    let client = sync_http_client()?;
-    let url = format!(
-        "{registry_url}/api/orgs/{}/vaults/{}?versionOnly=true",
-        url_path_segment(org_slug),
-        url_path_segment(vault_id)
-    );
-    match send_authenticated_sync_request(
-        client
-            .get(url)
-            .bearer_auth(auth_token)
-            .timeout(std::time::Duration::from_secs(30)),
-        vault_id,
-        SyncScope::Organization(org_slug),
-        SyncEnvelopePolicy::Inspect,
-    )
-    .await?
-    {
-        SyncHttpResponse::Success(result) => {
-            let principal_id = result
-                .principal_id
-                .as_deref()
-                .ok_or("organization env version response omitted the principal ID")?;
-            if principal_id != expected_principal_id {
-                return Err(
+pub fn org_version_preflight_bound_to_principal<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    org_slug: &'fut str,
+    vault_id: &'fut str,
+    expected_principal_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<Option<i32>, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        let url = format!(
+            "{registry_url}/api/orgs/{}/vaults/{}?versionOnly=true",
+            url_path_segment(org_slug),
+            url_path_segment(vault_id)
+        );
+        match send_authenticated_sync_request(
+            client
+                .get(url)
+                .bearer_auth(auth_token)
+                .timeout(std::time::Duration::from_secs(30)),
+            vault_id,
+            SyncScope::Organization(org_slug),
+            SyncEnvelopePolicy::Inspect,
+        )
+        .await?
+        {
+            SyncHttpResponse::Success(result) => {
+                let principal_id = result
+                    .principal_id
+                    .as_deref()
+                    .ok_or("organization env version response omitted the principal ID")?;
+                if principal_id != expected_principal_id {
+                    return Err(
                     "this env checkout is bound to a different organization; use a separate checkout when switching organizations"
                         .into(),
                 );
+                }
+                Ok(Some(result.version.ok_or(
+                    "organization env version response omitted the vault version",
+                )?))
             }
-            Ok(Some(result.version.ok_or(
-                "organization env version response omitted the vault version",
-            )?))
-        }
-        SyncHttpResponse::Error { status, response } => {
-            if status == reqwest::StatusCode::NOT_FOUND && response.outcome == "missing" {
-                return Ok(None);
+            SyncHttpResponse::Error { status, response } => {
+                if status == reqwest::StatusCode::NOT_FOUND && response.outcome == "missing" {
+                    return Ok(None);
+                }
+                let message = response
+                    .error
+                    .unwrap_or_else(|| format!("server error: {status}"));
+                Err(SyncError::http(status, message))
             }
-            let message = response
-                .error
-                .unwrap_or_else(|| format!("server error: {status}"));
-            Err(SyncError::http(status, message))
         }
-    }
+    })
 }
 
 // ── Org Vault Sync ───────────────────────────────────────────────
 
 /// Pull an org vault.
-pub async fn pull_org(
-    registry_url: &str,
-    auth_token: &str,
-    org_slug: &str,
-    vault_id: &str,
-    private_key: &[u8; 32],
-) -> Result<PulledOrgVault, SyncError> {
-    pull_org_bound_to_principal(
-        registry_url,
-        auth_token,
-        org_slug,
-        vault_id,
-        private_key,
-        None,
-    )
-    .await
+pub fn pull_org<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    org_slug: &'fut str,
+    vault_id: &'fut str,
+    private_key: &'fut [u8; 32],
+) -> lpm_common::BoxFuture<'fut, Result<PulledOrgVault, SyncError>> {
+    Box::pin(async move {
+        pull_org_bound_to_principal(
+            registry_url,
+            auth_token,
+            org_slug,
+            vault_id,
+            private_key,
+            None,
+        )
+        .await
+    })
 }
 
-pub async fn pull_org_bound_to_principal(
-    registry_url: &str,
-    auth_token: &str,
-    org_slug: &str,
-    vault_id: &str,
-    private_key: &[u8; 32],
-    expected_principal_id: Option<&str>,
-) -> Result<PulledOrgVault, SyncError> {
-    let client = sync_http_client()?;
-    pull_org_with_content_key(
-        client,
-        registry_url,
-        auth_token,
-        org_slug,
-        vault_id,
-        Some(private_key),
-        expected_principal_id,
-    )
-    .await
+pub fn pull_org_bound_to_principal<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    org_slug: &'fut str,
+    vault_id: &'fut str,
+    private_key: &'fut [u8; 32],
+    expected_principal_id: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<PulledOrgVault, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        pull_org_with_content_key(
+            client,
+            registry_url,
+            auth_token,
+            org_slug,
+            vault_id,
+            Some(private_key),
+            expected_principal_id,
+        )
+        .await
+    })
 }
 
-pub async fn pull_org_with_scoped_key_bound_to_principal(
-    registry_url: &str,
-    auth_token: &str,
-    org_slug: &str,
-    vault_id: &str,
-    expected_principal_id: Option<&str>,
-) -> Result<PulledOrgVault, SyncError> {
-    let client = sync_http_client()?;
-    pull_org_with_content_key(
-        client,
-        registry_url,
-        auth_token,
-        org_slug,
-        vault_id,
-        None,
-        expected_principal_id,
-    )
-    .await
+pub fn pull_org_with_scoped_key_bound_to_principal<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    org_slug: &'fut str,
+    vault_id: &'fut str,
+    expected_principal_id: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<PulledOrgVault, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        pull_org_with_content_key(
+            client,
+            registry_url,
+            auth_token,
+            org_slug,
+            vault_id,
+            None,
+            expected_principal_id,
+        )
+        .await
+    })
 }
 
 async fn pull_org_with_content_key(
@@ -262,47 +272,49 @@ async fn pull_org_with_content_key(
 }
 
 /// Authenticate and decrypt the current project before preparing its content key for CI.
-pub async fn prepare_org_ci_escrow(
-    registry_url: &str,
-    auth_token: &str,
-    org_slug: &str,
-    vault_id: &str,
-    expected_principal_id: &str,
-) -> Result<super::ci::OrganizationCiEscrow, SyncError> {
-    use elliptic_curve::zeroize::Zeroizing;
-    let current = fetch_org_with_content_key(
-        sync_http_client()?,
-        registry_url,
-        auth_token,
-        org_slug,
-        vault_id,
-        None,
-        Some(expected_principal_id),
-    )
-    .await?;
-    let result = crypto::decrypt_vault_payload(
-        &current.content_key,
-        &current.encrypted_blob,
-        crypto::VaultScope::Organization(org_slug),
-        &current.principal_id,
-        vault_id,
-        current.version,
-        current.crypto_version,
-    )
-    .map(|plaintext| {
-        drop(Zeroizing::new(plaintext));
-        super::ci::OrganizationCiEscrow {
-            registry_url: registry_url.to_owned(),
-            org_slug: org_slug.to_owned(),
-            vault_id: vault_id.to_owned(),
-            principal_id: current.principal_id,
-            caller_user_id: current.caller_user_id,
-            version: current.version,
-            content_key_version: current.content_key_version,
-            content_key_hex: Zeroizing::new(hex::encode(current.content_key.as_slice())),
-        }
-    });
-    result.map_err(SyncError::from)
+pub fn prepare_org_ci_escrow<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    org_slug: &'fut str,
+    vault_id: &'fut str,
+    expected_principal_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<super::ci::OrganizationCiEscrow, SyncError>> {
+    Box::pin(async move {
+        use elliptic_curve::zeroize::Zeroizing;
+        let current = fetch_org_with_content_key(
+            sync_http_client()?,
+            registry_url,
+            auth_token,
+            org_slug,
+            vault_id,
+            None,
+            Some(expected_principal_id),
+        )
+        .await?;
+        let result = crypto::decrypt_vault_payload(
+            &current.content_key,
+            &current.encrypted_blob,
+            crypto::VaultScope::Organization(org_slug),
+            &current.principal_id,
+            vault_id,
+            current.version,
+            current.crypto_version,
+        )
+        .map(|plaintext| {
+            drop(Zeroizing::new(plaintext));
+            super::ci::OrganizationCiEscrow {
+                registry_url: registry_url.to_owned(),
+                org_slug: org_slug.to_owned(),
+                vault_id: vault_id.to_owned(),
+                principal_id: current.principal_id,
+                caller_user_id: current.caller_user_id,
+                version: current.version,
+                content_key_version: current.content_key_version,
+                content_key_hex: Zeroizing::new(hex::encode(current.content_key.as_slice())),
+            }
+        });
+        result.map_err(SyncError::from)
+    })
 }
 
 async fn fetch_org_with_content_key(
@@ -426,44 +438,52 @@ async fn fetch_org_with_content_key(
 }
 
 /// Push an organization env project while preserving the caller's key-management boundary.
-pub async fn push_org(
-    registry_url: &str,
-    auth_token: &str,
-    request: OrgPushRequest<'_>,
-    private_key: &[u8; 32],
-) -> Result<PushResponse, SyncError> {
-    let client = sync_http_client()?;
-    let access =
-        get_org_member_key_access_with_client(client, registry_url, auth_token, request.org_slug)
-            .await?;
-    push_org_with_member_access_boundary(
-        client,
-        registry_url,
-        auth_token,
-        request,
-        private_key,
-        &access,
-    )
-    .await
+pub fn push_org<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    request: OrgPushRequest<'fut>,
+    private_key: &'fut [u8; 32],
+) -> lpm_common::BoxFuture<'fut, Result<PushResponse, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        let access = get_org_member_key_access_with_client(
+            client,
+            registry_url,
+            auth_token,
+            request.org_slug,
+        )
+        .await?;
+        push_org_with_member_access_boundary(
+            client,
+            registry_url,
+            auth_token,
+            request,
+            private_key,
+            &access,
+        )
+        .await
+    })
 }
 
-pub async fn push_org_with_access(
-    registry_url: &str,
-    auth_token: &str,
-    request: OrgPushRequest<'_>,
-    private_key: &[u8; 32],
-    access: &super::public_key::OrgMemberKeyAccess,
-) -> Result<PushResponse, SyncError> {
-    let client = sync_http_client()?;
-    push_org_with_member_access_boundary(
-        client,
-        registry_url,
-        auth_token,
-        request,
-        private_key,
-        access,
-    )
-    .await
+pub fn push_org_with_access<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    request: OrgPushRequest<'fut>,
+    private_key: &'fut [u8; 32],
+    access: &'fut super::public_key::OrgMemberKeyAccess,
+) -> lpm_common::BoxFuture<'fut, Result<PushResponse, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        push_org_with_member_access_boundary(
+            client,
+            registry_url,
+            auth_token,
+            request,
+            private_key,
+            access,
+        )
+        .await
+    })
 }
 
 async fn push_org_with_member_access_boundary(
@@ -547,26 +567,34 @@ async fn push_org_with_member_access_boundary(
 }
 
 /// Push an org vault with proper X25519 key wrapping for all members.
-pub async fn push_org_with_keys(
-    registry_url: &str,
-    auth_token: &str,
-    request: OrgPushRequest<'_>,
-) -> Result<PushResponse, SyncError> {
-    let client = sync_http_client()?;
-    let access =
-        get_org_member_key_access_with_client(client, registry_url, auth_token, request.org_slug)
-            .await?;
-    push_org_with_keys_with_access(client, registry_url, auth_token, request, &access).await
+pub fn push_org_with_keys<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    request: OrgPushRequest<'fut>,
+) -> lpm_common::BoxFuture<'fut, Result<PushResponse, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        let access = get_org_member_key_access_with_client(
+            client,
+            registry_url,
+            auth_token,
+            request.org_slug,
+        )
+        .await?;
+        push_org_with_keys_with_access(client, registry_url, auth_token, request, &access).await
+    })
 }
 
-pub async fn push_org_with_keys_and_access(
-    registry_url: &str,
-    auth_token: &str,
-    request: OrgPushRequest<'_>,
-    access: &super::public_key::OrgMemberKeyAccess,
-) -> Result<PushResponse, SyncError> {
-    let client = sync_http_client()?;
-    push_org_with_keys_with_access(client, registry_url, auth_token, request, access).await
+pub fn push_org_with_keys_and_access<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    request: OrgPushRequest<'fut>,
+    access: &'fut super::public_key::OrgMemberKeyAccess,
+) -> lpm_common::BoxFuture<'fut, Result<PushResponse, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        push_org_with_keys_with_access(client, registry_url, auth_token, request, access).await
+    })
 }
 
 async fn push_org_with_keys_with_access(

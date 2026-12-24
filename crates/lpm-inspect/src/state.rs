@@ -380,31 +380,36 @@ impl InspectorState {
 
     /// Async masking wrapper that offloads compressed HTTP body decompression
     /// to Tokio's blocking pool so async worker threads are never starved.
-    pub async fn mask_webhook_async(&self, webhook: Arc<CapturedWebhook>) -> Arc<CapturedWebhook> {
-        if !self.has_masking_active() {
-            return webhook;
-        }
-        if self.is_fail_closed_masking() {
-            return Arc::new(crate::mask::redact_webhook_fail_closed(&webhook));
-        }
-        let extra = self.current_mask_patterns();
-        if crate::mask::webhook_needs_decompression(&webhook) {
-            let webhook_for_blocking = Arc::clone(&webhook);
-            match tokio::task::spawn_blocking(move || {
-                crate::mask::mask_captured_webhook(&webhook_for_blocking, extra.as_ref())
-            })
-            .await
-            {
-                Ok(Some(masked)) => Arc::new(masked),
-                Ok(None) => webhook,
-                Err(_) => Arc::new(crate::mask::redact_webhook_fail_closed(&webhook)),
+    pub fn mask_webhook_async<'fut>(
+        &'fut self,
+        webhook: Arc<CapturedWebhook>,
+    ) -> lpm_common::BoxFuture<'fut, Arc<CapturedWebhook>> {
+        Box::pin(async move {
+            if !self.has_masking_active() {
+                return webhook;
             }
-        } else {
-            match crate::mask::mask_captured_webhook(&webhook, extra.as_ref()) {
-                Some(masked) => Arc::new(masked),
-                None => webhook,
+            if self.is_fail_closed_masking() {
+                return Arc::new(crate::mask::redact_webhook_fail_closed(&webhook));
             }
-        }
+            let extra = self.current_mask_patterns();
+            if crate::mask::webhook_needs_decompression(&webhook) {
+                let webhook_for_blocking = Arc::clone(&webhook);
+                match tokio::task::spawn_blocking(move || {
+                    crate::mask::mask_captured_webhook(&webhook_for_blocking, extra.as_ref())
+                })
+                .await
+                {
+                    Ok(Some(masked)) => Arc::new(masked),
+                    Ok(None) => webhook,
+                    Err(_) => Arc::new(crate::mask::redact_webhook_fail_closed(&webhook)),
+                }
+            } else {
+                match crate::mask::mask_captured_webhook(&webhook, extra.as_ref()) {
+                    Some(masked) => Arc::new(masked),
+                    None => webhook,
+                }
+            }
+        })
     }
 
     async fn mask_owned_webhook(&self, webhook: CapturedWebhook) -> CapturedWebhook {
@@ -540,29 +545,36 @@ impl InspectorState {
     }
 
     /// Push a captured request into the buffer, broadcast to SSE, and persist to SQLite.
-    pub async fn push(&self, webhook: CapturedWebhook) {
-        self.push_shared(Arc::new(webhook)).await;
+    pub fn push<'fut>(&'fut self, webhook: CapturedWebhook) -> lpm_common::BoxFuture<'fut, ()> {
+        Box::pin(async move {
+            self.push_shared(Arc::new(webhook)).await;
+        })
     }
 
     /// Push an already shared request without copying its headers and bodies.
     /// Returns the masked `Arc<CapturedWebhook>` that was stored and broadcast.
-    pub async fn push_shared(&self, webhook: Arc<CapturedWebhook>) -> Arc<CapturedWebhook> {
-        let webhook = self.mask_webhook_async(webhook).await;
-        let _gate = self.inner.session_mutation_gate.read().await;
-        let session_id = self
-            .inner
-            .session_id
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+    pub fn push_shared<'fut>(
+        &'fut self,
+        webhook: Arc<CapturedWebhook>,
+    ) -> lpm_common::BoxFuture<'fut, Arc<CapturedWebhook>> {
+        Box::pin(async move {
+            let webhook = self.mask_webhook_async(webhook).await;
+            let _gate = self.inner.session_mutation_gate.read().await;
+            let session_id = self
+                .inner
+                .session_id
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
 
-        // Persist to SQLite (non-blocking — queued for batch write).
-        if let Some(ref db) = self.inner.db {
-            db.insert_shared_request(Arc::clone(&webhook), session_id.clone());
-        }
+            // Persist to SQLite (non-blocking — queued for batch write).
+            if let Some(ref db) = self.inner.db {
+                db.insert_shared_request(Arc::clone(&webhook), session_id.clone());
+            }
 
-        self.publish_capture(Arc::clone(&webhook), session_id).await;
-        webhook
+            self.publish_capture(Arc::clone(&webhook), session_id).await;
+            webhook
+        })
     }
 
     async fn publish_capture(&self, webhook: Arc<CapturedWebhook>, session_id: Option<String>) {
@@ -583,19 +595,21 @@ impl InspectorState {
     /// Consume a tunnel capture, mask it once, confirm durable storage when
     /// acknowledgment requires it, and return the masked `Arc<CapturedWebhook>`
     /// so callers can forward/display it without re-decompressing or re-masking.
-    pub async fn push_captured(
-        &self,
+    pub fn push_captured<'fut>(
+        &'fut self,
         captured: lpm_tunnel::client::CapturedWebhookEvent,
-    ) -> Arc<CapturedWebhook> {
-        if !captured.requires_persistence() {
-            return self.push_shared(Arc::clone(&captured.webhook)).await;
-        }
-        let masked = self.mask_webhook_async(Arc::clone(&captured.webhook)).await;
-        let result = self
-            .push_durable_already_masked_with_hook(Arc::clone(&masked), async {})
-            .await;
-        captured.complete_persistence(result);
-        masked
+    ) -> lpm_common::BoxFuture<'fut, Arc<CapturedWebhook>> {
+        Box::pin(async move {
+            if !captured.requires_persistence() {
+                return self.push_shared(Arc::clone(&captured.webhook)).await;
+            }
+            let masked = self.mask_webhook_async(Arc::clone(&captured.webhook)).await;
+            let result = self
+                .push_durable_already_masked_with_hook(Arc::clone(&masked), async {})
+                .await;
+            captured.complete_persistence(result);
+            masked
+        })
     }
 
     #[cfg(test)]
@@ -659,109 +673,127 @@ impl InspectorState {
     }
 
     /// Get all requests currently in the buffer (oldest first).
-    pub async fn get_all(&self) -> Vec<CapturedWebhook> {
-        if self.is_fail_closed_masking() {
-            let buf = self.inner.buffer.read().await;
-            return buf
-                .iter()
-                .map(crate::mask::redact_webhook_fail_closed)
-                .collect();
-        }
-        let items: Vec<CapturedWebhook> = {
-            let buf = self.inner.buffer.read().await;
-            buf.iter().cloned().collect()
-        };
-        if !self.has_masking_active() {
-            return items;
-        }
-        let mut masked = Vec::with_capacity(items.len());
-        for item in items {
-            masked.push(self.mask_owned_webhook(item).await);
-        }
-        masked
-    }
-
-    /// Get a single request by ID.
-    pub async fn get_by_id(&self, id: &str) -> Option<CapturedWebhook> {
-        if self.is_fail_closed_masking() {
-            let buf = self.inner.buffer.read().await;
-            return buf
-                .find_by_id(id)
-                .map(crate::mask::redact_webhook_fail_closed);
-        }
-        let item = {
-            let buf = self.inner.buffer.read().await;
-            buf.find_by_id(id).cloned()
-        }?;
-        Some(self.mask_owned_webhook(item).await)
-    }
-
-    /// Get a request from SQLite, falling back only to the pending live buffer.
-    pub async fn get_by_id_persisted(
-        &self,
-        id: &str,
-    ) -> Result<Option<CapturedWebhook>, rusqlite::Error> {
-        if let Some(ref db) = self.inner.db
-            && let Some(webhook) = db.get_webhook(id).await?
-        {
-            return Ok(Some(self.mask_owned_webhook(webhook).await));
-        }
-        Ok(self.get_by_id(id).await)
-    }
-
-    /// Get persisted requests newest first, or the live buffer when persistence is disabled.
-    pub async fn get_all_persisted(&self) -> Result<Vec<CapturedWebhook>, rusqlite::Error> {
-        if let Some(ref db) = self.inner.db {
-            let items = db.list_webhooks(DEFAULT_BUFFER_CAPACITY, 0).await?;
+    pub fn get_all<'fut>(&'fut self) -> lpm_common::BoxFuture<'fut, Vec<CapturedWebhook>> {
+        Box::pin(async move {
+            if self.is_fail_closed_masking() {
+                let buf = self.inner.buffer.read().await;
+                return buf
+                    .iter()
+                    .map(crate::mask::redact_webhook_fail_closed)
+                    .collect();
+            }
+            let items: Vec<CapturedWebhook> = {
+                let buf = self.inner.buffer.read().await;
+                buf.iter().cloned().collect()
+            };
             if !self.has_masking_active() {
-                return Ok(items);
+                return items;
             }
             let mut masked = Vec::with_capacity(items.len());
             for item in items {
                 masked.push(self.mask_owned_webhook(item).await);
             }
-            return Ok(masked);
-        }
-        let mut requests = self.get_all().await;
-        requests.reverse();
-        Ok(requests)
+            masked
+        })
+    }
+
+    /// Get a single request by ID.
+    pub fn get_by_id<'fut>(
+        &'fut self,
+        id: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Option<CapturedWebhook>> {
+        Box::pin(async move {
+            if self.is_fail_closed_masking() {
+                let buf = self.inner.buffer.read().await;
+                return buf
+                    .find_by_id(id)
+                    .map(crate::mask::redact_webhook_fail_closed);
+            }
+            let item = {
+                let buf = self.inner.buffer.read().await;
+                buf.find_by_id(id).cloned()
+            }?;
+            Some(self.mask_owned_webhook(item).await)
+        })
+    }
+
+    /// Get a request from SQLite, falling back only to the pending live buffer.
+    pub fn get_by_id_persisted<'fut>(
+        &'fut self,
+        id: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<CapturedWebhook>, rusqlite::Error>> {
+        Box::pin(async move {
+            if let Some(ref db) = self.inner.db
+                && let Some(webhook) = db.get_webhook(id).await?
+            {
+                return Ok(Some(self.mask_owned_webhook(webhook).await));
+            }
+            Ok(self.get_by_id(id).await)
+        })
+    }
+
+    /// Get persisted requests newest first, or the live buffer when persistence is disabled.
+    pub fn get_all_persisted<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<CapturedWebhook>, rusqlite::Error>> {
+        Box::pin(async move {
+            if let Some(ref db) = self.inner.db {
+                let items = db.list_webhooks(DEFAULT_BUFFER_CAPACITY, 0).await?;
+                if !self.has_masking_active() {
+                    return Ok(items);
+                }
+                let mut masked = Vec::with_capacity(items.len());
+                for item in items {
+                    masked.push(self.mask_owned_webhook(item).await);
+                }
+                return Ok(masked);
+            }
+            let mut requests = self.get_all().await;
+            requests.reverse();
+            Ok(requests)
+        })
     }
 
     /// Detect failure patterns across the newest capture window, streaming
     /// SQLite rows one at a time when persistence is enabled.
-    pub async fn detect_failure_patterns_persisted(
-        &self,
-    ) -> Result<Vec<crate::failure::FailurePattern>, rusqlite::Error> {
-        let patterns = if let Some(ref db) = self.inner.db {
-            db.detect_failure_patterns(DEFAULT_BUFFER_CAPACITY).await?
-        } else {
-            let buf = self.inner.buffer.read().await;
-            let mut failed: Vec<&CapturedWebhook> =
-                buf.iter().filter(|w| w.response_status >= 400).collect();
-            // Match SQLite's `ORDER BY timestamp DESC, id DESC` so persisted and
-            // live paths pick the exact same representative on equal timestamps.
-            failed.sort_unstable_by(|a, b| {
-                b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id))
-            });
-            let mut accumulator = crate::failure::PatternAccumulator::new();
-            for webhook in failed {
-                accumulator.push(webhook);
+    pub fn detect_failure_patterns_persisted<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<crate::failure::FailurePattern>, rusqlite::Error>>
+    {
+        Box::pin(async move {
+            let patterns = if let Some(ref db) = self.inner.db {
+                db.detect_failure_patterns(DEFAULT_BUFFER_CAPACITY).await?
+            } else {
+                let buf = self.inner.buffer.read().await;
+                let mut failed: Vec<&CapturedWebhook> =
+                    buf.iter().filter(|w| w.response_status >= 400).collect();
+                // Match SQLite's `ORDER BY timestamp DESC, id DESC` so persisted and
+                // live paths pick the exact same representative on equal timestamps.
+                failed.sort_unstable_by(|a, b| {
+                    b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id))
+                });
+                let mut accumulator = crate::failure::PatternAccumulator::new();
+                for webhook in failed {
+                    accumulator.push(webhook);
+                }
+                accumulator.finish()
+            };
+            if !self.has_masking_active() {
+                return Ok(patterns);
             }
-            accumulator.finish()
-        };
-        if !self.has_masking_active() {
-            return Ok(patterns);
-        }
-        Ok(patterns
-            .into_iter()
-            .map(|pattern| self.mask_failure_pattern(pattern))
-            .collect())
+            Ok(patterns
+                .into_iter()
+                .map(|pattern| self.mask_failure_pattern(pattern))
+                .collect())
+        })
     }
 
     /// Get the number of requests in the buffer.
-    pub async fn count(&self) -> usize {
-        let buf = self.inner.buffer.read().await;
-        buf.len()
+    pub fn count<'fut>(&'fut self) -> lpm_common::BoxFuture<'fut, usize> {
+        Box::pin(async move {
+            let buf = self.inner.buffer.read().await;
+            buf.len()
+        })
     }
 
     /// Subscribe to the SSE broadcast channel.
@@ -770,8 +802,10 @@ impl InspectorState {
     }
 
     /// Set the tunnel URL after connection is established.
-    pub async fn set_tunnel_url(&self, url: String) {
-        self.set_tunnel_url_immediate(url);
+    pub fn set_tunnel_url<'fut>(&'fut self, url: String) -> lpm_common::BoxFuture<'fut, ()> {
+        Box::pin(async move {
+            self.set_tunnel_url_immediate(url);
+        })
     }
 
     /// Set the tunnel URL without yielding to the async scheduler.
@@ -784,12 +818,14 @@ impl InspectorState {
     }
 
     /// Get the tunnel URL.
-    pub async fn get_tunnel_url(&self) -> Option<String> {
-        self.inner
-            .tunnel_url
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    pub fn get_tunnel_url<'fut>(&'fut self) -> lpm_common::BoxFuture<'fut, Option<String>> {
+        Box::pin(async move {
+            self.inner
+                .tunnel_url
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        })
     }
 
     /// Get the local port being tunneled.
@@ -831,20 +867,25 @@ impl InspectorState {
 
     /// Push a WebSocket event into the buffer and broadcast to SSE subscribers,
     /// returning the masked event so callers can display it without re-masking.
-    pub async fn push_ws_event(&self, event: WsEvent) -> Arc<WsEvent> {
-        let event = if self.is_fail_closed_masking() {
-            Arc::new(crate::mask::redact_ws_event_fail_closed(&event))
-        } else if self.has_masking_active() {
-            let extra = self.current_mask_patterns();
-            Arc::new(crate::mask::mask_ws_event(event, extra.as_ref()))
-        } else {
-            Arc::new(event)
-        };
-        let mut buf = self.inner.ws_events.write().await;
-        if buf.push(Arc::clone(&event)) {
-            let _ = self.inner.ws_sse_tx.send(Arc::clone(&event));
-        }
-        event
+    pub fn push_ws_event<'fut>(
+        &'fut self,
+        event: WsEvent,
+    ) -> lpm_common::BoxFuture<'fut, Arc<WsEvent>> {
+        Box::pin(async move {
+            let event = if self.is_fail_closed_masking() {
+                Arc::new(crate::mask::redact_ws_event_fail_closed(&event))
+            } else if self.has_masking_active() {
+                let extra = self.current_mask_patterns();
+                Arc::new(crate::mask::mask_ws_event(event, extra.as_ref()))
+            } else {
+                Arc::new(event)
+            };
+            let mut buf = self.inner.ws_events.write().await;
+            if buf.push(Arc::clone(&event)) {
+                let _ = self.inner.ws_sse_tx.send(Arc::clone(&event));
+            }
+            event
+        })
     }
 
     fn mask_ws_events_for_read(&self, events: Vec<Arc<WsEvent>>) -> Vec<WsEvent> {
@@ -869,106 +910,118 @@ impl InspectorState {
     }
 
     /// Get all WS events (oldest first).
-    pub async fn get_ws_events(&self) -> Vec<WsEvent> {
-        if self.is_fail_closed_masking() {
-            let buf = self.inner.ws_events.read().await;
-            return buf
-                .events
-                .iter()
-                .map(|event| crate::mask::redact_ws_event_fail_closed(event))
-                .collect();
-        }
-        let snapshot: Vec<Arc<WsEvent>> = {
-            let buf = self.inner.ws_events.read().await;
-            buf.events.iter().cloned().collect()
-        };
-        self.mask_ws_events_for_read(snapshot)
+    pub fn get_ws_events<'fut>(&'fut self) -> lpm_common::BoxFuture<'fut, Vec<WsEvent>> {
+        Box::pin(async move {
+            if self.is_fail_closed_masking() {
+                let buf = self.inner.ws_events.read().await;
+                return buf
+                    .events
+                    .iter()
+                    .map(|event| crate::mask::redact_ws_event_fail_closed(event))
+                    .collect();
+            }
+            let snapshot: Vec<Arc<WsEvent>> = {
+                let buf = self.inner.ws_events.read().await;
+                buf.events.iter().cloned().collect()
+            };
+            self.mask_ws_events_for_read(snapshot)
+        })
     }
 
     /// Get WS events for a specific connection.
-    pub async fn get_ws_connection_events(&self, connection_id: &str) -> Vec<WsEvent> {
-        if self.is_fail_closed_masking() {
-            let buf = self.inner.ws_events.read().await;
-            return buf
-                .events
-                .iter()
-                .filter(|e| e.connection_id() == connection_id)
-                .map(|event| crate::mask::redact_ws_event_fail_closed(event))
-                .collect();
-        }
-        let snapshot: Vec<Arc<WsEvent>> = {
-            let buf = self.inner.ws_events.read().await;
-            buf.events
-                .iter()
-                .filter(|e| e.connection_id() == connection_id)
-                .cloned()
-                .collect()
-        };
-        self.mask_ws_events_for_read(snapshot)
+    pub fn get_ws_connection_events<'fut>(
+        &'fut self,
+        connection_id: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Vec<WsEvent>> {
+        Box::pin(async move {
+            if self.is_fail_closed_masking() {
+                let buf = self.inner.ws_events.read().await;
+                return buf
+                    .events
+                    .iter()
+                    .filter(|e| e.connection_id() == connection_id)
+                    .map(|event| crate::mask::redact_ws_event_fail_closed(event))
+                    .collect();
+            }
+            let snapshot: Vec<Arc<WsEvent>> = {
+                let buf = self.inner.ws_events.read().await;
+                buf.events
+                    .iter()
+                    .filter(|e| e.connection_id() == connection_id)
+                    .cloned()
+                    .collect()
+            };
+            self.mask_ws_events_for_read(snapshot)
+        })
     }
 
     /// Aggregate WebSocket connection summaries without cloning buffered frame payloads.
-    pub async fn ws_connection_summaries(&self) -> Vec<crate::api::WsConnectionSummary> {
-        let buf = self.inner.ws_events.read().await;
-        let mut connections: std::collections::HashMap<&str, crate::api::WsConnectionSummary> =
-            std::collections::HashMap::new();
+    pub fn ws_connection_summaries<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Vec<crate::api::WsConnectionSummary>> {
+        Box::pin(async move {
+            let buf = self.inner.ws_events.read().await;
+            let mut connections: std::collections::HashMap<&str, crate::api::WsConnectionSummary> =
+                std::collections::HashMap::new();
 
-        for event in &buf.events {
-            let conn_id = event.connection_id();
-            let entry = if let Some(entry) = connections.get_mut(conn_id) {
-                entry
-            } else {
-                connections
-                    .entry(conn_id)
-                    .or_insert_with(|| crate::api::WsConnectionSummary {
-                        connection_id: conn_id.to_owned(),
-                        url: String::new(),
-                        started_at: String::new(),
-                        ended_at: None,
-                        frame_count: 0,
-                        inbound_frames: 0,
-                        outbound_frames: 0,
-                        total_bytes: 0,
-                    })
-            };
+            for event in &buf.events {
+                let conn_id = event.connection_id();
+                let entry = if let Some(entry) = connections.get_mut(conn_id) {
+                    entry
+                } else {
+                    connections
+                        .entry(conn_id)
+                        .or_insert_with(|| crate::api::WsConnectionSummary {
+                            connection_id: conn_id.to_owned(),
+                            url: String::new(),
+                            started_at: String::new(),
+                            ended_at: None,
+                            frame_count: 0,
+                            inbound_frames: 0,
+                            outbound_frames: 0,
+                            total_bytes: 0,
+                        })
+                };
 
-            match event.as_ref() {
-                WsEvent::Connected { url, timestamp, .. } => {
-                    if self.is_fail_closed_masking() {
-                        entry.url = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
-                    } else if self.has_masking_active() {
-                        let extra = self.current_mask_patterns();
-                        entry.url =
-                            lpm_common::secret_mask::mask_str_with_active(extra.as_ref(), url)
-                                .into_owned();
-                    } else {
-                        entry.url.clone_from(url);
-                    }
-                    entry.started_at.clone_from(timestamp);
-                }
-                WsEvent::Frame {
-                    direction, size, ..
-                } => {
-                    entry.frame_count += 1;
-                    entry.total_bytes += size;
-                    match direction {
-                        lpm_tunnel::ws_capture::FrameDirection::Inbound => {
-                            entry.inbound_frames += 1;
+                match event.as_ref() {
+                    WsEvent::Connected { url, timestamp, .. } => {
+                        if self.is_fail_closed_masking() {
+                            entry.url = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
+                        } else if self.has_masking_active() {
+                            let extra = self.current_mask_patterns();
+                            entry.url =
+                                lpm_common::secret_mask::mask_str_with_active(extra.as_ref(), url)
+                                    .into_owned();
+                        } else {
+                            entry.url.clone_from(url);
                         }
-                        lpm_tunnel::ws_capture::FrameDirection::Outbound => {
-                            entry.outbound_frames += 1;
+                        entry.started_at.clone_from(timestamp);
+                    }
+                    WsEvent::Frame {
+                        direction, size, ..
+                    } => {
+                        entry.frame_count += 1;
+                        entry.total_bytes += size;
+                        match direction {
+                            lpm_tunnel::ws_capture::FrameDirection::Inbound => {
+                                entry.inbound_frames += 1;
+                            }
+                            lpm_tunnel::ws_capture::FrameDirection::Outbound => {
+                                entry.outbound_frames += 1;
+                            }
                         }
                     }
-                }
-                WsEvent::Closed { timestamp, .. } => {
-                    entry.ended_at = Some(timestamp.clone());
+                    WsEvent::Closed { timestamp, .. } => {
+                        entry.ended_at = Some(timestamp.clone());
+                    }
                 }
             }
-        }
 
-        let mut result: Vec<crate::api::WsConnectionSummary> = connections.into_values().collect();
-        result.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-        result
+            let mut result: Vec<crate::api::WsConnectionSummary> =
+                connections.into_values().collect();
+            result.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+            result
+        })
     }
 
     /// Subscribe to the WS SSE broadcast channel.
@@ -1052,30 +1105,36 @@ impl InspectorState {
     }
 
     /// Return the current database revision fingerprint.
-    pub async fn database_revision(&self) -> Result<Option<i64>, rusqlite::Error> {
-        match self.inner.db.as_ref() {
-            Some(db) => db.revision().await.map(Some),
-            None => Ok(None),
-        }
+    pub fn database_revision<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<i64>, rusqlite::Error>> {
+        Box::pin(async move {
+            match self.inner.db.as_ref() {
+                Some(db) => db.revision().await.map(Some),
+                None => Ok(None),
+            }
+        })
     }
 
     /// Wait for all queued persistent writes to commit.
-    pub async fn flush(&self) -> Result<(), String> {
-        match self.inner.db.as_ref() {
-            Some(db) => db.flush_pending_writes().await,
-            None => Ok(()),
-        }
+    pub fn flush<'fut>(&'fut self) -> lpm_common::BoxFuture<'fut, Result<(), String>> {
+        Box::pin(async move {
+            match self.inner.db.as_ref() {
+                Some(db) => db.flush_pending_writes().await,
+                None => Ok(()),
+            }
+        })
     }
 
     /// Start a new tunnel session.
-    pub async fn start_session(
-        &self,
+    pub fn start_session<'fut>(
+        &'fut self,
         id: String,
         domain: Option<String>,
         local_port: u16,
         name: Option<String>,
-    ) -> Result<(), rusqlite::Error> {
-        self.start_session_immediate(id, domain, local_port, name)
+    ) -> lpm_common::BoxFuture<'fut, Result<(), rusqlite::Error>> {
+        Box::pin(async move { self.start_session_immediate(id, domain, local_port, name) })
     }
 
     /// Start a session synchronously before the relay can deliver its first request.
@@ -1115,12 +1174,14 @@ impl InspectorState {
     /// Runs the database deletion and live-buffer eviction inside a spawned
     /// task so cancelling the caller future after SQLite commits still evicts
     /// the deleted captures from the live in-memory buffer.
-    pub async fn delete_session(
-        &self,
-        id: &str,
-    ) -> Result<crate::db::SessionDeletion, rusqlite::Error> {
-        self.delete_session_with_before_purge_hook(id, async {})
-            .await
+    pub fn delete_session<'fut>(
+        &'fut self,
+        id: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<crate::db::SessionDeletion, rusqlite::Error>> {
+        Box::pin(async move {
+            self.delete_session_with_before_purge_hook(id, async {})
+                .await
+        })
     }
 
     async fn delete_session_with_before_purge_hook(
@@ -1178,43 +1239,45 @@ impl InspectorState {
     /// Runs the database deletion and live-buffer eviction inside a spawned
     /// task so cancelling the caller future after SQLite commits still evicts
     /// the deleted captures from the live in-memory buffer.
-    pub async fn delete_ended_sessions(
-        &self,
-    ) -> Result<crate::db::DeletedSessions, rusqlite::Error> {
-        let Some(db) = self.inner.db.clone() else {
-            return Ok(crate::db::DeletedSessions {
-                sessions: 0,
-                request_ids: Vec::new(),
-            });
-        };
-        let state = self.clone();
-        tokio::spawn(async move {
-            let (deleted, need_purge) = {
-                let permit = db.acquire_control_permit().await;
-                let _gate = state.inner.session_mutation_gate.write().await;
-                let (deleted, need_purge) = db
-                    .delete_ended_sessions_rows_with_permit(
-                        permit,
-                        std::time::Duration::from_secs(5),
-                    )
-                    .await?;
-                if deleted.sessions > 0 || !deleted.request_ids.is_empty() {
-                    state.forget_requests(&deleted.request_ids).await;
-                    state.inner.deletion_epoch.fetch_add(1, Ordering::AcqRel);
-                }
-                (deleted, need_purge)
+    pub fn delete_ended_sessions<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<crate::db::DeletedSessions, rusqlite::Error>> {
+        Box::pin(async move {
+            let Some(db) = self.inner.db.clone() else {
+                return Ok(crate::db::DeletedSessions {
+                    sessions: 0,
+                    request_ids: Vec::new(),
+                });
             };
-            if need_purge {
-                db.purge_pending_with_hook(|| {}).await?;
-            }
-            Ok(deleted)
+            let state = self.clone();
+            tokio::spawn(async move {
+                let (deleted, need_purge) = {
+                    let permit = db.acquire_control_permit().await;
+                    let _gate = state.inner.session_mutation_gate.write().await;
+                    let (deleted, need_purge) = db
+                        .delete_ended_sessions_rows_with_permit(
+                            permit,
+                            std::time::Duration::from_secs(5),
+                        )
+                        .await?;
+                    if deleted.sessions > 0 || !deleted.request_ids.is_empty() {
+                        state.forget_requests(&deleted.request_ids).await;
+                        state.inner.deletion_epoch.fetch_add(1, Ordering::AcqRel);
+                    }
+                    (deleted, need_purge)
+                };
+                if need_purge {
+                    db.purge_pending_with_hook(|| {}).await?;
+                }
+                Ok(deleted)
+            })
+            .await
+            .map_err(|error| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+                    "inspector ended-sessions deletion task failed: {error}"
+                ))))
+            })?
         })
-        .await
-        .map_err(|error| {
-            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
-                "inspector ended-sessions deletion task failed: {error}"
-            ))))
-        })?
     }
 
     async fn forget_requests(&self, request_ids: &[String]) {
@@ -1256,27 +1319,31 @@ impl InspectorState {
     }
 
     /// End the current tunnel session.
-    pub async fn end_session(&self) -> Result<(), rusqlite::Error> {
-        let session_id = self
-            .inner
-            .session_id
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(id) = session_id {
-            if let Some(ref db) = self.inner.db {
-                db.end_session(id.clone())?;
-            }
-            let mut active = self
+    pub fn end_session<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<(), rusqlite::Error>> {
+        Box::pin(async move {
+            let session_id = self
                 .inner
                 .session_id
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if active.as_ref() == Some(&id) {
-                *active = None;
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(id) = session_id {
+                if let Some(ref db) = self.inner.db {
+                    db.end_session(id.clone())?;
+                }
+                let mut active = self
+                    .inner
+                    .session_id
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if active.as_ref() == Some(&id) {
+                    *active = None;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn current_session_id(&self) -> Option<String> {
