@@ -3477,7 +3477,7 @@ impl Store {
 
     #[tracing::instrument(
         target = "lpm_install_timeline",
-        level = "trace",
+        level = "debug",
         name = "extract_staging",
         skip_all
     )]
@@ -3752,11 +3752,11 @@ impl Store {
             }
         }
 
-        tracing::event!(name: "finalize_admission_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        tracing::event!(name: "finalize_admission_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let finalize_permit_wait_start = std::time::Instant::now();
         let finalize_permit = v2_finalize_limiter().map(|limiter| limiter.acquire());
         timings.finalize_permit_wait_ms = finalize_permit_wait_start.elapsed().as_millis();
-        tracing::event!(name: "tree_walk_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        tracing::event!(name: "tree_walk_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let tree_integrity_start = std::time::Instant::now();
         // v3 hardlinks the files into its CAS above, which changes their
         // change times after extraction recorded them, so it walks the tree.
@@ -3818,7 +3818,7 @@ impl Store {
                 }),
         };
         timings.finalize_tree_integrity_ms = tree_integrity_start.elapsed().as_millis();
-        tracing::event!(name: "tree_walk_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = streamed_integrities.is_ok());
+        tracing::event!(name: "tree_walk_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = streamed_integrities.is_ok());
         drop(finalize_permit);
         let streamed_integrities = streamed_integrities?;
 
@@ -3891,7 +3891,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         target = "lpm_install_timeline",
-        level = "trace",
+        level = "debug",
         name = "publish_object",
         skip_all
     )]
@@ -3911,7 +3911,7 @@ impl Store {
             .object_move_lock(sri)
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracing::event!(name: "sidecars_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        tracing::event!(name: "sidecars_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let object_integrity_start = std::time::Instant::now();
         let StagedTreeDigests {
             integrities: streamed_integrities,
@@ -3948,7 +3948,7 @@ impl Store {
         timings.finalize_tree_integrity_ms = timings
             .finalize_tree_integrity_ms
             .saturating_add(object_integrity_start.elapsed().as_millis());
-        tracing::event!(name: "sidecars_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        tracing::event!(name: "sidecars_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let stats = integrities.stats;
         timings.file_count = stats.file_count;
         timings.dir_count = stats.dir_count;
@@ -3959,13 +3959,13 @@ impl Store {
                 .with_clone_preserved(clone_preserved);
 
         if record.is_none() {
-            tracing::event!(name: "sri_write_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "sri_write_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let integrity_write_start = std::time::Instant::now();
             std::fs::write(tmp_dir.join(".integrity"), sri).map_err(|error| {
                 LpmError::Store(format!("failed to write virtual-store .integrity: {error}"))
             })?;
             timings.finalize_integrity_write_ms = integrity_write_start.elapsed().as_millis();
-            tracing::event!(name: "sri_write_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "sri_write_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         }
 
         #[cfg(test)]
@@ -3973,11 +3973,11 @@ impl Store {
             arrived.wait();
             resume.wait();
         }
-        tracing::event!(name: "rename_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        tracing::event!(name: "rename_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let rename_start = std::time::Instant::now();
         let rename_result = std::fs::rename(tmp_dir, &object_dir);
         timings.finalize_rename_ms = rename_start.elapsed().as_millis();
-        tracing::event!(name: "rename_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = rename_result.is_ok());
+        tracing::event!(name: "rename_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = rename_result.is_ok());
         let result = match rename_result {
             Ok(()) => {
                 if let Some((record, prepared_record)) = &record {
@@ -4024,7 +4024,7 @@ impl Store {
                 })
             }
             Err(error) => {
-                tracing::event!(name: "collision_recovery_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                tracing::event!(name: "collision_recovery_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
                 let collision_start = std::time::Instant::now();
                 let object_dir = finish_object_rename_after_collision(
                     tmp_dir,
@@ -4036,7 +4036,7 @@ impl Store {
                     record.as_ref().map(|(record, _)| record),
                 )?;
                 timings.finalize_collision_recovery_ms = collision_start.elapsed().as_millis();
-                tracing::event!(name: "collision_recovery_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                tracing::event!(name: "collision_recovery_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
                 let mut object_integrity = object_integrity_or_remove(
                     &object_dir,
                     "after virtual-store extract collision",
@@ -6999,7 +6999,7 @@ fn populate_into(
     let clone_started_nanos = populate_window_start_nanos();
     let mut did_direct_rename = false;
     let direct_renamed_digests = if let Some(record) = object.direct_rename_record {
-        let _span = tracing::trace_span!(
+        let _span = tracing::debug_span!(
             target: "lpm_install_timeline",
             "link_materialize",
             mode = "direct_rename"

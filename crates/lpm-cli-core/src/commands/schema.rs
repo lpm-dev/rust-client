@@ -6,7 +6,7 @@
 //!   typed struct via `schemars`. Lives in source as derive output;
 //!   regenerated every build.
 //! - `lpm.config.json` — hand-authored at
-//!   [`crate::commands::schema::LPM_CONFIG_SCHEMA`] (`crates/lpm-cli/schemas/lpm.config.schema.json`).
+//!   [`lpm_source_config::schema_text`] (`crates/lpm-cli/schemas/lpm.config.schema.json`).
 //!   The consumer surface in [`crate::commands::add`] is dynamic
 //!   (packages declare their own `configSchema`), so the schema is
 //!   maintained alongside the consumer code with a corpus validation
@@ -30,7 +30,9 @@ use serde_json::Value;
 /// compile time. Source of truth; the copy under
 /// each public schema host is regenerated from this via
 /// `lpm schema lpm.config.json --out <path>` and the drift-guard test.
-pub const LPM_CONFIG_SCHEMA: &str = lpm_source_config::SCHEMA_TEXT;
+pub fn lpm_config_schema() -> &'static str {
+    lpm_source_config::schema_text()
+}
 
 /// The config files `lpm schema` has a schema for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -81,7 +83,7 @@ fn render_value(kind: SchemaKind) -> Result<Value, LpmError> {
     Ok(match kind {
         SchemaKind::LpmJson => lpm_runner::lpm_json::generate_schema(),
         SchemaKind::LpmConfigJson => {
-            serde_json::from_str::<Value>(LPM_CONFIG_SCHEMA).map_err(|e| {
+            serde_json::from_str::<Value>(lpm_config_schema()).map_err(|e| {
                 LpmError::Internal(format!("baked-in lpm.config.json schema is invalid: {e}"))
             })?
         }
@@ -100,7 +102,7 @@ mod tests {
     #[test]
     fn baked_in_lpm_config_schema_parses_as_json() {
         let parsed: serde_json::Value =
-            serde_json::from_str(LPM_CONFIG_SCHEMA).expect("baked-in schema must parse");
+            serde_json::from_str(lpm_config_schema()).expect("baked-in schema must parse");
         assert_eq!(
             parsed.get("$id").and_then(|v| v.as_str()),
             Some("https://cli.lpm.dev/schemas/lpm.config.json"),

@@ -2055,7 +2055,7 @@ where
 {
     let decoded = {
         let _entered =
-            tracing::trace_span!(target: "lpm_install_timeline", "buffered_decode").entered();
+            tracing::debug_span!(target: "lpm_install_timeline", "buffered_decode").entered();
         decompress_gzip_libdeflate_with_limits_and_budget(&compressed, limits, budget)
     }?;
     match decoded {
@@ -2378,7 +2378,7 @@ where
 )]
 #[tracing::instrument(
     target = "lpm_install_timeline",
-    level = "trace",
+    level = "debug",
     name = "tar_materialization",
     skip_all
 )]

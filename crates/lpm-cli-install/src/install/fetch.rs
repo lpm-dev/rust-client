@@ -3044,7 +3044,7 @@ pub(super) async fn run_online_fetch_phase(
             let blocked_set_prefetch_c = blocked_set_prefetch.clone();
 
             let fetch_span =
-                tracing::trace_span!(target: "lpm_install_timeline", "authoritative_fetch_task");
+                tracing::debug_span!(target: "lpm_install_timeline", "authoritative_fetch_task");
             async move {
                 // v2-shaped link handle. Mutually exclusive with `LinkHandle`
                 // at runtime: under v2_mode,
@@ -5170,7 +5170,7 @@ pub(super) fn spawn_speculation_dispatcher(
 
     let mut rx = rx;
     let dispatch_span =
-        tracing::trace_span!(target: "lpm_install_timeline", "speculation_dispatch");
+        tracing::debug_span!(target: "lpm_install_timeline", "speculation_dispatch");
     let handle = tokio::spawn(async move {
         // Work queue items: (package_name, range_string, depth, is_root).
         // Depth is 1 for roots, N+1 for each transitive hop. Capped at
@@ -5623,7 +5623,7 @@ pub(super) fn spawn_speculation_dispatcher(
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
     target = "lpm_install_timeline",
-    level = "trace",
+    level = "debug",
     name = "speculative_tarball",
     skip_all
 )]
@@ -5891,24 +5891,24 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, LpmError> + Send + 'static,
 {
-    let span = tracing::trace_span!(target: "lpm_install_timeline", "file_extract");
-    tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+    let span = tracing::debug_span!(target: "lpm_install_timeline", "file_extract");
+    tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
     let worker_span = span.clone();
     let result = lpm_common::own_thread::run_on_own_thread(
         "lpm-stream-extract",
         Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
         move || {
             let _entered = worker_span.enter();
-            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let _extract_permit = extract_permit;
             let _key_guard = key_guard;
             let result = extract();
-            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = result.is_ok());
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result.is_ok());
             result
         },
     )
     .await;
-    tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
+    tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, success = result.is_ok());
     result.map_err(|error| LpmError::Internal(format!("file extraction task: {error}")))?
 }
 
@@ -5920,7 +5920,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, LpmError> + Send + 'static,
 {
-    let span = tracing::trace_span!(target: "lpm_install_timeline", "file_extract");
+    let span = tracing::debug_span!(target: "lpm_install_timeline", "file_extract");
     run_blocking_extract_with_span(span, extract_permit, "file extraction task", extract).await
 }
 
@@ -5934,18 +5934,18 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, LpmError> + Send + 'static,
 {
-    tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+    tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
     let worker_span = span.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _entered = worker_span.enter();
-        tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let _extract_permit = extract_permit;
         let result = extract();
-        tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = result.is_ok());
+        tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result.is_ok());
         result
     })
     .await;
-    tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, success = result.is_ok());
+    tracing::event!(name: "await_resume", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, success = result.is_ok());
     result.map_err(|error| LpmError::Internal(format!("{panic_context}: {error}")))?
 }
 
@@ -6659,7 +6659,7 @@ pub(super) async fn fetch_and_store_legacy(
 /// three uniformly.
 #[tracing::instrument(
     target = "lpm_install_timeline",
-    level = "trace",
+    level = "debug",
     name = "url_tarball",
     skip_all
 )]
@@ -6722,7 +6722,7 @@ pub(super) async fn fetch_and_store_tarball_url(
     let store = store.clone();
     let store_v2 = store_v2.cloned();
     let expected_integrity = p.integrity.clone();
-    let span = tracing::trace_span!(target: "lpm_install_timeline", "url_extract");
+    let span = tracing::debug_span!(target: "lpm_install_timeline", "url_extract");
     #[cfg(test)]
     let worker_gate = fetch_extract_limiter
         .as_ref()
@@ -6848,7 +6848,7 @@ impl From<V2StreamFailure> for LpmError {
 
 #[tracing::instrument(
     target = "lpm_install_timeline",
-    level = "trace",
+    level = "debug",
     name = "stream_extract",
     skip_all
 )]
@@ -6869,7 +6869,7 @@ async fn extract_v2_registry_response(
         url_lookup_ms,
         download_headers_ms,
     } = input;
-    tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+    tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
     let fatal = |error: LpmError| V2StreamFailure {
         error: TarballBodyError::Fatal(error),
         key_guard: None,
@@ -6890,7 +6890,7 @@ async fn extract_v2_registry_response(
         wait_ms: extract_permit_wait_ms,
     } = admission;
 
-    tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::TRACE, weight = acquired_weight as u64);
+    tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::DEBUG, weight = acquired_weight as u64);
     let pipeline_start = std::time::Instant::now();
     let download_elapsed_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let cancellation = tokio_util::sync::CancellationToken::new();
@@ -6903,7 +6903,7 @@ async fn extract_v2_registry_response(
     let expected_integrity = expected_integrity.map(str::to_owned);
     let download_elapsed_for_reader = Arc::clone(&download_elapsed_ms);
     let worker_span = tracing::Span::current();
-    tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+    tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
     // The reader waits on the network as the bytes arrive, so it gets a
     // thread of its own rather than a capped blocking-pool thread.
     let joined = lpm_common::own_thread::run_on_own_thread(
@@ -6911,7 +6911,7 @@ async fn extract_v2_registry_response(
         Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
         move || {
             let _entered = worker_span.enter();
-            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let _extract_permit = base_permit;
             let sync_reader = SyncIoBridge::new(async_reader);
             let reader =
@@ -6924,7 +6924,7 @@ async fn extract_v2_registry_response(
                 lpm_registry::MAX_COMPRESSED_TARBALL_SIZE,
                 || cancel_decoder_input.cancel(),
             );
-            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = result.is_ok());
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result.is_ok());
             let retained_key_guard = if result.is_err() { key_guard } else { None };
             (result, retained_key_guard)
         },
@@ -6995,7 +6995,7 @@ async fn extract_v2_registry_response(
         .await
     };
     let final_acquired_weight = acquired_weight.saturating_add(supplemental.upgraded);
-    tracing::event!(name: "await_resume", target: "lpm_install_timeline", tracing::Level::TRACE, success = joined.is_ok());
+    tracing::event!(name: "await_resume", target: "lpm_install_timeline", tracing::Level::DEBUG, success = joined.is_ok());
     let joined = joined.map_err(|error| {
         fatal(LpmError::Internal(format!(
             "streaming object extract task: {error}"
@@ -7041,7 +7041,7 @@ async fn extract_v2_registry_response(
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
     target = "lpm_install_timeline",
-    level = "trace",
+    level = "debug",
     name = "tarball_fetch",
     skip_all
 )]
@@ -7352,7 +7352,7 @@ pub(super) async fn fetch_and_store_streaming(
     // Everything below runs on the blocking pool — frees the tokio async
     // workers to keep driving network reads. No download permit is held.
     let extract_start = std::time::Instant::now();
-    let span = tracing::trace_span!(target: "lpm_install_timeline", "v1_extract");
+    let span = tracing::debug_span!(target: "lpm_install_timeline", "v1_extract");
     #[cfg(test)]
     let worker_gate = fetch_extract_limiter
         .as_ref()

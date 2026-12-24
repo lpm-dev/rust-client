@@ -135,7 +135,7 @@ impl RegistryClient {
     /// and a document that has none carries the slot for storing it.
     #[tracing::instrument(
         target = "lpm_install_timeline",
-        level = "trace",
+        level = "debug",
         name = "preferred_metadata",
         skip_all
     )]

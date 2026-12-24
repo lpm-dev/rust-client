@@ -39,7 +39,18 @@ use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 /// Embedded Node.js startup proxy preload script (builtins only, <= 5 ms).
-pub const BROKER_PRELOAD_SCRIPT: &str = include_str!("broker_preload.cjs");
+pub fn broker_preload_script() -> &'static str {
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        use std::io::Read as _;
+        const GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/broker_preload.cjs.gz"));
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(GZ)
+            .read_to_string(&mut out)
+            .expect("embedded broker_preload.cjs.gz must decompress cleanly");
+        out
+    })
+}
 
 /// Base-CA bundle cache format version (bump if composition changes).
 const BASE_CA_CACHE_VERSION: u32 = 3;
@@ -2383,7 +2394,7 @@ pub fn write_session_https_files(
 
     let preload_path = if preload_enabled {
         let path = run_dir.join("lpm-proxy-preload.cjs");
-        write_file_0600(&path, BROKER_PRELOAD_SCRIPT.as_bytes())?;
+        write_file_0600(&path, broker_preload_script().as_bytes())?;
         Some(path)
     } else {
         None

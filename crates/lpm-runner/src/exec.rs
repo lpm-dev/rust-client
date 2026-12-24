@@ -19,9 +19,32 @@ use std::sync::{Mutex, OnceLock};
 
 const SUPPORTED_FILE_TYPES: &str = ".js, .mjs, .cjs, .ts, .tsx, .mts, .cts";
 const LPM_TS_RUNTIME_LOADER_VERSION: &str = "4";
-const LPM_TS_RUNTIME_LOADER_SOURCE: &str = include_str!("lpm_ts_runtime_loader.cjs");
-const LPM_TS_RUNTIME_WORKER_SOURCE: &str = include_str!("lpm_ts_runtime_worker.cjs");
 const LPM_TS_RUNTIME_NODE_OPTIONS_PREFIX: &str = "--disable-warning=ExperimentalWarning";
+
+fn decompress_embedded_cjs(gz: &[u8], name: &str) -> String {
+    use std::io::Read as _;
+    let mut out = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut out)
+        .unwrap_or_else(|error| panic!("embedded {name} must decompress cleanly: {error}"));
+    out
+}
+
+fn lpm_ts_runtime_loader_source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        const GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lpm_ts_runtime_loader.cjs.gz"));
+        decompress_embedded_cjs(GZ, "lpm_ts_runtime_loader.cjs.gz")
+    })
+}
+
+fn lpm_ts_runtime_worker_source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        const GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lpm_ts_runtime_worker.cjs.gz"));
+        decompress_embedded_cjs(GZ, "lpm_ts_runtime_worker.cjs.gz")
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct ExecTargetDescription {
@@ -518,13 +541,13 @@ fn ensure_lpm_ts_runtime_loader(runtime_root: &Path) -> Result<PathBuf, LpmError
     let loader_path = ensure_lpm_ts_runtime_asset(
         runtime_root,
         "lpm-ts-runtime-loader.cjs",
-        LPM_TS_RUNTIME_LOADER_SOURCE,
+        lpm_ts_runtime_loader_source(),
         "loader",
     )?;
     ensure_lpm_ts_runtime_asset(
         runtime_root,
         "lpm-ts-runtime-worker.cjs",
-        LPM_TS_RUNTIME_WORKER_SOURCE,
+        lpm_ts_runtime_worker_source(),
         "worker",
     )?;
 

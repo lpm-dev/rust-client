@@ -197,7 +197,7 @@ owo-colors = "4"
 indicatif = "0.18"
 
 # Logging
-tracing = "0.1"
+tracing = { version = "0.1", features = ["release_max_level_debug"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Parallelism

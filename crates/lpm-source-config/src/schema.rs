@@ -7,7 +7,18 @@ use serde_json::Value;
 use std::sync::OnceLock;
 
 /// The schema, as `lpm schema lpm.config.json` prints it.
-pub const SCHEMA_TEXT: &str = include_str!("../../lpm-cli/schemas/lpm.config.schema.json");
+pub fn schema_text() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        use std::io::Read as _;
+        const GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lpm.config.schema.json.gz"));
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(GZ)
+            .read_to_string(&mut out)
+            .expect("embedded lpm.config.schema.json.gz must decompress cleanly");
+        out
+    })
+}
 
 /// Why a document isn't a valid lpm.config.json.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +41,7 @@ fn validator() -> Result<&'static Validator, SchemaError> {
     static VALIDATOR: OnceLock<Result<Validator, String>> = OnceLock::new();
     VALIDATOR
         .get_or_init(|| {
-            let schema = serde_json::from_str::<Value>(SCHEMA_TEXT)
+            let schema = serde_json::from_str::<Value>(schema_text())
                 .map_err(|error| format!("embedded lpm.config.json schema is invalid: {error}"))?;
             compile(&schema)
                 .map_err(|error| format!("embedded lpm.config.json schema is invalid: {error}"))

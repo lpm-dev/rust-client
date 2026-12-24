@@ -777,7 +777,7 @@ impl RegistryClient {
 
     #[tracing::instrument(
         target = "lpm_install_timeline",
-        level = "trace",
+        level = "debug",
         name = "preferred_metadata",
         skip_all
     )]

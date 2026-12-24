@@ -4452,7 +4452,6 @@ dependencies = [
  "lpm-http",
  "lpm-tunnel",
  "memchr",
- "mime_guess",
  "rand 0.10.5",
  "reqwest",
  "rusqlite",
@@ -4741,6 +4740,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "dirs",
  "fd-lock",
+ "flate2",
  "hex",
  "libc",
  "lpm-broker-client",
@@ -4966,6 +4966,7 @@ dependencies = [
 name = "lpm-source-config"
 version = "0.90.0"
 dependencies = [
+ "flate2",
  "heck",
  "indexmap",
  "jsonschema",

@@ -635,9 +635,18 @@ jobs:
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
           test -x "$LLVM_PROFDATA"
 
+          BASE_RUSTFLAGS="$RUSTFLAGS"
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          if [[ ! "$PWD" =~ [[:space:]] ]]; then
+            BASE_RUSTFLAGS="$BASE_RUSTFLAGS --remap-path-prefix=$PWD=/lpm"
+          fi
+          if [[ ! "$CARGO_HOME_DIR" =~ [[:space:]] ]]; then
+            BASE_RUSTFLAGS="$BASE_RUSTFLAGS --remap-path-prefix=$CARGO_HOME_DIR=/c"
+          fi
+
           # Keep Cargo's profile hashes stable. A global LTO flag also reaches
           # dependencies that emit both a Rust library and a cdylib, which rustc rejects.
-          PASS1_RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw"
+          PASS1_RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw"
           if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
             PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -Cllvm-args=-pgo-temporal-instrumentation"
           fi
@@ -669,7 +678,7 @@ jobs:
           fi
 
           env ${PASS2_ENV[@]+"${PASS2_ENV[@]}"} \
-            RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
+            RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
             cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs
 
           if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
@@ -745,7 +754,7 @@ jobs:
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
           test -x "$LLVM_PROFDATA"
 
-          ORIG_RUSTFLAGS="$RUSTFLAGS"
+          ORIG_RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=/work=/lpm --remap-path-prefix=/cargo=/c"
           PASS1_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-generate=/pgo/profraw"
           if [[ "$MATRIX_TARGET" == aarch64-* ]]; then
             # Instrumented pass-1 .text can exceed AArch64's 128 MiB BL range under GNU ld.bfd.
@@ -844,9 +853,18 @@ jobs:
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
           test -x "$LLVM_PROFDATA"
 
+          BASE_RUSTFLAGS="$RUSTFLAGS"
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          if [[ ! "$PWD" =~ [[:space:]] ]]; then
+            BASE_RUSTFLAGS="$BASE_RUSTFLAGS --remap-path-prefix=$PWD=/lpm"
+          fi
+          if [[ ! "$CARGO_HOME_DIR" =~ [[:space:]] ]]; then
+            BASE_RUSTFLAGS="$BASE_RUSTFLAGS --remap-path-prefix=$CARGO_HOME_DIR=/c"
+          fi
+
           CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
             LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
-            RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw" \
+            RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw" \
             cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -Clto=thin -C link-arg=-static
 
           docker run --rm --network none \
@@ -862,7 +880,7 @@ jobs:
           "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
           rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw" "$PGO_DIR/train-work"
 
-          RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
+          RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
             cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -C link-arg=-static
 
       - name: Stage non-macOS binary
@@ -1551,11 +1569,16 @@ jobs:
           }
 
           $origRustflags = $env:RUSTFLAGS
+          $baseRustflags = $origRustflags
+          $repoDir = (Get-Location).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          if ($repoDir -notmatch '\s') { $baseRustflags = "$baseRustflags --remap-path-prefix=$repoDir=/lpm" }
+          if ($cargoHome -notmatch '\s') { $baseRustflags = "$baseRustflags --remap-path-prefix=$cargoHome=/c" }
           try {
             try {
               $env:CARGO_TARGET_DIR = $pass1TargetDir
               $env:LLVM_PROFILE_FILE = Join-Path $buildProfrawDir 'build-%p-%m.profraw'
-              $env:RUSTFLAGS = "$origRustflags -Cprofile-generate=$profrawDir"
+              $env:RUSTFLAGS = "$baseRustflags -Cprofile-generate=$profrawDir"
               cargo rustc --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -Clto=thin
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } finally {
@@ -1576,7 +1599,7 @@ jobs:
             Remove-Item -Recurse -Force $pass1TargetDir, $buildProfrawDir, $profrawDir
 
             try {
-              $env:RUSTFLAGS = "$origRustflags -Cprofile-use=$mergedProfdata"
+              $env:RUSTFLAGS = "$baseRustflags -Cprofile-use=$mergedProfdata"
               cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } finally {
@@ -1591,7 +1614,20 @@ jobs:
         shell: pwsh
         env:
           MATRIX_TARGET: ${{ matrix.target }}
-        run: cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
+        run: |
+          $origRustflags = $env:RUSTFLAGS
+          $baseRustflags = $origRustflags
+          $repoDir = (Get-Location).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          if ($repoDir -notmatch '\s') { $baseRustflags = "$baseRustflags --remap-path-prefix=$repoDir=/lpm" }
+          if ($cargoHome -notmatch '\s') { $baseRustflags = "$baseRustflags --remap-path-prefix=$cargoHome=/c" }
+          try {
+            $env:RUSTFLAGS = $baseRustflags
+            cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            $env:RUSTFLAGS = $origRustflags
+          }
 
       - name: Build sandbox helper
         shell: pwsh

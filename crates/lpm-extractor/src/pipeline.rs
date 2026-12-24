@@ -52,7 +52,7 @@ impl Read for DecodedReader {
             }
             let message = {
                 let _wait =
-                    tracing::trace_span!(target: "lpm_install_timeline", "decoded_buffer_wait")
+                    tracing::debug_span!(target: "lpm_install_timeline", "decoded_buffer_wait")
                         .entered();
                 if self.writer_failed.is_active() {
                     match self.ready.try_recv() {
@@ -439,7 +439,7 @@ fn with_decoder<T, R: Read + Send>(
                 .send(vec![0; BUFFER_SIZE])
                 .map_err(|_| LpmError::Io(io::Error::other("decode buffer pool disconnected")))?;
         }
-        let decoder_span = tracing::trace_span!(target: "lpm_install_timeline", "pipeline_decoder");
+        let decoder_span = tracing::debug_span!(target: "lpm_install_timeline", "pipeline_decoder");
         #[cfg(test)]
         let spawn_error = FAIL_DECODER_SPAWN
             .replace(false)

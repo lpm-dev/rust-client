@@ -1272,7 +1272,7 @@ impl RegistryClient {
 
     #[tracing::instrument(
         target = "lpm_install_timeline",
-        level = "trace",
+        level = "debug",
         name = "http_request",
         skip_all
     )]
@@ -1299,7 +1299,7 @@ impl RegistryClient {
         let attempts_use_provider = client_override.is_none() && can_reselect_redirect_clients;
 
         for attempt in 0..=MAX_RETRIES {
-            tracing::event!(name: "request_attempt", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64);
+            tracing::event!(name: "request_attempt", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
             let req = match first_attempt_req.take() {
                 Some(req) => req,
                 None => request.try_clone().ok_or_else(|| {
@@ -1348,7 +1348,7 @@ impl RegistryClient {
             match response {
                 Ok(response) => {
                     let status = response.status().as_u16();
-                    tracing::event!(name: "headers_observed", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64, status = u64::from(status));
+                    tracing::event!(name: "headers_observed", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64, status = u64::from(status));
                     if matches!(status, 200..=299 | 304) {
                         return Ok(Answered::Success(response));
                     }
@@ -1387,9 +1387,9 @@ impl RegistryClient {
                                 // Honor the test-only backoff override here
                                 // too — see the sibling site in publish-path.
                                 let delay = backoff_override().unwrap_or(wait);
-                                tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64);
+                                tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                                 tokio::time::sleep(delay).await;
-                                tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64);
+                                tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                                 continue;
                             }
                             // Read only once the limit stands, for what it says.
@@ -1416,9 +1416,9 @@ impl RegistryClient {
                                 Some(registry_refusal(status, &facts, &body, &origin, &secrets));
                             if attempt < MAX_RETRIES {
                                 let delay = backoff_delay(attempt);
-                                tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64);
+                                tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                                 tokio::time::sleep(delay).await;
-                                tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64);
+                                tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                                 continue;
                             }
                         }
@@ -1431,7 +1431,7 @@ impl RegistryClient {
                     }
                 }
                 Err(error) => {
-                    tracing::event!(name: "request_failed", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64);
+                    tracing::event!(name: "request_failed", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                     let permanent = lpm_http::is_permanent_tls_failure(&error);
                     let error = LpmError::Network(lpm_http::error_chain(&error));
                     if permanent {
@@ -1443,9 +1443,9 @@ impl RegistryClient {
                     last_error = Some(error);
                     if attempt < MAX_RETRIES {
                         let delay = backoff_delay(attempt);
-                        tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64);
+                        tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                         tokio::time::sleep(delay).await;
-                        tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::TRACE, attempt = attempt as u64);
+                        tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                         continue;
                     }
                 }
