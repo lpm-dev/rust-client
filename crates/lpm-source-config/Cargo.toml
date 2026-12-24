@@ -11,7 +11,7 @@ description = "The lpm.config.json a source package ships, and how answers selec
 flate2 = { workspace = true }
 heck = "0.5"
 indexmap = { version = "2", features = ["serde"] }
-jsonschema = { version = "0.64", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 lpm-common = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
