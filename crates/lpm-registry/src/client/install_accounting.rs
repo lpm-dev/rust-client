@@ -223,7 +223,7 @@ impl RegistryClient {
             for chunk in packages.chunks(200) {
                 let request = self
                     .http
-                    .for_url(&url)
+                    .for_url_inner(&url)
                     .await?
                     .post(&url)
                     .json(&serde_json::json!({ "packages": chunk }));

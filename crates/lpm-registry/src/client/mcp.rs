@@ -71,7 +71,7 @@ impl RegistryClient {
                 let bearer = self.current_bearer(request.posture)?;
                 let mut builder = self
                     .http
-                    .for_url(&url)
+                    .for_url_inner(&url)
                     .await?
                     .post(&url)
                     .timeout(HOSTED_MCP_TIMEOUT)

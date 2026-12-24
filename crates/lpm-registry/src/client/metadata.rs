@@ -2376,7 +2376,7 @@ impl RegistryClient {
         tracing::debug!("fetching {name} from npm registry");
         let req = self
             .http
-            .for_url(&npm_url)
+            .for_url_inner(&npm_url)
             .await?
             .get(&npm_url)
             .header("Accept", "application/vnd.npm.install-v1+json");
@@ -2401,7 +2401,7 @@ impl RegistryClient {
             response = match self
                 .send_package_metadata_request(
                     self.http
-                        .for_url(&npm_url)
+                        .for_url_inner(&npm_url)
                         .await?
                         .get(&npm_url)
                         .header("Accept", "application/vnd.npm.install-v1+json"),
@@ -3586,7 +3586,7 @@ impl RegistryClient {
         let npm_url = format!("{}/{}", self.npm_registry_url, name);
         let req = self
             .http
-            .for_url(&npm_url)
+            .for_url_inner(&npm_url)
             .await?
             .get(&npm_url)
             .header("Accept", "application/json");
@@ -3613,7 +3613,7 @@ impl RegistryClient {
             response = match self
                 .send_package_metadata_request(
                     self.http
-                        .for_url(&npm_url)
+                        .for_url_inner(&npm_url)
                         .await?
                         .get(&npm_url)
                         .header("Accept", "application/json"),
@@ -3898,7 +3898,7 @@ impl RegistryClient {
         let npm_url = format!("{}/{}", self.npm_registry_url, name);
         let req = self
             .http
-            .for_url(&npm_url)
+            .for_url_inner(&npm_url)
             .await?
             .get(&npm_url)
             .header("Accept", "application/json");
@@ -3923,7 +3923,7 @@ impl RegistryClient {
             response = match self
                 .send_package_metadata_request(
                     self.http
-                        .for_url(&npm_url)
+                        .for_url_inner(&npm_url)
                         .await?
                         .get(&npm_url)
                         .header("Accept", "application/json"),
@@ -4248,10 +4248,7 @@ impl RegistryClient {
         route: crate::UpstreamRoute,
         expected_modified: Option<&'fut str>,
     ) -> lpm_common::BoxFuture<'fut, Result<Arc<ReleaseTimeMetadata>, LpmError>> {
-        Box::pin(async move {
-            self.get_npm_release_times_routed_full_with_hint(name, route, expected_modified, None)
-                .await
-        })
+        self.get_npm_release_times_routed_full_with_hint(name, route, expected_modified, None)
     }
 
     pub fn get_npm_release_times_routed_full_with_hint<'fut>(
@@ -4305,10 +4302,7 @@ impl RegistryClient {
         name: &'fut str,
         route: crate::UpstreamRoute,
     ) -> lpm_common::BoxFuture<'fut, Result<TimedReleaseTimeMetadata, LpmError>> {
-        Box::pin(async move {
-            self.get_npm_release_times_routed_full_with_timings_for_modified(name, route, None)
-                .await
-        })
+        self.get_npm_release_times_routed_full_with_timings_for_modified(name, route, None)
     }
 
     pub fn get_npm_release_times_routed_full_with_timings_for_modified<'fut>(
@@ -4317,15 +4311,12 @@ impl RegistryClient {
         route: crate::UpstreamRoute,
         expected_modified: Option<&'fut str>,
     ) -> lpm_common::BoxFuture<'fut, Result<TimedReleaseTimeMetadata, LpmError>> {
-        Box::pin(async move {
-            self.get_npm_release_times_routed_full_with_timings_and_hint(
-                name,
-                route,
-                expected_modified,
-                None,
-            )
-            .await
-        })
+        self.get_npm_release_times_routed_full_with_timings_and_hint(
+            name,
+            route,
+            expected_modified,
+            None,
+        )
     }
 
     pub fn get_npm_release_times_routed_full_with_timings_and_hint<'fut>(
@@ -5095,10 +5086,7 @@ impl RegistryClient {
         name: &'fut str,
         auth: Option<&'fut crate::npmrc::RegistryAuth>,
     ) -> lpm_common::BoxFuture<'fut, Result<ReleaseTimeMetadata, LpmError>> {
-        Box::pin(async move {
-            self.get_npm_release_times_from_full_for_modified(base_url, name, auth, None)
-                .await
-        })
+        self.get_npm_release_times_from_full_for_modified(base_url, name, auth, None)
     }
 
     pub fn get_npm_release_times_from_full_for_modified<'fut>(

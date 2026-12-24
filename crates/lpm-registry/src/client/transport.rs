@@ -106,7 +106,7 @@ impl RegistryClient {
         body: &serde_json::Value,
     ) -> Result<(reqwest::Response, SentCredentials), LpmError> {
         self.ensure_base_url_scope(url)?;
-        let mut req = self.http.for_url(url).await?.post(url).json(body);
+        let mut req = self.http.for_url_inner(url).await?.post(url).json(body);
         let bearer = self.current_bearer(AuthPosture::AuthRequired)?;
         if let Some(bearer) = &bearer {
             req = req.bearer_auth(bearer);
@@ -195,7 +195,7 @@ impl RegistryClient {
         self.execute_with_recovery(AuthPosture::AuthRequired, || async {
             let mut request = self
                 .http
-                .for_url(url)
+                .for_url_inner(url)
                 .await?
                 .post(url)
                 .json(body)
@@ -261,7 +261,7 @@ impl RegistryClient {
                 .ok_or(LpmError::SessionExpired)?;
             let request = build_request(
                 self.http
-                    .for_url(url)
+                    .for_url_inner(url)
                     .await?
                     .post(url)
                     .json(body)
@@ -318,7 +318,7 @@ impl RegistryClient {
         self.ensure_base_url_scope(url)?;
         let mut request = self
             .http
-            .for_manual_redirect_url(url)
+            .for_manual_redirect_url_inner(url)
             .await?
             .post(url)
             .json(body);
@@ -365,7 +365,7 @@ impl RegistryClient {
         }
         self.route_to_npm_transport(&mut request);
         self.http
-            .for_manual_redirect_url(request.url().as_str())
+            .for_manual_redirect_url_inner(request.url().as_str())
             .await?
             .execute(request)
             .await
@@ -484,7 +484,7 @@ impl RegistryClient {
         url: &str,
         posture: AuthPosture,
     ) -> Result<reqwest::RequestBuilder, LpmError> {
-        let mut req = self.http.for_url(url).await?.get(url);
+        let mut req = self.http.for_url_inner(url).await?.get(url);
         if let Some(bearer) = self.current_bearer(posture)? {
             req = req.bearer_auth(bearer);
         }
@@ -1340,7 +1340,7 @@ impl RegistryClient {
                 }
             } else {
                 self.http
-                    .for_url(req.url().as_str())
+                    .for_url_inner(req.url().as_str())
                     .await?
                     .execute(req)
                     .await

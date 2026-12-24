@@ -108,10 +108,10 @@ pub struct PruneFlags<'a> {
     pub project: Option<&'a str>,
 }
 
-pub fn run<'fut>(
+pub fn run<'fut, 'cb: 'fut>(
     action: CacheCmd,
     json_output: bool,
-    on_status: &'fut mut (dyn FnMut() -> Result<(), LpmError> + Send),
+    on_status: &'fut mut (dyn FnMut() -> Result<(), LpmError> + Send + 'cb),
     clear_cached_profile: fn(&LpmRoot),
 ) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
     Box::pin(async move {

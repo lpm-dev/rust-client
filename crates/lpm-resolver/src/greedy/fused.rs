@@ -3434,20 +3434,17 @@ pub fn resolve_greedy_fused(
     spec_tx: Option<tokio::sync::mpsc::Sender<(String, SpeculativePackageMetadata)>>,
     auto_install_peers: bool,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
-        resolve_greedy_fused_with_cache(
-            client,
-            dependencies,
-            overrides,
-            route_table,
-            npm_fanout,
-            spec_tx,
-            shared_cache,
-            auto_install_peers,
-        )
-        .await
-    })
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    resolve_greedy_fused_with_cache(
+        client,
+        dependencies,
+        overrides,
+        route_table,
+        npm_fanout,
+        spec_tx,
+        shared_cache,
+        auto_install_peers,
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // mirrors resolve_greedy_fused plus an install-owned cache
@@ -3461,20 +3458,17 @@ pub fn resolve_greedy_fused_with_cache(
     shared_cache: SharedCache,
     auto_install_peers: bool,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        resolve_greedy_fused_with_cache_options(
-            client,
-            dependencies,
-            overrides,
-            route_table,
-            npm_fanout,
-            spec_tx,
-            shared_cache,
-            auto_install_peers,
-            true,
-        )
-        .await
-    })
+    resolve_greedy_fused_with_cache_options(
+        client,
+        dependencies,
+        overrides,
+        route_table,
+        npm_fanout,
+        spec_tx,
+        shared_cache,
+        auto_install_peers,
+        true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3489,21 +3483,18 @@ pub fn resolve_greedy_fused_with_cache_options(
     auto_install_peers: bool,
     include_optional_dependencies: bool,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        resolve_greedy_fused_with_cache_options_and_policy(
-            client,
-            dependencies,
-            overrides,
-            route_table,
-            npm_fanout,
-            spec_tx,
-            shared_cache,
-            auto_install_peers,
-            include_optional_dependencies,
-            ResolverPolicy::default(),
-        )
-        .await
-    })
+    resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        dependencies,
+        overrides,
+        route_table,
+        npm_fanout,
+        spec_tx,
+        shared_cache,
+        auto_install_peers,
+        include_optional_dependencies,
+        ResolverPolicy::default(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3519,22 +3510,19 @@ pub fn resolve_greedy_fused_with_cache_options_and_policy(
     include_optional_dependencies: bool,
     policy: ResolverPolicy,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        resolve_greedy_fused_with_cache_options_policy_and_selected_events(
-            client,
-            dependencies,
-            overrides,
-            route_table,
-            npm_fanout,
-            spec_tx,
-            shared_cache,
-            auto_install_peers,
-            include_optional_dependencies,
-            policy,
-            None,
-        )
-        .await
-    })
+    resolve_greedy_fused_with_cache_options_policy_and_selected_events(
+        client,
+        dependencies,
+        overrides,
+        route_table,
+        npm_fanout,
+        spec_tx,
+        shared_cache,
+        auto_install_peers,
+        include_optional_dependencies,
+        policy,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3550,24 +3538,21 @@ pub fn resolve_greedy_fused_with_cache_options_and_policy_roots(
     include_optional_dependencies: bool,
     policy: ResolverPolicy,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
-            client,
-            root_dependencies,
-            overrides,
-            route_table,
-            npm_fanout,
-            spec_tx,
-            shared_cache,
-            auto_install_peers,
-            include_optional_dependencies,
-            policy,
-            None,
-            None,
-            None,
-        )
-        .await
-    })
+    resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+        client,
+        root_dependencies,
+        overrides,
+        route_table,
+        npm_fanout,
+        spec_tx,
+        shared_cache,
+        auto_install_peers,
+        include_optional_dependencies,
+        policy,
+        None,
+        None,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3584,24 +3569,21 @@ pub fn resolve_greedy_fused_with_cache_options_policy_and_selected_events(
     policy: ResolverPolicy,
     selected_package_tx: Option<tokio::sync::mpsc::Sender<SelectedPackageEvent>>,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
-            client,
-            crate::resolve::RootDependencies::required(dependencies),
-            overrides,
-            route_table,
-            npm_fanout,
-            spec_tx,
-            shared_cache,
-            auto_install_peers,
-            include_optional_dependencies,
-            policy,
-            selected_package_tx,
-            None,
-            None,
-        )
-        .await
-    })
+    resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+        client,
+        crate::resolve::RootDependencies::required(dependencies),
+        overrides,
+        route_table,
+        npm_fanout,
+        spec_tx,
+        shared_cache,
+        auto_install_peers,
+        include_optional_dependencies,
+        policy,
+        selected_package_tx,
+        None,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

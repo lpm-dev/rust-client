@@ -666,7 +666,7 @@ impl RegistryClient {
             });
             let answer = self
                 .execute_with_recovery(AuthPosture::AuthRequired, || async {
-                    let mut request = self.http.for_url(&url).await?.post(&url).json(&body);
+                    let mut request = self.http.for_url_inner(&url).await?.post(&url).json(&body);
                     if let Some(bearer) = self.current_bearer(AuthPosture::AuthRequired)? {
                         request = request.bearer_auth(bearer);
                     }
@@ -738,7 +738,7 @@ impl RegistryClient {
                     })?;
                 headers.insert(header, value);
             }
-            let client = self.http.for_transfer_url(url.as_str()).await?;
+            let client = self.http.for_transfer_url_inner(url.as_str()).await?;
             let timeout = tarball_upload_timeout(tarball.len());
             let body = bytes::Bytes::from_owner(SharedTarball(Arc::clone(tarball)));
 
@@ -859,7 +859,7 @@ impl RegistryClient {
                     .ok_or(LpmError::SessionExpired)?;
                 let req = self
                     .http
-                    .for_url(&url)
+                    .for_url_inner(&url)
                     .await?
                     .post(&url)
                     .bearer_auth(&bearer);
@@ -1241,7 +1241,7 @@ impl RegistryClient {
             // domain already claimed.
             let (response, credentials) = self
                 .execute_with_recovery(AuthPosture::SessionRequired, || async {
-                    let mut request = self.http.for_url(&url).await?.post(&url).json(&body);
+                    let mut request = self.http.for_url_inner(&url).await?.post(&url).json(&body);
                     if let Some(bearer) = self.current_bearer(AuthPosture::AuthRequired)? {
                         request = request.bearer_auth(bearer);
                     }
@@ -1288,7 +1288,7 @@ impl RegistryClient {
             // confirm everywhere would report the domain as never claimed.
             let (response, credentials) = self
                 .execute_with_recovery(AuthPosture::SessionRequired, || async {
-                    let mut request = self.http.for_url(&url).await?.delete(&url);
+                    let mut request = self.http.for_url_inner(&url).await?.delete(&url);
                     if let Some(bearer) = self.current_bearer(AuthPosture::SessionRequired)? {
                         request = request.bearer_auth(bearer);
                     }

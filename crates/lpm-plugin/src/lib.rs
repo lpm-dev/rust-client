@@ -373,9 +373,9 @@ pub fn update_plugin<'fut>(
     Box::pin(async move { update_plugin_with_optional_observer(plugin_name, None, None).await })
 }
 
-pub fn update_plugin_with_observer<'fut>(
+pub fn update_plugin_with_observer<'fut, 'obs: 'fut>(
     plugin_name: &'fut str,
-    observer: &'fut mut (dyn FnMut(PluginInstallEvent) + Send),
+    observer: &'fut mut (dyn FnMut(PluginInstallEvent) + Send + 'obs),
 ) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
     Box::pin(async move {
         update_plugin_with_optional_observer(plugin_name, None, Some(observer)).await
@@ -391,10 +391,10 @@ pub fn update_plugin_with_prefetched_latest<'fut>(
     })
 }
 
-pub fn update_plugin_with_prefetched_latest_and_observer<'fut>(
+pub fn update_plugin_with_prefetched_latest_and_observer<'fut, 'obs: 'fut>(
     plugin_name: &'fut str,
     prefetched_latest: Result<String, String>,
-    observer: &'fut mut (dyn FnMut(PluginInstallEvent) + Send),
+    observer: &'fut mut (dyn FnMut(PluginInstallEvent) + Send + 'obs),
 ) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
     Box::pin(async move {
         update_plugin_with_optional_observer(plugin_name, Some(prefetched_latest), Some(observer))

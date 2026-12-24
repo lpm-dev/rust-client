@@ -1044,9 +1044,9 @@ pub fn peek_latest_engine_version<'fut>(
     })
 }
 
-pub fn update_engine_with_observer<'fut>(
+pub fn update_engine_with_observer<'fut, 'obs: 'fut>(
     engine_name: &'fut str,
-    observer: &'fut mut (dyn FnMut(EngineInstallEvent) + Send),
+    observer: &'fut mut (dyn FnMut(EngineInstallEvent) + Send + 'obs),
 ) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
     Box::pin(async move { update_engine_with_optional_observer(engine_name, Some(observer)).await })
 }

@@ -1110,6 +1110,7 @@ pub async fn connect_with_usage_fallible(
     connect_with_usage_fallible_boxed(options, &on_connected, &on_disconnected, &on_usage).await
 }
 
+#[doc(hidden)]
 pub fn connect_with_usage_fallible_boxed<'fut>(
     options: &'fut TunnelOptions,
     on_connected: &'fut (dyn Fn(&TunnelSession) -> Result<(), LpmError> + Sync),

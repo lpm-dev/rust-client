@@ -73,7 +73,7 @@ pub fn run(
     json_output: bool,
     refresh: bool,
     requested_channel: Option<ReleaseChannel>,
-) -> lpm_common::BoxFuture<'static, Result<(), LpmError>> {
+) -> lpm_common::LocalBoxFuture<'static, Result<(), LpmError>> {
     Box::pin(async move {
         let started = Instant::now();
         let account_home = canonical_account_home()?;

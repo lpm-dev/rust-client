@@ -13,12 +13,10 @@ pub fn resolve_dependencies(
     client: Arc<RegistryClient>,
     dependencies: HashMap<String, String>,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        // Default: eager peer auto-install ON. Callers that need warn-only
-        // semantics use `resolve_with_shared_cache` directly with
-        // `auto_install_peers = false`.
-        resolve_dependencies_with_overrides(client, dependencies, OverrideSet::empty()).await
-    })
+    // Default: eager peer auto-install ON. Callers that need warn-only
+    // semantics use `resolve_with_shared_cache` directly with
+    // `auto_install_peers = false`.
+    resolve_dependencies_with_overrides(client, dependencies, OverrideSet::empty())
 }
 
 pub fn resolve_dependencies_routed(
@@ -26,15 +24,12 @@ pub fn resolve_dependencies_routed(
     dependencies: HashMap<String, String>,
     route_table: RouteTable,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        resolve_dependencies_routed_with_policy(
-            client,
-            dependencies,
-            route_table,
-            ResolverPolicy::default(),
-        )
-        .await
-    })
+    resolve_dependencies_routed_with_policy(
+        client,
+        dependencies,
+        route_table,
+        ResolverPolicy::default(),
+    )
 }
 
 pub fn resolve_dependencies_routed_with_policy(
@@ -43,29 +38,26 @@ pub fn resolve_dependencies_routed_with_policy(
     route_table: RouteTable,
     policy: ResolverPolicy,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        use crate::provider::WalkerDone;
-        use dashmap::DashMap;
-        use std::sync::atomic::AtomicBool;
-        let shared_cache: SharedCache = Arc::new(DashMap::new());
-        let notify_map: NotifyMap = Arc::new(DashMap::new());
-        let walker_done: WalkerDone = Arc::new(AtomicBool::new(false));
-        resolve_with_shared_cache_options_and_policy(
-            client,
-            dependencies,
-            OverrideSet::empty(),
-            shared_cache,
-            notify_map,
-            walker_done,
-            Duration::ZERO,
-            route_table,
-            StreamingBfsMetrics::new(),
-            true,
-            true,
-            policy,
-        )
-        .await
-    })
+    use crate::provider::WalkerDone;
+    use dashmap::DashMap;
+    use std::sync::atomic::AtomicBool;
+    let shared_cache: SharedCache = Arc::new(DashMap::new());
+    let notify_map: NotifyMap = Arc::new(DashMap::new());
+    let walker_done: WalkerDone = Arc::new(AtomicBool::new(false));
+    resolve_with_shared_cache_options_and_policy(
+        client,
+        dependencies,
+        OverrideSet::empty(),
+        shared_cache,
+        notify_map,
+        walker_done,
+        Duration::ZERO,
+        route_table,
+        StreamingBfsMetrics::new(),
+        true,
+        true,
+        policy,
+    )
 }
 
 /// Resolve with a fully-parsed [`OverrideSet`].
@@ -82,15 +74,12 @@ pub fn resolve_dependencies_with_overrides(
     dependencies: HashMap<String, String>,
     overrides: OverrideSet,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        resolve_dependencies_with_overrides_routed(
-            client,
-            dependencies,
-            overrides,
-            RouteTable::from_mode_only(RouteMode::Proxy),
-        )
-        .await
-    })
+    resolve_dependencies_with_overrides_routed(
+        client,
+        dependencies,
+        overrides,
+        RouteTable::from_mode_only(RouteMode::Proxy),
+    )
 }
 
 pub fn resolve_dependencies_with_overrides_routed(
@@ -99,34 +88,31 @@ pub fn resolve_dependencies_with_overrides_routed(
     overrides: OverrideSet,
     route_table: RouteTable,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        // When no walker is wired, the caller gets a fresh empty shared
-        // cache + zero wait-timeout. The provider's `ensure_cached`
-        // wait-loop short-circuits on ZERO timeout and goes straight to
-        // its escape-hatch fetch.
-        use crate::provider::WalkerDone;
-        use dashmap::DashMap;
-        use std::sync::atomic::AtomicBool;
-        let shared_cache: SharedCache = Arc::new(DashMap::new());
-        let notify_map: NotifyMap = Arc::new(DashMap::new());
-        // Callers that don't run a walker never flip this flag. The
-        // wait-loop is gated by `fetch_wait_timeout == ZERO` (set below)
-        // and stays disabled regardless.
-        let walker_done: WalkerDone = Arc::new(AtomicBool::new(false));
-        resolve_with_shared_cache(
-            client,
-            dependencies,
-            overrides,
-            shared_cache,
-            notify_map,
-            walker_done,
-            Duration::ZERO,
-            route_table,
-            StreamingBfsMetrics::new(),
-            true, // default: auto-install peers ON.
-        )
-        .await
-    })
+    // When no walker is wired, the caller gets a fresh empty shared
+    // cache + zero wait-timeout. The provider's `ensure_cached`
+    // wait-loop short-circuits on ZERO timeout and goes straight to
+    // its escape-hatch fetch.
+    use crate::provider::WalkerDone;
+    use dashmap::DashMap;
+    use std::sync::atomic::AtomicBool;
+    let shared_cache: SharedCache = Arc::new(DashMap::new());
+    let notify_map: NotifyMap = Arc::new(DashMap::new());
+    // Callers that don't run a walker never flip this flag. The
+    // wait-loop is gated by `fetch_wait_timeout == ZERO` (set below)
+    // and stays disabled regardless.
+    let walker_done: WalkerDone = Arc::new(AtomicBool::new(false));
+    resolve_with_shared_cache(
+        client,
+        dependencies,
+        overrides,
+        shared_cache,
+        notify_map,
+        walker_done,
+        Duration::ZERO,
+        route_table,
+        StreamingBfsMetrics::new(),
+        true, // default: auto-install peers ON.
+    )
 }
 
 /// Resolve against a shared cache + notify map concurrently populated
@@ -152,22 +138,19 @@ pub fn resolve_with_shared_cache(
     metrics: StreamingBfsMetrics,
     auto_install_peers: bool,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        resolve_with_shared_cache_options(
-            client,
-            dependencies,
-            overrides,
-            shared_cache,
-            notify_map,
-            walker_done,
-            fetch_wait_timeout,
-            route_table,
-            metrics,
-            auto_install_peers,
-            true,
-        )
-        .await
-    })
+    resolve_with_shared_cache_options(
+        client,
+        dependencies,
+        overrides,
+        shared_cache,
+        notify_map,
+        walker_done,
+        fetch_wait_timeout,
+        route_table,
+        metrics,
+        auto_install_peers,
+        true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -184,23 +167,20 @@ pub fn resolve_with_shared_cache_options(
     auto_install_peers: bool,
     include_optional_dependencies: bool,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        resolve_with_shared_cache_options_and_policy(
-            client,
-            dependencies,
-            overrides,
-            shared_cache,
-            notify_map,
-            walker_done,
-            fetch_wait_timeout,
-            route_table,
-            metrics,
-            auto_install_peers,
-            include_optional_dependencies,
-            ResolverPolicy::default(),
-        )
-        .await
-    })
+    resolve_with_shared_cache_options_and_policy(
+        client,
+        dependencies,
+        overrides,
+        shared_cache,
+        notify_map,
+        walker_done,
+        fetch_wait_timeout,
+        route_table,
+        metrics,
+        auto_install_peers,
+        include_optional_dependencies,
+        ResolverPolicy::default(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -218,23 +198,20 @@ pub fn resolve_with_shared_cache_options_and_policy(
     include_optional_dependencies: bool,
     policy: ResolverPolicy,
 ) -> lpm_common::BoxFuture<'static, Result<ResolveResult, ResolveError>> {
-    Box::pin(async move {
-        resolve_with_shared_cache_options_and_policy_roots(
-            client,
-            RootDependencies::required(dependencies),
-            overrides,
-            shared_cache,
-            notify_map,
-            walker_done,
-            fetch_wait_timeout,
-            route_table,
-            metrics,
-            auto_install_peers,
-            include_optional_dependencies,
-            policy,
-        )
-        .await
-    })
+    resolve_with_shared_cache_options_and_policy_roots(
+        client,
+        RootDependencies::required(dependencies),
+        overrides,
+        shared_cache,
+        notify_map,
+        walker_done,
+        fetch_wait_timeout,
+        route_table,
+        metrics,
+        auto_install_peers,
+        include_optional_dependencies,
+        policy,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

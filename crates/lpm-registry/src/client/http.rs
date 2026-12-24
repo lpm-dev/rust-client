@@ -442,11 +442,15 @@ impl HttpClients {
     ///
     /// Single-flight is keyed by origin, so matching callers share one build
     /// while unrelated origins can build independently.
+    pub(super) async fn for_url_inner(&self, url: &str) -> Result<reqwest::Client, LpmError> {
+        self.for_url_pool(url, ClientPool::General).await
+    }
+
     pub fn for_url<'fut>(
         &'fut self,
         url: &'fut str,
     ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Client, LpmError>> {
-        Box::pin(async move { self.for_url_pool(url, ClientPool::General).await })
+        Box::pin(self.for_url_inner(url))
     }
 
     pub(super) async fn for_destination(
@@ -476,40 +480,57 @@ impl HttpClients {
     /// Resolve the configuration-equivalent client from the dedicated
     /// policy metadata connection pool, rotating across lanes to avoid
     /// single-connection HTTP/2 flow-control serialization on large packuments.
+    pub(super) async fn for_policy_metadata_url_inner(
+        &self,
+        url: &str,
+    ) -> Result<reqwest::Client, LpmError> {
+        let lane = self.next_policy_lane();
+        self.for_policy_metadata_url_lane(url, lane).await
+    }
+
     pub fn for_policy_metadata_url<'fut>(
         &'fut self,
         url: &'fut str,
     ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Client, LpmError>> {
-        Box::pin(async move {
-            let lane = self.next_policy_lane();
-            self.for_policy_metadata_url_lane(url, lane).await
-        })
+        Box::pin(self.for_policy_metadata_url_inner(url))
     }
 
     /// Resolve the redirect-disabled client for a request that moves a
     /// tarball. It has no read timeout, which in reqwest also bounds the
     /// wait for response headers while the body uploads; the request's own
     /// total timeout bounds it instead.
+    pub(super) async fn for_transfer_url_inner(
+        &self,
+        url: &str,
+    ) -> Result<reqwest::Client, LpmError> {
+        self.for_url_pool(url, ClientPool::Transfer).await
+    }
+
     pub fn for_transfer_url<'fut>(
         &'fut self,
         url: &'fut str,
     ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Client, LpmError>> {
-        Box::pin(async move { self.for_url_pool(url, ClientPool::Transfer).await })
+        Box::pin(self.for_transfer_url_inner(url))
     }
 
     /// Resolve a redirect-disabled client for one explicit redirect hop.
     /// Successive requests rotate across the origin's request lanes.
+    pub(super) async fn for_manual_redirect_url_inner(
+        &self,
+        url: &str,
+    ) -> Result<reqwest::Client, LpmError> {
+        let lane = self
+            .next_request_lane
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.for_url_pool(url, ClientPool::ManualRedirect(lane))
+            .await
+    }
+
     pub fn for_manual_redirect_url<'fut>(
         &'fut self,
         url: &'fut str,
     ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Client, LpmError>> {
-        Box::pin(async move {
-            let lane = self
-                .next_request_lane
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.for_url_pool(url, ClientPool::ManualRedirect(lane))
-                .await
-        })
+        Box::pin(self.for_manual_redirect_url_inner(url))
     }
 
     /// Resolve the redirect-disabled client that carries every LPM Firewall
@@ -635,7 +656,7 @@ impl lpm_auth::RefreshClientSource for HttpClients {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<reqwest::ClientBuilder, LpmError>> + Send + 'a>,
     > {
-        Box::pin(self.tls_client_builder_for(url))
+        self.tls_client_builder_for(url)
     }
 }
 
@@ -850,8 +871,11 @@ fn read_origin_tls_material<'a>(
 impl lpm_http::ReplayableHttpClientProvider for HttpClients {
     type Error = LpmError;
 
-    async fn client_for_url(&self, url: &reqwest::Url) -> Result<reqwest::Client, Self::Error> {
-        self.for_manual_redirect_url(url.as_str()).await
+    fn client_for_url(
+        &self,
+        url: &reqwest::Url,
+    ) -> impl std::future::Future<Output = Result<reqwest::Client, Self::Error>> + Send {
+        self.for_manual_redirect_url_inner(url.as_str())
     }
 }
 
@@ -924,8 +948,11 @@ pub(super) struct TransferClientProvider<'a>(pub(super) &'a HttpClients);
 impl lpm_http::ReplayableHttpClientProvider for TransferClientProvider<'_> {
     type Error = LpmError;
 
-    async fn client_for_url(&self, url: &reqwest::Url) -> Result<reqwest::Client, Self::Error> {
-        self.0.for_transfer_url(url.as_str()).await
+    fn client_for_url(
+        &self,
+        url: &reqwest::Url,
+    ) -> impl std::future::Future<Output = Result<reqwest::Client, Self::Error>> + Send {
+        self.0.for_transfer_url_inner(url.as_str())
     }
 }
 

@@ -431,6 +431,10 @@ fn an_install_future_is_small_enough_to_hold_one_per_workspace_target() {
         None,
         lpm_common::LpmRoot::from_dir(dir.path().join("lpm-home")),
     );
-    let size = std::mem::size_of_val(&future);
+    let size = std::mem::size_of_val(&*future);
+    assert!(
+        size > std::mem::size_of::<usize>() * 4,
+        "expected underlying install coroutine size, got only {size} bytes"
+    );
     assert!(size <= 64 * 1024, "the install future is {size} bytes");
 }
