@@ -165,7 +165,8 @@ fn public_routes_preserve_contents_with_supported_writer_activation() {
                 activations.load(Ordering::Relaxed),
                 usize::from(
                     ((route == "pipelined-file" && file_count > 4)
-                        || (route != "streaming" && file_count > 256))
+                        || (route != "streaming"
+                            && file_count > crate::writers::DEFAULT_WRITER_ACTIVATION_MIN_FILES))
                         && std::env::var("LPM_INTERNAL_EXTRACT_WRITERS").as_deref() != Ok("0")
                         && crate::writers::writer_pool_capacity() > 0
                 ),

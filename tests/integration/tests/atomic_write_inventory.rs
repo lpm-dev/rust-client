@@ -387,6 +387,18 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "publishes a complete link-entry directory after staging",
     ),
     (
+        "crates/lpm-store/src/v2/store.rs::populate_into",
+        "moves a verified scriptless object directory directly into an unpublished link-entry staging directory on non-reflink Linux volumes under the object move write lock and build-entry lock, with rollback on failure",
+    ),
+    (
+        "crates/lpm-store/src/v2/store.rs::promote_adopted_object_segment_for_prune",
+        "moves a verified adopted link package directory back into its canonical objects/<sri> directory under the store's exclusive prune lock before deleting an orphaned link entry",
+    ),
+    (
+        "crates/lpm-store/src/v2/store.rs::promote_adopted_object_for_security_backfill",
+        "publishes a freshly materialized copy of a verified adopted link package directory from a private staging directory back to objects/<sri> under the object move write lock so opt-in security caches are never written inside links/",
+    ),
+    (
         "crates/lpm-store/src/v2/store.rs::populate_linked_directory_entry",
         "publishes a complete link-entry directory, whose package directory links a local folder, after staging it under the entry's build lock",
     ),

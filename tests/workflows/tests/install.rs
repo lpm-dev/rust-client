@@ -6020,7 +6020,7 @@ async fn install_explicit_v3_lazily_migrates_v2_object_offline_without_rewriting
 
     let sri = compute_integrity(&tarball);
     let v2_store = lpm_store::v2::Store::at(project.home().join(".lpm/store/v2"));
-    let v2_object = v2_store.paths().object_dir(&sri).unwrap();
+    let v2_object = v2_store.resolved_object_dir(&sri).unwrap();
     let v2_bytes = std::fs::read(v2_object.join("index.js")).expect("read seeded v2 object");
     let lock_before = std::fs::read(project.path().join("lpm.lock")).expect("read lpm.lock");
     let lockb_before = std::fs::read(project.path().join("lpm.lockb")).ok();
@@ -6662,20 +6662,20 @@ async fn install_tree_policy_migrates_snapshotful_source_object_without_refetch_
 
     let source = lpm_with_registry(&project, &mock.url())
         .env("LPM_STORE_VERSION", "v2")
-        .env("LPM_V2_OBJECT_INTEGRITY", "source")
+        .env("LPM_V2_OBJECT_INTEGRITY", "tree")
         .args(["install", "--no-security-summary", "--no-skills"])
         .output()
-        .expect("failed to seed source-mode v2 install");
+        .expect("failed to seed snapshotful v2 install");
     assert!(
         source.status.success(),
-        "source-mode v2 install failed\nstdout: {}\nstderr: {}",
+        "snapshotful v2 seed install failed\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&source.stdout),
         String::from_utf8_lossy(&source.stderr)
     );
     let seed_tarball_requests = mock.tarball_request_count("is-number", "7.0.0").await;
     assert_eq!(
         seed_tarball_requests, 1,
-        "source-mode seed should download the package exactly once"
+        "seed install should download the package exactly once"
     );
     let sri = compute_integrity(&tarball);
     let v2_store = lpm_store::v2::Store::at_with_object_integrity_policy(
@@ -6683,13 +6683,24 @@ async fn install_tree_policy_migrates_snapshotful_source_object_without_refetch_
         lpm_store::v2::ObjectIntegrityPolicy::Source,
     );
     let object_dir = v2_store.paths().object_dir(&sri).unwrap();
+    // Rewrite the seeded record's `object_integrity` to `source:<sri>` while
+    // retaining its real EntryDigestV2 `tree_snapshot.content_integrity`,
+    // simulating a pre-lazy snapshotful Source-mode object.
+    let mut record = object_record(&object_dir);
+    record["object_integrity"] =
+        serde_json::Value::String(lpm_store::v2::source_object_integrity(&sri));
+    std::fs::write(
+        object_record_path(&object_dir),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
     assert!(
         v2_store.reusable_object(&sri).unwrap().is_some(),
         "seeded source-mode object must be reusable before tree-policy migration"
     );
     assert!(
         object_record(&object_dir)["tree_snapshot"]["content_integrity"].is_string(),
-        "source-mode objects must carry a tree baseline for later tree-policy migration"
+        "snapshotful source-mode objects must carry a tree baseline for later tree-policy migration"
     );
 
     let nm = project.path().join("node_modules");
@@ -6746,6 +6757,7 @@ async fn install_tree_policy_refetches_snapshotless_source_object_without_stale_
     let source = lpm_with_registry(&project, &mock.url())
         .env("LPM_STORE_VERSION", "v2")
         .env("LPM_V2_OBJECT_INTEGRITY", "source")
+        .env("LPM_DISABLE_EXT4_DIRECT_RENAME", "1")
         .args(["install", "--no-security-summary", "--no-skills"])
         .output()
         .expect("failed to seed source-mode v2 install");

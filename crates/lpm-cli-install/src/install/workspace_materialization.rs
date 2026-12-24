@@ -257,7 +257,28 @@ pub(super) struct LinkMaterialization {
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
+struct StorePolicyKey {
+    store_root: std::path::PathBuf,
+    uses_file_cas: bool,
+    is_source_policy: bool,
+    security_enabled: bool,
+}
+
+impl StorePolicyKey {
+    fn from_store(store: &lpm_store::v2::Store) -> Self {
+        Self {
+            store_root: store.paths().root().to_path_buf(),
+            uses_file_cas: store.uses_file_cas(),
+            is_source_policy: store.object_integrity_policy()
+                == lpm_store::v2::ObjectIntegrityPolicy::Source,
+            security_enabled: store.security_analysis_policy().is_enabled(),
+        }
+    }
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
 struct LinkMaterializationKey {
+    store_policy: StorePolicyKey,
     graph_key: Arc<lpm_store::v2::GraphKey>,
 }
 
@@ -363,11 +384,25 @@ struct CachedBlockedSetVersion {
     time: Option<String>,
 }
 
+#[derive(Clone)]
+enum BlockedSetCacheOutcome {
+    Loaded(Option<CachedBlockedSetVersion>),
+    Cancelled,
+}
+
 type BlockedSetVersionKey = (String, bool, String);
 type SharedBlockedSetMeta = Option<Arc<lpm_registry::types::BlockedSetPackageMeta>>;
+type BlockedSetCacheMap =
+    StdMutex<HashMap<BlockedSetVersionKey, Arc<RetainedOperation<BlockedSetCacheOutcome>>>>;
+
+type SharedV2StoreKey = (std::path::PathBuf, lpm_store::StoreVersion, bool, bool);
+
+type PolicyObjectValidationMap = Arc<dashmap::DashMap<String, ObjectValidation>>;
 
 pub struct WorkspaceMaterializationCoordinator {
     unshared_local_source_roots: Box<[std::path::PathBuf]>,
+    shared_v2_stores: StdMutex<HashMap<SharedV2StoreKey, Arc<lpm_store::v2::Store>>>,
+    fetch_coordinator: Arc<super::FetchCoordinator>,
     fetch_semaphore: Arc<Semaphore>,
     download_concurrency: usize,
     fetch_extract_limiter: super::FetchExtractLimiter,
@@ -376,12 +411,13 @@ pub struct WorkspaceMaterializationCoordinator {
     v2_link_task_semaphore: Arc<Semaphore>,
     graph_key_cache: lpm_linker::v2::GraphKeyCache,
     object_validation_permits: Arc<Semaphore>,
-    object_validation_results: Arc<dashmap::DashMap<String, ObjectValidation>>,
-    object_validations_in_flight: Mutex<HashSet<String>>,
+    object_validation_results: StdMutex<HashMap<StorePolicyKey, PolicyObjectValidationMap>>,
+    object_validations_in_flight: Mutex<HashSet<(StorePolicyKey, String)>>,
     object_validations_ready: Notify,
-    object_validation_batch: OnceLock<lpm_store::v2::ReusableObjectValidationBatch>,
+    object_validation_batch:
+        StdMutex<HashMap<StorePolicyKey, lpm_store::v2::ReusableObjectValidationBatch>>,
     union_object_candidates: OnceLock<Arc<HashSet<String>>>,
-    union_object_validation: OnceLock<Arc<UnionObjectValidationOperation>>,
+    union_object_validation: StdMutex<HashMap<StorePolicyKey, Arc<UnionObjectValidationOperation>>>,
     local_source_populations: SingleFlight<
         LocalSourcePopulationKey,
         lpm_store::v2::LocalSourcePopulation,
@@ -393,9 +429,7 @@ pub struct WorkspaceMaterializationCoordinator {
         std::path::PathBuf,
         Result<Option<lpm_security::script_hash::ScriptHashWithPhaseBodies>, String>,
     >,
-    blocked_set_meta_cache: StdMutex<
-        HashMap<BlockedSetVersionKey, Arc<RetainedOperation<Option<CachedBlockedSetVersion>>>>,
-    >,
+    blocked_set_meta_cache: BlockedSetCacheMap,
 }
 
 impl Default for WorkspaceMaterializationCoordinator {
@@ -412,6 +446,8 @@ impl WorkspaceMaterializationCoordinator {
         let download_concurrency = super::max_concurrent_downloads();
         Self {
             unshared_local_source_roots: unshared_local_source_roots.into_boxed_slice(),
+            shared_v2_stores: StdMutex::new(HashMap::new()),
+            fetch_coordinator: super::FetchCoordinator::new_install_session(),
             fetch_semaphore: Arc::new(Semaphore::new(download_concurrency)),
             download_concurrency,
             fetch_extract_limiter,
@@ -426,16 +462,38 @@ impl WorkspaceMaterializationCoordinator {
                     super::concurrency::V2_CACHE_CHECK_MAX_CONCURRENCY,
                 ),
             )),
-            object_validation_results: Arc::new(dashmap::DashMap::new()),
+            object_validation_results: StdMutex::new(HashMap::new()),
             object_validations_in_flight: Mutex::new(HashSet::new()),
             object_validations_ready: Notify::new(),
-            object_validation_batch: OnceLock::new(),
+            object_validation_batch: StdMutex::new(HashMap::new()),
             union_object_candidates: OnceLock::new(),
-            union_object_validation: OnceLock::new(),
+            union_object_validation: StdMutex::new(HashMap::new()),
             local_source_populations: SingleFlight::default(),
             link_materializations: StdMutex::new(HashMap::new()),
             script_hash_cache: dashmap::DashMap::new(),
             blocked_set_meta_cache: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn validation_results_for(&self, policy: &StorePolicyKey) -> PolicyObjectValidationMap {
+        let mut by_policy = self
+            .object_validation_results
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            by_policy
+                .entry(policy.clone())
+                .or_insert_with(|| Arc::new(dashmap::DashMap::new())),
+        )
+    }
+
+    fn invalidate_validation_sri_all_policies(&self, source_sri: &str) {
+        let by_policy = self
+            .object_validation_results
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for map in by_policy.values() {
+            map.remove(source_sri);
         }
     }
 
@@ -459,63 +517,120 @@ impl WorkspaceMaterializationCoordinator {
         if requested.is_empty() {
             return None;
         }
-        let mut to_load: Vec<(
-            String,
-            Arc<RetainedOperation<Option<CachedBlockedSetVersion>>>,
-        )> = Vec::new();
-        let mut wait_ops: Vec<(
-            String,
-            Arc<RetainedOperation<Option<CachedBlockedSetVersion>>>,
-        )> = Vec::with_capacity(requested.len());
-        {
-            let mut cache = self
-                .blocked_set_meta_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for version in requested {
-                let key = (name.to_owned(), is_lpm, version.clone());
-                let (operation, performed) = match cache.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(entry) => {
-                        (Arc::clone(entry.get()), false)
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let operation = Arc::new(RetainedOperation::default());
-                        entry.insert(Arc::clone(&operation));
-                        (operation, true)
-                    }
-                };
-                if performed {
-                    to_load.push((version.clone(), Arc::clone(&operation)));
-                }
-                wait_ops.push((version, operation));
-            }
-        }
-        if !to_load.is_empty() {
-            let missing_versions: Vec<String> = to_load.iter().map(|(v, _)| v.clone()).collect();
-            let mut loaded = load(missing_versions).await;
-            for (version, operation) in to_load {
-                let entry = loaded.as_mut().and_then(|meta| {
-                    let version_meta = meta.versions.remove(&version);
-                    let time = meta.time.remove(&version);
-                    (version_meta.is_some() || time.is_some())
-                        .then_some(CachedBlockedSetVersion { version_meta, time })
-                });
-                operation.complete(Ok(entry));
-            }
-        }
+        let mut load = Some(load);
         let mut assembled = lpm_registry::types::BlockedSetPackageMeta {
-            time: HashMap::with_capacity(wait_ops.len()),
-            versions: HashMap::with_capacity(wait_ops.len()),
+            time: HashMap::with_capacity(requested.len()),
+            versions: HashMap::with_capacity(requested.len()),
         };
-        for (version, operation) in wait_ops {
-            if let Ok(Some(entry)) = operation.wait().await {
-                if let Some(version_meta) = entry.version_meta {
-                    assembled.versions.insert(version.clone(), version_meta);
-                }
-                if let Some(time) = entry.time {
-                    assembled.time.insert(version, time);
+        let mut pending_versions = requested;
+        loop {
+            let mut to_load: Vec<(String, Arc<RetainedOperation<BlockedSetCacheOutcome>>)> =
+                Vec::new();
+            let mut wait_ops: Vec<(String, Arc<RetainedOperation<BlockedSetCacheOutcome>>)> =
+                Vec::with_capacity(pending_versions.len());
+            {
+                let mut cache = self
+                    .blocked_set_meta_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for version in std::mem::take(&mut pending_versions) {
+                    let key = (name.to_owned(), is_lpm, version.clone());
+                    let (operation, performed) = match cache.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            (Arc::clone(entry.get()), false)
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let operation = Arc::new(RetainedOperation::default());
+                            entry.insert(Arc::clone(&operation));
+                            (operation, true)
+                        }
+                    };
+                    if performed {
+                        to_load.push((version.clone(), Arc::clone(&operation)));
+                    }
+                    wait_ops.push((version, operation));
                 }
             }
+            if !to_load.is_empty() {
+                // Cancellation-safe guard: if this task is aborted or panics
+                // while `load(...)` is in flight, evict the cancelled entries
+                // from `blocked_set_meta_cache` and wake sibling waiters with
+                // `Cancelled` so they retry instead of caching `None`.
+                struct CompleteOnDrop<'a> {
+                    cache: &'a BlockedSetCacheMap,
+                    name: String,
+                    is_lpm: bool,
+                    pending: Vec<(String, Arc<RetainedOperation<BlockedSetCacheOutcome>>)>,
+                }
+                impl Drop for CompleteOnDrop<'_> {
+                    fn drop(&mut self) {
+                        if self.pending.is_empty() {
+                            return;
+                        }
+                        let mut cache = self
+                            .cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for (version, operation) in self.pending.drain(..) {
+                            let key = (self.name.clone(), self.is_lpm, version);
+                            if cache
+                                .get(&key)
+                                .is_some_and(|existing| Arc::ptr_eq(existing, &operation))
+                            {
+                                cache.remove(&key);
+                            }
+                            operation.complete(Ok(BlockedSetCacheOutcome::Cancelled));
+                        }
+                    }
+                }
+
+                let missing_versions: Vec<String> =
+                    to_load.iter().map(|(v, _)| v.clone()).collect();
+                let mut guard = CompleteOnDrop {
+                    cache: &self.blocked_set_meta_cache,
+                    name: name.to_owned(),
+                    is_lpm,
+                    pending: to_load,
+                };
+                if let Some(loader) = load.take() {
+                    let mut loaded = loader(missing_versions).await;
+                    for (version, operation) in guard.pending.drain(..) {
+                        let entry = loaded.as_mut().and_then(|meta| {
+                            let version_meta = meta.versions.remove(&version);
+                            let time = meta.time.remove(&version);
+                            (version_meta.is_some() || time.is_some())
+                                .then_some(CachedBlockedSetVersion { version_meta, time })
+                        });
+                        operation.complete(Ok(BlockedSetCacheOutcome::Loaded(entry)));
+                    }
+                } else {
+                    // Already consumed `load` in an earlier iteration; drop
+                    // guard cleanly evicts and cancels so another caller can
+                    // load.
+                    drop(guard);
+                }
+            }
+            let mut cancelled_versions = Vec::new();
+            for (version, operation) in wait_ops {
+                match operation.wait().await {
+                    Ok(BlockedSetCacheOutcome::Loaded(Some(entry))) => {
+                        if let Some(version_meta) = entry.version_meta {
+                            assembled.versions.insert(version.clone(), version_meta);
+                        }
+                        if let Some(time) = entry.time {
+                            assembled.time.insert(version, time);
+                        }
+                    }
+                    Ok(BlockedSetCacheOutcome::Loaded(None)) | Err(_) => {}
+                    Ok(BlockedSetCacheOutcome::Cancelled) => {
+                        cancelled_versions.push(version);
+                    }
+                }
+            }
+            if cancelled_versions.is_empty() || load.is_none() {
+                break;
+            }
+            pending_versions = cancelled_versions;
         }
         (!assembled.versions.is_empty() || !assembled.time.is_empty()).then(|| Arc::new(assembled))
     }
@@ -565,8 +680,19 @@ impl WorkspaceMaterializationCoordinator {
         Arc::clone(&self.v2_link_task_semaphore)
     }
 
-    pub(super) fn known_reusable_object_dir(&self, source_sri: &str) -> Option<std::path::PathBuf> {
-        self.object_validation_results
+    pub(super) fn known_reusable_object_dir(
+        &self,
+        store: &lpm_store::v2::Store,
+        source_sri: &str,
+    ) -> Option<std::path::PathBuf> {
+        let policy = StorePolicyKey::from_store(store);
+        let results = self
+            .object_validation_results
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&policy)
+            .map(Arc::clone)?;
+        results
             .get(source_sri)
             .and_then(|entry| entry.reusable.as_ref().map(|obj| obj.path.clone()))
     }
@@ -592,14 +718,19 @@ impl WorkspaceMaterializationCoordinator {
         let Some(source_sris) = self.union_object_candidates.get().map(Arc::clone) else {
             return;
         };
-        let operation = Arc::new(UnionObjectValidationOperation::default());
-        if self
-            .union_object_validation
-            .set(Arc::clone(&operation))
-            .is_err()
-        {
-            return;
-        }
+        let policy = StorePolicyKey::from_store(&store);
+        let operation = {
+            let mut map = self
+                .union_object_validation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.contains_key(&policy) {
+                return;
+            }
+            let operation = Arc::new(UnionObjectValidationOperation::default());
+            map.insert(policy, Arc::clone(&operation));
+            operation
+        };
         let coordinator = Arc::clone(self);
         tokio::spawn(async move {
             let result = coordinator
@@ -629,7 +760,7 @@ impl WorkspaceMaterializationCoordinator {
             .map_err(|error| {
                 LpmError::Internal(format!("virtual-store local-source task panicked: {error}"))
             })??;
-            self.object_validation_results.remove(&validation_sri);
+            self.invalidate_validation_sri_all_policies(&validation_sri);
             return Ok(Coordinated {
                 value: object_dir,
                 performed: true,
@@ -662,22 +793,96 @@ impl WorkspaceMaterializationCoordinator {
             .await
             .map_err(LpmError::from);
         if result.is_ok() {
-            self.object_validation_results.remove(&validation_sri);
+            self.invalidate_validation_sri_all_policies(&validation_sri);
         }
         result
     }
 
+    pub(super) fn shared_v2_store(
+        &self,
+        lpm_root: &lpm_common::LpmRoot,
+        store_version: lpm_store::StoreVersion,
+        object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
+        security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
+    ) -> Arc<lpm_store::v2::Store> {
+        let key = (
+            lpm_root.root().to_path_buf(),
+            store_version,
+            object_integrity_policy == lpm_store::v2::ObjectIntegrityPolicy::Source,
+            security_analysis_policy.is_enabled(),
+        );
+        let mut stores = self
+            .shared_v2_stores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(stores.entry(key).or_insert_with(|| {
+            Arc::new(
+                lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
+                    lpm_root,
+                    store_version,
+                    object_integrity_policy,
+                    security_analysis_policy,
+                ),
+            )
+        }))
+    }
+
+    pub(super) fn record_fresh_object(
+        &self,
+        store: &lpm_store::v2::Store,
+        source_sri: String,
+        reusable: lpm_store::v2::ReusableObject,
+    ) {
+        let policy = StorePolicyKey::from_store(store);
+        self.validation_results_for(&policy).insert(
+            source_sri,
+            ObjectValidation {
+                reusable: Some(reusable),
+                timings: lpm_store::v2::ReusableObjectCheckTimings::default(),
+            },
+        );
+    }
+
+    #[allow(dead_code)]
     pub(super) async fn validate_objects(
         &self,
         source_sris: &[&str],
         store: Arc<lpm_store::v2::Store>,
     ) -> Result<ObjectValidationSnapshot, LpmError> {
-        if let (Some(candidates), Some(operation)) = (
-            self.union_object_candidates.get(),
-            self.union_object_validation.get(),
-        ) && source_sris
-            .iter()
-            .all(|source_sri| candidates.contains(*source_sri))
+        self.validate_objects_with_fresh(source_sris, store, None)
+            .await
+    }
+
+    pub(super) async fn validate_objects_with_fresh(
+        &self,
+        source_sris: &[&str],
+        store: Arc<lpm_store::v2::Store>,
+        fetch_coord: Option<&super::FetchCoordinator>,
+    ) -> Result<ObjectValidationSnapshot, LpmError> {
+        let policy = StorePolicyKey::from_store(&store);
+        let results = self.validation_results_for(&policy);
+        if let Some(coord) = fetch_coord {
+            for source_sri in source_sris {
+                let already_hit = results
+                    .get(*source_sri)
+                    .is_some_and(|v| v.reusable.is_some());
+                if !already_hit
+                    && let Some(reusable) = coord.get_fresh_v2_object(&store, source_sri)
+                {
+                    self.record_fresh_object(&store, (*source_sri).to_string(), reusable);
+                }
+            }
+        }
+        let union_op = self
+            .union_object_validation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&policy)
+            .map(Arc::clone);
+        if let (Some(candidates), Some(operation)) = (self.union_object_candidates.get(), union_op)
+            && source_sris
+                .iter()
+                .all(|source_sri| candidates.contains(*source_sri))
         {
             let snapshot = operation.result.wait().await.map_err(LpmError::from)?;
             if operation.telemetry_claimed.swap(true, Ordering::AcqRel) {
@@ -698,14 +903,22 @@ impl WorkspaceMaterializationCoordinator {
         requested: &HashSet<String>,
         store: Arc<lpm_store::v2::Store>,
     ) -> Result<ObjectValidationSnapshot, LpmError> {
+        let policy = StorePolicyKey::from_store(&store);
+        let results = self.validation_results_for(&policy);
         let mut performed_count = 0usize;
         let mut performed_hit_count = 0usize;
         let mut max_concurrency = 0usize;
         let mut timings = super::V2ReusableValidationTimings::default();
-        let validation_batch = self
-            .object_validation_batch
-            .get_or_init(|| store.reusable_object_validation_batch())
-            .clone();
+        let validation_batch = {
+            let mut batches = self
+                .object_validation_batch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            batches
+                .entry(policy.clone())
+                .or_insert_with(|| store.reusable_object_validation_batch())
+                .clone()
+        };
 
         loop {
             let notified = self.object_validations_ready.notified();
@@ -715,15 +928,15 @@ impl WorkspaceMaterializationCoordinator {
             let mut claimed = Vec::new();
             let mut waiting = false;
             for source_sri in requested {
-                if self.object_validation_results.contains_key(source_sri) {
+                if results.contains_key(source_sri) {
                     continue;
                 }
-                if in_flight.contains(source_sri) {
+                let flight_key = (policy.clone(), source_sri.clone());
+                if in_flight.contains(&flight_key) {
                     waiting = true;
                 } else {
-                    let source_sri = source_sri.clone();
-                    in_flight.insert(source_sri.clone());
-                    claimed.push(source_sri);
+                    in_flight.insert(flight_key);
+                    claimed.push(source_sri.clone());
                 }
             }
             drop(in_flight);
@@ -789,7 +1002,7 @@ impl WorkspaceMaterializationCoordinator {
                         Err(error) => {
                             let mut in_flight = self.object_validations_in_flight.lock().await;
                             for source_sri in &claimed {
-                                in_flight.remove(source_sri);
+                                in_flight.remove(&(policy.clone(), source_sri.clone()));
                             }
                             drop(in_flight);
                             self.object_validations_ready.notify_waiters();
@@ -866,7 +1079,7 @@ impl WorkspaceMaterializationCoordinator {
                             Err(error) => {
                                 let mut in_flight = self.object_validations_in_flight.lock().await;
                                 for source_sri in &claimed {
-                                    in_flight.remove(source_sri);
+                                    in_flight.remove(&(policy.clone(), source_sri.clone()));
                                 }
                                 drop(in_flight);
                                 self.object_validations_ready.notify_waiters();
@@ -882,9 +1095,14 @@ impl WorkspaceMaterializationCoordinator {
                     let hit = validation.reusable.is_some();
                     timings.record(validation.timings, hit);
                     performed_hit_count = performed_hit_count.saturating_add(usize::from(hit));
-                    self.object_validation_results
-                        .insert(source_sri.clone(), validation);
-                    in_flight.remove(&source_sri);
+                    if hit
+                        || results
+                            .get(&source_sri)
+                            .is_none_or(|existing| existing.reusable.is_none())
+                    {
+                        results.insert(source_sri.clone(), validation);
+                    }
+                    in_flight.remove(&(policy.clone(), source_sri));
                 }
                 drop(in_flight);
                 self.object_validations_ready.notify_waiters();
@@ -899,7 +1117,7 @@ impl WorkspaceMaterializationCoordinator {
         }
 
         Ok(ObjectValidationSnapshot {
-            results: Arc::clone(&self.object_validation_results),
+            results,
             performed_count,
             performed_hit_count,
             concurrency: max_concurrency,
@@ -913,9 +1131,10 @@ impl WorkspaceMaterializationCoordinator {
         source_sri: String,
         store: Arc<lpm_store::v2::Store>,
     ) -> Result<Coordinated<ObjectValidation>, LpmError> {
+        let policy = StorePolicyKey::from_store(&store);
         let snapshot = self.validate_objects(&[source_sri.as_str()], store).await?;
         let value = self
-            .object_validation_results
+            .validation_results_for(&policy)
             .get(&source_sri)
             .map(|validation| validation.clone())
             .ok_or_else(|| {
@@ -927,6 +1146,10 @@ impl WorkspaceMaterializationCoordinator {
             value,
             performed: snapshot.performed_count != 0,
         })
+    }
+
+    pub(super) fn fetch_coordinator(&self) -> Arc<super::FetchCoordinator> {
+        Arc::clone(&self.fetch_coordinator)
     }
 
     pub(super) fn object_validation_concurrency(&self, candidate_count: usize) -> usize {
@@ -951,7 +1174,10 @@ impl WorkspaceMaterializationCoordinator {
     ) -> Result<WorkspaceLinkHandle, LpmError> {
         let target_instance_id = target.instance_id;
         let graph_key = plan.graph_key_for(&target)?;
-        let key = LinkMaterializationKey { graph_key };
+        let key = LinkMaterializationKey {
+            store_policy: StorePolicyKey::from_store(&store),
+            graph_key,
+        };
         let (operation, performed) = {
             let mut materializations = self
                 .link_materializations
@@ -1033,6 +1259,7 @@ impl WorkspaceMaterializationCoordinator {
     ) -> Result<Vec<WorkspaceLinkHandle>, LpmError> {
         let mut handles = Vec::with_capacity(targets.len());
         let mut work_items = Vec::new();
+        let store_policy = StorePolicyKey::from_store(&store);
         {
             let mut materializations = self
                 .link_materializations
@@ -1041,7 +1268,10 @@ impl WorkspaceMaterializationCoordinator {
             for target in targets {
                 let target_instance_id = target.instance_id;
                 let graph_key = plan.graph_key_for(&target)?;
-                let key = LinkMaterializationKey { graph_key };
+                let key = LinkMaterializationKey {
+                    store_policy: store_policy.clone(),
+                    graph_key,
+                };
                 let (operation, performed) = match materializations.entry(key) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         (Arc::clone(entry.get()), false)

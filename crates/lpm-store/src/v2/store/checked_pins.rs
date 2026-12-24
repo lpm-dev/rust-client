@@ -97,7 +97,17 @@ impl Store {
         {
             return None;
         }
-        if !self.paths.object_dir(stored).ok()?.is_dir() {
+        if !self.paths.has_object_or_adopted(stored) {
+            if let Ok(object_dir) = self.paths.object_dir(stored)
+                && let Some(record) = super::super::object_record::read_object_record(&object_dir)
+                && record.source_sri == stored
+                && let Some(adopted_digest) = record.adopted_link_graph_key_digest.as_deref()
+            {
+                let _lock = self.acquire_build_entry_read_lock_or_readonly(adopted_digest);
+                if self.paths.has_object_or_adopted(stored) {
+                    return Some(stored.to_owned());
+                }
+            }
             let _ = std::fs::remove_file(&path);
             return None;
         }
@@ -137,9 +147,9 @@ impl Store {
                     .ok()
                     .and_then(|record| {
                         let (stored, _) = record.split_once('\n')?;
-                        self.paths.object_dir(stored).ok()
+                        Some(self.paths.has_object_or_adopted(stored))
                     })
-                    .is_some_and(|object_dir| object_dir.is_dir());
+                    .unwrap_or(false);
             if !names_an_object && std::fs::remove_file(&path).is_ok() {
                 removed += 1;
             }

@@ -110,6 +110,8 @@ pub(in crate::install) struct OnlineResolutionPhaseResult {
     pub(in crate::install) linker_mode: lpm_linker::LinkerMode,
     /// Must finish before the install changes the project.
     pub(in crate::install) deferred_engine_check: Option<DeferredEngineCheck>,
+    /// Scoped RAII handle when this install started a link-preclone session.
+    pub(in crate::install) link_preclone_guard: Option<lpm_store::v2::LinkPrecloneSessionGuard>,
 }
 
 /// A resolution and the workspace union release it keeps alive. Fields drop
@@ -296,6 +298,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
     let fetch_coord: Arc<FetchCoordinator> = fetch_coord;
     let mut speculation_join: Option<SpeculationJoin> = None;
     let mut fetch_overlap_join: Option<FetchOverlapJoin> = None;
+    let mut link_preclone_guard: Option<lpm_store::v2::LinkPrecloneSessionGuard> = None;
     let mut npm_firewall_preflight_join: Option<NpmFirewallPreflightJoin> = None;
     let mut socket_firewall_gate: Option<super::super::socket_firewall::SocketGate> = None;
     // Nothing downloads ahead of the Socket.dev firewall: speculation and the
@@ -1122,9 +1125,15 @@ pub(in crate::install) async fn run_online_resolution_phase(
                             // copy out of the link phase.
                             if fetch_overlap_join.is_some()
                                 && let Some(store) = store_v2_handle.as_ref()
-                                && let Err(error) = store.start_link_preclones()
                             {
-                                tracing::debug!("link entry preclones unavailable: {error}");
+                                match store.start_link_preclones_session() {
+                                    Ok(guard) => link_preclone_guard = guard,
+                                    Err(error) => {
+                                        tracing::debug!(
+                                            "link entry preclones unavailable: {error}"
+                                        );
+                                    }
+                                }
                             }
                             // The selected versions' channel stays open until the
                             // outcome is known, and a failed resolution stops the
@@ -1834,6 +1843,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         auto_isolated_peer_conflicts,
         linker_mode,
         deferred_engine_check,
+        link_preclone_guard,
     })
 }
 
@@ -1894,10 +1904,7 @@ fn top_registry_packages_present_in_store_v2(
     let is_present = |package: &InstallPackage| {
         package.integrity.as_deref().is_some_and(|integrity| {
             let checked = store_v2.checked_pin(&package.name, &package.version, integrity);
-            store_v2
-                .paths()
-                .object_dir(checked.as_deref().unwrap_or(integrity))
-                .is_ok_and(|dir| dir.exists())
+            store_v2.has_object_or_adopted(checked.as_deref().unwrap_or(integrity))
         })
     };
     if !top[..top_len].iter().flatten().all(|pkg| is_present(pkg)) {

@@ -960,16 +960,23 @@ async fn run_selected_workspace_install(
                     ),
                 )
             });
-        let concurrency = resolve_workspace_install_concurrency(
-            options.workspace_concurrency,
-            targets.len(),
-            automatic_parallel_replay || automatic_parallel_fresh,
-            if automatic_parallel_fresh {
-                automatic_fresh_concurrency
-            } else {
-                WORKSPACE_INSTALL_AUTOMATIC_MAX_CONCURRENCY
-            },
-        );
+        let concurrency = if options.workspace_concurrency.is_none()
+            && explicit_workspace_install_concurrency(None).is_none()
+            && automatic_parallel_replay
+        {
+            automatic_workspace_replay_concurrency(targets.len())
+        } else {
+            resolve_workspace_install_concurrency(
+                options.workspace_concurrency,
+                targets.len(),
+                automatic_parallel_replay || automatic_parallel_fresh,
+                if automatic_parallel_fresh {
+                    automatic_fresh_concurrency
+                } else {
+                    WORKSPACE_INSTALL_AUTOMATIC_MAX_CONCURRENCY
+                },
+            )
+        };
         let resolution_concurrency = automatic_workspace_resolution_concurrency(
             targets.len(),
             std::thread::available_parallelism()
@@ -1116,8 +1123,13 @@ async fn run_selected_workspace_install(
                     .iter()
                     .map(|target| {
                         workspace_lockfile_coordinator
-                            .importer_package_count(&target.importer)
-                            .unwrap_or(target.dependency_count)
+                            .importer_replay_weight(&target.importer)
+                            .unwrap_or_else(|| {
+                                workspace_lockfile_coordinator
+                                    .importer_package_count(&target.importer)
+                                    .unwrap_or(target.dependency_count)
+                                    .saturating_mul(64)
+                            })
                     })
                     .collect::<Vec<_>>()
             });
@@ -2126,13 +2138,11 @@ fn maybe_spawn_workspace_replay_prefetch(
         lpm_root,
         security_analysis_policy,
     );
-    let store_v2 = Arc::new(
-        lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
-            lpm_root,
-            setup.store_version,
-            setup.object_integrity_policy,
-            security_analysis_policy,
-        ),
+    let store_v2 = materialization_coordinator.shared_v2_store(
+        lpm_root,
+        setup.store_version,
+        setup.object_integrity_policy,
+        security_analysis_policy,
     );
     let gate_stats = Arc::new(super::GateStats::default());
     let Ok(effective_before) =
@@ -2165,10 +2175,7 @@ fn maybe_spawn_workspace_replay_prefetch(
     let all_probed_present = prefetch_packages[..probe_count].iter().all(|package| {
         package.integrity.as_deref().is_some_and(|integrity| {
             let checked = store_v2.checked_pin(&package.name, &package.version, integrity);
-            store_v2
-                .paths()
-                .object_dir(checked.as_deref().unwrap_or(integrity))
-                .is_ok_and(|dir| dir.exists())
+            store_v2.has_object_or_adopted(checked.as_deref().unwrap_or(integrity))
         })
     });
     if all_probed_present {
@@ -2182,7 +2189,7 @@ fn maybe_spawn_workspace_replay_prefetch(
         store,
         Some(store_v2),
         materialization_coordinator.fetch_semaphore(),
-        super::FetchCoordinator::process_global(),
+        materialization_coordinator.fetch_coordinator(),
         workspace_root.to_path_buf(),
         gate_stats,
         materialization_coordinator.fetch_extract_limiter(true),
@@ -2221,6 +2228,22 @@ pub fn explicit_workspace_install_concurrency(cli_override: Option<NonZeroUsize>
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|value| *value > 0)
     })
+}
+
+/// Automatic lockfile-replay lane count, tiered by host memory limit.
+/// CPU and disk I/O are already bounded by `v2_link_task_semaphore`,
+/// `fetch_semaphore`, and `fetch_extract_limiter`; keeping replay lanes
+/// open prevents heavy workspace members (e.g. `@acme/expo`, `@acme/auth`)
+/// from stalling for >1s behind 4 lanes on 4-vCPU CI runners.
+fn automatic_workspace_replay_concurrency(target_count: usize) -> usize {
+    const ONE_GIB: u64 = 1024 * 1024 * 1024;
+    const FOUR_GIB: u64 = 4 * ONE_GIB;
+    let max_lanes = match lpm_common::resources::effective_memory_limit_bytes() {
+        Some(bytes) if bytes < ONE_GIB => 4,
+        Some(bytes) if bytes < FOUR_GIB => 8,
+        _ => 16,
+    };
+    max_lanes.min(target_count.max(1))
 }
 
 fn automatic_workspace_install_concurrency(

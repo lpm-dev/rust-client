@@ -533,11 +533,19 @@ pub const MAX_HYBRID_BUFFERED_COMPRESSED_SIZE: u64 = 8 * 1024 * 1024;
 /// Maximum decompressed output held by the buffered libdeflate path.
 const MAX_BUFFERED_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
 
-/// Largest decoded size [`file_fits_buffered_extraction`] admits. Several
-/// archives extract at once, and each buffered one holds its whole decoded
-/// tar until its last entry is written, so larger downloads go to the
-/// pipelined decoder, which keeps at most 1 MiB of decode buffers.
+/// Largest decoded size [`file_fits_buffered_extraction`] admits on constrained
+/// hosts. Hosts with at least 4 GiB of effective memory admit up to 32 MiB so
+/// mid-sized archives stay on `libdeflate` rather than falling back to streaming.
 const MAX_ROUTED_BUFFERED_DECODE_SIZE: usize = 8 * 1024 * 1024;
+const LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 32 * 1024 * 1024;
+
+fn effective_routed_buffered_decode_size() -> usize {
+    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+    match lpm_common::resources::effective_memory_limit_bytes() {
+        Some(bytes) if bytes < FOUR_GIB => MAX_ROUTED_BUFFERED_DECODE_SIZE,
+        _ => LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE,
+    }
+}
 
 /// Whether a file-backed archive is small enough, both compressed and as
 /// its gzip trailer declares it decoded, for the hybrid buffered path.
@@ -551,8 +559,8 @@ pub fn file_fits_buffered_extraction(file: &std::fs::File) -> bool {
     if !metadata.is_file() || metadata.len() > MAX_HYBRID_BUFFERED_COMPRESSED_SIZE {
         return false;
     }
-    gzip_declared_size(file, metadata.len())
-        .is_none_or(|declared| declared as usize <= MAX_ROUTED_BUFFERED_DECODE_SIZE)
+    let decode_cap = effective_routed_buffered_decode_size();
+    gzip_declared_size(file, metadata.len()).is_none_or(|declared| declared as usize <= decode_cap)
 }
 
 /// The decoded size (mod 2^32) a gzip file's trailer declares, read without
@@ -1033,6 +1041,9 @@ pub struct ExtractedTree {
     /// stood once extraction ended; `None` where that isn't recorded (off
     /// Unix, or a time a stamp can't hold).
     pub directories: Option<Vec<ExtractedDirStamp>>,
+    /// Whether `files[*].blake3_digest` holds real per-file BLAKE3 digests
+    /// (`true`) or zeroed placeholders from metadata-only extraction (`false`).
+    pub digests_computed: bool,
 }
 
 /// What one tar walk extracted.
@@ -1047,6 +1058,7 @@ impl From<Extraction<ExtractedFileDigest>> for ExtractedTree {
         Self {
             files: extraction.records,
             directories: extraction.directories,
+            digests_computed: true,
         }
     }
 }
@@ -1078,6 +1090,48 @@ impl ExtractionRecord for PathBuf {
 
     fn relative_path(&self) -> &Path {
         self
+    }
+}
+
+/// Internal extraction record for metadata-only extraction where per-file
+/// BLAKE3 hashing is skipped (e.g. `ObjectIntegrityPolicy::Source` where
+/// source tarball SHA-512 authenticates bytes and tree hashes are computed
+/// lazily on demand).
+struct ExtractedFileMetadata(ExtractedFileDigest);
+
+impl ExtractionRecord for ExtractedFileMetadata {
+    const RETAIN_DUPLICATE_PATHS: bool = false;
+
+    fn from_extracted_file(
+        relative_path: PathBuf,
+        size: u64,
+        blake3_digest: Option<[u8; 32]>,
+        source_stamp: Option<ExtractedFileStamp>,
+    ) -> Result<Self, LpmError> {
+        Ok(Self(ExtractedFileDigest {
+            relative_path,
+            size,
+            blake3_digest: blake3_digest.unwrap_or([0u8; 32]),
+            source_stamp,
+        }))
+    }
+
+    fn relative_path(&self) -> &Path {
+        &self.0.relative_path
+    }
+}
+
+impl ExtractedTree {
+    fn from_metadata(extraction: Extraction<ExtractedFileMetadata>) -> Self {
+        Self {
+            files: extraction
+                .records
+                .into_iter()
+                .map(|entry| entry.0)
+                .collect(),
+            directories: extraction.directories,
+            digests_computed: false,
+        }
     }
 }
 
@@ -1423,16 +1477,37 @@ pub fn extract_tarball_private_staging_digests(
     data: &[u8],
     target_dir: &Path,
 ) -> Result<ExtractedTree, LpmError> {
-    extract_tarball_from_slice_with_inspector_with_limits(
-        data,
-        target_dir,
-        DEFAULT_EXTRACTION_LIMITS,
-        true,
-        |_, _| false,
-        |_| {},
-        InspectionMode::PrivateStagingWithoutCallback,
-    )
-    .map(ExtractedTree::from)
+    extract_tarball_private_staging_with_digest_mode(data, target_dir, true)
+}
+
+pub fn extract_tarball_private_staging_with_digest_mode(
+    data: &[u8],
+    target_dir: &Path,
+    compute_blake3: bool,
+) -> Result<ExtractedTree, LpmError> {
+    if compute_blake3 {
+        extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
+            data,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            true,
+            |_, _| false,
+            |_| {},
+            InspectionMode::PrivateStagingWithoutCallback,
+        )
+        .map(ExtractedTree::from)
+    } else {
+        extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
+            data,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            false,
+            |_, _| false,
+            |_| {},
+            InspectionMode::PrivateStagingWithoutCallback,
+        )
+        .map(ExtractedTree::from_metadata)
+    }
 }
 
 /// Extract an in-memory tarball into a fresh, empty, owner-only staging
@@ -1454,16 +1529,49 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
-    extract_tarball_from_slice_with_inspector_with_limits(
+    extract_tarball_private_staging_with_in_memory_inspector_and_digest_mode(
         data,
         target_dir,
-        DEFAULT_EXTRACTION_LIMITS,
         true,
         buffer_predicate,
         inspector,
-        InspectionMode::PrivateStagingInMemory,
     )
-    .map(ExtractedTree::from)
+}
+
+pub fn extract_tarball_private_staging_with_in_memory_inspector_and_digest_mode<P, I>(
+    data: &[u8],
+    target_dir: &Path,
+    compute_blake3: bool,
+    buffer_predicate: P,
+    inspector: I,
+) -> Result<ExtractedTree, LpmError>
+where
+    P: Fn(&Path, u64) -> bool,
+    I: for<'a> FnMut(EntryInfo<'a>),
+{
+    if compute_blake3 {
+        extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
+            data,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            true,
+            buffer_predicate,
+            inspector,
+            InspectionMode::PrivateStagingInMemory,
+        )
+        .map(ExtractedTree::from)
+    } else {
+        extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
+            data,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            false,
+            buffer_predicate,
+            inspector,
+            InspectionMode::PrivateStagingInMemory,
+        )
+        .map(ExtractedTree::from_metadata)
+    }
 }
 
 /// Streaming gzip extraction into a caller-owned private staging directory.
@@ -1471,20 +1579,41 @@ pub fn extract_tarball_from_reader_streaming_private_staging_digests(
     reader: impl std::io::Read,
     target_dir: &Path,
 ) -> Result<ExtractedTree, LpmError> {
+    extract_tarball_from_reader_streaming_private_staging_with_digest_mode(reader, target_dir, true)
+}
+
+pub fn extract_tarball_from_reader_streaming_private_staging_with_digest_mode(
+    reader: impl std::io::Read,
+    target_dir: &Path,
+    compute_blake3: bool,
+) -> Result<ExtractedTree, LpmError> {
     let limits = ExtractionLimits {
         max_buffered_compressed_size: 0,
         ..DEFAULT_EXTRACTION_LIMITS
     };
-    extract_tarball_from_reader_with_inspector_with_limits(
-        reader,
-        target_dir,
-        limits,
-        true,
-        |_, _| false,
-        |_| {},
-        InspectionMode::PrivateStagingWithoutCallback,
-    )
-    .map(ExtractedTree::from)
+    if compute_blake3 {
+        extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileDigest>(
+            reader,
+            target_dir,
+            limits,
+            true,
+            |_, _| false,
+            |_| {},
+            InspectionMode::PrivateStagingWithoutCallback,
+        )
+        .map(ExtractedTree::from)
+    } else {
+        extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileMetadata>(
+            reader,
+            target_dir,
+            limits,
+            false,
+            |_, _| false,
+            |_| {},
+            InspectionMode::PrivateStagingWithoutCallback,
+        )
+        .map(ExtractedTree::from_metadata)
+    }
 }
 
 /// Streaming gzip extraction into a fresh, empty, owner-only staging directory
@@ -1499,20 +1628,56 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
+    extract_tarball_from_reader_streaming_private_staging_with_in_memory_inspector_and_digest_mode(
+        reader,
+        target_dir,
+        true,
+        buffer_predicate,
+        inspector,
+    )
+}
+
+pub fn extract_tarball_from_reader_streaming_private_staging_with_in_memory_inspector_and_digest_mode<
+    P,
+    I,
+>(
+    reader: impl std::io::Read,
+    target_dir: &Path,
+    compute_blake3: bool,
+    buffer_predicate: P,
+    inspector: I,
+) -> Result<ExtractedTree, LpmError>
+where
+    P: Fn(&Path, u64) -> bool,
+    I: for<'a> FnMut(EntryInfo<'a>),
+{
     let limits = ExtractionLimits {
         max_buffered_compressed_size: 0,
         ..DEFAULT_EXTRACTION_LIMITS
     };
-    extract_tarball_from_reader_with_inspector_with_limits(
-        reader,
-        target_dir,
-        limits,
-        true,
-        buffer_predicate,
-        inspector,
-        InspectionMode::PrivateStagingInMemory,
-    )
-    .map(ExtractedTree::from)
+    if compute_blake3 {
+        extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileDigest>(
+            reader,
+            target_dir,
+            limits,
+            true,
+            buffer_predicate,
+            inspector,
+            InspectionMode::PrivateStagingInMemory,
+        )
+        .map(ExtractedTree::from)
+    } else {
+        extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileMetadata>(
+            reader,
+            target_dir,
+            limits,
+            false,
+            buffer_predicate,
+            inspector,
+            InspectionMode::PrivateStagingInMemory,
+        )
+        .map(ExtractedTree::from_metadata)
+    }
 }
 
 /// Hybrid file-backed extraction into a caller-owned private staging directory.
@@ -1520,20 +1685,41 @@ pub fn extract_tarball_from_reader_hybrid_private_staging_digests(
     reader: impl std::io::Read,
     target_dir: &Path,
 ) -> Result<ExtractedTree, LpmError> {
+    extract_tarball_from_reader_hybrid_private_staging_with_digest_mode(reader, target_dir, true)
+}
+
+pub fn extract_tarball_from_reader_hybrid_private_staging_with_digest_mode(
+    reader: impl std::io::Read,
+    target_dir: &Path,
+    compute_blake3: bool,
+) -> Result<ExtractedTree, LpmError> {
     let limits = ExtractionLimits {
         max_buffered_compressed_size: MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
         ..DEFAULT_EXTRACTION_LIMITS
     };
-    extract_tarball_from_reader_with_inspector_with_limits(
-        reader,
-        target_dir,
-        limits,
-        true,
-        |_, _| false,
-        |_| {},
-        InspectionMode::PrivateStagingWithoutCallback,
-    )
-    .map(ExtractedTree::from)
+    if compute_blake3 {
+        extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileDigest>(
+            reader,
+            target_dir,
+            limits,
+            true,
+            |_, _| false,
+            |_| {},
+            InspectionMode::PrivateStagingWithoutCallback,
+        )
+        .map(ExtractedTree::from)
+    } else {
+        extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileMetadata>(
+            reader,
+            target_dir,
+            limits,
+            false,
+            |_, _| false,
+            |_| {},
+            InspectionMode::PrivateStagingWithoutCallback,
+        )
+        .map(ExtractedTree::from_metadata)
+    }
 }
 
 /// Hybrid file-backed extraction into a caller-owned private staging directory
@@ -1548,20 +1734,56 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
+    extract_tarball_from_reader_hybrid_private_staging_with_in_memory_inspector_and_digest_mode(
+        reader,
+        target_dir,
+        true,
+        buffer_predicate,
+        inspector,
+    )
+}
+
+pub fn extract_tarball_from_reader_hybrid_private_staging_with_in_memory_inspector_and_digest_mode<
+    P,
+    I,
+>(
+    reader: impl std::io::Read,
+    target_dir: &Path,
+    compute_blake3: bool,
+    buffer_predicate: P,
+    inspector: I,
+) -> Result<ExtractedTree, LpmError>
+where
+    P: Fn(&Path, u64) -> bool,
+    I: for<'a> FnMut(EntryInfo<'a>),
+{
     let limits = ExtractionLimits {
         max_buffered_compressed_size: MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
         ..DEFAULT_EXTRACTION_LIMITS
     };
-    extract_tarball_from_reader_with_inspector_with_limits(
-        reader,
-        target_dir,
-        limits,
-        true,
-        buffer_predicate,
-        inspector,
-        InspectionMode::PrivateStagingInMemory,
-    )
-    .map(ExtractedTree::from)
+    if compute_blake3 {
+        extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileDigest>(
+            reader,
+            target_dir,
+            limits,
+            true,
+            buffer_predicate,
+            inspector,
+            InspectionMode::PrivateStagingInMemory,
+        )
+        .map(ExtractedTree::from)
+    } else {
+        extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileMetadata>(
+            reader,
+            target_dir,
+            limits,
+            false,
+            buffer_predicate,
+            inspector,
+            InspectionMode::PrivateStagingInMemory,
+        )
+        .map(ExtractedTree::from_metadata)
+    }
 }
 
 /// Pipelined extraction into a caller-owned private staging directory.
@@ -1570,8 +1792,39 @@ pub fn extract_tarball_from_reader_pipelined_private_staging_digests(
     target_dir: &Path,
     cancel_input: impl FnOnce(),
 ) -> Result<ExtractedTree, LpmError> {
-    pipeline::extract_private_staging(reader, target_dir, DEFAULT_EXTRACTION_LIMITS, cancel_input)
+    extract_tarball_from_reader_pipelined_private_staging_with_digest_mode(
+        reader,
+        target_dir,
+        true,
+        cancel_input,
+    )
+}
+
+pub fn extract_tarball_from_reader_pipelined_private_staging_with_digest_mode(
+    reader: impl Read + Send,
+    target_dir: &Path,
+    compute_blake3: bool,
+    cancel_input: impl FnOnce(),
+) -> Result<ExtractedTree, LpmError> {
+    if compute_blake3 {
+        pipeline::extract_private_staging::<ExtractedFileDigest>(
+            reader,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            true,
+            cancel_input,
+        )
         .map(ExtractedTree::from)
+    } else {
+        pipeline::extract_private_staging::<ExtractedFileMetadata>(
+            reader,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            false,
+            cancel_input,
+        )
+        .map(ExtractedTree::from_metadata)
+    }
 }
 
 /// Pipelined extraction into a caller-owned private staging directory with an
@@ -1587,15 +1840,54 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
-    pipeline::extract_private_staging_with_in_memory_inspector(
+    extract_tarball_from_reader_pipelined_private_staging_with_in_memory_inspector_and_digest_mode(
         reader,
         target_dir,
-        DEFAULT_EXTRACTION_LIMITS,
+        true,
         buffer_predicate,
         inspector,
         cancel_input,
     )
-    .map(ExtractedTree::from)
+}
+
+pub fn extract_tarball_from_reader_pipelined_private_staging_with_in_memory_inspector_and_digest_mode<
+    P,
+    I,
+>(
+    reader: impl Read + Send,
+    target_dir: &Path,
+    compute_blake3: bool,
+    buffer_predicate: P,
+    inspector: I,
+    cancel_input: impl FnOnce(),
+) -> Result<ExtractedTree, LpmError>
+where
+    P: Fn(&Path, u64) -> bool,
+    I: for<'a> FnMut(EntryInfo<'a>),
+{
+    if compute_blake3 {
+        pipeline::extract_private_staging_with_in_memory_inspector::<_, _, ExtractedFileDigest>(
+            reader,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            true,
+            buffer_predicate,
+            inspector,
+            cancel_input,
+        )
+        .map(ExtractedTree::from)
+    } else {
+        pipeline::extract_private_staging_with_in_memory_inspector::<_, _, ExtractedFileMetadata>(
+            reader,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            false,
+            buffer_predicate,
+            inspector,
+            cancel_input,
+        )
+        .map(ExtractedTree::from_metadata)
+    }
 }
 
 /// Extract an in-memory tarball while inspecting regular file entries.

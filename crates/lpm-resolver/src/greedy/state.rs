@@ -452,6 +452,9 @@ pub(super) struct ResolveState {
     /// passes don't recompute the same manifest decision.
     pub(super) peer_resolution_cache:
         dashmap::DashMap<PeerResolutionCacheKey, CachedPeerResolution>,
+    /// Per-run memoization for parsed npm semver ranges (e.g. `^18.0.0`, `*`,
+    /// `^1.0.0`) that recur hundreds of times across a dependency graph.
+    range_parse_cache: AHashMap<String, NpmRange>,
     pub(super) include_optional_dependencies: bool,
     pub(super) policy: ResolverPolicy,
     /// The version ranges the workspace's packages declare, preferred for a
@@ -468,6 +471,20 @@ pub(super) struct ResolveState {
     pub(super) peer_work_stats: PeerWorkStats,
     selected_package_tx: Option<tokio::sync::mpsc::Sender<SelectedPackageEvent>>,
     pub(super) pending_selected_packages: VecDeque<SelectedPackageEvent>,
+}
+
+fn parse_registry_spec_in(
+    cache: &mut AHashMap<String, NpmRange>,
+    raw: &str,
+) -> Result<NpmRange, String> {
+    if let Some(cached) = cache.get(raw) {
+        return Ok(cached.clone());
+    }
+    let parsed = NpmRange::parse_registry_spec(raw)?;
+    if cache.len() < 4096 {
+        cache.insert(raw.to_owned(), parsed.clone());
+    }
+    Ok(parsed)
 }
 
 /// In-flight resolved node — accumulated during the loop, finalized
@@ -569,6 +586,7 @@ impl ResolveState {
             peer_conflicts: Vec::new(),
             deferred_optional_failures: Vec::new(),
             peer_resolution_cache: dashmap::DashMap::with_capacity(64),
+            range_parse_cache: AHashMap::with_capacity(128),
             include_optional_dependencies,
             policy,
             workspace_specs,
@@ -581,6 +599,10 @@ impl ResolveState {
             selected_package_tx: None,
             pending_selected_packages: VecDeque::new(),
         }
+    }
+
+    pub(super) fn parse_registry_spec_cached(&mut self, raw: &str) -> Result<NpmRange, String> {
+        parse_registry_spec_in(&mut self.range_parse_cache, raw)
     }
 
     pub(super) fn set_selected_package_tx(
@@ -785,9 +807,12 @@ impl ResolveState {
                     crate::spec_without_url_secrets(&effective_range)
                 )));
             }
-            let range = NpmRange::parse_registry_spec(&effective_range).map_err(|e| {
-                ResolveError::Internal(format!("failed to parse range for root dep {name}: {e}"))
-            })?;
+            let range = parse_registry_spec_in(&mut self.range_parse_cache, &effective_range)
+                .map_err(|e| {
+                    ResolveError::Internal(format!(
+                        "failed to parse range for root dep {name}: {e}"
+                    ))
+                })?;
             if self.overrides.has_removals() {
                 let canonical_name = canonical.as_canonical_cow();
                 if let Some(parents) = self.promoted_source_parents.get(name) {

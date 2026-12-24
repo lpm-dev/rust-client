@@ -65,6 +65,7 @@ pub use fs_util::linux_copy::{
     copy_file_warm_plain_io as linux_copy_file_warm_io,
 };
 pub use graph_key::{DepEdge, GraphKey, GraphKeyInputs, LinkerModeTag, PeerEntry};
+pub use integrity::source_object_integrity;
 pub use link_meta::{
     LINK_META_FILENAME, LINK_META_SCHEMA_VERSION, LinkMeta, LinkMetaDep, LinkMetaPlatform,
 };
@@ -73,8 +74,8 @@ pub use platform::PlatformTuple;
 pub use store::{
     COMPAT_ISLAND_COMPLETE_FILENAME, CompatIslandKeyEntry, DepLink, ENV_TRUST_RESTORED_STORE,
     ENV_V2_OBJECT_INTEGRITY, ExtractedObject, FreshObjectIntegrity, LinkEntry, LinkEntryFiles,
-    LinkEntryRequest, LinkEntryTimings, LinkedDirectoryEntryRequest, LocalSourcePopulation,
-    ObjectIntegrityPolicy, ReusableObject, ReusableObjectCheckTimings,
+    LinkEntryRequest, LinkEntryTimings, LinkPrecloneSessionGuard, LinkedDirectoryEntryRequest,
+    LocalSourcePopulation, ObjectIntegrityPolicy, ReusableObject, ReusableObjectCheckTimings,
     ReusableObjectValidationBatch, Store, StoreV2Paths, VerifiedObjectIntegrity,
     clone_guards_distrusted, compat_island_key, distrust_clone_guards,
     trust_restored_store_enabled, trust_restored_store_from_env,

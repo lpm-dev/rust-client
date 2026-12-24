@@ -217,6 +217,7 @@ impl RootProjectLifecycle {
         if self.after_install.is_empty() {
             return Ok(());
         }
+        lpm_store::v2::distrust_clone_guards();
         let runtime_hint = crate::commands::run::prepare_root_lifecycle_runtime_sync(
             project_dir,
             json_output,

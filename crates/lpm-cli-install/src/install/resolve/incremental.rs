@@ -141,6 +141,11 @@ fn load_disk_kept_summary_index(
     out
 }
 
+fn disk_kept_summary_index_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 fn persist_disk_kept_summary_index(
     cache_dir: &Path,
     new_entries: &[(String, Arc<CachedKeptManifestSummary>)],
@@ -150,6 +155,9 @@ fn persist_disk_kept_summary_index(
     if new_entries.is_empty() {
         return;
     }
+    let _guard = disk_kept_summary_index_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = cache_dir.join(INCREMENTAL_SUMMARY_INDEX_FILE);
     let mut entries: HashMap<String, CachedKeptManifestSummary> =
         match lpm_common::open_regular_file_nonblocking(&path) {
@@ -271,7 +279,15 @@ pub(super) fn record_resolved_manifest_summaries(
     }
 
     if let Some(cache_dir) = client.cache_dir() {
-        persist_disk_kept_summary_index(cache_dir, &updates);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let cache_dir = cache_dir.to_path_buf();
+                drop(runtime.spawn_blocking(move || {
+                    persist_disk_kept_summary_index(&cache_dir, &updates);
+                }));
+            }
+            Err(_) => persist_disk_kept_summary_index(cache_dir, &updates),
+        }
     }
 }
 
@@ -1509,7 +1525,7 @@ async fn kept_package_summaries_for_incremental(
             let mut object_jobs: Vec<(usize, String, PathBuf)> =
                 Vec::with_capacity(store_uncached.len());
             for (idx, integrity) in store_uncached {
-                let Ok(dir) = store_v2.paths().object_dir(&integrity) else {
+                let Ok(dir) = store_v2.resolved_object_dir(&integrity) else {
                     return None;
                 };
                 object_jobs.push((idx, format!("tar:{integrity}"), dir.join("package.json")));

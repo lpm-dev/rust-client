@@ -1065,27 +1065,31 @@ fn ensure_peer_context(targets: &mut [V2Target], store: &Store) -> Result<(), Lp
         {
             continue;
         }
-        let object_dir = store.paths().object_dir(&v2t.source_sri)?;
-        pkg_json_path.clear();
-        pkg_json_path.push(&object_dir);
-        pkg_json_path.push("package.json");
-
-        // Read once; treat I/O failure as "no peer deps" (equivalent to the
-        // old `exists()` check but saves one stat(2) syscall per package).
-        let content = match lpm_common::read_file_capped(
-            &pkg_json_path,
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(
-                    "virtual-store linker: skipping peer derivation for {}@{}: {e}",
-                    v2t.target.name,
-                    v2t.target.version
-                );
-                continue;
-            }
-        };
+        // Read once under the in-process object-move read lock so a concurrent
+        // ext4 direct-rename adoption cannot move `objects/<sri>` out from under
+        // us; treat I/O failure as "no peer deps".
+        let content =
+            match store
+                .paths()
+                .with_resolved_object_dir(&v2t.source_sri, |object_dir| {
+                    pkg_json_path.clear();
+                    pkg_json_path.push(object_dir);
+                    pkg_json_path.push("package.json");
+                    lpm_common::read_file_capped(
+                        &pkg_json_path,
+                        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                    )
+                })? {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::debug!(
+                        "virtual-store linker: skipping peer derivation for {}@{}: {e}",
+                        v2t.target.name,
+                        v2t.target.version
+                    );
+                    continue;
+                }
+            };
 
         // Fast byte pre-scan to avoid serde_json parse (hundreds of
         // allocs) for packages that declare no peer deps — the
@@ -1097,18 +1101,17 @@ fn ensure_peer_context(targets: &mut [V2Target], store: &Store) -> Result<(), Lp
             continue;
         }
 
-        let (peer_deps, peer_deps_meta) = match lpm_workspace::parse_unshadowed_peer_dependencies(
-            &content,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::debug!(
-                    "virtual-store linker: failed to parse {}/package.json for peer derivation: {e}",
-                    object_dir.display()
-                );
-                continue;
-            }
-        };
+        let (peer_deps, peer_deps_meta) =
+            match lpm_workspace::parse_unshadowed_peer_dependencies(&content) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::debug!(
+                        "virtual-store linker: failed to parse {} for peer derivation: {e}",
+                        pkg_json_path.display()
+                    );
+                    continue;
+                }
+            };
         if peer_deps.is_empty() {
             continue;
         }

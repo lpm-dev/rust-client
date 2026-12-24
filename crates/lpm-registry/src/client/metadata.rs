@@ -2842,6 +2842,8 @@ impl RegistryClient {
                 };
                 let abbreviated_packument_path =
                     self.cache_path(&self.npm_direct_metadata_cache_key(name, access));
+                let preferred_packument_path =
+                    self.cache_path(&self.npm_preferred_metadata_cache_key(name, access));
                 let target_name = name.to_owned();
                 let target_version = version.to_owned();
                 let cached_hit = tokio::task::spawn_blocking(move || {
@@ -2922,6 +2924,44 @@ impl RegistryClient {
                             }
                         }
                     }
+                    if let Some(preferred_path) = preferred_packument_path
+                        && let Some(mut entry) =
+                            super::cache::open_metadata_cache_entry(&preferred_path)
+                        && (entry.remaining_freshness().is_some() || stale_version_hit.is_none())
+                    {
+                        let remaining = entry.remaining_freshness();
+                        let is_fresh = remaining.is_some();
+                        let seed = version_selection::PreferredSingleVersionPackumentSeed {
+                            expected_name: target_name.clone(),
+                            target_version: target_version.clone(),
+                        };
+                        if let Some(doc) = super::cache::decode_metadata_cache_payload_with_seed(
+                            &mut entry.reader,
+                            seed,
+                        ) && doc
+                            .versions
+                            .get(&target_version)
+                            .is_some_and(|manifest| !manifest.libc_restriction_may_be_missing())
+                        {
+                            if is_fresh {
+                                return Some((
+                                    doc,
+                                    false,
+                                    remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
+                                ));
+                            }
+                            if stale_version_hit.is_none()
+                                && doc
+                                    .versions
+                                    .get(&target_version)
+                                    .and_then(|v| v.dist.as_ref())
+                                    .is_some_and(|d| d.integrity.is_some() && d.tarball.is_some())
+                            {
+                                stale_version_hit =
+                                    Some((doc, false, super::cache::METADATA_CACHE_TTL));
+                            }
+                        }
+                    }
                     if let Some(abbreviated_path) = abbreviated_packument_path
                         && let Some(mut entry) =
                             super::cache::open_metadata_cache_entry(&abbreviated_path)
@@ -2948,13 +2988,15 @@ impl RegistryClient {
                                     remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
                                 ));
                             }
-                            if doc
-                                .versions
-                                .get(&target_version)
-                                .and_then(|v| v.dist.as_ref())
-                                .is_some_and(|d| d.integrity.is_some() && d.tarball.is_some())
+                            if stale_version_hit.is_none()
+                                && doc
+                                    .versions
+                                    .get(&target_version)
+                                    .and_then(|v| v.dist.as_ref())
+                                    .is_some_and(|d| d.integrity.is_some() && d.tarball.is_some())
                             {
-                                return Some((doc, false, super::cache::METADATA_CACHE_TTL));
+                                stale_version_hit =
+                                    Some((doc, false, super::cache::METADATA_CACHE_TTL));
                             }
                         }
                     }

@@ -649,7 +649,7 @@ fn run_verify(
                 ));
                 return outcome;
             }
-            outcome.security_cache_object_dir = paths.object_dir(source_sri).ok();
+            outcome.security_cache_object_dir = paths.resolved_object_dir(source_sri).ok();
             outcome.security_cache_source_sri = Some(source_sri.to_owned());
         }
 
@@ -902,6 +902,8 @@ fn run_verify(
         std::collections::HashMap::with_capacity(security_jobs.len());
     let mut linked_files = Vec::new();
     if deep && !security_jobs.is_empty() {
+        let v2_links_root = v2_paths.links_root();
+        let v3_links_root = v3_paths.links_root();
         let run_security_job = |job: SecurityVerifyJob| -> (usize, SecurityVerifyOutcome) {
             // The cache describes the directory that holds it (the shared
             // object for a virtual-store link), so that directory is the one
@@ -963,6 +965,8 @@ fn run_verify(
                 }
             };
 
+            let is_adopted_link_dir = job.security_cache_dir.starts_with(&v2_links_root)
+                || job.security_cache_dir.starts_with(&v3_links_root);
             // Compare and (when --fix is active) repair through the pinned
             // directory handle immediately so both analyses drop before the
             // worker returns.
@@ -984,7 +988,7 @@ fn run_verify(
                         }
                     };
                     let fix_result = match job.source_integrity.as_deref() {
-                        Some(source_integrity) if fix => {
+                        Some(source_integrity) if fix && !is_adopted_link_dir => {
                             Some(write_security_cache_for_verify_in_dir(
                                 &cache_dir,
                                 &fresh,
@@ -1545,6 +1549,9 @@ fn list_virtual_object_paths(
             .join("objects"),
     )?;
     for (_, segment) in store_v2.iter_object_dirs()? {
+        object_paths.insert((store_version, format!("objects/{segment}")));
+    }
+    for segment in store_v2.adopted_object_segments()? {
         object_paths.insert((store_version, format!("objects/{segment}")));
     }
     Ok(object_paths)

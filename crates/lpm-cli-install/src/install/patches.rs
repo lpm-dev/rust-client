@@ -467,7 +467,7 @@ impl<'a> V2PatchSealer<'a> {
                 continue;
             }
 
-            if let Ok(object_dir) = store_v2.paths().object_dir(source_sri)
+            if let Ok(object_dir) = store_v2.resolved_object_dir(source_sri)
                 && object_dir.is_dir()
             {
                 let patch_file = project_dir.join(&artifact.relative_path);

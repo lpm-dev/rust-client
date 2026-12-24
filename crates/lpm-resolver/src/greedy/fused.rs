@@ -1089,6 +1089,13 @@ struct MetadataFetchScheduler {
     stale_seed_jobs: tokio::task::JoinSet<StaleSeed>,
     stale_seeded: AHashSet<(CanonicalKey, String)>,
     stale_seed_context: Option<Arc<StaleSeedContext>>,
+    /// Until a direct-dependency probe actually finds an expired cache entry,
+    /// bound probes to a small canary budget so fresh-cache runs don't spawn
+    /// hundreds of doomed blocking reads. Deferred direct seeds drain as soon
+    /// as any canary confirms a stale cache.
+    stale_seed_confirmed: bool,
+    stale_seed_probes_used: usize,
+    stale_seed_deferred: Vec<(CanonicalKey, NpmRange, bool)>,
     stale_prefetch_pending: VecDeque<(CanonicalKey, NpmRange)>,
     stale_prefetch_queued: AHashSet<CanonicalKey>,
     stale_prefetch_inflight: AHashSet<CanonicalKey>,
@@ -1188,6 +1195,9 @@ impl MetadataFetchScheduler {
             stale_seed_jobs: tokio::task::JoinSet::new(),
             stale_seeded: AHashSet::new(),
             stale_seed_context: None,
+            stale_seed_confirmed: false,
+            stale_seed_probes_used: 0,
+            stale_seed_deferred: Vec::new(),
             stale_prefetch_pending: VecDeque::new(),
             stale_prefetch_queued: AHashSet::new(),
             stale_prefetch_inflight: AHashSet::new(),
@@ -1339,6 +1349,38 @@ impl MetadataFetchScheduler {
                 views: std::sync::Mutex::default(),
             }));
         }
+        // Check eligibility before consuming the canary probe budget so
+        // non-NpmDirect, overridden, or duplicate packages cannot exhaust
+        // the canary probes and disable stale-cache revalidation.
+        let Some(context) = self.stale_seed_context.as_ref() else {
+            return;
+        };
+        let CanonicalKey::Npm { name } = canonical else {
+            return;
+        };
+        let seed_key = (canonical.clone(), range.to_string());
+        if !context.cache_has_entries
+            || context.override_targets.contains(name)
+            || !matches!(
+                context.route_table.route_for_package(name),
+                UpstreamRoute::NpmDirect
+            )
+            || self.stale_seeded.len() >= MAX_STALE_SEEDS
+            || self.stale_seeded.contains(&seed_key)
+        {
+            return;
+        }
+        const STALE_SEED_CANARY_PROBES: usize = 4;
+        if !self.stale_seed_confirmed {
+            if self.stale_seed_probes_used >= STALE_SEED_CANARY_PROBES {
+                if self.stale_seed_deferred.len() < MAX_STALE_SEEDS {
+                    self.stale_seed_deferred
+                        .push((canonical.clone(), range.clone(), is_direct));
+                }
+                return;
+            }
+            self.stale_seed_probes_used += 1;
+        }
         self.spawn_stale_seed(canonical.clone(), range.clone(), is_direct);
     }
 
@@ -1410,6 +1452,13 @@ impl MetadataFetchScheduler {
         let Some(dependencies) = dependencies else {
             return;
         };
+        if !self.stale_seed_confirmed {
+            self.stale_seed_confirmed = true;
+            let deferred = std::mem::take(&mut self.stale_seed_deferred);
+            for (dep_canonical, dep_range, dep_is_direct) in deferred {
+                self.spawn_stale_seed(dep_canonical, dep_range, dep_is_direct);
+            }
+        }
         if range.exact_version_ref().is_none()
             && range.dist_tag().is_none_or(|tag| tag == "latest")
             && exact_metadata_fast_path_eligible(
@@ -1628,6 +1677,7 @@ impl MetadataFetchScheduler {
         );
     }
 
+    #[cfg(test)]
     fn enqueue_deferred(
         &mut self,
         dispatch: &MetadataFetchDispatch<'_>,
@@ -1645,6 +1695,7 @@ impl MetadataFetchScheduler {
         );
     }
 
+    #[cfg(test)]
     fn enqueue_preferred(
         &mut self,
         dispatch: &MetadataFetchDispatch<'_>,
@@ -3873,6 +3924,7 @@ pub(super) async fn resolve_fused_pass(
     ordered_metadata.timeline = timeline.clone();
     ordered_metadata.arrival = arrival_order;
     let mut parked: AHashMap<MetadataFetchKey, Vec<Edge>> = AHashMap::with_capacity(npm_fanout);
+    let mut preferred_range_attempted: AHashSet<CanonicalKey> = AHashSet::new();
     let mut counted_metadata_edge_misses =
         trace_metadata_fetches.then(|| AHashSet::with_capacity(npm_fanout));
     let mut metadata_jobs = MetadataFetchScheduler::with_policy_semaphore(
@@ -4219,6 +4271,31 @@ pub(super) async fn resolve_fused_pass(
                             counted_metadata_edge_misses.insert(request.clone());
                         }
                     }
+                    // If this partial cache entry came from an exact-version
+                    // fetch (so `preferred_latest` is still `None`), allow the
+                    // range miss to consult the preferred-latest cache/endpoint
+                    // instead of unconditionally downloading the entire
+                    // multi-megabyte full packument history. Once `preferred_latest`
+                    // is already populated and didn't satisfy the range, we
+                    // escalate one-way to full history (`preferred_range = None`).
+                    let partial_miss_preferred_range = (exact_version.is_none()
+                        && info_arc.preferred_latest.is_none()
+                        && info_arc.workspace_versions.is_empty()
+                        && !preferred_range_attempted.contains(&canonical)
+                        && !overrides_match
+                        && !preferred_locked_edge
+                        && !prefer_lowest_edge
+                        && exact_metadata_fast_path_eligible(
+                            &client,
+                            &route_table,
+                            &canonical,
+                            &policy,
+                        )
+                        && edge.range.dist_tag().is_none_or(|tag| tag == "latest"))
+                    .then(|| edge.range.clone());
+                    if new_fetch && partial_miss_preferred_range.is_some() {
+                        preferred_range_attempted.insert(canonical.clone());
+                    }
                     let defer_foreign_optional = super::edge::edge_is_optional_in_context(
                         &edge, &state,
                     ) && matches!(&canonical, CanonicalKey::Npm { name } if is_likely_foreign_platform_package(name));
@@ -4249,22 +4326,14 @@ pub(super) async fn resolve_fused_pass(
                             worker_batch_candidates.push((canonical, worker_name));
                         }
                     } else if new_fetch {
-                        if defer_foreign_optional {
-                            metadata_jobs.enqueue_deferred(
-                                &metadata_dispatch,
-                                canonical,
-                                exact_version,
-                                spec_tx.is_some(),
-                            );
-                        } else {
-                            spawn_metadata_fetch_job(
-                                &mut metadata_jobs,
-                                &metadata_dispatch,
-                                canonical,
-                                exact_version,
-                                spec_tx.is_some(),
-                            );
-                        }
+                        metadata_jobs.enqueue_with_options(
+                            &metadata_dispatch,
+                            canonical,
+                            exact_version,
+                            spec_tx.is_some(),
+                            partial_miss_preferred_range,
+                            defer_foreign_optional,
+                        );
                         dispatcher_rpc_count += 1;
                     }
                     continue;
@@ -4463,6 +4532,8 @@ pub(super) async fn resolve_fused_pass(
             .then(|| edge.range.clone());
             let seed_range = new_fetch.then(|| edge.range.clone());
             let seed_is_direct = prefer_lowest_edge;
+            let defer_foreign_optional = super::edge::edge_is_optional_in_context(&edge, &state)
+                && matches!(&canonical, CanonicalKey::Npm { name } if is_likely_foreign_platform_package(name));
             let slot = parked.entry(request).or_default();
             slot.push(edge);
             parked_max_depth = parked_max_depth.max(slot.len() as u32);
@@ -4501,12 +4572,13 @@ pub(super) async fn resolve_fused_pass(
                             &state.overrides,
                         );
                     }
-                    metadata_jobs.enqueue_preferred(
+                    metadata_jobs.enqueue_with_options(
                         &metadata_dispatch,
                         canonical,
                         exact_version,
                         include_speculation,
                         preferred_range,
+                        defer_foreign_optional,
                     );
                     dispatcher_rpc_count += 1;
                 }

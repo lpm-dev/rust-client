@@ -73,6 +73,56 @@ pub struct LinkMetaPlatform {
     pub libc: Option<String>,
 }
 
+/// Lightweight header subset of [`LinkMeta`] used on hot lookup paths that
+/// only need identity fields without allocating/deserializing `deps`,
+/// `platform`, or timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct LinkMetaHeader {
+    pub schema: u32,
+    pub graph_key: String,
+    pub graph_key_digest_hex: String,
+    pub name: String,
+    pub source_sri: String,
+    #[serde(default)]
+    pub linked_directory: bool,
+}
+
+impl LinkMetaHeader {
+    pub(crate) fn read_from(link_dir: &Path) -> Result<Self, LpmError> {
+        let path = link_dir.join(LINK_META_FILENAME);
+        let bytes = lpm_common::read_text_file_capped_nofollow(&path, LINK_META_MAX_BYTES)
+            .map_err(|error| map_link_meta_read_error(&path, error))?;
+        let parsed: Self = serde_json::from_str(&bytes).map_err(|e| {
+            LpmError::Store(format!(
+                "malformed virtual-store link sidecar at {}: {e}",
+                path.display()
+            ))
+        })?;
+        if parsed.schema != LINK_META_SCHEMA_VERSION {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} has unsupported schema {} (expected {})",
+                path.display(),
+                parsed.schema,
+                LINK_META_SCHEMA_VERSION
+            )));
+        }
+        if let Err(why) = validate_name_for_path_join(&parsed.name) {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} has unsafe name {:?}: {why}",
+                path.display(),
+                parsed.name
+            )));
+        }
+        if !is_lower_hex_digest(&parsed.graph_key_digest_hex) {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} has invalid graph-key digest",
+                path.display()
+            )));
+        }
+        Ok(parsed)
+    }
+}
+
 /// Complete sidecar payload for one link entry.
 ///
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

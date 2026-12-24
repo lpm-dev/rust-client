@@ -340,10 +340,20 @@ pub(super) fn spawn_cached_v2_link_tasks(
 /// gives, by package key, the integrity an object is stored under for a
 /// package pinned by one that names no object, and the hit is then found
 /// under that.
+#[cfg(test)]
 pub(super) async fn prevalidate_v2_reusable_objects(
     packages: &[InstallPackage],
     checked_pins: &HashMap<String, String>,
     store_v2: Arc<lpm_store::v2::Store>,
+) -> Result<V2ReusablePrevalidation, LpmError> {
+    prevalidate_v2_reusable_objects_with_fresh(packages, checked_pins, store_v2, None).await
+}
+
+pub(super) async fn prevalidate_v2_reusable_objects_with_fresh(
+    packages: &[InstallPackage],
+    checked_pins: &HashMap<String, String>,
+    store_v2: Arc<lpm_store::v2::Store>,
+    fetch_coord: Option<&super::FetchCoordinator>,
 ) -> Result<V2ReusablePrevalidation, LpmError> {
     let candidates: Vec<&str> = packages
         .iter()
@@ -372,7 +382,9 @@ pub(super) async fn prevalidate_v2_reusable_objects(
 
     let workspace_coordinator = workspace_materialization::current();
     if let Some(coordinator) = workspace_coordinator {
-        let snapshot = coordinator.validate_objects(&candidates, store_v2).await?;
+        let snapshot = coordinator
+            .validate_objects_with_fresh(&candidates, store_v2, fetch_coord)
+            .await?;
         return Ok(V2ReusablePrevalidation {
             candidate_count: snapshot.performed_count,
             hit_count: snapshot.performed_hit_count,
@@ -382,19 +394,35 @@ pub(super) async fn prevalidate_v2_reusable_objects(
         });
     }
 
+    let mut hits = HashMap::with_capacity(candidates.len());
     let unique_candidates: Vec<String> = {
         let mut seen = HashSet::with_capacity(candidates.len());
         let mut unique = Vec::with_capacity(candidates.len());
         for sri in candidates {
             if seen.insert(sri) {
-                unique.push(sri.to_owned());
+                if let Some(reusable) =
+                    fetch_coord.and_then(|coord| coord.get_fresh_v2_object(&store_v2, sri))
+                {
+                    hits.insert(sri.to_owned(), reusable);
+                } else {
+                    unique.push(sri.to_owned());
+                }
             }
         }
         unique
     };
-    let candidate_count = unique_candidates.len();
+    let candidate_count = unique_candidates.len() + hits.len();
+    if unique_candidates.is_empty() {
+        let hit_count = hits.len();
+        return Ok(V2ReusablePrevalidation {
+            candidate_count,
+            hit_count,
+            concurrency: 0,
+            validation_timings: V2ReusableValidationTimings::default(),
+            hits: V2ReusableObjects::Local(hits),
+        });
+    }
     let validation_batch = store_v2.reusable_object_validation_batch();
-    let mut hits = HashMap::with_capacity(candidate_count);
     let mut validation_timings = V2ReusableValidationTimings::default();
 
     // Under V2 Source policy each warm check is a single stat + tiny sidecar read (~10 µs),
@@ -404,11 +432,11 @@ pub(super) async fn prevalidate_v2_reusable_objects(
     let inline_source_check = store_v2.object_integrity_policy()
         == lpm_store::v2::ObjectIntegrityPolicy::Source
         && store_v2.supports_streamed_object_ingest()
-        && candidate_count <= 256;
+        && unique_candidates.len() <= 256;
     let mut concurrency = if inline_source_check {
         1
     } else {
-        v2_cache_check_concurrency(candidate_count)
+        v2_cache_check_concurrency(unique_candidates.len())
     };
 
     let remaining_candidates = if inline_source_check {

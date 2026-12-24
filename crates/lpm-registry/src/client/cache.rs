@@ -418,13 +418,36 @@ fn refresh_validated_metadata_cache_entry(
 ) -> bool {
     use std::io::{Read as _, Seek as _, Write as _};
 
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-    else {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let Ok(mut file) = opts.open(path) else {
         return false;
     };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
     let (line_len, recorded) = {
         const HEADER_READ_BUF_BYTES: usize = 256;
         let mut reader = std::io::BufReader::with_capacity(HEADER_READ_BUF_BYTES, &file);
@@ -581,13 +604,44 @@ pub(super) struct OpenedMetadataCacheEntry {
 }
 
 /// Open a cache entry and read its header, leaving the reader at the payload.
+pub(super) fn open_regular_cache_file(
+    path: &std::path::Path,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    Some((file, metadata))
+}
+
 pub(super) fn open_metadata_cache_entry(
     path: &std::path::Path,
 ) -> Option<OpenedMetadataCacheEntry> {
     use std::io::Read as _;
 
-    let file = std::fs::File::open(path).ok()?;
-    let file_metadata = file.metadata().ok()?;
+    let (file, file_metadata) = open_regular_cache_file(path)?;
     if file_metadata.len() > METADATA_CACHE_FILE_CAP {
         tracing::warn!(
             path = %path.display(),
@@ -597,9 +651,9 @@ pub(super) fn open_metadata_cache_entry(
         );
         return None;
     }
-    let buf_capacity = (file_metadata.len() as usize).clamp(4096, 64 * 1024);
+    const HEADER_READ_BUF_BYTES: usize = 512;
     let mut reader = std::io::BufReader::with_capacity(
-        buf_capacity,
+        HEADER_READ_BUF_BYTES,
         std::io::Read::take(file, METADATA_CACHE_FILE_CAP),
     );
     let mut magic = [0u8; METADATA_CACHE_MAGIC.len()];
@@ -622,8 +676,7 @@ fn open_metadata_cache_header(
     use std::io::Read as _;
 
     const HEADER_READ_BUF_BYTES: usize = 256;
-    let file = std::fs::File::open(path).ok()?;
-    let file_metadata = file.metadata().ok()?;
+    let (file, file_metadata) = open_regular_cache_file(path)?;
     if file_metadata.len() > METADATA_CACHE_FILE_CAP {
         if warn_on_oversize {
             tracing::warn!(
@@ -890,19 +943,22 @@ where
                 }
             }
             let chained = std::io::Read::chain(&head[..read_len], reader);
-            decode_zstd_msgpack_with_seed(chained, seed)
+            let buffered = std::io::BufReader::with_capacity(16 * 1024, chained);
+            decode_zstd_msgpack_with_seed(buffered, seed)
         } else {
             let chained = std::io::Read::chain(&head[..read_len], reader);
-            let mut deserializer = serde_json::Deserializer::from_reader(chained);
+            let buffered = std::io::BufReader::with_capacity(16 * 1024, chained);
+            let mut deserializer = serde_json::Deserializer::from_reader(buffered);
             let value = seed.deserialize(&mut deserializer).ok()?;
             deserializer.end().ok()?;
             Some(value)
         }
     } else {
-        let mut deserializer = rmp_serde::Deserializer::new(&mut *reader);
+        let mut buffered = std::io::BufReader::with_capacity(16 * 1024, &mut *reader);
+        let mut deserializer = rmp_serde::Deserializer::new(&mut buffered);
         let value = seed.deserialize(&mut deserializer).ok()?;
         let mut trailing = [0u8; 1];
-        if reader.read(&mut trailing).ok()? != 0 {
+        if buffered.read(&mut trailing).ok()? != 0 {
             return None;
         }
         Some(value)
@@ -2067,9 +2123,12 @@ impl RegistryClient {
         let Some(path) = self.cache_path(&cache_key) else {
             return false;
         };
-        let Ok(meta) = path.metadata() else {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             return false;
         };
+        if !meta.file_type().is_file() {
+            return false;
+        }
         if meta
             .modified()
             .ok()
@@ -2110,9 +2169,12 @@ impl RegistryClient {
                 .into_iter()
                 .filter_map(|(name, path)| {
                     let usable = path.as_deref().is_some_and(|p| {
-                        let Ok(meta) = p.metadata() else {
+                        let Ok(meta) = std::fs::symlink_metadata(p) else {
                             return false;
                         };
+                        if !meta.file_type().is_file() {
+                            return false;
+                        }
                         if meta
                             .modified()
                             .ok()
@@ -2167,8 +2229,19 @@ impl RegistryClient {
         self.read_metadata_cache_as_async(key).await
     }
 
-    pub(super) async fn read_fresh_metadata_cache_content_id(&self, key: &str) -> Option<u128> {
+    /// Return the cache path for `key` only if the entry currently exists on
+    /// disk. On cold installs this turns thousands of `spawn_blocking` probes
+    /// into ~0.5 µs inline negative-dentry lookups without ever skipping files
+    /// written externally.
+    #[inline]
+    fn existing_cache_path(&self, key: &str) -> Option<std::path::PathBuf> {
         let path = self.cache_path(key)?;
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        meta.file_type().is_file().then_some(path)
+    }
+
+    pub(super) async fn read_fresh_metadata_cache_content_id(&self, key: &str) -> Option<u128> {
+        let path = self.existing_cache_path(key)?;
         tokio::task::spawn_blocking(move || {
             let opened = open_metadata_cache_entry(&path)?;
             remaining_cache_freshness(opened.modified)?;
@@ -2195,7 +2268,7 @@ impl RegistryClient {
         &self,
         key: &str,
     ) -> Option<MetadataCacheEntry<T>> {
-        let path = self.cache_path(key)?;
+        let path = self.existing_cache_path(key)?;
         tokio::task::spawn_blocking(move || {
             Self::read_metadata_cache_path_entry_with_staleness_as::<T>(&path, None)
         })
@@ -2220,7 +2293,7 @@ impl RegistryClient {
         &self,
         key: &str,
     ) -> Option<MetadataCacheEntry<T>> {
-        let path = self.cache_path(key)?;
+        let path = self.existing_cache_path(key)?;
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
@@ -2313,7 +2386,7 @@ impl RegistryClient {
         &self,
         key: &str,
     ) -> Option<MetadataCacheEntry<T>> {
-        let path = self.cache_path(key)?;
+        let path = self.existing_cache_path(key)?;
         tokio::task::spawn_blocking(move || {
             let (value, etag, fresh_for) = Self::read_stale_metadata_cache_path_as::<T>(&path)?;
             Some(MetadataCacheEntry {
@@ -2344,7 +2417,7 @@ impl RegistryClient {
         &self,
         key: &str,
     ) -> Option<MetadataCacheEntry<CachedResolution<T, P>>> {
-        let path = self.cache_path(key)?;
+        let path = self.existing_cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
@@ -2391,7 +2464,7 @@ impl RegistryClient {
         key: &str,
         freshness: MetadataFreshness,
     ) -> Option<(CachedResolution<T, P>, ResolutionCacheFreshness)> {
-        let path = self.cache_path(key)?;
+        let path = self.existing_cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
@@ -2478,7 +2551,7 @@ impl RegistryClient {
     }
 
     pub(super) async fn read_cache_validator_async(&self, key: &str) -> Option<CacheValidator> {
-        let path = self.cache_path(key)?;
+        let path = self.existing_cache_path(key)?;
         tokio::task::spawn_blocking(move || Self::read_cache_validator_path(&path))
             .await
             .ok()

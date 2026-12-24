@@ -828,7 +828,7 @@ fn populate_then_read_sidecar() {
     let store = Store::at(dir.path());
 
     let sri = synthetic_sri(b"populate_then_read_sidecar");
-    let object_dir = write_object(
+    let object_dir = write_tree_object(
         &store,
         &sri,
         &[("package.json", b"{\"name\":\"a\"}"), ("index.js", b"//ok")],
@@ -920,7 +920,7 @@ fn reusable_object_returns_verified_object_integrity() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::at(dir.path());
     let sri = synthetic_sri(b"reusable_object_returns_verified_object_integrity");
-    let object_dir = write_object(
+    let object_dir = write_tree_object(
         &store,
         &sri,
         &[("package.json", b"{\"name\":\"a\"}"), ("index.js", b"//ok")],
@@ -961,7 +961,7 @@ fn a_reused_object_s_tier_drops_access_an_earlier_release_left() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::at(dir.path());
     let sri = synthetic_sri(b"a_reused_object_s_tier_drops_access");
-    let object_dir = write_object(
+    let object_dir = write_tree_object(
         &store,
         &sri,
         &[("package.json", b"{\"name\":\"a\"}"), ("index.js", b"//ok")],
@@ -1071,7 +1071,7 @@ fn populate_link_entry_tree_policy_rejects_object_tree_integrity_mismatch() {
     let store = Store::at(dir.path());
     let sri =
         synthetic_sri(b"populate_link_entry_tree_policy_rejects_object_tree_integrity_mismatch");
-    let object_dir = write_object(
+    let object_dir = write_tree_object(
         &store,
         &sri,
         &[("package.json", b"{\"name\":\"a\"}"), ("index.js", b"//ok")],
@@ -1142,7 +1142,7 @@ fn populate_link_entry_source_policy_rejects_wrong_source_sidecar() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::at(dir.path());
     let sri = synthetic_sri(b"populate_link_entry_source_policy_rejects_wrong_sidecar");
-    let object_dir = write_object(
+    let object_dir = write_tree_object(
         &store,
         &sri,
         &[("package.json", b"{\"name\":\"a\"}"), ("index.js", b"//ok")],
@@ -1709,6 +1709,7 @@ fn a_scoped_package_entry_takes_its_copy_and_is_reused_afterwards() {
 fn a_local_source_object_never_takes_a_copy() {
     let dir = tempfile::tempdir().unwrap();
     let (store, object_dir, sri) = precopied_store(dir.path(), "local-precopied");
+    seed_object_tree_baseline(&object_dir, &sri);
     let sentinel = local_source_sentinel_path(&object_dir).unwrap();
     std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
     std::fs::write(sentinel, b"").unwrap();
@@ -5105,6 +5106,7 @@ fn sweeping_object_metadata_keeps_what_present_objects_use_and_removes_the_rest(
         .unwrap();
     let kept_sentinel = local_source_sentinel_path(&kept).unwrap();
     let gone_sentinel = local_source_sentinel_path(&gone).unwrap();
+    seed_object_tree_baseline(&kept, &kept_sri);
     for sentinel in [&kept_sentinel, &gone_sentinel] {
         std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
         std::fs::write(sentinel, b"1").unwrap();
@@ -5268,12 +5270,94 @@ fn extract_object_from_bytes_source_policy_writes_source_integrity() {
         read_object_integrity(&object.path).unwrap(),
         source_object_integrity(&sri)
     );
-    assert_eq!(read_object_tree_snapshot(&object.path).unwrap().schema, 2);
+    let snapshot = read_object_tree_snapshot(&object.path).unwrap();
+    assert_eq!(snapshot.schema, 1);
+    assert_eq!(snapshot.content_integrity, source_object_integrity(&sri));
     assert_eq!(timings.file_count, 2);
     assert_eq!(timings.dir_count, 1);
     assert_eq!(
         timings.unpacked_bytes,
         (package_json.len() + index_js.len()) as u64
+    );
+}
+
+/// Seeds an `EntryDigestV2` tree baseline on an existing `Source`-policy object
+/// record (matching objects written by earlier releases or local-source objects).
+fn seed_object_tree_baseline(object_dir: &Path, sri: &str) {
+    let tree = compute_object_tree_integrities(object_dir).unwrap();
+    let record = ObjectRecord::new(
+        sri,
+        source_object_integrity(sri),
+        TreeSnapshot::of_object_tree(&tree),
+    );
+    replace_object_record(object_dir, &record).unwrap();
+}
+
+/// Seeds a `Source`-policy object whose `ObjectRecord` also carries an
+/// `EntryDigestV2` tree baseline (matching objects written by earlier releases
+/// before lazy `EntryDigestV2` deferral under `Source` policy).
+fn extract_source_object_with_tree_baseline(
+    store: &Store,
+    tarball: &[u8],
+) -> (ExtractedObject, String) {
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    seed_object_tree_baseline(&object.path, &sri);
+    (object, sri)
+}
+
+#[test]
+fn lazy_source_object_without_tree_baseline_fails_closed_under_tree_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"lazy-source\",\"version\":\"1.0.0\"}",
+        ),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+
+    // Fresh lazy Source objects have no EntryDigestV2 tree baseline, so Tree
+    // policy must fail closed (treat as miss / force clean re-extraction) rather
+    // than trusting unhashed disk bytes.
+    assert!(
+        store
+            .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Tree)
+            .unwrap()
+            .is_none()
+    );
+    assert!(is_verified_object_dir(&object.path, &sri, ObjectIntegrityPolicy::Tree).is_err());
+    let key = arc_key("lazy-source", "1.0.0");
+    assert!(
+        store
+            .populate_link_entry_inner(
+                LinkEntryRequest {
+                    graph_key: Arc::clone(&key),
+                    source_sri: sri.clone(),
+                    object_dir: object.path,
+                    deps: vec![],
+                    platform: Arc::new(sample_meta_platform()),
+                },
+                None,
+                None,
+                ObjectIntegrityPolicy::Tree,
+            )
+            .is_err()
+    );
+
+    // Re-extracting under Tree policy cleanly upgrades the object to EntryDigestV2.
+    let (upgraded, _, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, Some(&sri), ObjectIntegrityPolicy::Tree)
+        .unwrap();
+    assert_eq!(read_object_tree_snapshot(&upgraded.path).unwrap().schema, 2);
+    assert_ne!(
+        read_object_integrity(&upgraded.path).unwrap(),
+        source_object_integrity(&sri)
     );
 }
 
@@ -5484,9 +5568,7 @@ fn reusable_object_tree_policy_migrates_source_integrity_sidecar() {
         ("package.json", b"{\"name\":\"x\",\"version\":\"1.0.0\"}"),
         ("index.js", b"module.exports = 1;\n"),
     ]);
-    let (object, sri, _) = store
-        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
-        .unwrap();
+    let (object, sri) = extract_source_object_with_tree_baseline(&store, &tarball);
     assert_eq!(
         read_object_integrity(&object.path).unwrap(),
         source_object_integrity(&sri)
@@ -5544,9 +5626,7 @@ fn assert_tree_policy_rejects_tampered_source_object_with_matching_snapshot_meta
         ("package.json", b"{\"name\":\"x\",\"version\":\"1.0.0\"}"),
         ("index.js", b"module.exports = 1;\n"),
     ]);
-    let (object, sri, _) = store
-        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
-        .unwrap();
+    let (object, sri) = extract_source_object_with_tree_baseline(&store, &tarball);
     if identity_in_tree {
         move_object_identity_into_tree(&object.path);
     }
@@ -5602,9 +5682,7 @@ fn reusable_object_tree_policy_migrates_source_object_when_snapshot_metadata_is_
         ("package.json", b"{\"name\":\"x\",\"version\":\"1.0.0\"}"),
         ("index.js", b"module.exports = 1;\n"),
     ]);
-    let (object, sri, _) = store
-        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
-        .unwrap();
+    let (object, sri) = extract_source_object_with_tree_baseline(&store, &tarball);
     std::fs::OpenOptions::new()
         .write(true)
         .open(object.path.join("index.js"))
@@ -5688,9 +5766,7 @@ fn is_verified_object_dir_tree_policy_migrates_source_integrity_sidecar() {
         ),
         ("index.js", b"module.exports = 1;\n"),
     ]);
-    let (object, sri, _) = store
-        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
-        .unwrap();
+    let (object, sri) = extract_source_object_with_tree_baseline(&store, &tarball);
 
     assert!(is_verified_object_dir(&object.path, &sri, ObjectIntegrityPolicy::Tree).unwrap());
     assert_ne!(
@@ -5791,9 +5867,7 @@ fn populate_link_entry_tree_policy_migrates_source_object_before_snapshot() {
         ),
         ("index.js", b"module.exports = 1;\n"),
     ]);
-    let (object, sri, _) = store
-        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
-        .unwrap();
+    let (object, sri) = extract_source_object_with_tree_baseline(&store, &tarball);
     let key = arc_key("source-object-link", "1.0.0");
 
     let entry = store
@@ -8255,7 +8329,7 @@ fn link_entry_reuses_and_heals_snapshot_after_ctime_change_without_recreating_lo
     let _trust = crate::v2::override_trust_restored_store_for_test(Some(false));
 
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::at(dir.path());
+    let store = Store::at(dir.path()).without_direct_link_rename();
     let tarball = build_test_tarball(&[
         (
             "package.json",
@@ -8354,7 +8428,8 @@ fn trust_restored_store_never_poisons_strict_metadata_and_is_ignored_under_tree_
 
     let dir = tempfile::tempdir().unwrap();
     let source_store =
-        Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source);
+        Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source)
+            .without_direct_link_rename();
     let tarball = build_test_tarball(&[
         ("package.json", br#"{"name":"trust-pkg","version":"1.0.0"}"#),
         ("index.js", b"module.exports = 'aaaa';\n"),
@@ -9000,6 +9075,7 @@ fn a_cloned_link_is_checked_in_full_once_its_store_switches_to_tree_policy() {
         b"module.exports = 'disabled';\n",
     );
     drop(store);
+    seed_object_tree_baseline(&object.path, &sri);
     let tree_store = Store::at_with_policies(
         dir.path(),
         ObjectIntegrityPolicy::Tree,
@@ -9032,7 +9108,8 @@ fn trusted_strict_link() -> (
         dir.path(),
         ObjectIntegrityPolicy::Source,
         crate::SecurityAnalysisPolicy::Disabled,
-    );
+    )
+    .without_direct_link_rename();
     let tarball = build_test_tarball(&[
         ("package.json", br#"{"name":"trusted","version":"1.0.0"}"#),
         ("lib/index.js", b"module.exports = 'original';\n"),
@@ -9972,9 +10049,7 @@ fn local_source_object_ignores_trust_restored_store_and_object_snapshot_refuses_
         ("package.json", br#"{"name":"local-src","version":"1.0.0"}"#),
         ("index.js", b"module.exports = 'orig';\n"),
     ]);
-    let (object, sri, _) = store
-        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
-        .unwrap();
+    let (object, sri) = extract_source_object_with_tree_baseline(&store, &tarball);
     // Local-source objects keep their identity in their tree.
     move_object_identity_into_tree(&object.path);
     // Mark the object as local-source (forces Tree integrity even under Source policy).
@@ -11232,6 +11307,7 @@ fn warm_link_index_hits_after_settled_reuse_and_misses_on_tampering_or_policy() 
             ObjectIntegrityPolicy::Source,
             SecurityAnalysisPolicy::Disabled,
         )
+        .without_direct_link_rename()
     };
     let store = new_store();
     let dep_tarball = build_test_tarball(&[
@@ -11676,4 +11752,694 @@ fn warm_link_index_excludes_layout_override_and_restored_store_ctime_free_matche
             .is_none(),
         "LPM_TRUST_RESTORED_STORE ctime-free match must never be recorded into warm link index"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ext4_direct_link_rename_adopts_reuses_copies_and_rejects_tampering() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+
+    // 1. Scriptless package is moved directly from objects/<sri> into links/<key1>/node_modules/<pkg>.
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"direct-pkg\",\"version\":\"1.0.0\"}",
+        ),
+        ("index.js", b"module.exports = 'direct';\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let canonical_object_dir = store.paths().object_dir(&sri).unwrap();
+    assert!(canonical_object_dir.exists());
+
+    let key1 = arc_key("direct-pkg", "1.0.0");
+    let entry1 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key1),
+            source_sri: sri.clone(),
+            object_dir: object.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(entry1.freshly_populated);
+    assert!(
+        !canonical_object_dir.exists(),
+        "scriptless ext4 object should be renamed into its first link entry"
+    );
+    let pkg1_dir = entry1.link_dir.join(LINK_NODE_MODULES).join(key1.name());
+    assert!(pkg1_dir.join("index.js").is_file());
+    assert_eq!(store.resolved_object_dir(&sri).unwrap(), pkg1_dir);
+    assert!(store.has_object_or_adopted(&sri));
+
+    // 2. Same GraphKey reuse hits cleanly without re-downloading.
+    let reusable = store.reusable_object(&sri).unwrap().unwrap();
+    assert_eq!(reusable.path, pkg1_dir);
+    let entry1_again = store
+        .populate_link_entry_with_verified_object(
+            LinkEntryRequest {
+                graph_key: Arc::clone(&key1),
+                source_sri: sri.clone(),
+                object_dir: canonical_object_dir.clone(),
+                deps: vec![],
+                platform: Arc::new(sample_meta_platform()),
+            },
+            &reusable.object_integrity,
+        )
+        .unwrap();
+    assert!(!entry1_again.freshly_populated);
+
+    // 3. A second GraphKey copies cleanly from the verified adopted link entry with separate inodes.
+    let key2 = Arc::new(GraphKey::from_recorded("direct-pkg", "1.0.0", [0x22; 32]));
+    assert_ne!(key1.digest_hex(), key2.digest_hex());
+    let entry2 = store
+        .populate_link_entry_with_verified_object(
+            LinkEntryRequest {
+                graph_key: Arc::clone(&key2),
+                source_sri: sri.clone(),
+                object_dir: canonical_object_dir.clone(),
+                deps: vec![],
+                platform: Arc::new(sample_meta_platform()),
+            },
+            &reusable.object_integrity,
+        )
+        .unwrap();
+    assert!(entry2.freshly_populated);
+    let pkg2_dir = entry2.link_dir.join(LINK_NODE_MODULES).join(key2.name());
+    let ino1 = std::fs::metadata(pkg1_dir.join("index.js")).unwrap().ino();
+    let ino2 = std::fs::metadata(pkg2_dir.join("index.js")).unwrap().ino();
+    assert_ne!(
+        ino1, ino2,
+        "second link entry must never share inodes with the first"
+    );
+
+    // 4. Tampering with the adopted link entry rejects copying to a third GraphKey.
+    std::fs::write(pkg1_dir.join("index.js"), b"module.exports = 'tampered';\n").unwrap();
+    let key3 = Arc::new(GraphKey::from_recorded("direct-pkg", "1.0.0", [0x33; 32]));
+    assert_ne!(key1.digest_hex(), key3.digest_hex());
+    let err = store.populate_link_entry(LinkEntryRequest {
+        graph_key: Arc::clone(&key3),
+        source_sri: sri,
+        object_dir: canonical_object_dir,
+        deps: vec![],
+        platform: Arc::new(sample_meta_platform()),
+    });
+    assert!(
+        err.is_err(),
+        "tampered adopted link must not be copied to a new GraphKey"
+    );
+
+    // 5. Scripted packages keep a pristine copy in objects/<sri>.
+    let scripted_tb = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"scripted-pkg\",\"version\":\"1.0.0\",\"scripts\":{\"postinstall\":\"echo hi\"}}",
+        ),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (scripted_obj, scripted_sri, _) = store
+        .extract_object_from_bytes_with_policy(&scripted_tb, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let scripted_key = arc_key("scripted-pkg", "1.0.0");
+    let _ = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: scripted_key,
+            source_sri: scripted_sri.clone(),
+            object_dir: scripted_obj.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(
+        store.paths().object_dir(&scripted_sri).unwrap().exists(),
+        "scripted package must retain its pristine copy in objects/<sri>"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ext4_direct_link_rename_concurrent_multi_store_handles_never_race() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let seed_store = Store::at_with_policies(
+        &root,
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !seed_store.uses_direct_link_rename() {
+        return;
+    }
+
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"shared-pkg","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'shared';\n"),
+        ("lib/util.js", b"exports.ok = true;\n"),
+    ]);
+
+    // Repeat across 12 independent packages to stress the rename/read race
+    // window across separate `Store` handles (matching concurrent workspace
+    // members in a monorepo install).
+    for round in 0u8..12 {
+        let mut round_tb = Vec::new();
+        let pkg_json = format!(r#"{{"name":"shared-pkg","version":"1.0.{round}"}}"#);
+        let idx = format!("module.exports = {round};\n");
+        let tb = build_test_tarball(&[
+            ("package.json", pkg_json.as_bytes()),
+            ("index.js", idx.as_bytes()),
+            ("lib/util.js", b"exports.ok = true;\n"),
+        ]);
+        round_tb.extend_from_slice(&tb);
+        let (object, sri, _) = seed_store
+            .extract_object_from_bytes_with_policy(&round_tb, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        let canonical_object_dir = seed_store.paths().object_dir(&sri).unwrap();
+        assert_eq!(object.path, canonical_object_dir);
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for tid in 0u8..8 {
+            let root = root.clone();
+            let sri = sri.clone();
+            let canonical_object_dir = canonical_object_dir.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                // Separate Store handle per worker (same as workspace members).
+                let worker_store = Store::at_with_policies(
+                    &root,
+                    ObjectIntegrityPolicy::Source,
+                    SecurityAnalysisPolicy::Disabled,
+                );
+                let mut digest = [0u8; 32];
+                digest[0] = round;
+                digest[1] = tid;
+                let key = Arc::new(GraphKey::from_recorded(
+                    "shared-pkg",
+                    format!("1.0.{round}"),
+                    digest,
+                ));
+                barrier.wait();
+
+                // Concurrent reuse/path checks must never fail or mutate adopted links.
+                assert!(worker_store.has_object_or_adopted(&sri));
+                let resolved = worker_store.resolved_object_dir(&sri).unwrap();
+                assert!(resolved.join("package.json").is_file());
+                let reusable = worker_store.reusable_object(&sri).unwrap().unwrap();
+                assert!(reusable.path.join("package.json").is_file());
+
+                let entry = worker_store
+                    .populate_link_entry_with_verified_object(
+                        LinkEntryRequest {
+                            graph_key: Arc::clone(&key),
+                            source_sri: sri.clone(),
+                            object_dir: canonical_object_dir,
+                            deps: vec![],
+                            platform: Arc::new(sample_meta_platform()),
+                        },
+                        &reusable.object_integrity,
+                    )
+                    .unwrap();
+                let pkg_dir = entry.link_dir.join(LINK_NODE_MODULES).join(key.name());
+                assert!(pkg_dir.join("index.js").is_file());
+                assert!(
+                    std::fs::symlink_metadata(pkg_dir.join(".lpm-security.json")).is_err(),
+                    "adopted or copied link entry must never contain .lpm-security.json"
+                );
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+    let _ = tarball;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ext4_direct_link_rename_disabled_when_security_analysis_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Enabled,
+    );
+    assert!(
+        !store.uses_direct_link_rename(),
+        "direct link rename must stay disabled when security analysis is enabled"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ext4_direct_link_rename_rejects_symlink_escape_in_adopted_relpath() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"escape-pkg","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'legit';\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let key1 = arc_key("escape-pkg", "1.0.0");
+    let entry1 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key1),
+            source_sri: sri.clone(),
+            object_dir: object.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    let pkg1_dir = entry1.link_dir.join(LINK_NODE_MODULES).join(key1.name());
+    assert!(pkg1_dir.is_dir());
+
+    // Replace the adopted package dir with a symlink pointing outside the store.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("package.json"), b"{}").unwrap();
+    std::fs::remove_dir_all(&pkg1_dir).unwrap();
+    symlink(outside.path(), &pkg1_dir).unwrap();
+
+    assert!(
+        store.reusable_object(&sri).unwrap().is_none(),
+        "adopted path pointing through a symlink must be rejected"
+    );
+    assert!(
+        !store.has_object_or_adopted(&sri),
+        "has_object_or_adopted must reject symlinked adopted targets"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ext4_direct_link_rename_ctime_bump_falls_back_to_content_integrity_and_heals() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"restored-pkg","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'restored';\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let canonical_object_dir = store.paths().object_dir(&sri).unwrap();
+    let key1 = arc_key("restored-pkg", "1.0.0");
+    let entry1 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key1),
+            source_sri: sri.clone(),
+            object_dir: object.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    let pkg1_dir = entry1.link_dir.join(LINK_NODE_MODULES).join(key1.name());
+
+    // Simulate actions/cache restore changing st_ctime without changing content
+    // by toggling chmod on index.js (preserves mode & bytes, advances st_ctime).
+    let idx = pkg1_dir.join("index.js");
+    let orig_mode = std::fs::metadata(&idx).unwrap().permissions();
+    std::fs::set_permissions(&idx, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&idx, orig_mode).unwrap();
+
+    // Under lazy EntryDigestV2 without LPM_TRUST_RESTORED_STORE=1, a ctime bump
+    // on an adopted object without a tree baseline fails closed (forcing clean
+    // re-download); when a tree baseline is present, it verifies content and
+    // heals the metadata snapshot.
+    let key2 = Arc::new(GraphKey::from_recorded("restored-pkg", "1.0.0", [0x55; 32]));
+    let mut record = read_object_record(&canonical_object_dir).unwrap();
+    let baseline = compute_object_tree_integrities(&pkg1_dir).unwrap();
+    record.tree_snapshot.content_integrity = baseline.content;
+    record.tree_snapshot.schema = baseline.content_schema.snapshot_schema();
+    replace_object_record(&canonical_object_dir, &record).unwrap();
+
+    let entry2 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key2),
+            source_sri: sri,
+            object_dir: canonical_object_dir,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    let pkg2_dir = entry2.link_dir.join(LINK_NODE_MODULES).join(key2.name());
+    assert_eq!(
+        std::fs::read(pkg2_dir.join("index.js")).unwrap(),
+        b"module.exports = 'restored';\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ext4_fine_ctime_strict_snapshot_reuses_immediately_and_detects_immediate_tamper() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.records_clone_change_times() {
+        return;
+    }
+
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"fine-ctime-pkg","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'ok';\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let canonical_object_dir = store.paths().object_dir(&sri).unwrap();
+    let key = arc_key("fine-ctime-pkg", "1.0.0");
+    let first = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: object.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(first.freshly_populated);
+    let snap = read_tree_snapshot(&first.link_dir).unwrap();
+    assert_eq!(snap.metadata_basis, MetadataBasis::Strict);
+    assert!(
+        snap.cloned_after_nanos.is_some(),
+        "fine-ctime Linux volume must record populated_after_nanos on strict link snapshots"
+    );
+
+    // Immediate reuse (<2s) hits the fine-ctime shallow guard cleanly without walking.
+    let second = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: canonical_object_dir.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(!second.freshly_populated);
+
+    // Immediate tamper to package.json (within microseconds) advances FS_MGTIME
+    // ctime past captured_at, rejecting shallow reuse and catching the tamper.
+    let pkg_dir = link_entry_package_dir(&first.link_dir, &key);
+    std::fs::write(
+        pkg_dir.join("package.json"),
+        br#"{"name":"fine-ctime-pkg","version":"9.9.9"}"#,
+    )
+    .unwrap();
+    let third = store.populate_link_entry(LinkEntryRequest {
+        graph_key: Arc::clone(&key),
+        source_sri: sri,
+        object_dir: canonical_object_dir,
+        deps: vec![],
+        platform: Arc::new(sample_meta_platform()),
+    });
+    assert!(
+        third.is_err() || third.unwrap().freshly_populated,
+        "immediate tamper to package.json must invalidate fine-ctime shallow guard"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn source_policy_timings_path_rejects_symlinked_object_dir() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"sym-obj","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 'legit';\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+
+    let attacker = tempfile::tempdir().unwrap();
+    std::fs::write(
+        attacker.path().join("package.json"),
+        br#"{"name":"sym-obj","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        attacker.path().join("index.js"),
+        b"module.exports = 'evil';\n",
+    )
+    .unwrap();
+
+    // Replace objects/<sri> with a symlink to attacker's dir while leaving
+    // objects/.lpm-object-meta/<sri>.json intact.
+    std::fs::remove_dir_all(&object.path).unwrap();
+    symlink(attacker.path(), &object.path).unwrap();
+
+    let (reusable, _timings) = store.reusable_object_with_timings(&sri).unwrap();
+    assert!(
+        reusable.is_none(),
+        "Source-policy timings prevalidation must reject symlinked objects/<sri>"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ext4_direct_link_rename_restored_lazy_object_misses_cleanly_without_trust_and_reuses_with_trust()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"restored-lazy","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'ok';\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let key1 = arc_key("restored-lazy", "1.0.0");
+    let entry1 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key1),
+            source_sri: sri.clone(),
+            object_dir: object.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    let pkg1_dir = link_entry_package_dir(&entry1.link_dir, &key1);
+
+    // Simulate actions/cache restore bumping st_ctime on package.json and index.js.
+    for file_name in ["package.json", "index.js"] {
+        let p = pkg1_dir.join(file_name);
+        let orig_mode = std::fs::metadata(&p).unwrap().permissions();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&p, orig_mode).unwrap();
+    }
+
+    // With LPM_TRUST_RESTORED_STORE=1, reusable_object succeeds cleanly.
+    {
+        let _trust = override_trust_restored_store_for_test(Some(true));
+        let hit = store.reusable_object(&sri).unwrap();
+        assert!(
+            hit.is_some(),
+            "restored adopted lazy object must be reusable when LPM_TRUST_RESTORED_STORE=1"
+        );
+    }
+
+    // Without LPM_TRUST_RESTORED_STORE, reusable_object returns Ok(None) (clean
+    // cache miss triggering re-download) instead of returning a poisoned hit that
+    // crashes populate_link_entry.
+    {
+        let _trust = override_trust_restored_store_for_test(Some(false));
+        let miss = store.reusable_object(&sri).unwrap();
+        assert!(
+            miss.is_none(),
+            "untrusted ctime-shifted adopted lazy object must return None so fetch re-downloads"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ext4_direct_link_rename_replacing_stale_adopted_link_updates_object_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"stale-adopted","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'fresh';\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let canonical_object_dir = store.paths().object_dir(&sri).unwrap();
+    let key1 = arc_key("stale-adopted", "1.0.0");
+    let entry1 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key1),
+            source_sri: sri.clone(),
+            object_dir: object.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(!canonical_object_dir.exists());
+
+    // Make key1 stale by removing its tree snapshot while pkg_dir stays intact.
+    std::fs::remove_file(
+        entry1
+            .link_dir
+            .join(super::super::integrity::TREE_SNAPSHOT_FILENAME),
+    )
+    .unwrap();
+
+    // Repopulating key1 replaces final_dir with freshly copied inodes AND must
+    // update ObjectRecord.tree_snapshot.metadata_integrity to match.
+    let replaced = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key1),
+            source_sri: sri.clone(),
+            object_dir: canonical_object_dir.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(replaced.freshly_populated);
+
+    // Subsequent sibling key2 must copy cleanly from the updated adopted dir!
+    let key2 = Arc::new(GraphKey::from_recorded(
+        "stale-adopted",
+        "1.0.0",
+        [0x77; 32],
+    ));
+    let entry2 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key2),
+            source_sri: sri,
+            object_dir: canonical_object_dir,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(entry2.freshly_populated);
+    let pkg2_dir = link_entry_package_dir(&entry2.link_dir, &key2);
+    assert_eq!(
+        std::fs::read(pkg2_dir.join("index.js")).unwrap(),
+        b"module.exports = 'fresh';\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn link_preclone_session_guard_is_balanced_on_shared_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    )
+    .with_link_preclones_on_any_volume();
+
+    let guard1 = store.start_link_preclones_session().unwrap();
+    assert!(guard1.is_some());
+    assert_eq!(
+        store
+            .link_preclone_sessions
+            .load(std::sync::atomic::Ordering::Acquire),
+        1
+    );
+    let guard2 = store.start_link_preclones_session().unwrap();
+    assert!(guard2.is_some());
+    assert_eq!(
+        store
+            .link_preclone_sessions
+            .load(std::sync::atomic::Ordering::Acquire),
+        2
+    );
+
+    // Dropping guard1 decrements 2 -> 1 while keeping preclones active for guard2.
+    drop(guard1);
+    assert_eq!(
+        store
+            .link_preclone_sessions
+            .load(std::sync::atomic::Ordering::Acquire),
+        1
+    );
+    assert!(store.link_preclones().is_some());
+
+    // Finishing guard2 decrements 1 -> 0 and tears down preclones cleanly.
+    guard2.unwrap().finish();
+    assert_eq!(
+        store
+            .link_preclone_sessions
+            .load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+    assert!(store.link_preclones().is_none());
 }

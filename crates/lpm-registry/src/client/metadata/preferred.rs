@@ -122,32 +122,6 @@ impl PreferredMetadata {
     }
 }
 
-#[derive(serde::Deserialize)]
-struct Catalog<'a> {
-    #[serde(borrow)]
-    name: Cow<'a, str>,
-    #[serde(borrow, default)]
-    description: Option<&'a RawValue>,
-    #[serde(default)]
-    modified: Option<String>,
-    #[serde(default, rename = "dist-tags")]
-    dist_tags: HashMap<String, String>,
-    #[serde(borrow, default)]
-    versions: Option<&'a RawValue>,
-    #[serde(borrow, default)]
-    time: Option<&'a RawValue>,
-    #[serde(borrow, default)]
-    downloads: Option<&'a RawValue>,
-    #[serde(borrow, default, rename = "distributionMode")]
-    distribution_mode: Option<&'a RawValue>,
-    #[serde(borrow, default, rename = "packageType")]
-    package_type: Option<&'a RawValue>,
-    #[serde(borrow, default, rename = "latestVersion")]
-    latest_version: Option<&'a RawValue>,
-    #[serde(borrow, default)]
-    ecosystem: Option<&'a RawValue>,
-}
-
 struct PreferredVersions<'a> {
     latest: &'a str,
 }
@@ -204,22 +178,246 @@ impl<'de> Visitor<'de> for PreferredVersions<'_> {
     }
 }
 
+struct OptionalPreferredVersions<'a> {
+    latest: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for OptionalPreferredVersions<'_> {
+    type Value = Option<SelectedRecords<'de>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OptionalPreferredVersions<'_> {
+    type Value = Option<SelectedRecords<'de>>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("optional npm version records")
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        PreferredVersions {
+            latest: self.latest,
+        }
+        .deserialize(deserializer)
+        .map(Some)
+    }
+}
+
+struct SinglePassCatalog<'a, F> {
+    expected_name: &'a str,
+    accepts: &'a F,
+}
+
+enum SinglePassVersions<'a> {
+    Selected {
+        latest: String,
+        selected: SelectedRecords<'a>,
+    },
+    Raw(&'a RawValue),
+}
+
+struct SinglePassParsed<'a> {
+    name: Option<Cow<'a, str>>,
+    description: Option<&'a RawValue>,
+    modified: Option<String>,
+    dist_tags: HashMap<String, String>,
+    versions: Option<SinglePassVersions<'a>>,
+    time: Option<&'a RawValue>,
+    downloads: Option<&'a RawValue>,
+    distribution_mode: Option<&'a RawValue>,
+    package_type: Option<&'a RawValue>,
+    latest_version: Option<&'a RawValue>,
+    ecosystem: Option<&'a RawValue>,
+}
+
+impl<'de, F: Fn(&str) -> bool> DeserializeSeed<'de> for SinglePassCatalog<'_, F> {
+    type Value = SinglePassParsed<'de>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de, F: Fn(&str) -> bool> Visitor<'de> for SinglePassCatalog<'_, F> {
+    type Value = SinglePassParsed<'de>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("npm packument catalog object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        const SEEN_NAME: u16 = 1 << 0;
+        const SEEN_DESCRIPTION: u16 = 1 << 1;
+        const SEEN_MODIFIED: u16 = 1 << 2;
+        const SEEN_DIST_TAGS: u16 = 1 << 3;
+        const SEEN_VERSIONS: u16 = 1 << 4;
+        const SEEN_TIME: u16 = 1 << 5;
+        const SEEN_DOWNLOADS: u16 = 1 << 6;
+        const SEEN_DISTRIBUTION_MODE: u16 = 1 << 7;
+        const SEEN_PACKAGE_TYPE: u16 = 1 << 8;
+        const SEEN_LATEST_VERSION: u16 = 1 << 9;
+        const SEEN_ECOSYSTEM: u16 = 1 << 10;
+
+        let mut seen: u16 = 0;
+        let mut mark = |bit: u16, field: &'static str| -> Result<(), M::Error> {
+            if seen & bit != 0 {
+                return Err(serde::de::Error::duplicate_field(field));
+            }
+            seen |= bit;
+            Ok(())
+        };
+
+        let mut out = SinglePassParsed {
+            name: None,
+            description: None,
+            modified: None,
+            dist_tags: HashMap::new(),
+            versions: None,
+            time: None,
+            downloads: None,
+            distribution_mode: None,
+            package_type: None,
+            latest_version: None,
+            ecosystem: None,
+        };
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "name" => {
+                    mark(SEEN_NAME, "name")?;
+                    let parsed_name = map.next_value::<Cow<'de, str>>()?;
+                    if parsed_name != self.expected_name {
+                        return Err(serde::de::Error::custom(
+                            "package history identity does not match request",
+                        ));
+                    }
+                    out.name = Some(parsed_name);
+                }
+                "description" => {
+                    mark(SEEN_DESCRIPTION, "description")?;
+                    out.description = map.next_value()?;
+                }
+                "modified" => {
+                    mark(SEEN_MODIFIED, "modified")?;
+                    out.modified = map.next_value()?;
+                }
+                "dist-tags" => {
+                    mark(SEEN_DIST_TAGS, "dist-tags")?;
+                    out.dist_tags = map.next_value()?;
+                }
+                "versions" => {
+                    mark(SEEN_VERSIONS, "versions")?;
+                    // Standard npm packuments place `dist-tags` before
+                    // `versions`. Stream `versions` directly through
+                    // `PreferredVersions` in a single pass instead of scanning
+                    // the multi-megabyte map twice via `&RawValue`.
+                    if let Some(latest) = out
+                        .dist_tags
+                        .get("latest")
+                        .filter(|latest| (self.accepts)(latest))
+                        .cloned()
+                    {
+                        out.versions = map
+                            .next_value_seed(OptionalPreferredVersions { latest: &latest })?
+                            .map(|selected| SinglePassVersions::Selected { latest, selected });
+                    } else {
+                        out.versions = map
+                            .next_value::<Option<&'de RawValue>>()?
+                            .map(SinglePassVersions::Raw);
+                    }
+                }
+                "time" => {
+                    mark(SEEN_TIME, "time")?;
+                    out.time = map.next_value()?;
+                }
+                "downloads" => {
+                    mark(SEEN_DOWNLOADS, "downloads")?;
+                    out.downloads = map.next_value()?;
+                }
+                "distributionMode" => {
+                    mark(SEEN_DISTRIBUTION_MODE, "distributionMode")?;
+                    out.distribution_mode = map.next_value()?;
+                }
+                "packageType" => {
+                    mark(SEEN_PACKAGE_TYPE, "packageType")?;
+                    out.package_type = map.next_value()?;
+                }
+                "latestVersion" => {
+                    mark(SEEN_LATEST_VERSION, "latestVersion")?;
+                    out.latest_version = map.next_value()?;
+                }
+                "ecosystem" => {
+                    mark(SEEN_ECOSYSTEM, "ecosystem")?;
+                    out.ecosystem = map.next_value()?;
+                }
+                _ => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 fn parse_preferred(
     bytes: &[u8],
     name: &str,
     accepts: &impl Fn(&str) -> bool,
 ) -> Result<PreferredMetadata, serde_json::Error> {
-    let catalog: Catalog<'_> = serde_json::from_slice(bytes)?;
-    if catalog.name != name {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let parsed = SinglePassCatalog {
+        expected_name: name,
+        accepts,
+    }
+    .deserialize(&mut deserializer)?;
+    deserializer.end()?;
+
+    let Some(parsed_name) = parsed.name else {
+        return Err(serde::de::Error::missing_field("name"));
+    };
+    if parsed_name != name {
         return Err(serde_json::Error::custom(
             "package history identity does not match request",
         ));
     }
-    let full = |catalog: Catalog<'_>| -> Result<PreferredMetadata, serde_json::Error> {
-        let metadata = if let Some(raw_versions) = catalog.versions {
+    let full = |raw_versions: Option<&RawValue>,
+                parsed_name: Cow<'_, str>,
+                modified: Option<String>,
+                dist_tags: HashMap<String, String>,
+                description: Option<&RawValue>,
+                time_raw: Option<&RawValue>,
+                downloads_raw: Option<&RawValue>,
+                distribution_mode: Option<&RawValue>,
+                package_type: Option<&RawValue>,
+                latest_version: Option<&RawValue>,
+                ecosystem: Option<&RawValue>|
+     -> Result<PreferredMetadata, serde_json::Error> {
+        let metadata = if let Some(raw_versions) = raw_versions {
             let versions = resolver_cache::deserialize_versions_str(raw_versions.get())?;
-            let time: HashMap<String, String> = match catalog.time {
-                Some(raw_time) => serde_json::from_str(raw_time.get())?,
+            let time: HashMap<String, String> = match time_raw {
+                Some(raw_time) => {
+                    serde_json::from_str::<Option<HashMap<String, String>>>(raw_time.get())?
+                        .unwrap_or_default()
+                }
                 None => HashMap::new(),
             };
             let parse_opt = |raw: Option<&RawValue>| -> Result<Option<String>, serde_json::Error> {
@@ -228,23 +426,23 @@ fn parse_preferred(
                     None => Ok(None),
                 }
             };
-            let downloads: Option<u64> = match catalog.downloads {
+            let downloads: Option<u64> = match downloads_raw {
                 Some(raw) => serde_json::from_str(raw.get())?,
                 None => None,
             };
             PackageMetadata {
-                name: catalog.name.into_owned(),
-                description: parse_opt(catalog.description)?,
-                modified: catalog.modified,
-                dist_tags: catalog.dist_tags,
+                name: parsed_name.into_owned(),
+                description: parse_opt(description)?,
+                modified,
+                dist_tags,
                 versions,
                 time,
                 downloads,
-                distribution_mode: parse_opt(catalog.distribution_mode)?,
-                package_type: parse_opt(catalog.package_type)?,
-                latest_version: parse_opt(catalog.latest_version)?,
+                distribution_mode: parse_opt(distribution_mode)?,
+                package_type: parse_opt(package_type)?,
+                latest_version: parse_opt(latest_version)?,
                 latest_hint: Default::default(),
-                ecosystem: parse_opt(catalog.ecosystem)?,
+                ecosystem: parse_opt(ecosystem)?,
             }
         } else {
             serde_json::from_slice::<resolver_cache::ResolverMetadata>(bytes)?.0
@@ -259,22 +457,59 @@ fn parse_preferred(
             versions_complete: true,
         })
     };
-    let Some(latest) = catalog
-        .dist_tags
-        .get("latest")
-        .filter(|latest| accepts(latest))
-        .cloned()
-    else {
-        return full(catalog);
+
+    let (latest, selected, raw_fallback) = match parsed.versions {
+        Some(SinglePassVersions::Selected { latest, selected }) => {
+            (Some(latest), Some(selected), None)
+        }
+        Some(SinglePassVersions::Raw(records)) => {
+            if let Some(latest) = parsed
+                .dist_tags
+                .get("latest")
+                .filter(|latest| accepts(latest))
+                .cloned()
+            {
+                let mut v_deserializer = serde_json::Deserializer::from_str(records.get());
+                let selected =
+                    PreferredVersions { latest: &latest }.deserialize(&mut v_deserializer)?;
+                v_deserializer.end()?;
+                (Some(latest), Some(selected), Some(records))
+            } else {
+                (None, None, Some(records))
+            }
+        }
+        None => (None, None, None),
     };
-    let Some(records) = catalog.versions else {
-        return full(catalog);
+
+    let (Some(latest), Some(selected)) = (latest, selected) else {
+        return full(
+            raw_fallback,
+            parsed_name,
+            parsed.modified,
+            parsed.dist_tags,
+            parsed.description,
+            parsed.time,
+            parsed.downloads,
+            parsed.distribution_mode,
+            parsed.package_type,
+            parsed.latest_version,
+            parsed.ecosystem,
+        );
     };
-    let mut deserializer = serde_json::Deserializer::from_str(records.get());
-    let selected = PreferredVersions { latest: &latest }.deserialize(&mut deserializer)?;
-    deserializer.end()?;
     let Some(latest_record) = selected.latest else {
-        return full(catalog);
+        return full(
+            raw_fallback,
+            parsed_name,
+            parsed.modified,
+            parsed.dist_tags,
+            parsed.description,
+            parsed.time,
+            parsed.downloads,
+            parsed.distribution_mode,
+            parsed.package_type,
+            parsed.latest_version,
+            parsed.ecosystem,
+        );
     };
     let mut versions = HashMap::with_capacity(2);
     for (version, record) in std::iter::once((latest.clone(), latest_record)).chain(
@@ -285,16 +520,28 @@ fn parse_preferred(
         let manifest: VersionMetadata =
             serde_json::from_str::<resolver_cache::ResolverVersion>(record.get())?.0;
         if manifest.name != name || manifest.version != version {
-            return full(catalog);
+            return full(
+                raw_fallback,
+                parsed_name,
+                parsed.modified,
+                parsed.dist_tags,
+                parsed.description,
+                parsed.time,
+                parsed.downloads,
+                parsed.distribution_mode,
+                parsed.package_type,
+                parsed.latest_version,
+                parsed.ecosystem,
+            );
         }
         versions.insert(version, manifest);
     }
-    Ok(PreferredMetadata {
+    let result = PreferredMetadata {
         metadata: PackageMetadata {
             name: name.to_owned(),
             description: None,
-            modified: catalog.modified,
-            dist_tags: catalog.dist_tags,
+            modified: parsed.modified,
+            dist_tags: parsed.dist_tags,
             versions,
             time: HashMap::new(),
             downloads: None,
@@ -305,7 +552,25 @@ fn parse_preferred(
             ecosystem: None,
         },
         versions_complete: false,
-    })
+    };
+    if result.metadata.dist_tags.get("latest").map(String::as_str) != Some(latest.as_str())
+        || !result.is_valid(name)
+    {
+        return full(
+            raw_fallback,
+            parsed_name,
+            result.metadata.modified,
+            result.metadata.dist_tags,
+            parsed.description,
+            parsed.time,
+            parsed.downloads,
+            parsed.distribution_mode,
+            parsed.package_type,
+            parsed.latest_version,
+            parsed.ecosystem,
+        );
+    }
+    Ok(result)
 }
 
 /// A package history read from the preferred or complete cache.
@@ -2528,5 +2793,63 @@ mod tests {
         );
         assert!(!parsed.versions_complete);
         assert!(parsed.metadata.versions.contains_key("1.0.0"));
+    }
+
+    #[test]
+    fn preferred_single_pass_rejects_duplicate_dist_tags() {
+        let raw = br#"{"name":"pkg","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"name":"pkg","version":"1.0.0"}},"dist-tags":{"latest":"9.9.9"}}"#;
+        assert!(
+            parse_preferred(raw, "pkg", &|_| true).is_err(),
+            "duplicate top-level dist-tags key must be rejected"
+        );
+    }
+
+    #[test]
+    fn preferred_single_pass_delegates_null_versions_to_full_fallback() {
+        let raw = br#"{"name":"pkg","dist-tags":{"latest":"1.0.0"},"versions":null}"#;
+        let err = parse_preferred(raw, "pkg", &|_| true)
+            .err()
+            .expect("ResolverMetadata rejects versions: null");
+        assert!(
+            err.to_string().contains("cached package versions"),
+            "SinglePassCatalog must delegate versions: null to full ResolverMetadata fallback, got: {err}"
+        );
+        let missing = br#"{"name":"pkg","dist-tags":{"latest":"1.0.0"}}"#;
+        let parsed = parse_preferred(missing, "pkg", &|_| true)
+            .expect("missing versions field should fall back cleanly");
+        assert!(parsed.versions_complete);
+        assert!(parsed.metadata.versions.is_empty());
+    }
+
+    #[test]
+    fn preferred_single_version_envelope_seed_decodes_cached_preferred_entry() {
+        use serde::de::DeserializeSeed as _;
+
+        let envelope = serde_json::json!({
+            "metadata": {
+                "name": "pkg",
+                "dist-tags": { "latest": "2.0.0" },
+                "versions": {
+                    "2.0.0": {
+                        "name": "pkg",
+                        "version": "2.0.0",
+                        "dist": {
+                            "tarball": "https://registry.npmjs.org/pkg/-/pkg-2.0.0.tgz",
+                            "integrity": "sha512-AAAA"
+                        }
+                    }
+                }
+            },
+            "versions_complete": false
+        });
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        let mut de = serde_json::Deserializer::from_slice(&bytes);
+        let seed = super::super::version_selection::PreferredSingleVersionPackumentSeed {
+            expected_name: "pkg".to_string(),
+            target_version: "2.0.0".to_string(),
+        };
+        let doc = seed.deserialize(&mut de).unwrap();
+        assert_eq!(doc.name, "pkg");
+        assert!(doc.versions.contains_key("2.0.0"));
     }
 }

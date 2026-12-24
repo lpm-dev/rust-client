@@ -253,12 +253,13 @@ pub(super) fn extract(
     )
 }
 
-pub(super) fn extract_private_staging(
+pub(super) fn extract_private_staging<E: ExtractionRecord>(
     reader: impl Read + Send,
     target_dir: &Path,
     limits: ExtractionLimits,
+    compute_blake3: bool,
     cancel_input: impl FnOnce(),
-) -> Result<crate::Extraction<ExtractedFileDigest>, LpmError> {
+) -> Result<crate::Extraction<E>, LpmError> {
     with_decoder(
         reader,
         StreamFormat::Gzip,
@@ -277,7 +278,7 @@ pub(super) fn extract_private_staging(
                 decoded,
                 target_dir,
                 limits,
-                true,
+                compute_blake3,
                 |_, _| false,
                 |_| {},
                 InspectionMode::PrivateStagingWithoutCallback,
@@ -293,14 +294,15 @@ pub(super) fn extract_private_staging(
     )
 }
 
-pub(super) fn extract_private_staging_with_in_memory_inspector<P, I>(
+pub(super) fn extract_private_staging_with_in_memory_inspector<P, I, E: ExtractionRecord>(
     reader: impl Read + Send,
     target_dir: &Path,
     limits: ExtractionLimits,
+    compute_blake3: bool,
     buffer_predicate: P,
     inspector: I,
     cancel_input: impl FnOnce(),
-) -> Result<crate::Extraction<ExtractedFileDigest>, LpmError>
+) -> Result<crate::Extraction<E>, LpmError>
 where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(super::EntryInfo<'a>),
@@ -323,7 +325,7 @@ where
                 decoded,
                 target_dir,
                 limits,
-                true,
+                compute_blake3,
                 buffer_predicate,
                 inspector,
                 InspectionMode::PrivateStagingInMemory,

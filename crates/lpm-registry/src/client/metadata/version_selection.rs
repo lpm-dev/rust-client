@@ -346,6 +346,53 @@ impl<'de> Visitor<'de> for SingleVersionPackumentSeed {
     }
 }
 
+/// Envelope seed for `npm-direct-preferred` cache entries, which store
+/// `{"metadata": <PackageMetadata>, "versions_complete": bool}`.
+/// Delegates `"metadata"` directly to [`SingleVersionPackumentSeed`] so
+/// exact-version lookups can reuse preferred-cache entries without decoding
+/// the entire packument.
+pub(super) struct PreferredSingleVersionPackumentSeed {
+    pub(super) expected_name: String,
+    pub(super) target_version: String,
+}
+
+impl<'de> DeserializeSeed<'de> for PreferredSingleVersionPackumentSeed {
+    type Value = super::PackageMetadata;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PreferredSingleVersionPackumentSeed {
+    type Value = super::PackageMetadata;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a cached preferred metadata envelope")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut metadata: Option<super::PackageMetadata> = None;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key == "metadata" {
+                if metadata.is_some() {
+                    return Err(M::Error::duplicate_field("metadata"));
+                }
+                metadata = Some(map.next_value_seed(SingleVersionPackumentSeed {
+                    expected_name: self.expected_name.clone(),
+                    target_version: self.target_version.clone(),
+                })?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        metadata.ok_or_else(|| M::Error::missing_field("metadata"))
+    }
+}
+
 pub(super) struct StringSeed;
 
 impl<'de> DeserializeSeed<'de> for StringSeed {

@@ -597,17 +597,19 @@ async fn fetch_metadata_for_resolver_inner(
         }
     }
 
+    let info = Arc::new(info);
     if let Some(slot) = projection_slot
         && (!projection_hit || hydrated)
     {
-        client.store_metadata_projection(
-            slot,
-            ManifestProjection::encode(&info, &dist_tags, version_count),
-        );
+        let proj_info = Arc::clone(&info);
+        let proj_dist_tags = dist_tags.clone();
+        client.store_metadata_projection_deferred(slot, move || {
+            ManifestProjection::encode(&proj_info, &proj_dist_tags, version_count)
+        });
     }
 
     let mut fetched =
-        fetched_metadata_from_info(latest_version, dist_tags, info, include_speculation);
+        fetched_metadata_from_arc(latest_version, dist_tags, info, include_speculation);
     fetched.shared_fact = Some(Arc::clone(&fetched.info));
     if let Some(start) = total_start {
         timings.total_ms = start.elapsed().as_millis();
@@ -657,8 +659,8 @@ pub(super) async fn fetch_preferred_metadata_for_resolver(
     let versions_complete = preferred.versions_complete;
     let raw_fetch_ms = started.elapsed().as_millis();
     let parse_start = Instant::now();
-    let (projection, projection_hit) = match preferred.metadata {
-        lpm_registry::ResolutionMetadata::Projected(projection) => (projection, true),
+    let (projection, projection_slot, projection_hit) = match preferred.metadata {
+        lpm_registry::ResolutionMetadata::Projected(projection) => (projection, None, true),
         lpm_registry::ResolutionMetadata::Document {
             metadata,
             projection,
@@ -666,18 +668,13 @@ pub(super) async fn fetch_preferred_metadata_for_resolver(
             let version_count = metadata.versions.len() as u64;
             let dist_tags = metadata.dist_tags.clone();
             let info = parse_arc_metadata_to_cache_info(metadata, versions_complete);
-            if let Some(slot) = projection {
-                client.store_metadata_projection(
-                    slot,
-                    ManifestProjection::encode(&info, &dist_tags, version_count),
-                );
-            }
             (
                 ManifestProjection {
                     info,
                     dist_tags,
                     version_count,
                 },
+                projection,
                 false,
             )
         }
@@ -704,8 +701,16 @@ pub(super) async fn fetch_preferred_metadata_for_resolver(
     if !versions_complete {
         info.preferred_latest = info.latest_version.clone();
     }
+    let info = Arc::new(info);
+    if let Some(slot) = projection_slot {
+        let proj_info = Arc::clone(&info);
+        let proj_dist_tags = dist_tags.clone();
+        client.store_metadata_projection_deferred(slot, move || {
+            ManifestProjection::encode(&proj_info, &proj_dist_tags, version_count)
+        });
+    }
     let mut fetched =
-        fetched_metadata_from_info(latest_version, dist_tags, info, include_speculation);
+        fetched_metadata_from_arc(latest_version, dist_tags, info, include_speculation);
     fetched.shared_fact = Some(Arc::clone(&fetched.info));
     if trace_metadata_fetches {
         lpm_registry::timing::record_metadata_fetch_detail(
@@ -769,8 +774,8 @@ pub(super) async fn fetch_preferred_prefetch_metadata_for_resolver(
         {
             drop(permit);
             let versions_complete = preferred.versions_complete;
-            let projection = match preferred.metadata {
-                lpm_registry::ResolutionMetadata::Projected(projection) => projection,
+            let (projection, projection_slot) = match preferred.metadata {
+                lpm_registry::ResolutionMetadata::Projected(projection) => (projection, None),
                 lpm_registry::ResolutionMetadata::Document {
                     metadata,
                     projection,
@@ -778,23 +783,20 @@ pub(super) async fn fetch_preferred_prefetch_metadata_for_resolver(
                     let version_count = metadata.versions.len() as u64;
                     let dist_tags = metadata.dist_tags.clone();
                     let info = parse_arc_metadata_to_cache_info(metadata, versions_complete);
-                    if let Some(slot) = projection {
-                        client.store_metadata_projection(
-                            slot,
-                            ManifestProjection::encode(&info, &dist_tags, version_count),
-                        );
-                    }
-                    ManifestProjection {
-                        info,
-                        dist_tags,
-                        version_count,
-                    }
+                    (
+                        ManifestProjection {
+                            info,
+                            dist_tags,
+                            version_count,
+                        },
+                        projection,
+                    )
                 }
             };
             let ManifestProjection {
                 mut info,
                 dist_tags,
-                ..
+                version_count,
             } = projection;
             let latest_version = info.latest_version.clone();
             info.platform_metadata_complete |= preferred.platform_metadata_complete;
@@ -812,8 +814,16 @@ pub(super) async fn fetch_preferred_prefetch_metadata_for_resolver(
             if !versions_complete {
                 info.preferred_latest = info.latest_version.clone();
             }
+            let info = Arc::new(info);
+            if let Some(slot) = projection_slot {
+                let proj_info = Arc::clone(&info);
+                let proj_dist_tags = dist_tags.clone();
+                client.store_metadata_projection_deferred(slot, move || {
+                    ManifestProjection::encode(&proj_info, &proj_dist_tags, version_count)
+                });
+            }
             let mut fetched =
-                fetched_metadata_from_info(latest_version, dist_tags, info, include_speculation);
+                fetched_metadata_from_arc(latest_version, dist_tags, info, include_speculation);
             fetched.shared_fact = Some(Arc::clone(&fetched.info));
             return Ok(fetched);
         }

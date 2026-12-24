@@ -132,8 +132,16 @@ impl PendingUpdateCheck {
 }
 
 #[inline]
+fn env_flag_truthy(name: &str) -> bool {
+    std::env::var_os(name)
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+#[inline]
 fn update_checks_disabled() -> bool {
     std::env::var_os("LPM_NO_UPDATE_CHECK").is_some()
+        || env_flag_truthy("CI")
+        || env_flag_truthy("GITHUB_ACTIONS")
 }
 
 /// Unconditionally refresh the update cache. Called by the hidden

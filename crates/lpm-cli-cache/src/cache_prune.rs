@@ -117,6 +117,10 @@ pub struct PruneSummary {
     /// This is the logical sum of eligible file lengths. Hardlinks and
     /// copy-on-write extents can make the physical result smaller.
     pub bytes_freed_or_eligible: u64,
+    /// Adopted object segments whose owning `links/<key1>` is being pruned
+    /// while another surviving `links/<key2>` still references the same object.
+    /// Promoted back to `objects/<segment>` before deleting `link_entries_orphaned`.
+    pub(crate) adopted_objects_to_promote: Vec<String>,
     /// Increase in filesystem free space observed across an applied prune.
     /// `None` for dry-runs, unsupported platforms, or when unrelated writes
     /// make the before/after delta indeterminate.
@@ -434,6 +438,8 @@ fn merge_prune_summaries(mut left: PruneSummary, right: PruneSummary) -> PruneSu
         .saturating_add(right.object_entries_reachable);
     left.object_entries_orphaned
         .extend(right.object_entries_orphaned);
+    left.adopted_objects_to_promote
+        .extend(right.adopted_objects_to_promote);
     left.cas_trees_total = left.cas_trees_total.saturating_add(right.cas_trees_total);
     left.cas_tree_files_orphaned
         .extend(right.cas_tree_files_orphaned);
@@ -580,6 +586,12 @@ fn apply_plan(
         // tombstone sweep below still runs because it's independent
         // of project reachability.
         if !summary.registry_missing && !summary.registry_corrupt {
+            // Promote any adopted object back to `objects/<segment>` before
+            // deleting an orphaned `links/<key1>` that still backs another
+            // retained link entry (`links/<key2>`).
+            for segment in &summary.adopted_objects_to_promote {
+                v2_store.promote_adopted_object_segment_for_prune(segment)?;
+            }
             add_removed_bytes(
                 &mut summary.bytes_freed_or_eligible,
                 prune_tombstones.remove_directories(&summary.link_entries_orphaned)?,
@@ -1370,6 +1382,7 @@ fn compute_prune(
                 build_artifacts_total,
                 build_artifacts_orphaned,
                 bytes_freed_or_eligible,
+                adopted_objects_to_promote: Vec::new(),
                 observed_physical_bytes_freed: None,
                 tombstones_pending,
                 tombstones_swept: 0,
@@ -1542,11 +1555,20 @@ fn compute_prune(
         .iter()
         .map(|(_, segment)| segment.as_str())
         .collect::<HashSet<_>>();
-    if object_referenced_segments
-        .iter()
-        .any(|segment| !complete_objects.contains(segment))
-    {
-        return Err(LpmError::Store("cache prune: a retained package references a missing or incomplete source object; repair the store before pruning".into()));
+    let orphaned_link_paths: HashSet<&Path> =
+        link_entries_orphaned.iter().map(PathBuf::as_path).collect();
+    let mut adopted_objects_to_promote = Vec::new();
+    for segment in &object_referenced_segments {
+        if complete_objects.contains(segment) {
+            continue;
+        }
+        let Some(adopted_link_dir) = v2_store.adopted_link_dir_for_segment(segment) else {
+            return Err(LpmError::Store("cache prune: a retained package references a missing or incomplete source object; repair the store before pruning".into()));
+        };
+        object_entries_total += 1;
+        if build_full_plan && orphaned_link_paths.contains(adopted_link_dir.as_path()) {
+            adopted_objects_to_promote.push((*segment).to_owned());
+        }
     }
     for (object_dir, segment) in objects {
         object_entries_total += 1;
@@ -1618,6 +1640,7 @@ fn compute_prune(
             build_artifacts_total,
             build_artifacts_orphaned,
             bytes_freed_or_eligible,
+            adopted_objects_to_promote,
             observed_physical_bytes_freed: None,
             tombstones_pending,
             tombstones_swept: 0,
@@ -2350,7 +2373,7 @@ mod tests {
         let lpm_home = dir.path().join("lpm-home");
         std::fs::create_dir_all(&lpm_home).unwrap();
         let root = LpmRoot::from_dir(&lpm_home);
-        let store = V2Store::from_lpm_root(&root);
+        let store = V2Store::from_lpm_root(&root).with_direct_link_rename(false);
 
         // Two link entries; only one is reachable from a project.
         let used_sri = synthetic_sri(b"prune/used");
@@ -3231,7 +3254,7 @@ mod tests {
     fn prune_keeps_a_linked_member_entry_a_retained_package_reaches_without_an_object() {
         let dir = tempfile::tempdir().unwrap();
         let root = LpmRoot::from_dir(dir.path().join("lpm-home"));
-        let store = V2Store::from_lpm_root(&root);
+        let store = V2Store::from_lpm_root(&root).with_direct_link_rename(false);
         let member_key = key_for("member", "1.0.0");
         linked_member_entry(dir.path(), &store, &member_key);
         let consumer_key = entry_depending_on_member(&store, &member_key);
@@ -3567,6 +3590,113 @@ mod tests {
         for orphan in &orphan_dirs {
             assert!(!orphan.exists());
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn cache_prune_promotes_adopted_object_when_owning_link_pruned_and_sibling_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_home = dir.path().join("lpm-home");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let root = LpmRoot::from_dir(&lpm_home);
+        let default_v2 = V2Store::from_lpm_root_for_version(&root, lpm_store::StoreVersion::V2);
+        let store = V2Store::at_with_policies(
+            default_v2.paths().root().to_path_buf(),
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            lpm_store::SecurityAnalysisPolicy::Disabled,
+        );
+        if !store.uses_direct_link_rename() {
+            return;
+        }
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (rel, body) in [
+                (
+                    "package/package.json",
+                    br#"{"name":"adopted-prune-pkg","version":"1.0.0"}"#.as_slice(),
+                ),
+                ("package/index.js", b"module.exports = 42;\n".as_slice()),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, rel, body).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar_bytes).unwrap();
+        let tarball = gz.finish().unwrap();
+
+        let (object_path, sri, _) = store.extract_object_from_bytes(&tarball, None).unwrap();
+        let canonical_object_dir = store.paths().object_dir(&sri).unwrap();
+
+        let key1 = Arc::new(GraphKey::from_recorded(
+            "adopted-prune-pkg",
+            "1.0.0",
+            [0x11; 32],
+        ));
+        let key2 = Arc::new(GraphKey::from_recorded(
+            "adopted-prune-pkg",
+            "1.0.0",
+            [0x22; 32],
+        ));
+        let entry1 = store
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: Arc::clone(&key1),
+                source_sri: sri.clone(),
+                object_dir: object_path,
+                deps: Vec::new(),
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        assert!(!canonical_object_dir.exists());
+
+        let entry2 = store
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: Arc::clone(&key2),
+                source_sri: sri.clone(),
+                object_dir: canonical_object_dir.clone(),
+                deps: Vec::new(),
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        assert!(entry2.link_dir.exists());
+
+        let project = dir.path().join("project");
+        synthesize_project(
+            &project,
+            &store,
+            &[("adopted-prune-pkg", Arc::clone(&key2))],
+        );
+        known_projects::register(&root.known_projects(), &project).unwrap();
+
+        let flags = PruneFlags {
+            apply: true,
+            ..PruneFlags::default()
+        };
+        let summary = run_locked(&root, &store, &flags, None, true, None).unwrap();
+
+        assert!(
+            !entry1.link_dir.exists(),
+            "orphaned owning link entry key1 must be pruned"
+        );
+        assert!(
+            entry2.link_dir.exists(),
+            "reachable sibling link entry key2 must survive"
+        );
+        assert!(
+            canonical_object_dir.join("index.js").is_file(),
+            "adopted object must be promoted back to objects/<sri> before deleting key1"
+        );
+        assert!(
+            store.reusable_object(&sri).unwrap().is_some(),
+            "promoted object must remain reusable after prune"
+        );
+        assert_eq!(summary.adopted_objects_to_promote.len(), 1);
     }
 
     #[test]

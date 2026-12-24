@@ -146,7 +146,7 @@ pub(super) fn enqueue_child_deps(
                 return Err(error);
             }
 
-            let range = match NpmRange::parse_registry_spec(range_str) {
+            let range = match state.parse_registry_spec_cached(range_str) {
                 Ok(r) => r,
                 Err(e) => {
                     let ver_str = version.to_string();
@@ -414,7 +414,7 @@ pub(super) fn enqueue_child_deps(
                 });
             }
 
-            let range = match NpmRange::parse_registry_spec(peer_range_str) {
+            let range = match state.parse_registry_spec_cached(peer_range_str) {
                 Ok(r) => r,
                 Err(e) => {
                     let ver_str = version.to_string();

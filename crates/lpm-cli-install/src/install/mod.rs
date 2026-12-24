@@ -2983,20 +2983,37 @@ async fn run_with_options_under_store_lock(
     // capture a cheap clone alongside the v1 `store_ref`. Holding
     // it as `Option<Arc<…>>` keeps the v1 rollback path
     // allocation-free.
-    let store_v2_handle: Option<std::sync::Arc<lpm_store::v2::Store>> =
-        if store_version.uses_virtual_store() {
-            Some(std::sync::Arc::new(
-                lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
+    let store_v2_handle: Option<std::sync::Arc<lpm_store::v2::Store>> = if store_version
+        .uses_virtual_store()
+    {
+        Some(
+            if let Some(coordinator) = workspace_materialization::current() {
+                let shared = coordinator.shared_v2_store(
                     lpm_root,
                     store_version,
                     object_integrity_policy,
                     security_analysis_policy,
+                );
+                if force {
+                    std::sync::Arc::new(shared.as_ref().clone().with_warm_link_index_bypassed(true))
+                } else {
+                    shared
+                }
+            } else {
+                std::sync::Arc::new(
+                    lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
+                        lpm_root,
+                        store_version,
+                        object_integrity_policy,
+                        security_analysis_policy,
+                    )
+                    .with_warm_link_index_bypassed(force),
                 )
-                .with_warm_link_index_bypassed(force),
-            ))
-        } else {
-            None
-        };
+            },
+        )
+    } else {
+        None
+    };
     if store_v2_handle.is_some() {
         tracing::info!(store_version = %store_version, "routing object extracts to virtual store");
     }
@@ -3212,7 +3229,10 @@ async fn run_with_options_under_store_lock(
 
     let _signing_secret =
         (!skip_node_modules_mutation).then(crate::build_state::SigningSecretPreparation::start);
-    let fetch_coord: Arc<FetchCoordinator> = FetchCoordinator::process_global();
+    let fetch_coord: Arc<FetchCoordinator> = workspace_materialization::current()
+        .map_or_else(FetchCoordinator::new_install_session, |coordinator| {
+            coordinator.fetch_coordinator()
+        });
 
     let mut resolver_policy = resolver_policy;
     if let Some(setting) = release_age_setting
@@ -3334,6 +3354,7 @@ async fn run_with_options_under_store_lock(
         auto_isolated_peer_conflicts,
         linker_mode,
         deferred_engine_check,
+        link_preclone_guard,
     } = online_resolution?;
     if !used_lockfile && requested_add_count.is_none() {
         warn_lowest_direct_unbounded_ranges(
@@ -3657,6 +3678,29 @@ async fn run_with_options_under_store_lock(
     } else {
         0
     };
+    // Drain the workspace-shared union download stream BEFORE taking one of
+    // the bounded post-union materialization permits, so the importer carrying
+    // the shared join (often a tiny member) does not hold a materialization
+    // lane idle while every member's tarballs finish downloading.
+    let preclassification_overlap_drain = if workspace_fetch_is_shared {
+        if !force
+            && let (Some(coordinator), Some(store_v2)) = (
+                workspace_materialization::current().as_ref(),
+                store_v2_handle.as_ref(),
+            )
+        {
+            coordinator.start_union_object_validation(Arc::clone(store_v2));
+        }
+        Some(
+            fetch_overlap_join
+                .take()
+                .expect("workspace-shared overlap join is present")
+                .drain()
+                .await?,
+        )
+    } else {
+        None
+    };
     // Bound concurrent post-union fetch+link materializations after all
     // cross-member resolution coordination (union barrier, root peer
     // reconciliation, finish_resolution) has completed so 300+ members don't
@@ -3718,6 +3762,7 @@ async fn run_with_options_under_store_lock(
         install_accounting,
         speculation_join,
         fetch_overlap_join,
+        preclassification_overlap_drain,
         spec_tracker,
         gate_stats: gate_stats.clone(),
         current_patches: &current_patches,
@@ -3774,6 +3819,7 @@ async fn run_with_options_under_store_lock(
         verified_provenance_for_lockfile,
         fresh_urls,
         proven_pins,
+        blocked_set_prefetch,
     } = match deferred_engine_check {
         // A mismatch fails the install without waiting for the downloads.
         Some(check) => {
@@ -3854,9 +3900,9 @@ async fn run_with_options_under_store_lock(
         event_driven_link,
         event_link_handles,
         v2_mode,
-        store_v2: store_v2_handle.as_deref(),
+        store_v2: store_v2_handle.clone(),
         v2_event_driven,
-        v2_plan: v2_plan.as_deref(),
+        v2_plan: v2_plan.clone(),
         v2_event_link_handles,
         prepared_v2_link_tasks,
         v2_link_task_timings: &mut v2_link_task_timings,
@@ -3874,8 +3920,8 @@ async fn run_with_options_under_store_lock(
     .await?;
     // Every link entry this install needs is populated; copies made for it
     // that no entry took go once no other pipeline in the process uses them.
-    if let Some(store) = store_v2_handle.as_ref() {
-        store.finish_link_preclones();
+    if let Some(guard) = link_preclone_guard {
+        let _ = tokio::task::spawn_blocking(move || guard.finish()).await;
     }
     let mut link_result = link_phase.link_result;
     let pre_sealed_patch_counts = link_phase.pre_sealed_patch_counts;
@@ -3967,6 +4013,7 @@ async fn run_with_options_under_store_lock(
             &packages,
             &link_result.materialized,
             store_v2_handle.as_deref(),
+            !applied_patches.is_empty(),
         )
     });
 
@@ -4011,6 +4058,7 @@ async fn run_with_options_under_store_lock(
         json_output,
         lpm_root,
         scriptless_pkg_dirs: verified_scriptless_pkg_dirs.as_ref(),
+        blocked_set_prefetch: blocked_set_prefetch.as_deref(),
     })
     .await?;
 

@@ -9,8 +9,8 @@ pub const MAX_COMPRESSED_TARBALL_SPOOL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub(super) const COMPRESSED_TARBALL_SPOOL_PERMIT_BYTES: u64 = 64 * 1024;
 /// Maximum compressed tarball size eligible for in-memory buffering before
 /// falling back to a temporary file spool.
-pub const MAX_IN_MEMORY_TARBALL_BYTES: u64 = 512 * 1024;
-const IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_IN_MEMORY_TARBALL_BYTES: u64 = 2 * 1024 * 1024;
+const IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 24 * 1024 * 1024;
 const IN_MEMORY_TARBALL_PERMIT_BYTES: u64 = 16 * 1024;
 
 pub(super) fn in_memory_tarball_permits(bytes: u64) -> usize {

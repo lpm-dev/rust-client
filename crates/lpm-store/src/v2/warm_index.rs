@@ -264,9 +264,9 @@ impl WarmLinkIndex {
         let path = store_root.join(WARM_INDEX_FILENAME);
         let lock_path = store_root.join(WARM_INDEX_LOCK_FILENAME);
         let entries = if enabled {
-            lpm_common::read_file_capped(&path, WARM_INDEX_MAX_BYTES)
+            lpm_common::read_file_capped_unlinked(&path, WARM_INDEX_MAX_BYTES)
                 .ok()
-                .and_then(|bytes| decode_warm_index(&bytes))
+                .and_then(|(bytes, _)| decode_warm_index(&bytes))
                 .unwrap_or_default()
         } else {
             DigestMap::default()
@@ -335,6 +335,9 @@ impl WarmLinkIndex {
         if !self.enabled || expected_old == updated {
             return;
         }
+        if self.pending_removals.contains(&key) || self.entries.get(&key) != Some(&expected_old) {
+            return;
+        }
         self.entries.insert(key, updated);
         if let std::collections::hash_map::Entry::Occupied(mut e) = self.pending_inserts.entry(key)
         {
@@ -363,15 +366,148 @@ impl WarmLinkIndex {
         }
     }
 
-    pub(crate) fn flush(&mut self) {
+    pub(crate) fn take_flush_snapshot(&mut self) -> Option<WarmLinkFlushSnapshot> {
         if !self.enabled
             || (!self.dirty
                 && self.pending_inserts.is_empty()
                 && self.pending_updates.is_empty()
                 && self.pending_removals.is_empty())
         {
+            return None;
+        }
+        let pending_inserts = std::mem::take(&mut self.pending_inserts);
+        let pending_updates = std::mem::take(&mut self.pending_updates);
+        let pending_removals = std::mem::take(&mut self.pending_removals);
+        let baseline_entries = pending_inserts
+            .keys()
+            .filter_map(|key| self.baseline_entries.get(key).map(|rec| (*key, *rec)))
+            .collect();
+        self.dirty = false;
+        Some(WarmLinkFlushSnapshot {
+            path: self.path.clone(),
+            lock_path: self.lock_path.clone(),
+            pending_inserts,
+            pending_updates,
+            pending_removals,
+            baseline_entries,
+        })
+    }
+
+    pub(crate) fn finish_flush_snapshot(&mut self, merged: DigestMap<WarmLinkRecord>) {
+        // Re-apply any concurrent local edits made while the disk flush ran
+        // outside the RwLock, keeping in-memory state consistent with disk.
+        self.baseline_entries = merged.clone();
+        let mut next = merged;
+        for key in &self.pending_removals {
+            next.remove(key);
+        }
+        let mut stale_updates = Vec::new();
+        for (&key, &(expected_old, updated)) in &self.pending_updates {
+            if next.get(&key) == Some(&expected_old) {
+                next.insert(key, updated);
+            } else {
+                stale_updates.push(key);
+            }
+        }
+        for key in stale_updates {
+            self.pending_updates.remove(&key);
+        }
+        for (&key, &record) in &self.pending_inserts {
+            next.insert(key, record);
+        }
+        self.entries = next;
+    }
+
+    pub(crate) fn restore_failed_flush_snapshot(&mut self, snapshot: WarmLinkFlushSnapshot) {
+        for key in snapshot.pending_removals {
+            if !self.pending_inserts.contains_key(&key) {
+                self.pending_removals.insert(key);
+                self.pending_updates.remove(&key);
+                self.entries.remove(&key);
+            }
+        }
+        for (key, (orig, updated)) in snapshot.pending_updates {
+            if !self.pending_removals.contains(&key) && !self.pending_inserts.contains_key(&key) {
+                self.pending_updates
+                    .entry(key)
+                    .and_modify(|(existing_orig, _)| *existing_orig = orig)
+                    .or_insert((orig, updated));
+            }
+        }
+        for (key, record) in snapshot.pending_inserts {
+            if !self.pending_removals.contains(&key) {
+                if let Some((_, newer)) = self.pending_updates.remove(&key) {
+                    self.pending_inserts.insert(key, newer);
+                } else {
+                    self.pending_inserts.entry(key).or_insert(record);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&mut self) {
+        if let Some(snapshot) = self.take_flush_snapshot() {
+            match snapshot.flush_to_disk() {
+                Ok(merged) => self.finish_flush_snapshot(merged),
+                Err(snapshot) => self.restore_failed_flush_snapshot(*snapshot),
+            }
+        }
+    }
+
+    /// Apply tombstone removals directly to an existing on-disk index without
+    /// creating a new index or lock file when no index exists yet.
+    pub(crate) fn flush_removals_if_exists(store_root: &Path, keys: &[[u8; 32]]) {
+        if keys.is_empty() {
             return;
         }
+        let path = store_root.join(WARM_INDEX_FILENAME);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            return;
+        }
+        let lock_path = store_root.join(WARM_INDEX_LOCK_FILENAME);
+        let Ok(Some(_guard)) = lpm_common::acquire_single_file_exclusive_lock_within(
+            &lock_path,
+            WARM_INDEX_LOCK_TIMEOUT,
+        ) else {
+            return;
+        };
+        let Some(mut merged) = lpm_common::read_file_capped_unlinked(&path, WARM_INDEX_MAX_BYTES)
+            .ok()
+            .and_then(|(bytes, _)| decode_warm_index(&bytes))
+        else {
+            return;
+        };
+        let mut changed = false;
+        for key in keys {
+            if merged.remove(key).is_some() {
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        let encoded = encode_warm_index(&merged);
+        let _ = lpm_common::write_file_atomic_with_options(
+            &path,
+            encoded,
+            lpm_common::AtomicWriteOptions::new().owner_only(),
+        );
+    }
+}
+
+pub(crate) struct WarmLinkFlushSnapshot {
+    path: PathBuf,
+    lock_path: PathBuf,
+    pending_inserts: DigestMap<WarmLinkRecord>,
+    pending_updates: DigestMap<(WarmLinkRecord, WarmLinkRecord)>,
+    pending_removals: HashSet<[u8; 32], DigestBuildHasher>,
+    baseline_entries: DigestMap<WarmLinkRecord>,
+}
+
+impl WarmLinkFlushSnapshot {
+    pub(crate) fn flush_to_disk(self) -> Result<DigestMap<WarmLinkRecord>, Box<Self>> {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -381,11 +517,11 @@ impl WarmLinkIndex {
             &self.lock_path,
             WARM_INDEX_LOCK_TIMEOUT,
         ) else {
-            return;
+            return Err(Box::new(self));
         };
-        let mut merged = lpm_common::read_file_capped(&self.path, WARM_INDEX_MAX_BYTES)
+        let mut merged = lpm_common::read_file_capped_unlinked(&self.path, WARM_INDEX_MAX_BYTES)
             .ok()
-            .and_then(|bytes| decode_warm_index(&bytes))
+            .and_then(|(bytes, _)| decode_warm_index(&bytes))
             .unwrap_or_default();
         let mut changed = false;
         for key in &self.pending_removals {
@@ -421,13 +557,7 @@ impl WarmLinkIndex {
             }
         }
         if !changed {
-            self.baseline_entries = merged.clone();
-            self.entries = merged;
-            self.pending_inserts.clear();
-            self.pending_updates.clear();
-            self.pending_removals.clear();
-            self.dirty = false;
-            return;
+            return Ok(merged);
         }
         let encoded = encode_warm_index(&merged);
         if lpm_common::write_file_atomic_with_options(
@@ -437,53 +567,10 @@ impl WarmLinkIndex {
         )
         .is_ok()
         {
-            self.baseline_entries = merged.clone();
-            self.entries = merged;
-            self.pending_inserts.clear();
-            self.pending_updates.clear();
-            self.pending_removals.clear();
-            self.dirty = false;
+            Ok(merged)
+        } else {
+            Err(Box::new(self))
         }
-    }
-
-    /// Apply tombstone removals directly to an existing on-disk index without
-    /// creating a new index or lock file when no index exists yet.
-    pub(crate) fn flush_removals_if_exists(store_root: &Path, keys: &[[u8; 32]]) {
-        if keys.is_empty() {
-            return;
-        }
-        let path = store_root.join(WARM_INDEX_FILENAME);
-        if !path.is_file() {
-            return;
-        }
-        let lock_path = store_root.join(WARM_INDEX_LOCK_FILENAME);
-        let Ok(Some(_guard)) = lpm_common::acquire_single_file_exclusive_lock_within(
-            &lock_path,
-            WARM_INDEX_LOCK_TIMEOUT,
-        ) else {
-            return;
-        };
-        let Some(mut merged) = lpm_common::read_file_capped(&path, WARM_INDEX_MAX_BYTES)
-            .ok()
-            .and_then(|bytes| decode_warm_index(&bytes))
-        else {
-            return;
-        };
-        let mut changed = false;
-        for key in keys {
-            if merged.remove(key).is_some() {
-                changed = true;
-            }
-        }
-        if !changed {
-            return;
-        }
-        let encoded = encode_warm_index(&merged);
-        let _ = lpm_common::write_file_atomic_with_options(
-            &path,
-            encoded,
-            lpm_common::AtomicWriteOptions::new().owner_only(),
-        );
     }
 }
 
@@ -1013,5 +1100,51 @@ mod tests {
         let empty_dir = tempfile::tempdir().unwrap();
         WarmLinkIndex::flush_removals_if_exists(empty_dir.path(), &[[0xaa; 32]]);
         assert!(!empty_dir.path().join(WARM_INDEX_FILENAME).exists());
+    }
+
+    #[test]
+    fn warm_index_update_existing_ignores_tombstone_and_restores_chained_failed_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_v0 = WarmLinkRecord {
+            source_sri_hash: [1; 32],
+            deps_hash: [2; 32],
+            pkg_dir_stamp: sample_stamp(10, 100, 1),
+            pkg_json_stamp: sample_stamp(10, 200, 2),
+            sidecar_stamp: sample_stamp(10, 300, 3),
+            snapshot_stamp: sample_stamp(10, 400, 4),
+            dep_dirs_fingerprint: [3; 16],
+            captured_at_secs: 20,
+            captured_at_nanos: 0,
+            flags: 0,
+        };
+        let rec_v1 = WarmLinkRecord {
+            sidecar_stamp: sample_stamp(20, 500, 3),
+            ..rec_v0
+        };
+        let rec_v2 = WarmLinkRecord {
+            sidecar_stamp: sample_stamp(30, 600, 3),
+            ..rec_v0
+        };
+
+        let mut idx = WarmLinkIndex::load(dir.path());
+        idx.insert([0x11; 32], rec_v0);
+        idx.flush();
+
+        // Removing a key prevents a stale concurrent `update_existing` from resurrecting it.
+        idx.remove(&[0x11; 32]);
+        idx.update_existing([0x11; 32], rec_v0, rec_v1);
+        assert_eq!(idx.get(&[0x11; 32]), None);
+
+        // Chained updates across a failed flush preserve original base `rec_v0` -> `rec_v2`.
+        idx.insert([0x22; 32], rec_v0);
+        idx.flush();
+        idx.update_existing([0x22; 32], rec_v0, rec_v1);
+        let failed_snapshot = idx.take_flush_snapshot().unwrap();
+        idx.update_existing([0x22; 32], rec_v1, rec_v2);
+        idx.restore_failed_flush_snapshot(failed_snapshot);
+        idx.flush();
+
+        let reloaded = WarmLinkIndex::load(dir.path());
+        assert_eq!(reloaded.get(&[0x22; 32]), Some(rec_v2));
     }
 }

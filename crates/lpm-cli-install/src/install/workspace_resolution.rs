@@ -190,10 +190,23 @@ impl WorkspaceResolutionCoordinator {
         let bounded_workers = std::thread::available_parallelism()
             .map_or(4, usize::from)
             .clamp(4, 8);
+        // Post-union materialization permits bound concurrent member LinkPlanV2
+        // memory for 300+ member monorepos (CPU/I/O concurrency is already
+        // bounded by `v2_link_task_semaphore`, `fetch_semaphore`, and
+        // `fetch_extract_limiter`). Allowing up to 16 members on >=4 GiB hosts
+        // prevents small members from starving large ones behind the union
+        // download stream on 4-vCPU runners.
+        const ONE_GIB: u64 = 1024 * 1024 * 1024;
+        const FOUR_GIB: u64 = 4 * ONE_GIB;
+        let post_union_permits = match lpm_common::resources::effective_memory_limit_bytes() {
+            Some(bytes) if bytes < ONE_GIB => bounded_workers.min(4),
+            Some(bytes) if bytes < FOUR_GIB => bounded_workers.max(8),
+            _ => bounded_workers.max(16),
+        };
         Self {
             resolution_permits: Arc::new(Semaphore::new(resolution_concurrency.max(1))),
             isolated_resolution_permits: Arc::new(Semaphore::new(bounded_workers)),
-            post_union_materialization_permits: Arc::new(Semaphore::new(bounded_workers)),
+            post_union_materialization_permits: Arc::new(Semaphore::new(post_union_permits)),
             reserved_root_permit: std::sync::Mutex::new(None),
             release_age_reference_unix,
             target_count,

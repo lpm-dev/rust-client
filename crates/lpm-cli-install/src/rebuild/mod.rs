@@ -1248,6 +1248,7 @@ async fn run_under_store_lock(
     // project links below its root, so none keeps a guard a later install
     // could take without walking it.
     if !matches!(sandbox_mode, SandboxMode::Enforce) {
+        lpm_store::v2::distrust_clone_guards();
         for package_dir in baseline_index.package_dirs() {
             lpm_store::drop_v2_link_guard(package_dir, &lpm_root);
         }

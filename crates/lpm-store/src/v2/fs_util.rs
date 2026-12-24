@@ -476,7 +476,7 @@ fn collect_materialize_tree_plan_linux(
                 src: src_path,
                 dst: dst_path,
             });
-        } else {
+        } else if file_type.is_file() {
             let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|e| {
                 LpmError::Store(format!(
                     "invalid filename in virtual-store source dir {}: {e}",
@@ -494,6 +494,11 @@ fn collect_materialize_tree_plan_linux(
                 name: c_name,
             });
             events.push(MaterializeWalkEvent::File(slot));
+        } else {
+            return Err(LpmError::Store(format!(
+                "refusing non-regular virtual-store source entry {}",
+                src.join(&name).display()
+            )));
         }
     }
     Ok(())
@@ -1004,11 +1009,7 @@ fn materialize_into_inner_impl(
     let regular_file_count = if allow_parallel_files {
         entries
             .iter()
-            .filter(|(name, ft)| {
-                !ft.is_dir()
-                    && !ft.is_symlink()
-                    && !is_object_metadata_sidecar_name(root, src, name)
-            })
+            .filter(|(name, ft)| ft.is_file() && !is_object_metadata_sidecar_name(root, src, name))
             .count()
     } else {
         0
@@ -1027,10 +1028,15 @@ fn materialize_into_inner_impl(
                 regular_slots.push(None);
                 continue;
             }
-            if !file_type.is_dir() && !file_type.is_symlink() {
+            if file_type.is_file() {
                 let slot = regular_files.len();
                 regular_files.push((src.join(name), dst.join(name)));
                 regular_slots.push(Some(slot));
+            } else if !file_type.is_dir() && !file_type.is_symlink() {
+                return Err(LpmError::Store(format!(
+                    "refusing non-regular virtual-store source entry {}",
+                    src.join(name).display()
+                )));
             } else {
                 regular_slots.push(None);
             }
@@ -1136,7 +1142,7 @@ fn materialize_into_inner_impl(
                 allow_source_symlinks,
                 tree_metadata.as_deref_mut(),
             )?;
-        } else {
+        } else if file_type.is_file() {
             let file_metadata = materialize_regular_file(&src_path, &dst_path, warm_source)?;
             if let Some(metadata) = tree_metadata.as_deref_mut() {
                 if let Some(dst_meta) = file_metadata {
@@ -1158,6 +1164,11 @@ fn materialize_into_inner_impl(
                     )?;
                 }
             }
+        } else {
+            return Err(LpmError::Store(format!(
+                "refusing non-regular virtual-store source entry {}",
+                src_path.display()
+            )));
         }
     }
 
@@ -1623,7 +1634,7 @@ pub(crate) mod linux_copy {
     pub(super) fn open_dir_fd(path: &Path) -> std::io::Result<OwnedFd> {
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
         Ok(file.into())
     }
@@ -1748,7 +1759,7 @@ pub(crate) mod linux_copy {
     ) -> Result<Option<Metadata>, (&'static str, std::io::Error)> {
         let mut source = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(src)
             .map_err(|error| ("open", error))?;
         let source_metadata = source.metadata().map_err(|error| ("inspect", error))?;
@@ -1792,7 +1803,7 @@ pub(crate) mod linux_copy {
             libc::openat(
                 src_dir_fd,
                 name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if src_fd < 0 {
@@ -2325,9 +2336,10 @@ fn try_clonefile(src: &Path, dst: &Path) -> bool {
 
     // SAFETY: clonefile takes two NUL-terminated C strings and a flags
     // word. Both pointers are valid for the duration of the call (the
-    // CStrings outlive it), and we pass `0` for flags (no special
-    // behavior). Returns 0 on success, -1 on failure.
-    let result = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+    // CStrings outlive it), and `CLONE_NOFOLLOW` (0x0001) refuses to clone
+    // through a symlinked source directory. Returns 0 on success, -1 on failure.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let result = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
     tracing::event!(name: "clone_result", target: "lpm_install_timeline", tracing::Level::TRACE, success = result == 0);
     if result == 0 {
         tracing::debug!(

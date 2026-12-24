@@ -390,6 +390,7 @@ pub(super) fn build_materialized_baseline_index(
     packages: &[InstallPackage],
     materialized: &[MaterializedPackage],
     store_v2: Option<&lpm_store::v2::Store>,
+    has_applied_patches: bool,
 ) -> lpm_store::V2BaselineIndex {
     let pkg_by_instance: HashMap<&lpm_common::PackageInstanceId, &InstallPackage> = packages
         .iter()
@@ -445,10 +446,32 @@ pub(super) fn build_materialized_baseline_index(
         {
             if let Some(path) = coordinator
                 .as_deref()
-                .and_then(|c| c.known_reusable_object_dir(integrity_ref))
+                .and_then(|c| c.known_reusable_object_dir(store_v2, integrity_ref))
+                .filter(|dir| dir.is_dir())
             {
                 path
+            } else if has_applied_patches {
+                // When patches were applied, never alias `pristine_dir` to a
+                // potentially patched `entry.destination`: resolve through the
+                // store (including ext4 adopted link entries) to obtain the
+                // genuine pristine tree.
+                object_dir_exists
+                    .entry(integrity_ref)
+                    .or_insert_with(|| {
+                        store_v2
+                            .resolved_object_dir(integrity_ref)
+                            .ok()
+                            .filter(|dir| dir.is_dir())
+                    })
+                    .clone()
+                    .unwrap_or_else(|| entry.destination.clone())
             } else {
+                // Check the canonical `objects/<sri>` path (always present for
+                // scripted/patched packages and all macOS/btrfs/v3 entries).
+                // On ext4 direct-rename adopted scriptless packages where
+                // `objects/<sri>` was moved into `links/<key>`, fall back
+                // directly to `entry.destination` without parsing 500+
+                // `ObjectRecord` JSONs sequentially in the install tail.
                 object_dir_exists
                     .entry(integrity_ref)
                     .or_insert_with(|| {
@@ -992,9 +1015,9 @@ pub(super) struct OnlineLinkPhaseInput<'a> {
     pub(super) event_driven_link: bool,
     pub(super) event_link_handles: Vec<LinkHandle>,
     pub(super) v2_mode: bool,
-    pub(super) store_v2: Option<&'a lpm_store::v2::Store>,
+    pub(super) store_v2: Option<Arc<lpm_store::v2::Store>>,
     pub(super) v2_event_driven: bool,
-    pub(super) v2_plan: Option<&'a lpm_linker::v2::LinkPlanV2>,
+    pub(super) v2_plan: Option<Arc<lpm_linker::v2::LinkPlanV2>>,
     pub(super) v2_event_link_handles: Vec<V2LinkHandle>,
     pub(super) prepared_v2_link_tasks: Option<PreparedV2LinkTasks>,
     pub(super) v2_link_task_timings: &'a mut V2LinkTaskTimings,
@@ -1165,14 +1188,26 @@ pub(super) async fn run_online_link_phase(
             };
             await_ms = prepared.await_ms;
             let link_finalize_start = Instant::now();
-            let finalize =
-                lpm_linker::v2::link_v2_finalize(project_dir, plan, store_v2, package_name)?;
+            let target_total = plan.augmented_targets.len();
+            // Run `link_v2_finalize` inline via `block_in_place` (on multi-thread
+            // runtimes) instead of `spawn_blocking`: if a sibling workspace member
+            // fails and calls `in_flight.abort_all()`, `spawn_blocking` would keep
+            // mutating `node_modules` concurrently with workspace rollback.
+            let run_finalize =
+                || lpm_linker::v2::link_v2_finalize(project_dir, &plan, &store_v2, package_name);
+            let finalize = match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    tokio::task::block_in_place(run_finalize)?
+                }
+                _ => run_finalize()?,
+            };
             finalize_ms = link_finalize_start.elapsed().as_millis();
             reconcile_ms = finalize.reconcile_ms;
             root_symlinks_ms = finalize.root_symlinks_ms;
             compatibility_ms = finalize.compatibility_ms;
             bin_shims_ms = finalize.bin_shims_ms;
-            let target_total = plan.augmented_targets.len();
             LinkResult {
                 linked: prepared.linked_count,
                 symlinked: finalize.symlinked,
@@ -1183,7 +1218,10 @@ pub(super) async fn run_online_link_phase(
             }
         } else {
             let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
-            let store_for_link = store_v2.clone().with_warm_link_index_bypassed(force);
+            let store_for_link = store_v2
+                .as_ref()
+                .clone()
+                .with_warm_link_index_bypassed(force);
             let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
                 project_dir,
                 v2_targets,
@@ -1494,6 +1532,7 @@ pub(super) async fn run_link_and_finish(
             &packages,
             &link_result.materialized,
             store_v2_for_offline.as_deref(),
+            !applied_patches.is_empty(),
         )
     });
 
