@@ -375,11 +375,10 @@ fn init_tracing_once(command: &Commands, verbose: bool) {
     });
 }
 
-/// Builds an `EnvFilter` from `RUST_LOG` via `EnvFilter::add_directive` rather
-/// than `EnvFilter::try_new`, so release builds capped by
-/// `tracing/release_max_level_debug` do not print `tracing-subscriber`'s
-/// multi-line static-max-level warning to stderr while preserving exact
-/// `Directive::from_str` parsing and leaving child process `RUST_LOG` intact.
+/// Builds an `EnvFilter` from `RUST_LOG` without printing
+/// `tracing-subscriber`'s multi-line static-max-level stderr warning in
+/// release builds capped by `tracing/release_max_level_debug`, while leaving
+/// child process `RUST_LOG` intact.
 fn env_filter_from_rust_log(
     rust_log: Option<&str>,
     default_filter: &str,
@@ -388,6 +387,7 @@ fn env_filter_from_rust_log(
 
     let parsed = rust_log.and_then(|raw| {
         let mut filter = tracing_subscriber::EnvFilter::default();
+        let mut has_trace = false;
         for part in raw.split(',').filter(|part| !part.is_empty()) {
             // `tracing-subscriber` 0.3.23 iterates `from.trim().char_indices()`
             // but slices untrimmed `from[start..i]`, which panics on a UTF-8
@@ -395,12 +395,22 @@ fn env_filter_from_rust_log(
             // directive delimiter.
             if part.len() != part.trim_start().len()
                 && !part.is_ascii()
-                && part.contains(['=', '[', '{'])
+                && part.contains(['=', '['])
             {
                 return None;
             }
             let directive = tracing_subscriber::filter::Directive::from_str(part).ok()?;
+            let formatted = directive.to_string();
+            if formatted == "trace" || formatted.ends_with("=trace") {
+                has_trace = true;
+            }
             filter = filter.add_directive(directive);
+        }
+        // Only bypass `EnvFilter::try_new` when a TRACE directive would emit
+        // the static-level warning; non-TRACE inputs keep `make_tables` parity
+        // for field-only directives like `[{id}]=debug`.
+        if !has_trace {
+            return tracing_subscriber::EnvFilter::try_new(raw).ok();
         }
         Some(filter)
     });
@@ -5036,6 +5046,9 @@ mod log_layer_tests {
             "info ",
             "lpm=debug,info ",
             "lpm=trace, [req]",
+            "[{id}]=debug",
+            "app[{id}]=debug",
+            "warn,[{id}]=debug",
             "lpm=debug",
             "",
         ] {
