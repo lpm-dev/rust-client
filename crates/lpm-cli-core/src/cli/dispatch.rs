@@ -369,10 +369,124 @@ fn init_tracing_once(command: &Commands, verbose: bool) {
         };
         use tracing_subscriber::util::SubscriberInitExt as _;
 
-        let env_filter =
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into());
+        let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
+        let env_filter = env_filter_from_rust_log(
+            rust_log.as_deref(),
+            filter,
+            tracing::level_filters::STATIC_MAX_LEVEL,
+        );
         let _ = log_subscriber(env_filter, super::install_timeline::start(command)).try_init();
     });
+}
+
+/// Clamps `trace` directives in `RUST_LOG` to `debug` when release builds cap
+/// tracing statically at `DEBUG`, preventing `tracing-subscriber` from writing
+/// a multi-line warning to stderr while keeping the child environment intact.
+fn clamp_env_filter_directives_to_max_level(
+    raw: &str,
+    static_max: tracing::level_filters::LevelFilter,
+) -> std::borrow::Cow<'_, str> {
+    if static_max >= tracing::level_filters::LevelFilter::TRACE {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+
+    let mut out = String::new();
+    let mut changed = false;
+    let mut start = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in raw.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ',' if bracket_depth == 0 => {
+                if append_clamped_directive(&mut out, &raw[start..idx]) {
+                    changed = true;
+                }
+                out.push(',');
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if append_clamped_directive(&mut out, &raw[start..]) {
+        changed = true;
+    }
+
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+fn append_clamped_directive(out: &mut String, directive: &str) -> bool {
+    let trimmed = directive.trim();
+    if trimmed.eq_ignore_ascii_case("trace") {
+        out.push_str("debug");
+        return true;
+    }
+
+    let mut last_top_level_eq = None;
+    let mut bracket_depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in directive.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '=' if bracket_depth == 0 => last_top_level_eq = Some(idx),
+            _ => {}
+        }
+    }
+
+    if let Some(eq_idx) = last_top_level_eq
+        && directive[eq_idx + 1..].trim().eq_ignore_ascii_case("trace")
+    {
+        out.push_str(&directive[..=eq_idx]);
+        out.push_str("debug");
+        return true;
+    }
+
+    out.push_str(directive);
+    false
+}
+
+fn env_filter_from_rust_log(
+    rust_log: Option<&str>,
+    default_filter: &str,
+    static_max: tracing::level_filters::LevelFilter,
+) -> tracing_subscriber::EnvFilter {
+    rust_log
+        .and_then(|raw| {
+            let clamped = clamp_env_filter_directives_to_max_level(raw, static_max);
+            tracing_subscriber::EnvFilter::try_new(clamped.as_ref()).ok()
+        })
+        .unwrap_or_else(|| default_filter.into())
 }
 
 fn check_lpm_home_guard(command: &Commands, json: bool) {
@@ -4691,10 +4805,127 @@ fn log_subscriber(
         .with(timeline)
 }
 
+/// Single composite filter combining `EnvFilter` with target exclusions so
+/// `tracing-subscriber` never stacks two per-layer `Filtered` wrappers.
+/// Stacking two per-layer filters on one layer leaves `enabled!` probes
+/// returning `true` for excluded targets and corrupts thread-local filter
+/// state for the following event.
+struct LpmEventsFilter {
+    inner: tracing_subscriber::EnvFilter,
+}
+
+impl LpmEventsFilter {
+    fn is_excluded(metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == super::install_timeline::TARGET || is_mcp_peer_detail(metadata)
+    }
+}
+
+impl<S> tracing_subscriber::layer::Filter<S> for LpmEventsFilter
+where
+    S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
+{
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        !Self::is_excluded(meta)
+            && <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::enabled(
+                &self.inner,
+                meta,
+                cx,
+            )
+    }
+
+    fn callsite_enabled(
+        &self,
+        meta: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if Self::is_excluded(meta) {
+            tracing::subscriber::Interest::never()
+        } else {
+            <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::callsite_enabled(
+                &self.inner,
+                meta,
+            )
+        }
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::max_level_hint(
+            &self.inner,
+        )
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        !Self::is_excluded(event.metadata())
+            && <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::event_enabled(
+                &self.inner,
+                event,
+                cx,
+            )
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::on_new_span(
+            &self.inner,
+            attrs,
+            id,
+            ctx,
+        );
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::on_record(
+            &self.inner,
+            id,
+            values,
+            ctx,
+        );
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::on_enter(
+            &self.inner,
+            id,
+            ctx,
+        );
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::on_exit(
+            &self.inner,
+            id,
+            ctx,
+        );
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        <tracing_subscriber::EnvFilter as tracing_subscriber::layer::Filter<S>>::on_close(
+            &self.inner,
+            id,
+            ctx,
+        );
+    }
+}
+
 /// `layer` with lpm's own events at the level `filter` allows, never the
-/// install timeline's. The level filter is outermost, so its level hint
-/// becomes the subscriber's, and code can skip work for a level nothing
-/// logs at.
+/// install timeline's. The composite filter preserves `filter`'s level hint so
+/// callers can skip work for a level nothing logs at.
 fn lpm_events<S>(
     layer: impl tracing_subscriber::Layer<S>,
     filter: tracing_subscriber::EnvFilter,
@@ -4702,13 +4933,7 @@ fn lpm_events<S>(
 where
     S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
 {
-    use tracing_subscriber::layer::Layer as _;
-
-    layer
-        .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
-            metadata.target() != super::install_timeline::TARGET && !is_mcp_peer_detail(metadata)
-        }))
-        .with_filter(filter)
+    layer.with_filter(LpmEventsFilter { inner: filter })
 }
 
 /// Whether an event or span comes from the MCP SDK at a level it uses to
@@ -4775,8 +5000,10 @@ fn preflight_focus_before_verify_deps(
 
 #[cfg(test)]
 mod log_layer_tests {
+    use std::sync::{Arc, Mutex};
     use tracing::Subscriber as _;
     use tracing::level_filters::LevelFilter;
+    use tracing_subscriber::layer::SubscriberExt as _;
 
     #[test]
     fn the_subscriber_s_level_hint_is_the_log_filter_s() {
@@ -4788,6 +5015,105 @@ mod log_layer_tests {
                 super::log_subscriber(tracing_subscriber::EnvFilter::new(filter), None);
             assert_eq!(subscriber.max_level_hint(), Some(level), "{filter}");
         }
+    }
+
+    #[test]
+    fn verbose_log_filter_disables_install_timeline_without_dropping_subsequent_warnings() {
+        #[derive(Clone, Default)]
+        struct CaptureLayer {
+            targets: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                self.targets
+                    .lock()
+                    .unwrap()
+                    .push(event.metadata().target().to_owned());
+            }
+        }
+
+        let capture = CaptureLayer::default();
+        let subscriber = tracing_subscriber::registry().with(super::lpm_events(
+            capture.clone(),
+            tracing_subscriber::EnvFilter::new("lpm=debug,reqwest=debug"),
+        ));
+
+        use tracing::callsite::Callsite as _;
+
+        // Check callsite interest directly on the subscriber so parallel tests
+        // in the same process with timeline capture enabled cannot pollute
+        // `tracing-core`'s global callsite interest cache.
+        static __CALLSITE: tracing::callsite::DefaultCallsite = tracing::callsite2! {
+            name: "test_timeline_debug_probe",
+            kind: tracing::metadata::Kind::EVENT,
+            target: super::super::install_timeline::TARGET,
+            level: tracing::Level::DEBUG,
+            fields:
+        };
+        assert!(
+            subscriber
+                .register_callsite(__CALLSITE.metadata())
+                .is_never(),
+            "lpm_install_timeline must register Interest::never() under lpm=debug when timeline capture is off"
+        );
+        assert_eq!(subscriber.max_level_hint(), Some(LevelFilter::DEBUG));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(
+                target: super::super::install_timeline::TARGET,
+                "must be filtered out"
+            );
+            tracing::warn!(target: "lpm::test_after_timeline_probe", "must not be dropped");
+        });
+
+        let targets = capture.targets.lock().unwrap();
+        assert_eq!(
+            targets.as_slice(),
+            &["lpm::test_after_timeline_probe"],
+            "subsequent warning must be delivered and timeline event must stay suppressed"
+        );
+    }
+
+    #[test]
+    fn rust_log_trace_directives_clamp_to_debug_when_static_max_is_debug() {
+        assert_eq!(
+            super::clamp_env_filter_directives_to_max_level("trace", LevelFilter::DEBUG),
+            "debug"
+        );
+        assert_eq!(
+            super::clamp_env_filter_directives_to_max_level("my_app=trace", LevelFilter::DEBUG),
+            "my_app=debug"
+        );
+        assert_eq!(
+            super::clamp_env_filter_directives_to_max_level(
+                "my_app=TRACE,lpm=info",
+                LevelFilter::DEBUG
+            ),
+            "my_app=debug,lpm=info"
+        );
+        assert_eq!(
+            super::clamp_env_filter_directives_to_max_level(
+                r#"my_app[span{a="x,y"}]=trace,other=warn"#,
+                LevelFilter::DEBUG
+            ),
+            r#"my_app[span{a="x,y"}]=debug,other=warn"#
+        );
+        assert_eq!(
+            super::clamp_env_filter_directives_to_max_level("my_app=trace", LevelFilter::TRACE),
+            "my_app=trace"
+        );
+
+        let clamped_filter =
+            super::env_filter_from_rust_log(Some("my_app=trace"), "lpm=warn", LevelFilter::DEBUG);
+        assert_eq!(clamped_filter.max_level_hint(), Some(LevelFilter::DEBUG));
+
+        let fallback_filter = super::env_filter_from_rust_log(None, "lpm=warn", LevelFilter::DEBUG);
+        assert_eq!(fallback_filter.max_level_hint(), Some(LevelFilter::WARN));
     }
 }
 

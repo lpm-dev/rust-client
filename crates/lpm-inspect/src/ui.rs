@@ -41,6 +41,7 @@ fn content_type_for_path(path: &str) -> &'static str {
         .rsplit('/')
         .next()
         .and_then(|name| name.rsplit_once('.'))
+        .filter(|(stem, _)| !stem.is_empty())
         .map(|(_, ext)| ext);
     match ext.map(str::to_ascii_lowercase).as_deref() {
         Some("html" | "htm") => "text/html",
@@ -84,8 +85,11 @@ pub async fn serve_ui(uri: axum::http::Uri) -> Response {
     (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, mime.to_owned()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
         ],
         bytes,
     )
@@ -416,6 +420,11 @@ mod tests {
         );
         assert_eq!(
             content_type_for_path("no-extension"),
+            "application/octet-stream"
+        );
+        assert_eq!(content_type_for_path(".html"), "application/octet-stream");
+        assert_eq!(
+            content_type_for_path("dir/.html"),
             "application/octet-stream"
         );
     }

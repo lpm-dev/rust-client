@@ -1542,6 +1542,16 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Configure release path remapping
+        shell: pwsh
+        run: |
+          $rustflags = $env:RUSTFLAGS
+          $repoDir = (Get-Location).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          if ($repoDir -notmatch '\s') { $rustflags = "$rustflags --remap-path-prefix=$repoDir=/lpm" }
+          if ($cargoHome -notmatch '\s') { $rustflags = "$rustflags --remap-path-prefix=$cargoHome=/c" }
+          "RUSTFLAGS=$rustflags" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Build CLI (PGO)
         if: matrix.pgo == true
         shell: pwsh
@@ -1569,16 +1579,11 @@ jobs:
           }
 
           $origRustflags = $env:RUSTFLAGS
-          $baseRustflags = $origRustflags
-          $repoDir = (Get-Location).Path
-          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-          if ($repoDir -notmatch '\s') { $baseRustflags = "$baseRustflags --remap-path-prefix=$repoDir=/lpm" }
-          if ($cargoHome -notmatch '\s') { $baseRustflags = "$baseRustflags --remap-path-prefix=$cargoHome=/c" }
           try {
             try {
               $env:CARGO_TARGET_DIR = $pass1TargetDir
               $env:LLVM_PROFILE_FILE = Join-Path $buildProfrawDir 'build-%p-%m.profraw'
-              $env:RUSTFLAGS = "$baseRustflags -Cprofile-generate=$profrawDir"
+              $env:RUSTFLAGS = "$origRustflags -Cprofile-generate=$profrawDir"
               cargo rustc --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -Clto=thin
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } finally {
@@ -1599,7 +1604,7 @@ jobs:
             Remove-Item -Recurse -Force $pass1TargetDir, $buildProfrawDir, $profrawDir
 
             try {
-              $env:RUSTFLAGS = "$baseRustflags -Cprofile-use=$mergedProfdata"
+              $env:RUSTFLAGS = "$origRustflags -Cprofile-use=$mergedProfdata"
               cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } finally {
@@ -1614,20 +1619,7 @@ jobs:
         shell: pwsh
         env:
           MATRIX_TARGET: ${{ matrix.target }}
-        run: |
-          $origRustflags = $env:RUSTFLAGS
-          $baseRustflags = $origRustflags
-          $repoDir = (Get-Location).Path
-          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-          if ($repoDir -notmatch '\s') { $baseRustflags = "$baseRustflags --remap-path-prefix=$repoDir=/lpm" }
-          if ($cargoHome -notmatch '\s') { $baseRustflags = "$baseRustflags --remap-path-prefix=$cargoHome=/c" }
-          try {
-            $env:RUSTFLAGS = $baseRustflags
-            cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            $env:RUSTFLAGS = $origRustflags
-          }
+        run: cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
 
       - name: Build sandbox helper
         shell: pwsh

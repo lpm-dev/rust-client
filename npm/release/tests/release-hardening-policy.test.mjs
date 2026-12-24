@@ -518,6 +518,48 @@ test("every release build target enforces a release binary size budget", async (
   }
 });
 
+test("every release build target applies consistent --remap-path-prefix across PGO passes and helpers", () => {
+  const workflow = read(".github/workflows/release.yml");
+  const jobs = new Map(jobsOf(workflow));
+  const unixSteps = stepsOf(jobs.get("build"));
+  const windowsSteps = stepsOf(jobs.get("build-windows"));
+
+  for (const name of [
+    "Build (PGO + macOS temporal order_file)",
+    "Build portable GNU Linux binary",
+    "Build static musl binary",
+  ]) {
+    const step = unixSteps.find((candidate) => candidate.startsWith(`name: ${name}\n`));
+    assert.ok(step, `missing ${name}`);
+    assert.match(step, /--remap-path-prefix=[^ \n]+=\/lpm/, `${name} must remap repo root`);
+    assert.match(step, /--remap-path-prefix=[^ \n]+=\/c/, `${name} must remap cargo home`);
+    assert.match(
+      step,
+      /\$(?:BASE|ORIG)_RUSTFLAGS\s+-Cprofile-generate=/,
+      `${name} Pass 1 must inherit remapped RUSTFLAGS`,
+    );
+    assert.match(
+      step,
+      /\$(?:BASE|ORIG)_RUSTFLAGS\s+-Cprofile-use=/,
+      `${name} Pass 2 must inherit remapped RUSTFLAGS`,
+    );
+  }
+
+  const winRemap = windowsSteps.findIndex((step) => step.startsWith("name: Configure release path remapping\n"));
+  const winPgo = windowsSteps.findIndex((step) => step.startsWith("name: Build CLI (PGO)\n"));
+  const winCli = windowsSteps.findIndex((step) => step.startsWith("name: Build CLI\n"));
+  const winHelper = windowsSteps.findIndex((step) => step.startsWith("name: Build sandbox helper\n"));
+  assert.ok(
+    winRemap >= 0 && winRemap < winPgo && winRemap < winCli && winRemap < winHelper,
+    "Windows release path remapping must run before CLI and sandbox helper builds",
+  );
+  assert.match(windowsSteps[winRemap], /--remap-path-prefix=\$repoDir=\/lpm/);
+  assert.match(windowsSteps[winRemap], /--remap-path-prefix=\$cargoHome=\/c/);
+  assert.match(windowsSteps[winRemap], /\$env:GITHUB_ENV/);
+  assert.match(windowsSteps[winPgo], /\$origRustflags -Cprofile-generate=/);
+  assert.match(windowsSteps[winPgo], /\$origRustflags -Cprofile-use=/);
+});
+
 test("release binary size check accepts within-budget binaries and refuses empty, oversized, symlinked-oversized, or invalid inputs", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-release-size-"));
   const script = path.join(repoRoot, "scripts/release/check-release-size.mjs");

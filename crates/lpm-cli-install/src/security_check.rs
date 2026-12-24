@@ -262,7 +262,7 @@ fn analyze_live_package(
     materializations: &Materializations<'_>,
     nested: &HashMap<&Path, Vec<PathBuf>>,
 ) -> Option<PackageAnalysis> {
-    tracing::trace!(
+    tracing::debug!(
         target: "lpm_rs::security_check",
         package = %package.name,
         version = %package.version,

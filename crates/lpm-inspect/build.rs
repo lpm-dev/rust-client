@@ -2,8 +2,9 @@ fn compress_embedded_asset(relative_src: &str, output_name: &str) {
     use std::io::Write as _;
 
     println!("cargo:rerun-if-changed={relative_src}");
-    let raw = std::fs::read(relative_src)
-        .unwrap_or_else(|error| panic!("failed to read embedded asset {relative_src}: {error}"));
+    let raw = std::fs::read_to_string(relative_src).unwrap_or_else(|error| {
+        panic!("failed to read UTF-8 embedded asset {relative_src}: {error}")
+    });
     let out_dir = std::path::PathBuf::from(
         std::env::var_os("OUT_DIR").expect("OUT_DIR must be set for build script"),
     );
@@ -12,7 +13,7 @@ fn compress_embedded_asset(relative_src: &str, output_name: &str) {
         flate2::Compression::best(),
     );
     encoder
-        .write_all(&raw)
+        .write_all(raw.as_bytes())
         .expect("gzip compression of embedded asset must succeed");
     let compressed = encoder
         .finish()

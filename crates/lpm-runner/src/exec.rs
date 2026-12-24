@@ -541,13 +541,15 @@ fn ensure_lpm_ts_runtime_loader(runtime_root: &Path) -> Result<PathBuf, LpmError
     let loader_path = ensure_lpm_ts_runtime_asset(
         runtime_root,
         "lpm-ts-runtime-loader.cjs",
-        lpm_ts_runtime_loader_source(),
+        env!("LPM_TS_RUNTIME_LOADER_SHA256"),
+        lpm_ts_runtime_loader_source,
         "loader",
     )?;
     ensure_lpm_ts_runtime_asset(
         runtime_root,
         "lpm-ts-runtime-worker.cjs",
-        lpm_ts_runtime_worker_source(),
+        env!("LPM_TS_RUNTIME_WORKER_SHA256"),
+        lpm_ts_runtime_worker_source,
         "worker",
     )?;
 
@@ -561,11 +563,11 @@ fn ensure_lpm_ts_runtime_loader(runtime_root: &Path) -> Result<PathBuf, LpmError
 fn ensure_lpm_ts_runtime_asset(
     runtime_root: &Path,
     file_name: &str,
-    source: &str,
+    desired_hash: &str,
+    source: impl FnOnce() -> &'static str,
     label: &str,
 ) -> Result<PathBuf, LpmError> {
     let asset_path = runtime_root.join(file_name);
-    let desired_hash = sha256_hex(source.as_bytes());
     let needs_write = match fs::read(&asset_path) {
         Ok(existing) => sha256_hex(&existing) != desired_hash,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -578,6 +580,7 @@ fn ensure_lpm_ts_runtime_asset(
     };
 
     if needs_write {
+        let source = source();
         lpm_common::write_file_atomic(&asset_path, source.as_bytes()).map_err(|e| {
             LpmError::Exec(format!(
                 "failed to install LPM TS runtime {label} at {}: {e}",

@@ -726,7 +726,7 @@ async fn release_publish_ships_member_skills_without_rewriting_member_manifests(
         .mount(registry.server())
         .await;
     let out = lpm_with_registry(&project, &registry.url())
-        .env("RUST_LOG", "lpm_workspace::publish_name_scan=trace")
+        .env("RUST_LOG", "lpm_workspace::publish_name_scan=debug")
         .args([
             "release",
             "publish",
