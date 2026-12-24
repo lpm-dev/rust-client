@@ -2302,4 +2302,40 @@ mod tests {
             "relative link with `..` after a symlink component must canonicalize rather than cancel lexically"
         );
     }
+
+    #[test]
+    fn ts_runtime_build_time_sha256_constants_match_decompressed_assets() {
+        assert_eq!(
+            env!("LPM_TS_RUNTIME_LOADER_SHA256"),
+            sha256_hex(lpm_ts_runtime_loader_source().as_bytes())
+        );
+        assert_eq!(
+            env!("LPM_TS_RUNTIME_WORKER_SHA256"),
+            sha256_hex(lpm_ts_runtime_worker_source().as_bytes())
+        );
+    }
+
+    #[test]
+    fn ensure_lpm_ts_runtime_asset_skips_source_decompression_when_disk_hash_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ensure_lpm_ts_runtime_asset(
+            dir.path(),
+            "lpm-ts-runtime-loader.cjs",
+            env!("LPM_TS_RUNTIME_LOADER_SHA256"),
+            lpm_ts_runtime_loader_source,
+            "loader",
+        )
+        .unwrap();
+        assert!(path.is_file());
+
+        let warm = ensure_lpm_ts_runtime_asset(
+            dir.path(),
+            "lpm-ts-runtime-loader.cjs",
+            env!("LPM_TS_RUNTIME_LOADER_SHA256"),
+            || panic!("warm run must not decompress embedded asset when disk hash matches"),
+            "loader",
+        )
+        .unwrap();
+        assert_eq!(warm, path);
+    }
 }
