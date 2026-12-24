@@ -728,6 +728,15 @@ jobs:
               sys.exit("ERROR: release macOS binary must not include acceptance-test broker socket hook")
           PY
 
+      - name: Verify macOS binary size budget
+        if: runner.os == 'macOS'
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: >-
+          node scripts/release/check-release-size.mjs
+          --target "${MATRIX_TARGET}"
+          --binary "target/${MATRIX_TARGET}/release/lpm-rs"
+
       - name: Build portable GNU Linux binary
         if: matrix.portable_glibc == true
         env:
@@ -913,6 +922,16 @@ jobs:
         run: |
           cp "target/${MATRIX_TARGET}/release/lpm-rs" "$MATRIX_BINARY"
           chmod +x "$MATRIX_BINARY"
+
+      - name: Verify non-macOS binary size budget
+        if: runner.os != 'macOS'
+        env:
+          MATRIX_BINARY: ${{ matrix.binary }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: >-
+          node scripts/release/check-release-size.mjs
+          --target "${MATRIX_TARGET}"
+          --binary "${MATRIX_BINARY}"
 
       - name: Verify the GNU Linux binary is hardened and stripped
         if: matrix.portable_glibc == true
@@ -1637,6 +1656,16 @@ jobs:
         run: |
           cp "target/$env:MATRIX_TARGET/release/lpm-rs.exe" "lpm-$env:MATRIX_PLATFORM.exe"
           cp "target/$env:MATRIX_TARGET/release/lpm-sandbox-helper.exe" "lpm-sandbox-helper-$env:MATRIX_PLATFORM.exe"
+
+      - name: Verify Windows binary size budget
+        shell: pwsh
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: >-
+          node scripts/release/check-release-size.mjs
+          --target "$env:MATRIX_TARGET"
+          --binary "lpm-$env:MATRIX_PLATFORM.exe"
 
       - name: Upload immutable unsigned binaries
         id: upload

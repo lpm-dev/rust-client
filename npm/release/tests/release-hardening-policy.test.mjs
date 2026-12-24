@@ -436,6 +436,75 @@ test("a Linux release binary without hardening or with symbols is refused", {
   }
 });
 
+test("every release build target enforces a release binary size budget", async () => {
+  const { MAX_BINARY_MIB_BY_TARGET } = await import(
+    path.join(repoRoot, "scripts/release/check-release-size.mjs")
+  );
+  const workflow = read(".github/workflows/release.yml");
+  const jobs = new Map(jobsOf(workflow));
+  const unixSteps = stepsOf(jobs.get("build"));
+  const windowsSteps = stepsOf(jobs.get("build-windows"));
+
+  const macSizeCheck = unixSteps.find((step) => step.startsWith("name: Verify macOS binary size budget\n"));
+  assert.ok(macSizeCheck, "missing macOS binary size budget step");
+  assert.match(macSizeCheck, /scripts\/release\/check-release-size\.mjs/);
+
+  const linuxStage = unixSteps.findIndex((step) => step.startsWith("name: Stage non-macOS binary\n"));
+  const linuxSizeCheck = unixSteps.findIndex((step) => step.startsWith("name: Verify non-macOS binary size budget\n"));
+  assert.ok(linuxStage >= 0 && linuxStage < linuxSizeCheck, "Linux size check must run after staging");
+  assert.match(unixSteps[linuxSizeCheck], /scripts\/release\/check-release-size\.mjs/);
+
+  const winStage = windowsSteps.findIndex((step) => step.startsWith("name: Stage unsigned binaries\n"));
+  const winSizeCheck = windowsSteps.findIndex((step) => step.startsWith("name: Verify Windows binary size budget\n"));
+  assert.ok(winStage >= 0 && winStage < winSizeCheck, "Windows size check must run after staging");
+  assert.match(windowsSteps[winSizeCheck], /scripts\/release\/check-release-size\.mjs/);
+
+  const expectedTargets = [
+    ...jobs.get("build").matchAll(/^\s+- target: ([a-z0-9_-]+)$/gm),
+    ...jobs.get("build-windows").matchAll(/^\s+- target: ([a-z0-9_-]+)$/gm),
+  ].map((match) => match[1]);
+  assert.ok(expectedTargets.length >= 7, "expected all release target triples");
+  for (const target of expectedTargets) {
+    assert.ok(
+      Number.isFinite(MAX_BINARY_MIB_BY_TARGET[target]) && MAX_BINARY_MIB_BY_TARGET[target] > 0,
+      `missing size budget for release target ${target}`,
+    );
+  }
+});
+
+test("release binary size check accepts within-budget binaries and refuses oversized or unknown targets", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-release-size-"));
+  const script = path.join(repoRoot, "scripts/release/check-release-size.mjs");
+  try {
+    const small = path.join(root, "small-bin");
+    fs.writeFileSync(small, Buffer.alloc(1024));
+
+    const ok = spawnSync(process.execPath, [script, "--target", "aarch64-apple-darwin", "--binary", small], {
+      encoding: "utf8",
+    });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, /Release binary size OK for aarch64-apple-darwin:/);
+
+    const tooBig = spawnSync(
+      process.execPath,
+      [script, "--target", "aarch64-apple-darwin", "--binary", small, "--max-mib", "0.0005"],
+      { encoding: "utf8" },
+    );
+    assert.equal(tooBig.status, 1);
+    assert.match(tooBig.stderr, /exceeds its 0\.0005 MiB budget/);
+
+    const unknown = spawnSync(
+      process.execPath,
+      [script, "--target", "riscv64-unknown-none", "--binary", small],
+      { encoding: "utf8" },
+    );
+    assert.equal(unknown.status, 1);
+    assert.match(unknown.stderr, /No release binary size budget is configured/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Linux x64 runs BOLT separately as the runner user with memory left for GitHub Actions", () => {
   const steps = stepsOf(new Map(jobsOf(read(".github/workflows/release.yml"))).get("build"));
   const link = steps.findIndex((step) => step.startsWith("name: Build portable GNU Linux binary\n"));
