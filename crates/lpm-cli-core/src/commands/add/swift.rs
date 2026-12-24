@@ -139,7 +139,7 @@ pub(super) async fn handle_swift_lpm_deps(
                 sanitize_terminal_inline(dep_range)
             ));
         }
-        let installed = Box::pin(run_locked(
+        let (installed, _) = Box::pin(run_locked(
             client,
             project_dir,
             AddRequest::SwiftDependency {
@@ -158,6 +158,7 @@ pub(super) async fn handle_swift_lpm_deps(
             None,
             None,
             traversal,
+            super::JsonOutputMode::Suppress,
             false,
         ))
         .await?;

@@ -7,6 +7,102 @@ use std::path::{Path, PathBuf};
 
 use crate::directory_transaction::{DirectoryIdentity, directory_identity};
 
+const SENSITIVE_ROOT_EXACT_FILES: &[&str] = &[
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".pnpmfile.cjs",
+    ".env",
+    "tsconfig.json",
+    "jsconfig.json",
+    "components.json",
+];
+
+const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
+    ".env.",
+    "next.config.",
+    "vite.config.",
+    "astro.config.",
+    "remix.config.",
+    "nuxt.config.",
+    "svelte.config.",
+    "tailwind.config.",
+];
+
+/// Returns a human-readable reason when `destination` targets a sensitive
+/// root-level project file, CI workflow, or git hook directory that source
+/// delivery must not overwrite silently.
+pub(super) fn sensitive_root_target_reason(
+    project_root_canonical: &Path,
+    destination: &Path,
+) -> Option<&'static str> {
+    let relative = destination.strip_prefix(project_root_canonical).ok()?;
+    let components: Vec<&str> = relative
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let first = *components.first()?;
+
+    if crate::commands::publish_common::listed_in(first, &[".husky"]) {
+        return Some("a git hook file under `.husky/`");
+    }
+    if crate::commands::publish_common::listed_in(first, &[".github"])
+        && components.get(1).is_some_and(|second| {
+            crate::commands::publish_common::listed_in(second, &["workflows"])
+        })
+    {
+        return Some("a CI workflow under `.github/workflows/`");
+    }
+
+    if crate::commands::publish_common::listed_in(first, SENSITIVE_ROOT_EXACT_FILES) {
+        return Some("a sensitive project-root manifest or configuration file");
+    }
+    let folded: String = first
+        .chars()
+        .filter(|c| !matches!(c, '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    if SENSITIVE_ROOT_PREFIXES
+        .iter()
+        .any(|prefix| folded.starts_with(prefix))
+    {
+        return Some("a sensitive project-root environment or framework config file");
+    }
+
+    None
+}
+
+/// Refuses writing to a sensitive root-level file unless `force` is set.
+pub(super) fn check_sensitive_root_write(
+    project_root_canonical: &Path,
+    destination: &Path,
+    force: bool,
+) -> Result<(), LpmError> {
+    if force {
+        return Ok(());
+    }
+    if let Some(reason) = sensitive_root_target_reason(project_root_canonical, destination) {
+        let display = destination
+            .strip_prefix(project_root_canonical)
+            .unwrap_or(destination)
+            .display();
+        return Err(LpmError::SourcePackage(format!(
+            "refusing to write `{display}` because it targets {reason}; re-run with `--force` if you intentionally want to allow this write"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_source_delivery_namespace(
     project_root_canonical: &Path,
     destination: &Path,
@@ -1920,5 +2016,50 @@ mod tests {
         // A package's own copy, delivered below the project's root.
         validate_source_delivery_namespace(project, &project.join("vendor/lpm-sources.json"))
             .unwrap();
+    }
+
+    #[test]
+    fn sensitive_root_guard_blocks_root_manifests_env_hooks_and_ci_without_force() {
+        let project = Path::new("/project");
+        for sensitive in [
+            "package.json",
+            "PACKAGE.JSON",
+            ".npmrc",
+            ".env",
+            ".env.local",
+            ".env.production",
+            "tsconfig.json",
+            "components.json",
+            "next.config.ts",
+            "vite.config.mjs",
+            ".github/workflows/ci.yml",
+            ".GITHUB/WORKFLOWS/deploy.yml",
+            ".husky/pre-commit",
+        ] {
+            let dest = project.join(sensitive);
+            assert!(
+                check_sensitive_root_write(project, &dest, false).is_err(),
+                "expected `{sensitive}` to be refused without --force"
+            );
+            assert!(
+                check_sensitive_root_write(project, &dest, true).is_ok(),
+                "expected `{sensitive}` to be allowed with --force"
+            );
+        }
+
+        for safe in [
+            "middleware.ts",
+            "src/components/button.tsx",
+            "components/ui/card.tsx",
+            "src/lib/package.json",
+            "examples/next.config.ts",
+            ".github/ISSUE_TEMPLATE/bug.md",
+        ] {
+            let dest = project.join(safe);
+            assert!(
+                check_sensitive_root_write(project, &dest, false).is_ok(),
+                "expected `{safe}` to be allowed without --force"
+            );
+        }
     }
 }

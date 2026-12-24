@@ -6,6 +6,7 @@ mod plan;
 mod preview;
 mod project;
 mod security;
+pub mod slots;
 mod source;
 mod swift;
 mod target;
@@ -249,6 +250,7 @@ fn validate_destination_plan(
     target_dir: &Path,
     files: &[(String, String)],
     preview: Option<&preview::PreviewState>,
+    force: bool,
 ) -> Result<Vec<PathBuf>, LpmError> {
     let mut identities = HashSet::with_capacity(files.len());
     let mut destinations = Vec::with_capacity(files.len());
@@ -286,6 +288,7 @@ fn validate_destination_plan(
                 planned_target_root(&resolved)?
             };
         validate_source_delivery_namespace(project_root_canonical, &resolved)?;
+        paths::check_sensitive_root_write(project_root_canonical, &resolved, force)?;
         let identity = portable_destination_identity(&resolved);
         if !identities.insert(identity) {
             return Err(LpmError::SourcePackage(format!(
@@ -677,11 +680,48 @@ pub(super) enum AddRequest<'a> {
 ///
 /// Always does source delivery: download, extract, copy files.
 /// For managed dependency installation, use `lpm install` instead.
+#[derive(Serialize)]
+struct MultiAddJsonOutput<'a> {
+    success: bool,
+    items: &'a [serde_json::Value],
+    total_files_copied: usize,
+    total_files_skipped: usize,
+    total_dependencies_installed: usize,
+    warnings: &'a [String],
+    errors: &'a [String],
+}
+
+fn load_add_paths_config(
+    project_dir: &Path,
+) -> Result<Option<lpm_cli_config::project_config::AddPathsProjectConfig>, LpmError> {
+    if let Some(config) = lpm_cli_config::project_config::load_project_config_dir(project_dir)?
+        && let Some(paths) = config.add.and_then(|add| add.paths)
+    {
+        return Ok(Some(paths));
+    }
+    if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
+        && workspace.root != project_dir
+        && let Some(config) =
+            lpm_cli_config::project_config::load_project_config_dir(&workspace.root)?
+        && let Some(paths) = config.add.and_then(|add| add.paths)
+    {
+        return Ok(Some(paths));
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum JsonOutputMode {
+    Suppress,
+    PrintSingle,
+    CollectItem,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     client: &RegistryClient,
     project_dir: &Path,
-    package_spec: &str,
+    package_specs: &[String],
     target_path: Option<&Path>,
     yes: bool,
     json_output: bool,
@@ -694,34 +734,161 @@ pub async fn run(
     alias_override: Option<&str>,
     swift_target: Option<&str>,
 ) -> Result<(), LpmError> {
+    if package_specs.is_empty() {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::MissingRequiredArgument,
+            message: "expected at least one package to add".to_string(),
+        });
+    }
     #[cfg(windows)]
     let canonical_project = project_dir.canonicalize().map_err(LpmError::Io)?;
     #[cfg(windows)]
     let project_dir = canonical_project.as_path();
+
+    // Validate every requested package specification up front so syntax errors
+    // fail before mutating the project for any earlier target.
+    if package_specs.len() > 1 {
+        for spec in package_specs {
+            let (requested, _) = split_inline_configuration(spec)?;
+            let _ = parse_add_target(requested)?;
+        }
+    }
+
+    let multi = package_specs.len() > 1;
     let mut swift_traversal = SwiftTraversal::default();
     let operation = async {
         if !dry_run {
             crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
         }
-        run_locked(
-            client,
-            project_dir,
-            AddRequest::CommandLine(package_spec),
-            target_path,
-            yes,
-            json_output,
-            force,
-            dry_run,
-            no_install_deps,
-            skills,
-            no_engine_strict,
-            *pm,
-            alias_override,
-            swift_target,
-            &mut swift_traversal,
-            true,
-        )
-        .await
+        if !multi {
+            let json_mode = if json_output {
+                JsonOutputMode::PrintSingle
+            } else {
+                JsonOutputMode::Suppress
+            };
+            let (completion, _) = run_locked(
+                client,
+                project_dir,
+                AddRequest::CommandLine(&package_specs[0]),
+                target_path,
+                yes,
+                json_output,
+                force,
+                dry_run,
+                no_install_deps,
+                skills,
+                no_engine_strict,
+                *pm,
+                alias_override,
+                swift_target,
+                &mut swift_traversal,
+                json_mode,
+                true,
+            )
+            .await?;
+            return Ok::<_, LpmError>(completion);
+        }
+
+        let mut completion = crate::commands::install::InstallCompletion::confirmed();
+        let mut items: Vec<serde_json::Value> = Vec::with_capacity(package_specs.len());
+        let mut all_warnings: Vec<String> = Vec::new();
+        let item_json_mode = if json_output {
+            JsonOutputMode::CollectItem
+        } else {
+            JsonOutputMode::Suppress
+        };
+        for spec in package_specs {
+            let (item_completion, item_json) = run_locked(
+                client,
+                project_dir,
+                AddRequest::CommandLine(spec),
+                target_path,
+                yes,
+                json_output,
+                force,
+                dry_run,
+                no_install_deps,
+                skills,
+                no_engine_strict,
+                *pm,
+                alias_override,
+                swift_target,
+                &mut swift_traversal,
+                item_json_mode,
+                false,
+            )
+            .await?;
+            completion.merge(item_completion);
+            if let Some(item_value) = item_json {
+                items.push(item_value);
+            }
+            if json_output {
+                all_warnings.extend(swift_traversal.take_warnings());
+            }
+        }
+
+        if dry_run {
+            swift_traversal.preview.ensure_unchanged()?;
+            let warnings = if json_output {
+                all_warnings
+            } else {
+                Vec::new()
+            };
+            display::print_multi_dry_run(
+                &mut swift_traversal.preview.packages,
+                json_output,
+                warnings,
+            )?;
+            return Ok(crate::commands::install::InstallCompletion::confirmed());
+        }
+
+        if !completion.is_confirmed() {
+            return Ok(completion);
+        }
+
+        if json_output {
+            let total_files_copied: usize = items
+                .iter()
+                .filter_map(|v| v.get("files_copied").and_then(serde_json::Value::as_u64))
+                .map(|n| n as usize)
+                .sum();
+            let total_files_skipped: usize = items
+                .iter()
+                .filter_map(|v| v.get("files_skipped").and_then(serde_json::Value::as_u64))
+                .map(|n| n as usize)
+                .sum();
+            let total_dependencies_installed: usize = items
+                .iter()
+                .filter_map(|v| {
+                    v.get("dependencies_installed")
+                        .and_then(serde_json::Value::as_u64)
+                })
+                .map(|n| n as usize)
+                .sum();
+            let envelope = MultiAddJsonOutput {
+                success: true,
+                items: &items,
+                total_files_copied,
+                total_files_skipped,
+                total_dependencies_installed,
+                warnings: &all_warnings,
+                errors: &[],
+            };
+            let mut output = serde_json::to_value(&envelope).map_err(|error| {
+                crate::output::json_output_error(error, "failed to serialize add output")
+            })?;
+            crate::commands::install::attach_lockfile_libc_report(&mut output);
+            crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
+            let stdout = std::io::stdout();
+            let mut stdout = stdout.lock();
+            serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| {
+                crate::output::json_output_error(error, "failed to serialize add output")
+            })?;
+            use std::io::Write as _;
+            stdout.write_all(b"\n").map_err(LpmError::Io)?;
+        }
+
+        Ok(completion)
     };
     if dry_run {
         let workspace = lpm_workspace::discover_workspace(project_dir)
@@ -770,8 +937,15 @@ async fn run_locked(
     alias_override: Option<&str>,
     swift_target: Option<&str>,
     swift_traversal: &mut SwiftTraversal,
+    json_mode: JsonOutputMode,
     emit_output: bool,
-) -> Result<crate::commands::install::InstallCompletion, LpmError> {
+) -> Result<
+    (
+        crate::commands::install::InstallCompletion,
+        Option<serde_json::Value>,
+    ),
+    LpmError,
+> {
     let add_started = std::time::Instant::now();
     let no_skills = !skills.resolve(&crate::commands::config::GlobalConfig::load_checked()?)?;
     let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
@@ -927,7 +1101,10 @@ async fn run_locked(
         )?
     };
     if !swift_traversal.record_resolution(&target.json_name(), &version)? {
-        return Ok(crate::commands::install::InstallCompletion::confirmed());
+        return Ok((
+            crate::commands::install::InstallCompletion::confirmed(),
+            None,
+        ));
     }
 
     let ver_meta = metadata
@@ -1077,6 +1254,9 @@ async fn run_locked(
     };
     let (mut added_sources_state, added_sources_state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
+    let remembered_install_path = added_sources_state
+        .package(&target.json_name())
+        .and_then(|record| record.install_path.clone());
     let saved_answers = match &lpm_config {
         Some(config) => {
             lpm_source_config::check_answers(config, &mut inline_config)?;
@@ -1234,6 +1414,41 @@ async fn run_locked(
         detect_framework(project_dir)
     };
 
+    // Determine install directory: explicit `--path`, else remembered install
+    // path from `lpm-sources.json`, else `lpm.toml [add.paths].components`,
+    // else `components.json` components alias, else framework default.
+    let add_paths_config = if ecosystem == "swift" {
+        None
+    } else {
+        load_add_paths_config(project_dir)?
+    };
+    let components_json = if ecosystem == "swift" {
+        None
+    } else {
+        slots::load_components_json(project_dir).ok().flatten()
+    };
+    let default_js_dir = if ecosystem == "swift" {
+        None
+    } else if let Some(ref remembered) = remembered_install_path {
+        Some(if remembered == Path::new(".") {
+            project_dir.to_path_buf()
+        } else {
+            project_dir.join(remembered)
+        })
+    } else if add_paths_config.is_some() || components_json.is_some() {
+        let fallback = detect_default_install_dir(project_dir, &framework);
+        Some(slots::resolve_slot_dir(
+            project_dir,
+            slots::DestinationSlot::Components,
+            add_paths_config.as_ref(),
+            components_json.as_ref(),
+            &framework,
+            &fallback,
+        ))
+    } else {
+        None
+    };
+
     // Interactive target directory selection.
     let target_dir = if target_path.is_some() {
         resolve_target_dir(
@@ -1244,7 +1459,9 @@ async fn run_locked(
             swift_target,
         )
     } else if !yes && !json_output && is_tty && ecosystem != "swift" {
-        let default_dir = detect_default_install_dir(project_dir, &framework);
+        let default_dir = default_js_dir
+            .clone()
+            .unwrap_or_else(|| detect_default_install_dir(project_dir, &framework));
         let default_str = default_dir
             .strip_prefix(project_dir)
             .unwrap_or(&default_dir)
@@ -1258,6 +1475,8 @@ async fn run_locked(
             .map_err(prompt_err)?;
 
         project_dir.join(target)
+    } else if let Some(default_dir) = default_js_dir {
+        default_dir
     } else {
         resolve_target_dir(
             project_dir,
@@ -1331,6 +1550,7 @@ async fn run_locked(
         &target_dir,
         &files,
         dry_run.then_some(&swift_traversal.preview),
+        force,
     )?;
     let planned_dependency_entries = match (&lpm_config, &selection) {
         (Some(config), Some(selection)) => {
@@ -1344,6 +1564,10 @@ async fn run_locked(
         no_install_deps,
         planned_dependency_entries.len(),
     )?;
+
+    if !json_output && ver_meta.has_security_issues() {
+        print_security_warnings(&target.display(), &version, &ver_meta);
+    }
 
     // Prepare import rewriting.
     let author_alias = lpm_config
@@ -1472,7 +1696,10 @@ async fn run_locked(
                 warnings,
             )?;
         }
-        return Ok(crate::commands::install::InstallCompletion::confirmed());
+        return Ok((
+            crate::commands::install::InstallCompletion::confirmed(),
+            None,
+        ));
     }
 
     // Destination validation first runs without filesystem mutations.
@@ -1577,6 +1804,7 @@ async fn run_locked(
                 &target_dir,
                 &files,
                 None,
+                force,
             )?
         };
         let final_dest_paths = validated_destinations
@@ -2137,6 +2365,15 @@ async fn run_locked(
         tracked_skill_short,
         delivered_answers,
     );
+    let recorded_install_path = target_dir
+        .strip_prefix(project_dir)
+        .ok()
+        .map(Path::to_path_buf);
+    added_sources_state.record_package_paths(
+        &package_state_key,
+        recorded_install_path,
+        std::collections::BTreeMap::new(),
+    );
     crate::added_sources_state::write_state(project_dir, &added_sources_state)?;
     for path in &added_sources_state_paths {
         tx.restore_only_if_current(path).map_err(LpmError::Io)?;
@@ -2248,9 +2485,10 @@ async fn run_locked(
     // Output. An unconfirmed Pool attribution is the command's error, so
     // nothing reports success.
     if !completion.is_confirmed() {
-        return Ok(completion);
+        return Ok((completion, None));
     }
-    if json_output && emit_output {
+    let mut emitted_item_json = None;
+    if json_output && json_mode != JsonOutputMode::Suppress {
         let output = AddJsonOutput {
             success: true,
             package: AddJsonPackage {
@@ -2292,21 +2530,22 @@ async fn run_locked(
         let mut output = serde_json::to_value(&output).map_err(|error| {
             crate::output::json_output_error(error, "failed to serialize add output")
         })?;
-        crate::commands::install::attach_lockfile_libc_report(&mut output);
-        crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
-        let stdout = std::io::stdout();
-        let mut stdout = stdout.lock();
-        serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| {
-            crate::output::json_output_error(error, "failed to serialize add output")
-        })?;
-        use std::io::Write as _;
-        stdout.write_all(b"\n").map_err(LpmError::Io)?;
+        if json_mode == JsonOutputMode::PrintSingle {
+            crate::commands::install::attach_lockfile_libc_report(&mut output);
+            crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
+            let stdout = std::io::stdout();
+            let mut stdout = stdout.lock();
+            serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| {
+                crate::output::json_output_error(error, "failed to serialize add output")
+            })?;
+            use std::io::Write as _;
+            stdout.write_all(b"\n").map_err(LpmError::Io)?;
+        } else {
+            emitted_item_json = Some(output);
+        }
     } else if !json_output {
         if let Some(reconciled) = &dependency_skills {
             crate::dependency_skills::print_report(reconciled);
-        }
-        if ver_meta.has_security_issues() {
-            print_security_warnings(&target.display(), &version, &ver_meta);
         }
         let counts = display::ChangeCounts {
             files_added: file_actions
@@ -2343,7 +2582,7 @@ async fn run_locked(
         ));
     }
 
-    Ok(completion)
+    Ok((completion, emitted_item_json))
 }
 
 #[cfg(test)]

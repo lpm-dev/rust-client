@@ -17,7 +17,23 @@ pub(super) fn detect_default_install_dir(project_dir: &Path, framework: &str) ->
                 project_dir.join("src/components")
             }
         }
-        "next-pages" | "vite" | "remix" => project_dir.join("src/components"),
+        "react-router" => {
+            if project_dir.join("app").is_dir() {
+                project_dir.join("app/components")
+            } else {
+                project_dir.join("src/components")
+            }
+        }
+        "tanstack-start" => {
+            if project_dir.join("src").is_dir() {
+                project_dir.join("src/components")
+            } else if project_dir.join("app").is_dir() {
+                project_dir.join("app/components")
+            } else {
+                project_dir.join("src/components")
+            }
+        }
+        "next-pages" | "vite" | "remix" | "astro" => project_dir.join("src/components"),
         _ => {
             // Generic: check existing directories
             if project_dir.join("src/components").is_dir() {
@@ -67,6 +83,18 @@ pub(super) fn detect_framework(project_dir: &Path) -> String {
 
     if has_dep("@remix-run/react") {
         return "remix".to_string();
+    }
+
+    if has_dep("@tanstack/react-start") || has_dep("@tanstack/start") {
+        return "tanstack-start".to_string();
+    }
+
+    if has_dep("@react-router/dev") || has_dep("@react-router/react") || has_dep("react-router") {
+        return "react-router".to_string();
+    }
+
+    if has_dep("astro") {
+        return "astro".to_string();
     }
 
     if has_dep("vite") {
@@ -145,121 +173,89 @@ pub(super) fn detect_package_manager(project_dir: &Path) -> PackageManager {
 
 pub(super) fn detect_buyer_alias(project_dir: &Path, target_dir: &Path) -> Option<String> {
     let target_relative = target_dir.strip_prefix(project_dir).ok()?;
-    for config_name in ["tsconfig.json", "jsconfig.json"] {
-        let path = project_dir.join(config_name);
-        let content = match lpm_common::read_text_file_capped(
-            &path,
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        ) {
-            Ok(content) => content,
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => continue,
-            Err(_) => return None,
-        };
-        // Strip comments (// and /* */) for JSON parsing
-        let stripped = strip_json_comments(&content);
-        let Some(config) = serde_json::from_str::<serde_json::Value>(&stripped).ok() else {
-            continue;
-        };
-        let Some(paths) = config
-            .get("compilerOptions")
-            .and_then(|co| co.get("paths"))
-            .and_then(|p| p.as_object())
-        else {
-            continue;
-        };
-        let base_url = config
-            .get("compilerOptions")
-            .and_then(|options| options.get("baseUrl"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(".");
-        // TypeScript tries a key's targets in order, so only the first can
-        // stand behind an import LPM CLI writes.
-        let entries: Vec<ParsedPathEntry<'_>> = paths
-            .iter()
-            .map(|(key, targets)| {
-                let first = targets
-                    .as_array()
-                    .and_then(|targets| targets.first())
-                    .and_then(serde_json::Value::as_str);
-                let key = key.as_str();
-                let literal = key.split('*').next().unwrap_or(key);
-                let key_prefix = suffix_wildcard_prefix(key);
-                let target_prefix = first.and_then(suffix_wildcard_prefix);
-                let mapped_base =
-                    target_prefix.and_then(|prefix| normalize_relative_mapping(base_url, prefix));
-                let maps_dir = target_prefix.is_some_and(maps_a_directory);
-                ParsedPathEntry {
-                    key,
-                    literal,
-                    has_wildcard: key.contains('*'),
-                    key_prefix,
-                    target_prefix,
-                    mapped_base,
-                    maps_dir,
-                }
-            })
-            .collect();
-        let mut by_literal: Vec<usize> = (0..entries.len()).collect();
-        by_literal
-            .sort_unstable_by(|&left, &right| entries[left].literal.cmp(entries[right].literal));
-        let mut best: Option<(usize, String)> = None;
-        for entry in &entries {
-            // A catch-all `*` key maps bare specifiers, so it names no alias.
-            let Some(key_prefix) = entry.key_prefix.filter(|prefix| !prefix.is_empty()) else {
-                continue;
-            };
-            let Some(target_prefix) = entry.target_prefix else {
-                continue;
-            };
-            let Some(mapped_base) = entry.mapped_base.as_deref() else {
-                continue;
-            };
-            let Ok(alias_suffix) = target_relative.strip_prefix(mapped_base) else {
-                continue;
-            };
-            // `K*` → `M*` imports the file `M<rest>` as `K<rest>`. Under a
-            // directory `M` the rest starts with the folder, so `#*` gives
-            // `#components/`. Under a prefix such as `./src/ui` it starts with
-            // `/`, so `@ui*` gives `@ui/buttons/`.
-            let mut alias = key_prefix.to_string();
-            let mut separator = !entry.maps_dir;
-            for component in alias_suffix.components() {
-                let std::path::Component::Normal(segment) = component else {
-                    continue;
-                };
-                if separator {
-                    alias.push('/');
-                }
-                alias.push_str(&segment.to_string_lossy());
-                separator = true;
+    let tsconfig = super::slots::load_tsconfig_paths(project_dir)?;
+    let base_url = ".";
+    // TypeScript tries a key's targets in order, so only the first can
+    // stand behind an import LPM CLI writes.
+    let entries: Vec<ParsedPathEntry<'_>> = tsconfig
+        .paths
+        .iter()
+        .map(|(key, targets)| {
+            let first = targets.first().map(String::as_str);
+            let key = key.as_str();
+            let literal = key.split('*').next().unwrap_or(key);
+            let key_prefix = suffix_wildcard_prefix(key);
+            let target_prefix = first.and_then(suffix_wildcard_prefix);
+            let mapped_base =
+                target_prefix.and_then(|prefix| normalize_relative_mapping(base_url, prefix));
+            let maps_dir = target_prefix.is_some_and(maps_a_directory);
+            ParsedPathEntry {
+                key,
+                literal,
+                has_wildcard: key.contains('*'),
+                key_prefix,
+                target_prefix,
+                mapped_base,
+                maps_dir,
             }
+        })
+        .collect();
+    let mut by_literal: Vec<usize> = (0..entries.len()).collect();
+    by_literal.sort_unstable_by(|&left, &right| entries[left].literal.cmp(entries[right].literal));
+    let mut best: Option<(usize, String)> = None;
+    for entry in &entries {
+        // A catch-all `*` key maps bare specifiers, so it names no alias.
+        let Some(key_prefix) = entry.key_prefix.filter(|prefix| !prefix.is_empty()) else {
+            continue;
+        };
+        let Some(target_prefix) = entry.target_prefix else {
+            continue;
+        };
+        let Some(mapped_base) = entry.mapped_base.as_deref() else {
+            continue;
+        };
+        let Ok(alias_suffix) = target_relative.strip_prefix(mapped_base) else {
+            continue;
+        };
+        // `K*` → `M*` imports the file `M<rest>` as `K<rest>`. Under a
+        // directory `M` the rest starts with the folder, so `#*` gives
+        // `#components/`. Under a prefix such as `./src/ui` it starts with
+        // `/`, so `@ui*` gives `@ui/buttons/`.
+        let mut alias = key_prefix.to_string();
+        let mut separator = !entry.maps_dir;
+        for component in alias_suffix.components() {
+            let std::path::Component::Normal(segment) = component else {
+                continue;
+            };
             if separator {
                 alias.push('/');
             }
-            if is_shadowed(
-                &alias,
-                entry.key,
-                key_prefix,
-                target_prefix,
-                &entries,
-                &by_literal,
-                base_url,
-            ) {
-                continue;
-            }
-            let depth = mapped_base.components().count();
-            if best
-                .as_ref()
-                .is_none_or(|(best_depth, _)| depth > *best_depth)
-            {
-                best = Some((depth, alias));
-            }
+            alias.push_str(&segment.to_string_lossy());
+            separator = true;
         }
-        if let Some((_, alias)) = best {
-            return Some(alias);
+        if separator {
+            alias.push('/');
+        }
+        if is_shadowed(
+            &alias,
+            entry.key,
+            key_prefix,
+            target_prefix,
+            &entries,
+            &by_literal,
+            base_url,
+        ) {
+            continue;
+        }
+        let depth = mapped_base.components().count();
+        if best
+            .as_ref()
+            .is_none_or(|(best_depth, _)| depth > *best_depth)
+        {
+            best = Some((depth, alias));
         }
     }
-    None
+    best.map(|(_, alias)| alias)
 }
 
 struct ParsedPathEntry<'a> {
@@ -369,55 +365,6 @@ fn normalize_relative_mapping(base_url: &str, mapped_prefix: &str) -> Option<Pat
         }
     }
     Some(normalized)
-}
-
-/// Strip single-line (//) and block (/* */) comments from JSON-like content.
-fn strip_json_comments(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    let mut in_string = false;
-
-    while let Some(c) = chars.next() {
-        if in_string {
-            result.push(c);
-            if c == '\\' {
-                if let Some(&next) = chars.peek() {
-                    result.push(next);
-                    chars.next();
-                }
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c == '"' {
-            in_string = true;
-            result.push(c);
-        } else if c == '/' {
-            match chars.peek() {
-                Some('/') => {
-                    // Skip until end of line
-                    for ch in chars.by_ref() {
-                        if ch == '\n' {
-                            result.push('\n');
-                            break;
-                        }
-                    }
-                }
-                Some('*') => {
-                    chars.next(); // consume *
-                    while let Some(ch) = chars.next() {
-                        if ch == '*' && chars.peek() == Some(&'/') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => result.push(c),
-            }
-        } else {
-            result.push(c);
-        }
-    }
-    result
 }
 
 /// Determine target directory for file installation.

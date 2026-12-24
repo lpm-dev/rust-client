@@ -84,6 +84,79 @@ pub(super) fn print_dry_run(
     Ok(())
 }
 
+/// The `lpm add --dry-run --json` document for multiple targets.
+#[derive(serde::Serialize)]
+struct MultiDryRunDocument<'a> {
+    success: bool,
+    dry_run: bool,
+    items: &'a [super::preview::PackagePreview],
+    warnings: Vec<String>,
+}
+
+/// Prints the dry run of multiple independent targets in `packages`.
+pub(super) fn print_multi_dry_run(
+    packages: &mut Vec<super::preview::PackagePreview>,
+    json_output: bool,
+    mut warnings: Vec<String>,
+) -> Result<(), LpmError> {
+    if packages.is_empty() {
+        return Ok(());
+    }
+    if json_output {
+        let failed = |error| {
+            crate::output::json_output_error(error, "failed to serialize add dry-run output")
+        };
+        warnings.extend(crate::oidc::take_spent_by_the_firewall_warning_for_document());
+        let document = MultiDryRunDocument {
+            success: true,
+            dry_run: true,
+            items: packages,
+            warnings,
+        };
+        let stdout = std::io::stdout();
+        let mut stdout = stdout.lock();
+        serde_json::to_writer_pretty(&mut stdout, &document).map_err(failed)?;
+        stdout.write_all(b"\n")?;
+    } else {
+        eprintln!("\n  Dry run -- no project files will be modified.\n");
+        for package in packages.iter() {
+            eprintln!(
+                "  {}@{} -> {}",
+                lpm_common::sanitize_terminal_inline(&package.package),
+                lpm_common::sanitize_terminal_inline(&package.version),
+                lpm_common::sanitize_terminal_inline(&package.target)
+            );
+            for file in &package.files {
+                eprintln!(
+                    "    {} ({})",
+                    lpm_common::sanitize_terminal_inline(&file.path),
+                    file.action
+                );
+            }
+            for file in &package.stale_files {
+                eprintln!(
+                    "    {} ({}, project-relative)",
+                    lpm_common::sanitize_terminal_inline(&file.path),
+                    file.action
+                );
+            }
+            for dependency in &package.dependencies_removed {
+                eprintln!(
+                    "    Remove dependency {} from {}",
+                    lpm_common::sanitize_terminal_inline(&dependency.name),
+                    lpm_common::sanitize_terminal_inline(&dependency.section)
+                );
+            }
+            if package.dependencies_count > 0 {
+                eprintln!("  Dependencies to install: {}", package.dependencies_count);
+            }
+        }
+        eprintln!();
+    }
+    packages.clear();
+    Ok(())
+}
+
 pub(super) fn print_add_project_structure(
     project_dir: &Path,
     target_dir: &Path,
@@ -125,6 +198,9 @@ fn framework_label(ecosystem: &str, framework: &str) -> String {
         "next-pages" => "Next.js pages router",
         "vite" => "Vite",
         "remix" => "Remix",
+        "react-router" => "React Router",
+        "tanstack-start" => "TanStack Start",
+        "astro" => "Astro",
         _ => "unknown",
     }
     .to_string()

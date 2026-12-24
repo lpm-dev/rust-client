@@ -1,0 +1,64 @@
+---
+source: tests/workflows/tests/harnesses/../add.rs
+expression: envelope
+---
+{
+  "success": true,
+  "items": [
+    {
+      "success": true,
+      "package": {
+        "name": "multi-add-alpha",
+        "version": "1.0.0",
+        "ecosystem": "js"
+      },
+      "files": [
+        {
+          "src": "Alpha.tsx",
+          "dest": "Alpha.tsx",
+          "action": "create"
+        }
+      ],
+      "install_path": "vendor",
+      "files_copied": 1,
+      "files_skipped": 0,
+      "dependencies_installed": 0,
+      "external_imports": [],
+      "unresolved_imports": [],
+      "config": {},
+      "alias": null,
+      "warnings": [],
+      "errors": []
+    },
+    {
+      "success": true,
+      "package": {
+        "name": "multi-add-beta",
+        "version": "2.0.0",
+        "ecosystem": "js"
+      },
+      "files": [
+        {
+          "src": "Beta.tsx",
+          "dest": "Beta.tsx",
+          "action": "create"
+        }
+      ],
+      "install_path": "vendor",
+      "files_copied": 1,
+      "files_skipped": 0,
+      "dependencies_installed": 0,
+      "external_imports": [],
+      "unresolved_imports": [],
+      "config": {},
+      "alias": null,
+      "warnings": [],
+      "errors": []
+    }
+  ],
+  "total_files_copied": 2,
+  "total_files_skipped": 0,
+  "total_dependencies_installed": 0,
+  "warnings": [],
+  "errors": []
+}
