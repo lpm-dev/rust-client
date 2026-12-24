@@ -513,8 +513,9 @@ pub fn generate_schema() -> serde_json::Value {
         "description".to_string(),
         serde_json::Value::String(
             "Repository-level LPM CLI defaults and policy. Sits at the project or workspace \
-             root alongside package.json and configures save policy, workspace execution \
-             defaults, sandbox posture, tidy ignores, and typosquat allowlists."
+             root alongside package.json and configures save policy, `lpm add` destination \
+             paths, workspace execution defaults, sandbox posture, tidy ignores, and \
+             typosquat allowlists."
                 .to_string(),
         ),
     );
@@ -1084,6 +1085,12 @@ fn validate_add_slot_path(path: &Path, field: &str, value: &toml::Value) -> Resu
             path.display()
         )));
     }
+    if raw != trimmed {
+        return Err(LpmError::Config(format!(
+            "{}: `{field}` cannot have leading or trailing whitespace",
+            path.display()
+        )));
+    }
     if raw.contains('\0') || raw.chars().any(char::is_control) {
         return Err(LpmError::Config(format!(
             "{}: `{field}` cannot contain control characters",
@@ -1122,12 +1129,21 @@ fn validate_add_slot_path(path: &Path, field: &str, value: &toml::Value) -> Resu
         )));
     }
     if parsed.components().any(|component| {
-        matches!(component, std::path::Component::Normal(name) if name
-            .to_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case(".lpm") || lpm_common::names::is_git_dir_name(s)))
+        matches!(component, std::path::Component::Normal(name) if lpm_common::project_state::is_project_state_name(name)
+            || name.to_str().is_some_and(lpm_common::names::is_git_dir_name))
     }) {
         return Err(LpmError::Config(format!(
             "{}: `{field}` cannot target reserved `.lpm` or `.git` directories",
+            path.display()
+        )));
+    }
+    if parsed.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name) if name
+            .to_str()
+            .is_some_and(|s| s.ends_with('.') || s.ends_with(' ')))
+    }) {
+        return Err(LpmError::Config(format!(
+            "{}: `{field}` path segments cannot end with a dot or space",
             path.display()
         )));
     }
@@ -1925,8 +1941,12 @@ similar-to = "axios"
             "[add.paths]\nui = \"../outside\"\n",
             "[add.paths]\nui = \"src\\\\ui\"\n",
             "[add.paths]\nui = \"C:/src/ui\"\n",
+            "[add.paths]\nui = \"C:src/ui\"\n",
             "[add.paths]\nui = \".lpm/ui\"\n",
+            "[add.paths]\nui = \".lpm\u{200C}/ui\"\n",
             "[add.paths]\nui = \".git/hooks\"\n",
+            "[add.paths]\nui = \"src/ui.\"\n",
+            "[add.paths]\nui = \"src/ui \"\n",
             "[add.paths]\nui = 42\n",
         ] {
             assert!(

@@ -442,11 +442,7 @@ pub(super) fn plan_package(
         dry_run: true,
         package: key,
         version: version.to_string(),
-        target: target
-            .strip_prefix(project)
-            .unwrap_or(target)
-            .to_string_lossy()
-            .replace('\\', "/"),
+        target: super::display_install_path(project, target),
         files: actions,
         dependencies_count: if no_install_deps || !content.configured {
             0

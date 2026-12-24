@@ -99,9 +99,6 @@ pub(super) fn print_multi_dry_run(
     json_output: bool,
     mut warnings: Vec<String>,
 ) -> Result<(), LpmError> {
-    if packages.is_empty() {
-        return Ok(());
-    }
     if json_output {
         let failed = |error| {
             crate::output::json_output_error(error, "failed to serialize add dry-run output")
@@ -117,38 +114,40 @@ pub(super) fn print_multi_dry_run(
         let mut stdout = stdout.lock();
         serde_json::to_writer_pretty(&mut stdout, &document).map_err(failed)?;
         stdout.write_all(b"\n")?;
-    } else {
+    } else if !packages.is_empty() {
         eprintln!("\n  Dry run -- no project files will be modified.\n");
-        for package in packages.iter() {
-            eprintln!(
-                "  {}@{} -> {}",
-                lpm_common::sanitize_terminal_inline(&package.package),
-                lpm_common::sanitize_terminal_inline(&package.version),
-                lpm_common::sanitize_terminal_inline(&package.target)
-            );
-            for file in &package.files {
+        for root in packages.iter() {
+            for package in std::iter::once(root).chain(root.source_dependencies.iter()) {
                 eprintln!(
-                    "    {} ({})",
-                    lpm_common::sanitize_terminal_inline(&file.path),
-                    file.action
+                    "  {}@{} -> {}",
+                    lpm_common::sanitize_terminal_inline(&package.package),
+                    lpm_common::sanitize_terminal_inline(&package.version),
+                    lpm_common::sanitize_terminal_inline(&package.target)
                 );
-            }
-            for file in &package.stale_files {
-                eprintln!(
-                    "    {} ({}, project-relative)",
-                    lpm_common::sanitize_terminal_inline(&file.path),
-                    file.action
-                );
-            }
-            for dependency in &package.dependencies_removed {
-                eprintln!(
-                    "    Remove dependency {} from {}",
-                    lpm_common::sanitize_terminal_inline(&dependency.name),
-                    lpm_common::sanitize_terminal_inline(&dependency.section)
-                );
-            }
-            if package.dependencies_count > 0 {
-                eprintln!("  Dependencies to install: {}", package.dependencies_count);
+                for file in &package.files {
+                    eprintln!(
+                        "    {} ({})",
+                        lpm_common::sanitize_terminal_inline(&file.path),
+                        file.action
+                    );
+                }
+                for file in &package.stale_files {
+                    eprintln!(
+                        "    {} ({}, project-relative)",
+                        lpm_common::sanitize_terminal_inline(&file.path),
+                        file.action
+                    );
+                }
+                for dependency in &package.dependencies_removed {
+                    eprintln!(
+                        "    Remove dependency {} from {}",
+                        lpm_common::sanitize_terminal_inline(&dependency.name),
+                        lpm_common::sanitize_terminal_inline(&dependency.section)
+                    );
+                }
+                if package.dependencies_count > 0 {
+                    eprintln!("  Dependencies to install: {}", package.dependencies_count);
+                }
             }
         }
         eprintln!();
@@ -166,11 +165,7 @@ pub(super) fn print_add_project_structure(
 ) {
     install_ui::phase("Detecting project structure");
     add_detail("Framework:", &framework_label(ecosystem, framework));
-    let install_path = target_dir
-        .strip_prefix(project_dir)
-        .unwrap_or(target_dir)
-        .display()
-        .to_string();
+    let install_path = super::display_install_path(project_dir, target_dir);
     add_detail("Install path:", &install_ui::dim(&install_path));
     let alias = buyer_alias.as_ref().map_or_else(
         || install_ui::dim("relative imports"),

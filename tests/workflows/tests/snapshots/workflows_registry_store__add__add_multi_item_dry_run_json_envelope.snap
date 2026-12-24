@@ -1,0 +1,39 @@
+---
+source: tests/workflows/tests/harnesses/../add.rs
+expression: dry_json
+---
+{
+  "success": true,
+  "dry_run": true,
+  "items": [
+    {
+      "success": true,
+      "dry_run": true,
+      "package": "multi-add-alpha",
+      "version": "1.0.0",
+      "target": "vendor",
+      "files": [
+        {
+          "path": "Alpha.tsx",
+          "action": "create"
+        }
+      ],
+      "dependencies_count": 0
+    },
+    {
+      "success": true,
+      "dry_run": true,
+      "package": "multi-add-beta",
+      "version": "2.0.0",
+      "target": "vendor",
+      "files": [
+        {
+          "path": "Beta.tsx",
+          "action": "create"
+        }
+      ],
+      "dependencies_count": 0
+    }
+  ],
+  "warnings": []
+}

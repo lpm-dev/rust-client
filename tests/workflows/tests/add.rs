@@ -4816,8 +4816,8 @@ async fn add_records_installed_digest_and_original_backup_for_forced_overwrite()
         .join("Source.ts")
         .to_str()
         .unwrap()];
-    assert_eq!(state["schemaVersion"], 3);
-    assert_eq!(state["packages"][package]["installPath"], "components");
+    assert_eq!(state["schemaVersion"], 1);
+    assert!(state["packages"][package].get("installPath").is_none());
     assert_eq!(file["action"], "overwrite");
     assert_eq!(
         file["digest"],
@@ -8897,6 +8897,7 @@ async fn add_multiple_packages_delivers_all_and_emits_multi_item_json_envelope()
     assert_eq!(dry_json["success"], true);
     assert_eq!(dry_json["dry_run"], true);
     assert_eq!(dry_json["items"].as_array().unwrap().len(), 2);
+    insta::assert_json_snapshot!("add_multi_item_dry_run_json_envelope", dry_json);
     assert!(!project.file_exists("vendor/Alpha.tsx"));
 
     // Real run delivers both and emits multi-item JSON envelope.
@@ -8961,4 +8962,192 @@ async fn add_multiple_packages_rejects_invalid_second_spec_before_installing_fir
     assert_eq!(out.status.code(), Some(2));
     assert!(!project.file_exists("vendor/Alpha.tsx"));
     assert!(!project.file_exists("lpm-sources.json"));
+}
+
+#[tokio::test]
+async fn add_multiple_packages_succeeds_inside_a_workspace_member_without_transaction_conflict() {
+    let mock = MockRegistry::start().await;
+    let pkg_a = "ws-multi-alpha";
+    let pkg_b = "ws-multi-beta";
+    let tar_a = make_source_pkg_tarball(
+        pkg_a,
+        "1.0.0",
+        json!({"files": [{"src": "Alpha.tsx", "include": "always"}]}),
+        &[("Alpha.tsx", b"export const Alpha = 1;\n")],
+    );
+    let tar_b = make_source_pkg_tarball(
+        pkg_b,
+        "1.0.0",
+        json!({"files": [{"src": "Beta.tsx", "include": "always"}]}),
+        &[("Beta.tsx", b"export const Beta = 2;\n")],
+    );
+    mock.with_package(pkg_a, "1.0.0", &tar_a).await;
+    mock.with_package(pkg_b, "1.0.0", &tar_b).await;
+
+    let project =
+        TempProject::empty(r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/web/package.json",
+        r#"{"name":"@ws/web","version":"1.0.0"}"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/web"))
+        .args(["add", pkg_a, pkg_b, "--yes", "--json", "--no-skills"])
+        .output()
+        .expect("spawn lpm add in workspace member");
+
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Must emit exactly one valid JSON document, not concatenated success+error JSON.
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["success"], true);
+    assert_eq!(envelope["total_files_copied"], 2);
+    assert!(project.file_exists("packages/web/components/Alpha.tsx"));
+    assert!(project.file_exists("packages/web/components/Beta.tsx"));
+    let sources: serde_json::Value =
+        serde_json::from_str(&project.read_file("packages/web/lpm-sources.json")).unwrap();
+    assert!(sources["packages"].get(pkg_a).is_some());
+    assert!(sources["packages"].get(pkg_b).is_some());
+}
+
+#[tokio::test]
+async fn add_remembers_install_path_for_plain_package_without_lpm_config_json() {
+    let mock = MockRegistry::start().await;
+    let package = "plain-remembered-source";
+    let v1 = make_tarball_with_files(package, "1.0.0", &[("index.ts", b"export const v = 1;\n")]);
+    let v2 = make_tarball_with_files(package, "2.0.0", &[("index.ts", b"export const v = 2;\n")]);
+    mock.mount_full_package_metadata_routes(
+        package,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(v1)),
+            ("2.0.0", json!({}), Some(v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"plain-remember-host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            "--path",
+            "vendor/plain",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("vendor/plain/index.ts"),
+        "export const v = 1;\n"
+    );
+
+    // Re-add without `--path` in non-interactive mode must succeed using remembered `installPath`.
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("vendor/plain/index.ts"),
+        "export const v = 2;\n"
+    );
+}
+
+#[tokio::test]
+async fn add_multiple_packages_rejects_duplicate_package_names_before_mutating_project() {
+    let mock = MockRegistry::start().await;
+    let package = "dup-target-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "Dup.tsx", "include": "always"}]}),
+        &[("Dup.tsx", b"export const Dup = 1;\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(r#"{"name":"dup-host","version":"1.0.0"}"#);
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            &format!("{package}@1.0.0"),
+            "--yes",
+            "--json",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm add");
+
+    assert_eq!(out.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate package"),
+        "{envelope}"
+    );
+    assert!(!project.file_exists("components/Dup.tsx"));
+}
+
+#[tokio::test]
+async fn add_remembers_custom_install_path_for_swift_package_on_rerun() {
+    let mock = MockRegistry::start().await;
+    let package = "@lpm.dev/swift.remember-path";
+    let v1 = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "Kit.swift", "include": "always"}]}),
+        &[("Kit.swift", b"public let v = 1\n")],
+    );
+    let v2 = make_source_pkg_tarball(
+        package,
+        "2.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "Kit.swift", "include": "always"}]}),
+        &[("Kit.swift", b"public let v = 2\n")],
+    );
+    mock.mount_full_package_metadata_routes(
+        package,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(v1)),
+            ("2.0.0", json!({}), Some(v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"swift-remember-host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            "--path",
+            "CustomSwift",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("CustomSwift/Kit.swift"),
+        "public let v = 1\n"
+    );
+
+    // Re-add without `--path`: must update `CustomSwift/Kit.swift`, not move to `Sources/`.
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("CustomSwift/Kit.swift"),
+        "public let v = 2\n"
+    );
+    assert!(!project.file_exists("Sources/Kit.swift"));
 }

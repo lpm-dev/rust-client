@@ -77,10 +77,6 @@ impl SwiftTraversal {
         self.warnings.push(warning);
     }
 
-    pub(super) fn warnings(&self) -> &[String] {
-        &self.warnings
-    }
-
     /// The warnings given so far, leaving none.
     pub(super) fn take_warnings(&mut self) -> Vec<String> {
         std::mem::take(&mut self.warnings)
@@ -92,6 +88,7 @@ impl SwiftTraversal {
 pub(super) async fn handle_swift_lpm_deps(
     client: &RegistryClient,
     project_dir: &Path,
+    project_ctx: &super::ProjectAddContext,
     ver_meta: &VersionMetadata,
     yes: bool,
     json_output: bool,
@@ -139,9 +136,10 @@ pub(super) async fn handle_swift_lpm_deps(
                 sanitize_terminal_inline(dep_range)
             ));
         }
-        let (installed, _) = Box::pin(run_locked(
+        let outcome = Box::pin(run_locked(
             client,
             project_dir,
+            project_ctx,
             AddRequest::SwiftDependency {
                 name: dep_name,
                 range: dep_range,
@@ -160,9 +158,10 @@ pub(super) async fn handle_swift_lpm_deps(
             traversal,
             super::JsonOutputMode::Suppress,
             false,
+            false,
         ))
         .await?;
-        completion.merge(installed);
+        completion.merge(outcome.completion);
     }
 
     Ok(completion)

@@ -2,11 +2,12 @@ use std::path::{Path, PathBuf};
 
 /// Detect a reasonable default install directory based on project framework.
 ///
-/// Mirrors the JS CLI's `detectFramework()` + `getDefaultPath()`:
 ///   - Next.js (app router): `components/` if it exists, else `src/components`
-///   - Next.js (pages router): `src/components`
-///   - Vite / Remix: `src/components`
-///   - Unknown: `components/` if it exists, else `src/components` if `src/` exists
+///   - React Router (framework mode): `app/components` if `app/` exists, else `src/components`
+///   - TanStack Start: `src/components` if `src/` exists, else `app/components` if `app/` exists, else `src/components`
+///   - Next.js (pages router) / Vite / Remix / Astro: `src/components`
+///   - Unknown: `src/components` if it exists, else `components/` if it exists,
+///     else `src/components` if `src/` exists, else `components`
 pub(super) fn detect_default_install_dir(project_dir: &Path, framework: &str) -> PathBuf {
     match framework {
         "next-app" => {
@@ -49,9 +50,10 @@ pub(super) fn detect_default_install_dir(project_dir: &Path, framework: &str) ->
     }
 }
 
-/// Detect the JS framework from package.json dependencies.
+/// Detect the JS framework from `package.json` dependencies.
 ///
-/// Returns: "next-app", "next-pages", "vite", "remix", or "unknown".
+/// Returns: `"next-app"`, `"next-pages"`, `"remix"`, `"tanstack-start"`,
+/// `"react-router"`, `"astro"`, `"vite"`, or `"unknown"`.
 pub(super) fn detect_framework(project_dir: &Path) -> String {
     let pkg_json_path = project_dir.join("package.json");
     let doc = match lpm_common::read_text_file_capped(
@@ -89,7 +91,10 @@ pub(super) fn detect_framework(project_dir: &Path) -> String {
         return "tanstack-start".to_string();
     }
 
-    if has_dep("@react-router/dev") || has_dep("@react-router/react") || has_dep("react-router") {
+    if has_dep("@react-router/dev")
+        || has_dep("@react-router/node")
+        || has_dep("@react-router/serve")
+    {
         return "react-router".to_string();
     }
 
@@ -171,9 +176,22 @@ pub(super) fn detect_package_manager(project_dir: &Path) -> PackageManager {
     }
 }
 
+#[cfg(test)]
 pub(super) fn detect_buyer_alias(project_dir: &Path, target_dir: &Path) -> Option<String> {
-    let target_relative = target_dir.strip_prefix(project_dir).ok()?;
-    let tsconfig = super::slots::load_tsconfig_paths(project_dir)?;
+    let tsconfig = super::slots::load_tsconfig_paths(project_dir, None)?;
+    detect_buyer_alias_with_tsconfig(project_dir, target_dir, &tsconfig)
+}
+
+pub(super) fn detect_buyer_alias_with_tsconfig(
+    project_dir: &Path,
+    target_dir: &Path,
+    tsconfig: &super::slots::ResolvedTsconfigPaths,
+) -> Option<String> {
+    let raw_relative = target_dir.strip_prefix(project_dir).ok()?;
+    let target_relative: PathBuf = raw_relative
+        .components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir))
+        .collect();
     let base_url = ".";
     // TypeScript tries a key's targets in order, so only the first can
     // stand behind an import LPM CLI writes.

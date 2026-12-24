@@ -22,12 +22,12 @@ pub const SCHEMA_VERSION: u32 = 3;
 /// The committed record's name, at the project root.
 pub const FILENAME: &str = "lpm-sources.json";
 /// The committed record's format version while no package in it holds
-/// saved answers, so older `lpm` keeps reading the projects that don't
-/// use them.
+/// saved answers or non-default remembered paths, so older `lpm` keeps
+/// reading those projects.
 const RECORD_SCHEMA_VERSION: u32 = 1;
-/// The format version of a record that holds saved answers.
+/// The format version of a record that holds saved answers without remembered paths.
 const RECORD_SCHEMA_VERSION_WITH_ANSWERS: u32 = 2;
-/// The format version of a record that holds remembered install or slot paths.
+/// The format version of a record that holds non-default remembered install or slot paths.
 const RECORD_SCHEMA_VERSION_WITH_PATHS: u32 = 3;
 const LEGACY_FILENAME: &str = "added-sources.json";
 const BACKUP_DIRECTORY: &str = "added-source-backups";
@@ -1395,12 +1395,12 @@ fn native_path(portable: &str) -> Result<PathBuf, String> {
     let mut path = PathBuf::new();
     for name in portable.split('/') {
         if name.is_empty() || name == "." || name == ".." || name.contains('\\') {
-            return Err(format!("`{portable}` is not a project-relative path"));
+            return Err("entry is not a project-relative path".to_string());
         }
         path.push(name);
     }
     if path.as_os_str().is_empty() {
-        return Err(format!("`{portable}` is not a project-relative path"));
+        return Err("entry is not a project-relative path".to_string());
     }
     Ok(path)
 }
@@ -1701,6 +1701,21 @@ mod tests {
             load_skill_versions(dir.path()).unwrap(),
             vec![("owner.kit".to_string(), "1.0.0".to_string())]
         );
+    }
+
+    #[test]
+    fn malformed_install_and_slot_paths_errors_redact_rejected_values() {
+        let dir = tempdir().unwrap();
+        for payload in [
+            r#"{"schemaVersion":3,"packages":{"p":{"installPath":"ghp_secretToken//escape"}}}"#,
+            r#"{"schemaVersion":3,"packages":{"p":{"slotPaths":{"ui":"../ghp_secretToken"}}}}"#,
+        ] {
+            std::fs::write(dir.path().join(FILENAME), payload).unwrap();
+            let message = load_state_with_snapshot(dir.path())
+                .unwrap_err()
+                .to_string();
+            assert!(!message.contains("ghp_secretToken"), "{message}");
+        }
     }
 
     #[test]

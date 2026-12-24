@@ -12,14 +12,25 @@ const SENSITIVE_ROOT_EXACT_FILES: &[&str] = &[
     "package-lock.json",
     "npm-shrinkwrap.json",
     "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
     "yarn.lock",
     "bun.lock",
     "bun.lockb",
+    "bunfig.toml",
+    "lpm.toml",
+    "lpm.json",
+    ".lpmrc",
     ".npmrc",
     ".yarnrc",
     ".yarnrc.yml",
     ".pnpmfile.cjs",
+    ".pnpmfile.mjs",
+    ".pnp.cjs",
+    ".pnp.loader.mjs",
     ".env",
+    ".envrc",
+    ".gitlab-ci.yml",
+    ".gitmodules",
     "tsconfig.json",
     "jsconfig.json",
     "components.json",
@@ -34,49 +45,141 @@ const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
     "nuxt.config.",
     "svelte.config.",
     "tailwind.config.",
+    "webpack.config.",
+    "rollup.config.",
+    "postcss.config.",
+    "eslint.config.",
+    "vitest.config.",
+    "jest.config.",
+    "babel.config.",
+    "tsup.config.",
+    "tsdown.config.",
 ];
 
+const ALLOWED_ROOT_ENV_TEMPLATES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
+
+const SENSITIVE_ROOT_DIRS: &[&str] = &[
+    ".husky",
+    ".yarn",
+    ".circleci",
+    ".vscode",
+    ".devcontainer",
+    ".claude",
+    ".cursor",
+];
+
+const SENSITIVE_GITHUB_SUBDIRS: &[&str] = &["workflows", "actions"];
+
+fn matches_folded_name(folded: &str, candidates: &[&str]) -> bool {
+    candidates
+        .iter()
+        .any(|candidate| folded.eq_ignore_ascii_case(candidate))
+}
+
+fn matches_sensitive_prefix(folded: &str) -> bool {
+    if matches_folded_name(folded, ALLOWED_ROOT_ENV_TEMPLATES) {
+        return false;
+    }
+    SENSITIVE_ROOT_PREFIXES.iter().any(|prefix| {
+        folded
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
 /// Returns a human-readable reason when `destination` targets a sensitive
-/// root-level project file, CI workflow, or git hook directory that source
-/// delivery must not overwrite silently.
+/// root-level project file, CI workflow, editor/agent config, or git hook
+/// directory that source delivery must not overwrite silently.
 pub(super) fn sensitive_root_target_reason(
     project_root_canonical: &Path,
     destination: &Path,
 ) -> Option<&'static str> {
     let relative = destination.strip_prefix(project_root_canonical).ok()?;
-    let components: Vec<&str> = relative
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-    let first = *components.first()?;
+    let mut components = relative.components();
+    let first_os = match components.next()? {
+        std::path::Component::Normal(name) => name,
+        _ => return None,
+    };
+    let second_os = match components.next() {
+        Some(std::path::Component::Normal(name)) => Some(name),
+        _ => None,
+    };
 
-    if crate::commands::publish_common::listed_in(first, &[".husky"]) {
-        return Some("a git hook file under `.husky/`");
-    }
-    if crate::commands::publish_common::listed_in(first, &[".github"])
-        && components.get(1).is_some_and(|second| {
-            crate::commands::publish_common::listed_in(second, &["workflows"])
-        })
-    {
-        return Some("a CI workflow under `.github/workflows/`");
+    if let Some(first) = first_os.to_str() {
+        let folded = lpm_common::names::fold_name(first);
+        let folded_str = folded.as_ref();
+
+        if matches_folded_name(folded_str, SENSITIVE_ROOT_DIRS) {
+            return Some("a sensitive project-root configuration or hook directory");
+        }
+        if folded_str.eq_ignore_ascii_case(".github")
+            && let Some(second) = second_os.and_then(OsStr::to_str)
+        {
+            let second_folded = lpm_common::names::fold_name(second);
+            if matches_folded_name(second_folded.as_ref(), SENSITIVE_GITHUB_SUBDIRS) {
+                return Some("a GitHub CI workflow or action under `.github/`");
+            }
+        }
+        if matches_folded_name(folded_str, SENSITIVE_ROOT_EXACT_FILES) {
+            return Some("a sensitive project-root manifest or configuration file");
+        }
+        if matches_sensitive_prefix(folded_str) {
+            return Some("a sensitive project-root environment or tool config file");
+        }
     }
 
-    if crate::commands::publish_common::listed_in(first, SENSITIVE_ROOT_EXACT_FILES) {
+    // NTFS/FAT 8.3 short names (e.g. `PACKAG~1.JSO`, `GITHUB~1/WORKFL~1/...`)
+    // resolve to the underlying long name on Windows and WSL/SMB mounts.
+    if lpm_common::project_state::is_short_name_of(
+        project_root_canonical,
+        first_os,
+        SENSITIVE_ROOT_DIRS.iter().copied(),
+    ) {
+        return Some("a sensitive project-root configuration or hook directory");
+    }
+    if lpm_common::project_state::is_short_name_of(
+        project_root_canonical,
+        first_os,
+        SENSITIVE_ROOT_EXACT_FILES.iter().copied(),
+    ) {
         return Some("a sensitive project-root manifest or configuration file");
     }
-    let folded: String = first
-        .chars()
-        .filter(|c| !matches!(c, '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
-        .flat_map(char::to_lowercase)
-        .collect();
-    if SENSITIVE_ROOT_PREFIXES
-        .iter()
-        .any(|prefix| folded.starts_with(prefix))
+    if (first_os
+        .to_str()
+        .is_some_and(|s| lpm_common::names::fold_name(s).eq_ignore_ascii_case(".github"))
+        || lpm_common::project_state::is_short_name_of(
+            project_root_canonical,
+            first_os,
+            std::iter::once(".github"),
+        ))
+        && let Some(second_os) = second_os
     {
-        return Some("a sensitive project-root environment or framework config file");
+        let github_dir = project_root_canonical.join(".github");
+        if lpm_common::project_state::is_short_name_of(
+            &github_dir,
+            second_os,
+            SENSITIVE_GITHUB_SUBDIRS.iter().copied(),
+        ) {
+            return Some("a GitHub CI workflow or action under `.github/`");
+        }
+    }
+    if first_os.to_str().is_some_and(|s| s.contains('~'))
+        && let Ok(entries) = std::fs::read_dir(project_root_canonical)
+    {
+        let prefix_matches: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| matches_sensitive_prefix(lpm_common::names::fold_name(name).as_ref()))
+            .collect();
+        if !prefix_matches.is_empty()
+            && lpm_common::project_state::is_short_name_of(
+                project_root_canonical,
+                first_os,
+                prefix_matches.iter().map(String::as_str),
+            )
+        {
+            return Some("a sensitive project-root environment or tool config file");
+        }
     }
 
     None
@@ -2024,17 +2127,33 @@ mod tests {
         for sensitive in [
             "package.json",
             "PACKAGE.JSON",
+            "lpm.toml",
+            "lpm.json",
             ".npmrc",
             ".env",
             ".env.local",
             ".env.production",
+            ".env\u{200B}.local",
+            ".envrc",
+            "pnpm-workspace.yaml",
+            "bunfig.toml",
             "tsconfig.json",
             "components.json",
             "next.config.ts",
+            "next.config\u{00AD}.mjs",
             "vite.config.mjs",
+            "vite.con\u{FB01}g.ts",
+            "\u{017F}velte.config.js",
+            "a\u{017F}tro.config.mjs",
+            "eslint.config.mjs",
+            "vitest.config.ts",
             ".github/workflows/ci.yml",
             ".GITHUB/WORKFLOWS/deploy.yml",
+            ".github/actions/setup/action.yml",
             ".husky/pre-commit",
+            ".vscode/settings.json",
+            ".cursor/rules.mdc",
+            ".claude/settings.json",
         ] {
             let dest = project.join(sensitive);
             assert!(
@@ -2049,6 +2168,9 @@ mod tests {
 
         for safe in [
             "middleware.ts",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
             "src/components/button.tsx",
             "components/ui/card.tsx",
             "src/lib/package.json",

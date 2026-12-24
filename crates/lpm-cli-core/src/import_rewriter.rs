@@ -320,7 +320,13 @@ pub fn collect_bare_specifiers(content: &str, author_alias: Option<&str>) -> Has
 ///
 /// Relative specifiers (`./`, `../`, `.`, `..`) and protocol-relative URLs
 /// (`//`) are left unchanged.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "multi-prefix rewriting helper consumed by shadcn registry and multi-slot delivery"
+    )
+)]
 pub fn rewrite_imports_with_prefix_map(
     content: &str,
     prefix_map: &[(String, String)],
@@ -328,9 +334,11 @@ pub fn rewrite_imports_with_prefix_map(
     if prefix_map.is_empty() {
         return None;
     }
+    // Keep identity (`from == to`) rules so a more-specific unchanged prefix
+    // stops matching before a shorter parent rule can clobber it.
     let mut ordered: Vec<(&str, &str)> = prefix_map
         .iter()
-        .filter(|(from, to)| !from.is_empty() && from != to)
+        .filter(|(from, _)| !from.is_empty())
         .map(|(from, to)| (from.as_str(), to.as_str()))
         .collect();
     if ordered.is_empty() {
@@ -2254,5 +2262,40 @@ import { local } from "./local";
             rewritten.contains(r#"// import { ignored } from "@/components/ui/button";"#),
             "{rewritten}"
         );
+    }
+
+    #[test]
+    fn multi_prefix_rewriter_preserves_unchanged_specific_slot_under_rewritten_parent() {
+        let code = r#"
+import { Button } from "@/components/ui/button";
+import { Header } from "@/components/header";
+import { cn } from "@/lib/utils";
+import { api } from "@/lib/api";
+"#;
+        let rules = vec![
+            ("@/components/".to_string(), "~/components/".to_string()),
+            (
+                "@/components/ui/".to_string(),
+                "@/components/ui/".to_string(),
+            ),
+            ("@/lib/".to_string(), "~/lib/".to_string()),
+            ("@/lib/utils".to_string(), "@/lib/utils".to_string()),
+        ];
+
+        let rewritten =
+            rewrite_imports_with_prefix_map(code, &rules).expect("parent imports must rewrite");
+        assert!(
+            rewritten.contains(r#"from "@/components/ui/button""#),
+            "unchanged ui slot must not be clobbered by parent rule: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "~/components/header""#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "@/lib/utils""#),
+            "unchanged utils alias must not be clobbered by lib rule: {rewritten}"
+        );
+        assert!(rewritten.contains(r#"from "~/lib/api""#), "{rewritten}");
     }
 }
