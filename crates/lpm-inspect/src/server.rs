@@ -140,14 +140,18 @@ impl ServerShutdown {
 /// already in use (the contract for `--inspect-port N`).
 ///
 /// Returns a handle for shutdown. The server runs in a background tokio task.
-pub async fn start(state: InspectorState, port: u16) -> Result<InspectorHandle, LpmError> {
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+pub fn start(
+    state: InspectorState,
+    port: u16,
+) -> lpm_common::BoxFuture<'static, Result<InspectorHandle, LpmError>> {
+    Box::pin(async move {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // Bind FIRST so we know the actual port (matters when `port == 0` and the
-    // OS picks). CORS allowlist + advertised URL are derived from the bound
-    // port — never from the requested port.
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        // Bind FIRST so we know the actual port (matters when `port == 0` and the
+        // OS picks). CORS allowlist + advertised URL are derived from the bound
+        // port — never from the requested port.
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
             LpmError::Tunnel(format!(
                 "inspector port {port} is already in use. Pass `--inspect-port <N>` to choose another, or omit the flag to auto-pick a free port."
@@ -157,118 +161,119 @@ pub async fn start(state: InspectorState, port: u16) -> Result<InspectorHandle, 
         }
     })?;
 
-    let bound_port = listener
-        .local_addr()
-        .map_err(|e| LpmError::Tunnel(format!("failed to read inspector bound port: {e}")))?
-        .port();
+        let bound_port = listener
+            .local_addr()
+            .map_err(|e| LpmError::Tunnel(format!("failed to read inspector bound port: {e}")))?
+            .port();
 
-    // Strict CORS: only allow the inspector's own origin (both 127.0.0.1 and
-    // localhost), at the ACTUALLY-BOUND port.
-    let allowed_origins = [
-        format!("http://127.0.0.1:{bound_port}").parse().unwrap(),
-        format!("http://localhost:{bound_port}").parse().unwrap(),
-    ];
-    let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::list(allowed_origins))
-        .allow_methods([
-            axum::http::Method::GET,
-            axum::http::Method::POST,
-            axum::http::Method::PUT,
-            axum::http::Method::DELETE,
-        ])
-        .allow_headers([axum::http::header::CONTENT_TYPE]);
+        // Strict CORS: only allow the inspector's own origin (both 127.0.0.1 and
+        // localhost), at the ACTUALLY-BOUND port.
+        let allowed_origins = [
+            format!("http://127.0.0.1:{bound_port}").parse().unwrap(),
+            format!("http://localhost:{bound_port}").parse().unwrap(),
+        ];
+        let cors = CorsLayer::new()
+            .allow_origin(AllowOrigin::list(allowed_origins))
+            .allow_methods([
+                axum::http::Method::GET,
+                axum::http::Method::POST,
+                axum::http::Method::PUT,
+                axum::http::Method::DELETE,
+            ])
+            .allow_headers([axum::http::header::CONTENT_TYPE]);
 
-    let api_routes = Router::new()
-        .route("/api/status", get(crate::api::status))
-        .route("/api/requests", get(crate::api::list_requests))
-        .route("/api/requests/{id}", get(crate::api::get_request))
-        .route(
-            "/api/requests/{id}/replay",
-            post(crate::api::replay_request),
-        )
-        .route(
-            "/api/requests/{id}/diagnose",
-            get(crate::api::diagnose_request),
-        )
-        .route("/api/requests/{id}/curl", get(crate::api::export_curl))
-        .route("/api/requests/{id}/export", get(crate::api::export_webhook))
-        .route(
-            "/api/requests/{id}/export/redacted",
-            post(crate::api::export_redacted),
-        )
-        .route(
-            "/api/requests/{id}/fixture",
-            get(crate::api::export_fixture),
-        )
-        .route(
-            "/api/requests/{id}/provider-cli",
-            get(crate::api::export_provider_cli),
-        )
-        .route("/api/requests/{id}/tags", put(crate::api::update_tags))
-        .route("/api/replay/sequence", post(crate::api::replay_sequence))
-        .route("/api/snapshots", post(crate::api::create_snapshot))
-        .route("/api/snapshots/import", post(crate::api::import_snapshot))
-        .route("/api/diff/{id1}/{id2}", get(crate::api::diff_requests))
-        .route("/api/failures/patterns", get(crate::api::failure_patterns))
-        .route("/api/search", get(crate::api::search))
-        .route(
-            "/api/sessions",
-            get(crate::api::list_sessions).delete(crate::api::delete_ended_sessions),
-        )
-        .route(
-            "/api/sessions/{id}",
-            get(crate::api::get_session).delete(crate::api::delete_session),
-        )
-        .route(
-            "/api/sessions/{id}/requests",
-            get(crate::api::list_session_requests),
-        )
-        .route("/api/sessions/{id}/name", put(crate::api::rename_session))
-        .route("/api/db/requests", get(crate::api::list_db_requests))
-        .route("/api/stream", get(crate::sse::stream))
-        .route("/api/ws/stream", get(crate::sse::ws_stream))
-        .route("/api/ws/connections", get(crate::api::list_ws_connections))
-        .route("/api/ws/connections/{id}", get(crate::api::list_ws_frames))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_auth_token,
-        ))
-        .layer(axum::Extension(ServerShutdown(shutdown_rx.clone())));
+        let api_routes = Router::new()
+            .route("/api/status", get(crate::api::status))
+            .route("/api/requests", get(crate::api::list_requests))
+            .route("/api/requests/{id}", get(crate::api::get_request))
+            .route(
+                "/api/requests/{id}/replay",
+                post(crate::api::replay_request),
+            )
+            .route(
+                "/api/requests/{id}/diagnose",
+                get(crate::api::diagnose_request),
+            )
+            .route("/api/requests/{id}/curl", get(crate::api::export_curl))
+            .route("/api/requests/{id}/export", get(crate::api::export_webhook))
+            .route(
+                "/api/requests/{id}/export/redacted",
+                post(crate::api::export_redacted),
+            )
+            .route(
+                "/api/requests/{id}/fixture",
+                get(crate::api::export_fixture),
+            )
+            .route(
+                "/api/requests/{id}/provider-cli",
+                get(crate::api::export_provider_cli),
+            )
+            .route("/api/requests/{id}/tags", put(crate::api::update_tags))
+            .route("/api/replay/sequence", post(crate::api::replay_sequence))
+            .route("/api/snapshots", post(crate::api::create_snapshot))
+            .route("/api/snapshots/import", post(crate::api::import_snapshot))
+            .route("/api/diff/{id1}/{id2}", get(crate::api::diff_requests))
+            .route("/api/failures/patterns", get(crate::api::failure_patterns))
+            .route("/api/search", get(crate::api::search))
+            .route(
+                "/api/sessions",
+                get(crate::api::list_sessions).delete(crate::api::delete_ended_sessions),
+            )
+            .route(
+                "/api/sessions/{id}",
+                get(crate::api::get_session).delete(crate::api::delete_session),
+            )
+            .route(
+                "/api/sessions/{id}/requests",
+                get(crate::api::list_session_requests),
+            )
+            .route("/api/sessions/{id}/name", put(crate::api::rename_session))
+            .route("/api/db/requests", get(crate::api::list_db_requests))
+            .route("/api/stream", get(crate::sse::stream))
+            .route("/api/ws/stream", get(crate::sse::ws_stream))
+            .route("/api/ws/connections", get(crate::api::list_ws_connections))
+            .route("/api/ws/connections/{id}", get(crate::api::list_ws_frames))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                require_auth_token,
+            ))
+            .layer(axum::Extension(ServerShutdown(shutdown_rx.clone())));
 
-    // The UI pages stay unauthenticated so the browser can fetch them; they
-    // hold no secret, and their bootstrap carries the token from the launch
-    // URL's fragment on every API call.
-    let app = Router::new()
-        .merge(api_routes)
-        .fallback(get(crate::ui::serve_ui))
-        .layer(cors)
-        .layer(middleware::from_fn_with_state(
-            LoopbackAuthorities::for_port(bound_port),
-            require_loopback_host,
-        ))
-        .with_state(state.clone());
+        // The UI pages stay unauthenticated so the browser can fetch them; they
+        // hold no secret, and their bootstrap carries the token from the launch
+        // URL's fragment on every API call.
+        let app = Router::new()
+            .merge(api_routes)
+            .fallback(get(crate::ui::serve_ui))
+            .layer(cors)
+            .layer(middleware::from_fn_with_state(
+                LoopbackAuthorities::for_port(bound_port),
+                require_loopback_host,
+            ))
+            .with_state(state.clone());
 
-    let url = format!(
-        "http://127.0.0.1:{bound_port}/#token={}",
-        state.auth_token()
-    );
-    tracing::info!(port = bound_port, "inspector listening on loopback");
+        let url = format!(
+            "http://127.0.0.1:{bound_port}/#token={}",
+            state.auth_token()
+        );
+        tracing::info!(port = bound_port, "inspector listening on loopback");
 
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                ServerShutdown(shutdown_rx).requested().await;
-                tracing::debug!("inspector server shutting down");
-            })
-            .await
-            .map_err(|error| LpmError::Tunnel(format!("inspector server failed: {error}")))
-    });
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    ServerShutdown(shutdown_rx).requested().await;
+                    tracing::debug!("inspector server shutting down");
+                })
+                .await
+                .map_err(|error| LpmError::Tunnel(format!("inspector server failed: {error}")))
+        });
 
-    Ok(InspectorHandle {
-        port: bound_port,
-        url,
-        shutdown_tx: Some(shutdown_tx),
-        server_task,
+        Ok(InspectorHandle {
+            port: bound_port,
+            url,
+            shutdown_tx: Some(shutdown_tx),
+            server_task,
+        })
     })
 }
 

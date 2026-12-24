@@ -12,130 +12,136 @@ pub struct CiPullResponse {
     pub error: Option<String>,
 }
 
+pub type CiPullResult = Result<(HashMap<String, String>, String), String>;
+
 /// Pull vault secrets via CI escrow (OIDC flow).
 /// The server decrypts using the escrowed wrapping key — no local keychain needed.
-pub async fn ci_pull(
-    registry_url: &str,
-    oidc_token: &str,
-    vault_id: &str,
-    env: Option<&str>,
-) -> Result<(HashMap<String, String>, String), String> {
-    // A loopback registry is reached directly, as the exchange that minted
-    // `oidc_token` was: a proxy has no business seeing the bearer.
-    let direct;
-    let client = if reqwest::Url::parse(registry_url)
-        .ok()
-        .and_then(|url| url.host_str().map(lpm_common::is_loopback_host))
-        .unwrap_or(false)
-    {
-        direct = super::http::sync_http_client_builder()
-            .no_proxy()
-            .build()
-            .map_err(|error| format!("failed to build http client: {error}"))?;
-        &direct
-    } else {
-        sync_http_client().map_err(|error| error.to_string())?
-    };
-    let mut url = format!(
-        "{registry_url}/api/vaults/{}/ci-pull",
-        url_path_segment(vault_id)
-    );
-    if let Some(e) = env {
-        // Env names are alphanumeric/dashes — safe for query strings without encoding
-        url = format!("{url}?env={}", url_path_segment(e));
-    }
+pub fn ci_pull<'fut>(
+    registry_url: &'fut str,
+    oidc_token: &'fut str,
+    vault_id: &'fut str,
+    env: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, CiPullResult> {
+    Box::pin(async move {
+        // A loopback registry is reached directly, as the exchange that minted
+        // `oidc_token` was: a proxy has no business seeing the bearer.
+        let direct;
+        let client = if reqwest::Url::parse(registry_url)
+            .ok()
+            .and_then(|url| url.host_str().map(lpm_common::is_loopback_host))
+            .unwrap_or(false)
+        {
+            direct = super::http::sync_http_client_builder()
+                .no_proxy()
+                .build()
+                .map_err(|error| format!("failed to build http client: {error}"))?;
+            &direct
+        } else {
+            sync_http_client().map_err(|error| error.to_string())?
+        };
+        let mut url = format!(
+            "{registry_url}/api/vaults/{}/ci-pull",
+            url_path_segment(vault_id)
+        );
+        if let Some(e) = env {
+            // Env names are alphanumeric/dashes — safe for query strings without encoding
+            url = format!("{url}?env={}", url_path_segment(e));
+        }
 
-    let response = client
-        .get(&url)
-        .bearer_auth(oidc_token)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(super::http::network_error)?;
+        let response = client
+            .get(&url)
+            .bearer_auth(oidc_token)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(super::http::network_error)?;
 
-    let status = response.status();
-    let result: CiPullResponse = read_capped_json(response).await?;
+        let status = response.status();
+        let result: CiPullResponse = read_capped_json(response).await?;
 
-    if !status.is_success() {
-        return Err(result
-            .error
-            .unwrap_or_else(|| format!("server error: {status}")));
-    }
+        if !status.is_success() {
+            return Err(result
+                .error
+                .unwrap_or_else(|| format!("server error: {status}")));
+        }
 
-    let env_name = result.env.unwrap_or_else(|| "default".to_string());
-    let vars = result
-        .vars
-        .ok_or_else(|| "server returned no vars".to_string())?;
+        let env_name = result.env.unwrap_or_else(|| "default".to_string());
+        let vars = result
+            .vars
+            .ok_or_else(|| "server returned no vars".to_string())?;
 
-    Ok((vars, env_name))
+        Ok((vars, env_name))
+    })
 }
 
 /// Enable a complete personal CI policy with only its authenticated project key.
-pub async fn enable_personal_ci(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    expected_principal_id: &str,
-    policy: &serde_json::Value,
-) -> Result<serde_json::Value, SyncError> {
-    let pulled = super::personal::pull_raw_bound_to_principal(
-        registry_url,
-        auth_token,
-        vault_id,
-        Some(expected_principal_id),
-    )
-    .await?;
-    let envelope = pulled
-        .key_envelope
-        .ok_or("push this personal env project with the current CLI before enabling CI access")?;
-    let project = crate::crypto::personal::open_project_key(
-        &envelope,
-        registry_url,
-        expected_principal_id,
-        vault_id,
-    )?;
-    let project_key_hex = elliptic_curve::zeroize::Zeroizing::new(hex::encode(project.key));
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Activation<'a> {
-        vault_id: &'a str,
-        expected_principal_id: &'a str,
-        expected_version: i32,
-        #[serde(flatten)]
-        keys: &'a crate::crypto::personal::PersonalKeyEnvelope,
-        project_key_hex: &'a str,
-        allow_server_decryption: bool,
-        policy: &'a serde_json::Value,
-    }
-    let body = Activation {
-        vault_id,
-        expected_principal_id,
-        expected_version: pulled.version,
-        keys: &envelope,
-        project_key_hex: &project_key_hex,
-        allow_server_decryption: true,
-        policy,
-    };
-    let response = sync_http_client()?
-        .post(format!("{registry_url}/api/vault/oidc/escrow"))
-        .bearer_auth(auth_token)
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(super::http::network_error)?;
-    let status = response.status();
-    let result: serde_json::Value = read_capped_json(response).await?;
-    if !status.is_success() {
-        return Err(SyncError::http(
-            status,
-            result["error"]
-                .as_str()
-                .unwrap_or("personal CI activation failed")
-                .to_owned(),
-        ));
-    }
-    Ok(result)
+pub fn enable_personal_ci<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    expected_principal_id: &'fut str,
+    policy: &'fut serde_json::Value,
+) -> lpm_common::BoxFuture<'fut, Result<serde_json::Value, SyncError>> {
+    Box::pin(async move {
+        let pulled = super::personal::pull_raw_bound_to_principal(
+            registry_url,
+            auth_token,
+            vault_id,
+            Some(expected_principal_id),
+        )
+        .await?;
+        let envelope = pulled.key_envelope.ok_or(
+            "push this personal env project with the current CLI before enabling CI access",
+        )?;
+        let project = crate::crypto::personal::open_project_key(
+            &envelope,
+            registry_url,
+            expected_principal_id,
+            vault_id,
+        )?;
+        let project_key_hex = elliptic_curve::zeroize::Zeroizing::new(hex::encode(project.key));
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Activation<'a> {
+            vault_id: &'a str,
+            expected_principal_id: &'a str,
+            expected_version: i32,
+            #[serde(flatten)]
+            keys: &'a crate::crypto::personal::PersonalKeyEnvelope,
+            project_key_hex: &'a str,
+            allow_server_decryption: bool,
+            policy: &'a serde_json::Value,
+        }
+        let body = Activation {
+            vault_id,
+            expected_principal_id,
+            expected_version: pulled.version,
+            keys: &envelope,
+            project_key_hex: &project_key_hex,
+            allow_server_decryption: true,
+            policy,
+        };
+        let response = sync_http_client()?
+            .post(format!("{registry_url}/api/vault/oidc/escrow"))
+            .bearer_auth(auth_token)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(super::http::network_error)?;
+        let status = response.status();
+        let result: serde_json::Value = read_capped_json(response).await?;
+        if !status.is_success() {
+            return Err(SyncError::http(
+                status,
+                result["error"]
+                    .as_str()
+                    .unwrap_or("personal CI activation failed")
+                    .to_owned(),
+            ));
+        }
+        Ok(result)
+    })
 }
 
 /// An authenticated organization content key prepared for explicit CI decryption.
@@ -153,43 +159,51 @@ pub struct OrganizationCiEscrow {
 
 impl OrganizationCiEscrow {
     /// Upload the key to the same registry and immutable organization that supplied it.
-    pub async fn upload(&self, auth_token: &str) -> Result<(), SyncError> {
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Upload<'a> {
-            vault_id: &'a str,
-            org: &'a str,
-            expected_principal_id: &'a str,
-            expected_caller_user_id: &'a str,
-            expected_version: i32,
-            content_key_version: i32,
-            content_key_hex: &'a str,
-            allow_server_decryption: bool,
-        }
-        let body = Upload {
-            vault_id: &self.vault_id,
-            org: &self.org_slug,
-            expected_principal_id: &self.principal_id,
-            expected_caller_user_id: &self.caller_user_id,
-            expected_version: self.version,
-            content_key_version: self.content_key_version,
-            content_key_hex: self.content_key_hex.as_str(),
-            allow_server_decryption: true,
-        };
-        send_org_escrow_request(&self.registry_url, auth_token, reqwest::Method::POST, &body).await
+    pub fn upload<'fut>(
+        &'fut self,
+        auth_token: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<(), SyncError>> {
+        Box::pin(async move {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Upload<'a> {
+                vault_id: &'a str,
+                org: &'a str,
+                expected_principal_id: &'a str,
+                expected_caller_user_id: &'a str,
+                expected_version: i32,
+                content_key_version: i32,
+                content_key_hex: &'a str,
+                allow_server_decryption: bool,
+            }
+            let body = Upload {
+                vault_id: &self.vault_id,
+                org: &self.org_slug,
+                expected_principal_id: &self.principal_id,
+                expected_caller_user_id: &self.caller_user_id,
+                expected_version: self.version,
+                content_key_version: self.content_key_version,
+                content_key_hex: self.content_key_hex.as_str(),
+                allow_server_decryption: true,
+            };
+            send_org_escrow_request(&self.registry_url, auth_token, reqwest::Method::POST, &body)
+                .await
+        })
     }
 }
 
 /// Disable organization CI decryption and revoke issued project credentials.
-pub async fn disable_org_ci_escrow(
-    registry_url: &str,
-    auth_token: &str,
-    org_slug: &str,
-    vault_id: &str,
-    expected_principal_id: &str,
-) -> Result<(), SyncError> {
-    let body = serde_json::json!({ "vaultId": vault_id, "org": org_slug, "expectedPrincipalId": expected_principal_id });
-    send_org_escrow_request(registry_url, auth_token, reqwest::Method::DELETE, &body).await
+pub fn disable_org_ci_escrow<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    org_slug: &'fut str,
+    vault_id: &'fut str,
+    expected_principal_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(), SyncError>> {
+    Box::pin(async move {
+        let body = serde_json::json!({ "vaultId": vault_id, "org": org_slug, "expectedPrincipalId": expected_principal_id });
+        send_org_escrow_request(registry_url, auth_token, reqwest::Method::DELETE, &body).await
+    })
 }
 
 async fn send_org_escrow_request<T: serde::Serialize + ?Sized>(

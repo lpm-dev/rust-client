@@ -264,57 +264,69 @@ pub fn experimental_select_version_with_policy_and_overrides_outcome(
 }
 
 #[doc(hidden)]
-pub async fn experimental_fetch_cached_package_info_with_policy(
-    client: &RegistryClient,
-    route_table: &RouteTable,
-    canonical: &CanonicalKey,
-    policy: &ResolverPolicy,
-) -> Result<Arc<CachedPackageInfo>, ResolveError> {
-    // Callers resolve dist-tags themselves and can't see a kept document.
-    let policy = policy.clone().without_cached_metadata_reuse();
-    manifest::fetch_metadata_for_resolver(client, route_table, canonical, &policy, false)
+pub fn experimental_fetch_cached_package_info_with_policy<'fut>(
+    client: &'fut RegistryClient,
+    route_table: &'fut RouteTable,
+    canonical: &'fut CanonicalKey,
+    policy: &'fut ResolverPolicy,
+) -> lpm_common::BoxFuture<'fut, Result<Arc<CachedPackageInfo>, ResolveError>> {
+    Box::pin(async move {
+        // Callers resolve dist-tags themselves and can't see a kept document.
+        let policy = policy.clone().without_cached_metadata_reuse();
+        manifest::fetch_metadata_for_resolver(client, route_table, canonical, &policy, false)
+            .await
+            .map(|fetched| fetched.info)
+    })
+}
+
+#[doc(hidden)]
+pub fn experimental_fetch_cached_package_info_with_policy_and_timings<'fut>(
+    client: &'fut RegistryClient,
+    route_table: &'fut RouteTable,
+    canonical: &'fut CanonicalKey,
+    policy: &'fut ResolverPolicy,
+) -> lpm_common::BoxFuture<
+    'fut,
+    Result<(Arc<CachedPackageInfo>, ExperimentalMetadataFetchTimings), ResolveError>,
+> {
+    Box::pin(async move {
+        // Callers resolve dist-tags themselves and can't see a kept document.
+        let policy = policy.clone().without_cached_metadata_reuse();
+        manifest::fetch_metadata_for_resolver_with_timings(
+            client,
+            route_table,
+            canonical,
+            &policy,
+            false,
+        )
         .await
-        .map(|fetched| fetched.info)
+        .map(|(fetched, timings)| (fetched.info, timings))
+    })
 }
 
 #[doc(hidden)]
-pub async fn experimental_fetch_cached_package_info_with_policy_and_timings(
-    client: &RegistryClient,
-    route_table: &RouteTable,
-    canonical: &CanonicalKey,
-    policy: &ResolverPolicy,
-) -> Result<(Arc<CachedPackageInfo>, ExperimentalMetadataFetchTimings), ResolveError> {
-    // Callers resolve dist-tags themselves and can't see a kept document.
-    let policy = policy.clone().without_cached_metadata_reuse();
-    manifest::fetch_metadata_for_resolver_with_timings(
-        client,
-        route_table,
-        canonical,
-        &policy,
-        false,
-    )
-    .await
-    .map(|(fetched, timings)| (fetched.info, timings))
-}
-
-#[doc(hidden)]
-pub async fn experimental_fetch_exact_cached_package_info_with_policy_and_timings(
-    client: &RegistryClient,
-    route_table: &RouteTable,
-    canonical: &CanonicalKey,
-    version: &str,
-    policy: &ResolverPolicy,
-) -> Result<(Arc<CachedPackageInfo>, ExperimentalMetadataFetchTimings), ResolveError> {
-    manifest::fetch_exact_metadata_for_resolver_with_timings(
-        client,
-        route_table,
-        canonical,
-        version,
-        policy,
-        false,
-    )
-    .await
-    .map(|(fetched, timings)| (fetched.info, timings))
+pub fn experimental_fetch_exact_cached_package_info_with_policy_and_timings<'fut>(
+    client: &'fut RegistryClient,
+    route_table: &'fut RouteTable,
+    canonical: &'fut CanonicalKey,
+    version: &'fut str,
+    policy: &'fut ResolverPolicy,
+) -> lpm_common::BoxFuture<
+    'fut,
+    Result<(Arc<CachedPackageInfo>, ExperimentalMetadataFetchTimings), ResolveError>,
+> {
+    Box::pin(async move {
+        manifest::fetch_exact_metadata_for_resolver_with_timings(
+            client,
+            route_table,
+            canonical,
+            version,
+            policy,
+            false,
+        )
+        .await
+        .map(|(fetched, timings)| (fetched.info, timings))
+    })
 }
 
 mod prelude {

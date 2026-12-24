@@ -210,92 +210,99 @@ impl RegistryClient {
     /// bearer attached even when stored.
     ///
     /// Calls: GET /api/search/packages?q=...&limit=...&mode=semantic
-    pub async fn search_packages(
-        &self,
-        query: &str,
+    pub fn search_packages<'fut>(
+        &'fut self,
+        query: &'fut str,
         limit: u32,
-    ) -> Result<SearchResponse, LpmError> {
-        validate_search_registry_base(&self.base_url)?;
-        let url = format!(
-            "{}/api/search/packages?q={}&limit={}&mode=semantic",
-            self.base_url,
-            urlencoding::encode(query),
-            limit.min(20)
-        );
-        let mut results: SearchResponse = self
-            .get_json_anon(&url, AuthPosture::AnonymousPreferred)
-            .await?;
-        results.packages.truncate(limit.min(20) as usize);
-        Ok(results)
+    ) -> lpm_common::BoxFuture<'fut, Result<SearchResponse, LpmError>> {
+        Box::pin(async move {
+            validate_search_registry_base(&self.base_url)?;
+            let url = format!(
+                "{}/api/search/packages?q={}&limit={}&mode=semantic",
+                self.base_url,
+                urlencoding::encode(query),
+                limit.min(20)
+            );
+            let mut results: SearchResponse = self
+                .get_json_anon(&url, AuthPosture::AnonymousPreferred)
+                .await?;
+            results.packages.truncate(limit.min(20) as usize);
+            Ok(results)
+        })
     }
 
-    pub async fn search_npm_packages_routed(
-        &self,
-        query: &str,
+    pub fn search_npm_packages_routed<'fut>(
+        &'fut self,
+        query: &'fut str,
         limit: u32,
         route: crate::UpstreamRoute,
-    ) -> Result<SearchResponse, LpmError> {
-        match route {
-            crate::UpstreamRoute::LpmWorker => self.search_packages(query, limit).await,
-            crate::UpstreamRoute::NpmDirect => self.search_npm_packages(query, limit).await,
-            crate::UpstreamRoute::Custom { target, auth } => {
-                self.search_npm_packages_from(&target.base_url, query, limit, auth.as_deref())
-                    .await
+    ) -> lpm_common::BoxFuture<'fut, Result<SearchResponse, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::LpmWorker => self.search_packages(query, limit).await,
+                crate::UpstreamRoute::NpmDirect => self.search_npm_packages(query, limit).await,
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    self.search_npm_packages_from(&target.base_url, query, limit, auth.as_deref())
+                        .await
+                }
             }
-        }
+        })
     }
 
-    pub async fn search_npm_packages(
-        &self,
-        query: &str,
+    pub fn search_npm_packages<'fut>(
+        &'fut self,
+        query: &'fut str,
         limit: u32,
-    ) -> Result<SearchResponse, LpmError> {
-        self.search_npm_packages_from(&self.npm_registry_url, query, limit, None)
-            .await
+    ) -> lpm_common::BoxFuture<'fut, Result<SearchResponse, LpmError>> {
+        Box::pin(async move {
+            self.search_npm_packages_from(&self.npm_registry_url, query, limit, None)
+                .await
+        })
     }
 
-    pub async fn search_npm_packages_from(
-        &self,
-        base_url: &str,
-        query: &str,
+    pub fn search_npm_packages_from<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        query: &'fut str,
         limit: u32,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<SearchResponse, LpmError> {
-        #[derive(serde::Deserialize)]
-        struct NpmSearchEnvelope {
-            objects: Vec<NpmSearchObject>,
-        }
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<SearchResponse, LpmError>> {
+        Box::pin(async move {
+            #[derive(serde::Deserialize)]
+            struct NpmSearchEnvelope {
+                objects: Vec<NpmSearchObject>,
+            }
 
-        #[derive(serde::Deserialize)]
-        struct NpmSearchObject {
-            package: NpmSearchPackage,
-        }
+            #[derive(serde::Deserialize)]
+            struct NpmSearchObject {
+                package: NpmSearchPackage,
+            }
 
-        #[derive(serde::Deserialize)]
-        struct NpmSearchPackage {
-            name: String,
-            #[serde(default)]
-            description: Option<String>,
-            version: String,
-        }
+            #[derive(serde::Deserialize)]
+            struct NpmSearchPackage {
+                name: String,
+                #[serde(default)]
+                description: Option<String>,
+                version: String,
+            }
 
-        validate_search_registry_base(base_url)?;
-        let destination = RequestDestination::parse(&format!(
-            "{base_url}/-/v1/search?text={}&size={}",
-            urlencoding::encode(query),
-            limit.min(20)
-        ))?;
-        let req = self
-            .http
-            .for_destination(&destination)
-            .await?
-            .get(destination.as_url().clone())
-            .header("Accept", "application/json");
-        let req = apply_npmrc_auth_to_destination(req, &destination, auth)?;
-        // A search sends the .npmrc credential for its registry, never the
-        // LPM session, so even when that registry is the LPM host a missing
-        // credential is .npmrc's to supply.
-        let response = self
+            validate_search_registry_base(base_url)?;
+            let destination = RequestDestination::parse(&format!(
+                "{base_url}/-/v1/search?text={}&size={}",
+                urlencoding::encode(query),
+                limit.min(20)
+            ))?;
+            let req = self
+                .http
+                .for_destination(&destination)
+                .await?
+                .get(destination.as_url().clone())
+                .header("Accept", "application/json");
+            let req = apply_npmrc_auth_to_destination(req, &destination, auth)?;
+            // A search sends the .npmrc credential for its registry, never the
+            // LPM session, so even when that registry is the LPM host a missing
+            // credential is .npmrc's to supply.
+            let response = self
             .send_with_retry_with_npmrc_auth(req, auth)
             .await
             .map_err(|error| match error {
@@ -304,31 +311,32 @@ impl RegistryClient {
                 ),
                 error => error,
             })?;
-        let envelope: NpmSearchEnvelope =
-            parse_capped_api_json(response, &format!("response from {}", destination.as_str()))
-                .await?;
+            let envelope: NpmSearchEnvelope =
+                parse_capped_api_json(response, &format!("response from {}", destination.as_str()))
+                    .await?;
 
-        Ok(SearchResponse {
-            packages: envelope
-                .objects
-                .into_iter()
-                .take(limit.min(20) as usize)
-                .map(|object| SearchPackage {
-                    id: None,
-                    name: object.package.name,
-                    owner: None,
-                    description: object.package.description,
-                    distribution_mode: Some("npm".to_string()),
-                    download_count: None,
-                    latest_version: Some(object.package.version),
-                    ecosystem: Some("js".to_string()),
-                    quality_score: None,
-                    category: None,
-                    avatar_url: None,
-                    is_org: None,
-                    archived: None,
-                })
-                .collect(),
+            Ok(SearchResponse {
+                packages: envelope
+                    .objects
+                    .into_iter()
+                    .take(limit.min(20) as usize)
+                    .map(|object| SearchPackage {
+                        id: None,
+                        name: object.package.name,
+                        owner: None,
+                        description: object.package.description,
+                        distribution_mode: Some("npm".to_string()),
+                        download_count: None,
+                        latest_version: Some(object.package.version),
+                        ecosystem: Some("js".to_string()),
+                        quality_score: None,
+                        category: None,
+                        avatar_url: None,
+                        is_org: None,
+                        archived: None,
+                    })
+                    .collect(),
+            })
         })
     }
 
@@ -337,19 +345,21 @@ impl RegistryClient {
     /// Posture: `AnonymousPreferred` — public discovery endpoint.
     ///
     /// Calls: GET /api/search/owners?q=...&limit=...
-    pub async fn search_owners(
-        &self,
-        query: &str,
+    pub fn search_owners<'fut>(
+        &'fut self,
+        query: &'fut str,
         limit: u32,
-    ) -> Result<OwnerSearchResponse, LpmError> {
-        let url = format!(
-            "{}/api/search/owners?q={}&limit={}",
-            self.base_url,
-            urlencoding::encode(query),
-            limit.min(10)
-        );
-        self.get_json_anon(&url, AuthPosture::AnonymousPreferred)
-            .await
+    ) -> lpm_common::BoxFuture<'fut, Result<OwnerSearchResponse, LpmError>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/api/search/owners?q={}&limit={}",
+                self.base_url,
+                urlencoding::encode(query),
+                limit.min(10)
+            );
+            self.get_json_anon(&url, AuthPosture::AnonymousPreferred)
+                .await
+        })
     }
 
     /// Check if a package name is available.
@@ -360,14 +370,19 @@ impl RegistryClient {
     /// self-heals.
     ///
     /// Calls: GET /api/registry/check-name?name=owner.package-name
-    pub async fn check_name(&self, name: &str) -> Result<CheckNameResponse, LpmError> {
-        let url = format!(
-            "{}/api/registry/check-name?name={}",
-            self.base_url,
-            urlencoding::encode(name)
-        );
-        self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
-            .await
+    pub fn check_name<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<CheckNameResponse, LpmError>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/api/registry/check-name?name={}",
+                self.base_url,
+                urlencoding::encode(name)
+            );
+            self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
+                .await
+        })
     }
 
     // ─── npm Account Endpoints ──────────────────────────────────────
@@ -379,13 +394,17 @@ impl RegistryClient {
     /// npm account, never a project or CI token.
     ///
     /// Calls: POST /api/registry/-/npm-verification/token
-    pub async fn npm_verification_token(&self) -> Result<NpmVerificationToken, LpmError> {
-        let url = format!("{}/api/registry/-/npm-verification/token", self.base_url);
-        let value = self
-            .post_session_json(&url, &serde_json::json!({}), "npm verification token")
-            .await?;
-        serde_json::from_value(value)
-            .map_err(|e| LpmError::Registry(format!("unexpected npm verification token: {e}")))
+    pub fn npm_verification_token<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<NpmVerificationToken, LpmError>> {
+        Box::pin(async move {
+            let url = format!("{}/api/registry/-/npm-verification/token", self.base_url);
+            let value = self
+                .post_session_json(&url, &serde_json::json!({}), "npm verification token")
+                .await?;
+            serde_json::from_value(value)
+                .map_err(|e| LpmError::Registry(format!("unexpected npm verification token: {e}")))
+        })
     }
 
     /// Ask the Registry to check the proof package `npm_username` published.
@@ -395,20 +414,22 @@ impl RegistryClient {
     /// Posture: `SessionRequired`.
     ///
     /// Calls: POST /api/registry/-/npm-verification/verify
-    pub async fn npm_verification_verify(
-        &self,
-        npm_username: &str,
-    ) -> Result<NpmVerificationResult, LpmError> {
-        let url = format!("{}/api/registry/-/npm-verification/verify", self.base_url);
-        let value = self
-            .post_session_json(
-                &url,
-                &serde_json::json!({ "npmUsername": npm_username }),
-                "npm verification",
-            )
-            .await?;
-        serde_json::from_value(value)
-            .map_err(|e| LpmError::Registry(format!("unexpected npm verification result: {e}")))
+    pub fn npm_verification_verify<'fut>(
+        &'fut self,
+        npm_username: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<NpmVerificationResult, LpmError>> {
+        Box::pin(async move {
+            let url = format!("{}/api/registry/-/npm-verification/verify", self.base_url);
+            let value = self
+                .post_session_json(
+                    &url,
+                    &serde_json::json!({ "npmUsername": npm_username }),
+                    "npm verification",
+                )
+                .await?;
+            serde_json::from_value(value)
+                .map_err(|e| LpmError::Registry(format!("unexpected npm verification result: {e}")))
+        })
     }
 
     // ─── Auth Endpoints ─────────────────────────────────────────────
@@ -419,26 +440,28 @@ impl RegistryClient {
     /// starts, with [`LpmError::Network`]. The session recovery around it,
     /// a silent refresh and the one retry after it, stays outside that
     /// deadline, so the lookup can take two requests' time plus the refresh.
-    pub async fn profile_username_within(
-        &self,
+    pub fn profile_username_within<'fut>(
+        &'fut self,
         timeout: std::time::Duration,
-    ) -> Result<Option<String>, LpmError> {
-        #[derive(serde::Deserialize)]
-        struct Profile {
-            #[serde(default)]
-            profile_username: Option<String>,
-        }
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<String>, LpmError>> {
+        Box::pin(async move {
+            #[derive(serde::Deserialize)]
+            struct Profile {
+                #[serde(default)]
+                profile_username: Option<String>,
+            }
 
-        let url = format!("{}/api/registry/-/whoami", self.base_url);
-        let profile: Profile = self
-            .execute_with_recovery(AuthPosture::AuthRequired, || {
-                ExchangeDeadline::bound(
-                    Some(ExchangeDeadline::starting_now(timeout, "the LPM Registry")),
-                    self.get_json(&url),
-                )
-            })
-            .await?;
-        Ok(profile.profile_username)
+            let url = format!("{}/api/registry/-/whoami", self.base_url);
+            let profile: Profile = self
+                .execute_with_recovery(AuthPosture::AuthRequired, || {
+                    ExchangeDeadline::bound(
+                        Some(ExchangeDeadline::starting_now(timeout, "the LPM Registry")),
+                        self.get_json(&url),
+                    )
+                })
+                .await?;
+            Ok(profile.profile_username)
+        })
     }
 
     /// Get current user info.
@@ -447,60 +470,64 @@ impl RegistryClient {
     /// `execute_with_recovery` performs one silent refresh + retry.
     ///
     /// Calls: GET /api/registry/-/whoami
-    pub async fn whoami(&self) -> Result<WhoamiResponse, LpmError> {
-        const MAX_ORGANIZATION_PAGES: usize = 100;
+    pub fn whoami<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<WhoamiResponse, LpmError>> {
+        Box::pin(async move {
+            const MAX_ORGANIZATION_PAGES: usize = 100;
 
-        #[derive(serde::Deserialize)]
-        struct WhoamiOrganizationsPage {
-            #[serde(default)]
-            organizations: Vec<WhoamiOrg>,
-            #[serde(default, rename = "organizations_next_cursor")]
-            organizations_next_cursor: Option<String>,
-        }
-
-        let url = format!("{}/api/registry/-/whoami", self.base_url);
-        let mut response: WhoamiResponse = self
-            .execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
-            .await?;
-        let mut next_cursor = response.organizations_next_cursor.take();
-        let mut seen_cursors = std::collections::HashSet::new();
-        let mut seen_scopes: std::collections::HashSet<String> =
-            response.available_scopes.iter().cloned().collect();
-
-        for _ in 0..MAX_ORGANIZATION_PAGES {
-            let Some(cursor) = next_cursor.take() else {
-                return Ok(response);
-            };
-            if !seen_cursors.insert(cursor.clone()) {
-                return Err(LpmError::Registry(
-                    "registry returned a repeated whoami organization cursor".to_string(),
-                ));
+            #[derive(serde::Deserialize)]
+            struct WhoamiOrganizationsPage {
+                #[serde(default)]
+                organizations: Vec<WhoamiOrg>,
+                #[serde(default, rename = "organizations_next_cursor")]
+                organizations_next_cursor: Option<String>,
             }
 
-            let continuation_url = format!(
-                "{}/api/registry/-/whoami/organizations?cursor={}",
-                self.base_url,
-                urlencoding::encode(&cursor)
-            );
-            let page: WhoamiOrganizationsPage = self
-                .execute_with_recovery(AuthPosture::AuthRequired, || {
-                    self.get_json(&continuation_url)
-                })
+            let url = format!("{}/api/registry/-/whoami", self.base_url);
+            let mut response: WhoamiResponse = self
+                .execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
                 .await?;
+            let mut next_cursor = response.organizations_next_cursor.take();
+            let mut seen_cursors = std::collections::HashSet::new();
+            let mut seen_scopes: std::collections::HashSet<String> =
+                response.available_scopes.iter().cloned().collect();
 
-            for organization in page.organizations {
-                let scope = format!("@{}", organization.slug);
-                if seen_scopes.insert(scope.clone()) {
-                    response.available_scopes.push(scope);
+            for _ in 0..MAX_ORGANIZATION_PAGES {
+                let Some(cursor) = next_cursor.take() else {
+                    return Ok(response);
+                };
+                if !seen_cursors.insert(cursor.clone()) {
+                    return Err(LpmError::Registry(
+                        "registry returned a repeated whoami organization cursor".to_string(),
+                    ));
                 }
-                response.organizations.push(organization);
-            }
-            next_cursor = page.organizations_next_cursor;
-        }
 
-        Err(LpmError::Registry(
-            "registry returned too many whoami organization pages".to_string(),
-        ))
+                let continuation_url = format!(
+                    "{}/api/registry/-/whoami/organizations?cursor={}",
+                    self.base_url,
+                    urlencoding::encode(&cursor)
+                );
+                let page: WhoamiOrganizationsPage = self
+                    .execute_with_recovery(AuthPosture::AuthRequired, || {
+                        self.get_json(&continuation_url)
+                    })
+                    .await?;
+
+                for organization in page.organizations {
+                    let scope = format!("@{}", organization.slug);
+                    if seen_scopes.insert(scope.clone()) {
+                        response.available_scopes.push(scope);
+                    }
+                    response.organizations.push(organization);
+                }
+                next_cursor = page.organizations_next_cursor;
+            }
+
+            Err(LpmError::Registry(
+                "registry returned too many whoami organization pages".to_string(),
+            ))
+        })
     }
 
     /// Validate the current token.
@@ -508,10 +535,14 @@ impl RegistryClient {
     /// Posture: `AuthRequired`.
     ///
     /// Calls: GET /api/registry/cli/check
-    pub async fn check_token(&self) -> Result<TokenCheckResponse, LpmError> {
-        let url = format!("{}/api/registry/cli/check", self.base_url);
-        self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
-            .await
+    pub fn check_token<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<TokenCheckResponse, LpmError>> {
+        Box::pin(async move {
+            let url = format!("{}/api/registry/cli/check", self.base_url);
+            self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
+                .await
+        })
     }
 
     /// Asks the publish preflight whether the Registry would take
@@ -520,86 +551,92 @@ impl RegistryClient {
     /// the size cap and the account's storage. It creates no Registry state.
     /// A refusal comes back with its status and code; a timeout, a rate
     /// limit, a server error or a network failure is retried first.
-    pub async fn publish_preflight(
-        &self,
-        name: &str,
-        version: &str,
+    pub fn publish_preflight<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
         size: Option<u64>,
-    ) -> Result<PublishPreflightVerdict, LpmError> {
-        let mut url = format!(
-            "{}/api/registry/-/package/publish-preflight?name={}&version={}",
-            self.base_url,
-            urlencoding::encode(name),
-            urlencoding::encode(version)
-        );
-        if let Some(size) = size {
-            url.push_str(&format!("&size={size}"));
-        }
-        let answer = self
-            .execute_with_recovery(AuthPosture::AuthRequired, || async {
-                match self
-                    .send_with_retry_keeping_status(self.build_get(&url).await?)
-                    .await?
-                {
-                    Answered::Failed(failed) if failed.status == 401 => Err(failed.into_error()),
-                    answer => Ok(answer),
-                }
-            })
-            .await?;
-        let response = match answer {
-            Answered::Success(response) => response,
-            Answered::Failed(FailedResponse {
-                status,
-                body,
-                facts,
-                credentials,
-                ..
-            }) => {
-                let json = serde_json::from_str::<serde_json::Value>(&body).ok();
-                let text = |field: &str| {
-                    json.as_ref()
-                        .and_then(|json| json.get(field))
-                        .and_then(serde_json::Value::as_str)
-                };
-                let secrets = credentials.secrets();
-                let error = text("error")
-                    .map(|error| super::error_body::registry_text_without_secrets(error, &secrets))
-                    .filter(|error| !error.is_empty())
-                    .unwrap_or_else(|| {
-                        let status = reqwest::StatusCode::from_u16(status)
-                            .map_or_else(|_| status.to_string(), |status| status.to_string());
-                        format!("HTTP {status}")
-                    });
-                let code =
-                    text("code").and_then(|code| super::error_body::shown_code(code, &secrets));
-                let shown_body = credentials.body_without_secrets(&body);
-                return Ok(PublishPreflightVerdict::Refused {
-                    status,
-                    code,
-                    error,
-                    body: shown_body,
-                    retry_after_secs: facts.retry_after_secs,
-                    request_id: facts.request_id,
-                    notice: facts.notice,
-                    registry: self.base_url.clone(),
-                    answer: super::RefusedAnswer { body, credentials },
-                });
+    ) -> lpm_common::BoxFuture<'fut, Result<PublishPreflightVerdict, LpmError>> {
+        Box::pin(async move {
+            let mut url = format!(
+                "{}/api/registry/-/package/publish-preflight?name={}&version={}",
+                self.base_url,
+                urlencoding::encode(name),
+                urlencoding::encode(version)
+            );
+            if let Some(size) = size {
+                url.push_str(&format!("&size={size}"));
             }
-        };
-        let response: PublishPreflightResponse =
-            parse_capped_api_json(response, "publish preflight response").await?;
-        if !response.success {
-            return Err(LpmError::Registry(format!(
-                "publish preflight was denied for {name}@{version}"
-            )));
-        }
-        if response.name != name || response.version != version {
-            return Err(LpmError::Registry(format!(
-                "publish preflight returned a mismatched package identity (expected {name}@{version}, received {}@{})",
-                response.name, response.version
-            )));
-        }
-        Ok(PublishPreflightVerdict::Accepted(response))
+            let answer = self
+                .execute_with_recovery(AuthPosture::AuthRequired, || async {
+                    match self
+                        .send_with_retry_keeping_status(self.build_get(&url).await?)
+                        .await?
+                    {
+                        Answered::Failed(failed) if failed.status == 401 => {
+                            Err(failed.into_error())
+                        }
+                        answer => Ok(answer),
+                    }
+                })
+                .await?;
+            let response = match answer {
+                Answered::Success(response) => response,
+                Answered::Failed(FailedResponse {
+                    status,
+                    body,
+                    facts,
+                    credentials,
+                    ..
+                }) => {
+                    let json = serde_json::from_str::<serde_json::Value>(&body).ok();
+                    let text = |field: &str| {
+                        json.as_ref()
+                            .and_then(|json| json.get(field))
+                            .and_then(serde_json::Value::as_str)
+                    };
+                    let secrets = credentials.secrets();
+                    let error = text("error")
+                        .map(|error| {
+                            super::error_body::registry_text_without_secrets(error, &secrets)
+                        })
+                        .filter(|error| !error.is_empty())
+                        .unwrap_or_else(|| {
+                            let status = reqwest::StatusCode::from_u16(status)
+                                .map_or_else(|_| status.to_string(), |status| status.to_string());
+                            format!("HTTP {status}")
+                        });
+                    let code =
+                        text("code").and_then(|code| super::error_body::shown_code(code, &secrets));
+                    let shown_body = credentials.body_without_secrets(&body);
+                    return Ok(PublishPreflightVerdict::Refused {
+                        status,
+                        code,
+                        error,
+                        body: shown_body,
+                        retry_after_secs: facts.retry_after_secs,
+                        request_id: facts.request_id,
+                        notice: facts.notice,
+                        registry: self.base_url.clone(),
+                        answer: super::RefusedAnswer { body, credentials },
+                    });
+                }
+            };
+            let response: PublishPreflightResponse =
+                parse_capped_api_json(response, "publish preflight response").await?;
+            if !response.success {
+                return Err(LpmError::Registry(format!(
+                    "publish preflight was denied for {name}@{version}"
+                )));
+            }
+            if response.name != name || response.version != version {
+                return Err(LpmError::Registry(format!(
+                    "publish preflight returned a mismatched package identity (expected {name}@{version}, received {}@{})",
+                    response.name, response.version
+                )));
+            }
+            Ok(PublishPreflightVerdict::Accepted(response))
+        })
     }
 
     /// Opens an upload of the tarball a publish of `name@version` sends,
@@ -612,49 +649,53 @@ impl RegistryClient {
     /// without a refusal's code.
     ///
     /// Calls: POST /api/registry/-/package/uploads
-    pub async fn create_publish_upload(
-        &self,
-        name: &str,
-        version: &str,
+    pub fn create_publish_upload<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
         size: u64,
-        integrity: &str,
-    ) -> Result<Option<PublishUpload>, LpmError> {
-        let url = format!("{}/api/registry/-/package/uploads", self.base_url);
-        let body = serde_json::json!({
-            "name": name,
-            "version": version,
-            "size": size,
-            "integrity": integrity,
-        });
-        let answer = self
-            .execute_with_recovery(AuthPosture::AuthRequired, || async {
-                let mut request = self.http.for_url(&url).await?.post(&url).json(&body);
-                if let Some(bearer) = self.current_bearer(AuthPosture::AuthRequired)? {
-                    request = request.bearer_auth(bearer);
-                }
-                match self.send_with_retry_keeping_status(request).await? {
-                    Answered::Failed(failed) if failed.status == 401 => Err(failed.into_error()),
-                    answer => Ok(answer),
-                }
-            })
-            .await?;
-        let response = match answer {
-            Answered::Success(response) => response,
-            Answered::Failed(FailedResponse {
-                status: 404 | 405,
-                body,
-                ..
-            }) if !is_coded_refusal(&body) => return Ok(None),
-            Answered::Failed(failed) => return Err(publish_upload_refusal(failed, version)),
-        };
-        let upload: PublishUpload =
-            parse_capped_api_json(response, "publish upload response").await?;
-        if upload.id.is_empty() {
-            return Err(LpmError::Registry(
-                "the Registry opened a tarball upload without an id".into(),
-            ));
-        }
-        Ok(Some(upload))
+        integrity: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<PublishUpload>, LpmError>> {
+        Box::pin(async move {
+            let url = format!("{}/api/registry/-/package/uploads", self.base_url);
+            let body = serde_json::json!({
+                "name": name,
+                "version": version,
+                "size": size,
+                "integrity": integrity,
+            });
+            let answer = self
+                .execute_with_recovery(AuthPosture::AuthRequired, || async {
+                    let mut request = self.http.for_url_inner(&url).await?.post(&url).json(&body);
+                    if let Some(bearer) = self.current_bearer(AuthPosture::AuthRequired)? {
+                        request = request.bearer_auth(bearer);
+                    }
+                    match self.send_with_retry_keeping_status(request).await? {
+                        Answered::Failed(failed) if failed.status == 401 => {
+                            Err(failed.into_error())
+                        }
+                        answer => Ok(answer),
+                    }
+                })
+                .await?;
+            let response = match answer {
+                Answered::Success(response) => response,
+                Answered::Failed(FailedResponse {
+                    status: 404 | 405,
+                    body,
+                    ..
+                }) if !is_coded_refusal(&body) => return Ok(None),
+                Answered::Failed(failed) => return Err(publish_upload_refusal(failed, version)),
+            };
+            let upload: PublishUpload =
+                parse_capped_api_json(response, "publish upload response").await?;
+            if upload.id.is_empty() {
+                return Err(LpmError::Registry(
+                    "the Registry opened a tarball upload without an id".into(),
+                ));
+            }
+            Ok(Some(upload))
+        })
     }
 
     /// Sends a publish's tarball to the URL `upload` was given, with its
@@ -664,109 +705,115 @@ impl RegistryClient {
     /// timeout, a rate limit, a server error or a network failure is
     /// retried, except a TLS failure no retry can change, such as an
     /// untrusted certificate.
-    pub async fn upload_publish_tarball(
-        &self,
-        upload: &PublishUpload,
-        tarball: &Arc<Vec<u8>>,
-    ) -> Result<(), LpmError> {
-        let url = reqwest::Url::parse(&upload.upload_url).map_err(|_| {
-            LpmError::Registry("the Registry gave a tarball upload URL that isn't valid".into())
-        })?;
-        if let Some(refusal) = self.request_url_refusal(&url) {
-            return Err(LpmError::Registry(refusal));
-        }
-        let mut headers = reqwest::header::HeaderMap::new();
-        for (name, value) in &upload.upload_headers {
-            let header = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                .ok()
-                .filter(|_| tarball_upload_header_is_allowed(name))
-                .ok_or_else(|| {
-                    LpmError::Registry(format!(
-                        "the Registry asked for a tarball upload header LPM doesn't send: {}",
-                        lpm_common::sanitize_terminal_inline(name)
-                    ))
-                })?;
-            // Signed header values may carry opaque non-ASCII bytes (RFC 9110 section 5.5),
-            // which `http`'s string conversions reject.
-            let value =
-                reqwest::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|_| {
-                    LpmError::Registry(format!(
-                        "the Registry gave a tarball upload header that isn't valid: {name}"
-                    ))
-                })?;
-            headers.insert(header, value);
-        }
-        let client = self.http.for_transfer_url(url.as_str()).await?;
-        let timeout = tarball_upload_timeout(tarball.len());
-        let body = bytes::Bytes::from_owner(SharedTarball(Arc::clone(tarball)));
+    pub fn upload_publish_tarball<'fut>(
+        &'fut self,
+        upload: &'fut PublishUpload,
+        tarball: &'fut Arc<Vec<u8>>,
+    ) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+        Box::pin(async move {
+            let url = reqwest::Url::parse(&upload.upload_url).map_err(|_| {
+                LpmError::Registry("the Registry gave a tarball upload URL that isn't valid".into())
+            })?;
+            if let Some(refusal) = self.request_url_refusal(&url) {
+                return Err(LpmError::Registry(refusal));
+            }
+            let mut headers = reqwest::header::HeaderMap::new();
+            for (name, value) in &upload.upload_headers {
+                let header = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                    .ok()
+                    .filter(|_| tarball_upload_header_is_allowed(name))
+                    .ok_or_else(|| {
+                        LpmError::Registry(format!(
+                            "the Registry asked for a tarball upload header LPM doesn't send: {}",
+                            lpm_common::sanitize_terminal_inline(name)
+                        ))
+                    })?;
+                // Signed header values may carry opaque non-ASCII bytes (RFC 9110 section 5.5),
+                // which `http`'s string conversions reject.
+                let value =
+                    reqwest::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|_| {
+                        LpmError::Registry(format!(
+                            "the Registry gave a tarball upload header that isn't valid: {name}"
+                        ))
+                    })?;
+                headers.insert(header, value);
+            }
+            let client = self.http.for_transfer_url_inner(url.as_str()).await?;
+            let timeout = tarball_upload_timeout(tarball.len());
+            let body = bytes::Bytes::from_owner(SharedTarball(Arc::clone(tarball)));
 
-        let mut last_error = None;
-        for attempt in 0..=MAX_RETRIES {
-            let progress = UploadProgress::new();
-            let request = client
-                .put(url.clone())
-                .headers(headers.clone())
-                .header(reqwest::header::CONTENT_LENGTH, body.len())
-                .timeout(timeout)
-                .body(reqwest::Body::wrap_stream(tarball_upload_chunks(
-                    body.clone(),
-                    Arc::clone(&progress),
-                )));
-            let sent = tokio::select! {
-                sent = request.send() => match sent {
-                    Err(error) if lpm_http::is_permanent_tls_failure(&error) => {
-                        return Err(tarball_upload_network_error(error));
-                    }
-                    sent => sent.map_err(tarball_upload_network_error),
-                },
-                () = progress.stalled(TARBALL_UPLOAD_STALL) => Err(LpmError::Network(format!(
-                    "tarball upload stalled: nothing was sent or answered for {} s",
-                    TARBALL_UPLOAD_STALL.as_secs()
-                ))),
-            };
-            match sent {
-                Ok(response) => match response.status().as_u16() {
-                    200..=299 | 412 => return Ok(()),
-                    status @ (408 | 429 | 500 | 502 | 503 | 504) => {
-                        last_error = Some(tarball_upload_refusal(status, response).await);
-                    }
-                    status => return Err(tarball_upload_refusal(status, response).await),
-                },
-                Err(error) => last_error = Some(error),
+            let mut last_error = None;
+            for attempt in 0..=MAX_RETRIES {
+                let progress = UploadProgress::new();
+                let request = client
+                    .put(url.clone())
+                    .headers(headers.clone())
+                    .header(reqwest::header::CONTENT_LENGTH, body.len())
+                    .timeout(timeout)
+                    .body(reqwest::Body::wrap_stream(tarball_upload_chunks(
+                        body.clone(),
+                        Arc::clone(&progress),
+                    )));
+                let sent = tokio::select! {
+                    sent = request.send() => match sent {
+                        Err(error) if lpm_http::is_permanent_tls_failure(&error) => {
+                            return Err(tarball_upload_network_error(error));
+                        }
+                        sent => sent.map_err(tarball_upload_network_error),
+                    },
+                    () = progress.stalled(TARBALL_UPLOAD_STALL) => Err(LpmError::Network(format!(
+                        "tarball upload stalled: nothing was sent or answered for {} s",
+                        TARBALL_UPLOAD_STALL.as_secs()
+                    ))),
+                };
+                match sent {
+                    Ok(response) => match response.status().as_u16() {
+                        200..=299 | 412 => return Ok(()),
+                        status @ (408 | 429 | 500 | 502 | 503 | 504) => {
+                            last_error = Some(tarball_upload_refusal(status, response).await);
+                        }
+                        status => return Err(tarball_upload_refusal(status, response).await),
+                    },
+                    Err(error) => last_error = Some(error),
+                }
+                if attempt < MAX_RETRIES {
+                    tokio::time::sleep(backoff_delay(attempt)).await;
+                }
             }
-            if attempt < MAX_RETRIES {
-                tokio::time::sleep(backoff_delay(attempt)).await;
-            }
-        }
-        Err(last_error
-            .unwrap_or_else(|| LpmError::Network("tarball upload failed after retries".into())))
+            Err(last_error
+                .unwrap_or_else(|| LpmError::Network("tarball upload failed after retries".into())))
+        })
     }
 
     /// Read the current publication lifecycle state for an uploaded LPM version.
-    pub async fn get_publication_status(
-        &self,
-        name: &str,
-        version: &str,
-    ) -> Result<PublicationStatusResponse, LpmError> {
-        self.get_publication_status_bounded(name, version, None)
-            .await
+    pub fn get_publication_status<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PublicationStatusResponse, LpmError>> {
+        Box::pin(async move {
+            self.get_publication_status_bounded(name, version, None)
+                .await
+        })
     }
 
     /// [`Self::get_publication_status`] whose requests give up at
     /// `deadline`, with [`LpmError::Network`]; the session recovery around
     /// them, a silent refresh, stays outside that deadline.
-    pub async fn get_publication_status_until(
-        &self,
-        name: &str,
-        version: &str,
+    pub fn get_publication_status_until<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
         deadline: tokio::time::Instant,
-    ) -> Result<PublicationStatusResponse, LpmError> {
-        self.get_publication_status_bounded(
-            name,
-            version,
-            Some(ExchangeDeadline::until(deadline, "the LPM Registry")),
-        )
-        .await
+    ) -> lpm_common::BoxFuture<'fut, Result<PublicationStatusResponse, LpmError>> {
+        Box::pin(async move {
+            self.get_publication_status_bounded(
+                name,
+                version,
+                Some(ExchangeDeadline::until(deadline, "the LPM Registry")),
+            )
+            .await
+        })
     }
 
     async fn get_publication_status_bounded(
@@ -802,30 +849,32 @@ impl RegistryClient {
     /// rotated token is sent on the second attempt.
     ///
     /// Calls: POST /api/cli/revoke
-    pub async fn revoke_session(&self) -> Result<(), LpmError> {
-        let url = format!("{}/api/cli/revoke", self.base_url);
+    pub fn revoke_session<'fut>(&'fut self) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+        Box::pin(async move {
+            let url = format!("{}/api/cli/revoke", self.base_url);
 
-        self.execute_with_recovery(AuthPosture::SessionRequired, || async {
-            let bearer = self
-                .current_bearer(AuthPosture::SessionRequired)?
-                .ok_or(LpmError::SessionExpired)?;
-            let req = self
-                .http
-                .for_url(&url)
-                .await?
-                .post(&url)
-                .bearer_auth(&bearer);
-            let response = self.send_with_retry(req).await?;
-            if response.status().is_success() {
-                Ok(())
-            } else {
-                Err(LpmError::Registry(format!(
-                    "session revocation failed: {}",
-                    response.status()
-                )))
-            }
+            self.execute_with_recovery(AuthPosture::SessionRequired, || async {
+                let bearer = self
+                    .current_bearer(AuthPosture::SessionRequired)?
+                    .ok_or(LpmError::SessionExpired)?;
+                let req = self
+                    .http
+                    .for_url_inner(&url)
+                    .await?
+                    .post(&url)
+                    .bearer_auth(&bearer);
+                let response = self.send_with_retry(req).await?;
+                if response.status().is_success() {
+                    Ok(())
+                } else {
+                    Err(LpmError::Registry(format!(
+                        "session revocation failed: {}",
+                        response.status()
+                    )))
+                }
+            })
+            .await
         })
-        .await
     }
 
     /// Publish a package to the registry.
@@ -849,47 +898,51 @@ impl RegistryClient {
     /// at once without a reconciliation probe.
     ///
     /// Timeout is scaled based on tarball size (S3): 60s + 2s per MB, cap 600s.
-    pub async fn publish_package(
-        &self,
-        encoded_name: &str,
-        published_version: &str,
-        published_integrity: &str,
-        payload: &lpm_http::ReplayableRequestBody,
-        otp: Option<&str>,
+    pub fn publish_package<'fut>(
+        &'fut self,
+        encoded_name: &'fut str,
+        published_version: &'fut str,
+        published_integrity: &'fut str,
+        payload: &'fut lpm_http::ReplayableRequestBody,
+        otp: Option<&'fut str>,
         tarball_size_bytes: usize,
-    ) -> Result<serde_json::Value, LpmError> {
-        self.send_publish(
-            encoded_name,
-            published_version,
-            published_integrity,
-            payload,
-            otp.map(SecondFactorProof::Code),
-            tarball_size_bytes,
-        )
-        .await
+    ) -> lpm_common::BoxFuture<'fut, Result<serde_json::Value, LpmError>> {
+        Box::pin(async move {
+            self.send_publish(
+                encoded_name,
+                published_version,
+                published_integrity,
+                payload,
+                otp.map(SecondFactorProof::Code),
+                tarball_size_bytes,
+            )
+            .await
+        })
     }
 
     /// Publish a package whose second factor the user approved in the
     /// browser, carrying the approval's one-time token. Otherwise as
     /// `publish_package`.
-    pub async fn publish_approved_package(
-        &self,
-        encoded_name: &str,
-        published_version: &str,
-        published_integrity: &str,
-        payload: &lpm_http::ReplayableRequestBody,
-        approval_token: &str,
+    pub fn publish_approved_package<'fut>(
+        &'fut self,
+        encoded_name: &'fut str,
+        published_version: &'fut str,
+        published_integrity: &'fut str,
+        payload: &'fut lpm_http::ReplayableRequestBody,
+        approval_token: &'fut str,
         tarball_size_bytes: usize,
-    ) -> Result<serde_json::Value, LpmError> {
-        self.send_publish(
-            encoded_name,
-            published_version,
-            published_integrity,
-            payload,
-            Some(SecondFactorProof::Approval(approval_token)),
-            tarball_size_bytes,
-        )
-        .await
+    ) -> lpm_common::BoxFuture<'fut, Result<serde_json::Value, LpmError>> {
+        Box::pin(async move {
+            self.send_publish(
+                encoded_name,
+                published_version,
+                published_integrity,
+                payload,
+                Some(SecondFactorProof::Approval(approval_token)),
+                tarball_size_bytes,
+            )
+            .await
+        })
     }
 
     async fn send_publish(
@@ -979,24 +1032,34 @@ impl RegistryClient {
     /// Public reports allow anonymous reads; private reports require publisher access.
     ///
     /// Calls: GET /api/registry/quality?name=owner.package-name
-    pub async fn get_quality(&self, name: &str) -> Result<QualityResponse, LpmError> {
-        let url = format!(
-            "{}/api/registry/quality?name={}",
-            self.base_url,
-            urlencoding::encode(name)
-        );
-        self.execute_with_package_access_recovery(|| self.get_json(&url))
-            .await
+    pub fn get_quality<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<QualityResponse, LpmError>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/api/registry/quality?name={}",
+                self.base_url,
+                urlencoding::encode(name)
+            );
+            self.execute_with_package_access_recovery(|| self.get_json(&url))
+                .await
+        })
     }
 
     /// Read an optional install report using available credentials without refreshing a session.
-    pub async fn get_quality_for_install(&self, name: &str) -> Result<QualityResponse, LpmError> {
-        let url = format!(
-            "{}/api/registry/quality?name={}",
-            self.base_url,
-            urlencoding::encode(name)
-        );
-        self.get_json(&url).await
+    pub fn get_quality_for_install<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<QualityResponse, LpmError>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/api/registry/quality?name={}",
+                self.base_url,
+                urlencoding::encode(name)
+            );
+            self.get_json(&url).await
+        })
     }
 
     /// Get Agent Skills for a package.
@@ -1006,21 +1069,23 @@ impl RegistryClient {
     /// and tarball access.
     ///
     /// Calls: GET /api/registry/skills?name=owner.package-name
-    pub async fn get_skills(
-        &self,
-        name: &str,
-        version: Option<&str>,
-    ) -> Result<SkillsResponse, LpmError> {
-        let mut url = format!(
-            "{}/api/registry/skills?name={}",
-            self.base_url,
-            urlencoding::encode(name)
-        );
-        if let Some(v) = version {
-            url.push_str(&format!("&version={}", urlencoding::encode(v)));
-        }
-        self.execute_with_package_access_recovery(|| self.get_json(&url))
-            .await
+    pub fn get_skills<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<SkillsResponse, LpmError>> {
+        Box::pin(async move {
+            let mut url = format!(
+                "{}/api/registry/skills?name={}",
+                self.base_url,
+                urlencoding::encode(name)
+            );
+            if let Some(v) = version {
+                url.push_str(&format!("&version={}", urlencoding::encode(v)));
+            }
+            self.execute_with_package_access_recovery(|| self.get_json(&url))
+                .await
+        })
     }
 
     /// Get API documentation for a package.
@@ -1028,21 +1093,23 @@ impl RegistryClient {
     /// Posture: `AnonymousPreferred`.
     ///
     /// Calls: GET /api/registry/api-docs?name=owner.package-name
-    pub async fn get_api_docs(
-        &self,
-        name: &str,
-        version: Option<&str>,
-    ) -> Result<ApiDocsResponse, LpmError> {
-        let mut url = format!(
-            "{}/api/registry/api-docs?name={}",
-            self.base_url,
-            urlencoding::encode(name)
-        );
-        if let Some(v) = version {
-            url.push_str(&format!("&version={}", urlencoding::encode(v)));
-        }
-        self.get_json_anon(&url, AuthPosture::AnonymousPreferred)
-            .await
+    pub fn get_api_docs<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<ApiDocsResponse, LpmError>> {
+        Box::pin(async move {
+            let mut url = format!(
+                "{}/api/registry/api-docs?name={}",
+                self.base_url,
+                urlencoding::encode(name)
+            );
+            if let Some(v) = version {
+                url.push_str(&format!("&version={}", urlencoding::encode(v)));
+            }
+            self.get_json_anon(&url, AuthPosture::AnonymousPreferred)
+                .await
+        })
     }
 
     /// Get LLM context for a package.
@@ -1050,21 +1117,23 @@ impl RegistryClient {
     /// Posture: `AnonymousPreferred`.
     ///
     /// Calls: GET /api/registry/llm-context?name=owner.package-name
-    pub async fn get_llm_context(
-        &self,
-        name: &str,
-        version: Option<&str>,
-    ) -> Result<LlmContextResponse, LpmError> {
-        let mut url = format!(
-            "{}/api/registry/llm-context?name={}",
-            self.base_url,
-            urlencoding::encode(name)
-        );
-        if let Some(v) = version {
-            url.push_str(&format!("&version={}", urlencoding::encode(v)));
-        }
-        self.get_json_anon(&url, AuthPosture::AnonymousPreferred)
-            .await
+    pub fn get_llm_context<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<LlmContextResponse, LpmError>> {
+        Box::pin(async move {
+            let mut url = format!(
+                "{}/api/registry/llm-context?name={}",
+                self.base_url,
+                urlencoding::encode(name)
+            );
+            if let Some(v) = version {
+                url.push_str(&format!("&version={}", urlencoding::encode(v)));
+            }
+            self.get_json_anon(&url, AuthPosture::AnonymousPreferred)
+                .await
+        })
     }
 
     // ─── Revenue Endpoints ──────────────────────────────────────────
@@ -1075,10 +1144,14 @@ impl RegistryClient {
     /// `execute_with_recovery` so a stale stored session self-heals.
     ///
     /// Calls: GET /api/registry/pool/stats
-    pub async fn get_pool_stats(&self) -> Result<PoolStatsResponse, LpmError> {
-        let url = format!("{}/api/registry/pool/stats", self.base_url);
-        self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
-            .await
+    pub fn get_pool_stats<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<PoolStatsResponse, LpmError>> {
+        Box::pin(async move {
+            let url = format!("{}/api/registry/pool/stats", self.base_url);
+            self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
+                .await
+        })
     }
 
     /// Get Marketplace earnings for the current user.
@@ -1087,10 +1160,14 @@ impl RegistryClient {
     /// contract as `get_pool_stats`.
     ///
     /// Calls: GET /api/registry/marketplace/earnings
-    pub async fn get_marketplace_earnings(&self) -> Result<MarketplaceEarningsResponse, LpmError> {
-        let url = format!("{}/api/registry/marketplace/earnings", self.base_url);
-        self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
-            .await
+    pub fn get_marketplace_earnings<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<MarketplaceEarningsResponse, LpmError>> {
+        Box::pin(async move {
+            let url = format!("{}/api/registry/marketplace/earnings", self.base_url);
+            self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
+                .await
+        })
     }
 
     // ─── Health ─────────────────────────────────────────────────────
@@ -1101,15 +1178,17 @@ impl RegistryClient {
     /// public and must never carry a bearer.
     ///
     /// Calls: GET /api/registry/health
-    pub async fn health_check(&self) -> Result<bool, LpmError> {
-        let url = format!("{}/api/registry/health", self.base_url);
-        let response = self
-            .send_with_retry(
-                self.build_get_with_posture(&url, AuthPosture::AnonymousOnly)
-                    .await?,
-            )
-            .await?;
-        Ok(response.status().is_success())
+    pub fn health_check<'fut>(&'fut self) -> lpm_common::BoxFuture<'fut, Result<bool, LpmError>> {
+        Box::pin(async move {
+            let url = format!("{}/api/registry/health", self.base_url);
+            let response = self
+                .send_with_retry(
+                    self.build_get_with_posture(&url, AuthPosture::AnonymousOnly)
+                        .await?,
+                )
+                .await?;
+            Ok(response.status().is_success())
+        })
     }
 
     // ─── Tunnel Endpoints ──────────────────────────────────────────
@@ -1121,18 +1200,23 @@ impl RegistryClient {
     /// sessions.
     ///
     /// Calls: GET /api/tunnel/domains or GET /api/tunnel/domains?org=slug
-    pub async fn tunnel_list(&self, org_slug: Option<&str>) -> Result<serde_json::Value, LpmError> {
-        let url = if let Some(slug) = org_slug {
-            format!(
-                "{}/api/tunnel/domains?org={}",
-                self.base_url,
-                urlencoding::encode(slug)
-            )
-        } else {
-            format!("{}/api/tunnel/domains", self.base_url)
-        };
-        self.execute_with_recovery(AuthPosture::SessionRequired, || self.get_json(&url))
-            .await
+    pub fn tunnel_list<'fut>(
+        &'fut self,
+        org_slug: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<serde_json::Value, LpmError>> {
+        Box::pin(async move {
+            let url = if let Some(slug) = org_slug {
+                format!(
+                    "{}/api/tunnel/domains?org={}",
+                    self.base_url,
+                    urlencoding::encode(slug)
+                )
+            } else {
+                format!("{}/api/tunnel/domains", self.base_url)
+            };
+            self.execute_with_recovery(AuthPosture::SessionRequired, || self.get_json(&url))
+                .await
+        })
     }
 
     /// Claim a tunnel domain.
@@ -1142,34 +1226,36 @@ impl RegistryClient {
     ///
     /// Calls: POST /api/tunnel/domains
     /// Body: { domain: "acme-api.lpm.llc", org?: "acmecorp" }
-    pub async fn tunnel_claim(
-        &self,
-        domain: &str,
-        org_slug: Option<&str>,
-    ) -> Result<serde_json::Value, LpmError> {
-        let url = format!("{}/api/tunnel/domains", self.base_url);
-        let mut body = serde_json::json!({ "domain": domain });
-        if let Some(slug) = org_slug {
-            body["org"] = serde_json::Value::String(slug.to_string());
-        }
-        // A claim is sent once: a retry after a lost answer would find the
-        // domain already claimed.
-        let (response, credentials) = self
-            .execute_with_recovery(AuthPosture::SessionRequired, || async {
-                let mut request = self.http.for_url(&url).await?.post(&url).json(&body);
-                if let Some(bearer) = self.current_bearer(AuthPosture::AuthRequired)? {
-                    request = request.bearer_auth(bearer);
-                }
-                let (response, credentials) = self
-                    .send_once_preserving_status_with_credentials(request)
-                    .await?;
-                Ok((session_answer(response)?, credentials))
-            })
-            .await?;
-        if !response.status().is_success() {
-            return Err(tunnel_domain_refusal(response, &credentials).await);
-        }
-        parse_capped_api_json(response, "tunnel claim response").await
+    pub fn tunnel_claim<'fut>(
+        &'fut self,
+        domain: &'fut str,
+        org_slug: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<serde_json::Value, LpmError>> {
+        Box::pin(async move {
+            let url = format!("{}/api/tunnel/domains", self.base_url);
+            let mut body = serde_json::json!({ "domain": domain });
+            if let Some(slug) = org_slug {
+                body["org"] = serde_json::Value::String(slug.to_string());
+            }
+            // A claim is sent once: a retry after a lost answer would find the
+            // domain already claimed.
+            let (response, credentials) = self
+                .execute_with_recovery(AuthPosture::SessionRequired, || async {
+                    let mut request = self.http.for_url_inner(&url).await?.post(&url).json(&body);
+                    if let Some(bearer) = self.current_bearer(AuthPosture::AuthRequired)? {
+                        request = request.bearer_auth(bearer);
+                    }
+                    let (response, credentials) = self
+                        .send_once_preserving_status_with_credentials(request)
+                        .await?;
+                    Ok((session_answer(response)?, credentials))
+                })
+                .await?;
+            if !response.status().is_success() {
+                return Err(tunnel_domain_refusal(response, &credentials).await);
+            }
+            parse_capped_api_json(response, "tunnel claim response").await
+        })
     }
 
     /// Release a claimed tunnel domain.
@@ -1178,43 +1264,45 @@ impl RegistryClient {
     /// `tunnel_list`.
     ///
     /// Calls: DELETE /api/tunnel/domains/{domain}
-    pub async fn tunnel_unclaim(
-        &self,
-        domain: &str,
-        org_slug: Option<&str>,
-    ) -> Result<serde_json::Value, LpmError> {
-        let url = if let Some(slug) = org_slug {
-            format!(
-                "{}/api/tunnel/domains/{}?org={}",
-                self.base_url,
-                urlencoding::encode(domain),
-                urlencoding::encode(slug)
-            )
-        } else {
-            format!(
-                "{}/api/tunnel/domains/{}",
-                self.base_url,
-                urlencoding::encode(domain)
-            )
-        };
-        // A release is sent once: retrying one the Registry made but couldn't
-        // confirm everywhere would report the domain as never claimed.
-        let (response, credentials) = self
-            .execute_with_recovery(AuthPosture::SessionRequired, || async {
-                let mut request = self.http.for_url(&url).await?.delete(&url);
-                if let Some(bearer) = self.current_bearer(AuthPosture::SessionRequired)? {
-                    request = request.bearer_auth(bearer);
-                }
-                let (response, credentials) = self
-                    .send_once_preserving_status_with_credentials(request)
-                    .await?;
-                Ok((session_answer(response)?, credentials))
-            })
-            .await?;
-        if !response.status().is_success() {
-            return Err(tunnel_domain_refusal(response, &credentials).await);
-        }
-        parse_capped_api_json(response, "tunnel unclaim response").await
+    pub fn tunnel_unclaim<'fut>(
+        &'fut self,
+        domain: &'fut str,
+        org_slug: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<serde_json::Value, LpmError>> {
+        Box::pin(async move {
+            let url = if let Some(slug) = org_slug {
+                format!(
+                    "{}/api/tunnel/domains/{}?org={}",
+                    self.base_url,
+                    urlencoding::encode(domain),
+                    urlencoding::encode(slug)
+                )
+            } else {
+                format!(
+                    "{}/api/tunnel/domains/{}",
+                    self.base_url,
+                    urlencoding::encode(domain)
+                )
+            };
+            // A release is sent once: retrying one the Registry made but couldn't
+            // confirm everywhere would report the domain as never claimed.
+            let (response, credentials) = self
+                .execute_with_recovery(AuthPosture::SessionRequired, || async {
+                    let mut request = self.http.for_url_inner(&url).await?.delete(&url);
+                    if let Some(bearer) = self.current_bearer(AuthPosture::SessionRequired)? {
+                        request = request.bearer_auth(bearer);
+                    }
+                    let (response, credentials) = self
+                        .send_once_preserving_status_with_credentials(request)
+                        .await?;
+                    Ok((session_answer(response)?, credentials))
+                })
+                .await?;
+            if !response.status().is_success() {
+                return Err(tunnel_domain_refusal(response, &credentials).await);
+            }
+            parse_capped_api_json(response, "tunnel unclaim response").await
+        })
     }
 
     /// List available tunnel base domains.
@@ -1223,10 +1311,14 @@ impl RegistryClient {
     /// No bearer attached, no recovery on 401.
     ///
     /// Calls: GET /api/tunnel/domains/available
-    pub async fn tunnel_available_domains(&self) -> Result<serde_json::Value, LpmError> {
-        let url = format!("{}/api/tunnel/domains/available", self.base_url);
-        self.get_json_anon(&url, AuthPosture::AnonymousPreferred)
-            .await
+    pub fn tunnel_available_domains<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<serde_json::Value, LpmError>> {
+        Box::pin(async move {
+            let url = format!("{}/api/tunnel/domains/available", self.base_url);
+            self.get_json_anon(&url, AuthPosture::AnonymousPreferred)
+                .await
+        })
     }
 
     /// Look up a specific tunnel domain claim.
@@ -1236,38 +1328,45 @@ impl RegistryClient {
     /// recovery contract as `tunnel_list`.
     ///
     /// Calls: GET /api/tunnel/domains/{domain}
-    pub async fn tunnel_domain_lookup(&self, domain: &str) -> Result<serde_json::Value, LpmError> {
-        let url = format!(
-            "{}/api/tunnel/domains/{}",
-            self.base_url,
-            urlencoding::encode(domain)
-        );
-        self.execute_with_recovery(AuthPosture::SessionRequired, || self.get_json(&url))
-            .await
+    pub fn tunnel_domain_lookup<'fut>(
+        &'fut self,
+        domain: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<serde_json::Value, LpmError>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/api/tunnel/domains/{}",
+                self.base_url,
+                urlencoding::encode(domain)
+            );
+            self.execute_with_recovery(AuthPosture::SessionRequired, || self.get_json(&url))
+                .await
+        })
     }
 
     /// Issue one authenticated tunnel ownership lookup without install-grade retries.
     /// Diagnostic callers apply the whole-operation deadline.
-    pub async fn diagnostic_tunnel_domain_lookup_once(
-        &self,
-        domain: &str,
-    ) -> Result<serde_json::Value, LpmError> {
-        let url = format!(
-            "{}/api/tunnel/domains/{}",
-            self.base_url,
-            urlencoding::encode(domain)
-        );
-        let request = super::transport::build_request(
-            self.build_get_with_posture(&url, AuthPosture::SessionRequired)
-                .await?,
-        )?;
-        let sent = request.headers().clone();
-        let response = self.send_built_once_preserving_status(request).await?;
-        if !response.status().is_success() {
-            let origin = self.registry_origin(response.url());
-            return Err(super::transport::answer_refusal(&origin, response, &sent).await);
-        }
-        parse_capped_api_json(response, "tunnel diagnostic lookup response").await
+    pub fn diagnostic_tunnel_domain_lookup_once<'fut>(
+        &'fut self,
+        domain: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<serde_json::Value, LpmError>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/api/tunnel/domains/{}",
+                self.base_url,
+                urlencoding::encode(domain)
+            );
+            let request = super::transport::build_request(
+                self.build_get_with_posture(&url, AuthPosture::SessionRequired)
+                    .await?,
+            )?;
+            let sent = request.headers().clone();
+            let response = self.send_built_once_preserving_status(request).await?;
+            if !response.status().is_success() {
+                let origin = self.registry_origin(response.url());
+                return Err(super::transport::answer_refusal(&origin, response, &sent).await);
+            }
+            parse_capped_api_json(response, "tunnel diagnostic lookup response").await
+        })
     }
 }
 

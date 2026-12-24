@@ -491,23 +491,27 @@ enum BatchMetadataEntryStreamInner {
 }
 
 impl BatchMetadataEntryStream<'_> {
-    pub async fn next(&mut self) -> Result<Option<(String, PackageMetadata)>, LpmError> {
-        let client = self.client;
-        let result = match &mut self.inner {
-            BatchMetadataEntryStreamInner::Ndjson(stream) => stream.next(client).await,
-            BatchMetadataEntryStreamInner::Json(entries) => Ok(entries.next()),
-        };
-        match result {
-            Ok(None) => {
-                self.record_rpc_once();
-                Ok(None)
+    pub fn next<'fut>(
+        &'fut mut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<(String, PackageMetadata)>, LpmError>> {
+        Box::pin(async move {
+            let client = self.client;
+            let result = match &mut self.inner {
+                BatchMetadataEntryStreamInner::Ndjson(stream) => stream.next(client).await,
+                BatchMetadataEntryStreamInner::Json(entries) => Ok(entries.next()),
+            };
+            match result {
+                Ok(None) => {
+                    self.record_rpc_once();
+                    Ok(None)
+                }
+                Ok(Some(entry)) => Ok(Some(entry)),
+                Err(error) => {
+                    self.record_rpc_once();
+                    Err(error)
+                }
             }
-            Ok(Some(entry)) => Ok(Some(entry)),
-            Err(error) => {
-                self.record_rpc_once();
-                Err(error)
-            }
-        }
+        })
     }
 
     fn ndjson(
@@ -1526,136 +1530,168 @@ impl RegistryClient {
     ///
     /// This is the key optimization for cold installs — instead of 70+
     /// individual HTTP requests, we batch everything into 1-3 requests.
-    pub async fn batch_metadata(
-        &self,
-        package_names: &[String],
-    ) -> Result<std::collections::HashMap<String, PackageMetadata>, LpmError> {
-        let mut metadata = std::collections::HashMap::with_capacity(package_names.len());
-        let mut missing = Vec::with_capacity(package_names.len());
-        let mut seen = std::collections::HashSet::with_capacity(package_names.len());
-        for name in package_names {
-            if !seen.insert(name.as_str()) {
-                continue;
-            }
-            match self.npm_metadata_memory_cache(name, &crate::UpstreamRoute::LpmWorker) {
-                Some(cached) if batch_metadata_entry_matches_name(name, &cached) => {
-                    metadata.insert(name.clone(), cached.as_ref().clone());
+    pub fn batch_metadata<'fut>(
+        &'fut self,
+        package_names: &'fut [String],
+    ) -> lpm_common::BoxFuture<
+        'fut,
+        Result<std::collections::HashMap<String, PackageMetadata>, LpmError>,
+    > {
+        Box::pin(async move {
+            let mut metadata = std::collections::HashMap::with_capacity(package_names.len());
+            let mut missing = Vec::with_capacity(package_names.len());
+            let mut seen = std::collections::HashSet::with_capacity(package_names.len());
+            for name in package_names {
+                if !seen.insert(name.as_str()) {
+                    continue;
                 }
-                _ => missing.push(name.clone()),
+                match self.npm_metadata_memory_cache(name, &crate::UpstreamRoute::LpmWorker) {
+                    Some(cached) if batch_metadata_entry_matches_name(name, &cached) => {
+                        metadata.insert(name.clone(), cached.as_ref().clone());
+                    }
+                    _ => missing.push(name.clone()),
+                }
             }
-        }
-        if !missing.is_empty() {
-            let sent_bearer = self.current_bearer(AuthPosture::PackageRead)?.is_some();
-            metadata.extend(
-                self.batch_metadata_inner(&missing, false, &[], false, &[], None)
-                    .await?,
-            );
-            // LPM.dev leaves out of a batch the packages it won't show this
-            // caller. A job that asked with no credential may exchange its
-            // OIDC identity for one then, or take the one another task got
-            // meanwhile, and ask once more; a caller that sent one, which the
-            // batch's own recovery has already refreshed if it could, keeps
-            // what it got.
-            let omitted: Vec<String> = missing
-                .into_iter()
-                .filter(|name| name.starts_with("@lpm.dev/") && !metadata.contains_key(name))
-                .collect();
-            if !omitted.is_empty()
-                && !sent_bearer
-                && self
-                    .obtain_ci_read_token(None, super::transport::PackageRefusal::Package)
-                    .await
-                    == super::transport::ReadRecovery::Retry
-            {
-                // A second batch that fails leaves the first one's answers.
-                match self
-                    .batch_metadata_inner(&omitted, false, &[], false, &[], None)
-                    .await
+            if !missing.is_empty() {
+                let sent_bearer = self.current_bearer(AuthPosture::PackageRead)?.is_some();
+                metadata.extend(
+                    self.batch_metadata_inner(&missing, false, &[], false, &[], None)
+                        .await?,
+                );
+                // LPM.dev leaves out of a batch the packages it won't show this
+                // caller. A job that asked with no credential may exchange its
+                // OIDC identity for one then, or take the one another task got
+                // meanwhile, and ask once more; a caller that sent one, which the
+                // batch's own recovery has already refreshed if it could, keeps
+                // what it got.
+                let omitted: Vec<String> = missing
+                    .into_iter()
+                    .filter(|name| name.starts_with("@lpm.dev/") && !metadata.contains_key(name))
+                    .collect();
+                if !omitted.is_empty()
+                    && !sent_bearer
+                    && self
+                        .obtain_ci_read_token(None, super::transport::PackageRefusal::Package)
+                        .await
+                        == super::transport::ReadRecovery::Retry
                 {
-                    Ok(more) => metadata.extend(more),
-                    Err(error) => {
-                        tracing::debug!("batch metadata retry after an exchange failed: {error}");
+                    // A second batch that fails leaves the first one's answers.
+                    match self
+                        .batch_metadata_inner(&omitted, false, &[], false, &[], None)
+                        .await
+                    {
+                        Ok(more) => metadata.extend(more),
+                        Err(error) => {
+                            tracing::debug!(
+                                "batch metadata retry after an exchange failed: {error}"
+                            );
+                        }
                     }
                 }
             }
-        }
-        Ok(metadata)
+            Ok(metadata)
+        })
     }
 
     /// Batch fetch with deep transitive resolution.
     /// The server recursively discovers and fetches transitive deps (up to 3 levels),
     /// returning ALL metadata in a single response. This turns 3 sequential batch
     /// calls into 1 round-trip.
-    pub async fn batch_metadata_deep(
-        &self,
-        package_names: &[String],
-    ) -> Result<std::collections::HashMap<String, PackageMetadata>, LpmError> {
-        self.batch_metadata_inner(package_names, true, &[], false, &[], None)
+    pub fn batch_metadata_deep<'fut>(
+        &'fut self,
+        package_names: &'fut [String],
+    ) -> lpm_common::BoxFuture<
+        'fut,
+        Result<std::collections::HashMap<String, PackageMetadata>, LpmError>,
+    > {
+        Box::pin(async move {
+            self.batch_metadata_inner(package_names, true, &[], false, &[], None)
+                .await
+        })
+    }
+
+    pub fn batch_metadata_deep_with_release_age_packages<'fut>(
+        &'fut self,
+        package_names: &'fut [String],
+        release_age_package_names: &'fut [String],
+        release_age_all_packages: bool,
+    ) -> lpm_common::BoxFuture<
+        'fut,
+        Result<std::collections::HashMap<String, PackageMetadata>, LpmError>,
+    > {
+        Box::pin(async move {
+            self.batch_metadata_inner(
+                package_names,
+                true,
+                release_age_package_names,
+                release_age_all_packages,
+                &[],
+                None,
+            )
             .await
+        })
     }
 
-    pub async fn batch_metadata_deep_with_release_age_packages(
-        &self,
-        package_names: &[String],
-        release_age_package_names: &[String],
+    pub fn batch_metadata_deep_with_release_age_packages_and_package_specs<'fut>(
+        &'fut self,
+        package_names: &'fut [String],
+        release_age_package_names: &'fut [String],
         release_age_all_packages: bool,
-    ) -> Result<std::collections::HashMap<String, PackageMetadata>, LpmError> {
-        self.batch_metadata_inner(
-            package_names,
-            true,
-            release_age_package_names,
-            release_age_all_packages,
-            &[],
-            None,
-        )
-        .await
-    }
-
-    pub async fn batch_metadata_deep_with_release_age_packages_and_package_specs(
-        &self,
-        package_names: &[String],
-        release_age_package_names: &[String],
-        release_age_all_packages: bool,
-        package_specs: &[(String, String)],
+        package_specs: &'fut [(String, String)],
         release_age_cutoff_unix: Option<i64>,
-    ) -> Result<std::collections::HashMap<String, PackageMetadata>, LpmError> {
-        self.batch_metadata_inner(
-            package_names,
-            true,
-            release_age_package_names,
-            release_age_all_packages,
-            package_specs,
-            release_age_cutoff_unix,
-        )
-        .await
+    ) -> lpm_common::BoxFuture<
+        'fut,
+        Result<std::collections::HashMap<String, PackageMetadata>, LpmError>,
+    > {
+        Box::pin(async move {
+            self.batch_metadata_inner(
+                package_names,
+                true,
+                release_age_package_names,
+                release_age_all_packages,
+                package_specs,
+                release_age_cutoff_unix,
+            )
+            .await
+        })
     }
 
-    pub async fn batch_metadata_deep_with_release_age_packages_and_package_specs_stream(
-        &self,
-        package_names: &[String],
-        release_age_package_names: &[String],
+    pub fn batch_metadata_deep_with_release_age_packages_and_package_specs_stream<'client, 'fut>(
+        &'client self,
+        package_names: &'fut [String],
+        release_age_package_names: &'fut [String],
         release_age_all_packages: bool,
-        package_specs: &[(String, String)],
+        package_specs: &'fut [(String, String)],
         release_age_cutoff_unix: Option<i64>,
-    ) -> Result<BatchMetadataEntryStream<'_>, LpmError> {
-        self.batch_metadata_entry_stream_inner(
-            package_names,
-            true,
-            release_age_package_names,
-            release_age_all_packages,
-            package_specs,
-            release_age_cutoff_unix,
-        )
-        .await
+    ) -> lpm_common::BoxFuture<'fut, Result<BatchMetadataEntryStream<'client>, LpmError>>
+    where
+        'client: 'fut,
+    {
+        Box::pin(async move {
+            self.batch_metadata_entry_stream_inner(
+                package_names,
+                true,
+                release_age_package_names,
+                release_age_all_packages,
+                package_specs,
+                release_age_cutoff_unix,
+            )
+            .await
+        })
     }
 
     /// Stream one shallow Worker batch response without retaining all packuments.
-    pub async fn batch_metadata_stream(
-        &self,
-        package_names: &[String],
-    ) -> Result<BatchMetadataEntryStream<'_>, LpmError> {
-        self.batch_metadata_entry_stream_inner(package_names, false, &[], false, &[], None)
-            .await
+    pub fn batch_metadata_stream<'client, 'fut>(
+        &'client self,
+        package_names: &'fut [String],
+    ) -> lpm_common::BoxFuture<'fut, Result<BatchMetadataEntryStream<'client>, LpmError>>
+    where
+        'client: 'fut,
+    {
+        Box::pin(async move {
+            self.batch_metadata_entry_stream_inner(package_names, false, &[], false, &[], None)
+                .await
+        })
     }
 
     async fn batch_metadata_entry_stream_inner(
@@ -1960,49 +1996,57 @@ impl RegistryClient {
     /// 2. **Conditional request** — If cache is stale but has an ETag, send
     ///    `If-None-Match`. A 304 response revalidates the cache without transferring data.
     /// 3. **Full fetch** — Otherwise fetch fresh data and cache it with the server's ETag.
-    pub async fn get_package_metadata(
-        &self,
-        name: &PackageName,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_package_metadata_inner(name, MetadataCachePolicy::UseFresh)
-            .await
-            .map(|result| result.metadata)
+    pub fn get_package_metadata<'fut>(
+        &'fut self,
+        name: &'fut PackageName,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_package_metadata_inner(name, MetadataCachePolicy::UseFresh)
+                .await
+                .map(|result| result.metadata)
+        })
     }
 
     /// Fetch full metadata for an LPM package without reading or validating
     /// the existing packument cache.
-    pub async fn refetch_package_metadata(
-        &self,
-        name: &PackageName,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_package_metadata_inner(name, MetadataCachePolicy::Reload)
-            .await
-            .map(|result| result.metadata)
+    pub fn refetch_package_metadata<'fut>(
+        &'fut self,
+        name: &'fut PackageName,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_package_metadata_inner(name, MetadataCachePolicy::Reload)
+                .await
+                .map(|result| result.metadata)
+        })
     }
 
     /// Recover a stored publisher session after a required version was absent,
     /// then reload metadata under the current bearer cache partition.
-    pub async fn refetch_package_metadata_after_missing_version(
-        &self,
-        name: &PackageName,
-    ) -> Result<PackageMetadata, LpmError> {
-        let bearer = self.current_bearer(AuthPosture::PackageRead)?;
-        self.recover_package_read_session(
-            bearer.as_deref(),
-            super::transport::PackageRefusal::Package,
-        )
-        .await?;
-        self.refetch_package_metadata(name).await
+    pub fn refetch_package_metadata_after_missing_version<'fut>(
+        &'fut self,
+        name: &'fut PackageName,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            let bearer = self.current_bearer(AuthPosture::PackageRead)?;
+            self.recover_package_read_session(
+                bearer.as_deref(),
+                super::transport::PackageRefusal::Package,
+            )
+            .await?;
+            self.refetch_package_metadata(name).await
+        })
     }
 
     /// Revalidate LPM package metadata even when the cached packument is
     /// within its normal install TTL. Reuses the cached body on HTTP 304.
-    pub async fn revalidate_package_metadata_with_timings(
-        &self,
-        name: &PackageName,
-    ) -> Result<TimedPackageMetadata, LpmError> {
-        self.get_package_metadata_inner(name, MetadataCachePolicy::Revalidate)
-            .await
+    pub fn revalidate_package_metadata_with_timings<'fut>(
+        &'fut self,
+        name: &'fut PackageName,
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedPackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_package_metadata_inner(name, MetadataCachePolicy::Revalidate)
+                .await
+        })
     }
 
     async fn get_package_metadata_inner(
@@ -2182,18 +2226,21 @@ impl RegistryClient {
     /// to the public npm registry at registry.npmjs.org when the proxy misses.
     ///
     /// Supports ETag conditional requests for both proxy and direct npm paths.
-    pub async fn get_npm_package_metadata(&self, name: &str) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_package_metadata_inner(name, true).await
+    pub fn get_npm_package_metadata<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move { self.get_npm_package_metadata_inner(name, true).await })
     }
 
     /// Revalidate npm metadata through the Worker route with direct-npm
     /// fallback, bypassing local cache freshness while preserving conditional
     /// validators.
-    pub async fn revalidate_npm_package_metadata(
-        &self,
-        name: &str,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_package_metadata_inner(name, false).await
+    pub fn revalidate_npm_package_metadata<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move { self.get_npm_package_metadata_inner(name, false).await })
     }
 
     async fn get_npm_package_metadata_inner(
@@ -2329,7 +2376,7 @@ impl RegistryClient {
         tracing::debug!("fetching {name} from npm registry");
         let req = self
             .http
-            .for_url(&npm_url)
+            .for_url_inner(&npm_url)
             .await?
             .get(&npm_url)
             .header("Accept", "application/vnd.npm.install-v1+json");
@@ -2354,7 +2401,7 @@ impl RegistryClient {
             response = match self
                 .send_package_metadata_request(
                     self.http
-                        .for_url(&npm_url)
+                        .for_url_inner(&npm_url)
                         .await?
                         .get(&npm_url)
                         .header("Accept", "application/vnd.npm.install-v1+json"),
@@ -2397,35 +2444,44 @@ impl RegistryClient {
     /// bypassing the Worker is the whole point, so we must NOT fall back
     /// to it on a miss. The TTL cache is preserved so warm installs and
     /// previously-seen packages stay cache-fast.
-    pub async fn get_npm_metadata_direct(&self, name: &str) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_metadata_direct_with_timings(name)
-            .await
-            .map(|result| result.metadata)
+    pub fn get_npm_metadata_direct<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_direct_with_timings(name)
+                .await
+                .map(|result| result.metadata)
+        })
     }
 
-    pub async fn get_npm_metadata_direct_with_timings(
-        &self,
-        name: &str,
-    ) -> Result<TimedPackageMetadata, LpmError> {
-        self.get_npm_metadata_direct_inner(
-            name,
-            MetadataCachePolicy::UseFresh,
-            PublicNpmAccess::ANONYMOUS,
-        )
-        .await
+    pub fn get_npm_metadata_direct_with_timings<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedPackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_direct_inner(
+                name,
+                MetadataCachePolicy::UseFresh,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await
+        })
     }
 
     /// Revalidate direct npm metadata regardless of the normal install TTL.
-    pub async fn revalidate_npm_metadata_direct_with_timings(
-        &self,
-        name: &str,
-    ) -> Result<TimedPackageMetadata, LpmError> {
-        self.get_npm_metadata_direct_inner(
-            name,
-            MetadataCachePolicy::Revalidate,
-            PublicNpmAccess::ANONYMOUS,
-        )
-        .await
+    pub fn revalidate_npm_metadata_direct_with_timings<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedPackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_direct_inner(
+                name,
+                MetadataCachePolicy::Revalidate,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await
+        })
     }
 
     async fn get_npm_metadata_direct_inner(
@@ -2644,39 +2700,46 @@ impl RegistryClient {
         finish!(Ok(TimedPackageMetadata { metadata, timings }))
     }
 
-    pub async fn get_npm_version_metadata_direct_with_timings(
-        &self,
-        name: &str,
-        version: &str,
-    ) -> Result<TimedPackageMetadata, LpmError> {
-        self.get_npm_version_metadata_direct_attempt(name, version, PublicNpmAccess::ANONYMOUS)
-            .await
-            .map_err(|failure| failure.error)
+    pub fn get_npm_version_metadata_direct_with_timings<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedPackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_version_metadata_direct_attempt(name, version, PublicNpmAccess::ANONYMOUS)
+                .await
+                .map_err(|failure| failure.error)
+        })
     }
 
     /// Fetch an exact manifest while retaining measured work when it fails.
-    pub async fn get_npm_version_metadata_direct_attempt(
-        &self,
-        name: &str,
-        version: &str,
-        access: PublicNpmAccess<'_>,
-    ) -> Result<TimedPackageMetadata, Box<PackageMetadataFetchError>> {
-        let (result, timings) = self
-            .get_npm_selected_version_with_timings(name, version, false, access)
-            .await;
-        result.map_err(|error| Box::new(PackageMetadataFetchError { error, timings }))
+    pub fn get_npm_version_metadata_direct_attempt<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+        access: PublicNpmAccess<'fut>,
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedPackageMetadata, Box<PackageMetadataFetchError>>>
+    {
+        Box::pin(async move {
+            let (result, timings) = self
+                .get_npm_selected_version_with_timings(name, version, false, access)
+                .await;
+            result.map_err(|error| Box::new(PackageMetadataFetchError { error, timings }))
+        })
     }
 
     /// Select one authoritative version from a capped, full npm package history.
     /// Falls back to the version endpoint when the history is unavailable or too large.
-    pub async fn get_npm_version_from_history_with_timings(
-        &self,
-        name: &str,
-        version: &str,
-    ) -> Result<TimedPackageMetadata, LpmError> {
-        self.get_npm_version_from_history_attempt(name, version, PublicNpmAccess::ANONYMOUS)
-            .await
-            .map_err(|failure| failure.error)
+    pub fn get_npm_version_from_history_with_timings<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedPackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_version_from_history_attempt(name, version, PublicNpmAccess::ANONYMOUS)
+                .await
+                .map_err(|failure| failure.error)
+        })
     }
 
     /// Whether this package's full history is known to exceed the size cap for
@@ -2727,42 +2790,47 @@ impl RegistryClient {
     }
 
     /// Select a full-history manifest with exact fallback and cumulative failure timings.
-    pub async fn get_npm_version_from_history_attempt(
-        &self,
-        name: &str,
-        version: &str,
-        access: PublicNpmAccess<'_>,
-    ) -> Result<TimedPackageMetadata, Box<PackageMetadataFetchError>> {
-        let (result, failed_timings) = self
-            .get_npm_selected_version_with_timings(name, version, true, access)
-            .await;
-        match result {
-            Ok(metadata) => Ok(metadata),
-            // The firewall refuses the version itself, so the exact document
-            // would be refused too or answer with something less telling.
-            Err(error @ LpmError::NpmFirewallBlocked(_)) => {
-                Err(Box::new(PackageMetadataFetchError {
-                    error,
-                    timings: failed_timings,
-                }))
-            }
-            Err(error) => {
-                tracing::debug!("selected npm history for {name}@{version} unavailable: {error}");
-                match self
-                    .get_npm_version_metadata_direct_attempt(name, version, access)
-                    .await
-                {
-                    Ok(mut fallback) => {
-                        fallback.timings.add_attempt(&failed_timings);
-                        Ok(fallback)
-                    }
-                    Err(mut failure) => {
-                        failure.timings.add_attempt(&failed_timings);
-                        Err(failure)
+    pub fn get_npm_version_from_history_attempt<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+        access: PublicNpmAccess<'fut>,
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedPackageMetadata, Box<PackageMetadataFetchError>>>
+    {
+        Box::pin(async move {
+            let (result, failed_timings) = self
+                .get_npm_selected_version_with_timings(name, version, true, access)
+                .await;
+            match result {
+                Ok(metadata) => Ok(metadata),
+                // The firewall refuses the version itself, so the exact document
+                // would be refused too or answer with something less telling.
+                Err(error @ LpmError::NpmFirewallBlocked(_)) => {
+                    Err(Box::new(PackageMetadataFetchError {
+                        error,
+                        timings: failed_timings,
+                    }))
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        "selected npm history for {name}@{version} unavailable: {error}"
+                    );
+                    match self
+                        .get_npm_version_metadata_direct_attempt(name, version, access)
+                        .await
+                    {
+                        Ok(mut fallback) => {
+                            fallback.timings.add_attempt(&failed_timings);
+                            Ok(fallback)
+                        }
+                        Err(mut failure) => {
+                            failure.timings.add_attempt(&failed_timings);
+                            Err(failure)
+                        }
                     }
                 }
             }
-        }
+        })
     }
 
     pub(super) async fn get_npm_selected_version_with_timings(
@@ -3371,18 +3439,18 @@ impl RegistryClient {
     /// Kept separate from [`Self::get_npm_package_metadata`] so installs that
     /// need release-age or trust-policy metadata do not poison the default
     /// abbreviated cache with a much larger document.
-    pub async fn get_npm_package_metadata_full(
-        &self,
-        name: &str,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_package_metadata_full_inner(name, true).await
+    pub fn get_npm_package_metadata_full<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move { self.get_npm_package_metadata_full_inner(name, true).await })
     }
 
-    pub async fn revalidate_npm_package_metadata_full(
-        &self,
-        name: &str,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_package_metadata_full_inner(name, false).await
+    pub fn revalidate_npm_package_metadata_full<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move { self.get_npm_package_metadata_full_inner(name, false).await })
     }
 
     async fn get_npm_package_metadata_full_inner(
@@ -3518,7 +3586,7 @@ impl RegistryClient {
         let npm_url = format!("{}/{}", self.npm_registry_url, name);
         let req = self
             .http
-            .for_url(&npm_url)
+            .for_url_inner(&npm_url)
             .await?
             .get(&npm_url)
             .header("Accept", "application/json");
@@ -3545,7 +3613,7 @@ impl RegistryClient {
             response = match self
                 .send_package_metadata_request(
                     self.http
-                        .for_url(&npm_url)
+                        .for_url_inner(&npm_url)
                         .await?
                         .get(&npm_url)
                         .header("Accept", "application/json"),
@@ -3582,22 +3650,26 @@ impl RegistryClient {
     }
 
     /// Fetch a full npm packument directly from `registry.npmjs.org`.
-    pub async fn get_npm_metadata_direct_full(
-        &self,
-        name: &str,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_metadata_direct_full_inner(name, true, true)
-            .await
+    pub fn get_npm_metadata_direct_full<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_direct_full_inner(name, true, true)
+                .await
+        })
     }
 
     /// Revalidate a full npm packument directly from `registry.npmjs.org`,
     /// bypassing local cache freshness while preserving conditional validators.
-    pub async fn revalidate_npm_metadata_direct_full(
-        &self,
-        name: &str,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_metadata_direct_full_inner(name, false, true)
-            .await
+    pub fn revalidate_npm_metadata_direct_full<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_direct_full_inner(name, false, true)
+                .await
+        })
     }
 
     /// Fetch a full npm packument directly from `registry.npmjs.org`
@@ -3606,20 +3678,24 @@ impl RegistryClient {
     /// Used when a routed full-metadata source populated `npm-full:*`
     /// with incomplete policy fields and the caller needs a fresh direct
     /// response to repair that cache entry.
-    pub async fn refetch_npm_metadata_direct_full(
-        &self,
-        name: &str,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_metadata_direct_full_inner(name, false, false)
-            .await
+    pub fn refetch_npm_metadata_direct_full<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_direct_full_inner(name, false, false)
+                .await
+        })
     }
 
-    pub async fn refetch_npm_metadata_direct_full_for_resolver(
-        &self,
-        name: &str,
-    ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
-        self.get_npm_metadata_direct_full_for_resolver_inner(name, false, false)
-            .await
+    pub fn refetch_npm_metadata_direct_full_for_resolver<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<std::sync::Arc<PackageMetadata>, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_direct_full_for_resolver_inner(name, false, false)
+                .await
+        })
     }
 
     async fn get_npm_metadata_direct_full_for_resolver_inner(
@@ -3822,7 +3898,7 @@ impl RegistryClient {
         let npm_url = format!("{}/{}", self.npm_registry_url, name);
         let req = self
             .http
-            .for_url(&npm_url)
+            .for_url_inner(&npm_url)
             .await?
             .get(&npm_url)
             .header("Accept", "application/json");
@@ -3847,7 +3923,7 @@ impl RegistryClient {
             response = match self
                 .send_package_metadata_request(
                     self.http
-                        .for_url(&npm_url)
+                        .for_url_inner(&npm_url)
                         .await?
                         .get(&npm_url)
                         .header("Accept", "application/json"),
@@ -3890,21 +3966,25 @@ impl RegistryClient {
     /// the configured LPM registry as the package source. Re-querying
     /// that same origin is not a new disclosure, but falling back to
     /// `registry.npmjs.org` on a proxy miss would be.
-    pub async fn get_npm_package_metadata_proxy_only(
-        &self,
-        name: &str,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_package_metadata_proxy_only_inner(name, MetadataCachePolicy::UseFresh)
-            .await
+    pub fn get_npm_package_metadata_proxy_only<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_package_metadata_proxy_only_inner(name, MetadataCachePolicy::UseFresh)
+                .await
+        })
     }
 
     /// Revalidate Worker-proxy npm metadata without permitting public-npm fallback.
-    pub async fn revalidate_npm_package_metadata_proxy_only(
-        &self,
-        name: &str,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_package_metadata_proxy_only_inner(name, MetadataCachePolicy::Revalidate)
-            .await
+    pub fn revalidate_npm_package_metadata_proxy_only<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_package_metadata_proxy_only_inner(name, MetadataCachePolicy::Revalidate)
+                .await
+        })
     }
 
     async fn get_npm_package_metadata_proxy_only_inner(
@@ -4004,302 +4084,334 @@ impl RegistryClient {
     ///
     /// Single entry point for the BFS walker and the provider's
     /// escape-hatch path so routing policy lives in one place.
-    pub async fn get_npm_metadata_routed(
-        &self,
-        name: &str,
+    pub fn get_npm_metadata_routed<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-    ) -> Result<PackageMetadata, LpmError> {
-        match route {
-            crate::UpstreamRoute::LpmWorker => self.get_npm_package_metadata(name).await,
-            crate::UpstreamRoute::NpmDirect => self.get_npm_metadata_direct(name).await,
-            crate::UpstreamRoute::Custom { target, auth } => {
-                self.get_npm_metadata_from(&target.base_url, name, auth.as_deref())
-                    .await
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::LpmWorker => self.get_npm_package_metadata(name).await,
+                crate::UpstreamRoute::NpmDirect => self.get_npm_metadata_direct(name).await,
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    self.get_npm_metadata_from(&target.base_url, name, auth.as_deref())
+                        .await
+                }
             }
-        }
+        })
     }
 
     /// Revalidate abbreviated npm metadata through the route table, bypassing
     /// local cache freshness while retaining conditional validators.
-    pub async fn revalidate_npm_metadata_routed(
-        &self,
-        name: &str,
+    pub fn revalidate_npm_metadata_routed<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-    ) -> Result<PackageMetadata, LpmError> {
-        match route {
-            crate::UpstreamRoute::LpmWorker => self.revalidate_npm_package_metadata(name).await,
-            crate::UpstreamRoute::NpmDirect => self
-                .revalidate_npm_metadata_direct_with_timings(name)
-                .await
-                .map(|result| result.metadata),
-            crate::UpstreamRoute::Custom { target, auth } => self
-                .revalidate_npm_metadata_from_with_timings(&target.base_url, name, auth.as_deref())
-                .await
-                .map(|result| result.metadata),
-        }
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::LpmWorker => self.revalidate_npm_package_metadata(name).await,
+                crate::UpstreamRoute::NpmDirect => self
+                    .revalidate_npm_metadata_direct_with_timings(name)
+                    .await
+                    .map(|result| result.metadata),
+                crate::UpstreamRoute::Custom { target, auth } => self
+                    .revalidate_npm_metadata_from_with_timings(
+                        &target.base_url,
+                        name,
+                        auth.as_deref(),
+                    )
+                    .await
+                    .map(|result| result.metadata),
+            }
+        })
     }
 
     /// Fetch full npm metadata for resolver policy evaluation, skipping bulk
     /// non-resolver fields (`devDependencies`, `readme`, `description`,
     /// `scripts`) and writing the resolver cache asynchronously off the Tokio
     /// worker thread.
-    pub async fn get_npm_metadata_routed_full_for_resolver(
-        &self,
-        name: &str,
+    pub fn get_npm_metadata_routed_full_for_resolver<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-    ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
-        match route {
-            crate::UpstreamRoute::LpmWorker => self
-                .get_npm_package_metadata_full(name)
-                .await
-                .map(std::sync::Arc::new),
-            crate::UpstreamRoute::NpmDirect => {
-                self.get_npm_metadata_direct_full_for_resolver_inner(name, true, true)
+    ) -> lpm_common::BoxFuture<'fut, Result<std::sync::Arc<PackageMetadata>, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::LpmWorker => self
+                    .get_npm_package_metadata_full(name)
                     .await
+                    .map(std::sync::Arc::new),
+                crate::UpstreamRoute::NpmDirect => {
+                    self.get_npm_metadata_direct_full_for_resolver_inner(name, true, true)
+                        .await
+                }
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    self.get_npm_metadata_from_full_for_resolver_inner(
+                        &target.base_url,
+                        name,
+                        auth.as_deref(),
+                        true,
+                    )
+                    .await
+                }
             }
-            crate::UpstreamRoute::Custom { target, auth } => {
-                self.get_npm_metadata_from_full_for_resolver_inner(
-                    &target.base_url,
-                    name,
-                    auth.as_deref(),
-                    true,
-                )
-                .await
-            }
-        }
+        })
     }
 
     /// Revalidate full npm metadata for resolver policy evaluation.
-    pub async fn revalidate_npm_metadata_routed_full_for_resolver(
-        &self,
-        name: &str,
+    pub fn revalidate_npm_metadata_routed_full_for_resolver<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-    ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
-        match route {
-            crate::UpstreamRoute::LpmWorker => self
-                .revalidate_npm_package_metadata_full(name)
-                .await
-                .map(std::sync::Arc::new),
-            crate::UpstreamRoute::NpmDirect => {
-                self.get_npm_metadata_direct_full_for_resolver_inner(name, false, true)
+    ) -> lpm_common::BoxFuture<'fut, Result<std::sync::Arc<PackageMetadata>, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::LpmWorker => self
+                    .revalidate_npm_package_metadata_full(name)
                     .await
+                    .map(std::sync::Arc::new),
+                crate::UpstreamRoute::NpmDirect => {
+                    self.get_npm_metadata_direct_full_for_resolver_inner(name, false, true)
+                        .await
+                }
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    self.get_npm_metadata_from_full_for_resolver_inner(
+                        &target.base_url,
+                        name,
+                        auth.as_deref(),
+                        false,
+                    )
+                    .await
+                }
             }
-            crate::UpstreamRoute::Custom { target, auth } => {
-                self.get_npm_metadata_from_full_for_resolver_inner(
-                    &target.base_url,
-                    name,
-                    auth.as_deref(),
-                    false,
-                )
-                .await
-            }
-        }
+        })
     }
 
     /// Fetch full npm metadata honoring the same routing policy as
     /// [`Self::get_npm_metadata_routed`].
-    pub async fn get_npm_metadata_routed_full(
-        &self,
-        name: &str,
+    pub fn get_npm_metadata_routed_full<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-    ) -> Result<PackageMetadata, LpmError> {
-        match route {
-            crate::UpstreamRoute::LpmWorker => self.get_npm_package_metadata_full(name).await,
-            crate::UpstreamRoute::NpmDirect => self.get_npm_metadata_direct_full(name).await,
-            crate::UpstreamRoute::Custom { target, auth } => {
-                self.get_npm_metadata_from_full(&target.base_url, name, auth.as_deref())
-                    .await
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::LpmWorker => self.get_npm_package_metadata_full(name).await,
+                crate::UpstreamRoute::NpmDirect => self.get_npm_metadata_direct_full(name).await,
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    self.get_npm_metadata_from_full(&target.base_url, name, auth.as_deref())
+                        .await
+                }
             }
-        }
+        })
     }
 
     /// Revalidate a full npm packument through the route table, bypassing
     /// local cache freshness while preserving conditional validators.
-    pub async fn revalidate_npm_metadata_routed_full(
-        &self,
-        name: &str,
+    pub fn revalidate_npm_metadata_routed_full<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-    ) -> Result<PackageMetadata, LpmError> {
-        match route {
-            crate::UpstreamRoute::LpmWorker => {
-                self.revalidate_npm_package_metadata_full(name).await
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::LpmWorker => {
+                    self.revalidate_npm_package_metadata_full(name).await
+                }
+                crate::UpstreamRoute::NpmDirect => {
+                    self.revalidate_npm_metadata_direct_full(name).await
+                }
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    self.revalidate_npm_metadata_from_full(&target.base_url, name, auth.as_deref())
+                        .await
+                }
             }
-            crate::UpstreamRoute::NpmDirect => self.revalidate_npm_metadata_direct_full(name).await,
-            crate::UpstreamRoute::Custom { target, auth } => {
-                self.revalidate_npm_metadata_from_full(&target.base_url, name, auth.as_deref())
-                    .await
-            }
-        }
+        })
     }
 
-    pub async fn get_npm_release_times_routed_full(
-        &self,
-        name: &str,
+    pub fn get_npm_release_times_routed_full<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-    ) -> Result<ReleaseTimeMetadata, LpmError> {
-        self.get_npm_release_times_routed_full_for_modified(name, route, None)
-            .await
-            .map(Arc::unwrap_or_clone)
+    ) -> lpm_common::BoxFuture<'fut, Result<ReleaseTimeMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_release_times_routed_full_for_modified(name, route, None)
+                .await
+                .map(Arc::unwrap_or_clone)
+        })
     }
 
-    pub async fn get_npm_release_times_routed_full_for_modified(
-        &self,
-        name: &str,
+    pub fn get_npm_release_times_routed_full_for_modified<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-        expected_modified: Option<&str>,
-    ) -> Result<Arc<ReleaseTimeMetadata>, LpmError> {
+        expected_modified: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<Arc<ReleaseTimeMetadata>, LpmError>> {
         self.get_npm_release_times_routed_full_with_hint(name, route, expected_modified, None)
-            .await
     }
 
-    pub async fn get_npm_release_times_routed_full_with_hint(
-        &self,
-        name: &str,
+    pub fn get_npm_release_times_routed_full_with_hint<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-        expected_modified: Option<&str>,
-        suffix_hint: Option<ReleaseTimeSuffixHint<'_>>,
-    ) -> Result<Arc<ReleaseTimeMetadata>, LpmError> {
-        match route {
-            crate::UpstreamRoute::LpmWorker => self
-                .get_npm_package_release_times_full(name)
-                .await
-                .map(Arc::new),
-            crate::UpstreamRoute::NpmDirect => self
-                .get_npm_release_times_direct_full_inner_with_timings(
-                    name,
-                    true,
-                    expected_modified,
-                    suffix_hint,
-                )
-                .await
-                .map(|timed| timed.metadata),
-            crate::UpstreamRoute::Custom { target, auth } => self
-                .get_npm_release_times_from_full_for_modified(
-                    &target.base_url,
-                    name,
-                    auth.as_deref(),
-                    expected_modified,
-                )
-                .await
-                .map(Arc::new),
-        }
+        expected_modified: Option<&'fut str>,
+        suffix_hint: Option<ReleaseTimeSuffixHint<'fut>>,
+    ) -> lpm_common::BoxFuture<'fut, Result<Arc<ReleaseTimeMetadata>, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::LpmWorker => self
+                    .get_npm_package_release_times_full(name)
+                    .await
+                    .map(Arc::new),
+                crate::UpstreamRoute::NpmDirect => self
+                    .get_npm_release_times_direct_full_inner_with_timings(
+                        name,
+                        true,
+                        expected_modified,
+                        suffix_hint,
+                    )
+                    .await
+                    .map(|timed| timed.metadata),
+                crate::UpstreamRoute::Custom { target, auth } => self
+                    .get_npm_release_times_from_full_for_modified(
+                        &target.base_url,
+                        name,
+                        auth.as_deref(),
+                        expected_modified,
+                    )
+                    .await
+                    .map(Arc::new),
+            }
+        })
     }
 
     /// Fetch release-time metadata from the configured Worker without public fallback.
-    pub async fn get_npm_release_times_proxy_only(
-        &self,
-        name: &str,
-    ) -> Result<ReleaseTimeMetadata, LpmError> {
-        self.get_npm_package_release_times_full_inner(name, false)
-            .await
+    pub fn get_npm_release_times_proxy_only<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<ReleaseTimeMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_package_release_times_full_inner(name, false)
+                .await
+        })
     }
 
-    pub async fn get_npm_release_times_routed_full_with_timings(
-        &self,
-        name: &str,
+    pub fn get_npm_release_times_routed_full_with_timings<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-    ) -> Result<TimedReleaseTimeMetadata, LpmError> {
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedReleaseTimeMetadata, LpmError>> {
         self.get_npm_release_times_routed_full_with_timings_for_modified(name, route, None)
-            .await
     }
 
-    pub async fn get_npm_release_times_routed_full_with_timings_for_modified(
-        &self,
-        name: &str,
+    pub fn get_npm_release_times_routed_full_with_timings_for_modified<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-        expected_modified: Option<&str>,
-    ) -> Result<TimedReleaseTimeMetadata, LpmError> {
+        expected_modified: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedReleaseTimeMetadata, LpmError>> {
         self.get_npm_release_times_routed_full_with_timings_and_hint(
             name,
             route,
             expected_modified,
             None,
         )
-        .await
     }
 
-    pub async fn get_npm_release_times_routed_full_with_timings_and_hint(
-        &self,
-        name: &str,
+    pub fn get_npm_release_times_routed_full_with_timings_and_hint<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-        expected_modified: Option<&str>,
-        suffix_hint: Option<ReleaseTimeSuffixHint<'_>>,
-    ) -> Result<TimedReleaseTimeMetadata, LpmError> {
-        match route {
-            crate::UpstreamRoute::NpmDirect => {
-                self.get_npm_release_times_direct_full_inner_with_timings(
-                    name,
-                    true,
-                    expected_modified,
-                    suffix_hint,
-                )
-                .await
-            }
-            route => {
-                let metadata = self
-                    .get_npm_release_times_routed_full_with_hint(
+        expected_modified: Option<&'fut str>,
+        suffix_hint: Option<ReleaseTimeSuffixHint<'fut>>,
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedReleaseTimeMetadata, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::NpmDirect => {
+                    self.get_npm_release_times_direct_full_inner_with_timings(
                         name,
-                        route,
+                        true,
                         expected_modified,
                         suffix_hint,
                     )
-                    .await?;
-                Ok(TimedReleaseTimeMetadata {
-                    metadata,
-                    timings: PackageMetadataFetchTimings::default(),
-                })
+                    .await
+                }
+                route => {
+                    let metadata = self
+                        .get_npm_release_times_routed_full_with_hint(
+                            name,
+                            route,
+                            expected_modified,
+                            suffix_hint,
+                        )
+                        .await?;
+                    Ok(TimedReleaseTimeMetadata {
+                        metadata,
+                        timings: PackageMetadataFetchTimings::default(),
+                    })
+                }
             }
-        }
+        })
     }
 
-    pub async fn get_npm_platform_metadata_routed_full(
-        &self,
-        name: &str,
+    pub fn get_npm_platform_metadata_routed_full<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-        expected_modified: Option<&str>,
-    ) -> Result<ReleaseTimeMetadata, LpmError> {
-        match route {
-            crate::UpstreamRoute::NpmDirect => Ok(Arc::unwrap_or_clone(
-                self.get_npm_platform_metadata_direct_full_with_timings(name, expected_modified)
+        expected_modified: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<ReleaseTimeMetadata, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::NpmDirect => Ok(Arc::unwrap_or_clone(
+                    self.get_npm_platform_metadata_direct_full_with_timings(
+                        name,
+                        expected_modified,
+                    )
                     .await?
                     .metadata,
-            )),
-            crate::UpstreamRoute::LpmWorker => self.get_npm_package_release_times_full(name).await,
-            crate::UpstreamRoute::Custom { target, auth } => {
-                let compact = self
-                    .get_npm_release_times_from_full(&target.base_url, name, auth.as_deref())
-                    .await?;
-                if compact.versions.is_some() {
-                    return Ok(compact);
+                )),
+                crate::UpstreamRoute::LpmWorker => {
+                    self.get_npm_package_release_times_full(name).await
                 }
-                self.get_npm_metadata_from_full(&target.base_url, name, auth.as_deref())
-                    .await
-                    .map(ReleaseTimeMetadata::from_full_package_metadata)
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    let compact = self
+                        .get_npm_release_times_from_full(&target.base_url, name, auth.as_deref())
+                        .await?;
+                    if compact.versions.is_some() {
+                        return Ok(compact);
+                    }
+                    self.get_npm_metadata_from_full(&target.base_url, name, auth.as_deref())
+                        .await
+                        .map(ReleaseTimeMetadata::from_full_package_metadata)
+                }
             }
-        }
+        })
     }
 
-    pub async fn get_npm_platform_metadata_routed_full_with_timings(
-        &self,
-        name: &str,
+    pub fn get_npm_platform_metadata_routed_full_with_timings<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-        expected_modified: Option<&str>,
-    ) -> Result<TimedReleaseTimeMetadata, LpmError> {
-        match route {
-            crate::UpstreamRoute::NpmDirect => {
-                self.get_npm_platform_metadata_direct_full_with_timings(name, expected_modified)
-                    .await
+        expected_modified: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedReleaseTimeMetadata, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::NpmDirect => {
+                    self.get_npm_platform_metadata_direct_full_with_timings(name, expected_modified)
+                        .await
+                }
+                route => {
+                    let metadata = self
+                        .get_npm_platform_metadata_routed_full(name, route, expected_modified)
+                        .await?;
+                    Ok(TimedReleaseTimeMetadata {
+                        metadata: Arc::new(metadata),
+                        timings: PackageMetadataFetchTimings::default(),
+                    })
+                }
             }
-            route => {
-                let metadata = self
-                    .get_npm_platform_metadata_routed_full(name, route, expected_modified)
-                    .await?;
-                Ok(TimedReleaseTimeMetadata {
-                    metadata: Arc::new(metadata),
-                    timings: PackageMetadataFetchTimings::default(),
-                })
-            }
-        }
+        })
     }
 
     async fn get_npm_platform_metadata_direct_full_with_timings(
@@ -4968,46 +5080,65 @@ impl RegistryClient {
         finish!(Ok(TimedReleaseTimeMetadata { metadata, timings }))
     }
 
-    pub async fn get_npm_release_times_from_full(
-        &self,
-        base_url: &str,
-        name: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<ReleaseTimeMetadata, LpmError> {
+    pub fn get_npm_release_times_from_full<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        name: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<ReleaseTimeMetadata, LpmError>> {
         self.get_npm_release_times_from_full_for_modified(base_url, name, auth, None)
-            .await
     }
 
-    pub async fn get_npm_release_times_from_full_for_modified(
-        &self,
-        base_url: &str,
-        name: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-        expected_modified: Option<&str>,
-    ) -> Result<ReleaseTimeMetadata, LpmError> {
-        crate::timing::record_metadata_request(name);
-        let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
-        let url = destination.as_str();
-        let principal =
-            principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination));
-        let cache_key = format!("npm-release-times:{principal}:{url}");
-        let memory_cache_key = format!("custom:{cache_key}");
-        let mut modified_skew_detected = false;
+    pub fn get_npm_release_times_from_full_for_modified<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        name: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+        expected_modified: Option<&'fut str>,
+    ) -> lpm_common::BoxFuture<'fut, Result<ReleaseTimeMetadata, LpmError>> {
+        Box::pin(async move {
+            crate::timing::record_metadata_request(name);
+            let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
+            let url = destination.as_str();
+            let principal =
+                principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination));
+            let cache_key = format!("npm-release-times:{principal}:{url}");
+            let memory_cache_key = format!("custom:{cache_key}");
+            let mut modified_skew_detected = false;
 
-        if let Some(cached) = self.read_release_time_memory_cache(&memory_cache_key) {
-            if Self::release_times_match_expected_modified(&cached, expected_modified) {
-                crate::timing::record_metadata_cache_hit();
-                return Ok(Arc::unwrap_or_clone(cached));
+            if let Some(cached) = self.read_release_time_memory_cache(&memory_cache_key) {
+                if Self::release_times_match_expected_modified(&cached, expected_modified) {
+                    crate::timing::record_metadata_cache_hit();
+                    return Ok(Arc::unwrap_or_clone(cached));
+                }
+                modified_skew_detected = true;
             }
-            modified_skew_detected = true;
-        }
 
-        if let Some(cached) = self
-            .read_metadata_cache_entry_as_async::<ReleaseTimeMetadata>(&cache_key)
-            .await
-            && cached.value.matches_package(name)
-        {
-            if Self::release_times_match_expected_modified(&cached.value, expected_modified) {
+            if let Some(cached) = self
+                .read_metadata_cache_entry_as_async::<ReleaseTimeMetadata>(&cache_key)
+                .await
+                && cached.value.matches_package(name)
+            {
+                if Self::release_times_match_expected_modified(&cached.value, expected_modified) {
+                    crate::timing::record_metadata_cache_hit();
+                    let metadata = Arc::new(cached.value);
+                    self.remember_release_times_for_command(
+                        &memory_cache_key,
+                        Arc::clone(&metadata),
+                        cached.remaining_freshness,
+                    );
+                    return Ok(Arc::unwrap_or_clone(metadata));
+                }
+                modified_skew_detected = true;
+            }
+            let full_cache_key = format!("npm-full:{principal}:{url}");
+            if let Some(cached) = self
+                .read_metadata_cache_entry_as_async::<ReleaseTimeMetadata>(&full_cache_key)
+                .await
+                && cached.value.matches_package(name)
+                && !cached.value.time.is_empty()
+                && Self::release_times_match_expected_modified(&cached.value, expected_modified)
+            {
                 crate::timing::record_metadata_cache_hit();
                 let metadata = Arc::new(cached.value);
                 self.remember_release_times_for_command(
@@ -5017,90 +5148,19 @@ impl RegistryClient {
                 );
                 return Ok(Arc::unwrap_or_clone(metadata));
             }
-            modified_skew_detected = true;
-        }
-        let full_cache_key = format!("npm-full:{principal}:{url}");
-        if let Some(cached) = self
-            .read_metadata_cache_entry_as_async::<ReleaseTimeMetadata>(&full_cache_key)
-            .await
-            && cached.value.matches_package(name)
-            && !cached.value.time.is_empty()
-            && Self::release_times_match_expected_modified(&cached.value, expected_modified)
-        {
-            crate::timing::record_metadata_cache_hit();
-            let metadata = Arc::new(cached.value);
-            self.remember_release_times_for_command(
-                &memory_cache_key,
-                Arc::clone(&metadata),
-                cached.remaining_freshness,
-            );
-            return Ok(Arc::unwrap_or_clone(metadata));
-        }
-        crate::timing::record_metadata_cache_miss();
+            crate::timing::record_metadata_cache_miss();
 
-        let _flight = metadata_fetch_flight_guard(&memory_cache_key).await;
-        if let Some(cached) = self.read_release_time_memory_cache(&memory_cache_key)
-            && Self::release_times_match_expected_modified(&cached, expected_modified)
-        {
-            return Ok(Arc::unwrap_or_clone(cached));
-        }
-        if let Some(cached) = self
-            .read_metadata_cache_entry_as_async::<ReleaseTimeMetadata>(&cache_key)
-            .await
-            && cached.value.matches_package(name)
-            && Self::release_times_match_expected_modified(&cached.value, expected_modified)
-        {
-            let metadata = Arc::new(cached.value);
-            self.remember_release_times_for_command(
-                &memory_cache_key,
-                Arc::clone(&metadata),
-                cached.remaining_freshness,
-            );
-            return Ok(Arc::unwrap_or_clone(metadata));
-        }
-
-        let cache_validator = if !modified_skew_detected {
-            self.read_cache_validator_async(&cache_key).await
-        } else {
-            None
-        };
-        let rpc_start = std::time::Instant::now();
-        macro_rules! finish {
-            ($expr:expr) => {{
-                let r = $expr;
-                crate::timing::record_rpc(rpc_start.elapsed());
-                r
-            }};
-        }
-
-        let request = Self::build_direct_get_request(
-            &destination,
-            "application/json",
-            auth,
-            cache_validator.as_ref(),
-        )?;
-        let mut response = match self
-            .send_metadata_request_with_npmrc_auth(request, auth)
-            .await
-        {
-            Ok(response) => response,
-            Err(err) => return finish!(Err(err)),
-        };
-        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            let _flight = metadata_fetch_flight_guard(&memory_cache_key).await;
+            if let Some(cached) = self.read_release_time_memory_cache(&memory_cache_key)
+                && Self::release_times_match_expected_modified(&cached, expected_modified)
+            {
+                return Ok(Arc::unwrap_or_clone(cached));
+            }
             if let Some(cached) = self
-                .cached_metadata_after_304_as::<ReleaseTimeMetadata, _>(
-                    &cache_key,
-                    &response,
-                    cache_validator.as_ref(),
-                    |metadata| {
-                        metadata.matches_package(name)
-                            && Self::release_times_match_expected_modified(
-                                metadata,
-                                expected_modified,
-                            )
-                    },
-                )
+                .read_metadata_cache_entry_as_async::<ReleaseTimeMetadata>(&cache_key)
                 .await
+                && cached.value.matches_package(name)
+                && Self::release_times_match_expected_modified(&cached.value, expected_modified)
             {
                 let metadata = Arc::new(cached.value);
                 self.remember_release_times_for_command(
@@ -5108,280 +5168,345 @@ impl RegistryClient {
                     Arc::clone(&metadata),
                     cached.remaining_freshness,
                 );
-                return finish!(Ok(Arc::unwrap_or_clone(metadata)));
+                return Ok(Arc::unwrap_or_clone(metadata));
             }
-            let request =
-                Self::build_direct_get_request(&destination, "application/json", auth, None)?;
-            response = match self
+
+            let cache_validator = if !modified_skew_detected {
+                self.read_cache_validator_async(&cache_key).await
+            } else {
+                None
+            };
+            let rpc_start = std::time::Instant::now();
+            macro_rules! finish {
+                ($expr:expr) => {{
+                    let r = $expr;
+                    crate::timing::record_rpc(rpc_start.elapsed());
+                    r
+                }};
+            }
+
+            let request = Self::build_direct_get_request(
+                &destination,
+                "application/json",
+                auth,
+                cache_validator.as_ref(),
+            )?;
+            let mut response = match self
                 .send_metadata_request_with_npmrc_auth(request, auth)
                 .await
             {
                 Ok(response) => response,
                 Err(err) => return finish!(Err(err)),
             };
-        }
-        let etag = Self::response_etag(&response);
-        let cache_directive = Self::metadata_cache_directive(response.headers());
-        let (metadata, _) =
-            match super::release_time_stream::parse_streaming_release_time_metadata_with_timing(
-                response,
-                MAX_METADATA_BYTES,
-                &format!(
-                    "get_npm_release_times_from_full {name} @ {}",
-                    super::config::safe_url_for_diagnostic(base_url)
-                ),
-            )
-            .await
+            if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+                if let Some(cached) = self
+                    .cached_metadata_after_304_as::<ReleaseTimeMetadata, _>(
+                        &cache_key,
+                        &response,
+                        cache_validator.as_ref(),
+                        |metadata| {
+                            metadata.matches_package(name)
+                                && Self::release_times_match_expected_modified(
+                                    metadata,
+                                    expected_modified,
+                                )
+                        },
+                    )
+                    .await
+                {
+                    let metadata = Arc::new(cached.value);
+                    self.remember_release_times_for_command(
+                        &memory_cache_key,
+                        Arc::clone(&metadata),
+                        cached.remaining_freshness,
+                    );
+                    return finish!(Ok(Arc::unwrap_or_clone(metadata)));
+                }
+                let request =
+                    Self::build_direct_get_request(&destination, "application/json", auth, None)?;
+                response = match self
+                    .send_metadata_request_with_npmrc_auth(request, auth)
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(err) => return finish!(Err(err)),
+                };
+            }
+            let etag = Self::response_etag(&response);
+            let cache_directive = Self::metadata_cache_directive(response.headers());
+            let (metadata, _) =
+                match super::release_time_stream::parse_streaming_release_time_metadata_with_timing(
+                    response,
+                    MAX_METADATA_BYTES,
+                    &format!(
+                        "get_npm_release_times_from_full {name} @ {}",
+                        super::config::safe_url_for_diagnostic(base_url)
+                    ),
+                )
+                .await
+                {
+                    Ok(parsed) => parsed,
+                    Err(err) => return finish!(Err(err)),
+                };
+            let metadata = match Self::validate_full_packument_release_time_metadata(name, metadata)
             {
-                Ok(parsed) => parsed,
+                Ok(metadata) => metadata,
                 Err(err) => return finish!(Err(err)),
             };
-        let metadata = match Self::validate_full_packument_release_time_metadata(name, metadata) {
-            Ok(metadata) => metadata,
-            Err(err) => return finish!(Err(err)),
-        };
-        self.write_metadata_cache_with_directive(
-            &cache_key,
-            &metadata,
-            etag.as_deref(),
-            cache_directive,
-        );
-        let metadata = Arc::new(metadata);
-        self.remember_release_times_for_command(
-            &memory_cache_key,
-            Arc::clone(&metadata),
-            cache_directive.local_freshness().unwrap_or_default(),
-        );
-        finish!(Ok(Arc::unwrap_or_clone(metadata)))
+            self.write_metadata_cache_with_directive(
+                &cache_key,
+                &metadata,
+                etag.as_deref(),
+                cache_directive,
+            );
+            let metadata = Arc::new(metadata);
+            self.remember_release_times_for_command(
+                &memory_cache_key,
+                Arc::clone(&metadata),
+                cache_directive.local_freshness().unwrap_or_default(),
+            );
+            finish!(Ok(Arc::unwrap_or_clone(metadata)))
+        })
     }
 
     /// Reuse validated exact-version history for blocked-script enrichment,
     /// falling back to routed metadata when its publication time is unavailable.
-    pub async fn get_npm_blocked_set_meta_for_version(
-        &self,
-        name: &str,
-        version: &str,
+    pub fn get_npm_blocked_set_meta_for_version<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
         route: crate::UpstreamRoute,
-    ) -> Option<crate::types::BlockedSetPackageMeta> {
-        self.get_npm_blocked_set_meta_for_versions(name, &[version], route)
-            .await
+    ) -> lpm_common::BoxFuture<'fut, Option<crate::types::BlockedSetPackageMeta>> {
+        Box::pin(async move {
+            self.get_npm_blocked_set_meta_for_versions(name, &[version], route)
+                .await
+        })
     }
 
     /// Enrich requested versions with one shared fallback, preserving validated
     /// selected-cache bindings when other versions require complete metadata.
-    pub async fn get_npm_blocked_set_meta_for_versions(
-        &self,
-        name: &str,
-        versions: &[&str],
+    pub fn get_npm_blocked_set_meta_for_versions<'fut>(
+        &'fut self,
+        name: &'fut str,
+        versions: &'fut [&'fut str],
         route: crate::UpstreamRoute,
-    ) -> Option<crate::types::BlockedSetPackageMeta> {
-        #[derive(serde::Serialize, serde::Deserialize)]
-        struct CachedBlockedSetVersionEntry {
-            source_content_id: u128,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            time: Option<String>,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            version_meta: Option<crate::types::BlockedSetVersionMeta>,
-        }
-
-        struct VersionLookupPaths {
-            version: String,
-            selected_history: Option<std::path::PathBuf>,
-            blocked_sidecar: Option<std::path::PathBuf>,
-            direct_version: Option<std::path::PathBuf>,
-        }
-
-        struct LocalLookupOutcome {
-            source_content_id: Option<u128>,
-            result: crate::types::BlockedSetPackageMeta,
-            missing: Vec<String>,
-            missing_times: Vec<String>,
-            cache_hit_count: usize,
-            release_times_cache_hit: Option<(ReleaseTimeMetadata, std::time::Duration)>,
-            /// Cached publish times of the versions the registry must answer.
-            missing_version_times: HashMap<String, String>,
-            sidecars_to_backfill: Vec<String>,
-        }
-
-        let mut unique_versions: Vec<&str> = Vec::with_capacity(versions.len());
-        for &version in versions {
-            if !unique_versions.contains(&version) {
-                unique_versions.push(version);
+    ) -> lpm_common::BoxFuture<'fut, Option<crate::types::BlockedSetPackageMeta>> {
+        Box::pin(async move {
+            #[derive(serde::Serialize, serde::Deserialize)]
+            struct CachedBlockedSetVersionEntry {
+                source_content_id: u128,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                time: Option<String>,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                version_meta: Option<crate::types::BlockedSetVersionMeta>,
             }
-        }
-        if unique_versions.is_empty() {
-            return None;
-        }
 
-        let access = self.public_npm_access(&route);
-        let source_cache_key = match (&route, access) {
-            (_, Some(access)) => Some(self.npm_direct_metadata_cache_key(name, access)),
-            (crate::UpstreamRoute::LpmWorker, None) => {
-                self.npm_worker_metadata_cache_key(name).ok()
+            struct VersionLookupPaths {
+                version: String,
+                selected_history: Option<std::path::PathBuf>,
+                blocked_sidecar: Option<std::path::PathBuf>,
+                direct_version: Option<std::path::PathBuf>,
             }
-            (_, None) => None,
-        };
-        let release_times_cache_key = (route == crate::UpstreamRoute::NpmDirect)
-            .then(|| self.npm_direct_release_times_cache_key(name));
-        let release_times_memory_key = release_times_cache_key
-            .as_deref()
-            .map(|key| self.direct_metadata_memory_cache_key(key));
-        let memory_release_times = release_times_memory_key
-            .as_deref()
-            .and_then(|key| self.read_release_time_memory_cache(key));
 
-        let source_cache_path = source_cache_key
-            .as_deref()
-            .and_then(|key| self.cache_path(key));
-        let release_times_cache_path = if memory_release_times.is_none() {
-            release_times_cache_key
+            struct LocalLookupOutcome {
+                source_content_id: Option<u128>,
+                result: crate::types::BlockedSetPackageMeta,
+                missing: Vec<String>,
+                missing_times: Vec<String>,
+                cache_hit_count: usize,
+                release_times_cache_hit: Option<(ReleaseTimeMetadata, std::time::Duration)>,
+                /// Cached publish times of the versions the registry must answer.
+                missing_version_times: HashMap<String, String>,
+                sidecars_to_backfill: Vec<String>,
+            }
+
+            let mut unique_versions: Vec<&str> = Vec::with_capacity(versions.len());
+            for &version in versions {
+                if !unique_versions.contains(&version) {
+                    unique_versions.push(version);
+                }
+            }
+            if unique_versions.is_empty() {
+                return None;
+            }
+
+            let access = self.public_npm_access(&route);
+            let source_cache_key = match (&route, access) {
+                (_, Some(access)) => Some(self.npm_direct_metadata_cache_key(name, access)),
+                (crate::UpstreamRoute::LpmWorker, None) => {
+                    self.npm_worker_metadata_cache_key(name).ok()
+                }
+                (_, None) => None,
+            };
+            let release_times_cache_key = (route == crate::UpstreamRoute::NpmDirect)
+                .then(|| self.npm_direct_release_times_cache_key(name));
+            let release_times_memory_key = release_times_cache_key
                 .as_deref()
-                .and_then(|key| self.cache_path(key))
-        } else {
-            None
-        };
-        let full_cache_path =
-            if memory_release_times.is_none() && route == crate::UpstreamRoute::NpmDirect {
-                self.cache_path(&self.npm_direct_full_metadata_cache_key(name))
+                .map(|key| self.direct_metadata_memory_cache_key(key));
+            let memory_release_times = release_times_memory_key
+                .as_deref()
+                .and_then(|key| self.read_release_time_memory_cache(key));
+
+            let source_cache_path = source_cache_key
+                .as_deref()
+                .and_then(|key| self.cache_path(key));
+            let release_times_cache_path = if memory_release_times.is_none() {
+                release_times_cache_key
+                    .as_deref()
+                    .and_then(|key| self.cache_path(key))
             } else {
                 None
             };
-        let version_paths: Vec<VersionLookupPaths> = unique_versions
-            .iter()
-            .map(|&version| VersionLookupPaths {
-                version: version.to_owned(),
-                selected_history: access.and_then(|access| {
-                    self.cache_path(&self.npm_selected_history_cache_key(name, version, access))
-                }),
-                blocked_sidecar: source_cache_key.as_deref().and_then(|source_key| {
-                    self.cache_path(&format!("npm-blocked-v1:{source_key}:{version}"))
-                }),
-                direct_version: access.and_then(|access| {
-                    self.cache_path(
-                        &self.npm_direct_version_metadata_cache_key(name, version, access),
-                    )
-                }),
-            })
-            .collect();
+            let full_cache_path =
+                if memory_release_times.is_none() && route == crate::UpstreamRoute::NpmDirect {
+                    self.cache_path(&self.npm_direct_full_metadata_cache_key(name))
+                } else {
+                    None
+                };
+            let version_paths: Vec<VersionLookupPaths> = unique_versions
+                .iter()
+                .map(|&version| VersionLookupPaths {
+                    version: version.to_owned(),
+                    selected_history: access.and_then(|access| {
+                        self.cache_path(&self.npm_selected_history_cache_key(name, version, access))
+                    }),
+                    blocked_sidecar: source_cache_key.as_deref().and_then(|source_key| {
+                        self.cache_path(&format!("npm-blocked-v1:{source_key}:{version}"))
+                    }),
+                    direct_version: access.and_then(|access| {
+                        self.cache_path(
+                            &self.npm_direct_version_metadata_cache_key(name, version, access),
+                        )
+                    }),
+                })
+                .collect();
 
-        let pkg_name_owned = name.to_owned();
-        let outcome = tokio::task::spawn_blocking(move || {
-            let mut result = crate::types::BlockedSetPackageMeta {
-                time: HashMap::with_capacity(version_paths.len()),
-                versions: HashMap::with_capacity(version_paths.len()),
-            };
-            let mut missing = Vec::new();
-            let mut missing_times = Vec::new();
-            let mut cache_hit_count = 0usize;
-            let mut sidecars_to_backfill = Vec::new();
+            let pkg_name_owned = name.to_owned();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let mut result = crate::types::BlockedSetPackageMeta {
+                    time: HashMap::with_capacity(version_paths.len()),
+                    versions: HashMap::with_capacity(version_paths.len()),
+                };
+                let mut missing = Vec::new();
+                let mut missing_times = Vec::new();
+                let mut cache_hit_count = 0usize;
+                let mut sidecars_to_backfill = Vec::new();
 
-            let source_content_id = source_cache_path.as_deref().and_then(|path| {
-                let opened = super::cache::open_metadata_cache_entry(path)?;
-                super::cache::remaining_cache_freshness(opened.modified)?;
-                Some(opened.header.content_id)
-            });
+                let source_content_id = source_cache_path.as_deref().and_then(|path| {
+                    let opened = super::cache::open_metadata_cache_entry(path)?;
+                    super::cache::remaining_cache_freshness(opened.modified)?;
+                    Some(opened.header.content_id)
+                });
 
-            for vp in version_paths {
-                let version = vp.version;
-                if let Some(path) = vp.selected_history.as_deref()
-                    && let Some(entry) =
-                        Self::read_metadata_cache_path_entry_as::<PackageMetadata>(path)
-                    && package_metadata_matches_version_doc(&pkg_name_owned, &version, &entry.value)
-                    && entry.value.time.contains_key(&version)
-                {
-                    let mut metadata = entry.value;
-                    if let Some(manifest) = metadata.versions.remove(&version) {
-                        cache_hit_count += 1;
-                        if let Some(time) = metadata.time.remove(&version) {
-                            result.time.insert(version.clone(), time);
+                for vp in version_paths {
+                    let version = vp.version;
+                    if let Some(path) = vp.selected_history.as_deref()
+                        && let Some(entry) =
+                            Self::read_metadata_cache_path_entry_as::<PackageMetadata>(path)
+                        && package_metadata_matches_version_doc(
+                            &pkg_name_owned,
+                            &version,
+                            &entry.value,
+                        )
+                        && entry.value.time.contains_key(&version)
+                    {
+                        let mut metadata = entry.value;
+                        if let Some(manifest) = metadata.versions.remove(&version) {
+                            cache_hit_count += 1;
+                            if let Some(time) = metadata.time.remove(&version) {
+                                result.time.insert(version.clone(), time);
+                            }
+                            result.versions.insert(
+                                version,
+                                crate::types::BlockedSetVersionMeta {
+                                    behavioral_tags: manifest.behavioral_tags,
+                                    dist: manifest.dist.map(Into::into),
+                                },
+                            );
+                            continue;
                         }
-                        result.versions.insert(
-                            version,
-                            crate::types::BlockedSetVersionMeta {
-                                behavioral_tags: manifest.behavioral_tags,
-                                dist: manifest.dist.map(Into::into),
-                            },
-                        );
-                        continue;
                     }
-                }
-                // A sidecar is derived from the source packument it names, so it
-                // stays current for as long as that fresh packument does, whatever
-                // its own expiry.
-                if let (Some(content_id), Some(path)) =
-                    (source_content_id, vp.blocked_sidecar.as_deref())
-                    && let Some((sidecar, _, _)) = Self::read_stale_metadata_cache_path_as::<
-                        CachedBlockedSetVersionEntry,
-                    >(path)
-                    && sidecar.source_content_id == content_id
-                {
-                    cache_hit_count += 1;
-                    if let Some(time) = sidecar.time {
-                        result.time.insert(version.clone(), time);
-                    } else if sidecar.version_meta.is_some() {
-                        missing_times.push(version.clone());
-                    }
-                    if let Some(version_meta) = sidecar.version_meta {
-                        result.versions.insert(version, version_meta);
-                    }
-                    continue;
-                }
-                if let Some(path) = vp.direct_version.as_deref()
-                    && let Some(entry) =
-                        Self::read_metadata_cache_path_entry_as::<PackageMetadata>(path)
-                    && package_metadata_matches_version_doc(&pkg_name_owned, &version, &entry.value)
-                {
-                    let mut metadata = entry.value;
-                    if let Some(manifest) = metadata.versions.remove(&version) {
+                    // A sidecar is derived from the source packument it names, so it
+                    // stays current for as long as that fresh packument does, whatever
+                    // its own expiry.
+                    if let (Some(content_id), Some(path)) =
+                        (source_content_id, vp.blocked_sidecar.as_deref())
+                        && let Some((sidecar, _, _)) = Self::read_stale_metadata_cache_path_as::<
+                            CachedBlockedSetVersionEntry,
+                        >(path)
+                        && sidecar.source_content_id == content_id
+                    {
                         cache_hit_count += 1;
-                        if let Some(time) = metadata.time.remove(&version) {
+                        if let Some(time) = sidecar.time {
                             result.time.insert(version.clone(), time);
-                        } else {
+                        } else if sidecar.version_meta.is_some() {
                             missing_times.push(version.clone());
                         }
-                        result.versions.insert(
-                            version,
-                            crate::types::BlockedSetVersionMeta {
-                                behavioral_tags: manifest.behavioral_tags,
-                                dist: manifest.dist.map(Into::into),
-                            },
-                        );
+                        if let Some(version_meta) = sidecar.version_meta {
+                            result.versions.insert(version, version_meta);
+                        }
                         continue;
                     }
-                }
-                missing.push(version);
-            }
-
-            let mut release_times_cache_hit = None;
-            let mut missing_version_times = HashMap::new();
-            let times_for_missing = |time: &HashMap<String, String>| -> HashMap<String, String> {
-                missing
-                    .iter()
-                    .filter_map(|version| {
-                        time.get(version)
-                            .map(|published| (version.clone(), published.clone()))
-                    })
-                    .collect()
-            };
-            if !missing_times.is_empty() || !missing.is_empty() {
-                if let Some(rt) = memory_release_times {
-                    missing_times.retain(|version| {
-                        if let Some(time) = rt.time.get(version) {
-                            result.time.insert(version.clone(), time.clone());
-                            sidecars_to_backfill.push(version.clone());
-                            false
-                        } else {
-                            true
+                    if let Some(path) = vp.direct_version.as_deref()
+                        && let Some(entry) =
+                            Self::read_metadata_cache_path_entry_as::<PackageMetadata>(path)
+                        && package_metadata_matches_version_doc(
+                            &pkg_name_owned,
+                            &version,
+                            &entry.value,
+                        )
+                    {
+                        let mut metadata = entry.value;
+                        if let Some(manifest) = metadata.versions.remove(&version) {
+                            cache_hit_count += 1;
+                            if let Some(time) = metadata.time.remove(&version) {
+                                result.time.insert(version.clone(), time);
+                            } else {
+                                missing_times.push(version.clone());
+                            }
+                            result.versions.insert(
+                                version,
+                                crate::types::BlockedSetVersionMeta {
+                                    behavioral_tags: manifest.behavioral_tags,
+                                    dist: manifest.dist.map(Into::into),
+                                },
+                            );
+                            continue;
                         }
-                    });
-                    missing_version_times = times_for_missing(&rt.time);
-                } else {
-                    // A version's publish time never changes, so an expired map
-                    // that lists it still gives it, and the report decides nothing
-                    // from it. Dist and behavioral tags can be reclassified, so the
-                    // records above stay fresh-only.
-                    let disk_rt =
-                        release_times_cache_path
+                    }
+                    missing.push(version);
+                }
+
+                let mut release_times_cache_hit = None;
+                let mut missing_version_times = HashMap::new();
+                let times_for_missing =
+                    |time: &HashMap<String, String>| -> HashMap<String, String> {
+                        missing
+                            .iter()
+                            .filter_map(|version| {
+                                time.get(version)
+                                    .map(|published| (version.clone(), published.clone()))
+                            })
+                            .collect()
+                    };
+                if !missing_times.is_empty() || !missing.is_empty() {
+                    if let Some(rt) = memory_release_times {
+                        missing_times.retain(|version| {
+                            if let Some(time) = rt.time.get(version) {
+                                result.time.insert(version.clone(), time.clone());
+                                sidecars_to_backfill.push(version.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        missing_version_times = times_for_missing(&rt.time);
+                    } else {
+                        // A version's publish time never changes, so an expired map
+                        // that lists it still gives it, and the report decides nothing
+                        // from it. Dist and behavioral tags can be reclassified, so the
+                        // records above stay fresh-only.
+                        let disk_rt = release_times_cache_path
                             .as_deref()
                             .and_then(|path| {
                                 Self::read_metadata_cache_path_entry_of_any_age_as::<
@@ -5402,157 +5527,159 @@ impl RegistryClient {
                                             && !entry.value.time.is_empty()
                                     })
                             });
-                    if let Some(entry) = disk_rt {
-                        missing_times.retain(|version| {
-                            if let Some(time) = entry.value.time.get(version) {
-                                result.time.insert(version.clone(), time.clone());
-                                sidecars_to_backfill.push(version.clone());
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        missing_version_times = times_for_missing(&entry.value.time);
-                        release_times_cache_hit = Some((entry.value, entry.remaining_freshness));
+                        if let Some(entry) = disk_rt {
+                            missing_times.retain(|version| {
+                                if let Some(time) = entry.value.time.get(version) {
+                                    result.time.insert(version.clone(), time.clone());
+                                    sidecars_to_backfill.push(version.clone());
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            missing_version_times = times_for_missing(&entry.value.time);
+                            release_times_cache_hit =
+                                Some((entry.value, entry.remaining_freshness));
+                        }
                     }
                 }
+
+                LocalLookupOutcome {
+                    source_content_id,
+                    result,
+                    missing,
+                    missing_times,
+                    cache_hit_count,
+                    release_times_cache_hit,
+                    missing_version_times,
+                    sidecars_to_backfill,
+                }
+            })
+            .await
+            .ok()?;
+
+            for _ in 0..outcome.cache_hit_count {
+                crate::timing::record_metadata_request(name);
+                crate::timing::record_metadata_cache_hit();
+            }
+            if let (Some(memory_key), Some((rt, fresh_for))) = (
+                release_times_memory_key.as_deref(),
+                outcome.release_times_cache_hit,
+            ) {
+                self.remember_release_times_for_command(memory_key, Arc::new(rt), fresh_for);
             }
 
-            LocalLookupOutcome {
-                source_content_id,
-                result,
-                missing,
-                missing_times,
-                cache_hit_count,
-                release_times_cache_hit,
-                missing_version_times,
-                sidecars_to_backfill,
-            }
-        })
-        .await
-        .ok()?;
+            let mut result = outcome.result;
+            let mut source_content_id = outcome.source_content_id;
+            let mut missing_times: std::collections::HashSet<String> =
+                outcome.missing_times.into_iter().collect();
+            let mut sidecars_to_backfill = outcome.sidecars_to_backfill;
 
-        for _ in 0..outcome.cache_hit_count {
-            crate::timing::record_metadata_request(name);
-            crate::timing::record_metadata_cache_hit();
-        }
-        if let (Some(memory_key), Some((rt, fresh_for))) = (
-            release_times_memory_key.as_deref(),
-            outcome.release_times_cache_hit,
-        ) {
-            self.remember_release_times_for_command(memory_key, Arc::new(rt), fresh_for);
-        }
-
-        let mut result = outcome.result;
-        let mut source_content_id = outcome.source_content_id;
-        let mut missing_times: std::collections::HashSet<String> =
-            outcome.missing_times.into_iter().collect();
-        let mut sidecars_to_backfill = outcome.sidecars_to_backfill;
-
-        if !outcome.missing.is_empty()
-            && let Some(mut fallback) = self.get_npm_blocked_set_meta(name, route.clone()).await
-        {
-            if source_content_id.is_none()
-                && let Some(key) = source_cache_key.as_deref()
+            if !outcome.missing.is_empty()
+                && let Some(mut fallback) = self.get_npm_blocked_set_meta(name, route.clone()).await
             {
-                source_content_id = self.read_fresh_metadata_cache_content_id(key).await;
-            }
-            for version in outcome.missing {
-                let manifest = fallback.versions.remove(&version);
-                let time = fallback.time.remove(&version);
-                if let (Some(source_key), Some(content_id)) =
-                    (source_cache_key.as_deref(), source_content_id)
+                if source_content_id.is_none()
+                    && let Some(key) = source_cache_key.as_deref()
                 {
-                    let entry = CachedBlockedSetVersionEntry {
-                        source_content_id: content_id,
-                        time: time.clone(),
-                        version_meta: manifest.clone(),
-                    };
-                    self.write_metadata_cache_entry(
-                        &format!("npm-blocked-v1:{source_key}:{version}"),
-                        &entry,
-                        None,
-                        MetadataCacheDirective::Unspecified,
-                    );
+                    source_content_id = self.read_fresh_metadata_cache_content_id(key).await;
                 }
-                if let Some(manifest) = manifest {
-                    result.versions.insert(version.clone(), manifest);
-                    if let Some(time) = time {
-                        result.time.insert(version, time);
-                    } else {
-                        missing_times.insert(version);
+                for version in outcome.missing {
+                    let manifest = fallback.versions.remove(&version);
+                    let time = fallback.time.remove(&version);
+                    if let (Some(source_key), Some(content_id)) =
+                        (source_cache_key.as_deref(), source_content_id)
+                    {
+                        let entry = CachedBlockedSetVersionEntry {
+                            source_content_id: content_id,
+                            time: time.clone(),
+                            version_meta: manifest.clone(),
+                        };
+                        self.write_metadata_cache_entry(
+                            &format!("npm-blocked-v1:{source_key}:{version}"),
+                            &entry,
+                            None,
+                            MetadataCacheDirective::Unspecified,
+                        );
+                    }
+                    if let Some(manifest) = manifest {
+                        result.versions.insert(version.clone(), manifest);
+                        if let Some(time) = time {
+                            result.time.insert(version, time);
+                        } else {
+                            missing_times.insert(version);
+                        }
                     }
                 }
             }
-        }
 
-        missing_times.retain(|version| match outcome.missing_version_times.get(version) {
-            Some(published) => {
-                result.time.insert(version.clone(), published.clone());
-                sidecars_to_backfill.push(version.clone());
-                false
-            }
-            None => true,
-        });
-        if !missing_times.is_empty() {
-            let fetched_release_times = if route == crate::UpstreamRoute::NpmDirect {
-                let expected_modified = source_cache_key
-                    .as_deref()
-                    .map(|key| self.direct_metadata_memory_cache_key(key))
-                    .and_then(|memory_key| self.read_metadata_memory_cache_arc(&memory_key))
-                    .and_then(|meta| meta.modified.clone());
-                let required_versions: Vec<&str> =
-                    missing_times.iter().map(String::as_str).collect();
-                self.get_npm_release_times_direct_full_inner_with_strategy(
-                    name,
-                    true,
-                    expected_modified.as_deref(),
-                    Some(SuffixRangeStrategy::ForRequestedVersions {
-                        expected_modified: expected_modified.as_deref(),
-                        required_versions: &required_versions,
-                        range_bytes: super::release_time_stream::SUFFIX_RANGE_MAX_BYTES,
-                    }),
-                )
-                .await
-                .ok()
-                .map(|timed| timed.metadata)
-            } else {
-                self.get_npm_release_times_routed_full(name, route)
+            missing_times.retain(|version| match outcome.missing_version_times.get(version) {
+                Some(published) => {
+                    result.time.insert(version.clone(), published.clone());
+                    sidecars_to_backfill.push(version.clone());
+                    false
+                }
+                None => true,
+            });
+            if !missing_times.is_empty() {
+                let fetched_release_times = if route == crate::UpstreamRoute::NpmDirect {
+                    let expected_modified = source_cache_key
+                        .as_deref()
+                        .map(|key| self.direct_metadata_memory_cache_key(key))
+                        .and_then(|memory_key| self.read_metadata_memory_cache_arc(&memory_key))
+                        .and_then(|meta| meta.modified.clone());
+                    let required_versions: Vec<&str> =
+                        missing_times.iter().map(String::as_str).collect();
+                    self.get_npm_release_times_direct_full_inner_with_strategy(
+                        name,
+                        true,
+                        expected_modified.as_deref(),
+                        Some(SuffixRangeStrategy::ForRequestedVersions {
+                            expected_modified: expected_modified.as_deref(),
+                            required_versions: &required_versions,
+                            range_bytes: super::release_time_stream::SUFFIX_RANGE_MAX_BYTES,
+                        }),
+                    )
                     .await
                     .ok()
-                    .map(Arc::new)
-            };
-            if let Some(release_times) = fetched_release_times {
-                for version in missing_times {
-                    if let Some(time) = release_times.time.get(&version) {
-                        result.time.insert(version.clone(), time.clone());
-                        sidecars_to_backfill.push(version);
+                    .map(|timed| timed.metadata)
+                } else {
+                    self.get_npm_release_times_routed_full(name, route)
+                        .await
+                        .ok()
+                        .map(Arc::new)
+                };
+                if let Some(release_times) = fetched_release_times {
+                    for version in missing_times {
+                        if let Some(time) = release_times.time.get(&version) {
+                            result.time.insert(version.clone(), time.clone());
+                            sidecars_to_backfill.push(version);
+                        }
                     }
                 }
             }
-        }
 
-        if let (Some(source_key), Some(content_id)) =
-            (source_cache_key.as_deref(), source_content_id)
-        {
-            for version in sidecars_to_backfill {
-                if let Some(version_meta) = result.versions.get(&version) {
-                    let entry = CachedBlockedSetVersionEntry {
-                        source_content_id: content_id,
-                        time: result.time.get(&version).cloned(),
-                        version_meta: Some(version_meta.clone()),
-                    };
-                    self.write_metadata_cache_entry(
-                        &format!("npm-blocked-v1:{source_key}:{version}"),
-                        &entry,
-                        None,
-                        MetadataCacheDirective::Unspecified,
-                    );
+            if let (Some(source_key), Some(content_id)) =
+                (source_cache_key.as_deref(), source_content_id)
+            {
+                for version in sidecars_to_backfill {
+                    if let Some(version_meta) = result.versions.get(&version) {
+                        let entry = CachedBlockedSetVersionEntry {
+                            source_content_id: content_id,
+                            time: result.time.get(&version).cloned(),
+                            version_meta: Some(version_meta.clone()),
+                        };
+                        self.write_metadata_cache_entry(
+                            &format!("npm-blocked-v1:{source_key}:{version}"),
+                            &entry,
+                            None,
+                            MetadataCacheDirective::Unspecified,
+                        );
+                    }
                 }
             }
-        }
 
-        (!result.versions.is_empty()).then_some(result)
+            (!result.versions.is_empty()).then_some(result)
+        })
     }
 
     /// Fetch only the fields required for install-time blocked-set metadata
@@ -5573,59 +5700,61 @@ impl RegistryClient {
     /// key that is computed inside [`get_npm_metadata_from`] and is not
     /// reproducible here — those routes skip the fast path and go straight to
     /// the full fetch + projection.
-    pub async fn get_npm_blocked_set_meta(
-        &self,
-        name: &str,
+    pub fn get_npm_blocked_set_meta<'fut>(
+        &'fut self,
+        name: &'fut str,
         route: crate::UpstreamRoute,
-    ) -> Option<crate::types::BlockedSetPackageMeta> {
-        crate::timing::record_metadata_request(name);
-        let cache_key = match (&route, self.public_npm_access(&route)) {
-            (_, Some(access)) => Some(self.npm_direct_metadata_cache_key(name, access)),
-            (crate::UpstreamRoute::LpmWorker, None) => {
-                self.npm_worker_metadata_cache_key(name).ok()
-            }
-            (_, None) => None,
-        };
-        if let Some(cache_key) = cache_key
-            && let Some((meta, _)) = self
-                .read_fresh_metadata_cache_as_async::<crate::types::BlockedSetPackageMeta>(
-                    &cache_key,
-                )
-                .await
-        {
-            crate::timing::record_metadata_cache_hit();
-            tracing::debug!("blocked-set meta cache hit (minimal): {name}");
-            return Some(meta);
-        }
-        crate::timing::record_metadata_cache_miss();
-
-        // Cache miss or custom route: behavioral tags and dist records stay
-        // fresh-only even under `--prefer-offline`, while still preserving
-        // normal fresh-TTL hits on custom routes and Worker->direct fallback.
-        let full = if self.prefer_offline() {
-            self.clone_with_config()
-                .with_prefer_offline(false)
-                .get_npm_metadata_routed(name, route)
-                .await
-                .ok()?
-        } else {
-            self.get_npm_metadata_routed(name, route).await.ok()?
-        };
-        Some(crate::types::BlockedSetPackageMeta {
-            time: full.time,
-            versions: full
-                .versions
-                .into_iter()
-                .map(|(k, v)| {
-                    (
-                        k,
-                        crate::types::BlockedSetVersionMeta {
-                            behavioral_tags: v.behavioral_tags,
-                            dist: v.dist.map(Into::into),
-                        },
+    ) -> lpm_common::BoxFuture<'fut, Option<crate::types::BlockedSetPackageMeta>> {
+        Box::pin(async move {
+            crate::timing::record_metadata_request(name);
+            let cache_key = match (&route, self.public_npm_access(&route)) {
+                (_, Some(access)) => Some(self.npm_direct_metadata_cache_key(name, access)),
+                (crate::UpstreamRoute::LpmWorker, None) => {
+                    self.npm_worker_metadata_cache_key(name).ok()
+                }
+                (_, None) => None,
+            };
+            if let Some(cache_key) = cache_key
+                && let Some((meta, _)) = self
+                    .read_fresh_metadata_cache_as_async::<crate::types::BlockedSetPackageMeta>(
+                        &cache_key,
                     )
-                })
-                .collect(),
+                    .await
+            {
+                crate::timing::record_metadata_cache_hit();
+                tracing::debug!("blocked-set meta cache hit (minimal): {name}");
+                return Some(meta);
+            }
+            crate::timing::record_metadata_cache_miss();
+
+            // Cache miss or custom route: behavioral tags and dist records stay
+            // fresh-only even under `--prefer-offline`, while still preserving
+            // normal fresh-TTL hits on custom routes and Worker->direct fallback.
+            let full = if self.prefer_offline() {
+                self.clone_with_config()
+                    .with_prefer_offline(false)
+                    .get_npm_metadata_routed(name, route)
+                    .await
+                    .ok()?
+            } else {
+                self.get_npm_metadata_routed(name, route).await.ok()?
+            };
+            Some(crate::types::BlockedSetPackageMeta {
+                time: full.time,
+                versions: full
+                    .versions
+                    .into_iter()
+                    .map(|(k, v)| {
+                        (
+                            k,
+                            crate::types::BlockedSetVersionMeta {
+                                behavioral_tags: v.behavioral_tags,
+                                dist: v.dist.map(Into::into),
+                            },
+                        )
+                    })
+                    .collect(),
+            })
         })
     }
 
@@ -5668,27 +5797,31 @@ impl RegistryClient {
     /// - Tier 2 (Worker) fallback: custom registries are by definition
     ///   not the LPM Worker; falling back would leak a private package
     ///   name to a public registry. Cache miss → direct fetch only.
-    pub async fn get_npm_metadata_from(
-        &self,
-        base_url: &str,
-        name: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_metadata_from_inner(base_url, name, auth, MetadataCachePolicy::UseFresh)
-            .await
-            .map(|result| result.metadata)
+    pub fn get_npm_metadata_from<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        name: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_from_inner(base_url, name, auth, MetadataCachePolicy::UseFresh)
+                .await
+                .map(|result| result.metadata)
+        })
     }
 
     /// Revalidate custom-registry metadata without bypassing the
     /// principal-partitioned cache validator.
-    pub async fn revalidate_npm_metadata_from_with_timings(
-        &self,
-        base_url: &str,
-        name: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<TimedPackageMetadata, LpmError> {
-        self.get_npm_metadata_from_inner(base_url, name, auth, MetadataCachePolicy::Revalidate)
-            .await
+    pub fn revalidate_npm_metadata_from_with_timings<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        name: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<TimedPackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_from_inner(base_url, name, auth, MetadataCachePolicy::Revalidate)
+                .await
+        })
     }
 
     async fn get_npm_metadata_from_inner(
@@ -5949,25 +6082,29 @@ impl RegistryClient {
     }
 
     /// Fetch a full packument from a configured custom registry.
-    pub async fn get_npm_metadata_from_full(
-        &self,
-        base_url: &str,
-        name: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_metadata_from_full_inner(base_url, name, auth, true)
-            .await
+    pub fn get_npm_metadata_from_full<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        name: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_from_full_inner(base_url, name, auth, true)
+                .await
+        })
     }
 
     /// Revalidate a full packument from a configured custom registry.
-    pub async fn revalidate_npm_metadata_from_full(
-        &self,
-        base_url: &str,
-        name: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_metadata_from_full_inner(base_url, name, auth, false)
-            .await
+    pub fn revalidate_npm_metadata_from_full<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        name: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_from_full_inner(base_url, name, auth, false)
+                .await
+        })
     }
 
     async fn get_npm_metadata_from_full_for_resolver_inner(
@@ -6244,48 +6381,56 @@ impl RegistryClient {
         finish!(Ok(metadata))
     }
 
-    pub async fn get_registry_signing_keys(
-        &self,
-        base_url: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<Vec<RegistrySigningKey>, LpmError> {
-        self.get_registry_signing_keys_arc(base_url, auth)
-            .await
-            .map(|keys| keys.to_vec())
+    pub fn get_registry_signing_keys<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<RegistrySigningKey>, LpmError>> {
+        Box::pin(async move {
+            self.get_registry_signing_keys_arc(base_url, auth)
+                .await
+                .map(|keys| keys.to_vec())
+        })
     }
 
-    pub async fn get_registry_signing_keys_arc(
-        &self,
-        base_url: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<Arc<[RegistrySigningKey]>, LpmError> {
-        self.fetch_registry_signing_keys_arc(base_url, auth, None)
-            .await
+    pub fn get_registry_signing_keys_arc<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<Arc<[RegistrySigningKey]>, LpmError>> {
+        Box::pin(async move {
+            self.fetch_registry_signing_keys_arc(base_url, auth, None)
+                .await
+        })
     }
 
     /// Re-fetch signing keys from the network, bypassing process-memory cache.
     /// Used after a signature `keyid` misses the cached keys.
-    pub async fn refresh_registry_signing_keys_arc(
-        &self,
-        base_url: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
-    ) -> Result<Arc<[RegistrySigningKey]>, LpmError> {
-        self.fetch_registry_signing_keys_arc(base_url, auth, Some(std::time::Duration::ZERO))
-            .await
+    pub fn refresh_registry_signing_keys_arc<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<Arc<[RegistrySigningKey]>, LpmError>> {
+        Box::pin(async move {
+            self.fetch_registry_signing_keys_arc(base_url, auth, Some(std::time::Duration::ZERO))
+                .await
+        })
     }
 
     /// Re-fetch signing keys from the network only if the cached entry is absent
     /// or at least `stale_after` old, preventing uncached request storms on
     /// repeated unknown `keyid` lookups while still picking up key rotations in
     /// long-lived processes.
-    pub async fn refresh_registry_signing_keys_arc_if_stale(
-        &self,
-        base_url: &str,
-        auth: Option<&crate::npmrc::RegistryAuth>,
+    pub fn refresh_registry_signing_keys_arc_if_stale<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
         stale_after: std::time::Duration,
-    ) -> Result<Arc<[RegistrySigningKey]>, LpmError> {
-        self.fetch_registry_signing_keys_arc(base_url, auth, Some(stale_after))
-            .await
+    ) -> lpm_common::BoxFuture<'fut, Result<Arc<[RegistrySigningKey]>, LpmError>> {
+        Box::pin(async move {
+            self.fetch_registry_signing_keys_arc(base_url, auth, Some(stale_after))
+                .await
+        })
     }
 
     async fn fetch_registry_signing_keys_arc(
@@ -6429,20 +6574,26 @@ impl RegistryClient {
     ///
     /// Returned [`FanOutStats`] surfaces the halve events so callers
     /// can record them in observability without interpreting errors.
-    pub async fn parallel_fetch_npm_manifests(
-        self: &Arc<Self>,
-        names: &[String],
+    #[allow(clippy::type_complexity)]
+    pub fn parallel_fetch_npm_manifests<'fut>(
+        self: &'fut Arc<Self>,
+        names: &'fut [String],
         max_concurrency: usize,
-    ) -> (
-        Vec<(String, Result<PackageMetadata, LpmError>)>,
-        FanOutStats,
-    ) {
-        self.parallel_fetch_npm_manifests_inner(
-            names,
-            max_concurrency,
-            crate::timing::metadata_fetch_detail_enabled(),
-        )
-        .await
+    ) -> lpm_common::BoxFuture<
+        'fut,
+        (
+            Vec<(String, Result<PackageMetadata, LpmError>)>,
+            FanOutStats,
+        ),
+    > {
+        Box::pin(async move {
+            self.parallel_fetch_npm_manifests_inner(
+                names,
+                max_concurrency,
+                crate::timing::metadata_fetch_detail_enabled(),
+            )
+            .await
+        })
     }
 
     pub(super) async fn parallel_fetch_npm_manifests_inner(

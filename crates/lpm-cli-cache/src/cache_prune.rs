@@ -231,49 +231,51 @@ struct StoreDiscovery {
 /// behind in-flight readers and blocks new readers until the apply
 /// finishes. The locking model is documented at
 /// [`lpm store` — Locking model](https://cli.lpm.dev/docs/infra/store#locking-model).
-pub async fn run(
-    root: &LpmRoot,
+pub fn run<'fut>(
+    root: &'fut LpmRoot,
     json_output: bool,
-    flags: PruneFlags<'_>,
+    flags: PruneFlags<'fut>,
     clear_cached_profile: fn(&LpmRoot),
-) -> Result<(), LpmError> {
-    let start = Instant::now();
-    if !flags.apply {
-        lpm_global::recover::require_settled(root)?;
-        if root
-            .global_root()
-            .join("local-link-transaction.json")
-            .try_exists()?
-        {
-            return Err(LpmError::Store(
+) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+    Box::pin(async move {
+        let start = Instant::now();
+        if !flags.apply {
+            lpm_global::recover::require_settled(root)?;
+            if root
+                .global_root()
+                .join("local-link-transaction.json")
+                .try_exists()?
+            {
+                return Err(LpmError::Store(
                 "global state needs recovery before a preview; run `lpm global list`, then retry"
                     .into(),
             ));
+            }
         }
-    }
-    let prune_result = execute_prune(root, &flags);
-    if flags.apply {
-        // Clear even on partial failure because earlier deletions may already have landed.
-        clear_cached_profile(root);
-    }
-    let summary = prune_result?;
+        let prune_result = execute_prune(root, &flags);
+        if flags.apply {
+            // Clear even on partial failure because earlier deletions may already have landed.
+            clear_cached_profile(root);
+        }
+        let summary = prune_result?;
 
-    if json_output {
-        emit_json(&summary)?;
-    } else {
-        emit_human(&summary, flags.apply, start.elapsed())?;
-    }
-
-    if prune_had_errors(&summary) {
         if json_output {
-            return Err(LpmError::ExitCode(1));
+            emit_json(&summary)?;
+        } else {
+            emit_human(&summary, flags.apply, start.elapsed())?;
         }
-        return Err(LpmError::Store(
-            "cache prune could not complete every requested cleanup step".into(),
-        ));
-    }
 
-    Ok(())
+        if prune_had_errors(&summary) {
+            if json_output {
+                return Err(LpmError::ExitCode(1));
+            }
+            return Err(LpmError::Store(
+                "cache prune could not complete every requested cleanup step".into(),
+            ));
+        }
+
+        Ok(())
+    })
 }
 
 /// Apply the same locked, safety-checked prune used by

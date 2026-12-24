@@ -6033,40 +6033,42 @@ pub(super) fn canonical_cached_registry_tarball_url(
     }
 }
 
-pub async fn metadata_tarball_url_for_package(
-    client: &Arc<RegistryClient>,
-    route_table: &RouteTable,
-    name: &str,
-    version: &str,
+pub fn metadata_tarball_url_for_package<'fut>(
+    client: &'fut Arc<RegistryClient>,
+    route_table: &'fut RouteTable,
+    name: &'fut str,
+    version: &'fut str,
     is_lpm: bool,
-) -> Result<(String, lpm_registry::PackageMetadata), LpmError> {
-    let mut metadata = if is_lpm {
-        let pkg = lpm_common::PackageName::parse(name)?;
-        client.get_package_metadata(&pkg).await?
-    } else {
-        let route = route_table.route_for_package(name);
-        client.get_npm_metadata_routed(name, route).await?
-    };
-    if client.prefer_offline() && metadata.version(version).is_none() {
-        metadata = if is_lpm {
+) -> lpm_common::BoxFuture<'fut, Result<(String, lpm_registry::PackageMetadata), LpmError>> {
+    Box::pin(async move {
+        let mut metadata = if is_lpm {
             let pkg = lpm_common::PackageName::parse(name)?;
-            client
-                .revalidate_package_metadata_with_timings(&pkg)
-                .await?
-                .metadata
+            client.get_package_metadata(&pkg).await?
         } else {
             let route = route_table.route_for_package(name);
-            client.revalidate_npm_metadata_routed(name, route).await?
+            client.get_npm_metadata_routed(name, route).await?
         };
-    }
-    let ver_meta = metadata
-        .version(version)
-        .ok_or_else(|| LpmError::NotFound(format!("{name}@{version} not found in metadata")))?;
-    let url = ver_meta
-        .tarball_url()
-        .ok_or_else(|| LpmError::NotFound(format!("no tarball URL for {name}@{version}")))?
-        .to_string();
-    Ok((url, metadata))
+        if client.prefer_offline() && metadata.version(version).is_none() {
+            metadata = if is_lpm {
+                let pkg = lpm_common::PackageName::parse(name)?;
+                client
+                    .revalidate_package_metadata_with_timings(&pkg)
+                    .await?
+                    .metadata
+            } else {
+                let route = route_table.route_for_package(name);
+                client.revalidate_npm_metadata_routed(name, route).await?
+            };
+        }
+        let ver_meta = metadata
+            .version(version)
+            .ok_or_else(|| LpmError::NotFound(format!("{name}@{version} not found in metadata")))?;
+        let url = ver_meta
+            .tarball_url()
+            .ok_or_else(|| LpmError::NotFound(format!("no tarball URL for {name}@{version}")))?
+            .to_string();
+        Ok((url, metadata))
+    })
 }
 
 /// Resolve the tarball URL for a registry package. Lockfile-provided
@@ -6076,55 +6078,57 @@ pub async fn metadata_tarball_url_for_package(
 ///
 /// Non-LPM metadata lookups route through `route_table`, so custom registry
 /// hints are validated against the same registry that resolved them.
-pub async fn resolve_tarball_url(
-    client: &Arc<RegistryClient>,
-    route_table: &RouteTable,
-    name: &str,
-    version: &str,
+pub fn resolve_tarball_url<'fut>(
+    client: &'fut Arc<RegistryClient>,
+    route_table: &'fut RouteTable,
+    name: &'fut str,
+    version: &'fut str,
     is_lpm: bool,
-    cached_url: Option<&str>,
+    cached_url: Option<&'fut str>,
     metadata_checked_for_tarball: bool,
-) -> Result<ResolvedRegistryTarballUrl, LpmError> {
-    if let Some(url) = cached_url {
+) -> lpm_common::BoxFuture<'fut, Result<ResolvedRegistryTarballUrl, LpmError>> {
+    Box::pin(async move {
+        if let Some(url) = cached_url {
+            if metadata_checked_for_tarball {
+                return Ok(ResolvedRegistryTarballUrl {
+                    url: url.to_string(),
+                });
+            }
+            if canonical_cached_registry_tarball_url(client, route_table, name, version, is_lpm)
+                .as_deref()
+                == Some(url)
+            {
+                return Ok(ResolvedRegistryTarballUrl {
+                    url: url.to_string(),
+                });
+            }
+            let (metadata_url, _metadata) = lpm_registry::timing::with_metadata_purpose(
+                lpm_registry::timing::MetadataPurpose::TarballUrlLookup,
+                metadata_tarball_url_for_package(client, route_table, name, version, is_lpm),
+            )
+            .await?;
+            if url != metadata_url {
+                return Err(LpmError::Lockfile(format!(
+                    "registry lockfile tarball for {name}@{version} does not match registry metadata \
+                 dist.tarball; refusing lockfile hint (refresh lpm.lock with `lpm install`)"
+                )));
+            }
+            return Ok(ResolvedRegistryTarballUrl {
+                url: url.to_string(),
+            });
+        }
         if metadata_checked_for_tarball {
-            return Ok(ResolvedRegistryTarballUrl {
-                url: url.to_string(),
-            });
+            return Err(LpmError::NotFound(format!(
+                "no tarball URL for {name}@{version}"
+            )));
         }
-        if canonical_cached_registry_tarball_url(client, route_table, name, version, is_lpm)
-            .as_deref()
-            == Some(url)
-        {
-            return Ok(ResolvedRegistryTarballUrl {
-                url: url.to_string(),
-            });
-        }
-        let (metadata_url, _metadata) = lpm_registry::timing::with_metadata_purpose(
+        let (url, _metadata) = lpm_registry::timing::with_metadata_purpose(
             lpm_registry::timing::MetadataPurpose::TarballUrlLookup,
             metadata_tarball_url_for_package(client, route_table, name, version, is_lpm),
         )
         .await?;
-        if url != metadata_url {
-            return Err(LpmError::Lockfile(format!(
-                "registry lockfile tarball for {name}@{version} does not match registry metadata \
-                 dist.tarball; refusing lockfile hint (refresh lpm.lock with `lpm install`)"
-            )));
-        }
-        return Ok(ResolvedRegistryTarballUrl {
-            url: url.to_string(),
-        });
-    }
-    if metadata_checked_for_tarball {
-        return Err(LpmError::NotFound(format!(
-            "no tarball URL for {name}@{version}"
-        )));
-    }
-    let (url, _metadata) = lpm_registry::timing::with_metadata_purpose(
-        lpm_registry::timing::MetadataPurpose::TarballUrlLookup,
-        metadata_tarball_url_for_package(client, route_table, name, version, is_lpm),
-    )
-    .await?;
-    Ok(ResolvedRegistryTarballUrl { url })
+        Ok(ResolvedRegistryTarballUrl { url })
+    })
 }
 
 /// Whether `route` carries a credential to a registry other than the public

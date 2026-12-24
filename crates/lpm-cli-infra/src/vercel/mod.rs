@@ -372,32 +372,40 @@ pub struct Project {
 }
 
 /// The project `project`, an ID or a name, of `team`.
-pub async fn project(
-    base: &str,
-    credential: &ApiCredential,
-    project: &str,
-    team: TeamSelector<'_>,
-) -> Result<Project, ApiError> {
-    let path = format!(
-        "/v9/projects/{}?{}",
-        urlencoding::encode(project),
-        team.query()
-    );
-    let answer = get_json_with(base, &path, credential).await?;
-    Ok(Project {
-        id: answer_field(&answer, "id", "project")?,
-        name: answer_field(&answer, "name", "project")?,
-        account_id: answer_field(&answer, "accountId", "project")?,
+pub fn project<'fut>(
+    base: &'fut str,
+    credential: &'fut ApiCredential,
+    project: &'fut str,
+    team: TeamSelector<'fut>,
+) -> lpm_common::BoxFuture<'fut, Result<Project, ApiError>> {
+    Box::pin(async move {
+        let path = format!(
+            "/v9/projects/{}?{}",
+            urlencoding::encode(project),
+            team.query()
+        );
+        let answer = get_json_with(base, &path, credential).await?;
+        Ok(Project {
+            id: answer_field(&answer, "id", "project")?,
+            name: answer_field(&answer, "name", "project")?,
+            account_id: answer_field(&answer, "accountId", "project")?,
+        })
     })
 }
 
 /// The team `team_id`, for its slug.
-pub async fn team(base: &str, credential: &ApiCredential, team_id: &str) -> Result<Team, ApiError> {
-    let path = format!("/v2/teams/{}", urlencoding::encode(team_id));
-    let answer = get_json_with(base, &path, credential).await?;
-    Ok(Team {
-        id: answer_field(&answer, "id", "team")?,
-        slug: answer_field(&answer, "slug", "team")?,
+pub fn team<'fut>(
+    base: &'fut str,
+    credential: &'fut ApiCredential,
+    team_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<Team, ApiError>> {
+    Box::pin(async move {
+        let path = format!("/v2/teams/{}", urlencoding::encode(team_id));
+        let answer = get_json_with(base, &path, credential).await?;
+        Ok(Team {
+            id: answer_field(&answer, "id", "team")?,
+            slug: answer_field(&answer, "slug", "team")?,
+        })
     })
 }
 
@@ -438,24 +446,26 @@ impl BranchMatcher {
 
 /// The custom environment `environment`, an ID or a name, of the project
 /// `project_id` that `team_id` owns.
-pub async fn custom_environment(
-    base: &str,
-    credential: &ApiCredential,
-    project_id: &str,
-    environment: &str,
-    team_id: &str,
-) -> Result<CustomEnvironment, ApiError> {
-    let path = format!(
-        "/v9/projects/{}/custom-environments/{}?{}",
-        urlencoding::encode(project_id),
-        urlencoding::encode(environment),
-        TeamSelector::Id(team_id).query()
-    );
-    let answer = get_json_with(base, &path, credential).await?;
-    Ok(CustomEnvironment {
-        id: answer_field(&answer, "id", "custom environment")?,
-        slug: answer_field(&answer, "slug", "custom environment")?,
-        branch_matcher: BranchMatcher::from_answer(&answer["branchMatcher"]),
+pub fn custom_environment<'fut>(
+    base: &'fut str,
+    credential: &'fut ApiCredential,
+    project_id: &'fut str,
+    environment: &'fut str,
+    team_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<CustomEnvironment, ApiError>> {
+    Box::pin(async move {
+        let path = format!(
+            "/v9/projects/{}/custom-environments/{}?{}",
+            urlencoding::encode(project_id),
+            urlencoding::encode(environment),
+            TeamSelector::Id(team_id).query()
+        );
+        let answer = get_json_with(base, &path, credential).await?;
+        Ok(CustomEnvironment {
+            id: answer_field(&answer, "id", "custom environment")?,
+            slug: answer_field(&answer, "slug", "custom environment")?,
+            branch_matcher: BranchMatcher::from_answer(&answer["branchMatcher"]),
+        })
     })
 }
 
@@ -524,46 +534,51 @@ fn classify(status: reqwest::StatusCode, refusal: String, body: &serde_json::Val
 
 /// Asks Vercel about `token`, as `lpm login --vercel` does before it stores
 /// it. Fails when Vercel refuses the token.
-pub async fn describe_token(base: &str, token: &str) -> Result<TokenDescription, ApiError> {
-    let user = get_json(base, "/v2/user", token).await?;
-    let username = user["user"]["username"]
-        .as_str()
-        .ok_or_else(|| ApiError::Refused("Vercel's account answer has no username".into()))?
-        .to_owned();
-    let teams = list_teams(base, token).await?;
-    // A browser login's token has no token record to read; it reaches every
-    // team the user granted.
-    let scoped_id = get_json(base, "/v5/user/tokens/current", token)
-        .await
-        .ok()
-        .and_then(|current| {
-            current["token"]["scopes"]
-                .as_array()?
-                .iter()
-                .find(|scope| scope["type"] == "team")?["teamId"]
-                .as_str()
-                .map(ToOwned::to_owned)
-        });
-    let scoped_team = match scoped_id {
-        Some(id) => Some(match teams.iter().find(|team| team.id == id) {
-            Some(team) => team.clone(),
-            None => scoped_team_outside_the_list(base, token, id).await,
-        }),
-        None => None,
-    };
-    let status_path = match &scoped_team {
-        Some(team) => format!("/v8/artifacts/status?teamId={}", team.id),
-        None => "/v8/artifacts/status".to_string(),
-    };
-    let remote_cache = get_json(base, &status_path, token)
-        .await
-        .ok()
-        .and_then(|status| status["status"].as_str().map(ToOwned::to_owned));
-    Ok(TokenDescription {
-        username,
-        scoped_team,
-        teams,
-        remote_cache,
+pub fn describe_token<'fut>(
+    base: &'fut str,
+    token: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<TokenDescription, ApiError>> {
+    Box::pin(async move {
+        let user = get_json(base, "/v2/user", token).await?;
+        let username = user["user"]["username"]
+            .as_str()
+            .ok_or_else(|| ApiError::Refused("Vercel's account answer has no username".into()))?
+            .to_owned();
+        let teams = list_teams(base, token).await?;
+        // A browser login's token has no token record to read; it reaches every
+        // team the user granted.
+        let scoped_id = get_json(base, "/v5/user/tokens/current", token)
+            .await
+            .ok()
+            .and_then(|current| {
+                current["token"]["scopes"]
+                    .as_array()?
+                    .iter()
+                    .find(|scope| scope["type"] == "team")?["teamId"]
+                    .as_str()
+                    .map(ToOwned::to_owned)
+            });
+        let scoped_team = match scoped_id {
+            Some(id) => Some(match teams.iter().find(|team| team.id == id) {
+                Some(team) => team.clone(),
+                None => scoped_team_outside_the_list(base, token, id).await,
+            }),
+            None => None,
+        };
+        let status_path = match &scoped_team {
+            Some(team) => format!("/v8/artifacts/status?teamId={}", team.id),
+            None => "/v8/artifacts/status".to_string(),
+        };
+        let remote_cache = get_json(base, &status_path, token)
+            .await
+            .ok()
+            .and_then(|status| status["status"].as_str().map(ToOwned::to_owned));
+        Ok(TokenDescription {
+            username,
+            scoped_team,
+            teams,
+            remote_cache,
+        })
     })
 }
 
@@ -686,10 +701,14 @@ pub fn refusal(status: reqwest::StatusCode, body: &serde_json::Value, secrets: &
     }
 }
 
-pub async fn read_capped(response: reqwest::Response) -> Result<Vec<u8>, String> {
-    read_capped_body(response)
-        .await
-        .map_err(|error| error.to_string())
+pub fn read_capped(
+    response: reqwest::Response,
+) -> lpm_common::BoxFuture<'static, Result<Vec<u8>, String>> {
+    Box::pin(async move {
+        read_capped_body(response)
+            .await
+            .map_err(|error| error.to_string())
+    })
 }
 
 async fn read_capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, BodyReadError> {

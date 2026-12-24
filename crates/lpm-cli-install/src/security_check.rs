@@ -103,107 +103,109 @@ enum SecuritySummaryLine {
 /// is enabled, merging behavioral tags and lifecycle scripts.
 /// Vulnerabilities and registry security findings are available only through
 /// `lpm audit` or audit-after-install.
-pub async fn post_install_security_summary(
-    client: &RegistryClient,
-    packages: &[SecuritySummaryPackage],
-    materialized: &[MaterializedPackage],
+pub fn post_install_security_summary<'fut>(
+    client: &'fut RegistryClient,
+    packages: &'fut [SecuritySummaryPackage],
+    materialized: &'fut [MaterializedPackage],
     security_analysis_policy: SecurityAnalysisPolicy,
     json_output: bool,
     verbose: bool,
     fetch_lpm_security_insights: bool,
-) {
-    if packages.is_empty() {
-        return;
-    }
-
-    let mut tag_counts = SummaryCounts::default();
-    if security_analysis_policy.is_enabled() {
-        let show_progress = !json_output && packages.len() > 50;
-        if show_progress {
-            install_ui::phase_untrusted(&format!(
-                "Scanning security behavior for {} installed packages",
-                packages.len()
-            ));
+) -> lpm_common::BoxFuture<'fut, ()> {
+    Box::pin(async move {
+        if packages.is_empty() {
+            return;
         }
 
-        let nested = behavioral::nested_packages(
-            materialized
+        let mut tag_counts = SummaryCounts::default();
+        if security_analysis_policy.is_enabled() {
+            let show_progress = !json_output && packages.len() > 50;
+            if show_progress {
+                install_ui::phase_untrusted(&format!(
+                    "Scanning security behavior for {} installed packages",
+                    packages.len()
+                ));
+            }
+
+            let nested = behavioral::nested_packages(
+                materialized
+                    .iter()
+                    .map(|package| package.destination.as_path()),
+            );
+            let materializations = Materializations::new(materialized);
+            let analyses: Vec<_> = packages
+                .par_iter()
+                .filter_map(|package| {
+                    analyze_live_package(package, &materializations, &nested)
+                        .map(|analysis| (package, analysis))
+                })
+                .collect();
+            for (package, analysis) in analyses {
+                let pkg_id = package.finding_key();
+                collect_tags_from_analysis(&analysis, &pkg_id, &mut tag_counts);
+            }
+
+            if show_progress {
+                install_ui::done_untrusted(&format!(
+                    "Scanned security behavior for {} installed packages",
+                    packages.len()
+                ));
+            }
+        }
+
+        // ── Registry-side enrichment (@lpm.dev only) ─────
+
+        let lpm_packages = lpm_packages_for_enrichment(packages, fetch_lpm_security_insights);
+
+        if !lpm_packages.is_empty() {
+            let names: Vec<String> = lpm_packages
                 .iter()
-                .map(|package| package.destination.as_path()),
-        );
-        let materializations = Materializations::new(materialized);
-        let analyses: Vec<_> = packages
-            .par_iter()
-            .filter_map(|package| {
-                analyze_live_package(package, &materializations, &nested)
-                    .map(|analysis| (package, analysis))
-            })
-            .collect();
-        for (package, analysis) in analyses {
-            let pkg_id = package.finding_key();
-            collect_tags_from_analysis(&analysis, &pkg_id, &mut tag_counts);
-        }
-
-        if show_progress {
-            install_ui::done_untrusted(&format!(
-                "Scanned security behavior for {} installed packages",
-                packages.len()
-            ));
-        }
-    }
-
-    // ── Registry-side enrichment (@lpm.dev only) ─────
-
-    let lpm_packages = lpm_packages_for_enrichment(packages, fetch_lpm_security_insights);
-
-    if !lpm_packages.is_empty() {
-        let names: Vec<String> = lpm_packages
-            .iter()
-            .map(|package| package.name.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        if let Ok(metadata_map) = client.batch_metadata(&names).await {
-            for package in &lpm_packages {
-                if let Some(metadata) = metadata_map.get(&package.name) {
-                    let ver_meta = metadata
-                        .version(&package.version)
-                        .filter(|version| version.version == package.version);
-                    if let Some(vm) = ver_meta {
-                        let pkg_id = package.finding_key();
-                        collect_registry_warnings(vm, &pkg_id, &mut tag_counts);
+                .map(|package| package.name.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            if let Ok(metadata_map) = client.batch_metadata(&names).await {
+                for package in &lpm_packages {
+                    if let Some(metadata) = metadata_map.get(&package.name) {
+                        let ver_meta = metadata
+                            .version(&package.version)
+                            .filter(|version| version.version == package.version);
+                        if let Some(vm) = ver_meta {
+                            let pkg_id = package.finding_key();
+                            collect_registry_warnings(vm, &pkg_id, &mut tag_counts);
+                        }
                     }
                 }
             }
         }
-    }
 
-    // ── Build severity-grouped output ─────────────────────────
+        // ── Build severity-grouped output ─────────────────────────
 
-    let issues = build_severity_groups(&tag_counts);
+        let issues = build_severity_groups(&tag_counts);
 
-    if issues.is_empty() {
-        return;
-    }
+        if issues.is_empty() {
+            return;
+        }
 
-    if json_output {
-        let json_issues: Vec<serde_json::Value> = issues
-            .iter()
-            .map(|i| {
-                serde_json::json!({
-                    "tag": i.tag_label,
-                    "severity": format!("{:?}", i.severity).to_lowercase(),
-                    "count": i.packages.len(),
-                    "packages": i.packages,
+        if json_output {
+            let json_issues: Vec<serde_json::Value> = issues
+                .iter()
+                .map(|i| {
+                    serde_json::json!({
+                        "tag": i.tag_label,
+                        "severity": format!("{:?}", i.severity).to_lowercase(),
+                        "count": i.packages.len(),
+                        "packages": i.packages,
+                    })
                 })
-            })
-            .collect();
-        let json = serde_json::json!({ "security_summary": json_issues });
-        println!("{}", serde_json::to_string_pretty(&json).unwrap());
-        return;
-    }
+                .collect();
+            let json = serde_json::json!({ "security_summary": json_issues });
+            println!("{}", serde_json::to_string_pretty(&json).unwrap());
+            return;
+        }
 
-    emit_human_security_summary(packages.len(), &issues, verbose);
+        emit_human_security_summary(packages.len(), &issues, verbose);
+    })
 }
 
 /// The materialization each summary package's live source is read from:

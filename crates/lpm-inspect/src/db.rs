@@ -480,9 +480,13 @@ impl InspectorDb {
     }
 
     /// Wait until all writes queued before this call have committed.
-    pub async fn flush_pending_writes(&self) -> Result<(), String> {
-        self.flush_pending_writes_within(std::time::Duration::from_secs(5))
-            .await
+    pub fn flush_pending_writes<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<(), String>> {
+        Box::pin(async move {
+            self.flush_pending_writes_within(std::time::Duration::from_secs(5))
+                .await
+        })
     }
 
     async fn flush_pending_writes_within(
@@ -599,12 +603,13 @@ impl InspectorDb {
     }
 
     /// Query recent requests, newest first.
-    pub async fn list_requests(
-        &self,
+    pub fn list_requests<'fut>(
+        &'fut self,
         limit: usize,
         offset: usize,
-    ) -> Result<Vec<StoredRequest>, rusqlite::Error> {
-        self.with_read_conn(move |conn| {
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<StoredRequest>, rusqlite::Error>> {
+        Box::pin(async move {
+            self.with_read_conn(move |conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, session_id, timestamp, method, path, status, duration_ms,
                         provider, summary, req_size, res_size, signature_diagnostic IS NOT NULL as has_sig,
@@ -635,100 +640,120 @@ impl InspectorDb {
             rows.collect()
         })
         .await
+        })
     }
 
     /// Get full detail for a single request by ID.
-    pub async fn get_request(
-        &self,
-        id: &str,
-    ) -> Result<Option<StoredRequestDetail>, rusqlite::Error> {
-        let id = id.to_owned();
-        self.with_read_conn(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, session_id, timestamp, method, path, status, duration_ms,
+    pub fn get_request<'fut>(
+        &'fut self,
+        id: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<StoredRequestDetail>, rusqlite::Error>> {
+        Box::pin(async move {
+            let id = id.to_owned();
+            self.with_read_conn(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, session_id, timestamp, method, path, status, duration_ms,
                         provider, summary, signature_diagnostic,
                         request_headers, request_body, response_headers, response_body,
                         tags, auto_acked, req_size, res_size, response_body_incomplete
                  FROM requests WHERE id = ?1",
-            )?;
+                )?;
 
-            let result = stmt.query_row(params![id], stored_detail_from_row);
+                let result = stmt.query_row(params![id], stored_detail_from_row);
 
-            match result {
-                Ok(r) => Ok(Some(r)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(e) => Err(e),
-            }
+                match result {
+                    Ok(r) => Ok(Some(r)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            })
+            .await
         })
-        .await
     }
 
     /// Fetch only the serialized tags column for a single request without reading bodies.
-    pub async fn get_request_tags(&self, id: &str) -> Result<Option<String>, rusqlite::Error> {
-        let id = id.to_owned();
-        self.with_read_conn(move |conn| {
-            let mut stmt = conn.prepare_cached("SELECT tags FROM requests WHERE id = ?1")?;
-            match stmt.query_row(params![id], |row| row.get::<_, Option<String>>(0)) {
-                Ok(tags) => Ok(tags),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(error) => Err(error),
-            }
+    pub fn get_request_tags<'fut>(
+        &'fut self,
+        id: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<String>, rusqlite::Error>> {
+        Box::pin(async move {
+            let id = id.to_owned();
+            self.with_read_conn(move |conn| {
+                let mut stmt = conn.prepare_cached("SELECT tags FROM requests WHERE id = ?1")?;
+                match stmt.query_row(params![id], |row| row.get::<_, Option<String>>(0)) {
+                    Ok(tags) => Ok(tags),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
+            .await
         })
-        .await
     }
 
     /// The local port the session that captured request `id` forwarded to.
-    pub async fn request_local_port(&self, id: &str) -> Result<Option<u16>, rusqlite::Error> {
-        let id = id.to_owned();
-        self.with_read_conn(move |conn| {
-            let port = conn.query_row(
-                "SELECT s.local_port FROM requests r JOIN sessions s ON s.id = r.session_id
+    pub fn request_local_port<'fut>(
+        &'fut self,
+        id: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<u16>, rusqlite::Error>> {
+        Box::pin(async move {
+            let id = id.to_owned();
+            self.with_read_conn(move |conn| {
+                let port = conn.query_row(
+                    "SELECT s.local_port FROM requests r JOIN sessions s ON s.id = r.session_id
                  WHERE r.id = ?1",
-                params![id],
-                |row| row.get::<_, Option<u16>>(0),
-            );
-            match port {
-                Ok(port) => Ok(port.filter(|port| *port != 0)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(error) => Err(error),
-            }
+                    params![id],
+                    |row| row.get::<_, Option<u16>>(0),
+                );
+                match port {
+                    Ok(port) => Ok(port.filter(|port| *port != 0)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
+            .await
         })
-        .await
     }
 
     /// Get a full captured webhook by ID for detail views and replay.
-    pub async fn get_webhook(&self, id: &str) -> Result<Option<CapturedWebhook>, rusqlite::Error> {
-        self.get_request(id)
-            .await?
-            .map(stored_detail_to_webhook)
-            .transpose()
+    pub fn get_webhook<'fut>(
+        &'fut self,
+        id: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<CapturedWebhook>, rusqlite::Error>> {
+        Box::pin(async move {
+            self.get_request(id)
+                .await?
+                .map(stored_detail_to_webhook)
+                .transpose()
+        })
     }
 
     /// Query full captured webhooks, newest first.
-    pub async fn list_webhooks(
-        &self,
+    pub fn list_webhooks<'fut>(
+        &'fut self,
         limit: usize,
         offset: usize,
-    ) -> Result<Vec<CapturedWebhook>, rusqlite::Error> {
-        self.with_read_conn(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, session_id, timestamp, method, path, status, duration_ms,
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<CapturedWebhook>, rusqlite::Error>> {
+        Box::pin(async move {
+            self.with_read_conn(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, session_id, timestamp, method, path, status, duration_ms,
                         provider, summary, signature_diagnostic,
                         request_headers, request_body, response_headers, response_body,
                         tags, auto_acked, req_size, res_size, response_body_incomplete
                  FROM requests
                  ORDER BY timestamp DESC, id DESC
                  LIMIT ?1 OFFSET ?2",
-            )?;
-            let rows = stmt.query_map(
-                params![sql_count(limit), sql_count(offset)],
-                stored_detail_from_row,
-            )?;
+                )?;
+                let rows = stmt.query_map(
+                    params![sql_count(limit), sql_count(offset)],
+                    stored_detail_from_row,
+                )?;
 
-            rows.map(|row| row.and_then(stored_detail_to_webhook))
-                .collect()
+                rows.map(|row| row.and_then(stored_detail_to_webhook))
+                    .collect()
+            })
+            .await
         })
-        .await
     }
 
     /// Stream failed requests (status >= 400) within the newest `recent_window`
@@ -738,184 +763,195 @@ impl InspectorDb {
     /// index inside one read transaction and probes each `rowid` in exact
     /// `(timestamp DESC, id DESC)` order, avoiding overflow-page reads for
     /// 2xx/3xx rows and eliminating any temporary sort B-tree.
-    pub async fn detect_failure_patterns(
-        &self,
+    pub fn detect_failure_patterns<'fut>(
+        &'fut self,
         recent_window: usize,
-    ) -> Result<Vec<crate::failure::FailurePattern>, rusqlite::Error> {
-        self.with_read_conn(move |conn| {
-            let tx = rusqlite::Transaction::new_unchecked(
-                conn,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let mut window_stmt = tx.prepare_cached(
-                "SELECT rowid FROM requests ORDER BY timestamp DESC, id DESC LIMIT ?1",
-            )?;
-            let mut row_stmt = tx.prepare_cached(
-                "SELECT timestamp, path, status, provider,
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<crate::failure::FailurePattern>, rusqlite::Error>>
+    {
+        Box::pin(async move {
+            self.with_read_conn(move |conn| {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    conn,
+                    rusqlite::TransactionBehavior::Deferred,
+                )?;
+                let mut window_stmt = tx.prepare_cached(
+                    "SELECT rowid FROM requests ORDER BY timestamp DESC, id DESC LIMIT ?1",
+                )?;
+                let mut row_stmt = tx.prepare_cached(
+                    "SELECT timestamp, path, status, provider,
                         signature_diagnostic IS NOT NULL, response_body, auto_acked
                  FROM requests
                  WHERE rowid = ?1 AND status >= 400",
-            )?;
-            let mut window_rows = window_stmt.query(params![sql_count(recent_window)])?;
-            let mut accumulator = crate::failure::PatternAccumulator::new();
-            while let Some(win_row) = window_rows.next()? {
-                let rowid: i64 = win_row.get(0)?;
-                let mut failure_rows = row_stmt.query(params![rowid])?;
-                if let Some(row) = failure_rows.next()? {
-                    let timestamp = row.get_ref(0)?.as_str()?;
-                    let path = row.get_ref(1)?.as_str()?;
-                    let response_status: u16 = row.get(2)?;
-                    let provider = row
-                        .get_ref(3)?
-                        .as_str_or_null()?
-                        .map(parse_stored_provider)
-                        .transpose()?
-                        .map(crate::failure::provider_name);
-                    let has_signature_diagnostic: bool = row.get(4)?;
-                    let response_body = row.get_ref(5)?.as_blob_or_null()?.unwrap_or(&[]);
-                    let auto_acked: bool = row.get(6)?;
-                    accumulator.push_sample(crate::failure::FailureSample {
-                        timestamp,
-                        path,
-                        response_status,
-                        response_body,
-                        provider,
-                        has_signature_diagnostic,
-                        auto_acked,
-                    });
+                )?;
+                let mut window_rows = window_stmt.query(params![sql_count(recent_window)])?;
+                let mut accumulator = crate::failure::PatternAccumulator::new();
+                while let Some(win_row) = window_rows.next()? {
+                    let rowid: i64 = win_row.get(0)?;
+                    let mut failure_rows = row_stmt.query(params![rowid])?;
+                    if let Some(row) = failure_rows.next()? {
+                        let timestamp = row.get_ref(0)?.as_str()?;
+                        let path = row.get_ref(1)?.as_str()?;
+                        let response_status: u16 = row.get(2)?;
+                        let provider = row
+                            .get_ref(3)?
+                            .as_str_or_null()?
+                            .map(parse_stored_provider)
+                            .transpose()?
+                            .map(crate::failure::provider_name);
+                        let has_signature_diagnostic: bool = row.get(4)?;
+                        let response_body = row.get_ref(5)?.as_blob_or_null()?.unwrap_or(&[]);
+                        let auto_acked: bool = row.get(6)?;
+                        accumulator.push_sample(crate::failure::FailureSample {
+                            timestamp,
+                            path,
+                            response_status,
+                            response_body,
+                            provider,
+                            has_signature_diagnostic,
+                            auto_acked,
+                        });
+                    }
                 }
-            }
-            Ok(accumulator.finish())
+                Ok(accumulator.finish())
+            })
+            .await
         })
-        .await
     }
 
     /// Full-text search across request paths, summaries, and bodies.
-    pub async fn search(
-        &self,
-        query: &str,
-        provider: Option<&str>,
+    pub fn search<'fut>(
+        &'fut self,
+        query: &'fut str,
+        provider: Option<&'fut str>,
         status: Option<StatusQuery>,
-        method: Option<&MethodQuery>,
+        method: Option<&'fut MethodQuery>,
         limit: usize,
-    ) -> Result<Vec<StoredRequest>, rusqlite::Error> {
-        let has_query = !query.is_empty();
-        let fts_query = if has_query {
-            sanitize_fts_query(query)
-        } else {
-            String::new()
-        };
-        let provider = provider.map(str::to_owned);
-        let method = method.cloned();
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<StoredRequest>, rusqlite::Error>> {
+        Box::pin(async move {
+            let has_query = !query.is_empty();
+            let fts_query = if has_query {
+                sanitize_fts_query(query)
+            } else {
+                String::new()
+            };
+            let provider = provider.map(str::to_owned);
+            let method = method.cloned();
 
-        self.with_read_conn(move |conn| {
-            let mut sql = String::from(
-                "SELECT r.id, r.session_id, r.timestamp, r.method, r.path, r.status,
+            self.with_read_conn(move |conn| {
+                let mut sql = String::from(
+                    "SELECT r.id, r.session_id, r.timestamp, r.method, r.path, r.status,
                         r.duration_ms, r.provider, r.summary, r.req_size, r.res_size,
                         r.signature_diagnostic IS NOT NULL, r.auto_acked
                  FROM requests r",
-            );
+                );
 
-            let mut conditions: Vec<String> = Vec::new();
+                let mut conditions: Vec<String> = Vec::new();
 
-            if has_query {
-                sql.push_str(" JOIN requests_fts fts ON r.rowid = fts.rowid");
-                conditions.push("requests_fts MATCH ?1".to_string());
-            }
-
-            if provider.is_some() {
-                conditions.push("LOWER(r.provider) = LOWER(?2)".to_string());
-            }
-
-            match &status {
-                Some(StatusQuery::Exact(code)) => {
-                    conditions.push(format!("r.status = {code}"));
+                if has_query {
+                    sql.push_str(" JOIN requests_fts fts ON r.rowid = fts.rowid");
+                    conditions.push("requests_fts MATCH ?1".to_string());
                 }
-                Some(StatusQuery::Class(class)) => {
-                    let lo = class * 100;
-                    let hi = lo + 99;
-                    conditions.push(format!("r.status BETWEEN {lo} AND {hi}"));
+
+                if provider.is_some() {
+                    conditions.push("LOWER(r.provider) = LOWER(?2)".to_string());
                 }
-                Some(StatusQuery::Error) => {
-                    conditions.push("r.status >= 400".to_string());
+
+                match &status {
+                    Some(StatusQuery::Exact(code)) => {
+                        conditions.push(format!("r.status = {code}"));
+                    }
+                    Some(StatusQuery::Class(class)) => {
+                        let lo = class * 100;
+                        let hi = lo + 99;
+                        conditions.push(format!("r.status BETWEEN {lo} AND {hi}"));
+                    }
+                    Some(StatusQuery::Error) => {
+                        conditions.push("r.status >= 400".to_string());
+                    }
+                    None => {}
                 }
-                None => {}
-            }
 
-            match &method {
-                Some(MethodQuery::Exact(_)) => conditions.push("r.method = ?3".to_string()),
-                Some(MethodQuery::Other) => conditions.push(format!(
-                    "r.method NOT IN ({})",
-                    COMMON_METHODS
-                        .map(|method| format!("'{method}'"))
-                        .join(", ")
-                )),
-                None => {}
-            }
+                match &method {
+                    Some(MethodQuery::Exact(_)) => conditions.push("r.method = ?3".to_string()),
+                    Some(MethodQuery::Other) => conditions.push(format!(
+                        "r.method NOT IN ({})",
+                        COMMON_METHODS
+                            .map(|method| format!("'{method}'"))
+                            .join(", ")
+                    )),
+                    None => {}
+                }
 
-            if !conditions.is_empty() {
-                sql.push_str(" WHERE ");
-                sql.push_str(&conditions.join(" AND "));
-            }
+                if !conditions.is_empty() {
+                    sql.push_str(" WHERE ");
+                    sql.push_str(&conditions.join(" AND "));
+                }
 
-            sql.push_str(" ORDER BY r.timestamp DESC, r.id DESC LIMIT ?4");
+                sql.push_str(" ORDER BY r.timestamp DESC, r.id DESC LIMIT ?4");
 
-            let mut stmt = conn.prepare(&sql)?;
-            let provider_str = provider.as_deref().unwrap_or("");
-            let method_str = match &method {
-                Some(MethodQuery::Exact(method)) => method.as_str(),
-                _ => "",
-            };
+                let mut stmt = conn.prepare(&sql)?;
+                let provider_str = provider.as_deref().unwrap_or("");
+                let method_str = match &method {
+                    Some(MethodQuery::Exact(method)) => method.as_str(),
+                    _ => "",
+                };
 
-            let rows = stmt.query_map(
-                params![fts_query, provider_str, method_str, sql_count(limit)],
-                |row| {
-                    Ok(StoredRequest {
-                        id: row.get(0)?,
-                        session_id: row.get(1)?,
-                        timestamp: row.get(2)?,
-                        method: row.get(3)?,
-                        path: row.get(4)?,
-                        status: row.get(5)?,
-                        duration_ms: row.get(6)?,
-                        provider: row.get(7)?,
-                        summary: row.get(8)?,
-                        req_size: row.get(9)?,
-                        res_size: row.get(10)?,
-                        has_signature_issue: row.get(11)?,
-                        auto_acked: row.get(12)?,
-                    })
-                },
-            )?;
+                let rows = stmt.query_map(
+                    params![fts_query, provider_str, method_str, sql_count(limit)],
+                    |row| {
+                        Ok(StoredRequest {
+                            id: row.get(0)?,
+                            session_id: row.get(1)?,
+                            timestamp: row.get(2)?,
+                            method: row.get(3)?,
+                            path: row.get(4)?,
+                            status: row.get(5)?,
+                            duration_ms: row.get(6)?,
+                            provider: row.get(7)?,
+                            summary: row.get(8)?,
+                            req_size: row.get(9)?,
+                            res_size: row.get(10)?,
+                            has_signature_issue: row.get(11)?,
+                            auto_acked: row.get(12)?,
+                        })
+                    },
+                )?;
 
-            rows.collect()
+                rows.collect()
+            })
+            .await
         })
-        .await
     }
 
     /// Get total count of stored requests.
-    pub async fn count(&self) -> Result<usize, rusqlite::Error> {
-        self.with_read_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))
+    pub fn count<'fut>(&'fut self) -> lpm_common::BoxFuture<'fut, Result<usize, rusqlite::Error>> {
+        Box::pin(async move {
+            self.with_read_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))
+            })
+            .await
         })
-        .await
     }
 
     /// List sessions, newest first.
-    pub async fn list_sessions(&self, limit: usize) -> Result<Vec<StoredSession>, rusqlite::Error> {
-        if let Some(ownership) = self.session_owners.clone() {
-            let _ = self
-                .with_control_conn(move |conn| {
-                    if let Err(error) = end_abandoned_sessions(conn, &ownership) {
-                        tracing::warn!("failed to end abandoned inspector sessions: {error}");
-                    }
-                    Ok(())
-                })
-                .await;
-        }
-        self.with_read_conn(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT s.id, s.name, s.domain, s.local_port, s.started_at, s.ended_at,
+    pub fn list_sessions<'fut>(
+        &'fut self,
+        limit: usize,
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<StoredSession>, rusqlite::Error>> {
+        Box::pin(async move {
+            if let Some(ownership) = self.session_owners.clone() {
+                let _ = self
+                    .with_control_conn(move |conn| {
+                        if let Err(error) = end_abandoned_sessions(conn, &ownership) {
+                            tracing::warn!("failed to end abandoned inspector sessions: {error}");
+                        }
+                        Ok(())
+                    })
+                    .await;
+            }
+            self.with_read_conn(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT s.id, s.name, s.domain, s.local_port, s.started_at, s.ended_at,
                         (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id) as request_count
                  FROM sessions s
                  WHERE NOT EXISTS (
@@ -923,23 +959,24 @@ impl InspectorDb {
                  )
                  ORDER BY s.started_at DESC
                  LIMIT ?1",
-            )?;
+                )?;
 
-            let rows = stmt.query_map(params![sql_count(limit)], |row| {
-                Ok(StoredSession {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    domain: row.get(2)?,
-                    local_port: row.get(3)?,
-                    started_at: row.get(4)?,
-                    ended_at: row.get(5)?,
-                    request_count: row.get(6)?,
-                })
-            })?;
+                let rows = stmt.query_map(params![sql_count(limit)], |row| {
+                    Ok(StoredSession {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        domain: row.get(2)?,
+                        local_port: row.get(3)?,
+                        started_at: row.get(4)?,
+                        ended_at: row.get(5)?,
+                        request_count: row.get(6)?,
+                    })
+                })?;
 
-            rows.collect()
+                rows.collect()
+            })
+            .await
         })
-        .await
     }
 
     pub(crate) async fn get_stored_session_including_pending(
@@ -976,22 +1013,31 @@ impl InspectorDb {
     }
 
     /// Rename a session.
-    pub async fn rename_session(&self, id: &str, name: &str) -> Result<bool, rusqlite::Error> {
-        let id = id.to_owned();
-        let name = name.to_owned();
-        self.with_control_conn(move |conn| {
-            let updated = conn.execute(
-                "UPDATE sessions SET name = ?1 WHERE id = ?2",
-                params![name, id],
-            )?;
-            Ok(updated > 0)
+    pub fn rename_session<'fut>(
+        &'fut self,
+        id: &'fut str,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<bool, rusqlite::Error>> {
+        Box::pin(async move {
+            let id = id.to_owned();
+            let name = name.to_owned();
+            self.with_control_conn(move |conn| {
+                let updated = conn.execute(
+                    "UPDATE sessions SET name = ?1 WHERE id = ?2",
+                    params![name, id],
+                )?;
+                Ok(updated > 0)
+            })
+            .await
         })
-        .await
     }
 
     /// Get a single session with summary statistics.
-    pub async fn get_session(&self, id: &str) -> Result<Option<SessionDetail>, rusqlite::Error> {
-        self.get_session_with_pending(id, false).await
+    pub fn get_session<'fut>(
+        &'fut self,
+        id: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<SessionDetail>, rusqlite::Error>> {
+        Box::pin(async move { self.get_session_with_pending(id, false).await })
     }
 
     pub(crate) async fn get_session_including_pending(
@@ -1044,14 +1090,15 @@ impl InspectorDb {
     }
 
     /// List requests for a specific session, newest first.
-    pub async fn list_session_requests(
-        &self,
-        session_id: &str,
+    pub fn list_session_requests<'fut>(
+        &'fut self,
+        session_id: &'fut str,
         limit: usize,
         offset: usize,
-    ) -> Result<Vec<StoredRequest>, rusqlite::Error> {
-        let session_id = session_id.to_owned();
-        self.with_read_conn(move |conn| {
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<StoredRequest>, rusqlite::Error>> {
+        Box::pin(async move {
+            let session_id = session_id.to_owned();
+            self.with_read_conn(move |conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, session_id, timestamp, method, path, status, duration_ms,
                         provider, summary, req_size, res_size, signature_diagnostic IS NOT NULL as has_sig,
@@ -1086,61 +1133,76 @@ impl InspectorDb {
             rows.collect()
         })
         .await
+        })
     }
 
     /// List distinct non-null webhook providers recorded for a session, sorted ascending.
-    pub async fn list_session_providers(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<String>, rusqlite::Error> {
-        let session_id = session_id.to_owned();
-        self.with_read_conn(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT DISTINCT provider
+    pub fn list_session_providers<'fut>(
+        &'fut self,
+        session_id: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<Vec<String>, rusqlite::Error>> {
+        Box::pin(async move {
+            let session_id = session_id.to_owned();
+            self.with_read_conn(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT DISTINCT provider
                  FROM requests
                  WHERE session_id = ?1 AND provider IS NOT NULL
                  ORDER BY provider ASC",
-            )?;
-            let rows = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
-            rows.collect()
+                )?;
+                let rows = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+                rows.collect()
+            })
+            .await
         })
-        .await
     }
 
     /// Update the tags for a request.
-    pub async fn update_tags(&self, id: &str, tags: &[String]) -> Result<bool, rusqlite::Error> {
-        let id = id.to_owned();
-        let tags_json = crate::export::serialize_tags(tags);
-        self.with_control_conn(move |conn| {
-            let updated = conn.execute(
-                "UPDATE requests SET tags = ?1 WHERE id = ?2",
-                params![tags_json, id],
-            )?;
-            Ok(updated > 0)
+    pub fn update_tags<'fut>(
+        &'fut self,
+        id: &'fut str,
+        tags: &'fut [String],
+    ) -> lpm_common::BoxFuture<'fut, Result<bool, rusqlite::Error>> {
+        Box::pin(async move {
+            let id = id.to_owned();
+            let tags_json = crate::export::serialize_tags(tags);
+            self.with_control_conn(move |conn| {
+                let updated = conn.execute(
+                    "UPDATE requests SET tags = ?1 WHERE id = ?2",
+                    params![tags_json, id],
+                )?;
+                Ok(updated > 0)
+            })
+            .await
         })
-        .await
     }
 
     /// Delete requests older than `days` days and clean up FTS index.
-    pub async fn cleanup(&self, days: i64) -> Result<usize, rusqlite::Error> {
-        let cutoff = format!("-{days} days");
-        self.with_control_conn(move |conn| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute(
-                "DELETE FROM requests_fts
+    pub fn cleanup<'fut>(
+        &'fut self,
+        days: i64,
+    ) -> lpm_common::BoxFuture<'fut, Result<usize, rusqlite::Error>> {
+        Box::pin(async move {
+            let cutoff = format!("-{days} days");
+            self.with_control_conn(move |conn| {
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "DELETE FROM requests_fts
                  WHERE rowid IN (
                      SELECT rowid FROM requests WHERE created_at < datetime('now', ?1)
                  )",
-                params![&cutoff],
-            )?;
-            let deleted = tx.execute(
-                "DELETE FROM requests WHERE created_at < datetime('now', ?1)",
-                params![&cutoff],
-            )?;
-            tx.commit()?;
-            Ok(deleted)
+                    params![&cutoff],
+                )?;
+                let deleted = tx.execute(
+                    "DELETE FROM requests WHERE created_at < datetime('now', ?1)",
+                    params![&cutoff],
+                )?;
+                tx.commit()?;
+                Ok(deleted)
+            })
+            .await
         })
-        .await
     }
 
     /// Remove captured requests and completed sessions from the inspector database.
@@ -1152,9 +1214,13 @@ impl InspectorDb {
     /// emptied content; `secure_delete` zeroes the freed pages; and the WAL,
     /// which still holds the captures' earlier pages, is checkpointed and
     /// truncated, unless another connection is reading at that moment.
-    pub async fn clear_history(&self) -> Result<(), rusqlite::Error> {
-        self.clear_history_within(std::time::Duration::from_secs(5))
-            .await
+    pub fn clear_history<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<(), rusqlite::Error>> {
+        Box::pin(async move {
+            self.clear_history_within(std::time::Duration::from_secs(5))
+                .await
+        })
     }
 
     async fn clear_history_within(
@@ -1207,15 +1273,20 @@ impl InspectorDb {
     /// [`clear_history`](Self::clear_history): merging the full-text index
     /// drops their terms, `secure_delete` zeroes the freed pages, and the WAL
     /// is truncated unless another connection is reading.
-    pub async fn delete_session(&self, id: &str) -> Result<SessionDeletion, rusqlite::Error> {
-        let permit = self.acquire_control_permit().await;
-        let (deletion, need_purge) = self
-            .delete_session_rows_with_permit(permit, id, std::time::Duration::from_secs(5))
-            .await?;
-        if need_purge {
-            self.purge_pending_with_hook(|| {}).await?;
-        }
-        Ok(deletion)
+    pub fn delete_session<'fut>(
+        &'fut self,
+        id: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<SessionDeletion, rusqlite::Error>> {
+        Box::pin(async move {
+            let permit = self.acquire_control_permit().await;
+            let (deletion, need_purge) = self
+                .delete_session_rows_with_permit(permit, id, std::time::Duration::from_secs(5))
+                .await?;
+            if need_purge {
+                self.purge_pending_with_hook(|| {}).await?;
+            }
+            Ok(deletion)
+        })
     }
 
     #[cfg(test)]
@@ -1290,15 +1361,19 @@ impl InspectorDb {
 
     /// Delete every ended session and the requests they captured, leaving no
     /// trace of them as [`delete_session`](Self::delete_session) does.
-    pub async fn delete_ended_sessions(&self) -> Result<DeletedSessions, rusqlite::Error> {
-        let permit = self.acquire_control_permit().await;
-        let (deleted, need_purge) = self
-            .delete_ended_sessions_rows_with_permit(permit, std::time::Duration::from_secs(5))
-            .await?;
-        if need_purge {
-            self.purge_pending_with_hook(|| {}).await?;
-        }
-        Ok(deleted)
+    pub fn delete_ended_sessions<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<DeletedSessions, rusqlite::Error>> {
+        Box::pin(async move {
+            let permit = self.acquire_control_permit().await;
+            let (deleted, need_purge) = self
+                .delete_ended_sessions_rows_with_permit(permit, std::time::Duration::from_secs(5))
+                .await?;
+            if need_purge {
+                self.purge_pending_with_hook(|| {}).await?;
+            }
+            Ok(deleted)
+        })
     }
 
     #[cfg(test)]
@@ -1447,23 +1522,25 @@ impl InspectorDb {
     /// `data_version` changes when another connection commits, including
     /// request, session, and tag mutations. Always runs on the pinned primary
     /// read connection because SQLite tracks `data_version` per connection.
-    pub async fn revision(&self) -> Result<i64, rusqlite::Error> {
-        let permit = Arc::clone(&self.read_conn_gate)
-            .acquire_owned()
+    pub fn revision<'fut>(&'fut self) -> lpm_common::BoxFuture<'fut, Result<i64, rusqlite::Error>> {
+        Box::pin(async move {
+            let permit = Arc::clone(&self.read_conn_gate)
+                .acquire_owned()
+                .await
+                .expect("read semaphore never closed");
+            let conn = Arc::clone(&self.read_conn);
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+            })
             .await
-            .expect("read semaphore never closed");
-        let conn = Arc::clone(&self.read_conn);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|error| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+                    "inspector database revision task failed: {error}"
+                ))))
+            })?
         })
-        .await
-        .map_err(|error| {
-            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
-                "inspector database revision task failed: {error}"
-            ))))
-        })?
     }
 }
 

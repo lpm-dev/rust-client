@@ -50,35 +50,39 @@ impl ProbeReport {
 
 /// Probe one provider. Cheap — bounded latency (PATH walk is local;
 /// the Ollama HTTP probe has a 500ms timeout).
-pub async fn detect(provider: Provider) -> ProbeReport {
-    let bin = provider_binary_name(provider);
-    let binary_present = binary_on_path(bin);
-    let daemon_reachable = match provider {
-        Provider::Ollama => Some(ollama_daemon_reachable().await),
-        _ => None,
-    };
-    ProbeReport {
-        provider,
-        binary_present,
-        daemon_reachable,
-    }
+pub fn detect(provider: Provider) -> lpm_common::BoxFuture<'static, ProbeReport> {
+    Box::pin(async move {
+        let bin = provider_binary_name(provider);
+        let binary_present = binary_on_path(bin);
+        let daemon_reachable = match provider {
+            Provider::Ollama => Some(ollama_daemon_reachable().await),
+            _ => None,
+        };
+        ProbeReport {
+            provider,
+            binary_present,
+            daemon_reachable,
+        }
+    })
 }
 
 /// Probe every supported provider in parallel and return the reports
 /// in canonical order. The wizard uses this to render its menu.
-pub async fn probe_all() -> Vec<ProbeReport> {
-    let mut handles = Vec::new();
-    for p in Provider::all() {
-        let p = *p;
-        handles.push(tokio::spawn(async move { detect(p).await }));
-    }
-    let mut out = Vec::with_capacity(handles.len());
-    for h in handles {
-        if let Ok(r) = h.await {
-            out.push(r);
+pub fn probe_all() -> lpm_common::BoxFuture<'static, Vec<ProbeReport>> {
+    Box::pin(async move {
+        let mut handles = Vec::new();
+        for p in Provider::all() {
+            let p = *p;
+            handles.push(tokio::spawn(async move { detect(p).await }));
         }
-    }
-    out
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            if let Ok(r) = h.await {
+                out.push(r);
+            }
+        }
+        out
+    })
 }
 
 fn provider_binary_name(provider: Provider) -> &'static str {

@@ -146,50 +146,52 @@ pub fn try_cached_plugin_sync(
     }
 }
 
-pub async fn ensure_plugin(
-    plugin_name: &str,
-    pinned_version: Option<&str>,
+pub fn ensure_plugin<'fut>(
+    plugin_name: &'fut str,
+    pinned_version: Option<&'fut str>,
     quiet: bool,
-) -> Result<PathBuf, LpmError> {
-    let def = registry::get_plugin(plugin_name)
-        .ok_or_else(|| LpmError::Plugin(format!("unknown plugin: '{plugin_name}'")))?;
+) -> lpm_common::BoxFuture<'fut, Result<PathBuf, LpmError>> {
+    Box::pin(async move {
+        let def = registry::get_plugin(plugin_name)
+            .ok_or_else(|| LpmError::Plugin(format!("unknown plugin: '{plugin_name}'")))?;
 
-    let version = match pinned_version {
-        Some(v) => v.to_string(),
-        None => versions::get_latest_version_sync(def),
-    };
+        let version = match pinned_version {
+            Some(v) => v.to_string(),
+            None => versions::get_latest_version_sync(def),
+        };
 
-    let platform = current_plugin_platform()?;
-    let platform_str = platform.to_string();
+        let platform = current_plugin_platform()?;
+        let platform_str = platform.to_string();
 
-    let force = std::env::var("LPM_FORCE_TOOL_INSTALL").is_ok_and(|v| v == "true" || v == "1");
+        let force = std::env::var("LPM_FORCE_TOOL_INSTALL").is_ok_and(|v| v == "true" || v == "1");
 
-    let platform_dir = store::plugin_platform_dir(def.name, &version, &platform_str)?;
-    let bin_path = platform_dir.join(def.binary_name);
-    let sidecar_path = platform_dir.join(sidecar::SIDECAR_FILE_NAME);
+        let platform_dir = store::plugin_platform_dir(def.name, &version, &platform_str)?;
+        let bin_path = platform_dir.join(def.binary_name);
+        let sidecar_path = platform_dir.join(sidecar::SIDECAR_FILE_NAME);
 
-    // Validation can refresh the receipt, so it must not overlap publication.
-    if !force {
-        let decision = lpm_common::with_shared_lock_async(
-            store::plugin_install_lock_path(def.name, &version)?,
-            async {
-                Ok(sidecar::validate_for_reuse(
-                    &sidecar_path,
-                    &bin_path,
-                    def.name,
-                    &version,
-                    &platform_str,
-                    download::allow_unverified_override(),
-                ))
-            },
-        )
-        .await?;
-        if matches!(decision, sidecar::ReuseDecision::Hit) {
-            return Ok(bin_path);
+        // Validation can refresh the receipt, so it must not overlap publication.
+        if !force {
+            let decision = lpm_common::with_shared_lock_async(
+                store::plugin_install_lock_path(def.name, &version)?,
+                async {
+                    Ok(sidecar::validate_for_reuse(
+                        &sidecar_path,
+                        &bin_path,
+                        def.name,
+                        &version,
+                        &platform_str,
+                        download::allow_unverified_override(),
+                    ))
+                },
+            )
+            .await?;
+            if matches!(decision, sidecar::ReuseDecision::Hit) {
+                return Ok(bin_path);
+            }
         }
-    }
 
-    install_under_lock(def, &version, &platform, plugin_name, force, quiet, None).await
+        install_under_lock(def, &version, &platform, plugin_name, force, quiet, None).await
+    })
 }
 
 /// Serialize cache replacement with update, removal, and receipt validation.
@@ -365,30 +367,39 @@ fn emit_verified_checksum_event(
 /// Verification is identical to `ensure_plugin` — bundled checksum if
 /// available, otherwise upstream sidecar or exact release digest, otherwise refuse unless
 /// `LPM_ALLOW_UNVERIFIED_PLUGINS=1`.
-pub async fn update_plugin(plugin_name: &str) -> Result<String, LpmError> {
-    update_plugin_with_optional_observer(plugin_name, None, None).await
+pub fn update_plugin<'fut>(
+    plugin_name: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+    Box::pin(async move { update_plugin_with_optional_observer(plugin_name, None, None).await })
 }
 
-pub async fn update_plugin_with_observer(
-    plugin_name: &str,
-    observer: &mut (dyn FnMut(PluginInstallEvent) + Send),
-) -> Result<String, LpmError> {
-    update_plugin_with_optional_observer(plugin_name, None, Some(observer)).await
+pub fn update_plugin_with_observer<'fut, 'obs: 'fut>(
+    plugin_name: &'fut str,
+    observer: &'fut mut (dyn FnMut(PluginInstallEvent) + Send + 'obs),
+) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+    Box::pin(async move {
+        update_plugin_with_optional_observer(plugin_name, None, Some(observer)).await
+    })
 }
 
-pub async fn update_plugin_with_prefetched_latest(
-    plugin_name: &str,
+pub fn update_plugin_with_prefetched_latest<'fut>(
+    plugin_name: &'fut str,
     prefetched_latest: Result<String, String>,
-) -> Result<String, LpmError> {
-    update_plugin_with_optional_observer(plugin_name, Some(prefetched_latest), None).await
+) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+    Box::pin(async move {
+        update_plugin_with_optional_observer(plugin_name, Some(prefetched_latest), None).await
+    })
 }
 
-pub async fn update_plugin_with_prefetched_latest_and_observer(
-    plugin_name: &str,
+pub fn update_plugin_with_prefetched_latest_and_observer<'fut, 'obs: 'fut>(
+    plugin_name: &'fut str,
     prefetched_latest: Result<String, String>,
-    observer: &mut (dyn FnMut(PluginInstallEvent) + Send),
-) -> Result<String, LpmError> {
-    update_plugin_with_optional_observer(plugin_name, Some(prefetched_latest), Some(observer)).await
+    observer: &'fut mut (dyn FnMut(PluginInstallEvent) + Send + 'obs),
+) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+    Box::pin(async move {
+        update_plugin_with_optional_observer(plugin_name, Some(prefetched_latest), Some(observer))
+            .await
+    })
 }
 
 async fn update_plugin_with_optional_observer(

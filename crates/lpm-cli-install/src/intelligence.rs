@@ -66,31 +66,33 @@ async fn fetch_install_quality_warning(
 /// Generate quality/security warnings for installed packages.
 ///
 /// Queries the registry for quality scores and surfaces any issues.
-pub async fn check_install_quality(
-    client: &lpm_registry::RegistryClient,
-    packages: &[(String, String)],
+pub fn check_install_quality<'fut>(
+    client: &'fut lpm_registry::RegistryClient,
+    packages: &'fut [(String, String)],
     quality_threshold: u32,
-) -> Vec<InstallWarning> {
-    let futs: Vec<_> = packages
-        .iter()
-        .filter_map(|(name, version)| {
-            let short = name.strip_prefix("@lpm.dev/")?;
-            Some(fetch_install_quality_warning(
-                client,
-                name.as_str(),
-                version.as_str(),
-                short,
-                quality_threshold,
-            ))
-        })
-        .collect();
+) -> lpm_common::BoxFuture<'fut, Vec<InstallWarning>> {
+    Box::pin(async move {
+        let futs: Vec<_> = packages
+            .iter()
+            .filter_map(|(name, version)| {
+                let short = name.strip_prefix("@lpm.dev/")?;
+                Some(fetch_install_quality_warning(
+                    client,
+                    name.as_str(),
+                    version.as_str(),
+                    short,
+                    quality_threshold,
+                ))
+            })
+            .collect();
 
-    let results: Vec<Option<InstallWarning>> = stream::iter(futs)
-        .buffered(INSTALL_QUALITY_CONCURRENCY)
-        .collect()
-        .await;
+        let results: Vec<Option<InstallWarning>> = stream::iter(futs)
+            .buffered(INSTALL_QUALITY_CONCURRENCY)
+            .collect()
+            .await;
 
-    results.into_iter().flatten().collect()
+        results.into_iter().flatten().collect()
+    })
 }
 
 #[cfg(test)]

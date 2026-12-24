@@ -49,11 +49,11 @@ pub const DEFAULT_PORT: u16 = 4400;
 ///
 /// Returns a handle that can be used to stop the server gracefully.
 /// The server runs in the background on a spawned tokio task.
-pub async fn start(
+pub fn start(
     state: state::InspectorState,
     port: u16,
-) -> Result<InspectorHandle, lpm_common::LpmError> {
-    server::start(state, port).await
+) -> lpm_common::BoxFuture<'static, Result<InspectorHandle, lpm_common::LpmError>> {
+    Box::pin(async move { server::start(state, port).await })
 }
 
 /// How long in-flight inspector requests may run after shutdown begins.
@@ -75,23 +75,25 @@ impl InspectorHandle {
     ///
     /// Event streams end at once. Other in-flight requests get a short grace
     /// period, after which shutdown returns without waiting for them.
-    pub async fn shutdown(mut self) -> Result<(), lpm_common::LpmError> {
-        if let Some(shutdown_tx) = self.shutdown_tx.take() {
-            shutdown_tx.send_replace(true);
-        }
-        let joined = match tokio::time::timeout(SHUTDOWN_GRACE, &mut self.server_task).await {
-            Ok(joined) => joined,
-            Err(_) => {
-                tracing::debug!("inspector requests outlived the shutdown grace period");
-                self.server_task.abort();
-                match (&mut self.server_task).await {
-                    Err(error) if error.is_cancelled() => return Ok(()),
-                    joined => joined,
-                }
+    pub fn shutdown(mut self) -> lpm_common::BoxFuture<'static, Result<(), lpm_common::LpmError>> {
+        Box::pin(async move {
+            if let Some(shutdown_tx) = self.shutdown_tx.take() {
+                shutdown_tx.send_replace(true);
             }
-        };
-        joined.map_err(|error| {
-            lpm_common::LpmError::Tunnel(format!("inspector server task failed: {error}"))
-        })?
+            let joined = match tokio::time::timeout(SHUTDOWN_GRACE, &mut self.server_task).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    tracing::debug!("inspector requests outlived the shutdown grace period");
+                    self.server_task.abort();
+                    match (&mut self.server_task).await {
+                        Err(error) if error.is_cancelled() => return Ok(()),
+                        joined => joined,
+                    }
+                }
+            };
+            joined.map_err(|error| {
+                lpm_common::LpmError::Tunnel(format!("inspector server task failed: {error}"))
+            })?
+        })
     }
 }

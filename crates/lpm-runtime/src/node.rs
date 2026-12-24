@@ -225,47 +225,51 @@ pub fn list_installed() -> Result<Vec<String>, LpmError> {
 /// Fetch the Node.js release index.
 ///
 /// Caches to `~/.lpm/runtimes/index-cache.json` with a 1-hour TTL.
-pub async fn fetch_index(client: &reqwest::Client) -> Result<Vec<NodeRelease>, LpmError> {
-    let cache_path = runtimes_dir()?.join("index-cache.json");
+pub fn fetch_index<'fut>(
+    client: &'fut reqwest::Client,
+) -> lpm_common::BoxFuture<'fut, Result<Vec<NodeRelease>, LpmError>> {
+    Box::pin(async move {
+        let cache_path = runtimes_dir()?.join("index-cache.json");
 
-    if let Some(releases) = read_cached_index(false) {
-        return Ok(releases);
-    }
+        if let Some(releases) = read_cached_index(false) {
+            return Ok(releases);
+        }
 
-    // Fetch fresh index
-    tracing::debug!("fetching node.js release index");
-    let resp = client
-        .get("https://nodejs.org/dist/index.json")
-        .send()
-        .await
-        .map_err(|e| {
-            LpmError::Network(format!(
-                "failed to fetch node index: {}",
-                lpm_http::display_error(&e)
-            ))
-        })?;
+        // Fetch fresh index
+        tracing::debug!("fetching node.js release index");
+        let resp = client
+            .get("https://nodejs.org/dist/index.json")
+            .send()
+            .await
+            .map_err(|e| {
+                LpmError::Network(format!(
+                    "failed to fetch node index: {}",
+                    lpm_http::display_error(&e)
+                ))
+            })?;
 
-    if !resp.status().is_success() {
-        return Err(LpmError::Http {
-            status: resp.status().as_u16(),
-            message: "failed to fetch node.js release index".into(),
-        });
-    }
+        if !resp.status().is_success() {
+            return Err(LpmError::Http {
+                status: resp.status().as_u16(),
+                message: "failed to fetch node.js release index".into(),
+            });
+        }
 
-    let body = lpm_http::read_body_capped(resp, lpm_common::STATE_FILE_SIZE_CAP_BYTES as usize)
-        .await
-        .map_err(|e| LpmError::Network(format!("failed to read node index body: {e}")))?;
+        let body = lpm_http::read_body_capped(resp, lpm_common::STATE_FILE_SIZE_CAP_BYTES as usize)
+            .await
+            .map_err(|e| LpmError::Network(format!("failed to read node index body: {e}")))?;
 
-    let releases: Vec<NodeRelease> = serde_json::from_slice(&body)
-        .map_err(|e| LpmError::Runtime(format!("failed to parse node index: {e}")))?;
+        let releases: Vec<NodeRelease> = serde_json::from_slice(&body)
+            .map_err(|e| LpmError::Runtime(format!("failed to parse node index: {e}")))?;
 
-    // Cache it without exposing a truncate-then-write window.
-    if let Some(parent) = cache_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = download::write_restricted_file(&cache_path, &body);
+        // Cache it without exposing a truncate-then-write window.
+        if let Some(parent) = cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = download::write_restricted_file(&cache_path, &body);
 
-    Ok(releases)
+        Ok(releases)
+    })
 }
 
 fn read_cached_index(allow_stale: bool) -> Option<Vec<NodeRelease>> {

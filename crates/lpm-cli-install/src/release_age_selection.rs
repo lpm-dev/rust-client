@@ -443,102 +443,106 @@ fn newest_published_version(
         .map(|(_, key)| key)
 }
 
-pub async fn hydrate_release_times_if_needed(
-    client: &lpm_registry::RegistryClient,
-    metadata: &mut PackageMetadata,
-    policy: &ResolverPolicy,
-    source: ReleaseTimeMetadataSource<'_>,
-) -> Result<(), LpmError> {
-    let canonical = CanonicalKey::from_dep_name(&metadata.name);
-    if !policy.metadata_may_need_release_times(&canonical, metadata.modified.as_deref()) {
-        return Ok(());
-    }
-    let missing_release_times = metadata
-        .versions
-        .keys()
-        .any(|version| !metadata.time.contains_key(version));
-    if !missing_release_times {
-        return Ok(());
-    }
-
-    let expected_modified = metadata.modified.as_deref();
-    let known_versions: Vec<&str> = metadata.versions.keys().map(String::as_str).collect();
-    let suffix_hint =
-        expected_modified.map(|expected_modified| lpm_registry::ReleaseTimeSuffixHint {
-            expected_modified,
-            known_versions: &known_versions,
-        });
-    let release_times = match source {
-        ReleaseTimeMetadataSource::NpmDirect => {
-            client
-                .get_npm_release_times_routed_full_with_hint(
-                    &metadata.name,
-                    lpm_registry::UpstreamRoute::NpmDirect,
-                    expected_modified,
-                    suffix_hint,
-                )
-                .await?
+pub fn hydrate_release_times_if_needed<'fut>(
+    client: &'fut lpm_registry::RegistryClient,
+    metadata: &'fut mut PackageMetadata,
+    policy: &'fut ResolverPolicy,
+    source: ReleaseTimeMetadataSource<'fut>,
+) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+    Box::pin(async move {
+        let canonical = CanonicalKey::from_dep_name(&metadata.name);
+        if !policy.metadata_may_need_release_times(&canonical, metadata.modified.as_deref()) {
+            return Ok(());
         }
-        ReleaseTimeMetadataSource::Routed(route) => {
-            client
-                .get_npm_release_times_routed_full_with_hint(
-                    &metadata.name,
-                    route.clone(),
-                    expected_modified,
-                    suffix_hint,
-                )
-                .await?
-        }
-        ReleaseTimeMetadataSource::WorkerOnly => std::sync::Arc::new(
-            client
-                .get_npm_release_times_proxy_only(&metadata.name)
-                .await?,
-        ),
-    };
-    metadata.time.extend(
-        release_times
-            .time
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone())),
-    );
-
-    if policy.before_cutoff_nanos().is_none()
-        && let Some(version) = metadata
+        let missing_release_times = metadata
             .versions
             .keys()
-            .find(|version| !metadata.time.contains_key(*version))
-    {
-        return Err(LpmError::Registry(format!(
-            "registry returned incomplete release-time metadata for '{}@{version}'",
-            metadata.name
-        )));
-    }
-    Ok(())
+            .any(|version| !metadata.time.contains_key(version));
+        if !missing_release_times {
+            return Ok(());
+        }
+
+        let expected_modified = metadata.modified.as_deref();
+        let known_versions: Vec<&str> = metadata.versions.keys().map(String::as_str).collect();
+        let suffix_hint =
+            expected_modified.map(|expected_modified| lpm_registry::ReleaseTimeSuffixHint {
+                expected_modified,
+                known_versions: &known_versions,
+            });
+        let release_times = match source {
+            ReleaseTimeMetadataSource::NpmDirect => {
+                client
+                    .get_npm_release_times_routed_full_with_hint(
+                        &metadata.name,
+                        lpm_registry::UpstreamRoute::NpmDirect,
+                        expected_modified,
+                        suffix_hint,
+                    )
+                    .await?
+            }
+            ReleaseTimeMetadataSource::Routed(route) => {
+                client
+                    .get_npm_release_times_routed_full_with_hint(
+                        &metadata.name,
+                        route.clone(),
+                        expected_modified,
+                        suffix_hint,
+                    )
+                    .await?
+            }
+            ReleaseTimeMetadataSource::WorkerOnly => std::sync::Arc::new(
+                client
+                    .get_npm_release_times_proxy_only(&metadata.name)
+                    .await?,
+            ),
+        };
+        metadata.time.extend(
+            release_times
+                .time
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+
+        if policy.before_cutoff_nanos().is_none()
+            && let Some(version) = metadata
+                .versions
+                .keys()
+                .find(|version| !metadata.time.contains_key(*version))
+        {
+            return Err(LpmError::Registry(format!(
+                "registry returned incomplete release-time metadata for '{}@{version}'",
+                metadata.name
+            )));
+        }
+        Ok(())
+    })
 }
 
 /// Skip full release-time hydration when `latest` and every requested spec
 /// resolve directly to known versions whose publish times are already present
 /// in `metadata.time` (and `latest` is already allowed, so no fallback across
 /// older versions can occur).
-pub async fn hydrate_release_times_for_specs_if_needed(
-    client: &lpm_registry::RegistryClient,
-    metadata: &mut PackageMetadata,
-    policy: &ResolverPolicy,
-    source: ReleaseTimeMetadataSource<'_>,
-    specs: &[&str],
+pub fn hydrate_release_times_for_specs_if_needed<'fut>(
+    client: &'fut lpm_registry::RegistryClient,
+    metadata: &'fut mut PackageMetadata,
+    policy: &'fut ResolverPolicy,
+    source: ReleaseTimeMetadataSource<'fut>,
+    specs: &'fut [&'fut str],
     need_version_list: bool,
-) -> Result<(), LpmError> {
-    let canonical = CanonicalKey::from_dep_name(&metadata.name);
-    if !policy.metadata_may_need_release_times(&canonical, metadata.modified.as_deref()) {
-        return Ok(());
-    }
-    if !need_version_list
-        && direct_latest_allowed(metadata, policy).is_some()
-        && all_specs_covered_by_existing_times(metadata, specs)
-    {
-        return Ok(());
-    }
-    hydrate_release_times_if_needed(client, metadata, policy, source).await
+) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+    Box::pin(async move {
+        let canonical = CanonicalKey::from_dep_name(&metadata.name);
+        if !policy.metadata_may_need_release_times(&canonical, metadata.modified.as_deref()) {
+            return Ok(());
+        }
+        if !need_version_list
+            && direct_latest_allowed(metadata, policy).is_some()
+            && all_specs_covered_by_existing_times(metadata, specs)
+        {
+            return Ok(());
+        }
+        hydrate_release_times_if_needed(client, metadata, policy, source).await
+    })
 }
 
 fn all_specs_covered_by_existing_times(metadata: &PackageMetadata, specs: &[&str]) -> bool {

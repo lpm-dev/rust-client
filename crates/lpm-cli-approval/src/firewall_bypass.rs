@@ -867,16 +867,20 @@ impl FirewallBypassRules {
     /// Reads and verifies the local rules on first use, off the async
     /// runtime's worker threads. Managed rules apply even when the local
     /// store can't be read; the second value says why it couldn't.
-    pub async fn load(&self) -> (&FirewallBypassSet, Option<&str>) {
-        if self.inner.loaded.get().is_none() {
-            let inner = std::sync::Arc::clone(&self.inner);
-            let _ = tokio::task::spawn_blocking(move || {
-                inner.loaded.get_or_init(|| compile_rules(&inner));
-            })
-            .await;
-        }
-        let loaded = self.inner.loaded.get_or_init(|| compile_rules(&self.inner));
-        (&loaded.set, loaded.local_error.as_deref())
+    pub fn load<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, (&'fut FirewallBypassSet, Option<&'fut str>)> {
+        Box::pin(async move {
+            if self.inner.loaded.get().is_none() {
+                let inner = std::sync::Arc::clone(&self.inner);
+                let _ = tokio::task::spawn_blocking(move || {
+                    inner.loaded.get_or_init(|| compile_rules(&inner));
+                })
+                .await;
+            }
+            let loaded = self.inner.loaded.get_or_init(|| compile_rules(&self.inner));
+            (&loaded.set, loaded.local_error.as_deref())
+        })
     }
 }
 

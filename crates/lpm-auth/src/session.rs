@@ -553,55 +553,57 @@ impl SessionManager {
     /// Returns `LpmError::SessionExpired` for `SessionRequired` when
     /// the source isn't `StoredSession`; `LpmError::AuthRequired`
     /// for other unmet requirements.
-    pub async fn bearer_string_for(
-        &self,
+    pub fn bearer_string_for<'fut>(
+        &'fut self,
         requirement: AuthRequirement,
-    ) -> Result<String, LpmError> {
-        // Fast path: cache hit + token still locally believed valid.
-        //
-        // Refresh-backed sessions with missing, malformed, or nearly expired
-        // metadata must rotate before use. Callers that build their own HTTP
-        // client do not get `RegistryClient::execute_with_recovery`'s
-        // 401-retry, and older clients may have persisted credentials without
-        // their matching expiry metadata.
-        match self.token_for(requirement).await {
-            Ok(Some(secret)) => {
-                let needs_proactive_refresh = self
-                    .current_source()?
-                    .is_some_and(|s| s.refresh_policy() == RefreshPolicy::IfRefreshable)
-                    && self.access_token_needs_refresh();
+    ) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+        Box::pin(async move {
+            // Fast path: cache hit + token still locally believed valid.
+            //
+            // Refresh-backed sessions with missing, malformed, or nearly expired
+            // metadata must rotate before use. Callers that build their own HTTP
+            // client do not get `RegistryClient::execute_with_recovery`'s
+            // 401-retry, and older clients may have persisted credentials without
+            // their matching expiry metadata.
+            match self.token_for(requirement).await {
+                Ok(Some(secret)) => {
+                    let needs_proactive_refresh = self
+                        .current_source()?
+                        .is_some_and(|s| s.refresh_policy() == RefreshPolicy::IfRefreshable)
+                        && self.access_token_needs_refresh();
 
-                if !needs_proactive_refresh {
-                    return Ok(secret.expose_secret().to_string());
-                }
-                match self.load_refresh_token() {
-                    Ok(_) => {}
-                    Err(LpmError::SessionExpired) => {
+                    if !needs_proactive_refresh {
                         return Ok(secret.expose_secret().to_string());
                     }
-                    Err(error) => return Err(error),
+                    match self.load_refresh_token() {
+                        Ok(_) => {}
+                        Err(LpmError::SessionExpired) => {
+                            return Ok(secret.expose_secret().to_string());
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
+                Ok(None) | Err(LpmError::AuthRequired | LpmError::SessionExpired) => {}
+                Err(error) => return Err(error),
             }
-            Ok(None) | Err(LpmError::AuthRequired | LpmError::SessionExpired) => {}
-            Err(error) => return Err(error),
-        }
 
-        // Refresh-only or locally uncertain access state: do the silent
-        // exchange and return the rotated bearer.
-        if let Some(source) = self.current_source()?
-            && source.refresh_policy() == RefreshPolicy::IfRefreshable
-            && (requirement == AuthRequirement::TokenRequired
-                || requirement == AuthRequirement::SessionRequired
-                || requirement == AuthRequirement::AnonymousAllowed)
-        {
-            let rotated = self.refresh_now().await?;
-            return Ok(rotated.expose_secret().to_string());
-        }
+            // Refresh-only or locally uncertain access state: do the silent
+            // exchange and return the rotated bearer.
+            if let Some(source) = self.current_source()?
+                && source.refresh_policy() == RefreshPolicy::IfRefreshable
+                && (requirement == AuthRequirement::TokenRequired
+                    || requirement == AuthRequirement::SessionRequired
+                    || requirement == AuthRequirement::AnonymousAllowed)
+            {
+                let rotated = self.refresh_now().await?;
+                return Ok(rotated.expose_secret().to_string());
+            }
 
-        match requirement {
-            AuthRequirement::SessionRequired => Err(LpmError::SessionExpired),
-            _ => Err(LpmError::AuthRequired),
-        }
+            match requirement {
+                AuthRequirement::SessionRequired => Err(LpmError::SessionExpired),
+                _ => Err(LpmError::AuthRequired),
+            }
+        })
     }
 
     /// Create a manager that resolves only the refresh-backed session stored
@@ -805,40 +807,42 @@ impl SessionManager {
     /// `Ok(None)` for `AnonymousAllowed` or as `Err(AuthRequired)` for
     /// `TokenRequired` / `SessionRequired`. This makes it impossible
     /// to send `Authorization: Bearer ` (empty bearer) headers.
-    pub async fn token_for(
-        &self,
+    pub fn token_for<'fut>(
+        &'fut self,
         requirement: AuthRequirement,
-    ) -> Result<Option<SecretString>, LpmError> {
-        // `token_for` is the canonical "I need a bearer to make a request"
-        // entry point, so this is where deferred keychain classification
-        // fires. First call pays the macOS Keychain IPC; subsequent calls
-        // are cache hits.
-        self.ensure_classified()?;
-        let cached = self.state.cached.read().ok().and_then(|g| g.clone());
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<SecretString>, LpmError>> {
+        Box::pin(async move {
+            // `token_for` is the canonical "I need a bearer to make a request"
+            // entry point, so this is where deferred keychain classification
+            // fires. First call pays the macOS Keychain IPC; subsequent calls
+            // are cache hits.
+            self.ensure_classified()?;
+            let cached = self.state.cached.read().ok().and_then(|g| g.clone());
 
-        match requirement {
-            AuthRequirement::AnonymousAllowed => Ok(cached.and_then(non_empty)),
-            AuthRequirement::TokenRequired => match cached.and_then(non_empty) {
-                Some(secret) => Ok(Some(secret)),
-                None => Err(LpmError::AuthRequired),
-            },
-            AuthRequirement::SessionRequired => match cached {
-                Some(cached)
-                    if cached.source.is_session_backed()
-                        && !cached.secret.expose_secret().is_empty() =>
-                {
-                    match cached.refresh_state {
-                        RefreshState::Available => Ok(Some(cached.secret)),
-                        RefreshState::Unchecked => {
-                            self.load_refresh_token()?;
-                            Ok(Some(cached.secret))
+            match requirement {
+                AuthRequirement::AnonymousAllowed => Ok(cached.and_then(non_empty)),
+                AuthRequirement::TokenRequired => match cached.and_then(non_empty) {
+                    Some(secret) => Ok(Some(secret)),
+                    None => Err(LpmError::AuthRequired),
+                },
+                AuthRequirement::SessionRequired => match cached {
+                    Some(cached)
+                        if cached.source.is_session_backed()
+                            && !cached.secret.expose_secret().is_empty() =>
+                    {
+                        match cached.refresh_state {
+                            RefreshState::Available => Ok(Some(cached.secret)),
+                            RefreshState::Unchecked => {
+                                self.load_refresh_token()?;
+                                Ok(Some(cached.secret))
+                            }
+                            RefreshState::NotRefreshable => Err(LpmError::SessionExpired),
                         }
-                        RefreshState::NotRefreshable => Err(LpmError::SessionExpired),
                     }
-                }
-                Some(_) | None => Err(LpmError::SessionExpired),
-            },
-        }
+                    Some(_) | None => Err(LpmError::SessionExpired),
+                },
+            }
+        })
     }
 
     #[cfg(test)]
@@ -906,58 +910,62 @@ impl SessionManager {
     /// the refresh runs on its own task and stores what the Registry
     /// answers, and [`crate::finish_refreshes_before_exit`] waits
     /// for that as the process exits.
-    pub async fn refresh_now(&self) -> Result<SecretString, LpmError> {
-        // Source must be refresh-eligible.
-        let source = self.current_source()?.ok_or(LpmError::SessionExpired)?;
-        if source.refresh_policy() != RefreshPolicy::IfRefreshable {
-            return Err(LpmError::SessionExpired);
-        }
+    pub fn refresh_now<'fut>(
+        &'fut self,
+    ) -> lpm_common::BoxFuture<'fut, Result<SecretString, LpmError>> {
+        Box::pin(async move {
+            // Source must be refresh-eligible.
+            let source = self.current_source()?.ok_or(LpmError::SessionExpired)?;
+            if source.refresh_policy() != RefreshPolicy::IfRefreshable {
+                return Err(LpmError::SessionExpired);
+            }
 
-        // Snapshot the rotation generation BEFORE taking the lock.
-        // If it advances while we wait, a peer rotated for us and we
-        // can return their result without an extra HTTP call.
-        let gen_before = self.state.refresh_generation.load(Ordering::Acquire);
+            // Snapshot the rotation generation BEFORE taking the lock.
+            // If it advances while we wait, a peer rotated for us and we
+            // can return their result without an extra HTTP call.
+            let gen_before = self.state.refresh_generation.load(Ordering::Acquire);
 
-        // Single-flight: serialize concurrent refresh attempts.
-        let single_flight = Arc::clone(&self.state.refresh_lock).lock_owned().await;
+            // Single-flight: serialize concurrent refresh attempts.
+            let single_flight = Arc::clone(&self.state.refresh_lock).lock_owned().await;
 
-        if self.state.refresh_generation.load(Ordering::Acquire) != gen_before
-            && let Some(secret) = self.cached_non_empty_refreshable_secret()
-        {
-            return Ok(secret);
-        }
+            if self.state.refresh_generation.load(Ordering::Acquire) != gen_before
+                && let Some(secret) = self.cached_non_empty_refreshable_secret()
+            {
+                return Ok(secret);
+            }
 
-        let refresh_before_process_lock = self.load_refresh_token()?;
-        let access_before_process_lock = self.load_access_token()?;
-        let lock_path = session_lock_path(&self.state.registry_url).map_err(|error| {
-            LpmError::CredentialStorage(format!("failed to resolve session lock: {error}"))
-        })?;
-        // The Registry spends the stored refresh token once it answers, so
-        // the rest runs on its own task: a caller that stops waiting, at a
-        // deadline or because the command was interrupted, doesn't cut it
-        // short, and the process waits for it as it exits.
-        // The task holds the single-flight gate too, so the next caller
-        // waits for this refresh and reuses its session instead of
-        // spending the rotated token again.
-        let session = self.share();
-        match tokio::spawn(async move {
-            let _single_flight = single_flight;
-            session
-                .refresh_under_session_lock(
-                    lock_path,
-                    refresh_before_process_lock,
-                    access_before_process_lock,
-                )
-                .await
+            let refresh_before_process_lock = self.load_refresh_token()?;
+            let access_before_process_lock = self.load_access_token()?;
+            let lock_path = session_lock_path(&self.state.registry_url).map_err(|error| {
+                LpmError::CredentialStorage(format!("failed to resolve session lock: {error}"))
+            })?;
+            // The Registry spends the stored refresh token once it answers, so
+            // the rest runs on its own task: a caller that stops waiting, at a
+            // deadline or because the command was interrupted, doesn't cut it
+            // short, and the process waits for it as it exits.
+            // The task holds the single-flight gate too, so the next caller
+            // waits for this refresh and reuses its session instead of
+            // spending the rotated token again.
+            let session = self.share();
+            match tokio::spawn(async move {
+                let _single_flight = single_flight;
+                session
+                    .refresh_under_session_lock(
+                        lock_path,
+                        refresh_before_process_lock,
+                        access_before_process_lock,
+                    )
+                    .await
+            })
+            .await
+            {
+                Ok(refreshed) => refreshed,
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(error) => Err(LpmError::Internal(format!(
+                    "the session refresh stopped before it finished: {error}"
+                ))),
+            }
         })
-        .await
-        {
-            Ok(refreshed) => refreshed,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => Err(LpmError::Internal(format!(
-                "the session refresh stopped before it finished: {error}"
-            ))),
-        }
     }
 
     /// The part of [`Self::refresh_now`] that holds the cross-process session

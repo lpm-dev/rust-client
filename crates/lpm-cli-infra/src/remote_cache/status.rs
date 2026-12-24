@@ -304,12 +304,16 @@ pub(super) fn remote_status(
     }
 }
 
-pub async fn fetch_lpm_account_status(
+pub type LpmAccountStatusResult = Result<(Option<u64>, Option<u64>, Option<String>), String>;
+
+pub fn fetch_lpm_account_status(
     session: Option<Arc<lpm_auth::SessionManager>>,
-) -> Result<(Option<u64>, Option<u64>, Option<String>), String> {
-    let client = super::config::resolve_lpm_client(None, session)?;
-    let fetched = client.fetch_status_async().await?;
-    Ok((fetched.usage_bytes, fetched.limit_bytes, fetched.status))
+) -> lpm_common::BoxFuture<'static, LpmAccountStatusResult> {
+    Box::pin(async move {
+        let client = super::config::resolve_lpm_client(None, session)?;
+        let fetched = client.fetch_status_async().await?;
+        Ok((fetched.usage_bytes, fetched.limit_bytes, fetched.status))
+    })
 }
 
 /// Drops the checks `lpm sessions` badges rely on, once a login or logout

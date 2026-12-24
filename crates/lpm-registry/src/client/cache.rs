@@ -1351,104 +1351,110 @@ impl RegistryClient {
 
     /// Read fresh routed metadata without issuing a network request.
     /// Exact-version documents are excluded because they do not establish tag state.
-    pub async fn cached_package_metadata(
-        &self,
-        name: &str,
-        route: &crate::UpstreamRoute,
-    ) -> Option<Arc<PackageMetadata>> {
-        if let Some(metadata) = self.npm_metadata_memory_cache(name, route) {
-            return Some(metadata);
-        }
-        let key = self.routed_metadata_storage_cache_key(name, route)?;
-        let (metadata, _) = self.read_metadata_cache_async(&key).await?;
-        if metadata.name != name
-            || metadata
-                .versions
-                .values()
-                .any(|version| version.name != name)
-        {
-            return None;
-        }
-        Some(Arc::new(metadata))
+    pub fn cached_package_metadata<'fut>(
+        &'fut self,
+        name: &'fut str,
+        route: &'fut crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Option<Arc<PackageMetadata>>> {
+        Box::pin(async move {
+            if let Some(metadata) = self.npm_metadata_memory_cache(name, route) {
+                return Some(metadata);
+            }
+            let key = self.routed_metadata_storage_cache_key(name, route)?;
+            let (metadata, _) = self.read_metadata_cache_async(&key).await?;
+            if metadata.name != name
+                || metadata
+                    .versions
+                    .values()
+                    .any(|version| version.name != name)
+            {
+                return None;
+            }
+            Some(Arc::new(metadata))
+        })
     }
 
     /// Read only the `dist-tags` and per-version `os`/`cpu`/`libc` fields of a
     /// cached packument without decoding full `PackageMetadata`.
-    pub async fn cached_platform_metadata(
-        &self,
-        name: &str,
-        route: &crate::UpstreamRoute,
-    ) -> Option<CachedPlatformMetadata> {
-        if let Some(metadata) = self.npm_metadata_memory_cache(name, route) {
-            let versions = metadata
-                .versions
-                .iter()
-                .map(|(ver, meta)| {
-                    (
-                        ver.clone(),
-                        CachedPlatformVersion {
-                            name: meta.name.clone(),
-                            os: meta.os.clone(),
-                            cpu: meta.cpu.clone(),
-                            libc: meta.libc.clone(),
-                        },
-                    )
-                })
-                .collect();
-            return Some(CachedPlatformMetadata {
-                name: metadata.name.clone(),
-                dist_tags: metadata.dist_tags.clone(),
-                versions,
-            });
-        }
-        let key = self.routed_metadata_storage_cache_key(name, route)?;
-        let (metadata, _) = self
-            .read_metadata_cache_as_async::<CachedPlatformMetadata>(&key)
-            .await?;
-        if metadata.name != name
-            || metadata
-                .versions
-                .values()
-                .any(|version| version.name != name)
-        {
-            return None;
-        }
-        Some(metadata)
+    pub fn cached_platform_metadata<'fut>(
+        &'fut self,
+        name: &'fut str,
+        route: &'fut crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Option<CachedPlatformMetadata>> {
+        Box::pin(async move {
+            if let Some(metadata) = self.npm_metadata_memory_cache(name, route) {
+                let versions = metadata
+                    .versions
+                    .iter()
+                    .map(|(ver, meta)| {
+                        (
+                            ver.clone(),
+                            CachedPlatformVersion {
+                                name: meta.name.clone(),
+                                os: meta.os.clone(),
+                                cpu: meta.cpu.clone(),
+                                libc: meta.libc.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                return Some(CachedPlatformMetadata {
+                    name: metadata.name.clone(),
+                    dist_tags: metadata.dist_tags.clone(),
+                    versions,
+                });
+            }
+            let key = self.routed_metadata_storage_cache_key(name, route)?;
+            let (metadata, _) = self
+                .read_metadata_cache_as_async::<CachedPlatformMetadata>(&key)
+                .await?;
+            if metadata.name != name
+                || metadata
+                    .versions
+                    .values()
+                    .any(|version| version.name != name)
+            {
+                return None;
+            }
+            Some(metadata)
+        })
     }
 
     /// Read only the peer/optional/bundled dependency fields for one cached
     /// package version via streaming partial-struct deserialization.
-    pub async fn cached_version_manifest_summary(
-        &self,
-        name: &str,
-        version: &str,
-        route: &crate::UpstreamRoute,
-    ) -> Option<CachedVersionManifestSummary> {
-        if let Some(metadata) = self.npm_metadata_memory_cache(name, route) {
-            let version_meta = metadata.version(version)?;
-            return Some(CachedVersionManifestSummary {
-                peer_dependencies: version_meta.peer_dependencies.clone(),
-                peer_dependencies_meta: version_meta.peer_dependencies_meta.clone(),
-                optional_dependencies: version_meta.optional_dependencies.clone(),
-                bundle_dependencies: version_meta.bundle_dependencies.clone(),
-            });
-        }
-        let key = self.routed_metadata_storage_cache_key(name, route)?;
-        let (mut metadata, _) = self
-            .read_metadata_cache_as_async::<PartialManifestPackument>(&key)
-            .await?;
-        if metadata.name != name {
-            return None;
-        }
-        let version_meta = metadata.versions.remove(version)?;
-        if version_meta.name != name {
-            return None;
-        }
-        Some(CachedVersionManifestSummary {
-            peer_dependencies: version_meta.peer_dependencies,
-            peer_dependencies_meta: version_meta.peer_dependencies_meta,
-            optional_dependencies: version_meta.optional_dependencies,
-            bundle_dependencies: version_meta.bundle_dependencies,
+    pub fn cached_version_manifest_summary<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+        route: &'fut crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Option<CachedVersionManifestSummary>> {
+        Box::pin(async move {
+            if let Some(metadata) = self.npm_metadata_memory_cache(name, route) {
+                let version_meta = metadata.version(version)?;
+                return Some(CachedVersionManifestSummary {
+                    peer_dependencies: version_meta.peer_dependencies.clone(),
+                    peer_dependencies_meta: version_meta.peer_dependencies_meta.clone(),
+                    optional_dependencies: version_meta.optional_dependencies.clone(),
+                    bundle_dependencies: version_meta.bundle_dependencies.clone(),
+                });
+            }
+            let key = self.routed_metadata_storage_cache_key(name, route)?;
+            let (mut metadata, _) = self
+                .read_metadata_cache_as_async::<PartialManifestPackument>(&key)
+                .await?;
+            if metadata.name != name {
+                return None;
+            }
+            let version_meta = metadata.versions.remove(version)?;
+            if version_meta.name != name {
+                return None;
+            }
+            Some(CachedVersionManifestSummary {
+                peer_dependencies: version_meta.peer_dependencies,
+                peer_dependencies_meta: version_meta.peer_dependencies_meta,
+                optional_dependencies: version_meta.optional_dependencies,
+                bundle_dependencies: version_meta.bundle_dependencies,
+            })
         })
     }
 
@@ -2149,52 +2155,57 @@ impl RegistryClient {
     /// packages: filters `names` down to those that do NOT already have a usable
     /// cached entry, offloading header reads to `spawn_blocking` under
     /// `--prefer-offline`.
-    pub async fn filter_uncached_worker_names(&self, names: Vec<String>) -> Vec<String> {
-        if names.is_empty() || !self.prefer_offline() {
-            return names;
-        }
-        let fallback = names.clone();
-        let window = self.prefer_offline_max_staleness;
-        let items: Vec<(String, Option<std::path::PathBuf>)> = names
-            .into_iter()
-            .map(|name| {
-                let path = self
-                    .batch_metadata_cache_key(&name)
-                    .and_then(|key| self.cache_path(&key));
-                (name, path)
-            })
-            .collect();
-        tokio::task::spawn_blocking(move || {
-            items
+    pub fn filter_uncached_worker_names<'fut>(
+        &'fut self,
+        names: Vec<String>,
+    ) -> lpm_common::BoxFuture<'fut, Vec<String>> {
+        Box::pin(async move {
+            if names.is_empty() || !self.prefer_offline() {
+                return names;
+            }
+            let fallback = names.clone();
+            let window = self.prefer_offline_max_staleness;
+            let items: Vec<(String, Option<std::path::PathBuf>)> = names
                 .into_iter()
-                .filter_map(|(name, path)| {
-                    let usable = path.as_deref().is_some_and(|p| {
-                        let Ok(meta) = std::fs::symlink_metadata(p) else {
-                            return false;
-                        };
-                        if !meta.file_type().is_file() {
-                            return false;
-                        }
-                        if meta
-                            .modified()
-                            .ok()
-                            .and_then(remaining_cache_freshness)
-                            .is_some()
-                        {
-                            return true;
-                        }
-                        window.is_some_and(|w| {
-                            open_metadata_cache_entry(p)
-                                .and_then(|entry| entry.effective_remaining_freshness(Some(w)))
-                                .is_some()
-                        })
-                    });
-                    (!usable).then_some(name)
+                .map(|name| {
+                    let path = self
+                        .batch_metadata_cache_key(&name)
+                        .and_then(|key| self.cache_path(&key));
+                    (name, path)
                 })
-                .collect()
+                .collect();
+            tokio::task::spawn_blocking(move || {
+                items
+                    .into_iter()
+                    .filter_map(|(name, path)| {
+                        let usable = path.as_deref().is_some_and(|p| {
+                            let Ok(meta) = std::fs::symlink_metadata(p) else {
+                                return false;
+                            };
+                            if !meta.file_type().is_file() {
+                                return false;
+                            }
+                            if meta
+                                .modified()
+                                .ok()
+                                .and_then(remaining_cache_freshness)
+                                .is_some()
+                            {
+                                return true;
+                            }
+                            window.is_some_and(|w| {
+                                open_metadata_cache_entry(p)
+                                    .and_then(|entry| entry.effective_remaining_freshness(Some(w)))
+                                    .is_some()
+                            })
+                        });
+                        (!usable).then_some(name)
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or(fallback)
         })
-        .await
-        .unwrap_or(fallback)
     }
 
     /// Read cached metadata if it exists, is within TTL, and starts with
@@ -3482,8 +3493,10 @@ impl RegistryClient {
     /// Drain and await every pending fire-and-forget metadata cache
     /// write spawned by this client (or any clone sharing its
     /// `pending_cache_writes` tracker).
-    pub async fn flush_pending_cache_writes(&self) {
-        self.pending_cache_writes.flush().await;
+    pub fn flush_pending_cache_writes<'fut>(&'fut self) -> lpm_common::BoxFuture<'fut, ()> {
+        Box::pin(async move {
+            self.pending_cache_writes.flush().await;
+        })
     }
 }
 

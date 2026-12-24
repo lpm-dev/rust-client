@@ -478,24 +478,26 @@ fn record_fatal_error(slot: &Mutex<Option<BridgeError>>, error: BridgeError) {
 
 /// Runs a managed tunnel for one verified running dev session until stopped via
 /// SIGTERM/SIGINT, stdin EOF, session exit, or relay disconnect.
-pub async fn run_internal_session_tunnel(
-    client: &RegistryClient,
-    relay_url: &str,
-    session_id_raw: &str,
+pub fn run_internal_session_tunnel<'fut>(
+    client: &'fut RegistryClient,
+    relay_url: &'fut str,
+    session_id_raw: &'fut str,
     generation: u64,
     public: bool,
-) -> i32 {
-    emit_event(&SessionTunnelEvent::Connecting);
-    match run_inner(client, relay_url, session_id_raw, generation, public).await {
-        Ok(()) => {
-            emit_event(&SessionTunnelEvent::Stopped);
-            0
+) -> lpm_common::BoxFuture<'fut, i32> {
+    Box::pin(async move {
+        emit_event(&SessionTunnelEvent::Connecting);
+        match run_inner(client, relay_url, session_id_raw, generation, public).await {
+            Ok(()) => {
+                emit_event(&SessionTunnelEvent::Stopped);
+                0
+            }
+            Err(error) => {
+                error.emit();
+                1
+            }
         }
-        Err(error) => {
-            error.emit();
-            1
-        }
-    }
+    })
 }
 
 async fn run_inner(

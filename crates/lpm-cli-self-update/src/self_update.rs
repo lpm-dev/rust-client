@@ -69,186 +69,191 @@ const FAILURE_BACKOFF: Duration = Duration::from_secs(60 * 60);
 ///
 /// Version discovery probes the installed or requested channel's npm
 /// dist-tag first and falls back to the matching GitHub release.
-pub async fn run(
+pub fn run(
     json_output: bool,
     refresh: bool,
     requested_channel: Option<ReleaseChannel>,
-) -> Result<(), LpmError> {
-    let started = Instant::now();
-    let account_home = canonical_account_home()?;
-    let current_executable = canonical_current_executable()?;
-    let _operation_lock = try_acquire_self_update_lock(&account_home)?.ok_or_else(|| {
-        LpmError::SelfUpdate(
-            "another self-update operation is already running; wait for it to finish and retry"
-                .to_string(),
-        )
-    })?;
-    let current = crate::build_version::version();
-    let channel = ReleaseChannel::from_installed_version(current);
-    let target_channel = requested_channel.unwrap_or(channel);
-    let channel_changed = channel != target_channel;
+) -> lpm_common::LocalBoxFuture<'static, Result<(), LpmError>> {
+    Box::pin(async move {
+        let started = Instant::now();
+        let account_home = canonical_account_home()?;
+        let current_executable = canonical_current_executable()?;
+        let _operation_lock = try_acquire_self_update_lock(&account_home)?.ok_or_else(|| {
+            LpmError::SelfUpdate(
+                "another self-update operation is already running; wait for it to finish and retry"
+                    .to_string(),
+            )
+        })?;
+        let current = crate::build_version::version();
+        let channel = ReleaseChannel::from_installed_version(current);
+        let target_channel = requested_channel.unwrap_or(channel);
+        let channel_changed = channel != target_channel;
 
-    let cache_path = Some(account_home.join(".lpm").join("update-check.json"));
-    let mut cache = cache_path
-        .as_deref()
-        .and_then(read_cache_at)
-        .unwrap_or_default();
+        let cache_path = Some(account_home.join(".lpm").join("update-check.json"));
+        let mut cache = cache_path
+            .as_deref()
+            .and_then(read_cache_at)
+            .unwrap_or_default();
 
-    if !json_output {
-        install_ui::phase("Checking for updates");
-    }
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    // Three-way decision before touching the network:
-    //   (a) recent success → use cached version (cache hit).
-    //   (b) recent failure → refuse without probing. Stale cached
-    //       version (if any) is intentionally NOT used here: the user
-    //       asked to upgrade right now and we should not silently
-    //       install whatever we last saw an hour or a day ago.
-    //   (c) otherwise → probe.
-    // `--refresh` bypasses both (a) and (b).
-    let cache_hit = !refresh
-        && !cache.latest_for(target_channel).is_empty()
-        && target_channel.accepts_version(cache.latest_for(target_channel))
-        && cache.last_check_for(target_channel) > 0
-        && now.saturating_sub(cache.last_check_for(target_channel)) < LOOKUP_TTL.as_secs();
-
-    let in_failure_backoff = !refresh
-        && !cache_hit
-        && cache.last_failure_check_for(target_channel) > 0
-        && now.saturating_sub(cache.last_failure_check_for(target_channel))
-            < FAILURE_BACKOFF.as_secs();
-
-    if in_failure_backoff {
-        let elapsed = now.saturating_sub(cache.last_failure_check_for(target_channel));
-        let remaining = FAILURE_BACKOFF.as_secs().saturating_sub(elapsed);
-        // SelfUpdatePaused — not Network. The failure isn't a live
-        // transport problem; it's a local cache decision to back off.
-        // The variant's help text surfaces `--refresh` so we don't have
-        // to repeat that hint inside the message body.
-        return Err(LpmError::SelfUpdatePaused(format!(
-            "last attempt failed {} ago, retrying automatically in {}",
-            humanize_seconds(elapsed),
-            humanize_seconds(remaining),
-        )));
-    }
-
-    let latest = if cache_hit {
-        cache.latest_for(target_channel).to_owned()
-    } else {
-        match probe_release(target_channel, &mut cache).await {
-            Ok(FetchOutcome::Fresh { version }) | Ok(FetchOutcome::NotModified { version }) => {
-                if let Some(p) = cache_path.as_deref() {
-                    let _ = write_cache_at(p, &cache);
-                }
-                version
-            }
-            Err(e) => {
-                // Persist the failure so this command AND the banner
-                // staleness gate both back off on the next invocation.
-                if let Some(p) = cache_path.as_deref() {
-                    let _ = write_cache_at(p, &cache);
-                }
-                return Err(lookup_error_to_lpm(e));
-            }
+        if !json_output {
+            install_ui::phase("Checking for updates");
         }
-    };
 
-    if !json_output {
-        eprintln!("    {}   {}", install_ui::dim("current"), current.dimmed());
-        eprintln!(
-            "    {}    {}",
-            install_ui::dim("latest"),
-            install_ui::status_ok(&latest)
-        );
-        eprintln!(
-            "    {}   {}",
-            install_ui::dim("release channel"),
-            target_channel.as_str().cyan()
-        );
-    }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
 
-    let rosetta_status = detect_rosetta_migration_status(&account_home);
-    let same_version_rosetta_migration = latest == current
-        && !channel_changed
-        && rosetta_status == RosettaMigrationStatus::MigrateToArm64
-        && update_site(&account_home, &current_executable)
-            .ok()
-            .and_then(|site| {
-                detect_install_method_from_path_with_roots(
-                    Some(&current_executable),
-                    &site.install_roots,
-                )
-                .ok()
-            })
-            .is_some_and(|method| {
-                should_migrate_rosetta_same_version(
-                    current,
-                    &latest,
-                    channel,
-                    target_channel,
-                    rosetta_status,
-                    &method,
-                )
-            });
+        // Three-way decision before touching the network:
+        //   (a) recent success → use cached version (cache hit).
+        //   (b) recent failure → refuse without probing. Stale cached
+        //       version (if any) is intentionally NOT used here: the user
+        //       asked to upgrade right now and we should not silently
+        //       install whatever we last saw an hour or a day ago.
+        //   (c) otherwise → probe.
+        // `--refresh` bypasses both (a) and (b).
+        let cache_hit = !refresh
+            && !cache.latest_for(target_channel).is_empty()
+            && target_channel.accepts_version(cache.latest_for(target_channel))
+            && cache.last_check_for(target_channel) > 0
+            && now.saturating_sub(cache.last_check_for(target_channel)) < LOOKUP_TTL.as_secs();
 
-    if !should_install_update(current, &latest, channel, target_channel)
-        && !same_version_rosetta_migration
-    {
-        #[cfg(windows)]
-        let sandbox_helper =
-            refresh_stale_sandbox_helper(current, &current_executable, &account_home, !json_output)
-                .await;
-        #[cfg(windows)]
-        remove_what_earlier_updates_left(&current_executable);
-        if json_output {
-            #[cfg_attr(not(windows), expect(unused_mut))]
-            let mut json = serde_json::json!({
-                "success": true,
-                "current": current,
-                "latest": latest,
-                "up_to_date": true,
-                "cache_hit": cache_hit,
-                "channel": channel.as_str(),
-                "target_channel": target_channel.as_str(),
-                "channel_changed": channel_changed,
-                "duration_ms": started.elapsed().as_millis() as u64,
-            });
-            #[cfg(windows)]
-            if let Some(report) = &sandbox_helper {
-                json["sandbox_helper"] = report.to_json();
-            }
-            println!("{}", serde_json::to_string_pretty(&json)?);
-        } else if latest == current {
-            install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
-                "Done · already on {} version {}",
-                install_ui::status_ok("latest"),
-                install_ui::yellow(current)
-            ));
-            print_rosetta_stay_x64_note(rosetta_status, None);
+        let in_failure_backoff = !refresh
+            && !cache_hit
+            && cache.last_failure_check_for(target_channel) > 0
+            && now.saturating_sub(cache.last_failure_check_for(target_channel))
+                < FAILURE_BACKOFF.as_secs();
+
+        if in_failure_backoff {
+            let elapsed = now.saturating_sub(cache.last_failure_check_for(target_channel));
+            let remaining = FAILURE_BACKOFF.as_secs().saturating_sub(elapsed);
+            // SelfUpdatePaused — not Network. The failure isn't a live
+            // transport problem; it's a local cache decision to back off.
+            // The variant's help text surfaces `--refresh` so we don't have
+            // to repeat that hint inside the message body.
+            return Err(LpmError::SelfUpdatePaused(format!(
+                "last attempt failed {} ago, retrying automatically in {}",
+                humanize_seconds(elapsed),
+                humanize_seconds(remaining),
+            )));
+        }
+
+        let latest = if cache_hit {
+            cache.latest_for(target_channel).to_owned()
         } else {
-            install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
-                "Done · current version {} is newer than {} release {}",
-                install_ui::yellow(current),
-                install_ui::status_ok("latest"),
-                install_ui::dim(&latest)
-            ));
-            print_rosetta_stay_x64_note(rosetta_status, None);
-        }
-        return Ok(());
-    }
+            match probe_release(target_channel, &mut cache).await {
+                Ok(FetchOutcome::Fresh { version }) | Ok(FetchOutcome::NotModified { version }) => {
+                    if let Some(p) = cache_path.as_deref() {
+                        let _ = write_cache_at(p, &cache);
+                    }
+                    version
+                }
+                Err(e) => {
+                    // Persist the failure so this command AND the banner
+                    // staleness gate both back off on the next invocation.
+                    if let Some(p) = cache_path.as_deref() {
+                        let _ = write_cache_at(p, &cache);
+                    }
+                    return Err(lookup_error_to_lpm(e));
+                }
+            }
+        };
 
-    let UpdateSite {
-        working_dir,
-        project_root,
-        environment_exclusion_root,
-        install_roots,
-    } = update_site(&account_home, &current_executable)?;
-    #[cfg(windows)]
+        if !json_output {
+            eprintln!("    {}   {}", install_ui::dim("current"), current.dimmed());
+            eprintln!(
+                "    {}    {}",
+                install_ui::dim("latest"),
+                install_ui::status_ok(&latest)
+            );
+            eprintln!(
+                "    {}   {}",
+                install_ui::dim("release channel"),
+                target_channel.as_str().cyan()
+            );
+        }
+
+        let rosetta_status = detect_rosetta_migration_status(&account_home);
+        let same_version_rosetta_migration = latest == current
+            && !channel_changed
+            && rosetta_status == RosettaMigrationStatus::MigrateToArm64
+            && update_site(&account_home, &current_executable)
+                .ok()
+                .and_then(|site| {
+                    detect_install_method_from_path_with_roots(
+                        Some(&current_executable),
+                        &site.install_roots,
+                    )
+                    .ok()
+                })
+                .is_some_and(|method| {
+                    should_migrate_rosetta_same_version(
+                        current,
+                        &latest,
+                        channel,
+                        target_channel,
+                        rosetta_status,
+                        &method,
+                    )
+                });
+
+        if !should_install_update(current, &latest, channel, target_channel)
+            && !same_version_rosetta_migration
+        {
+            #[cfg(windows)]
+            let sandbox_helper = refresh_stale_sandbox_helper(
+                current,
+                &current_executable,
+                &account_home,
+                !json_output,
+            )
+            .await;
+            #[cfg(windows)]
+            remove_what_earlier_updates_left(&current_executable);
+            if json_output {
+                #[cfg_attr(not(windows), expect(unused_mut))]
+                let mut json = serde_json::json!({
+                    "success": true,
+                    "current": current,
+                    "latest": latest,
+                    "up_to_date": true,
+                    "cache_hit": cache_hit,
+                    "channel": channel.as_str(),
+                    "target_channel": target_channel.as_str(),
+                    "channel_changed": channel_changed,
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                });
+                #[cfg(windows)]
+                if let Some(report) = &sandbox_helper {
+                    json["sandbox_helper"] = report.to_json();
+                }
+                println!("{}", serde_json::to_string_pretty(&json)?);
+            } else if latest == current {
+                install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
+                    "Done · already on {} version {}",
+                    install_ui::status_ok("latest"),
+                    install_ui::yellow(current)
+                ));
+                print_rosetta_stay_x64_note(rosetta_status, None);
+            } else {
+                install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
+                    "Done · current version {} is newer than {} release {}",
+                    install_ui::yellow(current),
+                    install_ui::status_ok("latest"),
+                    install_ui::dim(&latest)
+                ));
+                print_rosetta_stay_x64_note(rosetta_status, None);
+            }
+            return Ok(());
+        }
+
+        let UpdateSite {
+            working_dir,
+            project_root,
+            environment_exclusion_root,
+            install_roots,
+        } = update_site(&account_home, &current_executable)?;
+        #[cfg(windows)]
     let _installation_lock =
         windows_trust::try_acquire_installation_lock(&current_executable)?.ok_or_else(|| {
             LpmError::SelfUpdate(
@@ -256,235 +261,240 @@ pub async fn run(
                     .to_string(),
             )
         })?;
-    let method =
-        detect_install_method_from_path_with_roots(Some(&current_executable), &install_roots)?;
-    method.ensure_channel_supported(target_channel)?;
-    let cargo_install_root = if method == InstallMethod::Cargo {
-        Some(cargo_install_root(&current_executable)?)
-    } else {
-        None
-    };
-    let cargo_source_commit = if method == InstallMethod::Cargo {
-        let client = release_http_client()?;
-        Some(
-            fetch_verified_release_manifest(&client, &latest, !json_output)
-                .await?
-                .source_commit,
-        )
-    } else {
-        None
-    };
-    let external_update_command = method.external_update_command_with_root(
-        &latest,
-        cargo_source_commit.as_deref(),
-        cargo_install_root.as_deref(),
-    )?;
-    let sanitized_path = sanitized_path_for_method(
-        &method,
-        environment_exclusion_root.as_deref(),
-        std::env::var_os("PATH").as_deref(),
-    )?;
-    let bound_update_command = external_update_command
-        .as_ref()
-        .map(|command| {
-            let sanitized_path = sanitized_path.as_deref().ok_or_else(|| {
-                LpmError::SelfUpdate("package-manager update has no sanitized PATH".to_string())
-            })?;
-            BoundUpdateCommand::bind(
-                command.program,
-                &command.args,
-                sanitized_path,
-                project_root.as_deref(),
-                environment_exclusion_root.as_deref(),
-                &account_home,
-                &current_executable,
-            )
-        })
-        .transpose()?;
-    let version_probe = if method == InstallMethod::Standalone {
-        None
-    } else {
-        Some(VersionProbe::bind_and_preflight(
-            method == InstallMethod::Cargo,
-            current,
-            &current_executable,
-            &working_dir,
-            sanitized_path.as_deref().ok_or_else(|| {
-                LpmError::SelfUpdate("package-manager probe has no sanitized PATH".to_string())
-            })?,
-            project_root.as_deref(),
-            &account_home,
-        )?)
-    };
-    if let (Some(command), Some(probe)) = (&bound_update_command, &version_probe) {
-        command.ensure_owns_launcher(probe, &method)?;
-    }
-
-    // Package-manager JSON is plan-only, but a successful plan is still
-    // bound to the launcher and verified owning manager before emission.
-    if json_output && !matches!(method, InstallMethod::Standalone) {
-        let command = external_update_command.as_ref().ok_or_else(|| {
-            LpmError::SelfUpdate("package-manager plan has no update command".to_string())
-        })?;
-        let bound_command = bound_update_command.as_ref().ok_or_else(|| {
-            LpmError::SelfUpdate("package-manager plan has no bound update command".to_string())
-        })?;
-        let json = serde_json::json!({
-            "success": true,
-            "current": current,
-            "latest": latest,
-            "up_to_date": false,
-            "install_method": method.name(),
-            "update_command": bound_command.render_verified_plan()?,
-            "update_shell": command.shell(),
-            "update_program": bound_command.verified_program_utf8()?,
-            "update_args": bound_command.args_utf8()?,
-            "applied": false,
-            "launcher_verified": true,
-            "manager_target_verified": true,
-            "cache_hit": cache_hit,
-            "channel": channel.as_str(),
-            "target_channel": target_channel.as_str(),
-            "channel_changed": channel_changed,
-            "duration_ms": started.elapsed().as_millis() as u64,
-        });
-        println!("{}", serde_json::to_string_pretty(&json)?);
-        return Ok(());
-    }
-
-    if !json_output {
-        eprintln!(
-            "    {}   {}",
-            install_ui::dim("install method"),
-            method.name().cyan()
-        );
-        if let Some(command) = bound_update_command.as_ref() {
-            install_ui::phase(if cfg!(windows) {
-                "PowerShell update command"
-            } else {
-                "POSIX shell update command"
-            });
-            if let Ok(update_command) = command.render_verified_plan() {
-                eprintln!("    {}", install_ui::yellow(&update_command));
-            } else {
-                eprintln!(
-                    "    {}",
-                    install_ui::dim(
-                        "exact command contains a non-UTF-8 path and cannot be rendered safely"
-                    )
-                );
-            }
+        let method =
+            detect_install_method_from_path_with_roots(Some(&current_executable), &install_roots)?;
+        method.ensure_channel_supported(target_channel)?;
+        let cargo_install_root = if method == InstallMethod::Cargo {
+            Some(cargo_install_root(&current_executable)?)
         } else {
-            install_ui::phase("Built-in signed updater");
+            None
+        };
+        let cargo_source_commit = if method == InstallMethod::Cargo {
+            let client = release_http_client()?;
+            Some(
+                fetch_verified_release_manifest(&client, &latest, !json_output)
+                    .await?
+                    .source_commit,
+            )
+        } else {
+            None
+        };
+        let external_update_command = method.external_update_command_with_root(
+            &latest,
+            cargo_source_commit.as_deref(),
+            cargo_install_root.as_deref(),
+        )?;
+        let sanitized_path = sanitized_path_for_method(
+            &method,
+            environment_exclusion_root.as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        )?;
+        let bound_update_command = external_update_command
+            .as_ref()
+            .map(|command| {
+                let sanitized_path = sanitized_path.as_deref().ok_or_else(|| {
+                    LpmError::SelfUpdate("package-manager update has no sanitized PATH".to_string())
+                })?;
+                BoundUpdateCommand::bind(
+                    command.program,
+                    &command.args,
+                    sanitized_path,
+                    project_root.as_deref(),
+                    environment_exclusion_root.as_deref(),
+                    &account_home,
+                    &current_executable,
+                )
+            })
+            .transpose()?;
+        let version_probe = if method == InstallMethod::Standalone {
+            None
+        } else {
+            Some(VersionProbe::bind_and_preflight(
+                method == InstallMethod::Cargo,
+                current,
+                &current_executable,
+                &working_dir,
+                sanitized_path.as_deref().ok_or_else(|| {
+                    LpmError::SelfUpdate("package-manager probe has no sanitized PATH".to_string())
+                })?,
+                project_root.as_deref(),
+                &account_home,
+            )?)
+        };
+        if let (Some(command), Some(probe)) = (&bound_update_command, &version_probe) {
+            command.ensure_owns_launcher(probe, &method)?;
+        }
+
+        // Package-manager JSON is plan-only, but a successful plan is still
+        // bound to the launcher and verified owning manager before emission.
+        if json_output && !matches!(method, InstallMethod::Standalone) {
+            let command = external_update_command.as_ref().ok_or_else(|| {
+                LpmError::SelfUpdate("package-manager plan has no update command".to_string())
+            })?;
+            let bound_command = bound_update_command.as_ref().ok_or_else(|| {
+                LpmError::SelfUpdate("package-manager plan has no bound update command".to_string())
+            })?;
+            let json = serde_json::json!({
+                "success": true,
+                "current": current,
+                "latest": latest,
+                "up_to_date": false,
+                "install_method": method.name(),
+                "update_command": bound_command.render_verified_plan()?,
+                "update_shell": command.shell(),
+                "update_program": bound_command.verified_program_utf8()?,
+                "update_args": bound_command.args_utf8()?,
+                "applied": false,
+                "launcher_verified": true,
+                "manager_target_verified": true,
+                "cache_hit": cache_hit,
+                "channel": channel.as_str(),
+                "target_channel": target_channel.as_str(),
+                "channel_changed": channel_changed,
+                "duration_ms": started.elapsed().as_millis() as u64,
+            });
+            println!("{}", serde_json::to_string_pretty(&json)?);
+            return Ok(());
+        }
+
+        if !json_output {
             eprintln!(
-                "    {}",
-                install_ui::dim("Sigstore verification and atomic replacement are enforced")
+                "    {}   {}",
+                install_ui::dim("install method"),
+                method.name().cyan()
             );
-            if rosetta_status == RosettaMigrationStatus::MigrateToArm64 {
+            if let Some(command) = bound_update_command.as_ref() {
+                install_ui::phase(if cfg!(windows) {
+                    "PowerShell update command"
+                } else {
+                    "POSIX shell update command"
+                });
+                if let Ok(update_command) = command.render_verified_plan() {
+                    eprintln!("    {}", install_ui::yellow(&update_command));
+                } else {
+                    eprintln!(
+                        "    {}",
+                        install_ui::dim(
+                            "exact command contains a non-UTF-8 path and cannot be rendered safely"
+                        )
+                    );
+                }
+            } else {
+                install_ui::phase("Built-in signed updater");
                 eprintln!(
                     "    {}",
-                    install_ui::dim("Migrating from Rosetta (x64) to native Apple Silicon (arm64)")
+                    install_ui::dim("Sigstore verification and atomic replacement are enforced")
                 );
+                if rosetta_status == RosettaMigrationStatus::MigrateToArm64 {
+                    eprintln!(
+                        "    {}",
+                        install_ui::dim(
+                            "Migrating from Rosetta (x64) to native Apple Silicon (arm64)"
+                        )
+                    );
+                }
+            }
+            if method != InstallMethod::Standalone
+                || rosetta_status == RosettaMigrationStatus::BlockedByX64Node
+            {
+                print_rosetta_stay_x64_note(rosetta_status, Some(&method));
             }
         }
-        if method != InstallMethod::Standalone
-            || rosetta_status == RosettaMigrationStatus::BlockedByX64Node
-        {
-            print_rosetta_stay_x64_note(rosetta_status, Some(&method));
-        }
-    }
 
-    let mut standalone_update: Option<StandaloneUpdate> = None;
-    match method {
-        InstallMethod::Npm
-        | InstallMethod::Pnpm
-        | InstallMethod::Bun
-        | InstallMethod::Yarn
-        | InstallMethod::Volta
-        | InstallMethod::Homebrew
-        | InstallMethod::Cargo => {
-            let command = bound_update_command.as_ref().ok_or_else(|| {
-                LpmError::SelfUpdate(format!(
-                    "{} update has no package-manager command",
-                    method.name()
-                ))
-            })?;
-            command.run()?;
-            version_probe
-                .as_ref()
-                .ok_or_else(|| {
-                    LpmError::SelfUpdate("package-manager update has no version probe".to_string())
-                })?
-                .verify_requested(&latest)?;
-        }
-        InstallMethod::Standalone => {
-            standalone_update = Some(
-                run_standalone_update(
-                    &latest,
-                    &current_executable,
-                    &account_home,
-                    target_channel,
-                    !json_output,
-                )
-                .await?,
-            );
-        }
-    }
-
-    // Post-upgrade cache stamp policy:
-    // - Standalone: we downloaded the exact tag → safe to stamp.
-    // - Cargo and npm-registry managers install a pinned source/version.
-    // Every package-manager path is stamped only after the bound public
-    // launcher reports this exact version.
-    if let Some(p) = cache_path.as_deref() {
+        let mut standalone_update: Option<StandaloneUpdate> = None;
         match method {
-            InstallMethod::Standalone
-            | InstallMethod::Cargo
-            | InstallMethod::Npm
+            InstallMethod::Npm
             | InstallMethod::Pnpm
             | InstallMethod::Bun
             | InstallMethod::Yarn
             | InstallMethod::Volta
-            | InstallMethod::Homebrew => {
-                cache.record_success_for(target_channel, latest.clone(), now);
-                let _ = write_cache_at(p, &cache);
+            | InstallMethod::Homebrew
+            | InstallMethod::Cargo => {
+                let command = bound_update_command.as_ref().ok_or_else(|| {
+                    LpmError::SelfUpdate(format!(
+                        "{} update has no package-manager command",
+                        method.name()
+                    ))
+                })?;
+                command.run()?;
+                version_probe
+                    .as_ref()
+                    .ok_or_else(|| {
+                        LpmError::SelfUpdate(
+                            "package-manager update has no version probe".to_string(),
+                        )
+                    })?
+                    .verify_requested(&latest)?;
+            }
+            InstallMethod::Standalone => {
+                standalone_update = Some(
+                    run_standalone_update(
+                        &latest,
+                        &current_executable,
+                        &account_home,
+                        target_channel,
+                        !json_output,
+                    )
+                    .await?,
+                );
             }
         }
-    }
 
-    if json_output {
-        let update = standalone_update.as_ref().ok_or_else(|| {
-            LpmError::SelfUpdate(
-                "standalone self-update completed without an attestation audit".to_string(),
-            )
-        })?;
-        let mut json = serde_json::json!({
-            "success": true,
-            "current": current,
-            "latest": latest,
-            "up_to_date": false,
-            "install_method": method.name(),
-            "cache_hit": cache_hit,
-            "channel": channel.as_str(),
-            "target_channel": target_channel.as_str(),
-            "channel_changed": channel_changed,
-            "applied": true,
-            "verified": true,
-            "attestation": audit_json(&update.audit),
-            "duration_ms": started.elapsed().as_millis() as u64,
-        });
-        if let Some(sandbox_helper) = &update.sandbox_helper {
-            json["sandbox_helper"] = sandbox_helper.clone();
+        // Post-upgrade cache stamp policy:
+        // - Standalone: we downloaded the exact tag → safe to stamp.
+        // - Cargo and npm-registry managers install a pinned source/version.
+        // Every package-manager path is stamped only after the bound public
+        // launcher reports this exact version.
+        if let Some(p) = cache_path.as_deref() {
+            match method {
+                InstallMethod::Standalone
+                | InstallMethod::Cargo
+                | InstallMethod::Npm
+                | InstallMethod::Pnpm
+                | InstallMethod::Bun
+                | InstallMethod::Yarn
+                | InstallMethod::Volta
+                | InstallMethod::Homebrew => {
+                    cache.record_success_for(target_channel, latest.clone(), now);
+                    let _ = write_cache_at(p, &cache);
+                }
+            }
         }
-        println!("{}", serde_json::to_string_pretty(&json)?);
-    } else {
-        install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
-            "Done · LPM updated to {}",
-            install_ui::yellow(&latest)
-        ));
-    }
 
-    Ok(())
+        if json_output {
+            let update = standalone_update.as_ref().ok_or_else(|| {
+                LpmError::SelfUpdate(
+                    "standalone self-update completed without an attestation audit".to_string(),
+                )
+            })?;
+            let mut json = serde_json::json!({
+                "success": true,
+                "current": current,
+                "latest": latest,
+                "up_to_date": false,
+                "install_method": method.name(),
+                "cache_hit": cache_hit,
+                "channel": channel.as_str(),
+                "target_channel": target_channel.as_str(),
+                "channel_changed": channel_changed,
+                "applied": true,
+                "verified": true,
+                "attestation": audit_json(&update.audit),
+                "duration_ms": started.elapsed().as_millis() as u64,
+            });
+            if let Some(sandbox_helper) = &update.sandbox_helper {
+                json["sandbox_helper"] = sandbox_helper.clone();
+            }
+            println!("{}", serde_json::to_string_pretty(&json)?);
+        } else {
+            install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
+                "Done · LPM updated to {}",
+                install_ui::yellow(&latest)
+            ));
+        }
+
+        Ok(())
+    })
 }
 
 /// The `PATH` value `path`, sanitized, that a package-manager update runs
@@ -3787,122 +3797,124 @@ pub struct StagedVersionInstall {
 /// If `expected_manifest_sha256` is provided (from a `+sha256.<hex>` suffix in
 /// `packageManager`), verifies that `SHA256SUMS.txt` matches it in addition to
 /// Sigstore verification.
-pub async fn stage_verified_version_into(
-    version: &str,
-    staging_dir: &Path,
-    expected_manifest_sha256: Option<&str>,
+pub fn stage_verified_version_into<'fut>(
+    version: &'fut str,
+    staging_dir: &'fut Path,
+    expected_manifest_sha256: Option<&'fut str>,
     human_output: bool,
-) -> Result<StagedVersionInstall, LpmError> {
-    #[cfg(target_os = "macos")]
-    let staging_anchor = staging_dir.join(".lpm-release-asset.zip");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let staging_anchor = staging_dir.join("lpm");
-    #[cfg(windows)]
-    let staging_anchor = staging_dir.join("lpm.exe");
+) -> lpm_common::BoxFuture<'fut, Result<StagedVersionInstall, LpmError>> {
+    Box::pin(async move {
+        #[cfg(target_os = "macos")]
+        let staging_anchor = staging_dir.join(".lpm-release-asset.zip");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let staging_anchor = staging_dir.join("lpm");
+        #[cfg(windows)]
+        let staging_anchor = staging_dir.join("lpm.exe");
 
-    let assets = verify_and_stage_for_standalone_inner(
-        version,
-        &staging_anchor,
-        expected_manifest_sha256,
-        human_output,
-    )
-    .await
-    .map_err(StagingFailure::into_error)?;
+        let assets = verify_and_stage_for_standalone_inner(
+            version,
+            &staging_anchor,
+            expected_manifest_sha256,
+            human_output,
+        )
+        .await
+        .map_err(StagingFailure::into_error)?;
 
-    let manifest_sha256 = assets.audit.manifest_sha256.clone();
-    let asset_sha256 = assets.audit.asset_sha256.clone();
-    let signed_at = assets.audit.signed_at.to_rfc3339();
+        let manifest_sha256 = assets.audit.manifest_sha256.clone();
+        let asset_sha256 = assets.audit.asset_sha256.clone();
+        let signed_at = assets.audit.signed_at.to_rfc3339();
 
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
 
-        let staged_bundle =
+            let staged_bundle =
+                check_staged_asset(&assets.staged_binary, ReleaseChannel::Stable, || {
+                    stage_macos_bundle(assets.staged_binary.temporary.path(), staging_dir)
+                })?;
+            probe_staged_macos_bundle(&staged_bundle, version, ReleaseChannel::Stable)?;
+            let final_app = staging_dir.join(MACOS_APP_NAME);
+            std::fs::rename(&staged_bundle.app_bundle, &final_app)?;
+            let executable_path = final_app.join(MACOS_INTERNAL_EXECUTABLE);
+            std::fs::set_permissions(&executable_path, std::fs::Permissions::from_mode(0o555))?;
+            let installed_fingerprint = validate_macos_app_bundle(&final_app)?;
+            staged_bundle
+                .fingerprint
+                .confirm_same_bundle(&installed_fingerprint)?;
+            Ok(StagedVersionInstall {
+                executable_path,
+                manifest_sha256,
+                asset_sha256,
+                signed_at,
+                cdhash: installed_fingerprint.cdhash,
+            })
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
             check_staged_asset(&assets.staged_binary, ReleaseChannel::Stable, || {
-                stage_macos_bundle(assets.staged_binary.temporary.path(), staging_dir)
+                VersionProbe::verify_staged_version(&assets.staged_binary.temporary, version)
             })?;
-        probe_staged_macos_bundle(&staged_bundle, version, ReleaseChannel::Stable)?;
-        let final_app = staging_dir.join(MACOS_APP_NAME);
-        std::fs::rename(&staged_bundle.app_bundle, &final_app)?;
-        let executable_path = final_app.join(MACOS_INTERNAL_EXECUTABLE);
-        std::fs::set_permissions(&executable_path, std::fs::Permissions::from_mode(0o555))?;
-        let installed_fingerprint = validate_macos_app_bundle(&final_app)?;
-        staged_bundle
-            .fingerprint
-            .confirm_same_bundle(&installed_fingerprint)?;
-        Ok(StagedVersionInstall {
-            executable_path,
-            manifest_sha256,
-            asset_sha256,
-            signed_at,
-            cdhash: installed_fingerprint.cdhash,
-        })
-    }
+            ensure_staged_file_unchanged(
+                &assets.staged_binary.temporary,
+                &assets.staged_binary.sha256,
+            )?;
+            std::fs::set_permissions(
+                assets.staged_binary.temporary.path(),
+                std::fs::Permissions::from_mode(0o555),
+            )?;
+            let executable_path = staging_dir.join("lpm");
+            assets
+                .staged_binary
+                .temporary
+                .persist(&executable_path)
+                .map_err(|error| LpmError::Io(error.error))?;
+            Ok(StagedVersionInstall {
+                executable_path,
+                manifest_sha256,
+                asset_sha256,
+                signed_at,
+            })
+        }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
+        #[cfg(windows)]
+        {
+            check_staged_asset(&assets.staged_binary, ReleaseChannel::Stable, || {
+                VersionProbe::verify_staged_version(&assets.staged_binary.temporary, version)
+            })?;
+            ensure_staged_file_unchanged(
+                &assets.staged_binary.temporary,
+                &assets.staged_binary.sha256,
+            )?;
+            let executable_path = staging_dir.join("lpm.exe");
+            assets
+                .staged_binary
+                .temporary
+                .persist(&executable_path)
+                .map_err(|error| LpmError::Io(error.error))?;
 
-        check_staged_asset(&assets.staged_binary, ReleaseChannel::Stable, || {
-            VersionProbe::verify_staged_version(&assets.staged_binary.temporary, version)
-        })?;
-        ensure_staged_file_unchanged(
-            &assets.staged_binary.temporary,
-            &assets.staged_binary.sha256,
-        )?;
-        std::fs::set_permissions(
-            assets.staged_binary.temporary.path(),
-            std::fs::Permissions::from_mode(0o555),
-        )?;
-        let executable_path = staging_dir.join("lpm");
-        assets
-            .staged_binary
-            .temporary
-            .persist(&executable_path)
-            .map_err(|error| LpmError::Io(error.error))?;
-        Ok(StagedVersionInstall {
-            executable_path,
-            manifest_sha256,
-            asset_sha256,
-            signed_at,
-        })
-    }
-
-    #[cfg(windows)]
-    {
-        check_staged_asset(&assets.staged_binary, ReleaseChannel::Stable, || {
-            VersionProbe::verify_staged_version(&assets.staged_binary.temporary, version)
-        })?;
-        ensure_staged_file_unchanged(
-            &assets.staged_binary.temporary,
-            &assets.staged_binary.sha256,
-        )?;
-        let executable_path = staging_dir.join("lpm.exe");
-        assets
-            .staged_binary
-            .temporary
-            .persist(&executable_path)
-            .map_err(|error| LpmError::Io(error.error))?;
-
-        let (helper_path, helper_sha256) = match assets.staged_helper {
-            Some(staged_helper) => {
-                let (path, sha) = staged_helper.persist_into_staged_dir()?;
-                (Some(path), Some(sha))
-            }
-            None => (None, None),
-        };
-        let mut perms = std::fs::metadata(&executable_path)?.permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&executable_path, perms)?;
-        Ok(StagedVersionInstall {
-            executable_path,
-            manifest_sha256,
-            asset_sha256,
-            signed_at,
-            helper_path,
-            helper_sha256,
-        })
-    }
+            let (helper_path, helper_sha256) = match assets.staged_helper {
+                Some(staged_helper) => {
+                    let (path, sha) = staged_helper.persist_into_staged_dir()?;
+                    (Some(path), Some(sha))
+                }
+                None => (None, None),
+            };
+            let mut perms = std::fs::metadata(&executable_path)?.permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&executable_path, perms)?;
+            Ok(StagedVersionInstall {
+                executable_path,
+                manifest_sha256,
+                asset_sha256,
+                signed_at,
+                helper_path,
+                helper_sha256,
+            })
+        }
+    })
 }
 
 #[cfg(test)]

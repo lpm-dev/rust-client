@@ -14,37 +14,39 @@ pub struct PairingSession {
 }
 
 /// Fetch a pending pairing session to get the browser's P-256 public key.
-pub async fn get_pairing_session(
-    registry_url: &str,
-    auth_token: &str,
-    code: &str,
-) -> Result<PairingSession, SyncError> {
-    let client = sync_http_client()?;
-    let url = format!("{registry_url}/api/vault/pair/{}", url_path_segment(code));
+pub fn get_pairing_session<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    code: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<PairingSession, SyncError>> {
+    Box::pin(async move {
+        let client = sync_http_client()?;
+        let url = format!("{registry_url}/api/vault/pair/{}", url_path_segment(code));
 
-    let response = client
-        .get(&url)
-        .bearer_auth(auth_token)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(super::http::network_error)?;
+        let response = client
+            .get(&url)
+            .bearer_auth(auth_token)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(super::http::network_error)?;
 
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = read_capped_error_text(response).await;
-        return Err(SyncError::http(status, format!("pairing error: {body}")));
-    }
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = read_capped_error_text(response).await;
+            return Err(SyncError::http(status, format!("pairing error: {body}")));
+        }
 
-    let session: PairingSession = read_capped_json(response).await?;
-    if !matches!(session.protocol_version, 4 | 5) {
-        return Err(format!(
-            "pairing protocol 4 or 5 is required; server returned protocol {}",
-            session.protocol_version
-        )
-        .into());
-    }
-    Ok(session)
+        let session: PairingSession = read_capped_json(response).await?;
+        if !matches!(session.protocol_version, 4 | 5) {
+            return Err(format!(
+                "pairing protocol 4 or 5 is required; server returned protocol {}",
+                session.protocol_version
+            )
+            .into());
+        }
+        Ok(session)
+    })
 }
 
 /// Identity and protocol confirmed before approving a browser pairing.
@@ -55,49 +57,53 @@ pub struct PairingRequest<'a> {
 }
 
 /// Stage the CLI public key before displaying the ECDH-derived SAS.
-pub async fn stage_pairing(
-    registry_url: &str,
-    auth_token: &str,
-    pairing: &PairingRequest<'_>,
-    ephemeral_public_key: &str,
-) -> Result<(), SyncError> {
-    post_pairing(
-        registry_url,
-        auth_token,
-        pairing.code,
-        serde_json::json!({
-            "action": "stage",
-            "expectedPrincipalId": pairing.expected_principal_id,
-            "protocolVersion": pairing.protocol_version,
-            "ephemeralPublicKey": ephemeral_public_key,
-        }),
-        "staging",
-    )
-    .await
+pub fn stage_pairing<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    pairing: &'fut PairingRequest<'fut>,
+    ephemeral_public_key: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(), SyncError>> {
+    Box::pin(async move {
+        post_pairing(
+            registry_url,
+            auth_token,
+            pairing.code,
+            serde_json::json!({
+                "action": "stage",
+                "expectedPrincipalId": pairing.expected_principal_id,
+                "protocolVersion": pairing.protocol_version,
+                "ephemeralPublicKey": ephemeral_public_key,
+            }),
+            "staging",
+        )
+        .await
+    })
 }
 
 /// Release encrypted key material only after user SAS confirmation.
-pub async fn approve_pairing(
-    registry_url: &str,
-    auth_token: &str,
-    pairing: &PairingRequest<'_>,
-    encrypted_wrapping_key: &str,
-    ephemeral_public_key: &str,
-) -> Result<(), SyncError> {
-    post_pairing(
-        registry_url,
-        auth_token,
-        pairing.code,
-        serde_json::json!({
-            "action": "approve",
-            "expectedPrincipalId": pairing.expected_principal_id,
-            "protocolVersion": pairing.protocol_version,
-            "encryptedWrappingKey": encrypted_wrapping_key,
-            "ephemeralPublicKey": ephemeral_public_key,
-        }),
-        "approval",
-    )
-    .await
+pub fn approve_pairing<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    pairing: &'fut PairingRequest<'fut>,
+    encrypted_wrapping_key: &'fut str,
+    ephemeral_public_key: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(), SyncError>> {
+    Box::pin(async move {
+        post_pairing(
+            registry_url,
+            auth_token,
+            pairing.code,
+            serde_json::json!({
+                "action": "approve",
+                "expectedPrincipalId": pairing.expected_principal_id,
+                "protocolVersion": pairing.protocol_version,
+                "encryptedWrappingKey": encrypted_wrapping_key,
+                "ephemeralPublicKey": ephemeral_public_key,
+            }),
+            "approval",
+        )
+        .await
+    })
 }
 
 async fn post_pairing(
@@ -132,48 +138,52 @@ async fn post_pairing(
 }
 
 /// Revoke all browser pairings for the authenticated user.
-pub async fn unpair_all(
-    registry_url: &str,
-    auth_token: &str,
-    expected_principal_id: &str,
-) -> Result<(), SyncError> {
-    unpair_all_with_client(
-        sync_http_client()?,
-        registry_url,
-        auth_token,
-        expected_principal_id,
-    )
-    .await
+pub fn unpair_all<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    expected_principal_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(), SyncError>> {
+    Box::pin(async move {
+        unpair_all_with_client(
+            sync_http_client()?,
+            registry_url,
+            auth_token,
+            expected_principal_id,
+        )
+        .await
+    })
 }
 
 /// [`unpair_all`] over `client`, for a caller that builds its own client,
 /// such as one with `.npmrc` TLS settings.
-pub async fn unpair_all_with_client(
-    client: &reqwest::Client,
-    registry_url: &str,
-    auth_token: &str,
-    expected_principal_id: &str,
-) -> Result<(), SyncError> {
-    let url = format!("{registry_url}/api/vault/pair/revoke-all");
+pub fn unpair_all_with_client<'fut>(
+    client: &'fut reqwest::Client,
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    expected_principal_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(), SyncError>> {
+    Box::pin(async move {
+        let url = format!("{registry_url}/api/vault/pair/revoke-all");
 
-    let response = client
-        .post(&url)
-        .bearer_auth(auth_token)
-        .json(&serde_json::json!({
-            "expectedPrincipalId": expected_principal_id,
-        }))
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(super::http::network_error)?;
+        let response = client
+            .post(&url)
+            .bearer_auth(auth_token)
+            .json(&serde_json::json!({
+                "expectedPrincipalId": expected_principal_id,
+            }))
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(super::http::network_error)?;
 
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = read_capped_error_text(response).await;
-        return Err(SyncError::http(status, format!("unpair failed: {body}")));
-    }
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = read_capped_error_text(response).await;
+            return Err(SyncError::http(status, format!("unpair failed: {body}")));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]

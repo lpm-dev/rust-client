@@ -458,8 +458,8 @@ fn security_sensitive_client_paths_keep_shared_builders() {
         "self.http.for_url_no_build(&url)",
     );
     for publish in [
-        "pub async fn publish_package(",
-        "pub async fn publish_approved_package(",
+        "pub fn publish_package<'fut>(",
+        "pub fn publish_approved_package<'fut>(",
     ] {
         assert_body_contains(&registry_api, publish, "self.send_publish(");
     }

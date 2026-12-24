@@ -23,35 +23,37 @@ impl RegistryClient {
     /// registry ignores the range and sends it. A verified map that omits
     /// `version` ends the lookup, and a cached map counts only when it lists
     /// `version`.
-    pub async fn npm_release_times_listing_version(
-        &self,
-        name: &str,
-        version: &str,
-    ) -> Option<Arc<ReleaseTimeMetadata>> {
-        let versions = [version];
-        let listing = self
-            .get_npm_release_times_direct_full_inner_with_strategy(
-                name,
-                true,
-                None,
-                Some(SuffixRangeStrategy::ListingVersions {
-                    versions: &versions,
-                }),
-            )
-            .await
-            .ok()
-            .map(|timed| timed.metadata)
-            .filter(|metadata| {
-                metadata.matches_package(name)
-                    && metadata.time.get(version).is_some_and(|published| {
-                        time::OffsetDateTime::parse(
-                            published,
-                            &time::format_description::well_known::Rfc3339,
-                        )
-                        .is_ok()
-                    })
-            });
-        crate::timing::record_exact_release_time_lookup(listing.is_some());
-        listing
+    pub fn npm_release_times_listing_version<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Option<Arc<ReleaseTimeMetadata>>> {
+        Box::pin(async move {
+            let versions = [version];
+            let listing = self
+                .get_npm_release_times_direct_full_inner_with_strategy(
+                    name,
+                    true,
+                    None,
+                    Some(SuffixRangeStrategy::ListingVersions {
+                        versions: &versions,
+                    }),
+                )
+                .await
+                .ok()
+                .map(|timed| timed.metadata)
+                .filter(|metadata| {
+                    metadata.matches_package(name)
+                        && metadata.time.get(version).is_some_and(|published| {
+                            time::OffsetDateTime::parse(
+                                published,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .is_ok()
+                        })
+                });
+            crate::timing::record_exact_release_time_lookup(listing.is_some());
+            listing
+        })
     }
 }

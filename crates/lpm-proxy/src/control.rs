@@ -37,182 +37,198 @@ fn write_registry(
 }
 
 #[cfg(unix)]
-pub async fn serve_control_default() -> Result<(), ProxyError> {
-    serve_control_default_with_options(ProxyDaemonOptions::default()).await
+pub fn serve_control_default() -> lpm_common::BoxFuture<'static, Result<(), ProxyError>> {
+    Box::pin(async move { serve_control_default_with_options(ProxyDaemonOptions::default()).await })
 }
 
 #[cfg(unix)]
-pub async fn serve_control_default_with_options(
+pub fn serve_control_default_with_options(
     options: ProxyDaemonOptions,
-) -> Result<(), ProxyError> {
-    let root =
-        lpm_common::LpmRoot::from_env().map_err(|err| ProxyError::StatePath(err.to_string()))?;
-    ensure_lpm_root(root.root())?;
-    serve_control_at_path_with_options(&root.proxy_socket(), &root.proxy_state(), options).await
+) -> lpm_common::BoxFuture<'static, Result<(), ProxyError>> {
+    Box::pin(async move {
+        let root = lpm_common::LpmRoot::from_env()
+            .map_err(|err| ProxyError::StatePath(err.to_string()))?;
+        ensure_lpm_root(root.root())?;
+        serve_control_at_path_with_options(&root.proxy_socket(), &root.proxy_state(), options).await
+    })
 }
 
 #[cfg(windows)]
-pub async fn serve_control_default() -> Result<(), ProxyError> {
-    serve_control_default_with_options(ProxyDaemonOptions::default()).await
+pub fn serve_control_default() -> lpm_common::BoxFuture<'static, Result<(), ProxyError>> {
+    Box::pin(async move { serve_control_default_with_options(ProxyDaemonOptions::default()).await })
 }
 
 #[cfg(windows)]
-pub async fn serve_control_default_with_options(
+pub fn serve_control_default_with_options(
     options: ProxyDaemonOptions,
-) -> Result<(), ProxyError> {
-    let root =
-        lpm_common::LpmRoot::from_env().map_err(|err| ProxyError::StatePath(err.to_string()))?;
-    ensure_lpm_root(root.root())?;
-    let pipe_names = proxy_pipe_names_for_root(root.root());
-    serve_control_at_first_pipe(&pipe_names, &root.proxy_state(), options).await
+) -> lpm_common::BoxFuture<'static, Result<(), ProxyError>> {
+    Box::pin(async move {
+        let root = lpm_common::LpmRoot::from_env()
+            .map_err(|err| ProxyError::StatePath(err.to_string()))?;
+        ensure_lpm_root(root.root())?;
+        let pipe_names = proxy_pipe_names_for_root(root.root());
+        serve_control_at_first_pipe(&pipe_names, &root.proxy_state(), options).await
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
-pub async fn serve_control_default() -> Result<(), ProxyError> {
-    Err(ProxyError::IpcUnsupported)
+pub fn serve_control_default() -> lpm_common::BoxFuture<'static, Result<(), ProxyError>> {
+    Box::pin(async move { Err(ProxyError::IpcUnsupported) })
 }
 
 #[cfg(not(any(unix, windows)))]
-pub async fn serve_control_default_with_options(
+pub fn serve_control_default_with_options(
     _options: ProxyDaemonOptions,
-) -> Result<(), ProxyError> {
-    Err(ProxyError::IpcUnsupported)
+) -> lpm_common::BoxFuture<'static, Result<(), ProxyError>> {
+    Box::pin(async move { Err(ProxyError::IpcUnsupported) })
 }
 
 #[cfg(unix)]
-pub async fn serve_control_at_path(
-    socket_path: &Path,
-    state_path: &Path,
-) -> Result<(), ProxyError> {
-    serve_control_at_path_with_options(socket_path, state_path, ProxyDaemonOptions::default()).await
+pub fn serve_control_at_path<'fut>(
+    socket_path: &'fut Path,
+    state_path: &'fut Path,
+) -> lpm_common::BoxFuture<'fut, Result<(), ProxyError>> {
+    Box::pin(async move {
+        serve_control_at_path_with_options(socket_path, state_path, ProxyDaemonOptions::default())
+            .await
+    })
 }
 
 #[cfg(unix)]
-pub async fn serve_control_at_path_with_options(
-    socket_path: &Path,
-    state_path: &Path,
+pub fn serve_control_at_path_with_options<'fut>(
+    socket_path: &'fut Path,
+    state_path: &'fut Path,
     options: ProxyDaemonOptions,
-) -> Result<(), ProxyError> {
-    use tokio::net::UnixListener;
+) -> lpm_common::BoxFuture<'fut, Result<(), ProxyError>> {
+    Box::pin(async move {
+        use tokio::net::UnixListener;
 
-    if let Some(parent) = socket_path.parent() {
-        ensure_lpm_root(parent)?;
-    }
-    // Held for the daemon's life. Two starters racing after a crash would
-    // otherwise both find the old socket dead, and the second would delete
-    // the socket the first just bound, leaving a daemon nothing can reach.
-    let _daemon_lock = lpm_common::try_acquire_exclusive_lock(socket_path.with_extension("lock"))
-        .map_err(|error| ProxyError::Ipc(format!("lock the proxy daemon: {error}")))?
-        .ok_or_else(|| {
-            ProxyError::Ipc(format!(
-                "local proxy daemon already owns {}",
-                socket_path.display()
-            ))
-        })?;
-    if socket_path.exists() {
-        match send_request_to_path(socket_path, ProxyRequest::Status).await {
-            Ok(_) => {
-                return Err(ProxyError::Ipc(format!(
-                    "local proxy daemon already owns {}",
-                    socket_path.display()
-                )));
+        if let Some(parent) = socket_path.parent() {
+            ensure_lpm_root(parent)?;
+        }
+        // Held for the daemon's life. Two starters racing after a crash would
+        // otherwise both find the old socket dead, and the second would delete
+        // the socket the first just bound, leaving a daemon nothing can reach.
+        let _daemon_lock =
+            lpm_common::try_acquire_exclusive_lock(socket_path.with_extension("lock"))
+                .map_err(|error| ProxyError::Ipc(format!("lock the proxy daemon: {error}")))?
+                .ok_or_else(|| {
+                    ProxyError::Ipc(format!(
+                        "local proxy daemon already owns {}",
+                        socket_path.display()
+                    ))
+                })?;
+        if socket_path.exists() {
+            match send_request_to_path(socket_path, ProxyRequest::Status).await {
+                Ok(_) => {
+                    return Err(ProxyError::Ipc(format!(
+                        "local proxy daemon already owns {}",
+                        socket_path.display()
+                    )));
+                }
+                Err(ProxyError::IpcUnavailable(_)) => {
+                    std::fs::remove_file(socket_path)
+                        .map_err(|err| ProxyError::Ipc(format!("remove stale socket: {err}")))?;
+                }
+                Err(err) => return Err(err),
             }
-            Err(ProxyError::IpcUnavailable(_)) => {
-                std::fs::remove_file(socket_path)
-                    .map_err(|err| ProxyError::Ipc(format!("remove stale socket: {err}")))?;
+        }
+
+        let listener = UnixListener::bind(socket_path)
+            .map_err(|err| ProxyError::Ipc(format!("bind {}: {err}", socket_path.display())))?;
+        let registry = Arc::new(RwLock::new(RouteRegistry::new()));
+        let state_write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let tls_cert_store = options.tls_port.map(|_| TlsCertificateStore::default());
+        let tls_proxy = match (options.tls_port, tls_cert_store.clone()) {
+            (Some(port), Some(cert_store)) => {
+                Some(start_tls_proxy(Arc::clone(&registry), cert_store, port).await?)
             }
-            Err(err) => return Err(err),
-        }
-    }
+            _ => None,
+        };
+        let http_proxy = match options.http_port {
+            Some(port) => Some(start_http_proxy(Arc::clone(&registry), port).await?),
+            None => None,
+        };
+        let http_redirect_proxy = match (options.http_redirect_port, tls_proxy.as_ref()) {
+            (Some(port), Some(tls_proxy)) => Some(
+                start_http_redirect(
+                    Arc::clone(&registry),
+                    port,
+                    options.public_tls_port.unwrap_or(tls_proxy.port()),
+                )
+                .await?,
+            ),
+            (Some(_), None) => {
+                return Err(ProxyError::Http(
+                    "HTTP redirect listener requires a TLS listener".into(),
+                ));
+            }
+            (None, _) => None,
+        };
+        let listener_addrs = ProxyListenerAddrs {
+            public_tls_addr: options
+                .public_tls_port
+                .map(|port| format!("https://127.0.0.1:{port}")),
+            http_addr: http_proxy
+                .as_ref()
+                .map(|handle| format!("http://{}", handle.addr())),
+            http_redirect_addr: http_redirect_proxy
+                .as_ref()
+                .map(|handle| format!("http://{}", handle.addr())),
+            tls_addr: tls_proxy
+                .as_ref()
+                .map(|handle| format!("https://{}", handle.addr())),
+        };
+        write_state_file(
+            state_path,
+            &ProxyDaemonState {
+                pid: std::process::id(),
+                endpoint: Some(socket_path.display().to_string()),
+                http_addr: listener_addrs.http_addr.clone(),
+                http_redirect_addr: listener_addrs.http_redirect_addr.clone(),
+                tls_addr: listener_addrs.tls_addr.clone(),
+                public_tls_addr: listener_addrs.public_tls_addr.clone(),
+                routes: Vec::new(),
+            },
+        )?;
 
-    let listener = UnixListener::bind(socket_path)
-        .map_err(|err| ProxyError::Ipc(format!("bind {}: {err}", socket_path.display())))?;
-    let registry = Arc::new(RwLock::new(RouteRegistry::new()));
-    let state_write_lock = Arc::new(tokio::sync::Mutex::new(()));
-    let tls_cert_store = options.tls_port.map(|_| TlsCertificateStore::default());
-    let tls_proxy = match (options.tls_port, tls_cert_store.clone()) {
-        (Some(port), Some(cert_store)) => {
-            Some(start_tls_proxy(Arc::clone(&registry), cert_store, port).await?)
-        }
-        _ => None,
-    };
-    let http_proxy = match options.http_port {
-        Some(port) => Some(start_http_proxy(Arc::clone(&registry), port).await?),
-        None => None,
-    };
-    let http_redirect_proxy = match (options.http_redirect_port, tls_proxy.as_ref()) {
-        (Some(port), Some(tls_proxy)) => Some(
-            start_http_redirect(
-                Arc::clone(&registry),
-                port,
-                options.public_tls_port.unwrap_or(tls_proxy.port()),
-            )
-            .await?,
-        ),
-        (Some(_), None) => {
-            return Err(ProxyError::Http(
-                "HTTP redirect listener requires a TLS listener".into(),
-            ));
-        }
-        (None, _) => None,
-    };
-    let listener_addrs = ProxyListenerAddrs {
-        public_tls_addr: options
-            .public_tls_port
-            .map(|port| format!("https://127.0.0.1:{port}")),
-        http_addr: http_proxy
-            .as_ref()
-            .map(|handle| format!("http://{}", handle.addr())),
-        http_redirect_addr: http_redirect_proxy
-            .as_ref()
-            .map(|handle| format!("http://{}", handle.addr())),
-        tls_addr: tls_proxy
-            .as_ref()
-            .map(|handle| format!("https://{}", handle.addr())),
-    };
-    write_state_file(
-        state_path,
-        &ProxyDaemonState {
-            pid: std::process::id(),
-            endpoint: Some(socket_path.display().to_string()),
-            http_addr: listener_addrs.http_addr.clone(),
-            http_redirect_addr: listener_addrs.http_redirect_addr.clone(),
-            tls_addr: listener_addrs.tls_addr.clone(),
-            public_tls_addr: listener_addrs.public_tls_addr.clone(),
-            routes: Vec::new(),
-        },
-    )?;
-
-    let result = serve_unix_listener(
-        listener,
-        Arc::clone(&registry),
-        state_write_lock,
-        state_path,
-        socket_path,
-        listener_addrs,
-        tls_cert_store,
-    )
-    .await;
-    drop(http_redirect_proxy);
-    drop(tls_proxy);
-    drop(http_proxy);
-    let _ = std::fs::remove_file(socket_path);
-    let _ = std::fs::remove_file(state_path);
-    result
+        let result = serve_unix_listener(
+            listener,
+            Arc::clone(&registry),
+            state_write_lock,
+            state_path,
+            socket_path,
+            listener_addrs,
+            tls_cert_store,
+        )
+        .await;
+        drop(http_redirect_proxy);
+        drop(tls_proxy);
+        drop(http_proxy);
+        let _ = std::fs::remove_file(socket_path);
+        let _ = std::fs::remove_file(state_path);
+        result
+    })
 }
 
 #[cfg(windows)]
-pub async fn serve_control_at_pipe(pipe_name: &str, state_path: &Path) -> Result<(), ProxyError> {
-    serve_control_at_pipe_with_options(pipe_name, state_path, ProxyDaemonOptions::default()).await
+pub fn serve_control_at_pipe<'fut>(
+    pipe_name: &'fut str,
+    state_path: &'fut Path,
+) -> lpm_common::BoxFuture<'fut, Result<(), ProxyError>> {
+    Box::pin(async move {
+        serve_control_at_pipe_with_options(pipe_name, state_path, ProxyDaemonOptions::default())
+            .await
+    })
 }
 
 #[cfg(windows)]
-pub async fn serve_control_at_pipe_with_options(
-    pipe_name: &str,
-    state_path: &Path,
+pub fn serve_control_at_pipe_with_options<'fut>(
+    pipe_name: &'fut str,
+    state_path: &'fut Path,
     options: ProxyDaemonOptions,
-) -> Result<(), ProxyError> {
-    serve_control_at_first_pipe(&[pipe_name], state_path, options).await
+) -> lpm_common::BoxFuture<'fut, Result<(), ProxyError>> {
+    Box::pin(async move { serve_control_at_first_pipe(&[pipe_name], state_path, options).await })
 }
 
 /// Serves the control pipe `pipe_names[0]`, unless a proxy already answers

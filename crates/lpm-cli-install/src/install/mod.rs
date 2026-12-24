@@ -283,9 +283,9 @@ fn record_timing_detail_ms(bucket: &mut u128, start: Option<Instant>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_with_options(
-    client: &RegistryClient,
-    project_dir: &Path,
+pub fn run_with_options<'fut>(
+    client: &'fut RegistryClient,
+    project_dir: &'fut Path,
     json_output: bool,
     offline: bool,
     frozen_lockfile: FrozenLockfileMode,
@@ -312,7 +312,7 @@ pub async fn run_with_options(
     // the list of `package.json` files that were modified before this call.
     // Surfaced in the JSON output as `target_set` so agents can see which
     // workspace members were touched. `None` for legacy/standalone callers.
-    target_set: Option<&[String]>,
+    target_set: Option<&'fut [String]>,
     // Invariant: when `Some`, the install pipeline
     // populates the map with `name → resolved_version` for every DIRECT
     // dependency. Used by `run_add_packages` and `run_install_filtered_add`
@@ -320,7 +320,7 @@ pub async fn run_with_options(
     // over the lockfile (which can't distinguish direct from transitive
     // when the same name appears at different versions). Bare install
     // callers pass `None`.
-    direct_versions_out: Option<&mut HashMap<String, lpm_semver::Version>>,
+    direct_versions_out: Option<&'fut mut HashMap<String, lpm_semver::Version>>,
     // add-path reporting count. `Some(n)` means this install was
     // triggered by `lpm install <pkg...>` after staging `n` explicit
     // package specs into the manifest; the phase / Done lines should
@@ -363,7 +363,7 @@ pub async fn run_with_options(
     // [`crate::release_age_config::parse_duration`] before this fn runs, so
     // validation errors never make it this far.
     min_release_age_override: Option<u64>,
-    min_release_age_exclude: &[String],
+    min_release_age_exclude: &'fut [String],
     // canonicalized `--ignore-provenance-drift[-all]`
     // override (see [`crate::provenance_fetch::DriftIgnorePolicy`] for
     // the three variants). `EnforceAll` is the default; the drift gate
@@ -405,51 +405,53 @@ pub async fn run_with_options(
     // to the JSON envelope). Audit results NEVER fail the install.
     audit_after_install: bool,
     timing: bool,
-    compatibility_bin_names: &[String],
+    compatibility_bin_names: &'fut [String],
     resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
     before_cutoff_nanos: Option<i128>,
-) -> Result<InstallCompletion, LpmError> {
-    let lpm_root = lpm_common::LpmRoot::from_env()?;
-    run_with_options_with_lpm_root(
-        client,
-        project_dir,
-        json_output,
-        offline,
-        frozen_lockfile,
-        force,
-        allow_new,
-        strict_integrity,
-        cli_no_engine_strict,
-        strict_peer_dependencies_override,
-        linker_override,
-        lpm_skills_preference,
-        no_security_summary,
-        auto_build,
-        target_set,
-        direct_versions_out,
-        requested_add_count,
-        script_policy_override,
-        advisor_override,
-        min_release_age_override,
-        min_release_age_exclude,
-        drift_ignore_policy,
-        verify_policy,
-        omit_policy,
-        strict_sandbox,
-        no_sandbox,
-        verbose,
-        audit_after_install,
-        timing,
-        compatibility_bin_names,
-        true,
-        false,
-        (resolution_mode_override.is_some() || before_cutoff_nanos.is_some()).then(|| {
-            InstallCallerContext::for_resolution_mode(resolution_mode_override)
-                .with_before_cutoff_nanos(before_cutoff_nanos)
-        }),
-        lpm_root,
-    )
-    .await
+) -> lpm_common::BoxFuture<'fut, Result<InstallCompletion, LpmError>> {
+    Box::pin(async move {
+        let lpm_root = lpm_common::LpmRoot::from_env()?;
+        run_with_options_with_lpm_root(
+            client,
+            project_dir,
+            json_output,
+            offline,
+            frozen_lockfile,
+            force,
+            allow_new,
+            strict_integrity,
+            cli_no_engine_strict,
+            strict_peer_dependencies_override,
+            linker_override,
+            lpm_skills_preference,
+            no_security_summary,
+            auto_build,
+            target_set,
+            direct_versions_out,
+            requested_add_count,
+            script_policy_override,
+            advisor_override,
+            min_release_age_override,
+            min_release_age_exclude,
+            drift_ignore_policy,
+            verify_policy,
+            omit_policy,
+            strict_sandbox,
+            no_sandbox,
+            verbose,
+            audit_after_install,
+            timing,
+            compatibility_bin_names,
+            true,
+            false,
+            (resolution_mode_override.is_some() || before_cutoff_nanos.is_some()).then(|| {
+                InstallCallerContext::for_resolution_mode(resolution_mode_override)
+                    .with_before_cutoff_nanos(before_cutoff_nanos)
+            }),
+            lpm_root,
+        )
+        .await
+    })
 }
 
 /// An install's outcome, with what LPM Firewall bypass rules let through,
@@ -469,63 +471,65 @@ impl InstallOutcome<()> {
 
 /// Installs `project_dir` without output for a command that reports in its
 /// own words, as `lpm audit fix` and `lpm doctor --fix` do.
-pub async fn run_silent_for_audit_fix(
-    client: &RegistryClient,
-    project_dir: &Path,
-) -> InstallOutcome {
-    let lpm_root = match lpm_common::LpmRoot::from_env() {
-        Ok(lpm_root) => lpm_root,
-        Err(error) => {
-            return InstallOutcome {
-                result: Err(error),
-                firewall_bypassed: FirewallBypassRecord::default(),
-            };
+pub fn run_silent_for_audit_fix<'fut>(
+    client: &'fut RegistryClient,
+    project_dir: &'fut Path,
+) -> lpm_common::BoxFuture<'fut, InstallOutcome> {
+    Box::pin(async move {
+        let lpm_root = match lpm_common::LpmRoot::from_env() {
+            Ok(lpm_root) => lpm_root,
+            Err(error) => {
+                return InstallOutcome {
+                    result: Err(error),
+                    firewall_bypassed: FirewallBypassRecord::default(),
+                };
+            }
+        };
+        let firewall_bypass_report = Arc::new(FirewallBypassReport::default());
+        let result = run_with_options_with_lpm_root(
+            client,
+            project_dir,
+            true,
+            false,
+            FrozenLockfileMode::Never,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            crate::lpm_skills_config::LpmSkillsPreference::Config,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            crate::provenance_fetch::DriftIgnorePolicy::default(),
+            crate::provenance_fetch::resolve_verify_policy_no_cli(),
+            InstallOmitPolicy::default(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            false,
+            false,
+            Some(InstallCallerContext::reporting_firewall_bypasses(
+                Arc::clone(&firewall_bypass_report),
+            )),
+            lpm_root,
+        )
+        .await;
+        InstallOutcome {
+            result,
+            firewall_bypassed: firewall_bypass_report.take(),
         }
-    };
-    let firewall_bypass_report = Arc::new(FirewallBypassReport::default());
-    let result = run_with_options_with_lpm_root(
-        client,
-        project_dir,
-        true,
-        false,
-        FrozenLockfileMode::Never,
-        false,
-        false,
-        false,
-        false,
-        None,
-        None,
-        crate::lpm_skills_config::LpmSkillsPreference::Config,
-        true,
-        false,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &[],
-        crate::provenance_fetch::DriftIgnorePolicy::default(),
-        crate::provenance_fetch::resolve_verify_policy_no_cli(),
-        InstallOmitPolicy::default(),
-        false,
-        false,
-        false,
-        false,
-        false,
-        &[],
-        false,
-        false,
-        Some(InstallCallerContext::reporting_firewall_bypasses(
-            Arc::clone(&firewall_bypass_report),
-        )),
-        lpm_root,
-    )
-    .await;
-    InstallOutcome {
-        result,
-        firewall_bypassed: firewall_bypass_report.take(),
-    }
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1092,9 +1096,9 @@ impl FirewallBypassRecord {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_with_options_with_lpm_root(
-    client: &RegistryClient,
-    project_dir: &Path,
+pub fn run_with_options_with_lpm_root<'fut>(
+    client: &'fut RegistryClient,
+    project_dir: &'fut Path,
     json_output: bool,
     offline: bool,
     frozen_lockfile: FrozenLockfileMode,
@@ -1107,13 +1111,13 @@ pub async fn run_with_options_with_lpm_root(
     lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
     no_security_summary: bool,
     auto_build: bool,
-    target_set: Option<&[String]>,
-    direct_versions_out: Option<&mut HashMap<String, lpm_semver::Version>>,
+    target_set: Option<&'fut [String]>,
+    direct_versions_out: Option<&'fut mut HashMap<String, lpm_semver::Version>>,
     requested_add_count: Option<usize>,
     script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
     advisor_override: Option<String>,
     min_release_age_override: Option<u64>,
-    min_release_age_exclude: &[String],
+    min_release_age_exclude: &'fut [String],
     drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy,
     verify_policy: crate::provenance_fetch::VerifyPolicy,
     omit_policy: InstallOmitPolicy,
@@ -1122,112 +1126,127 @@ pub async fn run_with_options_with_lpm_root(
     verbose: bool,
     audit_after_install: bool,
     timing: bool,
-    compatibility_bin_names: &[String],
+    compatibility_bin_names: &'fut [String],
     emit_install_report: bool,
     // Internal stdio launchers reserve stdout for their child protocol.
     // Install diagnostics remain on stderr, but every stdout-only report
     // and lifecycle hint is suppressed until the child takes over.
     reserve_stdout: bool,
-    caller_context: Option<InstallCallerContext<'_>>,
+    caller_context: Option<InstallCallerContext<'fut>>,
     lpm_root: lpm_common::LpmRoot,
-) -> Result<InstallCompletion, LpmError> {
-    let member_installs = workspace::MemberInstallScope::enter();
-    workspace::note_installed_project(project_dir);
-    let closure_options = member_closure::MemberClosureOptions {
-        json_output: json_output || reserve_stdout,
-        offline,
-        frozen_lockfile,
-        force,
-        allow_new,
-        strict_integrity,
-        no_engine_strict: cli_no_engine_strict,
-        strict_peer_dependencies_override,
-        linker_override,
-        lpm_skills_preference,
-        no_security_summary,
-        auto_build,
-        script_policy_override,
-        advisor_override: advisor_override.clone(),
-        min_release_age_override,
-        min_release_age_exclude,
-        drift_ignore_policy: drift_ignore_policy.clone(),
-        verify_policy: verify_policy.clone(),
-        omit_policy,
-        strict_sandbox,
-        no_sandbox,
-        verbose,
-        audit_after_install,
-        skip_root_lifecycle: caller_context
-            .as_ref()
-            .is_some_and(|context| context.skip_root_lifecycle),
-        resolution_mode_override: caller_context
-            .as_ref()
-            .and_then(|context| context.resolution_mode_override),
-        before_cutoff_nanos: caller_context
-            .as_ref()
-            .and_then(|context| context.before_cutoff_nanos),
-    };
-    member_closure::validate_frozen_member_install(
-        project_dir,
-        FrozenPreflight {
-            frozen_lockfile,
-            omit_policy,
-            force,
-            // The caller runs the project's own hook, before this.
-            dev_preinstall_follows: false,
-            resolution_mode_override: closure_options.resolution_mode_override,
-        },
-    )
-    .await?;
-    boxed_future(|| {
-        member_closure::install_workspace_dependency_members(
-            client,
-            project_dir,
-            closure_options.clone(),
-        )
-    })
-    .await?;
-    let pipeline = workspace_lockfile::scope_standalone_repaired(boxed_future(|| {
-        run_install_pipeline(
-            client,
-            project_dir,
-            json_output,
+) -> lpm_common::BoxFuture<'fut, Result<InstallCompletion, LpmError>> {
+    Box::pin(async move {
+        let member_installs = workspace::MemberInstallScope::enter();
+        workspace::note_installed_project(project_dir);
+        let closure_options = member_closure::MemberClosureOptions {
+            json_output: json_output || reserve_stdout,
             offline,
             frozen_lockfile,
             force,
             allow_new,
             strict_integrity,
-            cli_no_engine_strict,
+            no_engine_strict: cli_no_engine_strict,
             strict_peer_dependencies_override,
             linker_override,
             lpm_skills_preference,
             no_security_summary,
             auto_build,
-            target_set,
-            direct_versions_out,
-            requested_add_count,
             script_policy_override,
-            advisor_override,
+            advisor_override: advisor_override.clone(),
             min_release_age_override,
             min_release_age_exclude,
-            drift_ignore_policy,
-            verify_policy,
+            drift_ignore_policy: drift_ignore_policy.clone(),
+            verify_policy: verify_policy.clone(),
             omit_policy,
             strict_sandbox,
             no_sandbox,
             verbose,
             audit_after_install,
-            timing,
-            compatibility_bin_names,
-            emit_install_report,
-            reserve_stdout,
-            caller_context,
-            lpm_root,
+            skip_root_lifecycle: caller_context
+                .as_ref()
+                .is_some_and(|context| context.skip_root_lifecycle),
+            resolution_mode_override: caller_context
+                .as_ref()
+                .and_then(|context| context.resolution_mode_override),
+            before_cutoff_nanos: caller_context
+                .as_ref()
+                .and_then(|context| context.before_cutoff_nanos),
+        };
+        member_closure::validate_frozen_member_install(
+            project_dir,
+            FrozenPreflight {
+                frozen_lockfile,
+                omit_policy,
+                force,
+                // The caller runs the project's own hook, before this.
+                dev_preinstall_follows: false,
+                resolution_mode_override: closure_options.resolution_mode_override,
+            },
         )
-    }));
-    if dependency_skills_deferred() {
-        let result = pipeline.await;
-        return boxed_future(|| {
+        .await?;
+        boxed_future(|| {
+            member_closure::install_workspace_dependency_members(
+                client,
+                project_dir,
+                closure_options.clone(),
+            )
+        })
+        .await?;
+        let pipeline = workspace_lockfile::scope_standalone_repaired(boxed_future(|| {
+            run_install_pipeline(
+                client,
+                project_dir,
+                json_output,
+                offline,
+                frozen_lockfile,
+                force,
+                allow_new,
+                strict_integrity,
+                cli_no_engine_strict,
+                strict_peer_dependencies_override,
+                linker_override,
+                lpm_skills_preference,
+                no_security_summary,
+                auto_build,
+                target_set,
+                direct_versions_out,
+                requested_add_count,
+                script_policy_override,
+                advisor_override,
+                min_release_age_override,
+                min_release_age_exclude,
+                drift_ignore_policy,
+                verify_policy,
+                omit_policy,
+                strict_sandbox,
+                no_sandbox,
+                verbose,
+                audit_after_install,
+                timing,
+                compatibility_bin_names,
+                emit_install_report,
+                reserve_stdout,
+                caller_context,
+                lpm_root,
+            )
+        }));
+        if dependency_skills_deferred() {
+            let result = pipeline.await;
+            return boxed_future(|| {
+                install_graph_linked_members_after(
+                    client,
+                    project_dir,
+                    &member_installs,
+                    closure_options,
+                    result,
+                )
+            })
+            .await;
+        }
+        let capture = report_capture::new_capture();
+        let result = report_capture::scope(capture.clone(), pipeline).await;
+        let installed = result.is_ok();
+        let result = boxed_future(|| {
             install_graph_linked_members_after(
                 client,
                 project_dir,
@@ -1237,47 +1256,34 @@ pub async fn run_with_options_with_lpm_root(
             )
         })
         .await;
-    }
-    let capture = report_capture::new_capture();
-    let result = report_capture::scope(capture.clone(), pipeline).await;
-    let installed = result.is_ok();
-    let result = boxed_future(|| {
-        install_graph_linked_members_after(
-            client,
-            project_dir,
-            &member_installs,
-            closure_options,
-            result,
-        )
-    })
-    .await;
-    let report = report_capture::take(&capture);
-    if let Ok(completion) = &result {
-        let reconciled = host::install_host().reconcile_dependency_skills(
-            project_dir,
-            lpm_skills_preference,
-            omit_policy,
-            offline,
-        );
-        if completion.is_confirmed() {
-            match report {
-                Some(mut report) => {
-                    reconciled.attach_to_json(&mut report);
-                    report_capture::emit_install_json(&report);
+        let report = report_capture::take(&capture);
+        if let Ok(completion) = &result {
+            let reconciled = host::install_host().reconcile_dependency_skills(
+                project_dir,
+                lpm_skills_preference,
+                omit_policy,
+                offline,
+            );
+            if completion.is_confirmed() {
+                match report {
+                    Some(mut report) => {
+                        reconciled.attach_to_json(&mut report);
+                        report_capture::emit_install_json(&report);
+                    }
+                    None if !json_output => reconciled.print(),
+                    None => {}
                 }
-                None if !json_output => reconciled.print(),
-                None => {}
             }
+        } else if let Some(report) = report
+            && !installed
+        {
+            // A failed install reports itself; when the members it reached fail
+            // instead, their error is the command's one outcome.
+            report_capture::emit_install_json(&report);
         }
-    } else if let Some(report) = report
-        && !installed
-    {
-        // A failed install reports itself; when the members it reached fail
-        // instead, their error is the command's one outcome.
-        report_capture::emit_install_json(&report);
-    }
-    report_capture::print_unreported_warnings(&capture);
-    result
+        report_capture::print_unreported_warnings(&capture);
+        result
+    })
 }
 
 /// `make`'s future, built in this function's own frame, boxed and its type
@@ -1327,99 +1333,101 @@ pub enum RelinkSkip {
 /// leaves the lockfile and dependency skills alone, reports nothing, and is
 /// recorded as current unless the replay withholds the record. It never
 /// waits for another install to release the project.
-pub async fn relink_local_copies(
-    client: &RegistryClient,
-    project_dir: &Path,
-    member_names: &[&str],
-    member_folders: &[PathBuf],
-) -> Result<Relinked, LpmError> {
-    let Some(record_text) = state::RecordedInstall::read_text(project_dir) else {
-        return Ok(Relinked::Skipped(RelinkSkip::Unrepeatable(
-            state::UnrepeatableInstall::NoRecord,
-        )));
-    };
-    let recorded = match state::RecordedInstall::parse(&record_text) {
-        Ok(recorded) => recorded,
-        Err(problem) => return Ok(Relinked::Skipped(RelinkSkip::Unrepeatable(problem))),
-    };
-    let Some(store_version) = recorded
-        .store_version
-        .or_else(|| installed_store_generation(project_dir))
-    else {
-        return Ok(Relinked::Skipped(RelinkSkip::StoreGenerationUnknown));
-    };
-    if !store_version.uses_virtual_store() {
-        return Ok(Relinked::Linked);
-    }
-    let lpm_root = lpm_common::LpmRoot::from_env()?;
-    let options = recorded.options.clone();
-    let linker_mode = recorded.linker_mode;
-    let refresh = Arc::new(replay::RefreshReplay::new(
-        member_names.iter().map(|name| (*name).to_owned()).collect(),
-        member_folders.to_vec(),
-        recorded,
-        record_text,
-    ));
-    let _store_generation = store_version.replay_in_process();
-    let _member_installs = workspace::MemberInstallScope::enter();
-    workspace::note_replayed_project(project_dir);
-    // JSON mode with no report keeps the relink off the terminal; the
-    // capture keeps its warnings, which the next install reports.
-    let pipeline = report_capture::scope(
-        report_capture::new_capture(),
-        workspace_lockfile::scope_standalone_repaired(Box::pin(run_install_pipeline(
-            client,
-            project_dir,
-            true, // json_output
-            true, // offline
-            FrozenLockfileMode::Never,
-            false, // force
-            false, // allow_new
-            false, // strict_integrity
-            options.no_engine_strict,
-            options.strict_peer_dependencies,
-            Some(linker_mode),
-            crate::lpm_skills_config::LpmSkillsPreference::Config,
-            true,  // no_security_summary
-            false, // auto_build
-            None,  // target_set
-            None,  // direct_versions_out
-            None,  // requested_add_count
-            options.script_policy,
-            None, // advisor_override
-            None, // min_release_age_override
-            &[],
-            crate::provenance_fetch::DriftIgnorePolicy::default(),
-            crate::provenance_fetch::resolve_verify_policy_no_cli(),
-            InstallOmitPolicy::default(),
-            options.strict_sandbox,
-            options.no_sandbox,
-            false, // verbose
-            false, // audit_after_install
-            false, // timing
-            &[],   // compatibility_bin_names
-            false, // emit_install_report
-            false, // reserve_stdout
-            None,  // caller_context
-            lpm_root,
-        ))),
-    );
-    let lock_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let installed = workspace_lockfile::without_waiting_for_install_lock(
-        Arc::clone(&lock_held),
-        replay::with_refresh(Arc::clone(&refresh), pipeline),
-    )
-    .await;
-    if lock_held.load(std::sync::atomic::Ordering::Acquire) {
-        return Ok(Relinked::Skipped(RelinkSkip::Stopped(
-            replay::ReplayStop::InstallRunning,
-        )));
-    }
-    if let Some(stop) = refresh.stopped() {
-        return Ok(Relinked::Skipped(RelinkSkip::Stopped(stop)));
-    }
-    installed?.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
-    Ok(Relinked::Refreshed)
+pub fn relink_local_copies<'fut>(
+    client: &'fut RegistryClient,
+    project_dir: &'fut Path,
+    member_names: &'fut [&'fut str],
+    member_folders: &'fut [PathBuf],
+) -> lpm_common::BoxFuture<'fut, Result<Relinked, LpmError>> {
+    Box::pin(async move {
+        let Some(record_text) = state::RecordedInstall::read_text(project_dir) else {
+            return Ok(Relinked::Skipped(RelinkSkip::Unrepeatable(
+                state::UnrepeatableInstall::NoRecord,
+            )));
+        };
+        let recorded = match state::RecordedInstall::parse(&record_text) {
+            Ok(recorded) => recorded,
+            Err(problem) => return Ok(Relinked::Skipped(RelinkSkip::Unrepeatable(problem))),
+        };
+        let Some(store_version) = recorded
+            .store_version
+            .or_else(|| installed_store_generation(project_dir))
+        else {
+            return Ok(Relinked::Skipped(RelinkSkip::StoreGenerationUnknown));
+        };
+        if !store_version.uses_virtual_store() {
+            return Ok(Relinked::Linked);
+        }
+        let lpm_root = lpm_common::LpmRoot::from_env()?;
+        let options = recorded.options.clone();
+        let linker_mode = recorded.linker_mode;
+        let refresh = Arc::new(replay::RefreshReplay::new(
+            member_names.iter().map(|name| (*name).to_owned()).collect(),
+            member_folders.to_vec(),
+            recorded,
+            record_text,
+        ));
+        let _store_generation = store_version.replay_in_process();
+        let _member_installs = workspace::MemberInstallScope::enter();
+        workspace::note_replayed_project(project_dir);
+        // JSON mode with no report keeps the relink off the terminal; the
+        // capture keeps its warnings, which the next install reports.
+        let pipeline = report_capture::scope(
+            report_capture::new_capture(),
+            workspace_lockfile::scope_standalone_repaired(Box::pin(run_install_pipeline(
+                client,
+                project_dir,
+                true, // json_output
+                true, // offline
+                FrozenLockfileMode::Never,
+                false, // force
+                false, // allow_new
+                false, // strict_integrity
+                options.no_engine_strict,
+                options.strict_peer_dependencies,
+                Some(linker_mode),
+                crate::lpm_skills_config::LpmSkillsPreference::Config,
+                true,  // no_security_summary
+                false, // auto_build
+                None,  // target_set
+                None,  // direct_versions_out
+                None,  // requested_add_count
+                options.script_policy,
+                None, // advisor_override
+                None, // min_release_age_override
+                &[],
+                crate::provenance_fetch::DriftIgnorePolicy::default(),
+                crate::provenance_fetch::resolve_verify_policy_no_cli(),
+                InstallOmitPolicy::default(),
+                options.strict_sandbox,
+                options.no_sandbox,
+                false, // verbose
+                false, // audit_after_install
+                false, // timing
+                &[],   // compatibility_bin_names
+                false, // emit_install_report
+                false, // reserve_stdout
+                None,  // caller_context
+                lpm_root,
+            ))),
+        );
+        let lock_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let installed = workspace_lockfile::without_waiting_for_install_lock(
+            Arc::clone(&lock_held),
+            replay::with_refresh(Arc::clone(&refresh), pipeline),
+        )
+        .await;
+        if lock_held.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(Relinked::Skipped(RelinkSkip::Stopped(
+                replay::ReplayStop::InstallRunning,
+            )));
+        }
+        if let Some(stop) = refresh.stopped() {
+            return Ok(Relinked::Skipped(RelinkSkip::Stopped(stop)));
+        }
+        installed?.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
+        Ok(Relinked::Refreshed)
+    })
 }
 
 /// The store generation the `node_modules` of the project at `project_dir`
@@ -1845,24 +1853,26 @@ pub fn attach_lockfile_libc_report(report: &mut serde_json::Value) {
 /// Verify `candidates`, libc rows of a lockfile already read, for `lpm
 /// fetch`, so a later install can apply the saved answers. Starts the
 /// command's report counts from zero and words its messages for a fetch.
-pub async fn verify_read_lockfile_libc(
+pub fn verify_read_lockfile_libc<'fut>(
     candidates: Vec<lpm_lockfile::LibcVerificationCandidate>,
-    project_dir: &std::path::Path,
-    client: &RegistryClient,
-    route_table: &lpm_registry::RouteTable,
+    project_dir: &'fut std::path::Path,
+    client: &'fut RegistryClient,
+    route_table: &'fut lpm_registry::RouteTable,
     json_output: bool,
-) {
-    lockfile_libc::reset_report();
-    lockfile_libc::report_for_fetch();
-    lockfile_libc::verify_candidates(
-        candidates,
-        project_dir,
-        client,
-        Some(route_table),
-        false,
-        json_output,
-    )
-    .await;
+) -> lpm_common::BoxFuture<'fut, ()> {
+    Box::pin(async move {
+        lockfile_libc::reset_report();
+        lockfile_libc::report_for_fetch();
+        lockfile_libc::verify_candidates(
+            candidates,
+            project_dir,
+            client,
+            Some(route_table),
+            false,
+            json_output,
+        )
+        .await;
+    })
 }
 
 /// Run a workspace mutation that installs, so its transaction verifies the

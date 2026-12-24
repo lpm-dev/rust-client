@@ -212,16 +212,20 @@ impl UnixForwarderGuard {
 }
 
 /// Start a loopback TCP forwarder from the rule's listener to its target.
-pub async fn start_tcp_forwarder(rule: TcpForwarderRule) -> Result<TcpForwarderHandle, ProxyError> {
-    let listener = tokio::net::TcpListener::bind(rule.listen_addr())
-        .await
-        .map_err(|err| {
-            ProxyError::Forwarder(format!(
-                "bind TCP forwarder on {}: {err}",
-                rule.listen_addr()
-            ))
-        })?;
-    start_tcp_forwarder_on_listener(listener, rule.target_addr())
+pub fn start_tcp_forwarder(
+    rule: TcpForwarderRule,
+) -> lpm_common::BoxFuture<'static, Result<TcpForwarderHandle, ProxyError>> {
+    Box::pin(async move {
+        let listener = tokio::net::TcpListener::bind(rule.listen_addr())
+            .await
+            .map_err(|err| {
+                ProxyError::Forwarder(format!(
+                    "bind TCP forwarder on {}: {err}",
+                    rule.listen_addr()
+                ))
+            })?;
+        start_tcp_forwarder_on_listener(listener, rule.target_addr())
+    })
 }
 
 /// Serve a guarded Unix loopback forwarder on an already-bound listener.

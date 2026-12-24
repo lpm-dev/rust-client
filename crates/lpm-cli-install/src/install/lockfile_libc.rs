@@ -94,19 +94,24 @@ pub async fn scope_verification<F: Future>(
 /// Verify the lockfile owning `project_root` and `extra` lockfiles, when the
 /// command runs inside [`scope_verification`]. Transactions call this under
 /// their lock, right before loading those lockfiles.
-pub async fn verify_in_transaction(project_root: &Path, extra: &[PathBuf]) {
-    let Ok(context) = CONTEXT.try_with(Arc::clone) else {
-        return;
-    };
-    verify_lockfile_libc_before_install(
-        project_root,
-        extra,
-        &context.client,
-        context.route_table.as_ref(),
-        context.offline,
-        context.json_output,
-    )
-    .await;
+pub fn verify_in_transaction<'fut>(
+    project_root: &'fut Path,
+    extra: &'fut [PathBuf],
+) -> lpm_common::BoxFuture<'fut, ()> {
+    Box::pin(async move {
+        let Ok(context) = CONTEXT.try_with(Arc::clone) else {
+            return;
+        };
+        verify_lockfile_libc_before_install(
+            project_root,
+            extra,
+            &context.client,
+            context.route_table.as_ref(),
+            context.offline,
+            context.json_output,
+        )
+        .await;
+    })
 }
 
 /// Start a command's report counts from zero; a long-lived process runs

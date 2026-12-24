@@ -35,113 +35,117 @@ pub struct ProxyRunOptions<'a> {
 }
 
 /// Run the `lpm proxy` subcommand.
-pub async fn run(options: ProxyRunOptions<'_>) -> Result<(), LpmError> {
-    let ProxyRunOptions {
-        action,
-        project_dir,
-        json_output,
-        detach,
-        privileged_ports,
-        replace,
-        http_port,
-        http_redirect_port,
-        tls_port,
-        public_tls_port,
-        forwarder_config,
-    } = options;
-    if public_tls_port.is_some()
-        && (action != "start" || tls_port.is_none() || public_tls_port == Some(0))
-    {
-        return Err(LpmError::Proxy(
-            "`--public-tls-port` requires `proxy start --tls-port` and a nonzero public port"
-                .into(),
-        ));
-    }
-    if forwarder_config.is_some() && action != "forwarder" {
-        return Err(LpmError::Proxy(
-            "`--forwarder-config` is only valid for the internal proxy forwarder".into(),
-        ));
-    }
-    if replace && !(action == "install" && privileged_ports) {
-        return Err(LpmError::Proxy(
-            "`--replace` is only valid with `lpm proxy install --privileged-ports`".into(),
-        ));
-    }
-    if action == "forwarder" {
-        return run_forwarder_action(
-            json_output,
-            detach,
-            privileged_ports,
-            http_port,
-            http_redirect_port,
-            tls_port,
-            forwarder_config,
-        )
-        .await;
-    }
-    if detach && action != "start" {
-        return Err(LpmError::Proxy(
-            "`--detach` is only valid as `lpm proxy start --detach`".into(),
-        ));
-    }
-    if privileged_ports && !matches!(action, "install" | "uninstall") {
-        return Err(LpmError::Proxy(
-            "`--privileged-ports` is only valid with `lpm proxy install` or `lpm proxy uninstall`"
-                .into(),
-        ));
-    }
-    if http_port.is_some() && !matches!(action, "start" | "install") {
-        return Err(LpmError::Proxy(
-            "`--http-port` is only valid with `lpm proxy start` or `lpm proxy install`".into(),
-        ));
-    }
-    if http_redirect_port.is_some() && !matches!(action, "start" | "install") {
-        return Err(LpmError::Proxy(
-            "`--http-redirect-port` is only valid with `lpm proxy start` or `lpm proxy install`"
-                .into(),
-        ));
-    }
-    if http_redirect_port.is_some() && tls_port.is_none() {
-        return Err(LpmError::Proxy(
-            "`--http-redirect-port <port>` requires `--tls-port <port>`".into(),
-        ));
-    }
-    if tls_port.is_some() && !matches!(action, "start" | "install") {
-        return Err(LpmError::Proxy(
-            "`--tls-port` is only valid with `lpm proxy start` or `lpm proxy install`".into(),
-        ));
-    }
-
-    match action {
-        "status" => run_status(json_output).await,
-        "list" => run_list(json_output).await,
-        "start" => {
-            run_start(
-                project_dir,
-                json_output,
-                detach,
-                http_port,
-                http_redirect_port,
-                tls_port,
-                public_tls_port,
-            )
-            .await
-        }
-        "stop" => run_stop(json_output).await,
-        "install" => proxy_service::run_install(
+pub fn run<'fut>(
+    options: ProxyRunOptions<'fut>,
+) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+    Box::pin(async move {
+        let ProxyRunOptions {
+            action,
             project_dir,
             json_output,
+            detach,
             privileged_ports,
             replace,
             http_port,
             http_redirect_port,
             tls_port,
-        ),
-        "uninstall" => proxy_service::run_uninstall(json_output, privileged_ports),
-        _ => Err(LpmError::Proxy(format!(
-            "unknown proxy action '{action}'. Available: status, list, start, stop, install, uninstall"
-        ))),
-    }
+            public_tls_port,
+            forwarder_config,
+        } = options;
+        if public_tls_port.is_some()
+            && (action != "start" || tls_port.is_none() || public_tls_port == Some(0))
+        {
+            return Err(LpmError::Proxy(
+                "`--public-tls-port` requires `proxy start --tls-port` and a nonzero public port"
+                    .into(),
+            ));
+        }
+        if forwarder_config.is_some() && action != "forwarder" {
+            return Err(LpmError::Proxy(
+                "`--forwarder-config` is only valid for the internal proxy forwarder".into(),
+            ));
+        }
+        if replace && !(action == "install" && privileged_ports) {
+            return Err(LpmError::Proxy(
+                "`--replace` is only valid with `lpm proxy install --privileged-ports`".into(),
+            ));
+        }
+        if action == "forwarder" {
+            return run_forwarder_action(
+                json_output,
+                detach,
+                privileged_ports,
+                http_port,
+                http_redirect_port,
+                tls_port,
+                forwarder_config,
+            )
+            .await;
+        }
+        if detach && action != "start" {
+            return Err(LpmError::Proxy(
+                "`--detach` is only valid as `lpm proxy start --detach`".into(),
+            ));
+        }
+        if privileged_ports && !matches!(action, "install" | "uninstall") {
+            return Err(LpmError::Proxy(
+            "`--privileged-ports` is only valid with `lpm proxy install` or `lpm proxy uninstall`"
+                .into(),
+        ));
+        }
+        if http_port.is_some() && !matches!(action, "start" | "install") {
+            return Err(LpmError::Proxy(
+                "`--http-port` is only valid with `lpm proxy start` or `lpm proxy install`".into(),
+            ));
+        }
+        if http_redirect_port.is_some() && !matches!(action, "start" | "install") {
+            return Err(LpmError::Proxy(
+            "`--http-redirect-port` is only valid with `lpm proxy start` or `lpm proxy install`"
+                .into(),
+        ));
+        }
+        if http_redirect_port.is_some() && tls_port.is_none() {
+            return Err(LpmError::Proxy(
+                "`--http-redirect-port <port>` requires `--tls-port <port>`".into(),
+            ));
+        }
+        if tls_port.is_some() && !matches!(action, "start" | "install") {
+            return Err(LpmError::Proxy(
+                "`--tls-port` is only valid with `lpm proxy start` or `lpm proxy install`".into(),
+            ));
+        }
+
+        match action {
+            "status" => run_status(json_output).await,
+            "list" => run_list(json_output).await,
+            "start" => {
+                run_start(
+                    project_dir,
+                    json_output,
+                    detach,
+                    http_port,
+                    http_redirect_port,
+                    tls_port,
+                    public_tls_port,
+                )
+                .await
+            }
+            "stop" => run_stop(json_output).await,
+            "install" => proxy_service::run_install(
+                project_dir,
+                json_output,
+                privileged_ports,
+                replace,
+                http_port,
+                http_redirect_port,
+                tls_port,
+            ),
+            "uninstall" => proxy_service::run_uninstall(json_output, privileged_ports),
+            _ => Err(LpmError::Proxy(format!(
+                "unknown proxy action '{action}'. Available: status, list, start, stop, install, uninstall"
+            ))),
+        }
+    })
 }
 
 async fn run_forwarder_action(
@@ -317,11 +321,13 @@ async fn run_start_detached(
     Ok(())
 }
 
-pub async fn ensure_detached_started_for_config(
-    project_dir: &Path,
-    config: &lpm_json::LpmJsonConfig,
-) -> Result<DetachedProxyStart, LpmError> {
-    ensure_detached_started_with_options(project_dir, start_options_from_config(config)).await
+pub fn ensure_detached_started_for_config<'fut>(
+    project_dir: &'fut Path,
+    config: &'fut lpm_json::LpmJsonConfig,
+) -> lpm_common::BoxFuture<'fut, Result<DetachedProxyStart, LpmError>> {
+    Box::pin(async move {
+        ensure_detached_started_with_options(project_dir, start_options_from_config(config)).await
+    })
 }
 
 async fn ensure_detached_started_with_options(

@@ -1073,8 +1073,8 @@ impl TunnelOptions {
 /// It handles reconnection with exponential backoff.
 pub async fn connect(
     options: &TunnelOptions,
-    on_connected: impl Fn(&TunnelSession),
-    on_disconnected: impl Fn(&str),
+    on_connected: impl Fn(&TunnelSession) + Sync,
+    on_disconnected: impl Fn(&str) + Sync,
 ) -> Result<(), LpmError> {
     connect_with_usage(options, on_connected, on_disconnected, |_, _| {}).await
 }
@@ -1084,9 +1084,9 @@ pub async fn connect(
 /// the relay admits for this tunnel.
 pub async fn connect_with_usage(
     options: &TunnelOptions,
-    on_connected: impl Fn(&TunnelSession),
-    on_disconnected: impl Fn(&str),
-    on_usage: impl Fn(&TunnelUsageMetadata, UsageUpdate),
+    on_connected: impl Fn(&TunnelSession) + Sync,
+    on_disconnected: impl Fn(&str) + Sync,
+    on_usage: impl Fn(&TunnelUsageMetadata, UsageUpdate) + Sync,
 ) -> Result<(), LpmError> {
     connect_with_usage_fallible(
         options,
@@ -1103,111 +1103,123 @@ pub async fn connect_with_usage(
 /// Connect to the relay with a callback that can reject session startup.
 pub async fn connect_with_usage_fallible(
     options: &TunnelOptions,
-    on_connected: impl Fn(&TunnelSession) -> Result<(), LpmError>,
-    on_disconnected: impl Fn(&str),
-    on_usage: impl Fn(&TunnelUsageMetadata, UsageUpdate),
+    on_connected: impl Fn(&TunnelSession) -> Result<(), LpmError> + Sync,
+    on_disconnected: impl Fn(&str) + Sync,
+    on_usage: impl Fn(&TunnelUsageMetadata, UsageUpdate) + Sync,
 ) -> Result<(), LpmError> {
-    crate::validate_forward_target(&options.current_local_target())?;
-    let with_live_target;
-    let options = if options.live_local_target.is_none() && options.local_target.any_loopback_family
-    {
-        with_live_target = TunnelOptions {
-            live_local_target: Some(Arc::new(RwLock::new(options.local_target.clone()))),
-            ..options.clone()
-        };
-        &with_live_target
-    } else {
-        options
-    };
-    let mut retry_count = 0;
-    let max_retries = 10;
-    let auth_refresh_attempted = std::sync::atomic::AtomicBool::new(false);
-    let mut retry_token = None;
-    let connected_once = std::sync::atomic::AtomicBool::new(false);
+    connect_with_usage_fallible_boxed(options, &on_connected, &on_disconnected, &on_usage).await
+}
 
-    loop {
-        if options
-            .shutdown
-            .as_ref()
-            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-        {
-            return Ok(());
-        }
-        let connection_start = std::time::Instant::now();
-        let attempt_token = retry_token.take();
-        let mark_authenticated = |session: &TunnelSession| {
-            auth_refresh_attempted.store(false, std::sync::atomic::Ordering::Relaxed);
-            on_connected(session)?;
-            connected_once.store(true, std::sync::atomic::Ordering::Relaxed);
-            Ok(())
-        };
-        match try_connect_with_token(
-            options,
-            attempt_token.as_deref(),
-            &mark_authenticated,
-            &on_usage,
-        )
-        .await
-        {
-            Ok(()) => {
-                // Clean disconnect
-                tracing::info!("tunnel closed");
+#[doc(hidden)]
+pub fn connect_with_usage_fallible_boxed<'fut>(
+    options: &'fut TunnelOptions,
+    on_connected: &'fut (dyn Fn(&TunnelSession) -> Result<(), LpmError> + Sync),
+    on_disconnected: &'fut (dyn Fn(&str) + Sync),
+    on_usage: &'fut (dyn Fn(&TunnelUsageMetadata, UsageUpdate) + Sync),
+) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+    Box::pin(async move {
+        crate::validate_forward_target(&options.current_local_target())?;
+        let with_live_target;
+        let options =
+            if options.live_local_target.is_none() && options.local_target.any_loopback_family {
+                with_live_target = TunnelOptions {
+                    live_local_target: Some(Arc::new(RwLock::new(options.local_target.clone()))),
+                    ..options.clone()
+                };
+                &with_live_target
+            } else {
+                options
+            };
+        let mut retry_count = 0;
+        let max_retries = 10;
+        let auth_refresh_attempted = std::sync::atomic::AtomicBool::new(false);
+        let mut retry_token = None;
+        let connected_once = std::sync::atomic::AtomicBool::new(false);
+
+        loop {
+            if options
+                .shutdown
+                .as_ref()
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
                 return Ok(());
             }
-            Err(mut e) => {
-                if e.retry_class == RetryClass::AuthRejected {
-                    let Some(provider) = options.token_provider.as_ref() else {
-                        return Err(*e.error);
-                    };
-                    if auth_refresh_attempted.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        return Err(*e.error);
-                    }
-                    match provider.refresh_after_rejection().await {
-                        Ok(token) => {
-                            retry_token = Some(token);
-                            continue;
+            let connection_start = std::time::Instant::now();
+            let attempt_token = retry_token.take();
+            let mark_authenticated = |session: &TunnelSession| {
+                auth_refresh_attempted.store(false, std::sync::atomic::Ordering::Relaxed);
+                on_connected(session)?;
+                connected_once.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            };
+            match try_connect_with_token(
+                options,
+                attempt_token.as_deref(),
+                &mark_authenticated,
+                on_usage,
+            )
+            .await
+            {
+                Ok(()) => {
+                    // Clean disconnect
+                    tracing::info!("tunnel closed");
+                    return Ok(());
+                }
+                Err(mut e) => {
+                    if e.retry_class == RetryClass::AuthRejected {
+                        let Some(provider) = options.token_provider.as_ref() else {
+                            return Err(*e.error);
+                        };
+                        if auth_refresh_attempted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            return Err(*e.error);
                         }
-                        Err(error) => {
-                            e = TunnelConnectError::from_token_provider(error);
-                            if e.retry_class == RetryClass::Transient {
-                                auth_refresh_attempted
-                                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                        match provider.refresh_after_rejection().await {
+                            Ok(token) => {
+                                retry_token = Some(token);
+                                continue;
+                            }
+                            Err(error) => {
+                                e = TunnelConnectError::from_token_provider(error);
+                                if e.retry_class == RetryClass::Transient {
+                                    auth_refresh_attempted
+                                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                                }
                             }
                         }
                     }
-                }
-                let recovering_capacity =
-                    e.capacity_limited && connected_once.load(std::sync::atomic::Ordering::Relaxed);
-                if e.retry_class == RetryClass::Permanent && !recovering_capacity {
-                    return Err(*e.error);
-                }
-                // Reset retry counter if the connection was healthy (lasted > 60s).
-                // This prevents a long-running tunnel from accumulating retries
-                // across unrelated transient failures.
-                if connection_start.elapsed().as_secs() >= HEALTHY_CONNECTION_SECS {
-                    retry_count = 0;
-                }
+                    let recovering_capacity = e.capacity_limited
+                        && connected_once.load(std::sync::atomic::Ordering::Relaxed);
+                    if e.retry_class == RetryClass::Permanent && !recovering_capacity {
+                        return Err(*e.error);
+                    }
+                    // Reset retry counter if the connection was healthy (lasted > 60s).
+                    // This prevents a long-running tunnel from accumulating retries
+                    // across unrelated transient failures.
+                    if connection_start.elapsed().as_secs() >= HEALTHY_CONNECTION_SECS {
+                        retry_count = 0;
+                    }
 
-                retry_count += 1;
-                if retry_count > max_retries {
-                    return Err(LpmError::Tunnel(format!(
-                        "tunnel disconnected after {max_retries} retries: {e}"
-                    )));
-                }
+                    retry_count += 1;
+                    if retry_count > max_retries {
+                        return Err(LpmError::Tunnel(format!(
+                            "tunnel disconnected after {max_retries} retries: {e}"
+                        )));
+                    }
 
-                let base_delay = std::cmp::min(1u64 << retry_count, 30);
-                let jitter = backoff_jitter(base_delay);
-                let total_delay = base_delay + jitter;
-                on_disconnected(&format!(
-                    "disconnected, retrying in {total_delay}s... ({e})"
-                ));
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(total_delay)) => {}
-                    _ = wait_for_tunnel_shutdown(options.shutdown.as_ref()) => return Ok(()),
+                    let base_delay = std::cmp::min(1u64 << retry_count, 30);
+                    let jitter = backoff_jitter(base_delay);
+                    let total_delay = base_delay + jitter;
+                    on_disconnected(&format!(
+                        "disconnected, retrying in {total_delay}s... ({e})"
+                    ));
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(total_delay)) => {}
+                        _ = wait_for_tunnel_shutdown(options.shutdown.as_ref()) => return Ok(()),
+                    }
                 }
             }
         }
-    }
+    })
 }
 
 async fn wait_for_tunnel_shutdown(shutdown: Option<&tokio_util::sync::CancellationToken>) {
@@ -2111,8 +2123,8 @@ fn relay_tls_connector(
 #[cfg(test)]
 async fn try_connect(
     options: &TunnelOptions,
-    on_connected: &impl Fn(&TunnelSession) -> Result<(), LpmError>,
-    on_usage: &impl Fn(&TunnelUsageMetadata, UsageUpdate),
+    on_connected: &(dyn Fn(&TunnelSession) -> Result<(), LpmError> + Sync),
+    on_usage: &(dyn Fn(&TunnelUsageMetadata, UsageUpdate) + Sync),
 ) -> Result<(), TunnelConnectError> {
     try_connect_with_token(options, None, on_connected, on_usage).await
 }
@@ -2120,8 +2132,8 @@ async fn try_connect(
 async fn try_connect_with_token(
     options: &TunnelOptions,
     token_override: Option<&str>,
-    on_connected: &impl Fn(&TunnelSession) -> Result<(), LpmError>,
-    on_usage: &impl Fn(&TunnelUsageMetadata, UsageUpdate),
+    on_connected: &(dyn Fn(&TunnelSession) -> Result<(), LpmError> + Sync),
+    on_usage: &(dyn Fn(&TunnelUsageMetadata, UsageUpdate) + Sync),
 ) -> Result<(), TunnelConnectError> {
     let connection_target = options.current_local_target();
     // Build connect URL — non-sensitive params only (token goes in Authorization header)

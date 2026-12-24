@@ -245,12 +245,16 @@ pub fn new_client() -> Result<reqwest::Client, String> {
 
 /// The slug of the organization `token` belongs to, for `lpm login
 /// --socket`, which always asks Socket.dev rather than a remembered answer.
-pub async fn login_organization(token: &str) -> Result<String, String> {
-    let endpoint = endpoint_for_login(token, cfg!(debug_assertions))?;
-    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
-    organization::fetch(&client()?, &endpoint, deadline)
-        .await
-        .map_err(|failure| failure.reason)
+pub fn login_organization<'fut>(
+    token: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<String, String>> {
+    Box::pin(async move {
+        let endpoint = endpoint_for_login(token, cfg!(debug_assertions))?;
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        organization::fetch(&client()?, &endpoint, deadline)
+            .await
+            .map_err(|failure| failure.reason)
+    })
 }
 
 /// Where `lpm login --socket` checks `token`: Socket.dev's own API, since the

@@ -237,16 +237,19 @@ pub struct CommandTimingScope {
 }
 
 /// Starts an exclusive command aggregate and suppresses resolver/setup resets.
-pub async fn command_scope() -> CommandTimingScope {
-    let lock = Arc::clone(COMMAND_SCOPE_LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(()))));
-    let exclusive = lock.lock_owned().await;
-    reset_resolution_counters();
-    reset_metadata_detail_unscoped();
-    reset_metadata_http_versions_unscoped();
-    COMMAND_SCOPE_ACTIVE.store(true, Ordering::Release);
-    CommandTimingScope {
-        _exclusive: exclusive,
-    }
+pub fn command_scope() -> lpm_common::BoxFuture<'static, CommandTimingScope> {
+    Box::pin(async move {
+        let lock =
+            Arc::clone(COMMAND_SCOPE_LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(()))));
+        let exclusive = lock.lock_owned().await;
+        reset_resolution_counters();
+        reset_metadata_detail_unscoped();
+        reset_metadata_http_versions_unscoped();
+        COMMAND_SCOPE_ACTIVE.store(true, Ordering::Release);
+        CommandTimingScope {
+            _exclusive: exclusive,
+        }
+    })
 }
 
 impl Drop for CommandTimingScope {

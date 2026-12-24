@@ -376,12 +376,14 @@ impl SocketMaterialization {
     /// What Socket.dev says about the packages, before they download; it is
     /// reported with [`MaterializationVerdicts::report`] once the LPM
     /// Firewall's check has been, so the two never interleave.
-    pub async fn verdicts(self) -> MaterializationVerdicts {
-        if self.packages.is_empty() {
-            return MaterializationVerdicts(None);
-        }
-        let verdicts = check(self.firewall.clone(), self.packages, false).await;
-        MaterializationVerdicts(Some((self.firewall, verdicts)))
+    pub fn verdicts(self) -> lpm_common::BoxFuture<'static, MaterializationVerdicts> {
+        Box::pin(async move {
+            if self.packages.is_empty() {
+                return MaterializationVerdicts(None);
+            }
+            let verdicts = check(self.firewall.clone(), self.packages, false).await;
+            MaterializationVerdicts(Some((self.firewall, verdicts)))
+        })
     }
 }
 
@@ -612,17 +614,19 @@ pub struct SocketCheck {
 
 impl SocketCheck {
     /// What the check found, once it settles.
-    pub async fn settle(mut self) -> SocketVerdicts {
-        let Some(handle) = self.handle.take() else {
-            return SocketVerdicts::skipped(&self.firewall);
-        };
-        handle.await.unwrap_or_else(|error| {
-            let mut verdicts = SocketVerdicts::new(&self.firewall);
-            verdicts.leave_unchecked(
-                self.package_count,
-                &format!("the Socket.dev check stopped: {error}"),
-            );
-            verdicts
+    pub fn settle(mut self) -> lpm_common::BoxFuture<'static, SocketVerdicts> {
+        Box::pin(async move {
+            let Some(handle) = self.handle.take() else {
+                return SocketVerdicts::skipped(&self.firewall);
+            };
+            handle.await.unwrap_or_else(|error| {
+                let mut verdicts = SocketVerdicts::new(&self.firewall);
+                verdicts.leave_unchecked(
+                    self.package_count,
+                    &format!("the Socket.dev check stopped: {error}"),
+                );
+                verdicts
+            })
         })
     }
 }
@@ -651,27 +655,29 @@ pub fn spawn_check(
 
 /// Asks Socket.dev about `packages`, npm names and versions, with what this
 /// command and the cache already hold; `offline` asks nothing.
-pub async fn check(
+pub fn check(
     firewall: SocketFirewall,
     packages: Vec<(String, String)>,
     offline: bool,
-) -> SocketVerdicts {
-    let mut verdicts = SocketVerdicts::new(&firewall);
-    let SocketFirewall::Active(endpoint) = firewall else {
-        return verdicts;
-    };
-    if packages.is_empty() {
-        return verdicts;
-    }
-    let started = Instant::now();
-    let ledger = Ledger::for_endpoint(&endpoint).await;
-    ledger
-        .settle(&endpoint, &packages, offline, &mut verdicts)
-        .await
-        .finish()
-        .await;
-    verdicts.elapsed_ms = elapsed_ms(started);
-    verdicts
+) -> lpm_common::BoxFuture<'static, SocketVerdicts> {
+    Box::pin(async move {
+        let mut verdicts = SocketVerdicts::new(&firewall);
+        let SocketFirewall::Active(endpoint) = firewall else {
+            return verdicts;
+        };
+        if packages.is_empty() {
+            return verdicts;
+        }
+        let started = Instant::now();
+        let ledger = Ledger::for_endpoint(&endpoint).await;
+        ledger
+            .settle(&endpoint, &packages, offline, &mut verdicts)
+            .await
+            .finish()
+            .await;
+        verdicts.elapsed_ms = elapsed_ms(started);
+        verdicts
+    })
 }
 
 /// The cache writes a check started. The check waits for them before it

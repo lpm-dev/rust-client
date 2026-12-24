@@ -151,51 +151,61 @@ pub fn github_archive_url(locked_source: &str) -> Result<String, LpmError> {
     GitHubEndpoints::from_env()?.archive_url(&repository, commit)
 }
 
-pub async fn download_github_archive_to_file(
-    archive_url: &str,
-    expected_integrity: Option<&str>,
-) -> Result<lpm_registry::DownloadedTarball, LpmError> {
-    let endpoints = GitHubEndpoints::from_env()?;
-    let url = Url::parse(archive_url)
-        .map_err(|_| LpmError::Lockfile("locked GitHub archive URL is malformed".to_string()))?;
-    if !endpoints.codeload_url_is_allowed(&url) {
-        return Err(LpmError::Lockfile(
-            "locked GitHub archive URL is outside the configured direct GitHub origin".to_string(),
-        ));
-    }
-    let expected = expected_integrity.map(Integrity::parse).transpose()?;
-
-    let client = github_http_client()?;
-    let mut body_retry = lpm_registry::TarballBodyRetry::default();
-    let spooled = loop {
-        match spool_github_archive(&client, &url, expected.as_ref()).await {
-            Ok(spooled) => break spooled,
-            Err(error) => body_retry.before_retry(error).await?,
+pub fn download_github_archive_to_file<'fut>(
+    archive_url: &'fut str,
+    expected_integrity: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<lpm_registry::DownloadedTarball, LpmError>> {
+    Box::pin(async move {
+        let endpoints = GitHubEndpoints::from_env()?;
+        let url = Url::parse(archive_url).map_err(|_| {
+            LpmError::Lockfile("locked GitHub archive URL is malformed".to_string())
+        })?;
+        if !endpoints.codeload_url_is_allowed(&url) {
+            return Err(LpmError::Lockfile(
+                "locked GitHub archive URL is outside the configured direct GitHub origin"
+                    .to_string(),
+            ));
         }
-    };
-    let SpooledGitHubArchive {
-        file,
-        sha512_integrity,
-        expected_computed,
-        compressed_size,
-        spool_reservation,
-    } = spooled;
-    let sha512_sri = sha512_integrity.to_string();
-    let sri = match expected {
-        Some(expected) => {
-            let computed = match expected.algorithm {
-                HashAlgorithm::Sha512 => &sha512_integrity,
-                HashAlgorithm::Sha256 | HashAlgorithm::Sha1 => expected_computed
-                    .as_ref()
-                    .expect("non-SHA-512 expected integrity is hashed while spooling"),
-            };
-            expected.verify_integrity(computed)?;
-            expected.to_string()
-        }
-        None => sha512_sri.clone(),
-    };
+        let expected = expected_integrity.map(Integrity::parse).transpose()?;
 
-    lpm_registry::DownloadedTarball::new(file, sri, sha512_sri, compressed_size, spool_reservation)
+        let client = github_http_client()?;
+        let mut body_retry = lpm_registry::TarballBodyRetry::default();
+        let spooled = loop {
+            match spool_github_archive(&client, &url, expected.as_ref()).await {
+                Ok(spooled) => break spooled,
+                Err(error) => body_retry.before_retry(error).await?,
+            }
+        };
+        let SpooledGitHubArchive {
+            file,
+            sha512_integrity,
+            expected_computed,
+            compressed_size,
+            spool_reservation,
+        } = spooled;
+        let sha512_sri = sha512_integrity.to_string();
+        let sri = match expected {
+            Some(expected) => {
+                let computed = match expected.algorithm {
+                    HashAlgorithm::Sha512 => &sha512_integrity,
+                    HashAlgorithm::Sha256 | HashAlgorithm::Sha1 => expected_computed
+                        .as_ref()
+                        .expect("non-SHA-512 expected integrity is hashed while spooling"),
+                };
+                expected.verify_integrity(computed)?;
+                expected.to_string()
+            }
+            None => sha512_sri.clone(),
+        };
+
+        lpm_registry::DownloadedTarball::new(
+            file,
+            sri,
+            sha512_sri,
+            compressed_size,
+            spool_reservation,
+        )
+    })
 }
 
 struct SpooledGitHubArchive {

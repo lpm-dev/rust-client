@@ -108,39 +108,41 @@ pub struct PruneFlags<'a> {
     pub project: Option<&'a str>,
 }
 
-pub async fn run(
+pub fn run<'fut, 'cb: 'fut>(
     action: CacheCmd,
     json_output: bool,
-    on_status: &mut dyn FnMut() -> Result<(), LpmError>,
+    on_status: &'fut mut (dyn FnMut() -> Result<(), LpmError> + Send + 'cb),
     clear_cached_profile: fn(&LpmRoot),
-) -> Result<(), LpmError> {
-    let root = LpmRoot::from_env()?;
+) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
+    Box::pin(async move {
+        let root = LpmRoot::from_env()?;
 
-    match action {
-        CacheCmd::Clean { category } => run_clean(&root, category, json_output),
-        CacheCmd::Path { category } => {
-            run_path(&root, category, json_output);
-            Ok(())
+        match action {
+            CacheCmd::Clean { category } => run_clean(&root, category, json_output),
+            CacheCmd::Path { category } => {
+                run_path(&root, category, json_output);
+                Ok(())
+            }
+            CacheCmd::Prune {
+                apply,
+                max_age,
+                project,
+            } => {
+                super::cache_prune::run(
+                    &root,
+                    json_output,
+                    PruneFlags {
+                        apply,
+                        max_age,
+                        project: project.as_deref(),
+                    },
+                    clear_cached_profile,
+                )
+                .await
+            }
+            CacheCmd::Status => on_status(),
         }
-        CacheCmd::Prune {
-            apply,
-            max_age,
-            project,
-        } => {
-            super::cache_prune::run(
-                &root,
-                json_output,
-                PruneFlags {
-                    apply,
-                    max_age,
-                    project: project.as_deref(),
-                },
-                clear_cached_profile,
-            )
-            .await
-        }
-        CacheCmd::Status => on_status(),
-    }
+    })
 }
 
 // ─── clean ─────────────────────────────────────────────────────────────

@@ -557,131 +557,135 @@ impl<'a> ProvenanceFetchRequest<'a> {
 /// See module docs for the return-value semantics. Never writes a
 /// `None` result to cache — those are always transient and the next
 /// install should retry.
-pub async fn fetch_provenance_snapshot(
-    http: &ProvenanceHttpClient,
-    cache_root: &Path,
-    request: ProvenanceFetchRequest<'_>,
-    timings: Option<&ProvenanceTimings>,
-) -> Result<Option<ProvenanceSnapshot>, LpmError> {
-    fetch_provenance_evidence(http, cache_root, request, timings)
-        .await
-        .map(ProvenanceFetch::into_snapshot)
+pub fn fetch_provenance_snapshot<'fut>(
+    http: &'fut ProvenanceHttpClient,
+    cache_root: &'fut Path,
+    request: ProvenanceFetchRequest<'fut>,
+    timings: Option<&'fut ProvenanceTimings>,
+) -> lpm_common::BoxFuture<'fut, Result<Option<ProvenanceSnapshot>, LpmError>> {
+    Box::pin(async move {
+        fetch_provenance_evidence(http, cache_root, request, timings)
+            .await
+            .map(ProvenanceFetch::into_snapshot)
+    })
 }
 
-pub async fn fetch_provenance_evidence(
-    http: &ProvenanceHttpClient,
-    cache_root: &Path,
-    request: ProvenanceFetchRequest<'_>,
-    timings: Option<&ProvenanceTimings>,
-) -> Result<ProvenanceFetch, LpmError> {
-    let ProvenanceFetchRequest {
-        registry_url,
-        name,
-        version,
-        integrity,
-        attestation_ref,
-    } = request;
-    // Registry said "no attestation for this version" — that is the
-    // axios signal. Return a definitive `present: false` snapshot.
-    //
-    // Do not cache absent snapshots. Always-absent packages never read
-    // this cache path because registry metadata keeps returning no URL;
-    // if a later release adds a URL, a stale cached absence would mask
-    // the new attestation.
-    let url = match attestation_ref.and_then(|a| a.url.as_deref()) {
-        Some(u) => u,
-        None => {
-            return Ok(ProvenanceFetch::Absent);
-        }
-    };
-    let expectation = NpmArtifactExpectation::from_package(name, version, integrity)?;
-    let url_policy = AttestationUrlPolicy::for_registry(registry_url)?;
-    let validated_url = url_policy.validate(url).map_err(|error| match error {
-        FetchBundleError::Policy(reason) => LpmError::ProvenanceVerification(reason),
-        FetchBundleError::Transport => {
-            LpmError::ProvenanceVerification("attestation URL validation failed".into())
-        }
-    })?;
+pub fn fetch_provenance_evidence<'fut>(
+    http: &'fut ProvenanceHttpClient,
+    cache_root: &'fut Path,
+    request: ProvenanceFetchRequest<'fut>,
+    timings: Option<&'fut ProvenanceTimings>,
+) -> lpm_common::BoxFuture<'fut, Result<ProvenanceFetch, LpmError>> {
+    Box::pin(async move {
+        let ProvenanceFetchRequest {
+            registry_url,
+            name,
+            version,
+            integrity,
+            attestation_ref,
+        } = request;
+        // Registry said "no attestation for this version" — that is the
+        // axios signal. Return a definitive `present: false` snapshot.
+        //
+        // Do not cache absent snapshots. Always-absent packages never read
+        // this cache path because registry metadata keeps returning no URL;
+        // if a later release adds a URL, a stale cached absence would mask
+        // the new attestation.
+        let url = match attestation_ref.and_then(|a| a.url.as_deref()) {
+            Some(u) => u,
+            None => {
+                return Ok(ProvenanceFetch::Absent);
+            }
+        };
+        let expectation = NpmArtifactExpectation::from_package(name, version, integrity)?;
+        let url_policy = AttestationUrlPolicy::for_registry(registry_url)?;
+        let validated_url = url_policy.validate(url).map_err(|error| match error {
+            FetchBundleError::Policy(reason) => LpmError::ProvenanceVerification(reason),
+            FetchBundleError::Transport => {
+                LpmError::ProvenanceVerification("attestation URL validation failed".into())
+            }
+        })?;
 
-    // Cache hit + fresh → skip the network round-trip. Time only the
-    // hit case: misses fall through and their downstream fetch is
-    // covered by `http_ns`. The `read_cache` call itself on a miss
-    // is bounded small and intentionally not split out (see
-    // [`ProvenanceTimings`] doc).
-    let cache_start = Instant::now();
-    let cached = {
-        let cache_root = cache_root.to_path_buf();
-        let registry_source = url_policy.registry_source().clone();
-        let name = name.to_string();
-        let version = version.to_string();
-        let expectation = expectation.clone();
-        tokio::task::spawn_blocking(move || {
-            read_cache(&cache_root, &registry_source, &name, &version, &expectation)
-        })
-        .await
-        .map_err(|error| LpmError::Io(std::io::Error::other(error)))??
-    };
-    if let Some(cached) = cached {
+        // Cache hit + fresh → skip the network round-trip. Time only the
+        // hit case: misses fall through and their downstream fetch is
+        // covered by `http_ns`. The `read_cache` call itself on a miss
+        // is bounded small and intentionally not split out (see
+        // [`ProvenanceTimings`] doc).
+        let cache_start = Instant::now();
+        let cached = {
+            let cache_root = cache_root.to_path_buf();
+            let registry_source = url_policy.registry_source().clone();
+            let name = name.to_string();
+            let version = version.to_string();
+            let expectation = expectation.clone();
+            tokio::task::spawn_blocking(move || {
+                read_cache(&cache_root, &registry_source, &name, &version, &expectation)
+            })
+            .await
+            .map_err(|error| LpmError::Io(std::io::Error::other(error)))??
+        };
+        if let Some(cached) = cached {
+            if let Some(t) = timings {
+                t.cache_hit_ns
+                    .fetch_add(cache_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                t.cache_hit_count.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(ProvenanceFetch::Verified(cached));
+        }
+
+        // Cache miss → fetch (network) + verify (CPU), timed separately so
+        // the perf decomposition can attribute cold-install cost. Any
+        // error from either stage degrades to `Ok(None)` and is NOT
+        // cached — the next install retries.
+        let http_start = Instant::now();
+        let buf = match fetch_bundle_bytes(http, validated_url, &url_policy).await {
+            Ok(b) => b,
+            Err(FetchBundleError::Transport) => return Ok(ProvenanceFetch::TransportDegraded),
+            Err(FetchBundleError::Policy(reason)) => {
+                return Err(LpmError::ProvenanceVerification(reason));
+            }
+        };
         if let Some(t) = timings {
-            t.cache_hit_ns
-                .fetch_add(cache_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            t.cache_hit_count.fetch_add(1, Ordering::Relaxed);
+            t.http_ns
+                .fetch_add(http_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            t.http_count.fetch_add(1, Ordering::Relaxed);
         }
-        return Ok(ProvenanceFetch::Verified(cached));
-    }
 
-    // Cache miss → fetch (network) + verify (CPU), timed separately so
-    // the perf decomposition can attribute cold-install cost. Any
-    // error from either stage degrades to `Ok(None)` and is NOT
-    // cached — the next install retries.
-    let http_start = Instant::now();
-    let buf = match fetch_bundle_bytes(http, validated_url, &url_policy).await {
-        Ok(b) => b,
-        Err(FetchBundleError::Transport) => return Ok(ProvenanceFetch::TransportDegraded),
-        Err(FetchBundleError::Policy(reason)) => {
-            return Err(LpmError::ProvenanceVerification(reason));
+        // Verification: bytes are in hand, run the full
+        // verifier. Failure here is NOT degraded to `Ok(None)` because
+        // it represents an attack signal (registry served a bundle that
+        // claimed signed provenance but failed crypto). Transport-class
+        // failures are already absorbed above at `fetch_bundle_bytes`.
+        let verify_start = Instant::now();
+        let evidence = verify_fetched_bundle_or_err(&buf, url, &expectation).await?;
+        if let Some(t) = timings {
+            t.record_verify(name, version, verify_start.elapsed());
         }
-    };
-    if let Some(t) = timings {
-        t.http_ns
-            .fetch_add(http_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        t.http_count.fetch_add(1, Ordering::Relaxed);
-    }
 
-    // Verification: bytes are in hand, run the full
-    // verifier. Failure here is NOT degraded to `Ok(None)` because
-    // it represents an attack signal (registry served a bundle that
-    // claimed signed provenance but failed crypto). Transport-class
-    // failures are already absorbed above at `fetch_bundle_bytes`.
-    let verify_start = Instant::now();
-    let evidence = verify_fetched_bundle_or_err(&buf, url, &expectation).await?;
-    if let Some(t) = timings {
-        t.record_verify(name, version, verify_start.elapsed());
-    }
-
-    // Successful verification — cache it and return. Cache-write failures
-    // are logged but not propagated: the snapshot is already
-    // computed and usable; future invalidation is at worst one
-    // extra fetch.
-    let cache_write_result = {
-        let cache_root = cache_root.to_path_buf();
-        let registry_source = url_policy.registry_source().clone();
-        let name = name.to_string();
-        let version = version.to_string();
-        tokio::task::spawn_blocking(move || {
-            write_cache(&cache_root, &registry_source, &name, &version, &buf)
-        })
-        .await
-        .map_err(|error| LpmError::Io(std::io::Error::other(error)))
-        .and_then(|res| res)
-    };
-    if let Err(e) = cache_write_result {
-        tracing::warn!(
-            "provenance cache write failed for {name}@{version}: {e}; \
+        // Successful verification — cache it and return. Cache-write failures
+        // are logged but not propagated: the snapshot is already
+        // computed and usable; future invalidation is at worst one
+        // extra fetch.
+        let cache_write_result = {
+            let cache_root = cache_root.to_path_buf();
+            let registry_source = url_policy.registry_source().clone();
+            let name = name.to_string();
+            let version = version.to_string();
+            tokio::task::spawn_blocking(move || {
+                write_cache(&cache_root, &registry_source, &name, &version, &buf)
+            })
+            .await
+            .map_err(|error| LpmError::Io(std::io::Error::other(error)))
+            .and_then(|res| res)
+        };
+        if let Err(e) = cache_write_result {
+            tracing::warn!(
+                "provenance cache write failed for {name}@{version}: {e}; \
              continuing with fresh snapshot"
-        );
-    }
-    Ok(ProvenanceFetch::Verified(evidence))
+            );
+        }
+        Ok(ProvenanceFetch::Verified(evidence))
+    })
 }
 
 /// Read optional cached provenance for non-install enrichment.
@@ -801,41 +805,42 @@ pub fn map_fetch_result_to_status(
 /// approve-scripts" case (no network call); the on-disk attestation cache
 /// under `~/.lpm/cache/metadata/attestations/` (7-day TTL) covers repeated
 /// approvals across runs.
-pub async fn fetch_provenance_for_artifacts(
-    registry: &lpm_registry::RegistryClient,
-    routes: &lpm_registry::RouteTable,
-    pkgs: &[ProvenanceArtifactKey],
-    verify_policy: &VerifyPolicy,
-) -> HashMap<ProvenanceArtifactKey, ProvenanceStatus> {
-    #[cfg(any(test, feature = "test-support"))]
-    PROVENANCE_BATCH_CALL_COUNT.with(|count| count.set(count.get() + 1));
+pub fn fetch_provenance_for_artifacts<'fut>(
+    registry: &'fut lpm_registry::RegistryClient,
+    routes: &'fut lpm_registry::RouteTable,
+    pkgs: &'fut [ProvenanceArtifactKey],
+    verify_policy: &'fut VerifyPolicy,
+) -> lpm_common::BoxFuture<'fut, HashMap<ProvenanceArtifactKey, ProvenanceStatus>> {
+    Box::pin(async move {
+        #[cfg(any(test, feature = "test-support"))]
+        PROVENANCE_BATCH_CALL_COUNT.with(|count| count.set(count.get() + 1));
 
-    let cache_root = match lpm_common::paths::LpmRoot::from_env() {
-        Ok(root) => root.cache_metadata_attestations(),
-        Err(_) => {
-            // Degraded — no cache root. Match the pre-existing install
-            // behavior: every package degrades.
-            return pkgs
-                .iter()
-                .map(|p| (p.clone(), ProvenanceStatus::TransportDegraded))
-                .collect();
-        }
-    };
-    let http = match ProvenanceHttpClient::build() {
-        Ok(client) => client,
-        Err(_) => {
-            return pkgs
-                .iter()
-                .map(|package| (package.clone(), ProvenanceStatus::TransportDegraded))
-                .collect();
-        }
-    };
-    let cache_root_ref = &cache_root;
-    let http_ref = &http;
-    let verify_policy_ref = verify_policy;
+        let cache_root = match lpm_common::paths::LpmRoot::from_env() {
+            Ok(root) => root.cache_metadata_attestations(),
+            Err(_) => {
+                // Degraded — no cache root. Match the pre-existing install
+                // behavior: every package degrades.
+                return pkgs
+                    .iter()
+                    .map(|p| (p.clone(), ProvenanceStatus::TransportDegraded))
+                    .collect();
+            }
+        };
+        let http = match ProvenanceHttpClient::build() {
+            Ok(client) => client,
+            Err(_) => {
+                return pkgs
+                    .iter()
+                    .map(|package| (package.clone(), ProvenanceStatus::TransportDegraded))
+                    .collect();
+            }
+        };
+        let cache_root_ref = &cache_root;
+        let http_ref = &http;
+        let verify_policy_ref = verify_policy;
 
-    let unique = unique_package_artifacts(pkgs);
-    let futures = unique
+        let unique = unique_package_artifacts(pkgs);
+        let futures = unique
         .into_iter()
         .map(move |(name, version, expected_integrity)| async move {
             let artifact_key = || (name.clone(), version.clone(), expected_integrity.clone());
@@ -951,7 +956,8 @@ pub async fn fetch_provenance_for_artifacts(
             let status = map_fetch_result_to_status(&name, &version, raw);
             (artifact_key(), status)
         });
-    collect_bounded(futures).await.into_iter().collect()
+        collect_bounded(futures).await.into_iter().collect()
+    })
 }
 
 /// Re-label a [`ProvenanceStatus`] produced by the skip path so the
@@ -1017,72 +1023,74 @@ pub fn relabel_skip_status_for_enforce_mode(
 /// We also do NOT write a cache entry: a future verifier-mode install
 /// must not be allowed to short-circuit through an entry that bypassed
 /// crypto.
-pub async fn fetch_unverified_snapshot(
-    http: &ProvenanceHttpClient,
-    registry_url: &str,
-    name: &str,
-    version: &str,
-    attestation_ref: Option<&AttestationRef>,
-) -> ProvenanceStatus {
-    let url = match attestation_ref.and_then(|a| a.url.as_deref()) {
-        Some(u) => u,
-        None => {
-            tracing::debug!(
-                target: "lpm_cli::provenance_fetch",
-                pkg = %name,
-                version = %version,
-                "skip-list package has no attestation URL — recording Absent"
-            );
-            return ProvenanceStatus::Absent;
+pub fn fetch_unverified_snapshot<'fut>(
+    http: &'fut ProvenanceHttpClient,
+    registry_url: &'fut str,
+    name: &'fut str,
+    version: &'fut str,
+    attestation_ref: Option<&'fut AttestationRef>,
+) -> lpm_common::BoxFuture<'fut, ProvenanceStatus> {
+    Box::pin(async move {
+        let url = match attestation_ref.and_then(|a| a.url.as_deref()) {
+            Some(u) => u,
+            None => {
+                tracing::debug!(
+                    target: "lpm_cli::provenance_fetch",
+                    pkg = %name,
+                    version = %version,
+                    "skip-list package has no attestation URL — recording Absent"
+                );
+                return ProvenanceStatus::Absent;
+            }
+        };
+        let url_policy = match AttestationUrlPolicy::for_registry(registry_url) {
+            Ok(policy) => policy,
+            Err(error) => {
+                return ProvenanceStatus::VerificationRejected {
+                    reason: error.to_string(),
+                };
+            }
+        };
+        let validated_url = match url_policy.validate(url) {
+            Ok(url) => url,
+            Err(FetchBundleError::Transport) => return ProvenanceStatus::TransportDegraded,
+            Err(FetchBundleError::Policy(reason)) => {
+                return ProvenanceStatus::VerificationRejected { reason };
+            }
+        };
+        let buf = match fetch_bundle_bytes(http, validated_url, &url_policy).await {
+            Ok(b) => b,
+            Err(FetchBundleError::Transport) => return ProvenanceStatus::TransportDegraded,
+            Err(FetchBundleError::Policy(reason)) => {
+                return ProvenanceStatus::VerificationRejected { reason };
+            }
+        };
+        let parsed = tokio::task::spawn_blocking(move || parse_sigstore_bundle(&buf))
+            .await
+            .map_err(|_| ())
+            .and_then(|res| res);
+        match parsed {
+            Ok(snap) => {
+                tracing::warn!(
+                    target = "lpm::provenance",
+                    pkg = %name,
+                    version = %version,
+                    "operator opted out of cryptographic verification for this package; \
+                     recording identity-only snapshot (--unverified-provenance)"
+                );
+                ProvenanceStatus::Unverified(snap)
+            }
+            Err(()) => {
+                tracing::debug!(
+                    target: "lpm_cli::provenance_fetch",
+                    pkg = %name,
+                    version = %version,
+                    "skip-list package bundle failed identity-only parse — degrading to transport"
+                );
+                ProvenanceStatus::TransportDegraded
+            }
         }
-    };
-    let url_policy = match AttestationUrlPolicy::for_registry(registry_url) {
-        Ok(policy) => policy,
-        Err(error) => {
-            return ProvenanceStatus::VerificationRejected {
-                reason: error.to_string(),
-            };
-        }
-    };
-    let validated_url = match url_policy.validate(url) {
-        Ok(url) => url,
-        Err(FetchBundleError::Transport) => return ProvenanceStatus::TransportDegraded,
-        Err(FetchBundleError::Policy(reason)) => {
-            return ProvenanceStatus::VerificationRejected { reason };
-        }
-    };
-    let buf = match fetch_bundle_bytes(http, validated_url, &url_policy).await {
-        Ok(b) => b,
-        Err(FetchBundleError::Transport) => return ProvenanceStatus::TransportDegraded,
-        Err(FetchBundleError::Policy(reason)) => {
-            return ProvenanceStatus::VerificationRejected { reason };
-        }
-    };
-    let parsed = tokio::task::spawn_blocking(move || parse_sigstore_bundle(&buf))
-        .await
-        .map_err(|_| ())
-        .and_then(|res| res);
-    match parsed {
-        Ok(snap) => {
-            tracing::warn!(
-                target = "lpm::provenance",
-                pkg = %name,
-                version = %version,
-                "operator opted out of cryptographic verification for this package; \
-                 recording identity-only snapshot (--unverified-provenance)"
-            );
-            ProvenanceStatus::Unverified(snap)
-        }
-        Err(()) => {
-            tracing::debug!(
-                target: "lpm_cli::provenance_fetch",
-                pkg = %name,
-                version = %version,
-                "skip-list package bundle failed identity-only parse — degrading to transport"
-            );
-            ProvenanceStatus::TransportDegraded
-        }
-    }
+    })
 }
 
 #[cfg(test)]

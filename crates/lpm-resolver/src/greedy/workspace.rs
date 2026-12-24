@@ -52,7 +52,7 @@ struct UnionRoots {
 type PeerRequirement = (usize, String, NpmRange, bool);
 
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_greedy_fused_workspace_with_cache_options_and_policy(
+pub fn resolve_greedy_fused_workspace_with_cache_options_and_policy(
     client: Arc<RegistryClient>,
     roots: Vec<RootDependencies>,
     overrides: OverrideSet,
@@ -64,26 +64,28 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_and_policy(
     policies: Vec<ResolverPolicy>,
     shared_fact_cache: Option<SharedCache>,
     shared_metadata_concurrency: Option<SharedMetadataConcurrency>,
-) -> Result<WorkspaceResolveOutcome, ResolveError> {
-    resolve_greedy_fused_workspace_with_cache_options_policy_and_selected_events(
-        client,
-        roots,
-        overrides,
-        route_table,
-        npm_fanout,
-        shared_cache,
-        auto_install_peers,
-        include_optional_dependencies,
-        policies,
-        None,
-        shared_fact_cache,
-        shared_metadata_concurrency,
-    )
-    .await
+) -> lpm_common::BoxFuture<'static, Result<WorkspaceResolveOutcome, ResolveError>> {
+    Box::pin(async move {
+        resolve_greedy_fused_workspace_with_cache_options_policy_and_selected_events(
+            client,
+            roots,
+            overrides,
+            route_table,
+            npm_fanout,
+            shared_cache,
+            auto_install_peers,
+            include_optional_dependencies,
+            policies,
+            None,
+            shared_fact_cache,
+            shared_metadata_concurrency,
+        )
+        .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_selected_events(
+pub fn resolve_greedy_fused_workspace_with_cache_options_policy_and_selected_events(
     client: Arc<RegistryClient>,
     roots: Vec<RootDependencies>,
     overrides: OverrideSet,
@@ -96,230 +98,129 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
     selected_package_tx: Option<tokio::sync::mpsc::Sender<crate::resolve::SelectedPackageEvent>>,
     shared_fact_cache: Option<SharedCache>,
     shared_metadata_concurrency: Option<SharedMetadataConcurrency>,
-) -> Result<WorkspaceResolveOutcome, ResolveError> {
-    if roots.len() != policies.len() {
-        return Err(ResolveError::Internal(format!(
-            "workspace union received {} roots but {} policies",
-            roots.len(),
-            policies.len()
-        )));
-    }
-    let has_promoted_path_overrides = !overrides.split_targets().is_empty()
-        && roots.iter().any(|r| !r.promoted_source_parents.is_empty());
-    let has_non_highest_resolution_mode = policies
-        .iter()
-        .any(|p| p.resolution_mode() != crate::policy::ResolutionMode::Highest);
-    if overrides.has_removals()
-        || overrides.has_aliases()
-        || overrides.has_parent_ranges()
-        || has_promoted_path_overrides
-        || has_non_highest_resolution_mode
-    {
-        let reason = if overrides.has_removals() {
-            "override-removals"
-        } else if overrides.has_aliases() {
-            "override-aliases"
-        } else if overrides.has_parent_ranges() {
-            "override-parent-ranges"
-        } else if has_non_highest_resolution_mode {
-            "resolution-mode"
-        } else {
-            "promoted-source-parents"
-        };
-        tracing::debug!(
-            importers = roots.len(),
-            reason,
-            "workspace union resolution retained isolated importer fallbacks"
-        );
-        return Ok(WorkspaceResolveOutcome::RequiresIsolatedResolution);
-    }
-    let Some(first_policy) = policies.first() else {
-        tracing::debug!(
-            reason = "empty-union-group",
-            "workspace union resolution retained isolated importer fallbacks"
-        );
-        return Ok(WorkspaceResolveOutcome::RequiresIsolatedResolution);
-    };
-    let group_key = first_policy.workspace_resolution_key();
-    if policies
-        .iter()
-        .any(|policy| policy.workspace_resolution_key() != group_key)
-    {
-        tracing::debug!(
-            importers = policies.len(),
-            reason = "policy-key-mismatch",
-            "workspace union resolution retained isolated importer fallbacks"
-        );
-        return Ok(WorkspaceResolveOutcome::RequiresIsolatedResolution);
-    }
-    let UnionRoots {
-        mut dependencies,
-        slots,
-        eligible_importer_count,
-        root_specifier_isolated_count,
-    } = union_root_dependencies(&roots)?;
-    if eligible_importer_count < 2 {
-        tracing::debug!(
-            importers = roots.len(),
-            eligible_importers = eligible_importer_count,
-            reason = "fewer-than-two-eligible-importers",
-            "workspace union resolution retained isolated importer fallbacks"
-        );
-        return Ok(WorkspaceResolveOutcome::Projected {
-            results: (0..roots.len()).map(|_| None).collect(),
-            timing: crate::resolve::WorkspaceUnionStageTiming {
-                importer_count: usize_to_u64_saturating(roots.len()),
-                eligible_importer_count: usize_to_u64_saturating(eligible_importer_count),
-                isolated_importer_count: usize_to_u64_saturating(roots.len()),
-                root_specifier_isolated_count: usize_to_u64_saturating(
-                    root_specifier_isolated_count,
-                ),
-                ..Default::default()
-            },
-        });
-    };
-    let union_policy = union_policy(first_policy, &policies, &slots);
-    let mut supplemental_peers = HashSet::new();
-    let mut retained_projections: Vec<Option<ResolveResult>> =
-        (0..roots.len()).map(|_| None).collect();
-    let mut expansion_pass = 0usize;
-    let workspace_specs = dependencies.workspace_specs.clone();
-    let history_source = PeerHistorySource {
-        client: Arc::clone(&client),
-        route_table: route_table.clone(),
-        shared_cache: Arc::clone(&shared_cache),
-        shared_fact_cache: shared_fact_cache.as_ref().map(Arc::clone),
-        extension_overlay: Arc::new(crate::package_extensions::ExtendedManifestOverlay::new(
-            union_policy.package_extensions().cloned(),
-        )),
-        policy: union_policy.clone(),
-        concurrency: npm_fanout.clamp(1, 16),
-    };
-    let mut histories = PeerHistories::default();
-    loop {
-        let union = resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
-            Arc::clone(&client),
-            dependencies.clone(),
-            overrides.clone(),
-            route_table.clone(),
-            npm_fanout,
-            None,
-            Arc::clone(&shared_cache),
-            auto_install_peers,
-            include_optional_dependencies,
-            union_policy.clone(),
-            selected_package_tx.clone(),
-            shared_fact_cache.as_ref().map(Arc::clone),
-            shared_metadata_concurrency.clone(),
-        )
-        .await
-        .map_err(|error| naming_member_dependencies(error, &slots))?;
-        let indexes = UnionIndexes::new(&union, &slots);
-        let mut parsed_peers_cache: Vec<Option<Vec<ParsedUnionPeer>>> =
-            (0..union.packages.len()).map(|_| None).collect();
-        let mut pass = project_hydrating_peer_histories(
-            &union,
-            &indexes,
-            &mut parsed_peers_cache,
-            &slots,
-            &roots,
-            &overrides,
-            auto_install_peers,
-            &policies,
-            workspace_specs.as_deref(),
-            &mut retained_projections,
-            false,
-            &history_source,
-            &mut histories,
-        )
-        .await?;
-        let mut full_reprojected = false;
-        if pass.missing_ambient_peers.is_empty() {
-            if expansion_pass > 0 {
-                // Earlier passes may have projected importers before later ambient-peer
-                // roots changed root-preferred selections; re-project retained importers
-                // against the converged union so every graph matches a fresh projection.
-                pass = project_hydrating_peer_histories(
-                    &union,
-                    &indexes,
-                    &mut parsed_peers_cache,
-                    &slots,
-                    &roots,
-                    &overrides,
-                    auto_install_peers,
-                    &policies,
-                    workspace_specs.as_deref(),
-                    &mut retained_projections,
-                    true,
-                    &history_source,
-                    &mut histories,
-                )
-                .await?;
-                full_reprojected = true;
-            }
-            if pass.missing_ambient_peers.is_empty() {
-                return Ok(pass.finalize_outcome(
-                    retained_projections,
-                    expansion_pass,
-                    root_specifier_isolated_count,
-                    false,
-                    0,
-                    0,
-                ));
-            }
+) -> lpm_common::BoxFuture<'static, Result<WorkspaceResolveOutcome, ResolveError>> {
+    Box::pin(async move {
+        if roots.len() != policies.len() {
+            return Err(ResolveError::Internal(format!(
+                "workspace union received {} roots but {} policies",
+                roots.len(),
+                policies.len()
+            )));
         }
-        if expansion_pass >= MAX_AMBIENT_PEER_EXPANSION_PASSES {
-            if expansion_pass > 0 && !full_reprojected {
-                pass = project_hydrating_peer_histories(
-                    &union,
-                    &indexes,
-                    &mut parsed_peers_cache,
-                    &slots,
-                    &roots,
-                    &overrides,
-                    auto_install_peers,
-                    &policies,
-                    workspace_specs.as_deref(),
-                    &mut retained_projections,
-                    true,
-                    &history_source,
-                    &mut histories,
-                )
-                .await?;
-            }
-            let isolated_importers = pass.ambient_peer_pending_importer_count;
-            tracing::warn!(
-                expansion_pass,
-                max_expansion_passes = MAX_AMBIENT_PEER_EXPANSION_PASSES,
-                isolated_importers,
-                reason = "ambient-peer-expansion-cap",
-                "workspace union ambient-peer expansion reached its cap; falling back to isolated resolution for unconverged importers"
+        let has_promoted_path_overrides = !overrides.split_targets().is_empty()
+            && roots.iter().any(|r| !r.promoted_source_parents.is_empty());
+        let has_non_highest_resolution_mode = policies
+            .iter()
+            .any(|p| p.resolution_mode() != crate::policy::ResolutionMode::Highest);
+        if overrides.has_removals()
+            || overrides.has_aliases()
+            || overrides.has_parent_ranges()
+            || has_promoted_path_overrides
+            || has_non_highest_resolution_mode
+        {
+            let reason = if overrides.has_removals() {
+                "override-removals"
+            } else if overrides.has_aliases() {
+                "override-aliases"
+            } else if overrides.has_parent_ranges() {
+                "override-parent-ranges"
+            } else if has_non_highest_resolution_mode {
+                "resolution-mode"
+            } else {
+                "promoted-source-parents"
+            };
+            tracing::debug!(
+                importers = roots.len(),
+                reason,
+                "workspace union resolution retained isolated importer fallbacks"
             );
-            return Ok(pass.finalize_outcome(
-                retained_projections,
-                expansion_pass,
-                root_specifier_isolated_count,
-                true,
-                isolated_importers,
-                0,
-            ));
+            return Ok(WorkspaceResolveOutcome::RequiresIsolatedResolution);
         }
-
-        let mut added = 0usize;
-        for (position, identity) in pass.missing_ambient_peers.iter().enumerate() {
-            if !supplemental_peers.insert(identity.clone()) {
-                continue;
-            }
-            let synthetic = format!("lpm-workspace-peer-{expansion_pass}-{position}");
-            dependencies
-                .dependencies
-                .insert(synthetic, format!("npm:{}@{}", identity.0, identity.1));
-            added += 1;
+        let Some(first_policy) = policies.first() else {
+            tracing::debug!(
+                reason = "empty-union-group",
+                "workspace union resolution retained isolated importer fallbacks"
+            );
+            return Ok(WorkspaceResolveOutcome::RequiresIsolatedResolution);
+        };
+        let group_key = first_policy.workspace_resolution_key();
+        if policies
+            .iter()
+            .any(|policy| policy.workspace_resolution_key() != group_key)
+        {
+            tracing::debug!(
+                importers = policies.len(),
+                reason = "policy-key-mismatch",
+                "workspace union resolution retained isolated importer fallbacks"
+            );
+            return Ok(WorkspaceResolveOutcome::RequiresIsolatedResolution);
         }
-        if added == 0 && expansion_pass > 0 && !full_reprojected {
-            // Re-project retained importers before concluding expansion stalled so any
-            // newly uncovered ambient peer requirements still get a chance to expand.
-            pass = project_hydrating_peer_histories(
+        let UnionRoots {
+            mut dependencies,
+            slots,
+            eligible_importer_count,
+            root_specifier_isolated_count,
+        } = union_root_dependencies(&roots)?;
+        if eligible_importer_count < 2 {
+            tracing::debug!(
+                importers = roots.len(),
+                eligible_importers = eligible_importer_count,
+                reason = "fewer-than-two-eligible-importers",
+                "workspace union resolution retained isolated importer fallbacks"
+            );
+            return Ok(WorkspaceResolveOutcome::Projected {
+                results: (0..roots.len()).map(|_| None).collect(),
+                timing: crate::resolve::WorkspaceUnionStageTiming {
+                    importer_count: usize_to_u64_saturating(roots.len()),
+                    eligible_importer_count: usize_to_u64_saturating(eligible_importer_count),
+                    isolated_importer_count: usize_to_u64_saturating(roots.len()),
+                    root_specifier_isolated_count: usize_to_u64_saturating(
+                        root_specifier_isolated_count,
+                    ),
+                    ..Default::default()
+                },
+            });
+        };
+        let union_policy = union_policy(first_policy, &policies, &slots);
+        let mut supplemental_peers = HashSet::new();
+        let mut retained_projections: Vec<Option<ResolveResult>> =
+            (0..roots.len()).map(|_| None).collect();
+        let mut expansion_pass = 0usize;
+        let workspace_specs = dependencies.workspace_specs.clone();
+        let history_source = PeerHistorySource {
+            client: Arc::clone(&client),
+            route_table: route_table.clone(),
+            shared_cache: Arc::clone(&shared_cache),
+            shared_fact_cache: shared_fact_cache.as_ref().map(Arc::clone),
+            extension_overlay: Arc::new(crate::package_extensions::ExtendedManifestOverlay::new(
+                union_policy.package_extensions().cloned(),
+            )),
+            policy: union_policy.clone(),
+            concurrency: npm_fanout.clamp(1, 16),
+        };
+        let mut histories = PeerHistories::default();
+        loop {
+            let union = resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+                Arc::clone(&client),
+                dependencies.clone(),
+                overrides.clone(),
+                route_table.clone(),
+                npm_fanout,
+                None,
+                Arc::clone(&shared_cache),
+                auto_install_peers,
+                include_optional_dependencies,
+                union_policy.clone(),
+                selected_package_tx.clone(),
+                shared_fact_cache.as_ref().map(Arc::clone),
+                shared_metadata_concurrency.clone(),
+            )
+            .await
+            .map_err(|error| naming_member_dependencies(error, &slots))?;
+            let indexes = UnionIndexes::new(&union, &slots);
+            let mut parsed_peers_cache: Vec<Option<Vec<ParsedUnionPeer>>> =
+                (0..union.packages.len()).map(|_| None).collect();
+            let mut pass = project_hydrating_peer_histories(
                 &union,
                 &indexes,
                 &mut parsed_peers_cache,
@@ -330,55 +231,159 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
                 &policies,
                 workspace_specs.as_deref(),
                 &mut retained_projections,
-                true,
+                false,
                 &history_source,
                 &mut histories,
             )
             .await?;
+            let mut full_reprojected = false;
             if pass.missing_ambient_peers.is_empty() {
+                if expansion_pass > 0 {
+                    // Earlier passes may have projected importers before later ambient-peer
+                    // roots changed root-preferred selections; re-project retained importers
+                    // against the converged union so every graph matches a fresh projection.
+                    pass = project_hydrating_peer_histories(
+                        &union,
+                        &indexes,
+                        &mut parsed_peers_cache,
+                        &slots,
+                        &roots,
+                        &overrides,
+                        auto_install_peers,
+                        &policies,
+                        workspace_specs.as_deref(),
+                        &mut retained_projections,
+                        true,
+                        &history_source,
+                        &mut histories,
+                    )
+                    .await?;
+                    full_reprojected = true;
+                }
+                if pass.missing_ambient_peers.is_empty() {
+                    return Ok(pass.finalize_outcome(
+                        retained_projections,
+                        expansion_pass,
+                        root_specifier_isolated_count,
+                        false,
+                        0,
+                        0,
+                    ));
+                }
+            }
+            if expansion_pass >= MAX_AMBIENT_PEER_EXPANSION_PASSES {
+                if expansion_pass > 0 && !full_reprojected {
+                    pass = project_hydrating_peer_histories(
+                        &union,
+                        &indexes,
+                        &mut parsed_peers_cache,
+                        &slots,
+                        &roots,
+                        &overrides,
+                        auto_install_peers,
+                        &policies,
+                        workspace_specs.as_deref(),
+                        &mut retained_projections,
+                        true,
+                        &history_source,
+                        &mut histories,
+                    )
+                    .await?;
+                }
+                let isolated_importers = pass.ambient_peer_pending_importer_count;
+                tracing::warn!(
+                    expansion_pass,
+                    max_expansion_passes = MAX_AMBIENT_PEER_EXPANSION_PASSES,
+                    isolated_importers,
+                    reason = "ambient-peer-expansion-cap",
+                    "workspace union ambient-peer expansion reached its cap; falling back to isolated resolution for unconverged importers"
+                );
+                return Ok(pass.finalize_outcome(
+                    retained_projections,
+                    expansion_pass,
+                    root_specifier_isolated_count,
+                    true,
+                    isolated_importers,
+                    0,
+                ));
+            }
+
+            let mut added = 0usize;
+            for (position, identity) in pass.missing_ambient_peers.iter().enumerate() {
+                if !supplemental_peers.insert(identity.clone()) {
+                    continue;
+                }
+                let synthetic = format!("lpm-workspace-peer-{expansion_pass}-{position}");
+                dependencies
+                    .dependencies
+                    .insert(synthetic, format!("npm:{}@{}", identity.0, identity.1));
+                added += 1;
+            }
+            if added == 0 && expansion_pass > 0 && !full_reprojected {
+                // Re-project retained importers before concluding expansion stalled so any
+                // newly uncovered ambient peer requirements still get a chance to expand.
+                pass = project_hydrating_peer_histories(
+                    &union,
+                    &indexes,
+                    &mut parsed_peers_cache,
+                    &slots,
+                    &roots,
+                    &overrides,
+                    auto_install_peers,
+                    &policies,
+                    workspace_specs.as_deref(),
+                    &mut retained_projections,
+                    true,
+                    &history_source,
+                    &mut histories,
+                )
+                .await?;
+                if pass.missing_ambient_peers.is_empty() {
+                    return Ok(pass.finalize_outcome(
+                        retained_projections,
+                        expansion_pass,
+                        root_specifier_isolated_count,
+                        false,
+                        0,
+                        0,
+                    ));
+                }
+                for (position, identity) in pass.missing_ambient_peers.iter().enumerate() {
+                    if !supplemental_peers.insert(identity.clone()) {
+                        continue;
+                    }
+                    let synthetic =
+                        format!("lpm-workspace-peer-{expansion_pass}-reproj-{position}");
+                    dependencies
+                        .dependencies
+                        .insert(synthetic, format!("npm:{}@{}", identity.0, identity.1));
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                tracing::debug!(
+                    expansion_pass,
+                    reason = "ambient-peer-expansion-stalled",
+                    "workspace union resolution retained isolated importer fallbacks"
+                );
+                let isolated_importers = pass.ambient_peer_pending_importer_count;
                 return Ok(pass.finalize_outcome(
                     retained_projections,
                     expansion_pass,
                     root_specifier_isolated_count,
                     false,
                     0,
-                    0,
+                    isolated_importers,
                 ));
             }
-            for (position, identity) in pass.missing_ambient_peers.iter().enumerate() {
-                if !supplemental_peers.insert(identity.clone()) {
-                    continue;
-                }
-                let synthetic = format!("lpm-workspace-peer-{expansion_pass}-reproj-{position}");
-                dependencies
-                    .dependencies
-                    .insert(synthetic, format!("npm:{}@{}", identity.0, identity.1));
-                added += 1;
-            }
-        }
-        if added == 0 {
             tracing::debug!(
                 expansion_pass,
-                reason = "ambient-peer-expansion-stalled",
-                "workspace union resolution retained isolated importer fallbacks"
+                added,
+                "workspace union resolution expanding ambient peer packages"
             );
-            let isolated_importers = pass.ambient_peer_pending_importer_count;
-            return Ok(pass.finalize_outcome(
-                retained_projections,
-                expansion_pass,
-                root_specifier_isolated_count,
-                false,
-                0,
-                isolated_importers,
-            ));
+            expansion_pass += 1;
         }
-        tracing::debug!(
-            expansion_pass,
-            added,
-            "workspace union resolution expanding ambient peer packages"
-        );
-        expansion_pass += 1;
-    }
+    })
 }
 
 /// Where the union fetches a peer's whole history from.

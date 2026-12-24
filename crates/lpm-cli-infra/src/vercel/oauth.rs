@@ -55,72 +55,80 @@ pub struct Tokens {
 }
 
 /// Asks Vercel for a code the user approves in the browser.
-pub async fn start_device_login(base: &str, client_id: &str) -> Result<DeviceLogin, String> {
-    let response = post_form(
-        format!("{base}/login/oauth/device-authorization"),
-        &[("client_id", client_id), ("scope", SCOPE)],
-    )?
-    .send()
-    .await
-    .map_err(|error| {
-        format!(
-            "Vercel can't be reached: {}",
-            lpm_http::display_error(&error)
-        )
-    })?;
-    let status = response.status();
-    let body: serde_json::Value =
-        serde_json::from_slice(&read_capped(response).await?).unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!(
-            "Vercel refused to start the login: {}",
-            oauth_error(status, &body)
-        ));
-    }
-    let field = |name: &str| {
-        body[name]
-            .as_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| format!("Vercel's login answer has no {name}"))
-    };
-    let seconds =
-        |name: &str, default: Duration| body[name].as_u64().map_or(default, Duration::from_secs);
-    // The address is opened in the browser, so only a web page will do.
-    let page = |uri: String| {
-        if lpm_http::accept_https_or_loopback_http_override(&uri) {
-            Ok(uri)
-        } else {
-            Err("Vercel's login answer names a page that isn't an HTTPS address".to_string())
+pub fn start_device_login<'fut>(
+    base: &'fut str,
+    client_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<DeviceLogin, String>> {
+    Box::pin(async move {
+        let response = post_form(
+            format!("{base}/login/oauth/device-authorization"),
+            &[("client_id", client_id), ("scope", SCOPE)],
+        )?
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "Vercel can't be reached: {}",
+                lpm_http::display_error(&error)
+            )
+        })?;
+        let status = response.status();
+        let body: serde_json::Value =
+            serde_json::from_slice(&read_capped(response).await?).unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "Vercel refused to start the login: {}",
+                oauth_error(status, &body)
+            ));
         }
-    };
-    Ok(DeviceLogin {
-        device_code: SecretString::from(field("device_code")?),
-        user_code: field("user_code")?,
-        verification_uri: page(field("verification_uri")?)?,
-        verification_uri_complete: body["verification_uri_complete"]
-            .as_str()
-            .map(|uri| page(uri.to_owned()))
-            .transpose()?,
-        expires_in: seconds("expires_in", DEFAULT_EXPIRY),
-        interval: seconds("interval", DEFAULT_INTERVAL).max(MIN_INTERVAL),
+        let field = |name: &str| {
+            body[name]
+                .as_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("Vercel's login answer has no {name}"))
+        };
+        let seconds = |name: &str, default: Duration| {
+            body[name].as_u64().map_or(default, Duration::from_secs)
+        };
+        // The address is opened in the browser, so only a web page will do.
+        let page = |uri: String| {
+            if lpm_http::accept_https_or_loopback_http_override(&uri) {
+                Ok(uri)
+            } else {
+                Err("Vercel's login answer names a page that isn't an HTTPS address".to_string())
+            }
+        };
+        Ok(DeviceLogin {
+            device_code: SecretString::from(field("device_code")?),
+            user_code: field("user_code")?,
+            verification_uri: page(field("verification_uri")?)?,
+            verification_uri_complete: body["verification_uri_complete"]
+                .as_str()
+                .map(|uri| page(uri.to_owned()))
+                .transpose()?,
+            expires_in: seconds("expires_in", DEFAULT_EXPIRY),
+            interval: seconds("interval", DEFAULT_INTERVAL).max(MIN_INTERVAL),
+        })
     })
 }
 
 /// Waits for the user to approve `login`.
-pub async fn finish_device_login(
-    base: &str,
-    client_id: &str,
-    login: &DeviceLogin,
-) -> Result<Tokens, String> {
-    let form = [
-        ("grant_type", DEVICE_CODE_GRANT),
-        ("device_code", login.device_code.expose_secret()),
-        ("client_id", client_id),
-    ];
-    poll_device_login(login.expires_in, login.interval, || {
-        token_request(base, &form)
+pub fn finish_device_login<'fut>(
+    base: &'fut str,
+    client_id: &'fut str,
+    login: &'fut DeviceLogin,
+) -> lpm_common::BoxFuture<'fut, Result<Tokens, String>> {
+    Box::pin(async move {
+        let form = [
+            ("grant_type", DEVICE_CODE_GRANT),
+            ("device_code", login.device_code.expose_secret()),
+            ("client_id", client_id),
+        ];
+        poll_device_login(login.expires_in, login.interval, || {
+            token_request(base, &form)
+        })
+        .await
     })
-    .await
 }
 
 /// Asks for the tokens every `interval` as RFC 8628 says, five seconds more
@@ -250,29 +258,35 @@ async fn refresh_within(
 
 /// Revokes `token` (RFC 7009), as `lpm logout --vercel` does with a browser
 /// login's refresh token, which ends its access tokens too.
-pub async fn revoke(base: &str, client_id: &str, token: &str) -> Result<(), String> {
-    let response = post_form(
-        format!("{base}/login/oauth/token/revoke"),
-        &[("token", token), ("client_id", client_id)],
-    )?
-    .send()
-    .await
-    .map_err(|error| {
-        format!(
-            "Vercel can't be reached: {}",
-            lpm_http::display_error(&error)
-        )
-    })?;
-    let status = response.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    let body: serde_json::Value =
-        serde_json::from_slice(&read_capped(response).await?).unwrap_or_default();
-    Err(format!(
-        "Vercel didn't revoke the login: {}",
-        oauth_error(status, &body)
-    ))
+pub fn revoke<'fut>(
+    base: &'fut str,
+    client_id: &'fut str,
+    token: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(), String>> {
+    Box::pin(async move {
+        let response = post_form(
+            format!("{base}/login/oauth/token/revoke"),
+            &[("token", token), ("client_id", client_id)],
+        )?
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "Vercel can't be reached: {}",
+                lpm_http::display_error(&error)
+            )
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body: serde_json::Value =
+            serde_json::from_slice(&read_capped(response).await?).unwrap_or_default();
+        Err(format!(
+            "Vercel didn't revoke the login: {}",
+            oauth_error(status, &body)
+        ))
+    })
 }
 
 /// POSTs `fields` URL-encoded, as OAuth's endpoints take them.
@@ -357,25 +371,32 @@ impl OauthSession {
         self
     }
 
-    pub async fn bearer(&self) -> Result<String, String> {
-        let current = std::sync::Arc::clone(&self.current).lock_owned().await;
-        if !expires_soon(current.expires_at) {
-            return Ok(current.access_token.expose_secret().to_owned());
-        }
-        self.refresh_on_its_own_task(current, None).await
+    pub fn bearer<'fut>(&'fut self) -> lpm_common::BoxFuture<'fut, Result<String, String>> {
+        Box::pin(async move {
+            let current = std::sync::Arc::clone(&self.current).lock_owned().await;
+            if !expires_soon(current.expires_at) {
+                return Ok(current.access_token.expose_secret().to_owned());
+            }
+            self.refresh_on_its_own_task(current, None).await
+        })
     }
 
     /// A new access token after Vercel refused `rejected`, the one a request
     /// sent. A request refused alongside it finds it already replaced, here
     /// or by another process, and takes the replacement.
-    pub async fn refresh_after_rejection(&self, rejected: &str) -> Result<Option<String>, String> {
-        let current = std::sync::Arc::clone(&self.current).lock_owned().await;
-        if current.access_token.expose_secret() != rejected {
-            return Ok(Some(current.access_token.expose_secret().to_owned()));
-        }
-        self.refresh_on_its_own_task(current, Some(rejected.to_owned()))
-            .await
-            .map(Some)
+    pub fn refresh_after_rejection<'fut>(
+        &'fut self,
+        rejected: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let current = std::sync::Arc::clone(&self.current).lock_owned().await;
+            if current.access_token.expose_secret() != rejected {
+                return Ok(Some(current.access_token.expose_secret().to_owned()));
+            }
+            self.refresh_on_its_own_task(current, Some(rejected.to_owned()))
+                .await
+                .map(Some)
+        })
     }
 
     /// Vercel spends the refresh token once it answers, so the refresh runs

@@ -170,14 +170,18 @@ pub(crate) async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receive
     }
 }
 
-pub async fn start_http_proxy(
+pub fn start_http_proxy(
     registry: Arc<RwLock<RouteRegistry>>,
     port: u16,
-) -> Result<HttpProxyHandle, ProxyError> {
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
-        .await
-        .map_err(|err| ProxyError::Http(format_loopback_bind_error("HTTP proxy", port, &err)))?;
-    start_http_proxy_on_listener(registry, listener)
+) -> lpm_common::BoxFuture<'static, Result<HttpProxyHandle, ProxyError>> {
+    Box::pin(async move {
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .map_err(|err| {
+                ProxyError::Http(format_loopback_bind_error("HTTP proxy", port, &err))
+            })?;
+        start_http_proxy_on_listener(registry, listener)
+    })
 }
 
 pub fn start_http_proxy_on_listener(
