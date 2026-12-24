@@ -1,4 +1,4 @@
-//! Compact binary index for warm virtual-store link reuse on Unix.
+//! Compact binary index for warm virtual-store link reuse on Unix and Windows.
 //!
 //! Stores verified `(graph_key_digest -> source_sri_hash, deps_hash,
 //! dep_dirs_fingerprint, package.json stamp, pkg_dir stamp, sidecar stamp,
@@ -114,6 +114,7 @@ impl FileStamp {
         ino: 0,
     };
 
+    #[cfg(not(windows))]
     pub(crate) fn from_file_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         if lpm_common::is_symlink_or_junction(meta) || !meta.is_file() {
             return None;
@@ -121,11 +122,63 @@ impl FileStamp {
         Self::from_metadata_inner(meta, meta.len())
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn from_dir_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         if lpm_common::is_symlink_or_junction(meta) || !meta.is_dir() {
             return None;
         }
         Self::from_metadata_inner(meta, 0)
+    }
+
+    /// Capture a regular-file stamp directly from `path` without following
+    /// links. On Windows this opens the path with `FILE_READ_ATTRIBUTES` to
+    /// collect `LastWriteTime`, `ChangeTime`, `VolumeSerialNumber`, and
+    /// `FILE_ID_128` (returning `None` on FAT32/exFAT where `ChangeTime` is
+    /// absent).
+    pub(crate) fn from_file_path(path: &Path) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            lpm_common::windows_regular_file_stamp_from_path(path)
+                .and_then(Self::from_windows_stamp)
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            Self::from_file_metadata(&meta)
+        }
+    }
+
+    /// Capture a directory stamp directly from `path` without following links.
+    pub(crate) fn from_dir_path(path: &Path) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            lpm_common::windows_dir_stamp_from_path(path).and_then(Self::from_windows_stamp)
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            Self::from_dir_metadata(&meta)
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn from_windows_stamp(stamp: lpm_common::WindowsFileStamp) -> Option<Self> {
+        if stamp.ctime_ns == 0 || (stamp.identity.volume == 0 && stamp.identity.file_id == 0) {
+            return None;
+        }
+        let mtime_secs = i64::try_from(stamp.mtime_ns / 1_000_000_000).ok()?;
+        let mtime_nanos = (stamp.mtime_ns % 1_000_000_000) as u32;
+        let ctime_secs = i64::try_from(stamp.ctime_ns / 1_000_000_000).ok()?;
+        let ctime_nanos = (stamp.ctime_ns % 1_000_000_000) as u32;
+        Some(Self {
+            size: stamp.len,
+            mtime_secs,
+            mtime_nanos,
+            ctime_secs,
+            ctime_nanos,
+            dev: stamp.identity.volume,
+            ino: stamp.identity.file_id,
+        })
     }
 
     #[cfg(unix)]
@@ -160,6 +213,7 @@ impl FileStamp {
         })
     }
 
+    #[cfg(not(windows))]
     fn from_metadata_inner(meta: &std::fs::Metadata, size: u64) -> Option<Self> {
         let modified = meta.modified().ok()?;
         let (mtime_secs, mtime_nanos) = system_time_parts(modified)?;
@@ -857,8 +911,7 @@ fn compute_dep_dirs_fingerprint_by_path(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"lpm-warm-dep-dirs-v1\0");
 
-    let nm_meta = std::fs::symlink_metadata(&nm_dir).ok()?;
-    let nm_stamp = FileStamp::from_dir_metadata(&nm_meta)?;
+    let nm_stamp = FileStamp::from_dir_path(&nm_dir)?;
     hash_dir_stamp(&mut hasher, b"", &nm_stamp);
     let mut max_change = nm_stamp.latest_change_nanos();
 
@@ -890,23 +943,44 @@ fn compute_dep_dirs_fingerprint_by_path(
         extra_scopes.dedup();
         for scope in extra_scopes {
             let scope_dir = nm_dir.join(scope);
-            let meta = std::fs::symlink_metadata(&scope_dir).ok()?;
-            let stamp = FileStamp::from_dir_metadata(&meta)?;
+            let stamp = FileStamp::from_dir_path(&scope_dir)?;
             hash_dir_stamp(&mut hasher, scope.as_bytes(), &stamp);
             max_change = max_change.max(stamp.latest_change_nanos());
         }
     }
     if has_self_named {
         let inner_nm = link_entry_package_dir(final_dir, key).join(LINK_NODE_MODULES);
-        let meta = std::fs::symlink_metadata(&inner_nm).ok()?;
-        let stamp = FileStamp::from_dir_metadata(&meta)?;
+        let stamp = FileStamp::from_dir_path(&inner_nm)?;
         hash_dir_stamp(&mut hasher, b"self:nm", &stamp);
         max_change = max_change.max(stamp.latest_change_nanos());
         if let Some(scope) = self_named_scope {
             let inner_scope = inner_nm.join(scope);
-            let meta = std::fs::symlink_metadata(&inner_scope).ok()?;
-            let stamp = FileStamp::from_dir_metadata(&meta)?;
+            let stamp = FileStamp::from_dir_path(&inner_scope)?;
             hash_dir_stamp(&mut hasher, scope.as_bytes(), &stamp);
+            max_change = max_change.max(stamp.latest_change_nanos());
+        }
+    }
+
+    #[cfg(windows)]
+    if !deps.is_empty() {
+        // On Windows, `FSCTL_SET_REPARSE_POINT` can retarget an existing
+        // junction in place without updating its parent directory's timestamp.
+        // Stamp each dependency reparse point itself (which updates its own
+        // `ChangeTime` on any in-place retarget) so warm hits cannot miss it.
+        let mut order: Vec<usize> = (0..deps.len()).collect();
+        order.sort_unstable_by(|&a, &b| deps[a].local.cmp(&deps[b].local));
+        for idx in order {
+            let dep = &deps[idx];
+            let link_path = if dep.local == key.name() {
+                link_entry_package_dir(final_dir, key)
+                    .join(LINK_NODE_MODULES)
+                    .join(&dep.local)
+            } else {
+                nm_dir.join(&dep.local)
+            };
+            let stamp = lpm_common::windows_reparse_point_stamp_from_path(&link_path)
+                .and_then(FileStamp::from_windows_stamp)?;
+            hash_dir_stamp(&mut hasher, dep.local.as_bytes(), &stamp);
             max_change = max_change.max(stamp.latest_change_nanos());
         }
     }
@@ -936,12 +1010,26 @@ fn hash_dir_stamp(hasher: &mut blake3::Hasher, label: &[u8], stamp: &FileStamp) 
 /// the same read, avoiding a second stat syscall.
 pub(crate) fn inspect_package_manifest_is_scriptless(pkg_dir: &Path) -> Option<(bool, FileStamp)> {
     let pkg_json = pkg_dir.join("package.json");
-    let (content, meta) = lpm_common::read_text_file_capped_nofollow_with_metadata(
-        &pkg_json,
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    )
-    .ok()?;
-    let stamp = FileStamp::from_file_metadata(&meta)?;
+    #[cfg(windows)]
+    let (content, stamp) = {
+        let (content, win_stamp) = lpm_common::read_text_file_capped_nofollow_with_windows_stamp(
+            &pkg_json,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()?;
+        let stamp = FileStamp::from_windows_stamp(win_stamp)?;
+        (content, stamp)
+    };
+    #[cfg(not(windows))]
+    let (content, stamp) = {
+        let (content, meta) = lpm_common::read_text_file_capped_nofollow_with_metadata(
+            &pkg_json,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()?;
+        let stamp = FileStamp::from_file_metadata(&meta)?;
+        (content, stamp)
+    };
     let has_binding_gyp = lpm_security::native_build::has_binding_gyp(pkg_dir);
     let scriptless =
         lpm_security::script_hash::manifest_text_is_scriptless(&content, has_binding_gyp)

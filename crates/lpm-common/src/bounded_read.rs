@@ -561,6 +561,118 @@ pub fn windows_regular_file_stamp_from_cap_dir(
     windows_regular_file_stamp_from_open_file(&file)
 }
 
+#[cfg(windows)]
+pub fn windows_open_cap_file_attributes_nofollow(
+    directory: &cap_std::fs::Dir,
+    name: &Path,
+) -> io::Result<std::fs::File> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
+    use cap_std::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .follow(FollowSymlinks::No);
+    Ok(directory.open_with(name, &options)?.into_std())
+}
+
+#[cfg(windows)]
+pub fn windows_dir_stamp_from_path(path: &Path) -> Option<WindowsFileStamp> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+        GetFileInformationByHandleEx,
+    };
+
+    let dir = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: `dir` holds a live handle and `basic` is valid writable storage for `FILE_BASIC_INFO`.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            dir.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
+    if (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+        || (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return None;
+    }
+    let mtime_ns = windows_100ns_to_unix_ns(basic.LastWriteTime)?;
+    let ctime_ns = windows_100ns_to_unix_ns(basic.ChangeTime)?;
+    let identity = windows_file_identity_from_open_file(&dir).ok()?;
+    Some(WindowsFileStamp {
+        len: 0,
+        mtime_ns,
+        ctime_ns,
+        identity,
+    })
+}
+
+/// Capture a metadata stamp for a Windows symlink or junction reparse point
+/// itself (without following it). Because in-place `FSCTL_SET_REPARSE_POINT`
+/// updates `ChangeTime` on the reparse point without touching its parent
+/// directory, stamping the reparse point detects in-place junction retargets.
+#[cfg(windows)]
+pub fn windows_reparse_point_stamp_from_path(path: &Path) -> Option<WindowsFileStamp> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: `handle` holds a live handle and `basic` is valid writable storage for `FILE_BASIC_INFO`.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
+    if (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return None;
+    }
+    let mtime_ns = windows_100ns_to_unix_ns(basic.LastWriteTime)?;
+    let ctime_ns = windows_100ns_to_unix_ns(basic.ChangeTime)?;
+    let identity = windows_file_identity_from_open_file(&handle).ok()?;
+    Some(WindowsFileStamp {
+        len: 0,
+        mtime_ns,
+        ctime_ns,
+        identity,
+    })
+}
+
 /// How many names the open file has, as hard links, on Unix and on Windows,
 /// where the standard library doesn't say.
 pub fn link_count(file: &std::fs::File) -> io::Result<u64> {
@@ -697,6 +809,36 @@ pub fn read_text_file_capped_nofollow_with_metadata(
     let content =
         read_text_file_capped_from_open_file_with_known_size(file, path, limit, metadata.len())?;
     Ok((content, metadata))
+}
+
+/// Read bounded UTF-8 text without following a linked leaf on Windows,
+/// returning a [`WindowsFileStamp`] (`LastWriteTime`, `ChangeTime`,
+/// `VolumeSerialNumber`, `FILE_ID_128`) captured from the same open handle.
+#[cfg(windows)]
+pub fn read_text_file_capped_nofollow_with_windows_stamp(
+    path: &Path,
+    limit: u64,
+) -> Result<(String, WindowsFileStamp), BoundedReadError> {
+    let file = open_nofollow(path).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            BoundedReadError::NotFound {
+                path: path.to_path_buf(),
+            }
+        } else {
+            BoundedReadError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        }
+    })?;
+    let stamp =
+        windows_regular_file_stamp_from_open_file(&file).ok_or_else(|| BoundedReadError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidData, "not a stampable regular file"),
+        })?;
+    let content =
+        read_text_file_capped_from_open_file_with_known_size(file, path, limit, stamp.len)?;
+    Ok((content, stamp))
 }
 
 /// Read a bounded UTF-8 text file and return metadata from the opened file.

@@ -64,6 +64,11 @@ pub use fs_util::linux_copy::{
     copy_file as linux_copy_file, copy_file_plain_io as linux_copy_file_io,
     copy_file_warm_plain_io as linux_copy_file_warm_io,
 };
+#[cfg(windows)]
+pub use fs_util::windows_copy::{
+    copy_file_plain_io_with_refs as windows_copy_file_io_with_refs,
+    pair_supports_refs as windows_pair_supports_refs,
+};
 pub use graph_key::{DepEdge, GraphKey, GraphKeyInputs, LinkerModeTag, PeerEntry};
 pub use integrity::source_object_integrity;
 pub use link_meta::{

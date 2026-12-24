@@ -198,12 +198,9 @@ pub(super) fn create_root_symlinks(
 ) -> Result<usize, LpmError> {
     let nm = ensure_node_modules_dir(project_dir)?;
 
-    // Scratch `PathBuf` reused across iterations. The naïve
-    // `nm.join(&root_name)` allocates a fresh `PathBuf` per
-    // root_name; with a single cleared+pushed buffer the underlying
-    // capacity is reused (~100 fewer allocations on a typical install).
-    let mut link_path = PathBuf::with_capacity(nm.as_os_str().len() + 64);
-    let mut count = 0usize;
+    let mut items: Vec<(String, PathBuf)> = Vec::with_capacity(targets.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(targets.len());
+    let mut has_duplicates = false;
     for v2t in targets {
         let names = root_link_names(&v2t.target);
         if names.is_empty() {
@@ -218,54 +215,152 @@ pub(super) fn create_root_symlinks(
         let compat_target = compatibility_links.package_dir_for_key(key);
         let mut store_target_path: Option<PathBuf> = None;
         for root_name in names {
-            let target_path: &Path = if root_name == v2t.target.name
+            let target_path: PathBuf = if root_name == v2t.target.name
                 && let Some(compat_dir) = compat_target
             {
-                compat_dir
+                compat_dir.to_path_buf()
             } else {
                 store_target_path
                     .get_or_insert_with(|| store.paths().link_package_dir(key))
-                    .as_path()
+                    .clone()
             };
-            link_path.clear();
-            link_path.push(&nm);
-            link_path.push(&root_name);
-            ensure_link_parent_dir(&nm, &link_path, "root symlink")?;
-            let mut exists_on_disk = true;
-            match std::fs::read_link(&link_path) {
-                Ok(existing)
-                    if lpm_common::link_targets_equivalent(&existing, &link_path, target_path) =>
-                {
-                    count += 1;
-                    continue;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    exists_on_disk = false;
-                }
-                _ => {}
-            }
-            for attempt in 0..2u8 {
-                if (exists_on_disk || attempt > 0) && link_path.symlink_metadata().is_ok() {
-                    let _ = remove_path_entry(&link_path);
-                }
-                match create_dir_symlink_or_junction(target_path, &link_path) {
-                    Ok(()) => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(LpmError::Store(format!(
-                            "virtual-store linker: failed to create root symlink {} → {}: {e}",
-                            link_path.display(),
-                            target_path.display()
-                        )));
-                    }
-                }
-            }
-            count += 1;
+            items.push((root_name, target_path));
         }
     }
-    Ok(count)
+    for (root_name, _) in &items {
+        // Fold case so case-insensitive filesystems (Windows, APFS) serialize
+        // colliding root names deterministically instead of racing workers.
+        if !seen.insert(root_name.to_lowercase()) {
+            has_duplicates = true;
+            break;
+        }
+    }
+
+    // Pre-create unique `@scope` parent directories once sequentially so
+    // parallel symlink workers never race on scoped parent creation and avoid
+    // repeating parent validation for packages sharing a scope.
+    let mut ensured_scopes: HashSet<&str> = HashSet::new();
+    let mut link_path = PathBuf::with_capacity(nm.as_os_str().len() + 64);
+    for (root_name, _) in &items {
+        if let Some((scope, _)) = root_name.split_once('/')
+            && ensured_scopes.insert(scope)
+        {
+            link_path.clear();
+            link_path.push(&nm);
+            link_path.push(root_name);
+            ensure_link_parent_dir(&nm, &link_path, "root symlink")?;
+        }
+    }
+
+    const PARALLEL_ROOT_SYMLINKS_MIN: usize = 16;
+    const PARALLEL_ROOT_SYMLINKS_MAX_WORKERS: usize = 8;
+    let workers = if !has_duplicates && items.len() >= PARALLEL_ROOT_SYMLINKS_MIN {
+        lpm_common::resources::effective_cpu_count()
+            .clamp(1, PARALLEL_ROOT_SYMLINKS_MAX_WORKERS)
+            .min(items.len())
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        for (root_name, target_path) in &items {
+            link_path.clear();
+            link_path.push(&nm);
+            link_path.push(root_name);
+            reconcile_one_root_symlink(&link_path, target_path)?;
+        }
+        return Ok(items.len());
+    }
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const CHUNK: usize = 4;
+    let next_index = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let nm_ref = &nm;
+    let items_ref = &items;
+
+    let run_worker = || -> Result<(), LpmError> {
+        let mut local_link = PathBuf::with_capacity(nm_ref.as_os_str().len() + 64);
+        while !failed.load(Ordering::Relaxed) {
+            let start = next_index.fetch_add(CHUNK, Ordering::Relaxed);
+            if start >= items_ref.len() {
+                break;
+            }
+            let end = (start + CHUNK).min(items_ref.len());
+            for (root_name, target_path) in &items_ref[start..end] {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                local_link.clear();
+                local_link.push(nm_ref);
+                local_link.push(root_name);
+                if let Err(err) = reconcile_one_root_symlink(&local_link, target_path) {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let worker_results: Vec<Result<(), LpmError>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 0..(workers - 1) {
+            match std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => break,
+            }
+        }
+        let local_res = run_worker();
+        let mut results = Vec::with_capacity(handles.len() + 1);
+        results.push(local_res);
+        for handle in handles {
+            results.push(match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(LpmError::Store(
+                    "virtual-store linker: root-symlink worker panicked".into(),
+                )),
+            });
+        }
+        results
+    });
+
+    for result in worker_results {
+        result?;
+    }
+    Ok(items.len())
+}
+
+fn reconcile_one_root_symlink(link_path: &Path, target_path: &Path) -> Result<(), LpmError> {
+    let mut exists_on_disk = true;
+    match std::fs::read_link(link_path) {
+        Ok(existing) if lpm_common::link_targets_equivalent(&existing, link_path, target_path) => {
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            exists_on_disk = false;
+        }
+        _ => {}
+    }
+    for attempt in 0..2u8 {
+        if (exists_on_disk || attempt > 0) && link_path.symlink_metadata().is_ok() {
+            let _ = remove_path_entry(link_path);
+        }
+        match create_dir_symlink_or_junction(target_path, link_path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                continue;
+            }
+            Err(e) => {
+                return Err(LpmError::Store(format!(
+                    "virtual-store linker: failed to create root symlink {} → {}: {e}",
+                    link_path.display(),
+                    target_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn symlink_points_to(link_path: &Path, target_path: &Path) -> bool {

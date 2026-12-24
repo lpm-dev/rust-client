@@ -84,6 +84,13 @@ pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
             }
             #[cfg(not(unix))]
             std::fs::create_dir_all(path)?;
+            #[cfg(windows)]
+            if path.file_name() == Some(std::ffi::OsStr::new("objects"))
+                && let Ok(dir) =
+                    cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+            {
+                let _ = lpm_common::owner_only::protect_owner_only_directory(&dir);
+            }
             let metadata = std::fs::symlink_metadata(path)?;
             if !metadata.is_dir() || is_symlink_or_junction(&metadata) {
                 return Err(std::io::Error::other(format!(
@@ -560,10 +567,9 @@ fn materialize_regular_files_parallel_linux(
 ) -> Result<Vec<Option<std::fs::Metadata>>, LpmError> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    const WORKER_CHUNK_FILES: usize = 16;
-
     let global_helper_cap = lpm_common::resources::effective_cpu_count().clamp(2, 8);
     let desired_helpers = workers.min(files.len()).saturating_sub(1);
+    let chunk_size = (files.len() / (workers.max(1) * 4)).clamp(1, 16);
     let next_index = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
 
@@ -571,11 +577,11 @@ fn materialize_regular_files_parallel_linux(
         let mut local = Vec::new();
         let mut cached_dir: Option<(usize, std::os::fd::OwnedFd, std::os::fd::OwnedFd)> = None;
         while !failed.load(Ordering::Relaxed) {
-            let start = next_index.fetch_add(WORKER_CHUNK_FILES, Ordering::Relaxed);
+            let start = next_index.fetch_add(chunk_size, Ordering::Relaxed);
             if start >= files.len() {
                 break;
             }
-            let end = (start + WORKER_CHUNK_FILES).min(files.len());
+            let end = (start + chunk_size).min(files.len());
             for (idx, file) in files[start..end].iter().enumerate() {
                 if failed.load(Ordering::Relaxed) {
                     break;
@@ -751,7 +757,7 @@ fn collect_materialize_tree_plan(
     src: &Path,
     dst: &Path,
     allow_source_symlinks: bool,
-    files: &mut Vec<(PathBuf, PathBuf)>,
+    files: &mut Vec<(PathBuf, PathBuf, Option<u64>)>,
     events: &mut Vec<MaterializeWalkEvent>,
 ) -> Result<(), LpmError> {
     std::fs::create_dir_all(dst).map_err(|e| {
@@ -777,11 +783,19 @@ fn collect_materialize_tree_plan(
                 entry.path().display()
             ))
         })?;
-        entries.push((entry.file_name(), file_type));
+        #[cfg(windows)]
+        let known_len = if file_type.is_file() {
+            entry.metadata().ok().map(|meta| meta.len())
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let known_len = None;
+        entries.push((entry.file_name(), file_type, known_len));
     }
     entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
-    for (name, file_type) in entries {
+    for (name, file_type, known_len) in entries {
         if is_object_metadata_sidecar_name(root, src, &name) {
             continue;
         }
@@ -813,7 +827,7 @@ fn collect_materialize_tree_plan(
             });
         } else {
             let slot = files.len();
-            files.push((src_path, dst_path));
+            files.push((src_path, dst_path, known_len));
             events.push(MaterializeWalkEvent::File(slot));
         }
     }
@@ -838,17 +852,28 @@ fn materialize_tree_parallel_with_integrity(
         &mut events,
     )?;
 
+    #[cfg(windows)]
+    let refs_capable = windows_copy::pair_supports_refs(src, dst);
+    #[cfg(not(windows))]
+    let refs_capable = false;
+
     let workers = if files.len() >= PARALLEL_MATERIALIZE_FILES_MIN {
         lpm_common::resources::effective_cpu_count().clamp(1, PARALLEL_MATERIALIZE_MAX_WORKERS)
     } else {
         1
     };
     let file_metas = if workers > 1 {
-        materialize_regular_files_parallel(&files, warm_source, workers)?
+        materialize_regular_files_parallel(&files, warm_source, refs_capable, workers)?
     } else {
         let mut metas = Vec::with_capacity(files.len());
-        for (src_path, dst_path) in &files {
-            metas.push(materialize_regular_file(src_path, dst_path, warm_source)?);
+        for (src_path, dst_path, known_len) in &files {
+            metas.push(materialize_regular_file(
+                src_path,
+                dst_path,
+                warm_source,
+                *known_len,
+                refs_capable,
+            )?);
         }
         metas
     };
@@ -868,7 +893,7 @@ fn materialize_tree_parallel_with_integrity(
                 metadata.refresh(record, &dst_path, Vec::new())?;
             }
             MaterializeWalkEvent::File(slot) => {
-                let (_, dst_path) = &files[slot];
+                let (_, dst_path, _) = &files[slot];
                 if let Some(dst_meta) = &file_metas[slot] {
                     metadata.record_with_metadata(
                         dst,
@@ -1007,14 +1032,29 @@ fn materialize_into_inner_impl(
                 entry.path().display()
             ))
         })?;
-        entries.push((entry.file_name(), file_type));
+        #[cfg(windows)]
+        let known_len = if file_type.is_file() {
+            entry.metadata().ok().map(|meta| meta.len())
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let known_len = None;
+        entries.push((entry.file_name(), file_type, known_len));
     }
     entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+
+    #[cfg(windows)]
+    let refs_capable = windows_copy::pair_supports_refs(src, dst);
+    #[cfg(not(windows))]
+    let refs_capable = false;
 
     let regular_file_count = if allow_parallel_files {
         entries
             .iter()
-            .filter(|(name, ft)| ft.is_file() && !is_object_metadata_sidecar_name(root, src, name))
+            .filter(|(name, ft, _)| {
+                ft.is_file() && !is_object_metadata_sidecar_name(root, src, name)
+            })
             .count()
     } else {
         0
@@ -1028,14 +1068,14 @@ fn materialize_into_inner_impl(
     if parallel_workers > 1 {
         let mut regular_files = Vec::with_capacity(regular_file_count);
         let mut regular_slots = Vec::with_capacity(entries.len());
-        for (idx, (name, file_type)) in entries.iter().enumerate() {
+        for (idx, (name, file_type, known_len)) in entries.iter().enumerate() {
             if is_object_metadata_sidecar_name(root, src, name) {
                 regular_slots.push(None);
                 continue;
             }
             if file_type.is_file() {
                 let slot = regular_files.len();
-                regular_files.push((src.join(name), dst.join(name)));
+                regular_files.push((src.join(name), dst.join(name), *known_len));
                 regular_slots.push(Some(slot));
             } else if !file_type.is_dir() && !file_type.is_symlink() {
                 return Err(LpmError::Store(format!(
@@ -1047,14 +1087,18 @@ fn materialize_into_inner_impl(
             }
             let _ = idx;
         }
-        let parallel_results =
-            materialize_regular_files_parallel(&regular_files, warm_source, parallel_workers)?;
-        for ((name, file_type), regular_slot) in entries.into_iter().zip(regular_slots) {
+        let parallel_results = materialize_regular_files_parallel(
+            &regular_files,
+            warm_source,
+            refs_capable,
+            parallel_workers,
+        )?;
+        for ((name, file_type, _), regular_slot) in entries.into_iter().zip(regular_slots) {
             if is_object_metadata_sidecar_name(root, src, &name) {
                 continue;
             }
             if let Some(slot) = regular_slot {
-                let (_, dst_path) = &regular_files[slot];
+                let (_, dst_path, _) = &regular_files[slot];
                 if let Some(metadata) = tree_metadata.as_deref_mut() {
                     if let Some(dst_meta) = &parallel_results[slot] {
                         metadata.record_with_metadata(
@@ -1111,7 +1155,7 @@ fn materialize_into_inner_impl(
         return Ok(());
     }
 
-    for (name, file_type) in entries {
+    for (name, file_type, known_len) in entries {
         let src_path = src.join(&name);
         if is_object_metadata_sidecar(root, &src_path) {
             continue;
@@ -1148,7 +1192,13 @@ fn materialize_into_inner_impl(
                 tree_metadata.as_deref_mut(),
             )?;
         } else if file_type.is_file() {
-            let file_metadata = materialize_regular_file(&src_path, &dst_path, warm_source)?;
+            let file_metadata = materialize_regular_file(
+                &src_path,
+                &dst_path,
+                warm_source,
+                known_len,
+                refs_capable,
+            )?;
             if let Some(metadata) = tree_metadata.as_deref_mut() {
                 if let Some(dst_meta) = file_metadata {
                     metadata.record_with_metadata(
@@ -1268,29 +1318,43 @@ where
 }
 
 fn materialize_regular_files_parallel(
-    files: &[(PathBuf, PathBuf)],
+    files: &[(PathBuf, PathBuf, Option<u64>)],
     warm_source: bool,
+    refs_capable: bool,
     workers: usize,
 ) -> Result<Vec<Option<std::fs::Metadata>>, LpmError> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let global_helper_cap = lpm_common::resources::effective_cpu_count().clamp(2, 8);
     let desired_helpers = workers.min(files.len()).saturating_sub(1);
+    let chunk_size = (files.len() / (workers.max(1) * 4)).clamp(1, 16);
     let next_index = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
 
     let run_worker = || -> MaterializeWorkerResult {
         let mut local = Vec::new();
         while !failed.load(Ordering::Relaxed) {
-            let idx = next_index.fetch_add(1, Ordering::Relaxed);
-            let Some((src_path, dst_path)) = files.get(idx) else {
+            let start = next_index.fetch_add(chunk_size, Ordering::Relaxed);
+            if start >= files.len() {
                 break;
-            };
-            match materialize_regular_file(src_path, dst_path, warm_source) {
-                Ok(meta) => local.push((idx, meta)),
-                Err(error) => {
-                    failed.store(true, Ordering::Relaxed);
-                    return Err(error);
+            }
+            let end = (start + chunk_size).min(files.len());
+            for (offset, (src_path, dst_path, known_len)) in files[start..end].iter().enumerate() {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                match materialize_regular_file(
+                    src_path,
+                    dst_path,
+                    warm_source,
+                    *known_len,
+                    refs_capable,
+                ) {
+                    Ok(meta) => local.push((start + offset, meta)),
+                    Err(error) => {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1338,19 +1402,21 @@ fn materialize_regular_file(
     src: &Path,
     dst: &Path,
     warm_source: bool,
+    known_len: Option<u64>,
+    refs_capable: bool,
 ) -> Result<Option<std::fs::Metadata>, LpmError> {
     #[cfg(target_os = "linux")]
     {
+        let _ = (known_len, refs_capable);
         linux_copy::copy_file_with_metadata(src, dst, warm_source)
     }
     #[cfg(windows)]
     {
-        let _ = warm_source;
-        windows_copy_file_with_metadata(src, dst)
+        windows_copy::copy_file_with_metadata(src, dst, warm_source, known_len, refs_capable)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = warm_source;
+        let _ = (warm_source, known_len, refs_capable);
         std::fs::copy(src, dst).map_err(|copy_err| {
             LpmError::Store(format!(
                 "failed to copy virtual-store source file {} → {}: {copy_err}",
@@ -1362,118 +1428,402 @@ fn materialize_regular_file(
     }
 }
 
-/// Copy small regular files (`<= 64 KiB`) on Windows via open handles so we
-/// can read the settled destination metadata directly from the destination
-/// handle without a follow-up path stat; larger files delegate to `CopyFileExW`
-/// via `std::fs::copy`.
+/// Windows file materialization:
+/// - On ReFS volumes (including Windows 11 Dev Drive), uses zero-copy
+///   `FSCTL_DUPLICATE_EXTENTS_TO_FILE` block cloning for files `>= 64 KiB`
+///   (cold) or `>= 4 KiB` (warm), preserving sparse flags and integrity stream
+///   metadata, with automatic fallback to `CopyFileExW` on any refusal.
+/// - On NTFS and other volumes, copies small files (`<= 64 KiB`) through a
+///   thread-local buffer and skips directly to `CopyFileExW` (`std::fs::copy`)
+///   for larger files when `known_len` from `FindNextFileW` already exceeds
+///   64 KiB.
 #[cfg(windows)]
-fn windows_copy_file_with_metadata(
-    src: &Path,
-    dst: &Path,
-) -> Result<Option<std::fs::Metadata>, LpmError> {
+pub(crate) mod windows_copy {
+    use lpm_common::LpmError;
+    use std::fs::{File, Metadata, OpenOptions};
     use std::io::{Read as _, Write as _};
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::windows::io::AsRawHandle as _;
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_SPARSE_FILE, FILE_END_OF_FILE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileEndOfFileInfo, GetVolumeInformationByHandleW, SetFileInformationByHandle,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_INTEGRITY_INFORMATION,
+        FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, FSCTL_SET_INTEGRITY_INFORMATION,
+        FSCTL_SET_INTEGRITY_INFORMATION_BUFFER, FSCTL_SET_SPARSE,
+    };
+    use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING;
 
     const WINDOWS_SMALL_COPY_MAX_BYTES: u64 = 64 * 1024;
-    let mut source = std::fs::File::open(src).map_err(|e| {
-        LpmError::Store(format!(
-            "failed to open virtual-store source file {} → {}: {e}",
-            src.display(),
-            dst.display()
-        ))
-    })?;
-    let source_meta = source.metadata().map_err(|e| {
-        LpmError::Store(format!(
-            "failed to inspect virtual-store source file {} → {}: {e}",
-            src.display(),
-            dst.display()
-        ))
-    })?;
-    if !source_meta.is_file() || source_meta.len() > WINDOWS_SMALL_COPY_MAX_BYTES {
-        drop(source);
-        std::fs::copy(src, dst).map_err(|copy_err| {
-            LpmError::Store(format!(
-                "failed to copy virtual-store source file {} → {}: {copy_err}",
-                src.display(),
-                dst.display()
-            ))
-        })?;
-        return Ok(None);
+    const MIN_REFS_CLONE_BYTES: u64 = 64 * 1024;
+    const WARM_MIN_REFS_CLONE_BYTES: u64 = 4 * 1024;
+    const MAX_DUPLICATE_EXTENTS_CHUNK_BYTES: u64 = 1024 * 1024 * 1024;
+
+    fn dir_volume_info(dir: &Path) -> Option<(u32, u32)> {
+        let handle = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .ok()?;
+        let mut serial = 0u32;
+        let mut flags = 0u32;
+        // SAFETY: `handle` is live and both output pointers are writable.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                handle.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                &mut serial,
+                std::ptr::null_mut(),
+                &mut flags,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (ok != 0).then_some((serial, flags))
     }
-    let expected_len = source_meta.len() as usize;
-    let readonly = source_meta.permissions().readonly();
-    thread_local! {
-        static SMALL_COPY_BUF: std::cell::RefCell<Vec<u8>> =
-            std::cell::RefCell::new(vec![0u8; WINDOWS_SMALL_COPY_MAX_BYTES as usize + 1]);
+
+    /// Returns `true` when `src_dir` and `dst_dir` live on the same local
+    /// volume supporting `FILE_SUPPORTS_BLOCK_REFCOUNTING` (ReFS / Dev Drive).
+    pub fn pair_supports_refs(src_dir: &Path, dst_dir: &Path) -> bool {
+        let Some((src_serial, src_flags)) = dir_volume_info(src_dir) else {
+            return false;
+        };
+        if (src_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) == 0 {
+            return false;
+        }
+        let Some((dst_serial, dst_flags)) = dir_volume_info(dst_dir) else {
+            return false;
+        };
+        src_serial == dst_serial && (dst_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0
     }
-    SMALL_COPY_BUF.with(|buf| {
-        let mut buf = buf.borrow_mut();
-        let mut copied = 0usize;
-        while copied < expected_len {
-            match source.read(&mut buf[copied..=expected_len]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    copied += n;
-                    if copied > expected_len {
-                        return Err(LpmError::Store(format!(
-                            "virtual-store source file changed during copy: {}",
-                            src.display()
-                        )));
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    return Err(LpmError::Store(format!(
-                        "failed to read virtual-store source file {} → {}: {error}",
-                        src.display(),
-                        dst.display()
-                    )));
-                }
-            }
+
+    fn try_refs_block_clone(
+        source: &File,
+        source_meta: &Metadata,
+        dst: &Path,
+    ) -> std::io::Result<bool> {
+        let len = source_meta.len();
+        if len == 0 {
+            return Ok(false);
         }
-        if copied != expected_len {
-            return Err(LpmError::Store(format!(
-                "virtual-store source file truncated during copy: {}",
-                src.display()
-            )));
+        let mut integrity = FSCTL_GET_INTEGRITY_INFORMATION_BUFFER {
+            ChecksumAlgorithm: 0,
+            Reserved: 0,
+            Flags: 0,
+            ChecksumChunkSizeInBytes: 0,
+            ClusterSizeInBytes: 0,
+        };
+        let mut bytes_returned = 0u32;
+        // SAFETY: `source` is a live handle and `integrity` is writable storage.
+        let got_integrity = unsafe {
+            DeviceIoControl(
+                source.as_raw_handle(),
+                FSCTL_GET_INTEGRITY_INFORMATION,
+                std::ptr::null(),
+                0,
+                (&raw mut integrity).cast(),
+                std::mem::size_of::<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER>() as u32,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if got_integrity == 0 {
+            return Ok(false);
         }
-        let mut destination = std::fs::OpenOptions::new()
+        let cluster_size = u64::from(integrity.ClusterSizeInBytes);
+        if cluster_size == 0 || !cluster_size.is_power_of_two() {
+            return Ok(false);
+        }
+
+        // `FSCTL_SET_INTEGRITY_INFORMATION` (`0x9C280`) requires both read and
+        // write data access on the destination handle.
+        let destination = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
-            .open(dst)
-            .map_err(|e| {
-                LpmError::Store(format!(
-                    "failed to create virtual-store file {} → {}: {e}",
-                    src.display(),
-                    dst.display()
-                ))
-            })?;
-        let written = (|| -> std::io::Result<()> {
-            if copied > 0 {
-                destination.write_all(&buf[..copied])?;
+            .open(dst)?;
+        let cloned = (|| -> std::io::Result<bool> {
+            if (source_meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+                let mut returned = 0u32;
+                // SAFETY: `destination` is a live writable handle.
+                if unsafe {
+                    DeviceIoControl(
+                        destination.as_raw_handle(),
+                        FSCTL_SET_SPARSE,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                } == 0
+                {
+                    return Ok(false);
+                }
             }
-            if readonly {
+
+            if integrity.ChecksumAlgorithm != 0 || integrity.Flags != 0 {
+                let set_integrity = FSCTL_SET_INTEGRITY_INFORMATION_BUFFER {
+                    ChecksumAlgorithm: integrity.ChecksumAlgorithm,
+                    Reserved: 0,
+                    Flags: integrity.Flags,
+                };
+                let mut returned = 0u32;
+                // SAFETY: `destination` is live and `set_integrity` is valid for the call.
+                if unsafe {
+                    DeviceIoControl(
+                        destination.as_raw_handle(),
+                        FSCTL_SET_INTEGRITY_INFORMATION,
+                        (&raw const set_integrity).cast(),
+                        std::mem::size_of::<FSCTL_SET_INTEGRITY_INFORMATION_BUFFER>() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                } == 0
+                {
+                    return Ok(false);
+                }
+            }
+
+            let Ok(eof_i64) = i64::try_from(len) else {
+                return Ok(false);
+            };
+            let eof = FILE_END_OF_FILE_INFO { EndOfFile: eof_i64 };
+            // SAFETY: `destination` is live and `eof` is valid for the call.
+            if unsafe {
+                SetFileInformationByHandle(
+                    destination.as_raw_handle(),
+                    FileEndOfFileInfo,
+                    (&raw const eof).cast(),
+                    std::mem::size_of::<FILE_END_OF_FILE_INFO>() as u32,
+                )
+            } == 0
+            {
+                return Ok(false);
+            }
+
+            let mut offset = 0u64;
+            while offset < len {
+                let remaining = len - offset;
+                let raw_chunk = remaining.min(MAX_DUPLICATE_EXTENTS_CHUNK_BYTES);
+                let Some(aligned_chunk) = raw_chunk.checked_next_multiple_of(cluster_size) else {
+                    return Ok(false);
+                };
+                let (Ok(off_i64), Ok(count_i64)) =
+                    (i64::try_from(offset), i64::try_from(aligned_chunk))
+                else {
+                    return Ok(false);
+                };
+                let dup = DUPLICATE_EXTENTS_DATA {
+                    FileHandle: source.as_raw_handle(),
+                    SourceFileOffset: off_i64,
+                    TargetFileOffset: off_i64,
+                    ByteCount: count_i64,
+                };
+                let mut returned = 0u32;
+                // SAFETY: `source` and `destination` are live regular file handles on ReFS.
+                if unsafe {
+                    DeviceIoControl(
+                        destination.as_raw_handle(),
+                        FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                        (&raw const dup).cast(),
+                        std::mem::size_of::<DUPLICATE_EXTENTS_DATA>() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                } == 0
+                {
+                    return Ok(false);
+                }
+                offset = offset.saturating_add(raw_chunk);
+            }
+
+            if source_meta.permissions().readonly() {
                 let mut perms = destination.metadata()?.permissions();
                 perms.set_readonly(true);
                 destination.set_permissions(perms)?;
             }
-            Ok(())
+            Ok(true)
         })();
         drop(destination);
-        match written {
-            // Return `None` so the caller stats `dst` after handle close, when
-            // Windows (NTFS, ReFS, SMB, shared folders) guarantees `LastWriteTime`
-            // has settled.
-            Ok(()) => Ok(None),
+        match cloned {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                let _ = std::fs::remove_file(dst);
+                Ok(false)
+            }
             Err(error) => {
                 let _ = std::fs::remove_file(dst);
-                Err(LpmError::Store(format!(
-                    "failed to copy virtual-store source file {} → {}: {error}",
-                    src.display(),
-                    dst.display()
-                )))
+                Err(error)
             }
         }
-    })
+    }
+
+    pub(super) fn copy_file_with_metadata(
+        src: &Path,
+        dst: &Path,
+        warm_source: bool,
+        known_len: Option<u64>,
+        refs_capable: bool,
+    ) -> Result<Option<Metadata>, LpmError> {
+        if !refs_capable && known_len.is_some_and(|len| len > WINDOWS_SMALL_COPY_MAX_BYTES) {
+            std::fs::copy(src, dst).map_err(|copy_err| {
+                LpmError::Store(format!(
+                    "failed to copy virtual-store source file {} → {}: {copy_err}",
+                    src.display(),
+                    dst.display()
+                ))
+            })?;
+            return Ok(None);
+        }
+        let mut source = File::open(src).map_err(|e| {
+            LpmError::Store(format!(
+                "failed to open virtual-store source file {} → {}: {e}",
+                src.display(),
+                dst.display()
+            ))
+        })?;
+        let source_meta = source.metadata().map_err(|e| {
+            LpmError::Store(format!(
+                "failed to inspect virtual-store source file {} → {}: {e}",
+                src.display(),
+                dst.display()
+            ))
+        })?;
+        let refs_threshold = if warm_source {
+            WARM_MIN_REFS_CLONE_BYTES
+        } else {
+            MIN_REFS_CLONE_BYTES
+        };
+        if refs_capable
+            && source_meta.is_file()
+            && source_meta.len() >= refs_threshold
+            && matches!(try_refs_block_clone(&source, &source_meta, dst), Ok(true))
+        {
+            return Ok(None);
+        }
+        if !source_meta.is_file() || source_meta.len() > WINDOWS_SMALL_COPY_MAX_BYTES {
+            drop(source);
+            std::fs::copy(src, dst).map_err(|copy_err| {
+                LpmError::Store(format!(
+                    "failed to copy virtual-store source file {} → {}: {copy_err}",
+                    src.display(),
+                    dst.display()
+                ))
+            })?;
+            return Ok(None);
+        }
+        let expected_len = source_meta.len() as usize;
+        let readonly = source_meta.permissions().readonly();
+        thread_local! {
+            static SMALL_COPY_BUF: std::cell::RefCell<Vec<u8>> =
+                std::cell::RefCell::new(vec![0u8; WINDOWS_SMALL_COPY_MAX_BYTES as usize + 1]);
+        }
+        SMALL_COPY_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            let mut copied = 0usize;
+            while copied < expected_len {
+                match source.read(&mut buf[copied..=expected_len]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        copied += n;
+                        if copied > expected_len {
+                            return Err(LpmError::Store(format!(
+                                "virtual-store source file changed during copy: {}",
+                                src.display()
+                            )));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        return Err(LpmError::Store(format!(
+                            "failed to read virtual-store source file {} → {}: {error}",
+                            src.display(),
+                            dst.display()
+                        )));
+                    }
+                }
+            }
+            if copied != expected_len {
+                return Err(LpmError::Store(format!(
+                    "virtual-store source file truncated during copy: {}",
+                    src.display()
+                )));
+            }
+            let mut destination = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dst)
+                .map_err(|e| {
+                    LpmError::Store(format!(
+                        "failed to create virtual-store file {} → {}: {e}",
+                        src.display(),
+                        dst.display()
+                    ))
+                })?;
+            let written = (|| -> std::io::Result<()> {
+                if copied > 0 {
+                    destination.write_all(&buf[..copied])?;
+                }
+                if readonly {
+                    let mut perms = destination.metadata()?.permissions();
+                    perms.set_readonly(true);
+                    destination.set_permissions(perms)?;
+                }
+                Ok(())
+            })();
+            drop(destination);
+            match written {
+                // Return `None` so the caller stats `dst` after handle close,
+                // when Windows (NTFS, ReFS, SMB, shared folders) guarantees
+                // `LastWriteTime` has settled.
+                Ok(()) => Ok(None),
+                Err(error) => {
+                    let _ = std::fs::remove_file(dst);
+                    Err(LpmError::Store(format!(
+                        "failed to copy virtual-store source file {} → {}: {error}",
+                        src.display(),
+                        dst.display()
+                    )))
+                }
+            }
+        })
+    }
+
+    pub fn copy_file_plain_io_with_refs(
+        src: &Path,
+        dst: &Path,
+        warm_source: bool,
+        refs_capable: bool,
+    ) -> std::io::Result<()> {
+        if refs_capable {
+            let source = File::open(src)?;
+            let source_meta = source.metadata()?;
+            let threshold = if warm_source {
+                WARM_MIN_REFS_CLONE_BYTES
+            } else {
+                MIN_REFS_CLONE_BYTES
+            };
+            if source_meta.is_file()
+                && source_meta.len() >= threshold
+                && matches!(try_refs_block_clone(&source, &source_meta, dst), Ok(true))
+            {
+                return Ok(());
+            }
+        }
+        std::fs::copy(src, dst).map(|_| ())
+    }
 }
 
 #[cfg(unix)]
@@ -2453,17 +2803,17 @@ mod parallel_fallback_tests {
             let s = src.join(format!("f-{idx:03}.js"));
             let d = dst.join(format!("f-{idx:03}.js"));
             std::fs::write(&s, format!("export const x = {idx};\n")).unwrap();
-            files.push((s, d));
+            files.push((s, d, None));
         }
 
         FORCE_MATERIALIZE_SPAWN_FAILURE.with(|flag| flag.set(true));
-        let res = materialize_regular_files_parallel(&files, false, 4);
+        let res = materialize_regular_files_parallel(&files, false, false, 4);
         FORCE_MATERIALIZE_SPAWN_FAILURE.with(|flag| flag.set(false));
 
         let metas =
             res.expect("spawn failure must fall back to serial execution without panicking");
         assert_eq!(metas.len(), 80);
-        for (idx, (_, dst_path)) in files.iter().enumerate() {
+        for (idx, (_, dst_path, _)) in files.iter().enumerate() {
             assert_eq!(
                 std::fs::read_to_string(dst_path).unwrap(),
                 format!("export const x = {idx};\n")

@@ -26,7 +26,7 @@ use windows_sys::Win32::Security::{
     GetSecurityDescriptorControl, GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
     TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinBuiltinAnyPackageSid,
-    WinCreatorOwnerRightsSid, WinLocalSystemSid,
+    WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -161,6 +161,13 @@ pub fn protect_file(file: &impl std::os::windows::io::AsRawHandle) -> std::io::R
 /// owner-only DACL keeps it: its DACL inherits nothing and grants no one
 /// else access. The handle needs `READ_CONTROL`.
 pub fn keeps_others_out(file: &impl std::os::windows::io::AsRawHandle) -> std::io::Result<bool> {
+    keeps_others_out_inner(file, true)
+}
+
+fn keeps_others_out_inner(
+    file: &impl std::os::windows::io::AsRawHandle,
+    require_protected: bool,
+) -> std::io::Result<bool> {
     let mut owner: PSID = null_mut();
     let mut dacl: *mut ACL = null_mut();
     let mut descriptor = null_mut();
@@ -189,10 +196,25 @@ pub fn keeps_others_out(file: &impl std::os::windows::io::AsRawHandle) -> std::i
         return Err(std::io::Error::last_os_error());
     }
     // A missing DACL grants everyone everything.
-    if control & SE_DACL_PROTECTED == 0 || dacl.is_null() {
+    if dacl.is_null() || (require_protected && control & SE_DACL_PROTECTED == 0) {
         return Ok(false);
     }
     let user = ProcessUser::cached()?;
+    if !require_protected {
+        // When evaluating an inherited directory DACL (for staging root
+        // privacy), require the directory owner itself to be the process user,
+        // Administrators, or SYSTEM (matching Unix `uid == geteuid()`).
+        let owner_trusted = !owner.is_null()
+            && unsafe {
+                // SAFETY: `owner` and `user.sid()` are valid SIDs.
+                EqualSid(owner, user.sid()) != 0
+                    || IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                    || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+            };
+        if !owner_trusted {
+            return Ok(false);
+        }
+    }
     // SAFETY: GetSecurityInfo returned a DACL inside the live descriptor.
     let entries = unsafe { (*dacl).AceCount };
     for index in 0..u32::from(entries) {
@@ -203,8 +225,19 @@ pub fn keeps_others_out(file: &impl std::os::windows::io::AsRawHandle) -> std::i
         }
         // SAFETY: every entry starts with an ACE_HEADER.
         let header = unsafe { *ace.cast::<ACE_HEADER>() };
-        if header.AceFlags & INHERIT_ONLY_ACE != 0 || header.AceType == ACCESS_DENIED_ACE_TYPE {
+        if header.AceType == ACCESS_DENIED_ACE_TYPE {
             continue;
+        }
+        let is_inherit_only = header.AceFlags & INHERIT_ONLY_ACE != 0;
+        if is_inherit_only {
+            // For a single file (`require_protected == true`), inherit-only
+            // ACEs do not apply. For a staging directory, inherit-only ACEs
+            // carrying OI/CI will apply to files and subdirs created inside it,
+            // so evaluate them against the same trusted principal set.
+            let propagates = header.AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) != 0;
+            if require_protected || !propagates {
+                continue;
+            }
         }
         if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
             return Ok(false);
@@ -219,12 +252,40 @@ pub fn keeps_others_out(file: &impl std::os::windows::io::AsRawHandle) -> std::i
                 || IsWellKnownSid(sid, WinLocalSystemSid) != 0
                 || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
                 || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0
+                || (is_inherit_only && IsWellKnownSid(sid, WinCreatorOwnerSid) != 0)
         };
         if !trusted {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Returns `true` when `directory`'s effective DACL keeps all non-privileged
+/// local users out (including a DACL inherited from a protected owner-only
+/// parent such as `objects/` or `LPM_HOME`). Returns `false` on volumes
+/// without ACLs (FAT32/exFAT) or on inspection error.
+pub fn directory_keeps_others_out(directory: &cap_std::fs::Dir) -> bool {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsMaybeDirExt as _};
+    use cap_std::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    };
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .access_mode(READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .follow(FollowSymlinks::No)
+        .maybe_dir(true);
+    let Ok(handle) = directory.open_with(".", &options) else {
+        return false;
+    };
+    if keeps_no_permissions(&handle) {
+        return false;
+    }
+    keeps_others_out_inner(&handle, false).unwrap_or(false)
 }
 
 /// Keeps `directory` strictly to its owner, the current process user, SYSTEM,
@@ -1200,6 +1261,35 @@ mod tests {
         let shared = open("shared.env");
         set_protected_dacl(&shared, "D:P(A;;FA;;;OW)(A;;FR;;;BU)").unwrap();
         assert!(!keeps_others_out(&shared).unwrap());
+    }
+
+    #[test]
+    fn directory_keeps_others_out_accepts_inherited_owner_only_and_rejects_shared() {
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        let objects_dir =
+            cap_std::fs::Dir::open_ambient_dir(&objects, cap_std::ambient_authority()).unwrap();
+        protect_owner_only_directory(&objects_dir).unwrap();
+
+        let staging = objects.join("tmp.0123456789abcdef");
+        std::fs::create_dir_all(&staging).unwrap();
+        let staging_dir =
+            cap_std::fs::Dir::open_ambient_dir(&staging, cap_std::ambient_authority()).unwrap();
+        assert!(
+            directory_keeps_others_out(&staging_dir),
+            "staging child inheriting from owner-only objects/ must report private"
+        );
+
+        let shared = root.path().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        set_protected_tree_dacl(&shared, "D:P(A;OICI;FA;;;OW)(A;OICI;FR;;;BU)").unwrap();
+        let shared_dir =
+            cap_std::fs::Dir::open_ambient_dir(&shared, cap_std::ambient_authority()).unwrap();
+        assert!(
+            !directory_keeps_others_out(&shared_dir),
+            "directory granting Builtin Users read access must not report private"
+        );
     }
 
     /// From the Windows verification pass: `lpm cert trust` run from an

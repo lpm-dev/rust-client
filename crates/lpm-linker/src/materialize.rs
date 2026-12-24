@@ -154,7 +154,22 @@ fn materialize_dir_recursive(
     warm_source: bool,
 ) -> Result<(), LpmError> {
     let mut allow_hardlinks = allow_hardlinks;
-    materialize_dir_recursive_inner(src, dst, &mut allow_hardlinks, warm_source, true, true)
+    #[cfg(windows)]
+    let refs_capable = {
+        std::fs::create_dir_all(dst)?;
+        lpm_store::v2::windows_pair_supports_refs(src, dst)
+    };
+    #[cfg(not(windows))]
+    let refs_capable = false;
+    materialize_dir_recursive_inner(
+        src,
+        dst,
+        &mut allow_hardlinks,
+        warm_source,
+        refs_capable,
+        true,
+        true,
+    )
 }
 
 fn materialize_dir_recursive_inner(
@@ -162,6 +177,7 @@ fn materialize_dir_recursive_inner(
     dst: &Path,
     allow_hardlinks: &mut bool,
     warm_source: bool,
+    refs_capable: bool,
     allow_clonefile: bool,
     create_parents: bool,
 ) -> Result<(), LpmError> {
@@ -201,6 +217,7 @@ fn materialize_dir_recursive_inner(
                 &dst_path,
                 allow_hardlinks,
                 warm_source,
+                refs_capable,
                 false,
                 false,
             )?;
@@ -211,7 +228,7 @@ fn materialize_dir_recursive_inner(
             )));
         } else if file_type.is_file() {
             if !*allow_hardlinks {
-                copy_regular_file(&src_path, &dst_path, warm_source)?;
+                copy_regular_file(&src_path, &dst_path, warm_source, refs_capable)?;
             } else if let Err(e) = std::fs::hard_link(&src_path, &dst_path) {
                 // Short-circuit cross-device (`EXDEV`) failures for the rest of
                 // this directory tree so we don't pay a failed `link(2)` syscall
@@ -226,7 +243,12 @@ fn materialize_dir_recursive_inner(
                     error = %e,
                     "link_dir_recursive: hardlink failed, falling back to copy",
                 );
-                copy_regular_file(&src_path, &dst_path, false)?;
+                copy_regular_file(
+                    &src_path,
+                    &dst_path,
+                    false,
+                    refs_capable && !is_cross_device,
+                )?;
             }
         }
     }
@@ -234,9 +256,15 @@ fn materialize_dir_recursive_inner(
     Ok(())
 }
 
-fn copy_regular_file(src: &Path, dst: &Path, warm_source: bool) -> Result<(), LpmError> {
+fn copy_regular_file(
+    src: &Path,
+    dst: &Path,
+    warm_source: bool,
+    refs_capable: bool,
+) -> Result<(), LpmError> {
     #[cfg(target_os = "linux")]
     {
+        let _ = refs_capable;
         if warm_source {
             lpm_store::v2::linux_copy_file_warm_io(src, dst)?;
         } else {
@@ -244,9 +272,14 @@ fn copy_regular_file(src: &Path, dst: &Path, warm_source: bool) -> Result<(), Lp
         }
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        let _ = warm_source;
+        lpm_store::v2::windows_copy_file_io_with_refs(src, dst, warm_source, refs_capable)?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (warm_source, refs_capable);
         std::fs::copy(src, dst)?;
         Ok(())
     }
@@ -313,8 +346,10 @@ mod tests {
         std::fs::create_dir_all(&dst_file).unwrap();
         std::fs::write(dst_file.join("empty-sub"), b"not a directory").unwrap();
         assert!(
-            materialize_dir_recursive_inner(&src, &dst_file, &mut false, false, false, false)
-                .is_err(),
+            materialize_dir_recursive_inner(
+                &src, &dst_file, &mut false, false, false, false, false
+            )
+            .is_err(),
             "empty source directory must not materialize over an existing regular file"
         );
 
@@ -326,8 +361,10 @@ mod tests {
             std::fs::create_dir_all(&dst_link).unwrap();
             std::os::unix::fs::symlink(&real_dir, dst_link.join("empty-sub")).unwrap();
             assert!(
-                materialize_dir_recursive_inner(&src, &dst_link, &mut false, false, false, false)
-                    .is_err(),
+                materialize_dir_recursive_inner(
+                    &src, &dst_link, &mut false, false, false, false, false
+                )
+                .is_err(),
                 "materialization must not follow an existing directory symlink at destination"
             );
         }
