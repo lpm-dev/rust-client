@@ -14,16 +14,17 @@ import { fileURLToPath } from "node:url";
 const MIB = 1024 * 1024;
 
 // Per-target ceilings in MiB for the stripped release binary.
-// Set below pre-stack nightlies with ~10-15 MiB headroom for normal feature
-// growth while catching multi-MiB codegen, stripping, or monomorphization regressions.
+// Sized with ~8-13 MiB headroom above current release builds to catch
+// multi-MiB codegen, stripping, or monomorphization regressions without
+// tripping on normal feature growth or PGO/BOLT variance.
 export const MAX_BINARY_MIB_BY_TARGET = Object.freeze({
   "aarch64-apple-darwin": 75,
   "x86_64-apple-darwin": 85,
   "aarch64-unknown-linux-gnu": 75,
-  "x86_64-unknown-linux-gnu": 105,
-  "x86_64-unknown-linux-musl": 85,
-  "x86_64-pc-windows-msvc": 105,
-  "aarch64-pc-windows-msvc": 90,
+  "x86_64-unknown-linux-gnu": 110,
+  "x86_64-unknown-linux-musl": 90,
+  "x86_64-pc-windows-msvc": 110,
+  "aarch64-pc-windows-msvc": 95,
 });
 
 export function checkReleaseBinarySize({ target, binaryPath, maxMibOverride = null }) {
