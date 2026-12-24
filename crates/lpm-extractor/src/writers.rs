@@ -454,10 +454,11 @@ pub(super) struct OpenedJob {
 
 impl Job {
     fn open(self) -> Result<OpenedJob, LpmError> {
+        let mode = 0o644 | self.exec_bits;
         Ok(OpenedJob {
             #[cfg(test)]
             sequence: self.sequence,
-            output: self.target.create()?,
+            output: self.target.create_with_mode(mode)?,
             bytes: self.bytes,
             exec_bits: self.exec_bits,
             compute_blake3: self.compute_blake3,
@@ -969,9 +970,18 @@ fn write(mut job: OpenedJob) -> Result<Written, LpmError> {
     #[cfg(unix)]
     if job.exec_bits != 0 {
         use std::os::unix::fs::PermissionsExt;
-        job.output
+        let desired = 0o644 | job.exec_bits;
+        let current_mode = job
+            .output
             .file
-            .set_permissions(std::fs::Permissions::from_mode(0o644 | job.exec_bits))?;
+            .metadata()
+            .ok()
+            .map(|m| m.permissions().mode() & 0o7777);
+        if current_mode != Some(desired) {
+            job.output
+                .file
+                .set_permissions(std::fs::Permissions::from_mode(desired))?;
+        }
     }
     #[cfg(not(unix))]
     let _ = job.exec_bits;

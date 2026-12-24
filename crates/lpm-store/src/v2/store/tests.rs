@@ -8845,6 +8845,7 @@ fn a_deferred_guard_heal_is_dropped_once_a_write_into_the_package_has_begun() {
 #[cfg(target_os = "macos")]
 const TRUSTED_CLONES: CloneTrust = CloneTrust {
     volume: true,
+    non_racy_guard: true,
     guard: true,
 };
 
@@ -9659,6 +9660,7 @@ fn racy_observation(
 #[cfg(target_os = "macos")]
 const DISTRUSTED_CLONE_GUARDS: CloneTrust = CloneTrust {
     volume: true,
+    non_racy_guard: false,
     guard: false,
 };
 
@@ -12442,4 +12444,336 @@ fn link_preclone_session_guard_is_balanced_on_shared_store() {
         0
     );
     assert!(store.link_preclones().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_non_racy_shallow_guard_reuses_without_fine_ctime_volume_and_does_not_drop_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    )
+    .without_direct_link_rename();
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"coarse-vol","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let key = arc_key("coarse-vol", "1.0.0");
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: object.path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    let actual = compute_object_tree_integrities(&pkg_dir).unwrap();
+    // Write a settled (>2s old) strict snapshot with shallow guard.
+    let mut snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    snapshot.content_integrity = source_object_integrity(&sri);
+    snapshot.layout_content_integrity = None;
+    snapshot.metadata_integrity = actual.metadata;
+    snapshot.metadata_integrity_no_ctime = Some(actual.metadata_no_ctime);
+    snapshot.metadata_basis = MetadataBasis::Strict;
+    snapshot.cloned_after_nanos = None;
+    let guard = read_shallow_package_guard(&pkg_dir).unwrap();
+    let settled_capture = guard
+        .package_dir_mtime_nanos
+        .max(guard.package_json_mtime_nanos)
+        .max(guard.package_dir_ctime_nanos.unwrap_or(0))
+        .max(guard.package_json_ctime_nanos.unwrap_or(0))
+        + 5_000_000_000;
+    snapshot.package_dir_mtime_nanos = Some(guard.package_dir_mtime_nanos);
+    snapshot.package_dir_ctime_nanos = guard.package_dir_ctime_nanos;
+    snapshot.package_json_size = Some(guard.package_json_size);
+    snapshot.package_json_mtime_nanos = Some(guard.package_json_mtime_nanos);
+    snapshot.package_json_ctime_nanos = guard.package_json_ctime_nanos;
+    snapshot.package_dir_entry_count = guard.package_dir_entry_count;
+    snapshot.snapshot_captured_at_nanos = Some(settled_capture);
+    std::fs::write(
+        entry
+            .link_dir
+            .join(super::super::integrity::TREE_SNAPSHOT_FILENAME),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
+
+    // Simulate Linux < 6.13 / non-FS_MGTIME volume: `volume == false`,
+    // `guard == false`, but `non_racy_guard == true` (process has not distrusted).
+    let coarse_trusted = CloneTrust {
+        volume: false,
+        non_racy_guard: true,
+        guard: false,
+    };
+    let hit = link_entry_is_reusable(
+        &entry.link_dir,
+        &key,
+        &object.path,
+        &sri,
+        &[],
+        None,
+        None,
+        ObjectIntegrityPolicy::Source,
+        true,
+        coarse_trusted,
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(
+        hit.is_some(),
+        "non-racy strict shallow guard must hit on coarse volume"
+    );
+    let after = read_tree_snapshot(&entry.link_dir).unwrap();
+    assert!(
+        after.shallow_guard().is_some(),
+        "coarse volume must not destructively drop shallow guard when guards are not distrusted"
+    );
+
+    // Conversely, when `non_racy_guard == false` (distrust_clone_guards), the
+    // shallow guard MUST still be dropped.
+    let distrusted = CloneTrust {
+        volume: false,
+        non_racy_guard: false,
+        guard: false,
+    };
+    let hit = link_entry_is_reusable(
+        &entry.link_dir,
+        &key,
+        &object.path,
+        &sri,
+        &[],
+        None,
+        None,
+        ObjectIntegrityPolicy::Source,
+        true,
+        distrusted,
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(hit.is_some());
+    let after_distrusted = read_tree_snapshot(&entry.link_dir).unwrap();
+    assert!(
+        after_distrusted.shallow_guard().is_none(),
+        "distrusted process must still drop shallow guard"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn object_adopt_lock_forces_concurrent_process_to_copy_instead_of_clobbering_object_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"adopt-race","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'safe';\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let canonical_object_dir = object.path;
+
+    // Hold the cross-process per-SRI adoption lock exclusively (simulating
+    // another `lpm` process adopting this SRI concurrently).
+    let held_adopt_lock = store
+        .try_acquire_object_adopt_lock(&sri)
+        .unwrap()
+        .expect("initial adopt lock must succeed");
+
+    let key = arc_key("adopt-race", "1.0.0");
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri,
+            object_dir: canonical_object_dir.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(entry.freshly_populated);
+    // Because the cross-process adopt lock was held, populate fell back to
+    // copying and left `objects/<sri>` + its canonical ObjectRecord untouched!
+    assert!(
+        canonical_object_dir.is_dir(),
+        "canonical object dir must remain intact when adopt lock is held"
+    );
+    let rec = read_object_record(&canonical_object_dir).unwrap();
+    assert!(
+        rec.adopted_link_pkg_dir.is_none(),
+        "ObjectRecord must not be overwritten with adopted_link_pkg_dir while another process holds adopt lock"
+    );
+    drop(held_adopt_lock);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn self_adopted_warm_link_index_hits_and_invalidates_on_object_record_tamper() {
+    let dir = tempfile::tempdir().unwrap();
+    let new_store = || {
+        Store::at_with_policies(
+            dir.path(),
+            ObjectIntegrityPolicy::Source,
+            SecurityAnalysisPolicy::Disabled,
+        )
+    };
+    let store = new_store();
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"adopted-warm","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 7;\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let canonical_object_dir = object.path;
+    let key = arc_key("adopted-warm", "1.0.0");
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: canonical_object_dir.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(entry.freshly_populated);
+    assert!(
+        !canonical_object_dir.exists(),
+        "object must be direct-renamed into its first link entry"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    let settler = new_store();
+    let reused = settler
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: canonical_object_dir.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(!reused.freshly_populated);
+    settler.flush_warm_link_index();
+
+    let reopened = new_store();
+    let recorded = reopened
+        .warm_index_lock()
+        .read()
+        .unwrap()
+        .get(&super::super::warm_index::key_digest(&key))
+        .expect("self-adopted entry must be recorded in warm index");
+    assert!(
+        recorded.is_self_adopted(),
+        "warm index record must set FLAG_SELF_ADOPTED for direct-renamed entry"
+    );
+    assert!(
+        reopened.try_warm_link_hit(&key, &sri, &[]).is_some(),
+        "self-adopted entry must hit warm index via object_record_stamp"
+    );
+
+    // Removing the backing object record must immediately invalidate the hit.
+    remove_object_record_best_effort(&canonical_object_dir);
+    assert!(
+        reopened.try_warm_link_hit(&key, &sri, &[]).is_none(),
+        "removing objects/.lpm-object-meta/<sri>.json must miss warm link index"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn self_adopted_link_entry_files_honors_trust_restored_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"adopted-restored","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 9;\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let canonical_object_dir = object.path;
+    let key = arc_key("adopted-restored", "1.0.0");
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: canonical_object_dir,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+
+    // Simulate an `actions/cache` restore by bumping `st_ctime` on index.js
+    // (preserving bytes and mtime via chmod round-trip).
+    use std::os::unix::fs::PermissionsExt as _;
+    let idx_path = pkg_dir.join("index.js");
+    let orig_mode = std::fs::metadata(&idx_path).unwrap().permissions().mode() & 0o7777;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::set_permissions(
+        &idx_path,
+        std::fs::Permissions::from_mode(orig_mode ^ 0o004),
+    )
+    .unwrap();
+    std::fs::set_permissions(&idx_path, std::fs::Permissions::from_mode(orig_mode)).unwrap();
+
+    // Without LPM_TRUST_RESTORED_STORE, ctime shift under lazy Source policy is Changed.
+    {
+        let _guard = crate::v2::override_trust_restored_store_for_test(Some(false));
+        assert_eq!(
+            store
+                .link_entry_files(&entry.link_dir, "adopted-restored", &sri)
+                .unwrap(),
+            Some(LinkEntryFiles::Changed)
+        );
+    }
+
+    // With LPM_TRUST_RESTORED_STORE=1, ctime-free digest matches -> Kept.
+    {
+        let _guard = crate::v2::override_trust_restored_store_for_test(Some(true));
+        assert_eq!(
+            store
+                .link_entry_files(&entry.link_dir, "adopted-restored", &sri)
+                .unwrap(),
+            Some(LinkEntryFiles::Kept)
+        );
+    }
 }

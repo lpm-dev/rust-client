@@ -660,9 +660,14 @@ fn materialize_tree_linux_with_integrity(
         &mut events,
     )?;
 
-    // All directories created under `dst` share its filesystem device, so
-    // querying `dst_dev` once eliminates a pre-copy `fstat` on every file.
-    let known_dst_dev = std::fs::metadata(dst).ok().map(|meta| meta.dev());
+    // All directories created under `dst` share its filesystem device on
+    // non-overlayfs local volumes, so querying `dst_dev` once eliminates a
+    // pre-copy `fstat` on every file. OverlayFS uses a separate anonymous
+    // `st_dev` for directories vs upperdir files, so skip caching there.
+    let known_dst_dev = (linux_copy::statfs_type_cached(dst)
+        != Some(linux_copy::OVERLAYFS_SUPER_MAGIC))
+    .then(|| std::fs::metadata(dst).ok().map(|meta| meta.dev()))
+    .flatten();
     let workers = if allow_parallel_files && files.len() >= PARALLEL_MATERIALIZE_FILES_MIN {
         lpm_common::resources::effective_cpu_count().clamp(1, PARALLEL_MATERIALIZE_MAX_WORKERS)
     } else {
@@ -1587,6 +1592,64 @@ pub(crate) mod linux_copy {
         DeviceFlagSet::normalize(mixed)
     }
 
+    pub(crate) const EXT4_SUPER_MAGIC: u64 = 0x0000_ef53;
+    pub(crate) const XFS_SB_MAGIC: u64 = 0x5846_5342;
+    pub(crate) const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+    pub(crate) const TMPFS_MAGIC: u64 = 0x0102_1994;
+    pub(crate) const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
+    pub(crate) const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
+    pub(crate) const BCACHEFS_SUPER_MAGIC: u64 = 0xca45_1a4e;
+    pub(crate) const F2FS_SUPER_MAGIC: u64 = 0xf2f5_2010;
+
+    /// Query `statfs(2)` for `path` (walking to the nearest existing ancestor
+    /// when `path` does not exist yet) with a process-wide `st_dev -> f_type`
+    /// cache so repeated `Store` handles avoid redundant syscalls.
+    pub(crate) fn statfs_type_cached(path: &Path) -> Option<u64> {
+        use std::collections::HashMap;
+        use std::ffi::CString;
+        use std::sync::{Mutex, OnceLock};
+
+        let mut candidate = path;
+        let dev: Option<u64> = loop {
+            match std::fs::metadata(candidate) {
+                Ok(meta) => break Some(meta.dev()),
+                Err(_) => match candidate.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => candidate = parent,
+                    _ => {
+                        candidate = Path::new(".");
+                        break std::fs::metadata(candidate).ok().map(|m| m.dev());
+                    }
+                },
+            }
+        };
+        static DEV_FS_TYPE_CACHE: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+        if let Some(dev_id) = dev {
+            let guard = DEV_FS_TYPE_CACHE
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&fs_type) = guard.get(&dev_id) {
+                return Some(fs_type);
+            }
+        }
+        let c_path = CString::new(candidate.as_os_str().as_bytes()).ok()?;
+        let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `c_path` is NUL-terminated and `stats` is writable.
+        if unsafe { libc::statfs(c_path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: `statfs` initialized `stats` on success.
+        let fs_type = unsafe { stats.assume_init().f_type } as u64;
+        if let Some(dev_id) = dev {
+            DEV_FS_TYPE_CACHE
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(dev_id, fs_type);
+        }
+        Some(fs_type)
+    }
+
     /// Local Linux filesystems settle file `mtime`/`ctime` synchronously on
     /// write/clone/chmod, so `fstat(dst)` matches post-close `statx`. NFS and
     /// FUSE mounts are excluded so callers fall back to post-close path stats.
@@ -1604,18 +1667,16 @@ pub(crate) mod linux_copy {
         }
         // SAFETY: `fstatfs` initialized `stats` on success.
         let fs_type = unsafe { stats.assume_init().f_type } as u64;
-        const EXT4_SUPER_MAGIC: u64 = 0xef53;
-        const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
-        const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
-        const TMPFS_SUPER_MAGIC: u64 = 0x0102_1994;
-        const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
         let is_local = matches!(
             fs_type,
             EXT4_SUPER_MAGIC
-                | XFS_SUPER_MAGIC
+                | XFS_SB_MAGIC
                 | BTRFS_SUPER_MAGIC
-                | TMPFS_SUPER_MAGIC
+                | TMPFS_MAGIC
                 | OVERLAYFS_SUPER_MAGIC
+                | ZFS_SUPER_MAGIC
+                | BCACHEFS_SUPER_MAGIC
+                | F2FS_SUPER_MAGIC
         );
         if is_local {
             LOCAL_LINUX_FS_DEVICES.insert(dev);
@@ -1878,19 +1939,17 @@ pub(crate) mod linux_copy {
             }
         }
         if len >= threshold {
-            let mut cached_pair: Option<u64> =
-                known_dst_dev.map(|dst_dev| device_pair_tag(src_dev, dst_dev));
-            let mut pair_for = || -> std::io::Result<u64> {
-                if let Some(pair) = cached_pair {
-                    return Ok(pair);
+            let mut cached_dst_dev: Option<u64> = known_dst_dev;
+            let mut dst_dev_for = || -> std::io::Result<u64> {
+                if let Some(dst_dev) = cached_dst_dev {
+                    return Ok(dst_dev);
                 }
                 let dst_dev = destination.metadata()?.dev();
-                let pair = device_pair_tag(src_dev, dst_dev);
-                cached_pair = Some(pair);
-                Ok(pair)
+                cached_dst_dev = Some(dst_dev);
+                Ok(dst_dev)
             };
-            if (!non_reflink_device && reflink(source, destination, src_dev, &mut pair_for)?)
-                || copy_file_range(source, destination, len, &mut pair_for)?
+            if (!non_reflink_device && reflink(source, destination, src_dev, &mut dst_dev_for)?)
+                || copy_file_range(source, destination, len, src_dev, &mut dst_dev_for)?
             {
                 return Ok(());
             }
@@ -1902,12 +1961,14 @@ pub(crate) mod linux_copy {
         source: &File,
         destination: &File,
         device: u64,
-        pair_for: &mut impl FnMut() -> std::io::Result<u64>,
+        dst_dev_for: &mut impl FnMut() -> std::io::Result<u64>,
     ) -> std::io::Result<bool> {
         if NO_REFLINK_DEVICES.contains(device) {
             return Ok(false);
         }
-        if REFLINK_BLOCKED_PAIRS.contains(pair_for()?) {
+        let dst_dev = dst_dev_for()?;
+        let pair = device_pair_tag(device, dst_dev);
+        if REFLINK_BLOCKED_PAIRS.contains(pair) {
             return Ok(false);
         }
         const FICLONE: libc::Ioctl = 0x4004_9409;
@@ -1922,10 +1983,21 @@ pub(crate) mod linux_copy {
                 NO_REFLINK_DEVICES.insert(device);
                 Ok(false)
             }
-            Some(libc::EXDEV | libc::EPERM) => {
-                if let Ok(pair) = pair_for() {
+            // OpenZFS (`zfs_bclone_wait_dirty=0`) can return transient
+            // EAGAIN/EBUSY when source blocks are still dirty in ARC; fall
+            // back to copy_file_range/buffered copy without failing or
+            // poisoning device caches.
+            Some(libc::EAGAIN | libc::EBUSY) => Ok(false),
+            // Only cache EXDEV when devices genuinely differ; OpenZFS and
+            // Bcachefs can emit transient/subvolume EXDEV on the same st_dev.
+            Some(libc::EXDEV) => {
+                if device != dst_dev {
                     REFLINK_BLOCKED_PAIRS.insert(pair);
                 }
+                Ok(false)
+            }
+            Some(libc::EPERM) => {
+                REFLINK_BLOCKED_PAIRS.insert(pair);
                 Ok(false)
             }
             _ => Err(error),
@@ -1936,9 +2008,10 @@ pub(crate) mod linux_copy {
         source: &File,
         destination: &File,
         len: u64,
-        pair_for: &mut impl FnMut() -> std::io::Result<u64>,
+        src_dev: u64,
+        dst_dev_for: &mut impl FnMut() -> std::io::Result<u64>,
     ) -> std::io::Result<bool> {
-        let pair = pair_for()?;
+        let pair = device_pair_tag(src_dev, dst_dev_for()?);
         if NO_COPY_FILE_RANGE_PAIRS.contains(pair) {
             return Ok(false);
         }

@@ -386,7 +386,7 @@ pub(crate) fn read_shallow_package_guard_with_pkg_json_meta(
     prechecked_pkg_json_meta: Option<&std::fs::Metadata>,
 ) -> Option<ShallowPackageGuard> {
     let dir_meta = std::fs::symlink_metadata(package_dir).ok()?;
-    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+    if !dir_meta.is_dir() || lpm_common::is_symlink_or_junction(&dir_meta) {
         return None;
     }
     let dir_mtime = dir_meta.modified().ok()?;
@@ -399,7 +399,7 @@ pub(crate) fn read_shallow_package_guard_with_pkg_json_meta(
             &owned_pkg_json_meta
         }
     };
-    if !pkg_json_meta.is_file() || pkg_json_meta.file_type().is_symlink() {
+    if !pkg_json_meta.is_file() || lpm_common::is_symlink_or_junction(pkg_json_meta) {
         return None;
     }
     let pkg_json_mtime = pkg_json_meta.modified().ok()?;

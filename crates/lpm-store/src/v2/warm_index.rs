@@ -19,17 +19,23 @@ use super::graph_key::GraphKey;
 use super::link_meta::LINK_META_SCHEMA_VERSION;
 use super::store::{DepLink, LINK_NODE_MODULES, link_entry_package_dir};
 
-const WARM_INDEX_MAGIC: &[u8; 8] = b"LPMWLI03";
+const WARM_INDEX_MAGIC: &[u8; 8] = b"LPMWLI04";
 const WARM_INDEX_FILENAME: &str = "warm-link-index.bin";
 const WARM_INDEX_LOCK_FILENAME: &str = "warm-link-index.lock";
 const WARM_INDEX_HEADER_BYTES: usize = 16;
-const WARM_INDEX_MAX_ENTRIES: usize = 50_000;
-const STAMP_BYTES: usize = 8 + 8 + 4 + 8 + 4 + 8 + 8;
-const RECORD_BYTES: usize = 32 + 32 + 32 + 16 + STAMP_BYTES * 4 + 8 + 4 + 1;
+const WARM_INDEX_MAX_ENTRIES: usize = 38_000;
+const STAMP_BYTES: usize = 8 + 8 + 4 + 8 + 4 + 8 + 16;
+const RECORD_BYTES: usize = 32 + 32 + 32 + 16 + STAMP_BYTES * 5 + 8 + 4 + 1;
 const WARM_INDEX_MAX_BYTES: u64 =
     (WARM_INDEX_HEADER_BYTES + WARM_INDEX_MAX_ENTRIES * RECORD_BYTES) as u64;
 const RACILY_CLEAN_WINDOW_NANOS: i128 = 2_000_000_000;
 const WARM_INDEX_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Flag bit indicating this link entry itself holds the direct-renamed object
+/// (`objects/<sri>` was moved into `links/<key>/node_modules/<pkg>`) and
+/// `object_record_stamp` pins `objects/.lpm-object-meta/<sri>.json`.
+pub(crate) const FLAG_SELF_ADOPTED: u8 = 1 << 0;
+const KNOWN_FLAGS_MASK: u8 = FLAG_SELF_ADOPTED;
 
 const _: () = assert!(WARM_INDEX_MAX_BYTES <= 16 * 1024 * 1024);
 
@@ -94,22 +100,64 @@ pub(crate) struct FileStamp {
     pub(crate) ctime_secs: i64,
     pub(crate) ctime_nanos: u32,
     pub(crate) dev: u64,
-    pub(crate) ino: u64,
+    pub(crate) ino: u128,
 }
 
 impl FileStamp {
+    pub(crate) const ZERO: Self = Self {
+        size: 0,
+        mtime_secs: 0,
+        mtime_nanos: 0,
+        ctime_secs: 0,
+        ctime_nanos: 0,
+        dev: 0,
+        ino: 0,
+    };
+
     pub(crate) fn from_file_metadata(meta: &std::fs::Metadata) -> Option<Self> {
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if lpm_common::is_symlink_or_junction(meta) || !meta.is_file() {
             return None;
         }
         Self::from_metadata_inner(meta, meta.len())
     }
 
     pub(crate) fn from_dir_metadata(meta: &std::fs::Metadata) -> Option<Self> {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if lpm_common::is_symlink_or_junction(meta) || !meta.is_dir() {
             return None;
         }
         Self::from_metadata_inner(meta, 0)
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)]
+    pub(crate) fn from_unix_stat_file(st: &libc::stat) -> Option<Self> {
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return None;
+        }
+        Self::from_unix_stat_inner(st, u64::try_from(st.st_size).ok()?)
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)]
+    pub(crate) fn from_unix_stat_dir(st: &libc::stat) -> Option<Self> {
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return None;
+        }
+        Self::from_unix_stat_inner(st, 0)
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+    fn from_unix_stat_inner(st: &libc::stat, size: u64) -> Option<Self> {
+        Some(Self {
+            size,
+            mtime_secs: st.st_mtime as i64,
+            mtime_nanos: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+            ctime_secs: st.st_ctime as i64,
+            ctime_nanos: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
+            dev: u64::try_from(st.st_dev).ok()?,
+            ino: u128::from(u64::try_from(st.st_ino).ok()?),
+        })
     }
 
     fn from_metadata_inner(meta: &std::fs::Metadata, size: u64) -> Option<Self> {
@@ -122,11 +170,11 @@ impl FileStamp {
                 meta.ctime(),
                 u32::try_from(meta.ctime_nsec()).unwrap_or(0),
                 meta.dev(),
-                meta.ino(),
+                u128::from(meta.ino()),
             )
         };
         #[cfg(not(unix))]
-        let (ctime_secs, ctime_nanos, dev, ino) = (0, 0, 0, 0);
+        let (ctime_secs, ctime_nanos, dev, ino) = (0, 0, 0, 0u128);
         Some(Self {
             size,
             mtime_secs,
@@ -174,7 +222,7 @@ impl FileStamp {
             ctime_secs: i64::from_le_bytes(take(pos, 8)?.try_into().ok()?),
             ctime_nanos: u32::from_le_bytes(take(pos, 4)?.try_into().ok()?),
             dev: u64::from_le_bytes(take(pos, 8)?.try_into().ok()?),
-            ino: u64::from_le_bytes(take(pos, 8)?.try_into().ok()?),
+            ino: u128::from_le_bytes(take(pos, 16)?.try_into().ok()?),
         })
     }
 }
@@ -188,12 +236,18 @@ pub(crate) struct WarmLinkRecord {
     pub(crate) pkg_dir_stamp: FileStamp,
     pub(crate) sidecar_stamp: FileStamp,
     pub(crate) snapshot_stamp: FileStamp,
+    pub(crate) object_record_stamp: FileStamp,
     pub(crate) captured_at_secs: i64,
     pub(crate) captured_at_nanos: u32,
     pub(crate) flags: u8,
 }
 
 impl WarmLinkRecord {
+    #[inline]
+    pub(crate) fn is_self_adopted(&self) -> bool {
+        (self.flags & FLAG_SELF_ADOPTED) != 0
+    }
+
     #[inline]
     pub(crate) fn captured_at_unix_nanos(&self) -> i128 {
         i128::from(self.captured_at_secs) * 1_000_000_000 + i128::from(self.captured_at_nanos)
@@ -206,16 +260,16 @@ impl WarmLinkRecord {
             .max(self.pkg_dir_stamp.latest_change_nanos())
     }
 
-    /// True iff `flags == 0` and the record was captured strictly after the
-    /// racily-clean window following its own recorded stamps and not in the
-    /// future relative to `now_nanos`.
+    /// True iff no unknown flag bits are set and the record was captured
+    /// strictly after the racily-clean window following its own recorded
+    /// stamps and not in the future relative to `now_nanos`.
     #[inline]
     pub(crate) fn is_non_racy_at_lookup(
         &self,
         observed_dep_dirs_max_change: i128,
         now_nanos: i128,
     ) -> bool {
-        if self.flags != 0 {
+        if (self.flags & !KNOWN_FLAGS_MASK) != 0 {
             return false;
         }
         let captured = self.captured_at_unix_nanos();
@@ -233,6 +287,8 @@ impl WarmLinkRecord {
         self.pkg_dir_stamp == other.pkg_dir_stamp
             && self.pkg_json_stamp == other.pkg_json_stamp
             && self.snapshot_stamp == other.snapshot_stamp
+            && self.object_record_stamp == other.object_record_stamp
+            && self.flags == other.flags
     }
 
     pub(crate) fn sidecar_mtime(&self) -> Option<SystemTime> {
@@ -637,6 +693,61 @@ pub(crate) fn hash_deps(deps: &[DepLink]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+#[cfg(unix)]
+pub(crate) fn open_real_dir_fd(path: &Path) -> Option<std::os::fd::OwnedFd> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()
+        .map(Into::into)
+}
+
+#[cfg(unix)]
+pub(crate) fn fstatat_rel_file_stamp(dir_fd: std::os::fd::RawFd, rel: &str) -> Option<FileStamp> {
+    let c_rel = std::ffi::CString::new(rel).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is a valid open directory fd, `c_rel` is NUL-terminated,
+    // and `st` is writable.
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            c_rel.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return None;
+    }
+    // SAFETY: `fstatat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    FileStamp::from_unix_stat_file(&st)
+}
+
+#[cfg(unix)]
+pub(crate) fn fstatat_rel_dir_stamp(dir_fd: std::os::fd::RawFd, rel: &str) -> Option<FileStamp> {
+    let c_rel = std::ffi::CString::new(rel).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is a valid open directory fd, `c_rel` is NUL-terminated,
+    // and `st` is writable.
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            c_rel.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return None;
+    }
+    // SAFETY: `fstatat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    FileStamp::from_unix_stat_dir(&st)
+}
+
 /// Computes a 128-bit fingerprint over the `(dev, ino, mtime, ctime)` metadata
 /// of every directory holding dependency symlinks for `final_dir`:
 /// `links/<key>/node_modules`, any `@scope` subdirectory holding a scoped dep,
@@ -644,6 +755,94 @@ pub(crate) fn hash_deps(deps: &[DepLink]) -> [u8; 32] {
 /// exists. Also returns the maximum observed `(mtime, ctime)` timestamp across
 /// those directories for capture-time racily-clean validation.
 pub(crate) fn compute_dep_dirs_fingerprint(
+    final_dir: &Path,
+    key: &GraphKey,
+    deps: &[DepLink],
+) -> Option<([u8; 16], i128)> {
+    #[cfg(unix)]
+    if let Some(dir_fd) = open_real_dir_fd(final_dir) {
+        use std::os::fd::AsRawFd as _;
+        return compute_dep_dirs_fingerprint_with_fd(dir_fd.as_raw_fd(), key, deps);
+    }
+    compute_dep_dirs_fingerprint_by_path(final_dir, key, deps)
+}
+
+#[cfg(unix)]
+pub(crate) fn compute_dep_dirs_fingerprint_with_fd(
+    final_dir_fd: std::os::fd::RawFd,
+    key: &GraphKey,
+    deps: &[DepLink],
+) -> Option<([u8; 16], i128)> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lpm-warm-dep-dirs-v1\0");
+
+    let nm_stamp = fstatat_rel_dir_stamp(final_dir_fd, LINK_NODE_MODULES)?;
+    hash_dir_stamp(&mut hasher, b"", &nm_stamp);
+    let mut max_change = nm_stamp.latest_change_nanos();
+
+    let mut extra_scopes: Vec<&str> = Vec::new();
+    if let Some((own_scope, _)) = key.name().split_once('/')
+        && own_scope.starts_with('@')
+    {
+        extra_scopes.push(own_scope);
+    }
+    let mut self_named_scope: Option<&str> = None;
+    let mut has_self_named = false;
+    for dep in deps {
+        let is_self = dep.local == key.name();
+        if is_self {
+            has_self_named = true;
+            if let Some((scope, _)) = dep.local.split_once('/')
+                && scope.starts_with('@')
+            {
+                self_named_scope = Some(scope);
+            }
+        } else if let Some((scope, _)) = dep.local.split_once('/')
+            && scope.starts_with('@')
+        {
+            extra_scopes.push(scope);
+        }
+    }
+    let mut rel_buf = String::with_capacity(64);
+    if !extra_scopes.is_empty() {
+        extra_scopes.sort_unstable();
+        extra_scopes.dedup();
+        for scope in extra_scopes {
+            rel_buf.clear();
+            rel_buf.push_str(LINK_NODE_MODULES);
+            rel_buf.push('/');
+            rel_buf.push_str(scope);
+            let stamp = fstatat_rel_dir_stamp(final_dir_fd, &rel_buf)?;
+            hash_dir_stamp(&mut hasher, scope.as_bytes(), &stamp);
+            max_change = max_change.max(stamp.latest_change_nanos());
+        }
+    }
+    if has_self_named {
+        rel_buf.clear();
+        rel_buf.push_str(LINK_NODE_MODULES);
+        rel_buf.push('/');
+        rel_buf.push_str(key.name());
+        rel_buf.push('/');
+        rel_buf.push_str(LINK_NODE_MODULES);
+        let stamp = fstatat_rel_dir_stamp(final_dir_fd, &rel_buf)?;
+        hash_dir_stamp(&mut hasher, b"self:nm", &stamp);
+        max_change = max_change.max(stamp.latest_change_nanos());
+        if let Some(scope) = self_named_scope {
+            rel_buf.push('/');
+            rel_buf.push_str(scope);
+            let stamp = fstatat_rel_dir_stamp(final_dir_fd, &rel_buf)?;
+            hash_dir_stamp(&mut hasher, scope.as_bytes(), &stamp);
+            max_change = max_change.max(stamp.latest_change_nanos());
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_bytes()[..16]);
+    Some((out, max_change))
+}
+
+fn compute_dep_dirs_fingerprint_by_path(
     final_dir: &Path,
     key: &GraphKey,
     deps: &[DepLink],
@@ -731,7 +930,7 @@ fn hash_dir_stamp(hasher: &mut blake3::Hasher, label: &[u8], stamp: &FileStamp) 
 /// the same read, avoiding a second stat syscall.
 pub(crate) fn inspect_package_manifest_is_scriptless(pkg_dir: &Path) -> Option<(bool, FileStamp)> {
     let pkg_json = pkg_dir.join("package.json");
-    let (content, meta) = lpm_common::read_text_regular_file_capped_with_metadata(
+    let (content, meta) = lpm_common::read_text_file_capped_nofollow_with_metadata(
         &pkg_json,
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
@@ -805,6 +1004,7 @@ fn encode_warm_index(entries: &DigestMap<WarmLinkRecord>) -> Vec<u8> {
         rec.pkg_dir_stamp.encode_into(&mut out);
         rec.sidecar_stamp.encode_into(&mut out);
         rec.snapshot_stamp.encode_into(&mut out);
+        rec.object_record_stamp.encode_into(&mut out);
         out.extend_from_slice(&rec.captured_at_secs.to_le_bytes());
         out.extend_from_slice(&rec.captured_at_nanos.to_le_bytes());
         out.push(rec.flags);
@@ -845,6 +1045,7 @@ fn decode_warm_index(bytes: &[u8]) -> Option<DigestMap<WarmLinkRecord>> {
         let pkg_dir_stamp = FileStamp::decode_from(bytes, &mut pos)?;
         let sidecar_stamp = FileStamp::decode_from(bytes, &mut pos)?;
         let snapshot_stamp = FileStamp::decode_from(bytes, &mut pos)?;
+        let object_record_stamp = FileStamp::decode_from(bytes, &mut pos)?;
         let captured_at_secs = i64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
         let captured_at_nanos = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?);
         let flags = *take(&mut pos, 1)?.first()?;
@@ -858,6 +1059,7 @@ fn decode_warm_index(bytes: &[u8]) -> Option<DigestMap<WarmLinkRecord>> {
                 pkg_dir_stamp,
                 sidecar_stamp,
                 snapshot_stamp,
+                object_record_stamp,
                 captured_at_secs,
                 captured_at_nanos,
                 flags,
@@ -876,7 +1078,7 @@ pub(crate) fn key_digest(key: &GraphKey) -> [u8; 32] {
 mod tests {
     use super::*;
 
-    fn sample_stamp(size: u64, mtime_secs: i64, ino: u64) -> FileStamp {
+    fn sample_stamp(size: u64, mtime_secs: i64, ino: u128) -> FileStamp {
         FileStamp {
             size,
             mtime_secs,
@@ -900,6 +1102,7 @@ mod tests {
             pkg_dir_stamp: sample_stamp(0, 1_700_000_000, 10000),
             sidecar_stamp: sample_stamp(180, 1_700_000_000, 10001),
             snapshot_stamp: sample_stamp(260, 1_700_000_000, 10002),
+            object_record_stamp: FileStamp::ZERO,
             captured_at_secs: 1_700_000_005,
             captured_at_nanos: 0,
             flags: 0,
@@ -911,8 +1114,21 @@ mod tests {
         assert!(
             rec.is_non_racy_at_lookup(1_700_000_000 * 1_000_000_000, 1_700_000_010 * 1_000_000_000)
         );
+        // Self-adopted flag bit is valid; unknown flag bits must be rejected.
+        let self_adopted = WarmLinkRecord {
+            flags: FLAG_SELF_ADOPTED,
+            object_record_stamp: sample_stamp(240, 1_700_000_000, 10003),
+            ..rec
+        };
+        assert!(self_adopted.is_self_adopted());
         assert!(
-            !WarmLinkRecord { flags: 1, ..rec }.is_non_racy_at_lookup(
+            self_adopted.is_non_racy_at_lookup(
+                1_700_000_000 * 1_000_000_000,
+                1_700_000_010 * 1_000_000_000
+            )
+        );
+        assert!(
+            !WarmLinkRecord { flags: 0x02, ..rec }.is_non_racy_at_lookup(
                 1_700_000_000 * 1_000_000_000,
                 1_700_000_010 * 1_000_000_000
             )
@@ -1041,6 +1257,19 @@ mod tests {
                 .unwrap()
                 .0
         );
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let real_pkg = outside.path().join("package.json");
+            std::fs::write(&real_pkg, r#"{"name":"outside","version":"1.0.0"}"#).unwrap();
+            let sym_dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&real_pkg, sym_dir.path().join("package.json")).unwrap();
+            assert!(
+                inspect_package_manifest_is_scriptless(sym_dir.path()).is_none(),
+                "symlinked package.json must be rejected without following"
+            );
+        }
     }
 
     #[test]
@@ -1054,6 +1283,7 @@ mod tests {
             pkg_dir_stamp: sample_stamp(0, 100, 2),
             sidecar_stamp: sample_stamp(20, 100, 3),
             snapshot_stamp: sample_stamp(30, 100, 4),
+            object_record_stamp: FileStamp::ZERO,
             captured_at_secs: 105,
             captured_at_nanos: 0,
             flags: 0,
@@ -1112,6 +1342,7 @@ mod tests {
             pkg_json_stamp: sample_stamp(10, 200, 2),
             sidecar_stamp: sample_stamp(10, 300, 3),
             snapshot_stamp: sample_stamp(10, 400, 4),
+            object_record_stamp: FileStamp::ZERO,
             dep_dirs_fingerprint: [3; 16],
             captured_at_secs: 20,
             captured_at_nanos: 0,

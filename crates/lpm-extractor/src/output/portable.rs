@@ -370,12 +370,13 @@ impl OutputTree {
         &self,
         path: &Path,
         duplicate: bool,
+        mode: u32,
     ) -> Result<PendingFile, LpmError> {
         let file = self.new_file(path)?;
         if duplicate {
             file.replace()
         } else {
-            file.create()
+            file.create_with_mode(mode)
         }
     }
 
@@ -566,7 +567,7 @@ pub(crate) struct NewFile {
 impl NewFile {
     /// Create a brand-new regular file without following a symlink or
     /// overwriting an already-existing aliased entry (e.g. 8.3 short names).
-    pub(crate) fn create(self) -> Result<PendingFile, LpmError> {
+    pub(crate) fn create_with_mode(self, _mode: u32) -> Result<PendingFile, LpmError> {
         let mut options = OpenOptions::new();
         options
             .write(true)
@@ -855,7 +856,7 @@ mod tests {
         output
             .prepare_parent(path, &mut PathLedgerBudget::new(usize::MAX))
             .unwrap();
-        let pending = output.create_file(path, false).unwrap();
+        let pending = output.create_file(path, false, 0o644).unwrap();
         let written_identity = pending.identity().unwrap();
         pending.validate().unwrap();
         output.validate_parent_for_inspection().unwrap();
@@ -880,7 +881,7 @@ mod tests {
             )
             .and_then(|()| {
                 output
-                    .create_file(Path::new("lib/second"), false)
+                    .create_file(Path::new("lib/second"), false, 0o644)
                     .map(|p| p.commit())
             })
             .and_then(|()| output.validate());
@@ -928,7 +929,7 @@ mod tests {
         let path = Path::new("partial");
         let root = dir.path().canonicalize().unwrap();
         let output = OutputTree::new(root.clone(), root.clone()).unwrap();
-        let pending = output.create_file(path, false).unwrap();
+        let pending = output.create_file(path, false, 0o644).unwrap();
         std::fs::rename(root.join(path), root.join("moved")).unwrap();
         std::fs::write(root.join(path), b"keep").unwrap();
         assert!(pending.validate().is_err());

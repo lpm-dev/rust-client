@@ -384,26 +384,27 @@ impl FetchCoordinator {
         {
             return None;
         }
-        let mut reusable = self
-            .fresh_v2_objects
-            .get(&(
-                store.paths().root().to_path_buf(),
-                false,
-                true,
-                false,
-                source_sri.to_string(),
-            ))
-            .map(|entry| entry.value().clone())?;
-        if reusable.path.is_dir() {
-            return Some(reusable);
+        let key = (
+            store.paths().root().to_path_buf(),
+            false,
+            true,
+            false,
+            source_sri.to_string(),
+        );
+        let mut entry = self.fresh_v2_objects.get_mut(&key)?;
+        if entry.path.is_dir() {
+            return Some(entry.value().clone());
         }
-        // On non-reflink Linux volumes (ext4), the object may have been
-        // adopted directly into its first link entry since extraction.
+        // On direct-rename Linux volumes (ext4/xfs/btrfs/zfs/bcachefs/f2fs/
+        // overlayfs/tmpfs), the object may have been adopted directly into its
+        // first link entry since extraction. Persist the resolved adopted path
+        // so subsequent workspace/peer lookups skip repeated ENOENT statx +
+        // object.json probes.
         if let Ok(resolved) = store.resolved_object_dir(source_sri)
             && resolved.is_dir()
         {
-            reusable.path = resolved;
-            return Some(reusable);
+            entry.path = resolved;
+            return Some(entry.value().clone());
         }
         None
     }
