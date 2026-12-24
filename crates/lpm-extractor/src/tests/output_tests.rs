@@ -625,3 +625,59 @@ fn rollback_preserves_a_leaf_replaced_before_digest_only_entry_acceptance() {
     assert_eq!(std::fs::read(&first).unwrap(), b"replacement");
     assert!(!dir.path().join("second").exists());
 }
+
+#[test]
+fn extraction_reader_drops_before_error_cleanup_unlinks_extracted_files() {
+    struct DropProbeReader {
+        inner: std::io::Cursor<Vec<u8>>,
+        first_file: PathBuf,
+        saw_file_present_on_drop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl std::io::Read for DropProbeReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Drop for DropProbeReader {
+        fn drop(&mut self) {
+            self.saw_file_present_on_drop.store(
+                self.first_file.exists(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+    }
+
+    let tgz = create_test_tarball_with_entries(&[("first", b"first"), ("second", b"second")]);
+    let mut tar = decompress_gzip(&tgz).unwrap();
+    // Truncate mid-way through the second entry so "first" is written to disk
+    // and the tar walk then fails and triggers output.cleanup().
+    tar.truncate(1024 + 512 + 2);
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let saw_file_present_on_drop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let result: Result<crate::Extraction<PathBuf>, LpmError> = extract_tar_archive_with_inspector(
+        DropProbeReader {
+            inner: std::io::Cursor::new(tar),
+            first_file: first.clone(),
+            saw_file_present_on_drop: std::sync::Arc::clone(&saw_file_present_on_drop),
+        },
+        dir.path(),
+        DEFAULT_EXTRACTION_LIMITS,
+        false,
+        |_, _| false,
+        |_| {},
+        InspectionMode::WithoutCallback,
+        |_| Ok(()),
+    );
+    assert!(result.is_err());
+    assert!(
+        !first.exists(),
+        "cleanup must unlink extracted files after failure"
+    );
+    assert!(
+        saw_file_present_on_drop.load(std::sync::atomic::Ordering::SeqCst),
+        "reader must be dropped (releasing decode buffers and AllocBudget) before output.cleanup() unlinks files"
+    );
+}

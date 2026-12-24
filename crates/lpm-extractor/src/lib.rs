@@ -2066,15 +2066,22 @@ where
                     ._budget
                     .shrink_to(decompressed.data.capacity() as u64);
             }
-            extract_tar_archive_with_inspector(
-                std::io::Cursor::new(decompressed),
+            let writer_setup = if inspection_mode.is_private_staging() {
+                writers::WriterSetup::configured().with_minimum_files(64)
+            } else {
+                writers::WriterSetup::configured()
+            };
+            extract_tar_archive_until(
+                Box::new(std::io::Cursor::new(decompressed)),
                 target_dir,
                 limits,
                 compute_blake3,
                 buffer_predicate,
                 inspector,
                 inspection_mode,
-                |_| Ok(()),
+                &mut |_| Ok(()),
+                writer_setup,
+                ArchiveEnd::FirstZeroBlock,
             )
         }
         BufferedGzipDecode::NeedsStreaming => {
@@ -2204,9 +2211,9 @@ where
         limits.max_decompressed_stream_size(),
     );
     // Tar headers and small files otherwise re-enter inflate for each short read.
-    let mut buffered = std::io::BufReader::with_capacity(64 * 1024, limited);
+    let buffered = std::io::BufReader::with_capacity(64 * 1024, limited);
     extract_tar_archive_until(
-        &mut buffered,
+        Box::new(buffered),
         target_dir,
         limits,
         compute_blake3,
@@ -2273,6 +2280,7 @@ impl<R: std::io::Read> std::io::Read for DecompressedLimitReader<R> {
     }
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "The decode paths forward independent limits, hashing, and inspection controls."
@@ -2322,12 +2330,13 @@ enum ArchiveEnd {
     EndOfInput,
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Extraction forwards independent limits, inspection and writer controls."
 )]
 fn extract_tar_archive_with_writers<R, P, I, D, E>(
-    mut reader: R,
+    reader: R,
     target_dir: &Path,
     limits: ExtractionLimits,
     compute_blake3: bool,
@@ -2346,7 +2355,7 @@ where
 {
     let mut drain = Some(drain_after_entries);
     extract_tar_archive_until(
-        &mut reader,
+        Box::new(reader),
         target_dir,
         limits,
         compute_blake3,
@@ -2374,7 +2383,7 @@ where
     skip_all
 )]
 fn extract_tar_archive_until<E>(
-    reader: &mut dyn std::io::Read,
+    reader: Box<dyn std::io::Read + '_>,
     target_dir: &Path,
     limits: ExtractionLimits,
     compute_blake3: bool,
@@ -2411,7 +2420,7 @@ where
         max_entry_bytes: limits.max_file_size,
         ..TarArchiveLimits::new(limits.max_file_count)
     };
-    let visitor = |mut entry: BoundedTarEntry<'_, &mut dyn std::io::Read>| {
+    let visitor = |mut entry: BoundedTarEntry<'_, Box<dyn std::io::Read + '_>>| {
         let size = entry.size();
         if size > limits.max_file_size {
             return Err(LpmError::Archive(format!(
@@ -2656,7 +2665,7 @@ where
     };
     let result = writers_result
         .and(visit_result)
-        .and_then(|(inner, _)| drain_after_entries(inner))
+        .and_then(|(mut inner, _)| drain_after_entries(&mut *inner))
         .and_then(|()| output.validate());
     match result {
         Ok(directories) => Ok(Extraction {
@@ -2680,7 +2689,7 @@ fn write_entry_here(
     output: &OutputTree,
     relative_path: &Path,
     duplicate_path: bool,
-    entry: &mut dyn Read,
+    entry: &mut BoundedTarEntry<'_, Box<dyn std::io::Read + '_>>,
     bytes: EntryBytes<'_>,
     exec_bits: u32,
     compute_blake3: bool,
@@ -2709,7 +2718,7 @@ fn write_entry_here(
 }
 
 fn stream_entry_to_disk(
-    entry: &mut dyn Read,
+    entry: &mut BoundedTarEntry<'_, Box<dyn std::io::Read + '_>>,
     file: &mut std::fs::File,
     compute_blake3: bool,
     mut remaining: u64,

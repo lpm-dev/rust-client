@@ -896,7 +896,6 @@ where
     Some(value)
 }
 
-#[cold]
 #[inline(never)]
 fn decode_msgpack_stream_with_seed<T, S>(reader: &mut dyn std::io::Read, seed: S) -> Option<T>
 where
@@ -913,11 +912,17 @@ where
 
 #[cold]
 #[inline(never)]
-fn decode_json_stream_with_seed<T, S>(reader: &mut dyn std::io::Read, seed: S) -> Option<T>
+fn decode_json_stream_with_seed<T, S>(
+    head: &[u8],
+    reader: &mut MetadataCacheReader,
+    seed: S,
+) -> Option<T>
 where
     S: for<'de> serde::de::DeserializeSeed<'de, Value = T>,
 {
-    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let chained = std::io::Read::chain(head, reader);
+    let buffered = std::io::BufReader::with_capacity(16 * 1024, chained);
+    let mut deserializer = serde_json::Deserializer::from_reader(buffered);
     let value = seed.deserialize(&mut deserializer).ok()?;
     deserializer.end().ok()?;
     Some(value)
@@ -984,7 +989,7 @@ enum MetadataCacheEncoding {
         head: [u8; ZSTD_FRAME_HEADER_MAX_BYTES],
         read_len: usize,
     },
-    LegacyMsgpack,
+    PlainMsgpack,
 }
 
 fn sniff_metadata_cache_encoding(
@@ -993,7 +998,7 @@ fn sniff_metadata_cache_encoding(
     use std::io::{BufRead as _, Read as _};
 
     if reader.fill_buf().ok()?.first() != Some(&METADATA_CACHE_JSON_MARKER) {
-        return Some(MetadataCacheEncoding::LegacyMsgpack);
+        return Some(MetadataCacheEncoding::PlainMsgpack);
     }
     reader.consume(1);
     let mut head = [0u8; ZSTD_FRAME_HEADER_MAX_BYTES];
@@ -1035,11 +1040,9 @@ where
             decode_zstd_msgpack_with_seed(&mut buffered, seed)
         }
         MetadataCacheEncoding::Json { head, read_len } => {
-            let chained = std::io::Read::chain(&head[..read_len], reader);
-            let mut buffered = std::io::BufReader::with_capacity(16 * 1024, chained);
-            decode_json_stream_with_seed(&mut buffered, seed)
+            decode_json_stream_with_seed(&head[..read_len], reader, seed)
         }
-        MetadataCacheEncoding::LegacyMsgpack => {
+        MetadataCacheEncoding::PlainMsgpack => {
             let mut buffered = std::io::BufReader::with_capacity(16 * 1024, &mut *reader);
             decode_msgpack_stream_with_seed(&mut buffered, seed)
         }
@@ -4363,7 +4366,7 @@ mod pending_write_budget_tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         for payload in [b"".as_slice(), b"{", b"null trailing"] {
             let mut contents = METADATA_CACHE_MAGIC.to_vec();
-            contents.extend_from_slice(b"300\n\n");
+            contents.extend_from_slice(b"300\n\n0123456789abcdef0123456789abcdef\n");
             contents.push(METADATA_CACHE_JSON_MARKER);
             contents.extend_from_slice(payload);
             std::fs::write(&path, contents).unwrap();
@@ -4577,6 +4580,114 @@ mod pending_write_budget_tests {
                 .read_metadata_cache_as::<String>("zstd-bomb")
                 .is_none(),
             "decompression exceeding METADATA_CACHE_FILE_CAP must be treated as a cache miss"
+        );
+    }
+
+    #[test]
+    fn uncompressed_msgpack_cache_payload_with_trailing_byte_is_rejected() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new().with_cache_dir(Some(cache_dir.path().to_path_buf()));
+        let path = client.cache_path("plain-trailing").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let encoded = rmp_serde::to_vec(&"ok").unwrap();
+        let mut valid_file = METADATA_CACHE_MAGIC.to_vec();
+        valid_file.extend_from_slice(b"300\n\n0123456789abcdef0123456789abcdef\n");
+        valid_file.extend_from_slice(&encoded);
+        std::fs::write(&path, &valid_file).unwrap();
+        std::fs::set_times(
+            &path,
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() + METADATA_CACHE_TTL),
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .read_metadata_cache_as::<String>("plain-trailing")
+                .map(|(value, _)| value),
+            Some("ok".to_string())
+        );
+
+        let mut trailing_file = valid_file;
+        trailing_file.push(0x00);
+        std::fs::write(&path, &trailing_file).unwrap();
+        std::fs::set_times(
+            &path,
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() + METADATA_CACHE_TTL),
+        )
+        .unwrap();
+        assert!(
+            client
+                .read_metadata_cache_as::<String>("plain-trailing")
+                .is_none(),
+            "uncompressed MessagePack cache payload with trailing byte must be rejected"
+        );
+    }
+
+    #[test]
+    fn overflow_zstd_msgpack_cache_payload_with_trailing_byte_is_rejected() {
+        use std::io::Write as _;
+
+        let big = "a".repeat(ZSTD_DECODE_SCRATCH_CAP + 4096);
+        let encoded = rmp_serde::to_vec(&big).unwrap();
+        assert!(encoded.len() > ZSTD_DECODE_SCRATCH_CAP);
+
+        let compress = |bytes: &[u8]| {
+            let mut out = Vec::new();
+            let mut encoder = zstd::stream::write::Encoder::new(&mut out, 1).unwrap();
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap();
+            out
+        };
+
+        let valid = compress(&encoded);
+        assert_eq!(
+            decode_zstd_msgpack_payload::<String>(&valid).as_deref(),
+            Some(big.as_str())
+        );
+
+        let mut with_trailing = encoded;
+        with_trailing.push(0x00);
+        let rejected = compress(&with_trailing);
+        assert!(
+            decode_zstd_msgpack_payload::<String>(&rejected).is_none(),
+            "overflow zstd MessagePack payload with trailing byte must be rejected"
+        );
+    }
+
+    #[test]
+    fn overflow_zstd_msgpack_cache_payload_ending_at_cap_plus_one_is_rejected() {
+        use std::io::Write as _;
+
+        let compress_str32 = |total_len: usize| {
+            // MessagePack str32 header is 1 marker byte (0xdb) + 4 length bytes.
+            let str_len = total_len - 5;
+            let mut compressed = Vec::new();
+            let mut encoder = zstd::stream::write::Encoder::new(&mut compressed, 1).unwrap();
+            encoder.write_all(&[0xdb]).unwrap();
+            encoder.write_all(&(str_len as u32).to_be_bytes()).unwrap();
+            let block = [b'a'; 64 * 1024];
+            let mut remaining = str_len;
+            while remaining > 0 {
+                let n = remaining.min(block.len());
+                encoder.write_all(&block[..n]).unwrap();
+                remaining -= n;
+            }
+            encoder.finish().unwrap();
+            compressed
+        };
+
+        let at_cap = compress_str32(METADATA_CACHE_FILE_CAP as usize);
+        assert!(
+            decode_zstd_msgpack_payload::<serde::de::IgnoredAny>(&at_cap).is_some(),
+            "zstd MessagePack payload ending at exact METADATA_CACHE_FILE_CAP must be accepted"
+        );
+
+        let at_cap_plus_one = compress_str32(METADATA_CACHE_FILE_CAP as usize + 1);
+        assert!(
+            decode_zstd_msgpack_payload::<serde::de::IgnoredAny>(&at_cap_plus_one).is_none(),
+            "zstd MessagePack payload ending at METADATA_CACHE_FILE_CAP + 1 must be rejected by limit() == 0"
         );
     }
 

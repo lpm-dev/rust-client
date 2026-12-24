@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[cfg(test)]
 use super::extract_tar_archive_with_writers;
 use super::{
     ArchiveEnd, DecompressedLimitReader, ExtractedFileDigest, ExtractionLimits, ExtractionRecord,
@@ -265,7 +266,7 @@ pub(super) fn extract_private_staging<E: ExtractionRecord>(
         StreamFormat::Gzip,
         limits,
         cancel_input,
-        |mut decoded| {
+        |decoded| {
             let writer_setup = decoded.writer_failure_signal().map_or(
                 crate::writers::WriterSetup::Disabled,
                 |signal| {
@@ -275,7 +276,7 @@ pub(super) fn extract_private_staging<E: ExtractionRecord>(
                 },
             );
             extract_tar_archive_until(
-                &mut decoded,
+                Box::new(decoded),
                 target_dir,
                 limits,
                 compute_blake3,
@@ -313,7 +314,7 @@ where
         StreamFormat::Gzip,
         limits,
         cancel_input,
-        |mut decoded| {
+        |decoded| {
             let writer_setup = decoded.writer_failure_signal().map_or(
                 crate::writers::WriterSetup::Disabled,
                 |signal| {
@@ -323,7 +324,7 @@ where
                 },
             );
             extract_tar_archive_until(
-                &mut decoded,
+                Box::new(decoded),
                 target_dir,
                 limits,
                 compute_blake3,
@@ -360,9 +361,9 @@ where
         StreamFormat::Gzip,
         limits,
         cancel_input,
-        |mut decoded| {
+        |decoded| {
             extract_tar_archive_until(
-                &mut decoded,
+                Box::new(decoded),
                 target_dir,
                 limits,
                 true,
@@ -389,7 +390,7 @@ pub(super) fn extract_stream<E: ExtractionRecord>(
     compute_blake3: bool,
     cancel_input: impl FnOnce(),
 ) -> Result<crate::Extraction<E>, LpmError> {
-    with_decoder(reader, format, limits, cancel_input, |mut decoded| {
+    with_decoder(reader, format, limits, cancel_input, |decoded| {
         let writer_setup = decoded.writer_failure_signal().map_or(
             crate::writers::WriterSetup::Disabled,
             |signal| {
@@ -399,7 +400,7 @@ pub(super) fn extract_stream<E: ExtractionRecord>(
             },
         );
         extract_tar_archive_until(
-            &mut decoded,
+            Box::new(decoded),
             target_dir,
             limits,
             compute_blake3,
@@ -1267,7 +1268,7 @@ mod tests {
                 cancelled_clone.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = cancel_tx.try_send(());
             },
-            |mut decoded| {
+            |decoded| {
                 let failure = decoded
                     .writer_failure_signal()
                     .expect("parallel decoder must expose a failure signal");
@@ -1304,7 +1305,7 @@ mod tests {
                 let pool = crate::writers::WriterPool::new_with_hooks(1, hooks, Some(failure))?;
                 *in_flight_slot.lock().unwrap() = Some(pool.in_flight_batches());
                 extract_tar_archive_until::<std::path::PathBuf>(
-                    &mut decoded,
+                    Box::new(decoded),
                     root.path(),
                     DEFAULT_EXTRACTION_LIMITS,
                     false,
