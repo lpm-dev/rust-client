@@ -214,7 +214,7 @@ test("Lint builds, tests and type-checks the skills dashboard and compares its c
   assert.match(scripts["check:dist"], /^npm run build && /);
   assert.match(
     scripts["check:dist"],
-    / && git add --intent-to-add -- \.\.\/src\/commands\/skills\/dashboard && git diff --exit-code -- \.\.\/src\/commands\/skills\/dashboard$/,
+    / && git add --intent-to-add -- \.\.\/\.\.\/lpm-cli-core\/src\/commands\/skills\/dashboard && git diff --exit-code -- \.\.\/\.\.\/lpm-cli-core\/src\/commands\/skills\/dashboard$/,
     "check:dist must also catch new, untracked build output",
   );
 });

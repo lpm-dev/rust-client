@@ -1468,7 +1468,7 @@ fn check_failure_reports_slim_failed_line_with_exit_code() {
 }
 
 // Parser-level coverage for `--filter` / `--fail-if-no-match` lives in
-// `crates/lpm-cli/src/commands/tools.rs::tests` (lint_filter_parses_with_grammar,
+// `crates/lpm-cli-core/src/commands/tools.rs::tests` (lint_filter_parses_with_grammar,
 // fmt_filter_and_check_compose, check_filter_parses). The compat contract that
 // positional args don't get claimed by `--filter` falls out of clap's grammar
 // (`--filter` is `Vec<String>` requiring the explicit flag).

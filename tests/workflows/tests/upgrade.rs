@@ -125,7 +125,7 @@ async fn mount_lpm_pkg(mock: &MockRegistry, pkg: &str, latest_version: &str) {
 ///
 /// Manifest is written with the canonical `"key": "value"` spacing
 /// (space after colon) — `lpm upgrade`'s string-replace path at
-/// [upgrade.rs:434](crates/lpm-cli/src/commands/upgrade.rs#L434) only
+/// [upgrade.rs:434](crates/lpm-cli-core/src/commands/upgrade.rs#L434) only
 /// matches that exact format.
 fn seed_pinned_dep(
     project: &TempProject,

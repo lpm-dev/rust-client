@@ -242,7 +242,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/doctor/mod.rs",
+            "crates/lpm-cli-core/src/commands/doctor/mod.rs",
             "tests/workflows/tests/doctor_list.rs",
             "tests/workflows/tests/json_output.rs",
             "crates/lpm-cli/tests/global_install_state_mutation.rs",
@@ -326,7 +326,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/install_global/mod.rs",
+            "crates/lpm-cli-core/src/commands/install_global/mod.rs",
             "crates/lpm-cli/tests/global_install_state_mutation.rs",
             "tests/workflows/tests/global.rs",
             "tests/workflows/tests/install_global_security.rs",
@@ -364,7 +364,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/uninstall.rs",
+            "crates/lpm-cli-core/src/commands/uninstall.rs",
             "tests/workflows/tests/uninstall.rs",
         ],
     },
@@ -377,7 +377,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/uninstall_global.rs",
+            "crates/lpm-cli-core/src/commands/uninstall_global.rs",
             "crates/lpm-cli/tests/global_install_state_mutation.rs",
             "tests/workflows/tests/global.rs",
         ],
@@ -401,7 +401,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/add/mod.rs",
+            "crates/lpm-cli-core/src/commands/add/mod.rs",
             "tests/workflows/tests/add.rs",
         ],
     },
@@ -424,7 +424,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/upgrade.rs",
+            "crates/lpm-cli-core/src/commands/upgrade.rs",
             "tests/workflows/tests/upgrade.rs",
         ],
     },
@@ -457,7 +457,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/publish/mod.rs",
+            "crates/lpm-cli-core/src/commands/publish/mod.rs",
             "tests/workflows/tests/publish.rs",
             "crates/lpm-cli/tests/oidc_publish_auto_exchange_contract.rs",
         ],
@@ -471,7 +471,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/publish_npm.rs",
+            "crates/lpm-cli-core/src/commands/publish_npm.rs",
             "crates/lpm-cli/tests/oidc_publish_auto_exchange_contract.rs",
             "tests/workflows/tests/publish.rs",
         ],
@@ -610,8 +610,8 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/registry_change.rs",
-            "crates/lpm-cli/src/commands/token.rs",
+            "crates/lpm-cli-core/src/commands/registry_change.rs",
+            "crates/lpm-cli-core/src/commands/token.rs",
             "crates/lpm-cli/tests/token_rotate_interactive_tty.rs",
             "tests/workflows/tests/token_rotate.rs",
         ],
@@ -711,7 +711,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/store.rs",
+            "crates/lpm-cli-core/src/commands/store.rs",
             "tests/workflows/tests/store.rs",
         ],
     },
@@ -757,7 +757,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/global.rs",
+            "crates/lpm-cli-core/src/commands/global.rs",
             "crates/lpm-cli/tests/global_install_state_mutation.rs",
             "tests/workflows/tests/global.rs",
         ],
@@ -817,7 +817,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/update_global/mod.rs",
+            "crates/lpm-cli-core/src/commands/update_global/mod.rs",
             "crates/lpm-cli/tests/global_install_state_mutation.rs",
             "tests/workflows/tests/global.rs",
         ],
@@ -831,7 +831,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/trust.rs",
+            "crates/lpm-cli-core/src/commands/trust.rs",
             "tests/workflows/tests/trust.rs",
         ],
     },
@@ -864,7 +864,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/audit/mod.rs",
+            "crates/lpm-cli-core/src/commands/audit/mod.rs",
             "tests/workflows/tests/audit.rs",
         ],
     },
@@ -897,7 +897,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/query.rs",
+            "crates/lpm-cli-core/src/commands/query.rs",
             "tests/workflows/tests/query.rs",
         ],
     },
@@ -966,7 +966,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/approve_scripts/mod.rs",
+            "crates/lpm-cli-core/src/commands/approve_scripts/mod.rs",
             "crates/lpm-cli/tests/approve_scripts_interactive_tty.rs",
         ],
     },
@@ -1032,7 +1032,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/patch.rs",
+            "crates/lpm-cli-core/src/commands/patch.rs",
             "tests/workflows/tests/patch.rs",
         ],
     },
@@ -1055,7 +1055,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/filter.rs",
+            "crates/lpm-cli-core/src/commands/filter.rs",
             "tests/workflows/tests/filter.rs",
         ],
     },
@@ -1068,7 +1068,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/deploy/mod.rs",
+            "crates/lpm-cli-core/src/commands/deploy/mod.rs",
             "tests/workflows/tests/deploy.rs",
         ],
     },
@@ -1091,7 +1091,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/skills.rs",
+            "crates/lpm-cli-core/src/commands/skills.rs",
             "tests/integration/tests/output_parity.rs",
             "tests/workflows/tests/skills.rs",
         ],
@@ -1105,7 +1105,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/run/mod.rs",
+            "crates/lpm-cli-core/src/commands/run/mod.rs",
             "tests/workflows/tests/run.rs",
             "tests/workflows/tests/json_output.rs",
         ],
@@ -1162,7 +1162,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/tools.rs",
+            "crates/lpm-cli-core/src/commands/tools.rs",
             "tests/workflows/tests/tools.rs",
         ],
     },
@@ -1403,7 +1403,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::NotApplicable,
         references: &[
-            "crates/lpm-cli/src/commands/dev.rs",
+            "crates/lpm-cli-core/src/commands/dev.rs",
             "tests/workflows/tests/dev_tunnel.rs",
         ],
     },
@@ -1436,7 +1436,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/graph.rs",
+            "crates/lpm-cli-core/src/commands/graph.rs",
             "tests/workflows/tests/graph.rs",
         ],
     },
@@ -1489,7 +1489,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/ports.rs",
+            "crates/lpm-cli-core/src/commands/ports.rs",
             "crates/lpm-runner/src/ports.rs",
             "tests/workflows/tests/ports.rs",
         ],
@@ -1537,8 +1537,8 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/migrate_overrides.rs",
-            "crates/lpm-cli/src/commands/migrate_patches.rs",
+            "crates/lpm-cli-core/src/commands/migrate_overrides.rs",
+            "crates/lpm-cli-core/src/commands/migrate_patches.rs",
             "tests/integration/tests/output_parity.rs",
             "tests/workflows/tests/migrate.rs",
             "tests/workflows/tests/json_output.rs",
@@ -1622,7 +1622,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/swift_registry.rs",
+            "crates/lpm-cli-core/src/commands/swift_registry.rs",
             "tests/workflows/tests/swift.rs",
         ],
     },
@@ -1649,7 +1649,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/use.rs",
+            "crates/lpm-cli-core/src/commands/use.rs",
             "tests/workflows/tests/use.rs",
         ],
     },
@@ -1682,7 +1682,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/schema.rs",
+            "crates/lpm-cli-core/src/commands/schema.rs",
             "crates/lpm-cli/tests/schema_drift.rs",
             "tests/workflows/tests/schema.rs",
         ],
@@ -1745,7 +1745,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/bundle.rs",
+            "crates/lpm-cli-core/src/commands/bundle.rs",
             "tests/workflows/tests/bundle.rs",
         ],
     },
@@ -1758,7 +1758,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/pack.rs",
+            "crates/lpm-cli-core/src/commands/pack.rs",
             "tests/workflows/tests/pack.rs",
         ],
     },
@@ -1791,7 +1791,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/patch.rs",
+            "crates/lpm-cli-core/src/commands/patch.rs",
             "tests/workflows/tests/patch.rs",
         ],
     },
@@ -1804,7 +1804,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/sbom.rs",
+            "crates/lpm-cli-core/src/commands/sbom.rs",
             "tests/workflows/tests/sbom.rs",
         ],
     },
@@ -1846,8 +1846,8 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/npm_stage.rs",
-            "crates/lpm-cli/src/commands/stage.rs",
+            "crates/lpm-cli-core/src/commands/npm_stage.rs",
+            "crates/lpm-cli-core/src/commands/stage.rs",
             "tests/workflows/tests/stage.rs",
         ],
     },
@@ -1870,7 +1870,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/npm_stage.rs",
+            "crates/lpm-cli-core/src/commands/npm_stage.rs",
             "tests/workflows/tests/stage.rs",
         ],
     },
@@ -1883,7 +1883,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/npm_stage.rs",
+            "crates/lpm-cli-core/src/commands/npm_stage.rs",
             "tests/workflows/tests/stage.rs",
         ],
     },
@@ -1896,7 +1896,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/npm_stage.rs",
+            "crates/lpm-cli-core/src/commands/npm_stage.rs",
             "tests/workflows/tests/stage.rs",
         ],
     },
@@ -1909,7 +1909,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/npm_stage.rs",
+            "crates/lpm-cli-core/src/commands/npm_stage.rs",
             "tests/workflows/tests/stage.rs",
         ],
     },
@@ -1922,7 +1922,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/npm_stage.rs",
+            "crates/lpm-cli-core/src/commands/npm_stage.rs",
             "tests/workflows/tests/stage.rs",
         ],
     },
@@ -1935,7 +1935,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/fetch.rs",
+            "crates/lpm-cli-core/src/commands/fetch.rs",
             "tests/workflows/tests/fetch.rs",
         ],
     },
@@ -1948,7 +1948,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/tidy.rs",
+            "crates/lpm-cli-core/src/commands/tidy.rs",
             "tests/workflows/tests/tidy.rs",
         ],
     },
@@ -1961,7 +1961,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/policy.rs",
+            "crates/lpm-cli-core/src/commands/policy.rs",
             "tests/workflows/tests/policy_extensions.rs",
         ],
     },
@@ -1974,7 +1974,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/policy.rs",
+            "crates/lpm-cli-core/src/commands/policy.rs",
             "tests/workflows/tests/policy_extensions.rs",
         ],
     },
@@ -1987,7 +1987,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/policy.rs",
+            "crates/lpm-cli-core/src/commands/policy.rs",
             "tests/workflows/tests/policy_extensions.rs",
         ],
     },
@@ -2000,7 +2000,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/policy.rs",
+            "crates/lpm-cli-core/src/commands/policy.rs",
             "tests/workflows/tests/policy_extensions.rs",
         ],
     },
@@ -2013,7 +2013,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/upgrade.rs",
+            "crates/lpm-cli-core/src/commands/upgrade.rs",
             "tests/workflows/tests/upgrade.rs",
         ],
     },
@@ -2026,7 +2026,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/licenses.rs",
+            "crates/lpm-cli-core/src/commands/licenses.rs",
             "tests/workflows/tests/licenses.rs",
         ],
     },
@@ -2039,7 +2039,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/graph.rs",
+            "crates/lpm-cli-core/src/commands/graph.rs",
             "tests/workflows/tests/graph.rs",
         ],
     },
@@ -2052,7 +2052,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/version.rs",
+            "crates/lpm-cli-core/src/commands/version.rs",
             "tests/workflows/tests/version.rs",
         ],
     },
@@ -2065,8 +2065,8 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/release.rs",
-            "crates/lpm-cli/src/release_plan/mod.rs",
+            "crates/lpm-cli-core/src/commands/release.rs",
+            "crates/lpm-cli-core/src/release_plan/mod.rs",
             "tests/workflows/tests/release.rs",
         ],
     },
@@ -2079,8 +2079,8 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/release.rs",
-            "crates/lpm-cli/src/release_plan/mod.rs",
+            "crates/lpm-cli-core/src/commands/release.rs",
+            "crates/lpm-cli-core/src/release_plan/mod.rs",
             "tests/workflows/tests/release.rs",
         ],
     },
@@ -2093,7 +2093,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/release.rs",
+            "crates/lpm-cli-core/src/commands/release.rs",
             "tests/workflows/tests/release.rs",
         ],
     },
@@ -2106,7 +2106,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/release_age_exclude.rs",
+            "crates/lpm-cli-core/src/commands/release_age_exclude.rs",
             "tests/workflows/tests/trust.rs",
             "tests/workflows/tests/policy_storage.rs",
         ],
@@ -2120,7 +2120,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/release_age_exclude.rs",
+            "crates/lpm-cli-core/src/commands/release_age_exclude.rs",
             "tests/workflows/tests/trust.rs",
             "tests/workflows/tests/policy_storage.rs",
         ],
@@ -2134,7 +2134,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/release_age_exclude.rs",
+            "crates/lpm-cli-core/src/commands/release_age_exclude.rs",
             "tests/workflows/tests/trust.rs",
             "tests/workflows/tests/policy_storage.rs",
         ],
@@ -2148,7 +2148,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/release_age_exclude.rs",
+            "crates/lpm-cli-core/src/commands/release_age_exclude.rs",
             "tests/workflows/tests/config.rs",
             "tests/workflows/tests/policy_storage.rs",
         ],
@@ -2162,7 +2162,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/release_age_exclude.rs",
+            "crates/lpm-cli-core/src/commands/release_age_exclude.rs",
             "tests/workflows/tests/config.rs",
             "tests/workflows/tests/policy_storage.rs",
         ],
@@ -2176,7 +2176,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/release_age_exclude.rs",
+            "crates/lpm-cli-core/src/commands/release_age_exclude.rs",
             "tests/workflows/tests/config.rs",
             "tests/workflows/tests/policy_storage.rs",
         ],
@@ -2190,7 +2190,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/lifecycle_scope.rs",
+            "crates/lpm-cli-core/src/commands/lifecycle_scope.rs",
             "tests/workflows/tests/trust.rs",
             "tests/workflows/tests/policy_storage.rs",
         ],
@@ -2204,7 +2204,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/lifecycle_scope.rs",
+            "crates/lpm-cli-core/src/commands/lifecycle_scope.rs",
             "tests/workflows/tests/trust.rs",
         ],
     },
@@ -2217,7 +2217,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/lifecycle_scope.rs",
+            "crates/lpm-cli-core/src/commands/lifecycle_scope.rs",
             "tests/workflows/tests/trust.rs",
             "tests/workflows/tests/policy_storage.rs",
         ],
@@ -2231,8 +2231,8 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/release_target.rs",
-            "crates/lpm-cli/src/commands/unpublish.rs",
+            "crates/lpm-cli-core/src/commands/release_target.rs",
+            "crates/lpm-cli-core/src/commands/unpublish.rs",
             "crates/lpm-cli/tests/unpublish_interactive_tty.rs",
             "tests/workflows/tests/package_changes.rs",
         ],
@@ -2246,7 +2246,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/deprecate.rs",
+            "crates/lpm-cli-core/src/commands/deprecate.rs",
             "tests/workflows/tests/package_changes.rs",
         ],
     },
@@ -2259,7 +2259,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/deprecate.rs",
+            "crates/lpm-cli-core/src/commands/deprecate.rs",
             "tests/workflows/tests/package_changes.rs",
         ],
     },
@@ -2314,7 +2314,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/firewall.rs",
+            "crates/lpm-cli-core/src/commands/firewall.rs",
             "crates/lpm-cli-approval/src/firewall_bypass.rs",
             "crates/lpm-cli-approval/src/security_approval/firewall_bypass.rs",
             "tests/workflows/tests/firewall_bypass.rs",
@@ -2384,7 +2384,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/verify.rs",
+            "crates/lpm-cli-core/src/commands/verify.rs",
             "tests/workflows/tests/json_output.rs",
         ],
     },
@@ -2397,7 +2397,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/workspace_cmd.rs",
+            "crates/lpm-cli-core/src/commands/workspace_cmd.rs",
             "tests/workflows/tests/json_output.rs",
         ],
     },

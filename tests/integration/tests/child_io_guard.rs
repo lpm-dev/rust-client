@@ -30,7 +30,7 @@ const AUDITED_OUTPUT_INHERIT_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // `swift package-registry login`, no project Vault env.
     (
-        "crates/lpm-cli/src/commands/swift_registry.rs",
+        "crates/lpm-cli-core/src/commands/swift_registry.rs",
         "run_swift_login",
     ),
     // Conversion from `SandboxStdio` enum (checked separately by `SandboxStdio::Inherit` rule).
@@ -55,7 +55,7 @@ const AUDITED_NON_PIPED_OUTPUT_STDIO_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // Swift manifest helper pipes stdout/stderr via `std::io::pipe()`, no Vault env.
     (
-        "crates/lpm-cli/src/swift_manifest/tool_output.rs",
+        "crates/lpm-cli-core/src/swift_manifest/tool_output.rs",
         "run_forwarding_output_to",
     ),
 ];
@@ -137,7 +137,7 @@ const REQUIRED_HARDENED_LAUNCHERS: &[(&str, &str)] = &[
 const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     // External package manager delegation (`npm`/`pnpm`/`yarn`/`bun install`), no Vault env.
     (
-        "crates/lpm-cli/src/commands/add/dependencies.rs",
+        "crates/lpm-cli-core/src/commands/add/dependencies.rs",
         "refresh_dependency_install",
     ),
     // `sudo` / platform elevation helper before Vault env loading.
@@ -147,24 +147,24 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // Nested package-manager shim runs INSIDE an already-interposed child process.
     (
-        "crates/lpm-cli/src/commands/run/nested_pm.rs",
+        "crates/lpm-cli-core/src/commands/run/nested_pm.rs",
         "exit_with_shim",
     ),
     // Replaces process with a Sigstore-verified LPM binary before any Vault env is loaded.
     (
-        "crates/lpm-cli/src/package_manager_switch.rs",
+        "crates/lpm-cli-core/src/package_manager_switch.rs",
         "exec_switched_binary",
     ),
     // Opens local file/directory in OS file manager (`open`/`xdg-open`), no Vault env.
     (
-        "crates/lpm-cli/src/commands/skills/dashboard.rs",
+        "crates/lpm-cli-core/src/commands/skills/dashboard.rs",
         "reveal_in_file_manager",
     ),
     // Opens validated `lpm-vault://` deep link via macOS `/usr/bin/open` with null stdio, no Vault env.
     ("crates/lpm-cli-env/src/inspect.rs", "open_in_vault"),
     // Background detached update-check / helper spawn with null stdio, no Vault env.
     (
-        "crates/lpm-cli/src/cli/helpers.rs",
+        "crates/lpm-cli-core/src/cli/helpers.rs",
         "spawn_background_update_check",
     ),
     // Fire-and-forget OS `ps` probe for process tree cleanup (stdout piped), no Vault env.
@@ -184,12 +184,12 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // `swift package-registry login`, no project Vault env.
     (
-        "crates/lpm-cli/src/commands/swift_registry.rs",
+        "crates/lpm-cli-core/src/commands/swift_registry.rs",
         "run_swift_login",
     ),
     // `swift --version` probe (`stdout(null)`, `stderr(null)`), no project Vault env.
     (
-        "crates/lpm-cli/src/commands/swift_registry.rs",
+        "crates/lpm-cli-core/src/commands/swift_registry.rs",
         "configure_project_scope",
     ),
     // Background proxy daemon launcher (stdio redirected to log files), no Vault env.
@@ -221,7 +221,7 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // Swift manifest parser subprocess (`swift package dump-package`), no Vault env.
     (
-        "crates/lpm-cli/src/swift_manifest.rs",
+        "crates/lpm-cli-core/src/swift_manifest.rs",
         "spawn_cancelable_command",
     ),
     // User crontab writer (`crontab -`, piped stdio), no Vault env.
@@ -241,12 +241,12 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // Hardened `git cat-file --batch` blob streamer (piped stdio), no Vault env.
     (
-        "crates/lpm-cli/src/commands/workspace_check.rs",
+        "crates/lpm-cli-core/src/commands/workspace_check.rs",
         "stream_git_blobs_batch",
     ),
     // Hardened `git cat-file --batch-check` metadata query (piped stdio), no Vault env.
     (
-        "crates/lpm-cli/src/commands/workspace_check.rs",
+        "crates/lpm-cli-core/src/commands/workspace_check.rs",
         "run_git_cat_file_batch",
     ),
 ];

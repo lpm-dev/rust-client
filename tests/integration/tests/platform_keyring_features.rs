@@ -14,8 +14,9 @@ const CREDENTIAL_CRATES: [&str; 3] = [
     "crates/lpm-cli-approval/Cargo.toml",
 ];
 
-const NO_DIRECT_KEYRING_CRATES: [&str; 2] = [
+const NO_DIRECT_KEYRING_CRATES: [&str; 3] = [
     "crates/lpm-cli/Cargo.toml",
+    "crates/lpm-cli-core/Cargo.toml",
     "crates/lpm-cli-install/Cargo.toml",
 ];
 

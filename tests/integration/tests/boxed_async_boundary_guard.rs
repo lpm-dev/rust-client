@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use syn::visit::{self, Visit};
@@ -19,6 +19,10 @@ const ALWAYS_GUARDED_CRATES: &[&str] = &[
     "lpm-resolver",
     "lpm-sigstore",
 ];
+
+// `lpm-cli-core` keeps its internal `commands` tree behind private `mod`
+// declarations; only `lib.rs` and `pub mod` subtrees are externally reachable.
+const PUBLIC_SURFACE_GUARDED_CRATES: &[&str] = &["lpm-cli-core"];
 
 // Axum HTTP handlers must stay `async fn` to satisfy `axum::handler::Handler`;
 // the outer `lpm_inspect::start` / `server::start` entry points are boxed so
@@ -242,12 +246,75 @@ fn scan_source(relative: &str, source: &str) -> Vec<String> {
     visitor.violations
 }
 
+fn scan_public_module_tree(root: &Path, crate_name: &str, violations: &mut Vec<String>) {
+    let lib_rs = root
+        .join("crates")
+        .join(crate_name)
+        .join("src")
+        .join("lib.rs");
+    assert!(
+        lib_rs.is_file(),
+        "guarded crate lib.rs missing: {}",
+        lib_rs.display()
+    );
+
+    let mut queue = vec![lib_rs];
+    let mut visited = HashSet::new();
+    while let Some(file) = queue.pop() {
+        if !visited.insert(file.clone()) {
+            continue;
+        }
+        let relative = file
+            .strip_prefix(root)
+            .expect("file under repo root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = std::fs::read_to_string(&file)
+            .unwrap_or_else(|err| panic!("failed to read {relative}: {err}"));
+        let parsed = syn::parse_file(&source)
+            .unwrap_or_else(|err| panic!("failed to parse {relative}: {err}"));
+        let mut visitor = UnboxedPubAsyncVisitor {
+            file: relative,
+            violations: Vec::new(),
+        };
+        visitor.visit_file(&parsed);
+        violations.extend(visitor.violations);
+
+        let parent_dir = file.parent().expect("module file parent");
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let sub_base = if stem == "lib" || stem == "mod" {
+            parent_dir.to_path_buf()
+        } else {
+            parent_dir.join(stem)
+        };
+        for item in &parsed.items {
+            if let syn::Item::Mod(item_mod) = item
+                && matches!(item_mod.vis, Visibility::Public(_))
+                && item_mod.content.is_none()
+                && !has_cfg_test(&item_mod.attrs)
+            {
+                let name = item_mod.ident.to_string();
+                let file_cand = sub_base.join(format!("{name}.rs"));
+                let dir_cand = sub_base.join(&name).join("mod.rs");
+                if file_cand.is_file() {
+                    queue.push(file_cand);
+                } else if dir_cand.is_file() {
+                    queue.push(dir_cand);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn guarded_crates_box_concrete_public_async_entry_points() {
     let root = repo_root();
     let mut crates = opt_level_z_workspace_crates(&root);
     for name in ALWAYS_GUARDED_CRATES {
         crates.insert((*name).to_string());
+    }
+    for name in PUBLIC_SURFACE_GUARDED_CRATES {
+        crates.remove(*name);
     }
     let mut violations = Vec::new();
 
@@ -275,6 +342,10 @@ fn guarded_crates_box_concrete_public_async_entry_points() {
                 .unwrap_or_else(|err| panic!("failed to read {relative}: {err}"));
             violations.extend(scan_source(&relative, &source));
         }
+    }
+
+    for crate_name in PUBLIC_SURFACE_GUARDED_CRATES {
+        scan_public_module_tree(&root, crate_name, &mut violations);
     }
 
     assert!(

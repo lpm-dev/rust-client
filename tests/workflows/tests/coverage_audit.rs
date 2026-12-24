@@ -145,8 +145,8 @@ fn covered_surfaces_still_have_live_evidence_paths() {
 #[test]
 fn commands_enum_variants_match_audit_baseline() {
     let args_rs =
-        std::fs::read_to_string(workspace_root().join("crates/lpm-cli/src/cli/args/mod.rs"))
-            .expect("failed to read crates/lpm-cli/src/cli/args/mod.rs");
+        std::fs::read_to_string(workspace_root().join("crates/lpm-cli-core/src/cli/args/mod.rs"))
+            .expect("failed to read crates/lpm-cli-core/src/cli/args/mod.rs");
 
     let actual = extract_command_variants(&args_rs);
     let expected: BTreeSet<&str> = EXPECTED_COMMAND_VARIANTS.iter().copied().collect();
@@ -177,17 +177,17 @@ fn supplemental_references(surface_id: u16) -> &'static [&'static str] {
     // (formerly `lpm store gc` at id 52). Anything that was ≥ 50 in the
     // original command matrix has shifted down by one.
     match surface_id {
-        10 => &["crates/lpm-cli/src/commands/doctor/mod.rs"],
+        10 => &["crates/lpm-cli-core/src/commands/doctor/mod.rs"],
         17 => &["crates/lpm-cli-install/src/install/mod.rs"],
-        21 => &["crates/lpm-cli/src/commands/uninstall.rs"],
+        21 => &["crates/lpm-cli-core/src/commands/uninstall.rs"],
         48 => &["crates/lpm-cli-cache/src/cache.rs"],
-        50 | 52 => &["crates/lpm-cli/src/commands/store.rs"],
-        55 | 56 => &["crates/lpm-cli/src/commands/global.rs"],
-        60 => &["crates/lpm-cli/src/commands/trust.rs"],
-        64 => &["crates/lpm-cli/src/commands/audit/mod.rs"],
-        66 => &["crates/lpm-cli/src/commands/query.rs"],
-        84 => &["crates/lpm-cli/src/commands/run/mod.rs"],
-        89 | 90 => &["crates/lpm-cli/src/commands/tools.rs"],
+        50 | 52 => &["crates/lpm-cli-core/src/commands/store.rs"],
+        55 | 56 => &["crates/lpm-cli-core/src/commands/global.rs"],
+        60 => &["crates/lpm-cli-core/src/commands/trust.rs"],
+        64 => &["crates/lpm-cli-core/src/commands/audit/mod.rs"],
+        66 => &["crates/lpm-cli-core/src/commands/query.rs"],
+        84 => &["crates/lpm-cli-core/src/commands/run/mod.rs"],
+        89 | 90 => &["crates/lpm-cli-core/src/commands/tools.rs"],
         98 => &[
             "crates/lpm-cli-env/src/inventory.rs",
             "crates/lpm-cli-env/src/local.rs",
@@ -209,15 +209,15 @@ fn supplemental_references(surface_id: u16) -> &'static [&'static str] {
             "crates/lpm-cli-env/src/remote.rs",
             "crates/lpm-cli-env/src/rotation.rs",
         ],
-        111 => &["crates/lpm-cli/src/commands/dev.rs"],
+        111 => &["crates/lpm-cli-core/src/commands/dev.rs"],
         118 => &["tests/workflows/tests/ports.rs"],
         120 | 121 => &["crates/lpm-cli-infra/src/tunnel/mod.rs"],
         125 => &[
-            "crates/lpm-cli/src/commands/migrate_overrides.rs",
-            "crates/lpm-cli/src/commands/migrate_patches.rs",
+            "crates/lpm-cli-core/src/commands/migrate_overrides.rs",
+            "crates/lpm-cli-core/src/commands/migrate_patches.rs",
         ],
         128 => &["crates/lpm-cli-self-update/src/update_check.rs"],
-        132 => &["crates/lpm-cli/src/commands/use.rs"],
+        132 => &["crates/lpm-cli-core/src/commands/use.rs"],
         _ => &[],
     }
 }

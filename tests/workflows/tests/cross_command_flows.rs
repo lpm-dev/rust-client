@@ -1417,7 +1417,7 @@ async fn flow_workspace_install_filter_member_a_does_not_mutate_member_b() {
 
     // Step 3: filter-install chalk into @test/app ONLY. The
     // run_install_filtered_add path snapshots only the filtered
-    // member's manifest + lockfile (per [install.rs:11099](../../../crates/lpm-cli/src/commands/install.rs#L11099)).
+    // member's manifest + lockfile (per [install.rs:11099](../../../crates/lpm-cli-core/src/commands/install.rs#L11099)).
     let out_add = lpm_with_registry(&project, &mock.url())
         .args([
             "install",

@@ -1013,7 +1013,7 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         json_contract_depth: JsonContractDepth::InstaSnapshot,
         scenarios_by_file: &[
             ("crates/lpm-auth/src/session.rs", 1),
-            ("crates/lpm-cli/src/commands/registry_change.rs", 3),
+            ("crates/lpm-cli-core/src/commands/registry_change.rs", 3),
             ("crates/lpm-cli/tests/token_rotate_interactive_tty.rs", 1),
             ("tests/workflows/tests/token_rotate.rs", 11),
         ],
@@ -2637,7 +2637,7 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         ],
         json_contract_depth: JsonContractDepth::InstaSnapshot,
         scenarios_by_file: &[
-            ("crates/lpm-cli/src/commands/ports.rs", 6),
+            ("crates/lpm-cli-core/src/commands/ports.rs", 6),
             ("crates/lpm-runner/src/ports.rs", 26),
             ("tests/workflows/tests/ports.rs", 11),
         ],
@@ -3188,7 +3188,7 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         ],
         json_contract_depth: JsonContractDepth::SemanticAsserts,
         scenarios_by_file: &[
-            ("crates/lpm-cli/src/commands/patch.rs", 5),
+            ("crates/lpm-cli-core/src/commands/patch.rs", 5),
             ("tests/workflows/tests/patch.rs", 2),
         ],
         last_audited_at: "2026-05-29",
@@ -3214,7 +3214,7 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         ],
         json_contract_depth: JsonContractDepth::InstaSnapshot,
         scenarios_by_file: &[
-            ("crates/lpm-cli/src/commands/sbom.rs", 3),
+            ("crates/lpm-cli-core/src/commands/sbom.rs", 3),
             ("tests/workflows/tests/sbom.rs", 3),
         ],
         last_audited_at: "2026-05-29",
@@ -3825,7 +3825,7 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         failure_modes_known: &["the registry rate-limits the token"],
         json_contract_depth: JsonContractDepth::SemanticAsserts,
         scenarios_by_file: &[
-            ("crates/lpm-cli/src/commands/release_target.rs", 6),
+            ("crates/lpm-cli-core/src/commands/release_target.rs", 6),
             ("crates/lpm-cli/tests/unpublish_interactive_tty.rs", 3),
             ("tests/workflows/tests/package_changes.rs", 10),
         ],
@@ -3847,7 +3847,7 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         failure_modes_known: &["the browser approval is denied or expires"],
         json_contract_depth: JsonContractDepth::SemanticAsserts,
         scenarios_by_file: &[
-            ("crates/lpm-cli/src/commands/deprecate.rs", 3),
+            ("crates/lpm-cli-core/src/commands/deprecate.rs", 3),
             ("tests/workflows/tests/package_changes.rs", 6),
         ],
         last_audited_at: "2026-10-30",

@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "check:dist": "npm run build && git add --intent-to-add -- ../src/commands/skills/dashboard && git diff --exit-code -- ../src/commands/skills/dashboard",
+    "check:dist": "npm run build && git add --intent-to-add -- ../../lpm-cli-core/src/commands/skills/dashboard && git diff --exit-code -- ../../lpm-cli-core/src/commands/skills/dashboard",
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc -b --noEmit"

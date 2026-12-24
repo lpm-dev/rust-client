@@ -489,7 +489,7 @@ dependencies = ["@scope/leaf@1.0.0"]
 /// lists it. Catches regressions where the manual-fixture seed would
 /// hide (e.g., real installs use the isolated linker that places the
 /// package via a symlink rather than a directory — the cleanup branch
-/// at [uninstall.rs:56-69](crates/lpm-cli/src/commands/uninstall.rs#L56)
+/// at [uninstall.rs:56-69](crates/lpm-cli-core/src/commands/uninstall.rs#L56)
 /// has separate code paths for symlink vs directory removal).
 #[tokio::test]
 async fn uninstall_after_real_install_removes_isolated_symlink() {
