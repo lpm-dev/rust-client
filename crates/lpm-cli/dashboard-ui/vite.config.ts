@@ -12,7 +12,7 @@ export default defineConfig({
     target: 'es2020',
     modulePreload: { polyfill: false },
     cssCodeSplit: false,
-    outDir: '../src/commands/skills/dashboard',
+    outDir: '../../lpm-cli-core/src/commands/skills/dashboard',
     emptyOutDir: true,
     rolldownOptions: {
       output: {

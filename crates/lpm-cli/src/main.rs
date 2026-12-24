@@ -6,136 +6,8 @@
 
 use miette::Result;
 
-mod added_sources_state;
-mod auth;
-mod auth_storage_notice;
-mod cli;
-mod commands;
-mod dependency_skills;
-pub mod doctor_catalog;
-pub mod editor_skills;
-mod global_blocked_set;
-mod graph_render;
-mod import_rewriter;
-mod lpm_config;
-mod oidc;
-mod open_file_limit;
-mod outbound_http;
-mod package_manager_policy;
-mod package_manager_switch;
-pub mod path_onboarding;
-mod prefer_offline_config;
-mod privilege;
-mod project_fs;
-mod provenance_fetch;
-mod release_plan;
-mod sigstore_verify;
-mod swift_manifest;
-mod tool_pin_validation;
-mod tsc_status;
-pub mod upgrade_engine;
-mod verify_deps;
-mod xcode_project;
-
 #[cfg(all(target_os = "macos", not(feature = "dhat-heap")))]
 mod macos_allocator;
-
-pub use lpm_cli_approval::capability;
-pub(crate) use lpm_cli_approval::{
-    elevation, exotic_subdeps_config, firewall_bypass, npm_firewall_config, sandbox_config,
-    script_policy_config, security_approval, security_floor, trust_snapshot,
-};
-pub(crate) use lpm_cli_config::{
-    lpm_insights_config, lpm_skills_config, socket_config, verify_deps_config,
-    workspace_concurrency_config, workspace_filter_config,
-};
-pub use lpm_cli_config::{migration_warnings, precedence};
-pub(crate) use lpm_cli_infra::{relay_trust, tunnel_session_auth, vercel};
-pub(crate) use lpm_cli_install::{
-    before_config, install_recovery, linker_config, manifest_dependency, manifest_tx,
-    npm_public_source, patch_fs, registry_signatures, release_age_config, release_age_selection,
-    resolution_mode_config, resolver_error, save_config, save_spec, socket_dev,
-    source_analysis_config, trust_policy_config, typosquat_guard, workspace_discovery_cache,
-};
-pub use lpm_cli_install::{
-    build_state, engine_check, engine_strict_config, install_state, intelligence, overrides_state,
-    patch_engine, patch_state, security_check, triage_advisor_session, version_diff,
-    workspace_focus, workspace_select,
-};
-pub(crate) use lpm_cli_self_update::{
-    build_version, release_channel, release_lookup, update_check,
-};
-pub(crate) use lpm_common::directory_transaction;
-#[cfg(test)]
-pub(crate) mod test_env {
-    use std::ffi::OsString;
-
-    pub(crate) fn alone_in_a_process(path: &str) -> bool {
-        crate::commands::install_host::register();
-        lpm_cli_test_support::test_env::alone_in_a_process(path)
-    }
-
-    pub(crate) fn isolated_lpm_home() -> (tempfile::TempDir, ScopedEnv) {
-        crate::commands::install_host::register();
-        lpm_cli_approval::enable_test_overrides_for_cli_tests();
-        lpm_cli_install::enable_test_overrides_for_cli_tests();
-        lpm_cli_infra::vercel::disable_client_pooling_for_tests();
-        lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
-        let (dir, _inner) = lpm_cli_test_support::test_env::isolated_lpm_home();
-        (dir, ScopedEnv { _inner })
-    }
-
-    pub(crate) struct ScopedEnv {
-        _inner: lpm_cli_test_support::test_env::ScopedEnv,
-    }
-
-    impl ScopedEnv {
-        pub(crate) fn set<I>(vars: I) -> Self
-        where
-            I: IntoIterator<Item = (&'static str, OsString)>,
-        {
-            crate::commands::install_host::register();
-            lpm_cli_approval::enable_test_overrides_for_cli_tests();
-            lpm_cli_install::enable_test_overrides_for_cli_tests();
-            lpm_cli_infra::vercel::disable_client_pooling_for_tests();
-            lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
-            Self {
-                _inner: lpm_cli_test_support::test_env::ScopedEnv::set(vars),
-            }
-        }
-
-        pub(crate) fn update<I>(vars: I) -> Self
-        where
-            I: IntoIterator<Item = (&'static str, Option<OsString>)>,
-        {
-            crate::commands::install_host::register();
-            lpm_cli_approval::enable_test_overrides_for_cli_tests();
-            lpm_cli_install::enable_test_overrides_for_cli_tests();
-            lpm_cli_infra::vercel::disable_client_pooling_for_tests();
-            lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
-            Self {
-                _inner: lpm_cli_test_support::test_env::ScopedEnv::update(vars),
-            }
-        }
-    }
-}
-pub use lpm_cli_ui::install_ui;
-pub(crate) use lpm_cli_ui::{
-    color_policy, json_contract, json_stream, live_region, output, prompt, terminal_output,
-};
-pub(crate) use lpm_sigstore::{provenance, provenance_bundle, sigstore};
-#[cfg(test)]
-pub(crate) mod test_tracing {
-    pub(crate) use lpm_cli_test_support::test_tracing::with_default;
-
-    pub(crate) fn captured_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
-        lpm_cli_test_support::test_tracing::captured_logs_for_target(env!("CARGO_CRATE_NAME"), f)
-    }
-}
-
-#[cfg(test)]
-pub(crate) use cli::Commands;
-pub(crate) use cli::{BundleFormat, BundlePlatform, CheckEngine, Cli};
 
 // dhat heap profiling replaces the global allocator so allocation counts
 // reflect the raw Rust alloc surface (not an allocator's internal pools). Build:
@@ -204,7 +76,7 @@ fn configure_process_allocator() {
 /// Hint the system allocator to return freed arena pages after a large phase
 /// boundary (such as dropping workspace resolution metadata caches).
 #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")))]
-pub(crate) fn trim_allocator_after_phase() {
+fn trim_allocator_after_phase() {
     fn trim() {
         // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free
         // top chunks back to the OS without invalidating any live allocations.
@@ -222,7 +94,7 @@ pub(crate) fn trim_allocator_after_phase() {
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap"))))]
-pub(crate) fn trim_allocator_after_phase() {}
+fn trim_allocator_after_phase() {}
 
 /// Immediately return freed mimalloc pages on musl/other Unix targets unless
 /// the caller explicitly overrides `MIMALLOC_PURGE_DELAY`.
@@ -456,11 +328,48 @@ fn enforce_macos_minimum_version() {
 #[cfg(not(all(target_os = "macos", lpm_macos_min_15)))]
 fn enforce_macos_minimum_version() {}
 
+#[cfg(feature = "internal-test-sigstore-mock")]
+fn register_release_fault_injection_hooks() {
+    static HOOKS: lpm_cli_core::ReleaseFaultInjectionHooks =
+        lpm_cli_core::ReleaseFaultInjectionHooks {
+            abort_after_manifest_write: |write_count| {
+                if std::env::var("LPM_INTERNAL_TEST_RELEASE_ABORT_AFTER_MANIFEST_WRITES")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    == Some(write_count)
+                {
+                    std::process::abort();
+                }
+            },
+            abort_after_change_files: || {
+                if std::env::var_os("LPM_INTERNAL_TEST_RELEASE_ABORT_AFTER_CHANGE_FILES").is_some()
+                {
+                    std::process::abort();
+                }
+            },
+            abort_after_release_commit: || {
+                if std::env::var_os("LPM_INTERNAL_TEST_RELEASE_ABORT_AFTER_COMMIT").is_some() {
+                    std::process::abort();
+                }
+            },
+            abort_after_git_stage: |stage| {
+                if std::env::var_os("LPM_INTERNAL_TEST_VERSION_ABORT_AFTER_GIT_STAGE")
+                    .is_some_and(|value| value == stage)
+                {
+                    std::process::abort();
+                }
+            },
+        };
+    lpm_cli_core::register_release_fault_injection_hooks(&HOOKS);
+}
+
+#[cfg(not(feature = "internal-test-sigstore-mock"))]
+fn register_release_fault_injection_hooks() {}
+
 fn main() -> Result<()> {
     enforce_macos_minimum_version();
     configure_process_allocator();
-    commands::install::register_allocator_trimmer(trim_allocator_after_phase);
-    commands::install_host::register();
+    register_release_fault_injection_hooks();
     install_masking_panic_hook();
     lpm_runner::shell::set_script_shell_lookup(|directory, expansion| {
         let read = match expansion {
@@ -483,7 +392,7 @@ fn main() -> Result<()> {
 
     let _mask_session = lpm_common::secret_mask::ActiveMaskSession::enter();
 
-    cli::run()
+    lpm_cli_core::run_cli(trim_allocator_after_phase)
 }
 
 #[cfg(test)]
@@ -512,6 +421,29 @@ mod panic_hook_tests {
             rendered.contains("[hidden:PANIC_SECRET]"),
             "panic formatter must replace secret with hidden marker: {rendered}"
         );
+    }
+
+    #[test]
+    fn fault_injection_variables_honor_internal_test_sigstore_mock_feature() {
+        register_release_fault_injection_hooks();
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
+            "LPM_INTERNAL_TEST_RELEASE_ABORT_AFTER_COMMIT",
+            "1".into(),
+        )]);
+        let result = lpm_cli_core::ensure_fault_injection_supported();
+        if cfg!(feature = "internal-test-sigstore-mock") {
+            result.expect("feature builds honour fault injection");
+        } else {
+            let message = result.expect_err("plain builds must refuse").to_string();
+            assert!(
+                message.contains("LPM_INTERNAL_TEST_RELEASE_ABORT_AFTER_COMMIT"),
+                "{message}"
+            );
+            assert!(
+                message.contains("with-hermetic-workflow-cli.sh"),
+                "{message}"
+            );
+        }
     }
 }
 

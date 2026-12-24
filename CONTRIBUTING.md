@@ -26,7 +26,7 @@ Run targeted tests while iterating:
 
 ```bash
 cargo test -p lpm-common --locked
-cargo test -p lpm-cli -- self_update
+cargo test --locked -p lpm-cli-core --lib self_update
 cargo nextest run --locked -p lpm-workflows --test workflows_install_core -E 'test(/^install::/) & test(install_single_package_via_mock_registry)'
 ```
 

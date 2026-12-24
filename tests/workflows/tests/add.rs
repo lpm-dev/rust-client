@@ -1,6 +1,6 @@
 //! Composed workflow tests for `lpm add`.
 //!
-//! The unit tests in `crates/lpm-cli/src/commands/add/` cover the
+//! The unit tests in `crates/lpm-cli-core/src/commands/add/` cover the
 //! helper-level contracts (collector dedup, save-spec decision logic,
 //! preflight gate, canonical-pinning). These workflow tests exercise the
 //! real `lpm-rs` binary end-to-end against a mock registry.

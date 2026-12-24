@@ -544,7 +544,7 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> std::process::Exit
 /// **A.1 — two concurrent installs on the same project.**
 ///
 /// `lpm install` holds shared `store_lock` only (see
-/// [install.rs:3272](../../../crates/lpm-cli/src/commands/install.rs)). No project-level lock exists, so two
+/// [install.rs:3272](../../../crates/lpm-cli-core/src/commands/install.rs)). No project-level lock exists, so two
 /// installs on the same project DO race on `package.json` + `lpm.lock`
 /// writes through their own `ManifestTransaction` snapshots.
 ///
@@ -1158,7 +1158,7 @@ async fn install_after_killed_install_converges_on_retry() {
 /// **B.3 — SIGKILL never leaves a torn `lpm.lock` on disk.**
 ///
 /// The install pipeline removes the pre-existing `lpm.lock` at
-/// [install.rs:10871-10873](../../../crates/lpm-cli/src/commands/install.rs) before re-resolving, so SIGKILL during
+/// [install.rs:10871-10873](../../../crates/lpm-cli-core/src/commands/install.rs) before re-resolving, so SIGKILL during
 /// the fetch+link phase trivially leaves `lpm.lock` absent. The
 /// interesting case is the post-resolve / pre-commit window where
 /// the pipeline has written a freshly-resolved `lpm.lock` but the
@@ -1892,8 +1892,8 @@ async fn tarball_503_exhausts_retries_fails_with_http_status() {
 /// across runs (3-of-3 reproducer); the registry client's retry
 /// budget is `MAX_RETRIES=3` (4 total attempts per logical call),
 /// so 8 = two distinct `download_tarball_*` call sites in the
-/// install pipeline ([install.rs:9732 streaming](../../../crates/lpm-cli/src/commands/install.rs#L9732)
-/// + [install.rs:9951 routed](../../../crates/lpm-cli/src/commands/install.rs#L9951))
+/// install pipeline ([install.rs:9732 streaming](../../../crates/lpm-cli-core/src/commands/install.rs#L9732)
+/// + [install.rs:9951 routed](../../../crates/lpm-cli-core/src/commands/install.rs#L9951))
 /// each running the full retry schedule. Likely intentional
 /// (probe + download), but worth noting for budget reasoning if a
 /// future test asserts on attempt counts.
@@ -3229,7 +3229,7 @@ async fn malformed_registry_json_fails_without_manifest_or_lockfile_mutation() {
 /// **G.5 — panic after install-hash write → rollback restores pre-stage state.**
 ///
 /// Counterpart to B.4 (which exercises `after-stage`). The
-/// `after-install` stage of [`maybe_test_panic`](../../../crates/lpm-cli/src/commands/install.rs)
+/// `after-install` stage of [`maybe_test_panic`](../../../crates/lpm-cli-core/src/commands/install.rs)
 /// fires AFTER `run_with_options` returns, which means the install
 /// pipeline has already invoked `write_post_install_v6_hash` —
 /// `.lpm/install-hash` is on disk at panic time. The contract being

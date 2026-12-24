@@ -159,7 +159,7 @@ fn reviewed_raw_atomic_writer(key: &str) -> bool {
 
 const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
     (
-        "crates/lpm-cli/src/commands/swift_registry/signing.rs::write_root",
+        "crates/lpm-cli-core/src/commands/swift_registry/signing.rs::write_root",
         "writes a pinned Swift signing root to an exclusively created NamedTempFile in the roots directory's parent and persists it into the roots directory under the roots lock; SwiftPM reads every file in that directory as a trusted root, so a temporary file there, partial or left by a crash, would fail its signature checks",
     ),
     (
@@ -175,7 +175,7 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "renames SQLite's finished backup, written into an exclusively created owner-only file beside the capture database, over a database others could open, under the capture files' lock",
     ),
     (
-        "crates/lpm-cli/src/cli/install_timeline.rs::export_with",
+        "crates/lpm-cli-core/src/cli/install_timeline.rs::export_with",
         "serializes and flushes an exclusively created same-directory NamedTempFile, then publishes with persist_noclobber without replacing an existing destination",
     ),
     (
@@ -187,19 +187,19 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "the persist method belongs to L4Cache and delegates to the shared secure writer",
     ),
     (
-        "crates/lpm-cli/src/added_sources_state.rs::settle_existing_copy",
+        "crates/lpm-cli-core/src/added_sources_state.rs::settle_existing_copy",
         "renames a source backup whose digest matches the record over the partial copy an interrupted move left at the record's new name, in the source-backup directory, and syncs the directory before the record names it",
     ),
     (
-        "crates/lpm-cli/src/commands/remove.rs::move_path",
+        "crates/lpm-cli-core/src/commands/remove.rs::move_path",
         "moves preflight-validated project-owned entries into an exclusively created quarantine and records each move for rollback",
     ),
     (
-        "crates/lpm-cli/src/commands/remove.rs::restore_file",
+        "crates/lpm-cli-core/src/commands/remove.rs::restore_file",
         "moves an integrity-verified managed backup into its validated destination while retaining the open file and rollback entry",
     ),
     (
-        "crates/lpm-cli/src/commands/remove.rs::drop",
+        "crates/lpm-cli-core/src/commands/remove.rs::drop",
         "restores paths recorded by the source-removal transaction after an incomplete mutation",
     ),
     (
@@ -211,11 +211,11 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "restores complete project-owned paths from the transaction's exclusively created rollback directory",
     ),
     (
-        "crates/lpm-cli/src/commands/npm_stage.rs::download_staged_package",
+        "crates/lpm-cli-core/src/commands/npm_stage.rs::download_staged_package",
         "streams into an exclusively created same-directory NamedTempFile, syncs and validates it, then publishes with persist_noclobber",
     ),
     (
-        "crates/lpm-cli/src/commands/init.rs::create_manifest",
+        "crates/lpm-cli-core/src/commands/init.rs::create_manifest",
         "syncs an exclusively created sibling NamedTempFile, publishes with persist_noclobber, and guards rollback so existing or concurrent manifests are preserved",
     ),
     (
@@ -239,7 +239,7 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "publishes a randomized same-directory staging file installed by the shared secure writer and retains the prior record for rollback",
     ),
     (
-        "crates/lpm-cli/src/commands/run/dlx.rs::replace_runtime_entry",
+        "crates/lpm-cli-core/src/commands/run/dlx.rs::replace_runtime_entry",
         "swaps complete staged dlx entry directories with rollback while holding the dlx entry lock",
     ),
     (
@@ -267,35 +267,35 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "persists a verified sandbox helper NamedTempFile into an exclusively created private version staging directory",
     ),
     (
-        "crates/lpm-cli/src/package_manager_switch.rs::publish_staged_version_dir",
+        "crates/lpm-cli-core/src/package_manager_switch.rs::publish_staged_version_dir",
         "publishes a verified version directory from an exclusively created same-parent TempDir with rollback",
     ),
     (
-        "crates/lpm-cli/src/commands/skills/managed.rs::commit_staged_install",
+        "crates/lpm-cli-core/src/commands/skills/managed.rs::commit_staged_install",
         "publishes an exclusively created skill directory transaction",
     ),
     (
-        "crates/lpm-cli/src/commands/skills/managed.rs::rollback_staged_install",
+        "crates/lpm-cli-core/src/commands/skills/managed.rs::rollback_staged_install",
         "restores directories owned by the skill transaction",
     ),
     (
-        "crates/lpm-cli/src/commands/skills/managed.rs::stage_owned_removal",
+        "crates/lpm-cli-core/src/commands/skills/managed.rs::stage_owned_removal",
         "moves an owned skill directory into the transaction for rollback",
     ),
     (
-        "crates/lpm-cli/src/commands/skills/managed.rs::commit_target_stages",
+        "crates/lpm-cli-core/src/commands/skills/managed.rs::commit_target_stages",
         "publishes exclusively created skill target directories",
     ),
     (
-        "crates/lpm-cli/src/commands/skills/managed.rs::restore_previous",
+        "crates/lpm-cli-core/src/commands/skills/managed.rs::restore_previous",
         "keeps an entry the skill target transaction moved aside beside its target when its name was taken",
     ),
     (
-        "crates/lpm-cli/src/commands/skills/managed.rs::rollback_removed_targets",
+        "crates/lpm-cli-core/src/commands/skills/managed.rs::rollback_removed_targets",
         "restores directories owned by the skill removal transaction",
     ),
     (
-        "crates/lpm-cli/src/commands/skills/package.rs::materialize",
+        "crates/lpm-cli-core/src/commands/skills/package.rs::materialize",
         "writes are inside an exclusively created temporary directory that is published as a directory transaction",
     ),
     (

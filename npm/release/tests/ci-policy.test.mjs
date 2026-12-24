@@ -214,7 +214,7 @@ test("Lint builds, tests and type-checks the skills dashboard and compares its c
   assert.match(scripts["check:dist"], /^npm run build && /);
   assert.match(
     scripts["check:dist"],
-    / && git add --intent-to-add -- \.\.\/src\/commands\/skills\/dashboard && git diff --exit-code -- \.\.\/src\/commands\/skills\/dashboard$/,
+    / && git add --intent-to-add -- \.\.\/\.\.\/lpm-cli-core\/src\/commands\/skills\/dashboard && git diff --exit-code -- \.\.\/\.\.\/lpm-cli-core\/src\/commands\/skills\/dashboard$/,
     "check:dist must also catch new, untracked build output",
   );
 });
@@ -737,6 +737,9 @@ test("Linux runs the lpm-rs and lpm-sigstore unit tests built as they ship, with
   const cliStep = ciStep(job, "CLI unit tests without the Sigstore mock") ?? "";
   assert.match(cliStep, /^        run: python3 scripts\/ci\/nextest-run\.py --locked -p lpm-cli --bin lpm-rs --no-fail-fast /m);
   assert.doesNotMatch(cliStep, /--features|with-hermetic-workflow-cli/, "the shipped build's own rejection paths only compile without the mock");
+  const cliCoreStep = ciStep(job, "CLI core unit tests without the Sigstore mock") ?? "";
+  assert.match(cliCoreStep, /^        run: python3 scripts\/ci\/nextest-run\.py --locked -p lpm-cli-core --lib --no-fail-fast /m);
+  assert.doesNotMatch(cliCoreStep, /--features|with-hermetic-workflow-cli/, "the shipped core rejection paths only compile without the mock");
   const sigstoreStep = ciStep(job, "Sigstore unit tests without the Sigstore mock") ?? "";
   assert.match(sigstoreStep, /^        run: python3 scripts\/ci\/nextest-run\.py --locked -p lpm-sigstore --lib --no-fail-fast /m);
   assert.doesNotMatch(sigstoreStep, /--features|with-hermetic-workflow-cli/, "the shipped sigstore rejection paths only compile without the mock");

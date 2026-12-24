@@ -12,137 +12,20 @@ name = "lpm-rs"
 path = "src/main.rs"
 
 [dependencies]
-lpm-cli-approval = { workspace = true }
-lpm-cli-cache = { workspace = true }
-lpm-cli-config = { workspace = true }
-lpm-cli-env = { workspace = true }
-lpm-cli-infra = { workspace = true }
-lpm-cli-install = { workspace = true }
-lpm-cli-mcp = { workspace = true }
-lpm-cli-self-update = { workspace = true }
-lpm-cli-sessions = { workspace = true }
-lpm-cli-ui = { workspace = true }
-lpm-common = { workspace = true }
-lpm-ast = { workspace = true }
 lpm-auth = { workspace = true }
-lpm-http = { workspace = true }
-lpm-env = { workspace = true }
-lpm-env-source.workspace = true
-lpm-global = { workspace = true }
-lpm-semver = { workspace = true }
+lpm-cli-approval = { workspace = true }
+lpm-cli-core = { workspace = true }
+lpm-cli-env = { workspace = true }
+lpm-common = { workspace = true }
 lpm-registry = { workspace = true }
-lpm-extractor = { workspace = true }
-lpm-resolver = { workspace = true }
-dashmap = { workspace = true }
-lpm-store = { workspace = true }
-lpm-linker = { workspace = true }
-lpm-lockfile = { workspace = true }
-lpm-workspace = { workspace = true }
-lpm-security = { workspace = true }
-lpm-sigstore = { workspace = true }
-lpm-skill = { workspace = true }
-lpm-source-config = { workspace = true }
-lpm-triage-advisor = { path = "../lpm-triage-advisor" }
-aho-corasick = "1"
-memchr = "2"
-lpm-sandbox = { workspace = true }
 lpm-runner = { workspace = true }
-lpm-sessions = { workspace = true }
-lpm-cron = { workspace = true }
-lpm-runtime = { workspace = true }
-lpm-task = { workspace = true }
-lpm-plugin = { workspace = true }
+lpm-sigstore = { workspace = true }
 lpm-vault = { workspace = true }
-lpm-cert = { workspace = true }
-lpm-network = { workspace = true }
-lpm-proxy = { workspace = true }
-lpm-tunnel = { workspace = true }
-lpm-inspect = { workspace = true }
-lpm-dashboard = { workspace = true }
-lpm-migrate = { workspace = true }
-cap-fs-ext = { workspace = true }
-cap-std = "4.0.2"
-clap = { workspace = true, features = ["string"] }
-time = { workspace = true, features = ["local-offset"] }
-jiff = { workspace = true }
-clap_complete = { workspace = true }
-cvss = { workspace = true }
-tokio = { workspace = true }
-tokio-util = { workspace = true, features = ["rt"] }
-reqwest = { workspace = true }
-httpdate = { workspace = true }
-axum = { workspace = true }
-serde = { workspace = true, features = ["rc"] }
-serde_json = { workspace = true }
-serde_path_to_error = "0.1"
-serde_yaml = { workspace = true }
-shlex = { workspace = true }
 miette = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-
-# Auth / secure storage
-rand = { workspace = true }
-dirs = { workspace = true }
-
-# Interactive prompts & terminal UI
-cliclack = { workspace = true }
-console = "0.16"
-
-# Browser open
-open = { workspace = true }
-
-# Hashing
-sha1 = { workspace = true }
-sha2 = { workspace = true }
-hmac = { workspace = true }
-base64 = { workspace = true }
-hex = { workspace = true }
-subtle = { workspace = true }
-secrecy = { workspace = true }
-zeroize = "1"
-
-# Config
-toml = { workspace = true }
-
-# Tarball creation
-tar = { workspace = true }
-flate2 = { workspace = true }
-
-# File collection
-glob = { workspace = true }
-globset = { workspace = true }
-ferralk-glob = { workspace = true }
-ignore = { workspace = true }
-pathdiff = { workspace = true }
-
-# URL encoding
-urlencoding = "2"
-url = "2"
-
-# Temp directories
-tempfile = "3"
-same-file = "1"
-
-# Phase 32 Phase 6: `lpm patch` — unified diff generation + strict apply.
-diffy = { workspace = true }
-
-# Async utilities
-futures = { workspace = true }
-
-# Parallelism — W1: parallelize per-package post-install walk in
-# `build_state::compute_blocked_packages_with_metadata`.
-rayon = { workspace = true }
-
-# X.509 cert parsing for Swift registry package signing.
-x509-parser = "0.18"
-
-roxmltree = "=0.21.2"
-spdx = { version = "0.13.5", default-features = false }
+tokio = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1.1", features = ["fs"] }
 
 # macOS and Linux GNU keep their system allocators; see `global_allocator` in main.rs.
 [target.'cfg(all(unix, not(target_os = "macos"), not(all(target_os = "linux", target_env = "gnu"))))'.dependencies]
@@ -154,15 +37,10 @@ mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
-    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_IO",
-    "Win32_System_Pipes",
-    "Win32_System_Threading",
 ] }
 
 [features]
@@ -185,7 +63,7 @@ no-mimalloc = []
 #   cargo build --release -p lpm-cli --features tracy
 #   tracy-capture -o profile.tracy &
 #   ./target/release/lpm-rs install
-tracy = ["dep:tracing-tracy"]
+tracy = ["lpm-cli-core/tracy"]
 # Experimental metadata transport benchmark. Requires:
 # RUSTFLAGS='--cfg reqwest_unstable' cargo build --release -p lpm-cli --features experimental-http3
 experimental-http3 = ["lpm-registry/experimental-http3"]
@@ -194,51 +72,45 @@ internal-test-sigstore-mock = ["lpm-sigstore/internal-test-sigstore-mock"]
 # Compile release-only storage isolation hooks for the acceptance harness.
 acceptance-test-hooks = [
 	"lpm-auth/acceptance-test-hooks",
+	"lpm-cli-core/acceptance-test-hooks",
 	"lpm-cli-env/acceptance-test-hooks",
 	"lpm-vault/acceptance-test-hooks",
 ]
+
 [dependencies.dhat]
 version = "0.3"
 optional = true
 
-[dependencies.tracing-tracy]
-version = "0.12"
-optional = true
-
-[build-dependencies]
-flate2 = { workspace = true }
-
 [dev-dependencies]
-lpm-cli-test-support = { workspace = true }
-lpm-cli-approval = { workspace = true, features = ["test-support"] }
-lpm-cli-config = { workspace = true, features = ["test-support"] }
-lpm-cli-infra = { workspace = true, features = ["test-support"] }
-lpm-cli-install = { workspace = true, features = ["test-support"] }
-lpm-cli-self-update = { workspace = true, features = ["test-support"] }
-lpm-cli-ui = { workspace = true, features = ["test-support"] }
-lpm-sigstore = { workspace = true, features = ["test-support"] }
-p256 = { workspace = true }
-jsonschema = { version = "0.64", default-features = false }
-# Disk images the macOS deploy tests attach.
-lpm-common = { workspace = true, features = ["test-support"] }
-reqwest = { workspace = true, features = ["blocking"] }
-# Paused clocks for the publication wait's deadline tests.
-tokio = { workspace = true, features = ["test-util"] }
-wiremock = "0.6"
-# A relay for the live tunnel panel's terminal test.
-tokio-tungstenite = "0.30"
-futures-util = "0.3"
-assert_cmd = "2"
-insta = { version = "1", features = ["json"] }
-lpm-vault = { workspace = true, features = ["acceptance-test-hooks"] }
-# Damages a test project's capture database to exercise disk failures.
-rusqlite = { version = "0.43", features = ["bundled"] }
 aes-gcm = { workspace = true }
-
-# Synthetic X.509 certificates with URI SANs, so unit tests exercise the SAN
-# extractor against deterministic inputs, and issuers built from those
-# certificates. Same version as lpm-cert uses.
-rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
+assert_cmd = "2"
+base64 = { workspace = true }
+flate2 = { workspace = true }
+futures-util = "0.3"
+hex = { workspace = true }
+hmac = { workspace = true }
+insta = { version = "1", features = ["json"] }
+jsonschema = { version = "0.64", default-features = false }
+lpm-cert = { workspace = true }
+lpm-cli-config = { workspace = true }
+lpm-cli-test-support = { workspace = true }
+lpm-global = { workspace = true }
+lpm-lockfile = { workspace = true }
+lpm-proxy = { workspace = true }
+lpm-vault = { workspace = true, features = ["acceptance-test-hooks"] }
+p256 = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = "0.30"
+toml = { workspace = true }
+wiremock = "0.6"
 
 [lints]
 workspace = true
