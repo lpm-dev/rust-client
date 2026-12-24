@@ -315,6 +315,7 @@ pub(super) struct OnlineLifecyclePrepareInput<'a> {
     pub(super) json_output: bool,
     pub(super) lpm_root: &'a lpm_common::LpmRoot,
     pub(super) scriptless_pkg_dirs: Option<&'a HashSet<PathBuf>>,
+    pub(super) blocked_set_prefetch: Option<&'a BlockedSetMetadataPrefetch>,
 }
 
 pub(super) struct OnlineLifecyclePrepareResult {
@@ -352,6 +353,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
         json_output,
         lpm_root,
         scriptless_pkg_dirs,
+        blocked_set_prefetch,
     } = input;
 
     let policy = super::linking::security_policy_with_workspace_denials(policy_project_dir);
@@ -379,7 +381,13 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
     } else {
         let metadata = lpm_registry::timing::with_metadata_purpose(
             lpm_registry::timing::MetadataPurpose::BlockedSet,
-            build_blocked_set_metadata(client, route_table, packages, &capture_packages),
+            build_blocked_set_metadata(
+                client,
+                route_table,
+                packages,
+                &capture_packages,
+                blocked_set_prefetch,
+            ),
         )
         .await;
         blocked_metadata_ms = blocked_metadata_start.elapsed().as_millis();
@@ -1145,6 +1153,289 @@ fn blocked_metadata_for_versions(
     selected
 }
 
+type PrefetchedBlockedMeta = Option<Arc<lpm_registry::types::BlockedSetPackageMeta>>;
+type PrefetchedBlockedMetaRx = tokio::sync::watch::Receiver<Option<PrefetchedBlockedMeta>>;
+
+struct PrefetchedPackageTask {
+    covered_versions: Vec<String>,
+    rx: PrefetchedBlockedMetaRx,
+}
+
+/// Background prefetcher that overlaps blocked-set metadata HTTP lookups for
+/// scripted registry packages with remaining downloads, extraction, and linking
+/// on fresh installs (`!used_lockfile`).
+///
+/// Tasks are coalesced by `(name, is_lpm)` and request all installed versions of
+/// that package in a single cached history lookup, avoiding duplicate metadata
+/// reads when multiple versions of the same scripted package are installed.
+pub(super) struct BlockedSetMetadataPrefetch {
+    client: Arc<lpm_registry::RegistryClient>,
+    route_table: Arc<RouteTable>,
+    coordinator: Option<Arc<workspace_materialization::WorkspaceMaterializationCoordinator>>,
+    versions_by_pkg: HashMap<(String, bool), Vec<String>>,
+    tasks: std::sync::Mutex<HashMap<(String, bool), PrefetchedPackageTask>>,
+    handles: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for BlockedSetMetadataPrefetch {
+    fn drop(&mut self) {
+        for handle in self
+            .handles
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+        {
+            handle.abort();
+        }
+    }
+}
+
+async fn load_blocked_set_meta_for_versions(
+    client: &lpm_registry::RegistryClient,
+    route_table: &RouteTable,
+    name: &str,
+    is_lpm: bool,
+    requested_versions: &[String],
+) -> Option<lpm_registry::types::BlockedSetPackageMeta> {
+    let version_refs: Vec<&str> = requested_versions.iter().map(String::as_str).collect();
+    if is_lpm {
+        match lpm_common::PackageName::parse(name) {
+            Ok(pkg_name) => {
+                let fresh_client = client
+                    .prefer_offline()
+                    .then(|| client.clone_with_config().with_prefer_offline(false));
+                let meta_client = fresh_client.as_ref().unwrap_or(client);
+                meta_client
+                    .get_package_metadata(&pkg_name)
+                    .await
+                    .ok()
+                    .map(|full| blocked_metadata_for_versions(full, &version_refs))
+            }
+            Err(_) => None,
+        }
+    } else {
+        let route = route_table.route_for_package(name);
+        client
+            .get_npm_blocked_set_meta_for_versions(name, &version_refs, route)
+            .await
+    }
+}
+
+impl BlockedSetMetadataPrefetch {
+    pub(super) fn new(
+        client: Arc<lpm_registry::RegistryClient>,
+        route_table: Arc<RouteTable>,
+        coordinator: Option<Arc<workspace_materialization::WorkspaceMaterializationCoordinator>>,
+        packages: &[InstallPackage],
+    ) -> Self {
+        let mut versions_by_pkg: HashMap<(String, bool), Vec<String>> = HashMap::new();
+        for package in packages {
+            let entry = versions_by_pkg
+                .entry((package.name.clone(), package.is_lpm))
+                .or_default();
+            if !entry.iter().any(|v| v == &package.version) {
+                entry.push(package.version.clone());
+            }
+        }
+        Self {
+            client,
+            route_table,
+            coordinator,
+            versions_by_pkg,
+            tasks: std::sync::Mutex::new(HashMap::new()),
+            handles: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn trigger(self: &Arc<Self>, name: String, is_lpm: bool, version: String) {
+        let key = (name.clone(), is_lpm);
+        let mut requested_versions = self
+            .versions_by_pkg
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| vec![version.clone()]);
+        if !requested_versions.iter().any(|v| v == &version) {
+            requested_versions.push(version);
+        }
+        let tx = {
+            let mut tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tasks.contains_key(&key) {
+                return;
+            }
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            tasks.insert(
+                key,
+                PrefetchedPackageTask {
+                    covered_versions: requested_versions.clone(),
+                    rx,
+                },
+            );
+            tx
+        };
+        let client = Arc::clone(&self.client);
+        let route_table = Arc::clone(&self.route_table);
+        let coordinator = self.coordinator.clone();
+        let handle = tokio::spawn(async move {
+            let meta = lpm_registry::timing::with_metadata_purpose(
+                lpm_registry::timing::MetadataPurpose::BlockedSet,
+                async move {
+                    if let Some(coordinator) = coordinator {
+                        let version_refs: Vec<&str> =
+                            requested_versions.iter().map(String::as_str).collect();
+                        coordinator
+                            .cached_blocked_set_meta(&name, is_lpm, &version_refs, |requested| {
+                                let client = Arc::clone(&client);
+                                let route_table = Arc::clone(&route_table);
+                                let name = name.clone();
+                                async move {
+                                    load_blocked_set_meta_for_versions(
+                                        &client,
+                                        &route_table,
+                                        &name,
+                                        is_lpm,
+                                        &requested,
+                                    )
+                                    .await
+                                }
+                            })
+                            .await
+                    } else {
+                        load_blocked_set_meta_for_versions(
+                            &client,
+                            &route_table,
+                            &name,
+                            is_lpm,
+                            &requested_versions,
+                        )
+                        .await
+                        .map(Arc::new)
+                    }
+                },
+            )
+            .await;
+            let _ = tx.send(Some(meta));
+        });
+        self.handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle);
+    }
+
+    pub(super) fn check_dir_and_trigger(
+        self: &Arc<Self>,
+        name: String,
+        is_lpm: bool,
+        version: String,
+        package_dir: PathBuf,
+    ) {
+        let prefetch = Arc::downgrade(self);
+        let coordinator = self.coordinator.clone();
+        let handle = tokio::spawn(async move {
+            let has_scripts = tokio::task::spawn_blocking(move || {
+                if let Some(coordinator) = coordinator.as_deref() {
+                    match coordinator.cached_script_hash_with_phase_bodies(&package_dir) {
+                        Ok(Some(_)) => return true,
+                        Ok(None) => return false,
+                        Err(_) => {}
+                    }
+                }
+                !crate::build_state::read_install_phase_bodies(&package_dir).is_empty()
+            })
+            .await
+            .unwrap_or(false);
+            if has_scripts && let Some(prefetch) = prefetch.upgrade() {
+                prefetch.trigger(name, is_lpm, version);
+            }
+        });
+        self.handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle);
+    }
+
+    pub(super) fn check_cached_dirs_and_trigger(
+        self: &Arc<Self>,
+        entries: Vec<(String, bool, String, PathBuf)>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let prefetch = Arc::downgrade(self);
+        let coordinator = self.coordinator.clone();
+        let handle = tokio::spawn(async move {
+            let scripted = tokio::task::spawn_blocking(move || {
+                let coordinator_ref = coordinator.as_deref();
+                let check_one = |entry: (String, bool, String, PathBuf)| {
+                    let (name, is_lpm, version, dir) = entry;
+                    let has_scripts = if let Some(coordinator) = coordinator_ref {
+                        match coordinator.cached_script_hash_with_phase_bodies(&dir) {
+                            Ok(Some(_)) => true,
+                            Ok(None) => false,
+                            Err(_) => {
+                                !crate::build_state::read_install_phase_bodies(&dir).is_empty()
+                            }
+                        }
+                    } else {
+                        !crate::build_state::read_install_phase_bodies(&dir).is_empty()
+                    };
+                    has_scripts.then_some((name, is_lpm, version))
+                };
+                if entries.len() >= 32 {
+                    entries
+                        .into_par_iter()
+                        .filter_map(check_one)
+                        .collect::<Vec<_>>()
+                } else {
+                    entries
+                        .into_iter()
+                        .filter_map(check_one)
+                        .collect::<Vec<_>>()
+                }
+            })
+            .await
+            .unwrap_or_default();
+            if let Some(prefetch) = prefetch.upgrade() {
+                for (name, is_lpm, version) in scripted {
+                    prefetch.trigger(name, is_lpm, version);
+                }
+            }
+        });
+        self.handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle);
+    }
+
+    async fn await_versions(
+        &self,
+        name: &str,
+        is_lpm: bool,
+        versions: &[&str],
+    ) -> Option<PrefetchedBlockedMeta> {
+        let mut rx = {
+            let tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let task = tasks.get(&(name.to_owned(), is_lpm))?;
+            if !versions
+                .iter()
+                .all(|version| task.covered_versions.iter().any(|v| v == version))
+            {
+                return None;
+            }
+            task.rx.clone()
+        };
+        if rx.wait_for(|v| v.is_some()).await.is_err() {
+            return None;
+        }
+        rx.borrow().clone()
+    }
+}
+
 /// Never returns an error: metadata enrichment is best-effort and
 /// must not fail an otherwise-successful install. Any fetch error
 /// is recorded as "no entry for this package" and the install
@@ -1154,6 +1445,7 @@ pub(super) async fn build_blocked_set_metadata(
     route_table: &RouteTable,
     packages: &[InstallPackage],
     capture_packages: &[crate::build_state::BlockedCapturePackage],
+    prefetch: Option<&BlockedSetMetadataPrefetch>,
 ) -> crate::build_state::BlockedSetMetadata {
     let mut out = crate::build_state::BlockedSetMetadata::default();
 
@@ -1238,31 +1530,21 @@ pub(super) async fn build_blocked_set_metadata(
         async move {
             let meta_start = std::time::Instant::now();
             let load = |requested_versions: Vec<String>| async move {
-                let version_refs: Vec<&str> =
-                    requested_versions.iter().map(String::as_str).collect();
-                if is_lpm {
-                    match lpm_common::PackageName::parse(name) {
-                        Ok(pkg_name) => {
-                            let fresh_client = client
-                                .prefer_offline()
-                                .then(|| client.clone_with_config().with_prefer_offline(false));
-                            let meta_client = fresh_client.as_ref().unwrap_or(client);
-                            meta_client
-                                .get_package_metadata(&pkg_name)
-                                .await
-                                .ok()
-                                .map(|full| blocked_metadata_for_versions(full, &version_refs))
-                        }
-                        Err(_) => None,
-                    }
-                } else {
-                    let route = route_table.route_for_package(name);
-                    client
-                        .get_npm_blocked_set_meta_for_versions(name, &version_refs, route)
-                        .await
-                }
+                load_blocked_set_meta_for_versions(
+                    client,
+                    route_table,
+                    name,
+                    is_lpm,
+                    &requested_versions,
+                )
+                .await
             };
-            let meta = if let Some(coordinator) = coordinator {
+            let meta = if let Some(prefetched) = match prefetch {
+                Some(prefetch) => prefetch.await_versions(name, is_lpm, &versions).await,
+                None => None,
+            } {
+                prefetched
+            } else if let Some(coordinator) = coordinator {
                 coordinator
                     .cached_blocked_set_meta(name, is_lpm, &versions, load)
                     .await

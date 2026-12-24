@@ -34,6 +34,146 @@ pub(crate) struct ObjectRecord {
     pub(crate) source_sri: String,
     pub(crate) object_integrity: String,
     pub(crate) tree_snapshot: TreeSnapshot,
+    /// Relative path under the v2 store root (`links/<graph-key>/node_modules/<pkg>`)
+    /// when a non-reflink Linux volume (`ext4`) moved this scriptless object
+    /// directly into its first link entry to avoid 2x disk-write amplification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) adopted_link_pkg_dir: Option<String>,
+    /// Full 64-char lower-hex `GraphKey` digest of the adopted link entry so
+    /// concurrent processes can synchronize on its `build-entry-locks/<digest>`
+    /// during the two-phase rename window before `links/<graph-key>` is visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) adopted_link_graph_key_digest: Option<String>,
+}
+
+const ADOPTED_LINK_PATH_MAX_BYTES: usize = 1024;
+
+struct ParsedAdoptedLinkRelpath<'a> {
+    graph_key: &'a str,
+    scope: Option<&'a str>,
+    pkg_segment: &'a str,
+}
+
+impl<'a> ParsedAdoptedLinkRelpath<'a> {
+    fn package_name(&self) -> String {
+        match self.scope {
+            Some(scope) => format!("{scope}/{}", self.pkg_segment),
+            None => self.pkg_segment.to_owned(),
+        }
+    }
+}
+
+fn parse_adopted_link_relpath(rel: &str) -> Option<ParsedAdoptedLinkRelpath<'_>> {
+    if rel.is_empty()
+        || rel.len() > ADOPTED_LINK_PATH_MAX_BYTES
+        || rel.contains('\0')
+        || rel.contains('\\')
+    {
+        return None;
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    let is_safe_segment = |seg: &str| {
+        !seg.is_empty() && seg != "." && seg != ".." && !seg.contains('\0') && !seg.contains('\\')
+    };
+    match parts.as_slice() {
+        ["links", graph_key, "node_modules", pkg] => {
+            if !is_safe_segment(graph_key)
+                || graph_key.starts_with('.')
+                || graph_key.contains(".tmp.")
+                || !is_safe_segment(pkg)
+                || pkg.starts_with('@')
+            {
+                return None;
+            }
+            Some(ParsedAdoptedLinkRelpath {
+                graph_key,
+                scope: None,
+                pkg_segment: pkg,
+            })
+        }
+        ["links", graph_key, "node_modules", scope, pkg] => {
+            if !is_safe_segment(graph_key)
+                || graph_key.starts_with('.')
+                || graph_key.contains(".tmp.")
+                || !is_safe_segment(scope)
+                || !scope.starts_with('@')
+                || scope.len() <= 1
+                || !is_safe_segment(pkg)
+                || pkg.starts_with('@')
+            {
+                return None;
+            }
+            Some(ParsedAdoptedLinkRelpath {
+                graph_key,
+                scope: Some(scope),
+                pkg_segment: pkg,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Resolves and strictly validates the adopted `links/<key>/node_modules/<pkg>`
+/// path recorded in `record`:
+/// - enforces exact 4/5-component shape (`links/<key>/node_modules/[<@scope>/]<pkg>`)
+/// - verifies EVERY intermediate directory component is a real non-symlink dir
+/// - verifies `links/<key>/.lpm-link-meta.json` matches `record.source_sri`,
+///   `graph_key`, package name, and `!linked_directory`
+/// - returns `(pkg_dir, link_dir, graph_key_digest_hex)` so callers can also
+///   acquire `build_entry_read_lock(graph_key_digest_hex)` for cross-process safety.
+pub(crate) fn resolve_adopted_link_details(
+    store_root: &Path,
+    record: &ObjectRecord,
+) -> Option<(PathBuf, PathBuf, String)> {
+    let rel = record.adopted_link_pkg_dir.as_deref()?;
+    let parsed = parse_adopted_link_relpath(rel)?;
+
+    let links_dir = store_root.join("links");
+    if !super::integrity::is_real_directory(&links_dir) {
+        return None;
+    }
+    let link_dir = links_dir.join(parsed.graph_key);
+    if !super::integrity::is_real_directory(&link_dir) {
+        return None;
+    }
+    let nm_dir = link_dir.join("node_modules");
+    if !super::integrity::is_real_directory(&nm_dir) {
+        return None;
+    }
+    let pkg_dir = if let Some(scope) = parsed.scope {
+        let scope_dir = nm_dir.join(scope);
+        if !super::integrity::is_real_directory(&scope_dir) {
+            return None;
+        }
+        scope_dir.join(parsed.pkg_segment)
+    } else {
+        nm_dir.join(parsed.pkg_segment)
+    };
+    if !super::integrity::is_real_directory(&pkg_dir)
+        || !super::integrity::is_regular_file_no_symlink(&pkg_dir.join("package.json"))
+    {
+        return None;
+    }
+    let meta = super::link_meta::LinkMetaHeader::read_from(&link_dir).ok()?;
+    if meta.linked_directory
+        || meta.source_sri != record.source_sri
+        || meta.graph_key != parsed.graph_key
+        || meta.name != parsed.package_name()
+        || record
+            .adopted_link_graph_key_digest
+            .as_deref()
+            .is_some_and(|expected| expected != meta.graph_key_digest_hex)
+    {
+        return None;
+    }
+    Some((pkg_dir, link_dir, meta.graph_key_digest_hex))
+}
+
+pub(crate) fn resolve_adopted_link_pkg_dir(
+    store_root: &Path,
+    record: &ObjectRecord,
+) -> Option<PathBuf> {
+    resolve_adopted_link_details(store_root, record).map(|(pkg_dir, _, _)| pkg_dir)
 }
 
 impl ObjectRecord {
@@ -47,6 +187,8 @@ impl ObjectRecord {
             source_sri: source_sri.to_owned(),
             object_integrity,
             tree_snapshot,
+            adopted_link_pkg_dir: None,
+            adopted_link_graph_key_digest: None,
         }
     }
 
@@ -57,6 +199,19 @@ impl ObjectRecord {
             && self.source_sri.trim() == self.source_sri
             && valid_sha256_integrity(&self.object_integrity)
             && self.tree_snapshot.is_valid()
+            && self
+                .adopted_link_pkg_dir
+                .as_deref()
+                .is_none_or(|rel| parse_adopted_link_relpath(rel).is_some())
+            && self
+                .adopted_link_graph_key_digest
+                .as_deref()
+                .is_none_or(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
     }
 
     /// Whether both records name the same source, policy identity and tree
@@ -451,8 +606,8 @@ fn create_record(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// not JSON. A well-formed record this release can't use (another schema)
 /// is not.
 fn record_is_torn(path: &Path) -> bool {
-    lpm_common::read_file_capped(path, OBJECT_RECORD_MAX_BYTES)
-        .is_ok_and(|bytes| serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err())
+    lpm_common::read_file_capped_unlinked(path, OBJECT_RECORD_MAX_BYTES)
+        .is_ok_and(|(bytes, _)| serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err())
 }
 
 fn replace_record_bytes(path: &Path, bytes: &[u8]) -> Result<(), LpmError> {

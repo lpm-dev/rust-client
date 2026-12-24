@@ -196,10 +196,11 @@ async fn run_workspace_fetch_overlap_hub(
             } = *item.payload;
             let shared_pool =
                 pool.get_or_insert_with(|| WorkspaceFetchPool::from_context(&context));
+            let rolling_min_bytes = streaming_lane.rolling_min_bytes();
             let qualifies_for_streaming = super::resolve::is_streaming_candidate(&package)
                 && package
                     .unpacked_size
-                    .is_some_and(|size| size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES);
+                    .is_some_and(|size| size.get() >= rolling_min_bytes);
             let package_streaming_lane =
                 qualifies_for_streaming.then(|| Arc::clone(&streaming_lane));
             let abort_handle = tasks.spawn(
@@ -477,13 +478,13 @@ pub(super) fn spawn_fetch_overlap_dispatcher(
                         stats.record_buffered_event();
                         if stats.selected_count as usize >= min_selected {
                             dispatching = true;
-                            if streaming_lane.is_some()
+                            if let Some(lane) = streaming_lane.as_ref()
                                 && let Some((largest_idx, _)) = buffered
                                     .iter()
                                     .enumerate()
                                     .filter_map(|(index, entry)| {
                                         let size = entry.event.unpacked_size?.get();
-                                        (size >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES
+                                        (size >= lane.rolling_min_bytes()
                                             && entry.event.integrity.is_some())
                                             .then_some((index, size))
                                     })
@@ -722,10 +723,7 @@ fn object_already_stored(
         return false;
     };
     let checked = store_v2.checked_pin(&package.name, &package.version, integrity);
-    store_v2
-        .paths()
-        .object_dir(checked.as_deref().unwrap_or(integrity))
-        .is_ok_and(|object_dir| object_dir.exists())
+    store_v2.has_object_or_adopted(checked.as_deref().unwrap_or(integrity))
 }
 
 /// How a prefetch uses the streaming lane.
@@ -748,7 +746,9 @@ struct PrefetchStreaming {
 fn prefetch_streaming(
     packages: &[InstallPackage],
     ranking: Option<&[InstallPackage]>,
+    max_streams: usize,
 ) -> PrefetchStreaming {
+    let max_streams = max_streams.max(1);
     let largest = |candidates: &[InstallPackage]| {
         let mut ranked: Vec<&InstallPackage> = candidates
             .iter()
@@ -758,9 +758,9 @@ fn prefetch_streaming(
             })
             .collect();
         ranked.sort_by(|a, b| super::resolve::streaming_candidate_order(a, b));
-        let mut keys = Vec::with_capacity(super::fetch::DEFAULT_V2_STREAMING_CONCURRENCY);
+        let mut keys = Vec::with_capacity(max_streams);
         for package in ranked {
-            if keys.len() == super::fetch::DEFAULT_V2_STREAMING_CONCURRENCY {
+            if keys.len() == max_streams {
                 break;
             }
             // Peer instances of one tarball share its fetch, and past the
@@ -818,8 +818,8 @@ pub(super) fn spawn_fetch_overlap_for_packages(
     let mut packages = packages;
     super::resolve::prioritize_fetch_schedule(&mut packages);
     let (streamed_keys, rolling_streams, defer_rolling): (HashSet<String>, bool, bool) =
-        if streaming_lane.is_some() {
-            let streaming = prefetch_streaming(&packages, streaming_ranking);
+        if let Some(lane) = streaming_lane.as_ref() {
+            let streaming = prefetch_streaming(&packages, streaming_ranking, lane.capacity());
             for key in streaming.streamed.iter().rev() {
                 super::resolve::promote_fetch_candidate(&mut packages, key);
             }
@@ -854,11 +854,15 @@ pub(super) fn spawn_fetch_overlap_for_packages(
             ) {
                 continue;
             }
+            let rolling_min_bytes = streaming_lane.as_deref().map_or(
+                super::fetch::STREAMING_V2_ROLLING_MIN_BYTES,
+                super::fetch::V2StreamingLane::rolling_min_bytes,
+            );
             let streamed = streamed_keys.contains(&install_pkg_key(&package));
             let past_rolling_floor = super::resolve::is_streaming_candidate(&package)
                 && package
                     .unpacked_size
-                    .is_some_and(|size| size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES);
+                    .is_some_and(|size| size.get() >= rolling_min_bytes);
             if defer_rolling && past_rolling_floor && !streamed {
                 stats.deferred_streaming_count = stats.deferred_streaming_count.saturating_add(1);
                 continue;
@@ -957,10 +961,14 @@ fn dispatch_selected_event(
     ) {
         return;
     }
+    let rolling_min_bytes = streaming_lane.as_deref().map_or(
+        super::fetch::STREAMING_V2_ROLLING_MIN_BYTES,
+        super::fetch::V2StreamingLane::rolling_min_bytes,
+    );
     let qualifies_for_streaming = super::resolve::is_streaming_candidate(&package)
         && package
             .unpacked_size
-            .is_some_and(|size| size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES);
+            .is_some_and(|size| size.get() >= rolling_min_bytes);
     let package_streaming_lane = if qualifies_for_streaming {
         streaming_lane.clone()
     } else {
@@ -1177,8 +1185,20 @@ async fn fetch_selected_package(
             None,
         )
         .await;
-        let (computed_sri, timings, final_url, _) =
+        let (computed_sri, timings, final_url, extracted_object) =
             fetched.map_err(|error| package_fetch_error(error, &package))?;
+        if let (Some(store_v2), Some(extracted)) = (store_v2_handle.as_deref(), extracted_object) {
+            if let Some(coordinator) = super::workspace_materialization::current()
+                && !store_v2.uses_file_cas()
+                && store_v2.object_integrity_policy()
+                    == lpm_store::v2::ObjectIntegrityPolicy::Source
+                && !store_v2.security_analysis_policy().is_enabled()
+            {
+                let (sri, reusable) = extracted.clone().into_reusable();
+                coordinator.record_fresh_object(store_v2, sri, reusable);
+            }
+            fetch_coord.record_fresh_v2_object(store_v2, extracted);
+        }
 
         Ok(FetchOverlapTaskStatus::Completed(Box::new(
             FetchOverlapOutcome {
@@ -1606,7 +1626,11 @@ mod tests {
         // prefetch streams only `next`, and leaves the other large package to
         // the fetch phase instead of spooling it now.
         assert_eq!(
-            prefetch_streaming(&[next.clone(), large.clone(), library.clone()], Some(&all)),
+            prefetch_streaming(
+                &[next.clone(), large.clone(), library.clone()],
+                Some(&all),
+                2
+            ),
             PrefetchStreaming {
                 streamed: vec![install_pkg_key(&next)],
                 rolling: false,
@@ -1617,7 +1641,8 @@ mod tests {
         assert_eq!(
             prefetch_streaming(
                 &[next.clone(), swc.clone(), large, library.clone()],
-                Some(&all)
+                Some(&all),
+                2,
             ),
             PrefetchStreaming {
                 streamed: vec![install_pkg_key(&next), install_pkg_key(&swc)],
@@ -1630,7 +1655,7 @@ mod tests {
         let mut next_peer = next.clone();
         next_peer.instance_id = None;
         assert_eq!(
-            prefetch_streaming(&[next.clone(), next_peer, library], None),
+            prefetch_streaming(&[next.clone(), next_peer, library], None, 2),
             PrefetchStreaming {
                 streamed: vec![install_pkg_key(&next)],
                 rolling: true,
@@ -1881,13 +1906,10 @@ mod tests {
             .unwrap(),
         );
         let strict_policy = Arc::new(
-            crate::engine_check::prepare_dependency_policy_reusing(
+            crate::engine_check::DependencyEnginePolicy::for_test_recorded_node(
                 directory.path(),
-                false,
-                false,
-                crate::engine_check::NodeVersionReuse::default(),
-            )
-            .unwrap(),
+                "20.11.0",
+            ),
         );
 
         let compatible_event = lpm_resolver::SelectedPackageEvent {

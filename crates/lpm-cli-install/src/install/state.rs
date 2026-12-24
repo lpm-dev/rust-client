@@ -1125,7 +1125,7 @@ pub(super) fn source_analysis_caches_are_current(
                     Cow::Borrowed(sri)
                 }
             };
-            match store_v2.paths().object_dir(sri.as_ref()) {
+            match store_v2.resolved_object_dir(sri.as_ref()) {
                 Ok(path) => (path, sri.into_owned()),
                 Err(_) => return false,
             }

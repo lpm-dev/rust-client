@@ -200,6 +200,17 @@ fn importer_side_prefers_theirs(
     deps_and_policy_match(theirs) && !deps_and_policy_match(ours)
 }
 
+fn locked_pkg_platform_compatible(lp: &lpm_lockfile::LockedPackage) -> bool {
+    if lp.os.is_empty() && lp.cpu.is_empty() && lp.libc.is_empty() {
+        return true;
+    }
+    lpm_resolver::is_platform_compatible_values(
+        lp.os.iter().map(String::as_str),
+        lp.cpu.iter().map(String::as_str),
+        lp.libc.iter().map(String::as_str),
+    )
+}
+
 impl WorkspaceLockfileCoordinator {
     pub(super) fn new(
         root: &Path,
@@ -649,6 +660,40 @@ impl WorkspaceLockfileCoordinator {
             .then_some(lockfile.packages.len())
     }
 
+    pub(super) fn importer_replay_weight(&self, importer: &str) -> Option<usize> {
+        const FALLBACK_PKG_KIB: u64 = 64;
+        let lockfile = self.existing.as_ref()?.as_lockfile();
+        if let Some(snapshot) = lockfile.importers.get(importer) {
+            let mut total_kib = 0u64;
+            for id in &snapshot.locked_packages {
+                let Some(pkg) = lockfile.workspace_packages.get(id) else {
+                    total_kib = total_kib.saturating_add(FALLBACK_PKG_KIB);
+                    continue;
+                };
+                if !locked_pkg_platform_compatible(pkg) {
+                    continue;
+                }
+                let kib = pkg
+                    .unpacked_size
+                    .map_or(FALLBACK_PKG_KIB, |bytes| bytes.get().div_ceil(1024).max(1));
+                total_kib = total_kib.saturating_add(kib);
+            }
+            return Some(usize::try_from(total_kib).unwrap_or(usize::MAX));
+        }
+        (importer == "." && lockfile.workspace_packages.is_empty()).then(|| {
+            let total_kib = lockfile
+                .packages
+                .iter()
+                .filter(|pkg| locked_pkg_platform_compatible(pkg))
+                .map(|pkg| {
+                    pkg.unpacked_size
+                        .map_or(FALLBACK_PKG_KIB, |bytes| bytes.get().div_ceil(1024).max(1))
+                })
+                .fold(0u64, u64::saturating_add);
+            usize::try_from(total_kib).unwrap_or(usize::MAX)
+        })
+    }
+
     pub(super) fn unique_source_integrities_for_importers(
         &self,
         importers: Option<&std::collections::HashSet<String>>,
@@ -681,6 +726,9 @@ impl WorkspaceLockfileCoordinator {
         let mut seen = std::collections::HashSet::with_capacity(packages_iter.len());
         let mut result = Vec::with_capacity(packages_iter.len());
         for package in packages_iter {
+            if !locked_pkg_platform_compatible(package) {
+                continue;
+            }
             if matches!(
                 package.source_kind(),
                 Some(Ok(
@@ -795,7 +843,7 @@ impl WorkspaceLockfileCoordinator {
         let is_present = |lp: &lpm_lockfile::LockedPackage| {
             lp.integrity
                 .as_deref()
-                .is_some_and(|sri| store_paths.object_dir(sri).is_ok_and(|dir| dir.exists()))
+                .is_some_and(|sri| store_paths.has_object_or_adopted(sri))
         };
         if !top[..top_len].iter().flatten().all(|lp| is_present(lp)) {
             return false;
@@ -973,7 +1021,7 @@ impl WorkspaceLockfileCoordinator {
                 .filter(|importer| !existing_projection_metadata.contains_key(*importer))
                 .collect::<Vec<_>>()
         };
-        let projections = if missing.len() >= 16 {
+        let projections = if missing.len() >= 4 {
             missing
                 .into_par_iter()
                 .map(|importer| {

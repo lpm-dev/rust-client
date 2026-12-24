@@ -925,6 +925,172 @@ impl PreconfiguredTlsConfig {
     }
 }
 
+type DnsSocketAddrs = std::sync::Arc<[std::net::SocketAddr]>;
+type DnsCacheMap = std::collections::HashMap<String, (std::time::Instant, DnsSocketAddrs)>;
+type DnsInflightCell = std::sync::Arc<tokio::sync::OnceCell<Result<DnsSocketAddrs, String>>>;
+type DnsInflightEntry = (
+    DnsInflightCell,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+);
+type DnsInflightMap = std::collections::HashMap<String, DnsInflightEntry>;
+
+struct CachedDnsResolver {
+    cache: std::sync::RwLock<DnsCacheMap>,
+    inflight: std::sync::Mutex<DnsInflightMap>,
+}
+
+impl CachedDnsResolver {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    const MAX_ENTRIES: usize = 256;
+
+    fn new() -> Self {
+        Self {
+            cache: std::sync::RwLock::new(std::collections::HashMap::new()),
+            inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn get_cached(&self, host: &str) -> Option<DnsSocketAddrs> {
+        let now = std::time::Instant::now();
+        let guard = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(host).and_then(|(expires_at, addrs)| {
+            (*expires_at > now).then(|| std::sync::Arc::clone(addrs))
+        })
+    }
+
+    fn insert_cached(&self, host: String, addrs: DnsSocketAddrs) {
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(&host) {
+            let now = std::time::Instant::now();
+            guard.retain(|_, (expires_at, _)| *expires_at > now);
+            if guard.len() >= Self::MAX_ENTRIES {
+                return;
+            }
+        }
+        guard.insert(host, (std::time::Instant::now() + Self::TTL, addrs));
+    }
+}
+
+impl reqwest::dns::Resolve for CachedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let addrs: reqwest::dns::Addrs =
+                Box::new(std::iter::once(std::net::SocketAddr::new(ip, 0)));
+            return Box::pin(std::future::ready(Ok(addrs)));
+        }
+        if let Some(cached) = self.get_cached(&host) {
+            let addrs: reqwest::dns::Addrs =
+                Box::new(cached.iter().copied().collect::<Vec<_>>().into_iter());
+            return Box::pin(std::future::ready(Ok(addrs)));
+        }
+        let resolver = cached_dns_resolver();
+        Box::pin(async move {
+            struct InflightCleanupGuard {
+                resolver: std::sync::Arc<CachedDnsResolver>,
+                host: String,
+                cell: DnsInflightCell,
+                waiters: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            }
+            impl Drop for InflightCleanupGuard {
+                fn drop(&mut self) {
+                    let remaining = self
+                        .waiters
+                        .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                        .saturating_sub(1);
+                    if remaining == 0 || self.cell.initialized() {
+                        let mut inflight = self
+                            .resolver
+                            .inflight
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if inflight.get(&self.host).is_some_and(|(existing, _)| {
+                            std::sync::Arc::ptr_eq(existing, &self.cell)
+                        }) {
+                            inflight.remove(&self.host);
+                        }
+                    }
+                }
+            }
+
+            let (cell, _cleanup_guard) = {
+                let mut inflight = resolver
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some((existing, waiters)) = inflight.get(&host) {
+                    waiters.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let cell = std::sync::Arc::clone(existing);
+                    let guard = InflightCleanupGuard {
+                        resolver: std::sync::Arc::clone(&resolver),
+                        host: host.clone(),
+                        cell: std::sync::Arc::clone(&cell),
+                        waiters: std::sync::Arc::clone(waiters),
+                    };
+                    (cell, guard)
+                } else {
+                    let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
+                    let waiters = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+                    inflight.insert(
+                        host.clone(),
+                        (
+                            std::sync::Arc::clone(&cell),
+                            std::sync::Arc::clone(&waiters),
+                        ),
+                    );
+                    let guard = InflightCleanupGuard {
+                        resolver: std::sync::Arc::clone(&resolver),
+                        host: host.clone(),
+                        cell: std::sync::Arc::clone(&cell),
+                        waiters,
+                    };
+                    (cell, guard)
+                }
+            };
+            let result = cell
+                .get_or_init(|| async {
+                    if let Some(cached) = resolver.get_cached(&host) {
+                        return Ok(cached);
+                    }
+                    let resolved = tokio::net::lookup_host((host.as_str(), 0)).await;
+                    match resolved {
+                        Ok(iter) => {
+                            let list: DnsSocketAddrs = iter.collect::<Vec<_>>().into();
+                            if !list.is_empty() {
+                                resolver.insert_cached(host.clone(), std::sync::Arc::clone(&list));
+                            }
+                            Ok(list)
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
+                })
+                .await
+                .clone();
+            drop(_cleanup_guard);
+            match result {
+                Ok(list) => {
+                    let addrs: reqwest::dns::Addrs =
+                        Box::new(list.iter().copied().collect::<Vec<_>>().into_iter());
+                    Ok(addrs)
+                }
+                Err(msg) => Err(Box::new(std::io::Error::other(msg)) as _),
+            }
+        })
+    }
+}
+
+fn cached_dns_resolver() -> std::sync::Arc<CachedDnsResolver> {
+    static RESOLVER: std::sync::OnceLock<std::sync::Arc<CachedDnsResolver>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(RESOLVER.get_or_init(|| std::sync::Arc::new(CachedDnsResolver::new())))
+}
+
 /// Build an asynchronous reqwest client backed by a preconfigured `rustls::ClientConfig`.
 ///
 /// Callers must not layer builder-level TLS overrides (`identity`,
@@ -936,6 +1102,7 @@ pub fn client_builder_with_preconfigured_tls(
 ) -> reqwest::ClientBuilder {
     apply_nested_session_proxy(
         reqwest::Client::builder()
+            .dns_resolver(cached_dns_resolver())
             .redirect(redirect_policy(limit))
             .tls_backend_preconfigured(tls_config),
     )

@@ -4808,6 +4808,8 @@ mod update_check_dispatch_tests {
                 "LPM_NO_UPDATE_CHECK",
                 disable_update_check.then(|| OsString::from("1")),
             ),
+            ("CI", None),
+            ("GITHUB_ACTIONS", None),
             ("LPM_PROVENANCE_ENFORCE", None),
         ])
     }

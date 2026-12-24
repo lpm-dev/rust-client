@@ -66,7 +66,7 @@ pub fn large_metadata_parse_permits(cpus: usize, memory_limit: Option<u64>) -> u
     if memory_limit.is_some_and(|bytes| bytes <= 768 * MIB) {
         return 1;
     }
-    (cpus / 4).clamp(2, 4)
+    cpus.saturating_sub(1).clamp(2, 6)
 }
 
 /// Default bounded fetch/extract concurrency permits for the current OS.
@@ -826,7 +826,7 @@ mod tests {
             default_fetch_extract_permits_for_os(2, Some(4 * GIB), false),
             4
         );
-        assert_eq!(large_metadata_parse_permits(4, Some(4 * GIB)), 2);
+        assert_eq!(large_metadata_parse_permits(4, Some(4 * GIB)), 3);
         assert_eq!(large_metadata_parse_permits(2, Some(4 * GIB)), 2);
         assert_eq!(default_max_blocking_threads(2, Some(4 * GIB)), 16);
         assert_eq!(default_max_blocking_threads(4, None), 16);
@@ -835,7 +835,7 @@ mod tests {
         // Large host (16 vCPU, 32 GiB)
         assert_eq!(extract_memory_budget_bytes(Some(32 * GIB)), GIB);
         assert_eq!(extract_memory_budget_bytes(None), GIB);
-        assert_eq!(large_metadata_parse_permits(16, Some(32 * GIB)), 4);
+        assert_eq!(large_metadata_parse_permits(16, Some(32 * GIB)), 6);
         assert_eq!(
             default_fetch_extract_permits_for_os(16, Some(32 * GIB), true),
             4

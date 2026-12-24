@@ -71,9 +71,21 @@ pub(in crate::install) async fn enforce_replayed_peer_dependencies(
             .source_kind()
             .map_err(|error| LpmError::PeerDependency(error.to_string()))?;
         let source_backed = !matches!(source, lpm_lockfile::Source::Registry { .. });
-        let directory = match (&store_v2, source) {
+        let (directory, path, bytes) = match (&store_v2, source) {
             (_, lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. })
-            | (None, _) => consumer.store_path_or_err(&store, context.project_dir, None)?,
+            | (None, _) => {
+                let directory = consumer.store_path_or_err(&store, context.project_dir, None)?;
+                let path = directory.join("package.json");
+                let bytes =
+                    lpm_common::read_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+                        .map_err(|error| {
+                            LpmError::PeerDependency(format!(
+                                "cannot validate peers from {}: {error}",
+                                path.display()
+                            ))
+                        })?;
+                (directory, path, bytes)
+            }
             (Some(store), _) => {
                 let integrity = consumer.integrity.as_deref().ok_or_else(|| {
                     LpmError::PeerDependency(format!(
@@ -81,18 +93,26 @@ pub(in crate::install) async fn enforce_replayed_peer_dependencies(
                         consumer.name, consumer.version
                     ))
                 })?;
-                store.paths().object_dir(integrity)?
+                store.with_resolved_object_dir(integrity, |directory| {
+                    let path = directory.join("package.json");
+                    let bytes =
+                        lpm_common::read_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+                            .map_err(|error| {
+                                LpmError::PeerDependency(format!(
+                                    "cannot validate peers from {}: {error}",
+                                    path.display()
+                                ))
+                            })?;
+                    Ok::<_, LpmError>((directory.to_path_buf(), path, bytes))
+                })??
             }
         };
-        let path = directory.join("package.json");
         let invalid = |error: String| {
             LpmError::PeerDependency(format!(
                 "cannot validate peers from {}: {error}",
                 path.display()
             ))
         };
-        let bytes = lpm_common::read_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-            .map_err(|error| invalid(error.to_string()))?;
         let bytes = lpm_common::strip_utf8_bom_bytes(&bytes);
         let mut manifest: PeerManifest =
             serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;

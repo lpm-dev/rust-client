@@ -14,7 +14,7 @@ pub(super) enum ReadyClass {
 
 impl ReadyClass {
     pub(super) fn for_unpacked_size(size: Option<std::num::NonZeroU64>) -> Self {
-        if size.is_some_and(|size| size.get() >= super::fetch::LARGE_V2_STREAMING_OBJECT_BYTES) {
+        if size.is_some_and(|size| size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES) {
             Self::Large
         } else {
             Self::Ordinary
@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn unknown_and_small_files_share_the_ordinary_class() {
-        let threshold = super::super::fetch::LARGE_V2_STREAMING_OBJECT_BYTES;
+        let threshold = super::super::fetch::STREAMING_V2_ROLLING_MIN_BYTES;
         assert_eq!(ReadyClass::for_unpacked_size(None), ReadyClass::Ordinary);
         assert_eq!(
             ReadyClass::for_unpacked_size(std::num::NonZeroU64::new(threshold - 1)),

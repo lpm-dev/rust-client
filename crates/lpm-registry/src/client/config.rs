@@ -246,13 +246,14 @@ impl RegistryClient {
             super::http::ClientPool::General => {
                 (Some(set.read_timeout), HttpRedirectMode::Automatic, false)
             }
-            super::http::ClientPool::PolicyMetadata(_) => {
+            super::http::ClientPool::PolicyMetadata(_)
+            | super::http::ClientPool::ManualRedirect(_) => {
                 (Some(set.read_timeout), HttpRedirectMode::Manual, true)
             }
-            super::http::ClientPool::ManualRedirect(_) | super::http::ClientPool::Firewall(_) => {
+            super::http::ClientPool::Firewall(_) => {
                 (Some(set.read_timeout), HttpRedirectMode::Manual, false)
             }
-            super::http::ClientPool::Transfer => (None, HttpRedirectMode::Manual, false),
+            super::http::ClientPool::Transfer => (None, HttpRedirectMode::Manual, true),
         };
         Self::build_http_client_with_prepared_tls_identity_and_transport(
             set.connect_timeout,
@@ -405,11 +406,13 @@ impl RegistryClient {
                 .tcp_nodelay(true);
         } else if large_h2_window {
             // Hyper's adaptive_window(true) resets initial windows to 64 KiB,
-            // stalling large full packuments across extra RTTs; wide static
-            // windows let multi-MiB packuments stream at full rate immediately.
+            // stalling large full packuments and tarballs across extra RTTs;
+            // wide static windows plus 64 KiB frames cut DATA-frame overhead 4x
+            // and let multi-MiB transfers stream at full rate immediately.
             b = b
                 .http2_initial_stream_window_size(2 * 1024 * 1024)
-                .http2_initial_connection_window_size(8 * 1024 * 1024);
+                .http2_initial_connection_window_size(16 * 1024 * 1024)
+                .http2_max_frame_size(Some(64 * 1024));
         }
         if !use_preconfigured_tls {
             b = Self::apply_tls_settings_parts(b, strict_ssl_false, identity);
@@ -480,17 +483,18 @@ impl RegistryClient {
     }
 
     pub(super) fn build_default_pool_client(pool: super::http::ClientPool) -> reqwest::Client {
-        let (read_timeout, redirect, adaptive_h2_window) = match pool {
+        let (read_timeout, redirect, large_h2_window) = match pool {
             super::http::ClientPool::General => {
                 (Some(READ_TIMEOUT), HttpRedirectMode::Automatic, false)
             }
-            super::http::ClientPool::PolicyMetadata(_) => {
+            super::http::ClientPool::PolicyMetadata(_)
+            | super::http::ClientPool::ManualRedirect(_) => {
                 (Some(READ_TIMEOUT), HttpRedirectMode::Manual, true)
             }
-            super::http::ClientPool::ManualRedirect(_) | super::http::ClientPool::Firewall(_) => {
+            super::http::ClientPool::Firewall(_) => {
                 (Some(READ_TIMEOUT), HttpRedirectMode::Manual, false)
             }
-            super::http::ClientPool::Transfer => (None, HttpRedirectMode::Manual, false),
+            super::http::ClientPool::Transfer => (None, HttpRedirectMode::Manual, true),
         };
         Self::build_http_client_with_prepared_tls_identity_and_transport(
             CONNECT_TIMEOUT,
@@ -501,7 +505,7 @@ impl RegistryClient {
             None,
             HttpTransportMode::Default,
             redirect,
-            adaptive_h2_window,
+            large_h2_window,
         )
         .expect("default TLS config never fails to build")
     }

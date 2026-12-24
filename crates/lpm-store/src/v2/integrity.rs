@@ -504,6 +504,11 @@ impl FreshObjectIntegrity {
     }
 
     #[inline]
+    pub fn into_verified(self) -> VerifiedObjectIntegrity {
+        self.digest
+    }
+
+    #[inline]
     pub(crate) fn clone_preserved(&self) -> Option<&ClonePreservedDigests> {
         self.clone_preserved.as_ref()
     }
@@ -673,11 +678,18 @@ pub(crate) fn verified_tree_object_integrity_or_migrate(
     source_sri: &str,
 ) -> Result<VerifiedObjectIntegrity, LpmError> {
     let expected = read_object_integrity(dir)?;
-    if object_tree_snapshot_matches(dir, &expected)? {
+    let is_source_identity = expected == source_object_integrity(source_sri);
+    if !is_source_identity && object_tree_snapshot_matches(dir, &expected)? {
         return Ok(VerifiedObjectIntegrity::new(expected));
     }
     if let Some(digest) = try_migrate_source_object_integrity_to_tree(dir, source_sri, &expected)? {
         return Ok(digest);
+    }
+    if is_source_identity {
+        return Err(LpmError::Store(format!(
+            "virtual-store object at {} lacks a tree integrity baseline for tree policy",
+            dir.display()
+        )));
     }
     let actual = compute_tree_integrities_matching_expected(dir, &expected)?;
     if expected == actual.content {
@@ -719,7 +731,7 @@ fn object_identity_is_in_tree(dir: &Path) -> bool {
 }
 
 fn object_has_identity(dir: &Path) -> bool {
-    dir.join(OBJECT_INTEGRITY_FILENAME).is_file() || has_object_record(dir)
+    object_has_identity_no_symlink(dir)
 }
 
 pub(crate) fn object_has_identity_no_symlink(dir: &Path) -> bool {
@@ -797,7 +809,7 @@ fn rewrite_object_tree_snapshot_best_effort(dir: &Path, integrities: &TreeIntegr
     }
 }
 
-fn is_real_directory(path: &Path) -> bool {
+pub(crate) fn is_real_directory(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .is_ok_and(|metadata| metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata))
 }
@@ -896,7 +908,7 @@ pub(crate) fn object_integrity_or_remove_with_timings(
         let mut probe = PathBuf::with_capacity(dir.as_os_str().len() + 16);
         probe.push(dir);
         probe.push("package.json");
-        let has_pkg_json = probe.is_file();
+        let has_pkg_json = is_real_directory(dir) && is_regular_file_no_symlink(&probe);
         timings.complete_check_ms = timings
             .complete_check_ms
             .saturating_add(complete_check_start.elapsed().as_millis());
@@ -1229,13 +1241,20 @@ pub(crate) fn verified_tree_object_integrity_or_migrate_with_timings(
     timings.object_sidecar_read_ms = timings
         .object_sidecar_read_ms
         .saturating_add(sidecar_start.elapsed().as_millis());
-    if object_tree_snapshot_matches_with_timings(dir, &expected, timings)? {
+    let is_source_identity = expected == source_object_integrity(source_sri);
+    if !is_source_identity && object_tree_snapshot_matches_with_timings(dir, &expected, timings)? {
         return Ok(VerifiedObjectIntegrity::new(expected));
     }
     if let Some(digest) = try_migrate_source_object_integrity_to_tree_with_timings(
         dir, source_sri, &expected, timings,
     )? {
         return Ok(digest);
+    }
+    if is_source_identity {
+        return Err(LpmError::Store(format!(
+            "virtual-store object at {} lacks a tree integrity baseline for tree policy",
+            dir.display()
+        )));
     }
     timings.full_hash_count = timings.full_hash_count.saturating_add(1);
     let full_hash_start = std::time::Instant::now();
@@ -1561,20 +1580,32 @@ pub(crate) fn write_tree_snapshot_unpublished(
     )
 }
 
-pub(crate) fn write_link_tree_snapshot_unpublished(
+pub(crate) fn write_link_tree_snapshot_unpublished_with_fine_ctime(
     dir: &Path,
     package_dir: &Path,
     integrities: &TreeIntegrities,
+    populated_after_nanos: Option<i128>,
+    adopted_direct_rename: bool,
 ) -> Result<(), LpmError> {
-    write_tree_snapshot_fields(
+    let shallow_guard = read_shallow_package_guard(package_dir);
+    let effective_after_nanos = match (populated_after_nanos, shallow_guard) {
+        (Some(after), Some(guard)) if adopted_direct_rename => {
+            guard.package_json_ctime_nanos.map(|jc| jc.min(after))
+        }
+        (after, _) => after,
+    };
+    write_tree_snapshot_with_basis(
         dir,
         integrities.content_schema,
         &integrities.content,
         None,
         &integrities.metadata,
         Some(&integrities.metadata_no_ctime),
-        read_shallow_package_guard(package_dir),
+        shallow_guard,
+        shallow_guard.and_then(|guard| guard.captured_at_nanos),
         true,
+        MetadataBasis::Strict,
+        effective_after_nanos,
     )
 }
 
@@ -1729,6 +1760,9 @@ pub(crate) fn drop_link_snapshot_guard(
     unguarded.package_json_mtime_nanos = None;
     unguarded.package_json_ctime_nanos = None;
     unguarded.package_dir_entry_count = None;
+    if unguarded.metadata_basis == MetadataBasis::Strict {
+        unguarded.cloned_after_nanos = None;
+    }
     write_tree_snapshot_value(dir, &unguarded, false)
 }
 
@@ -1963,7 +1997,7 @@ fn write_object_integrity_content_unpublished(dir: &Path, content: &str) -> Resu
     })
 }
 
-pub(crate) fn source_object_integrity(source_sri: &str) -> String {
+pub fn source_object_integrity(source_sri: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"lpm-v2-source-object-integrity\0");
     hasher.update(source_sri.as_bytes());

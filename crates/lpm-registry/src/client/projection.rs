@@ -156,8 +156,8 @@ pub(super) fn read_projection<P: MetadataProjection>(
     if P::FORMAT.is_empty() {
         return None;
     }
-    let file = std::fs::File::open(projection_path(entry)).ok()?;
-    let file_len = file.metadata().ok()?.len();
+    let (file, metadata) = cache::open_regular_cache_file(&projection_path(entry))?;
+    let file_len = metadata.len();
     if file_len > cache::METADATA_CACHE_FILE_CAP {
         return None;
     }
@@ -302,6 +302,141 @@ impl RegistryClient {
         self.store_metadata_projection_with_hook(slot, body, || {});
     }
 
+    /// Encode and store a projection of the document `slot` names on the
+    /// blocking pool so Tokio async workers are not stalled by projection
+    /// serialization.
+    pub fn store_metadata_projection_deferred(
+        &self,
+        slot: ProjectionSlot,
+        encode: impl FnOnce() -> Vec<u8> + Send + 'static,
+    ) {
+        let Some(mut header) = projection_header(&slot) else {
+            return;
+        };
+        if self.pending_cache_write_bytes.available_permits() <= header.len() {
+            tracing::debug!(
+                "skipping metadata projection write before encode because the allocation budget is full"
+            );
+            return;
+        }
+        if header.capacity().saturating_sub(header.len()) > 256 {
+            header.shrink_to_fit();
+        }
+        let mutation = slot.mutation;
+        let content_revision = slot.content_revision;
+        if mutation
+            .content_revision
+            .load(std::sync::atomic::Ordering::Acquire)
+            != content_revision
+        {
+            return;
+        }
+        let projection_revision = if slot.write_revision.is_some() {
+            mutation
+                .projection_revision
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1
+        } else {
+            mutation
+                .projection_revision
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        let pending_cache_write_bytes = Arc::clone(&self.pending_cache_write_bytes);
+        let run = move || {
+            if mutation
+                .projection_revision
+                .load(std::sync::atomic::Ordering::Acquire)
+                != projection_revision
+                || mutation
+                    .content_revision
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != content_revision
+            {
+                return;
+            }
+            let mut body = encode();
+            let bytes = header.len().saturating_add(body.len());
+            if bytes as u64 > cache::METADATA_CACHE_FILE_CAP {
+                return;
+            }
+            if body.capacity().saturating_sub(body.len()) > 4096 {
+                body.shrink_to_fit();
+            }
+            let retained_capacity = header.capacity().saturating_add(body.capacity());
+            let Some(reservation) = cache::reserve_pending_metadata_cache_bytes(
+                &pending_cache_write_bytes,
+                retained_capacity,
+            ) else {
+                tracing::debug!(
+                    "skipping metadata projection write because the allocation budget is full"
+                );
+                return;
+            };
+            let mut state = mutation
+                .operation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if mutation
+                .projection_revision
+                .load(std::sync::atomic::Ordering::Acquire)
+                != projection_revision
+                || mutation
+                    .content_revision
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != content_revision
+            {
+                return;
+            }
+            if let Some(packument_revision) = slot.write_revision {
+                if mutation
+                    .completed_revision
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    < packument_revision
+                {
+                    state.pending_projection = Some(PendingProjection {
+                        packument_revision,
+                        content_revision,
+                        projection_revision,
+                        entry: slot.entry,
+                        header,
+                        body,
+                        _reservation: reservation,
+                    });
+                    return;
+                }
+                if mutation
+                    .published_revision
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != packument_revision
+                    || !slot.entry.is_file()
+                {
+                    return;
+                }
+            } else if mutation
+                .completed_content_revision
+                .load(std::sync::atomic::Ordering::Acquire)
+                < content_revision
+                || cache::read_metadata_cache_content_id(&slot.entry) != Some(slot.content_id)
+            {
+                return;
+            }
+            let _reservation = reservation;
+            if let Err(error) = write_projection_file(&slot.entry, &header, &body) {
+                tracing::debug!(%error, "failed to write metadata projection");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) if !self.synchronous_cache_writes => {
+                let pending_guard = self.pending_cache_writes.enter();
+                drop(runtime.spawn_blocking(move || {
+                    let _pending_guard = pending_guard;
+                    run();
+                }));
+            }
+            _ => run(),
+        }
+    }
+
     pub(super) fn store_metadata_projection_with_hook(
         &self,
         slot: ProjectionSlot,
@@ -311,6 +446,12 @@ impl RegistryClient {
         let Some(mut header) = projection_header(&slot) else {
             return;
         };
+        if self.pending_cache_write_bytes.available_permits() <= header.len() {
+            tracing::debug!(
+                "skipping metadata projection write before encode because the allocation budget is full"
+            );
+            return;
+        }
         let bytes = header.len().saturating_add(body.len());
         if bytes as u64 > cache::METADATA_CACHE_FILE_CAP {
             return;

@@ -18,6 +18,8 @@ pub(crate) struct SystemBuffer {
     ptr: NonNull<u8>,
     len: usize,
     capacity: usize,
+    /// Actual OS mapping length (`>= capacity` when backed by a reusable slab).
+    mapped_len: usize,
 }
 
 // SAFETY: the buffer uniquely owns its allocation, like `Vec<u8>`.
@@ -31,6 +33,7 @@ impl SystemBuffer {
             ptr: NonNull::dangling(),
             len: 0,
             capacity: 0,
+            mapped_len: 0,
         }
     }
 
@@ -38,9 +41,10 @@ impl SystemBuffer {
     pub(crate) fn zeroed(len: usize) -> Self {
         let mut buffer = Self::new();
         if len > 0 {
-            let (ptr, capacity) = allocate(len, true);
+            let (ptr, capacity, mapped_len) = allocate(len, true);
             buffer.ptr = ptr;
             buffer.capacity = capacity;
+            buffer.mapped_len = mapped_len;
             buffer.len = len;
         }
         buffer
@@ -71,7 +75,7 @@ impl SystemBuffer {
             .checked_add(bytes.len())
             .expect("buffer size overflows usize");
         if required > self.capacity {
-            self.grow_to(required.max(self.capacity.saturating_mul(2)));
+            self.grow_to(required.max(self.capacity.saturating_mul(2).min(isize::MAX as usize)));
         }
         // SAFETY: capacity covers `len + bytes.len()`, and `bytes` cannot
         // alias this uniquely owned allocation.
@@ -87,41 +91,52 @@ impl SystemBuffer {
 
     fn grow_to(&mut self, capacity: usize) {
         if self.capacity == 0 {
-            let (ptr, capacity) = allocate(capacity, false);
+            let (ptr, capacity, mapped_len) = allocate(capacity, false);
             self.ptr = ptr;
             self.capacity = capacity;
+            self.mapped_len = mapped_len;
             return;
         }
         if !is_mapped(self.capacity) && !is_mapped(capacity) {
-            // SAFETY: `ptr` was allocated by `System` with `layout(self.capacity)`,
-            // and the new size is non-zero.
-            let ptr = unsafe { System.realloc(self.ptr.as_ptr(), layout(self.capacity), capacity) };
-            self.ptr = allocated(ptr, layout(capacity));
+            let old_layout = layout(self.capacity);
+            let new_layout = layout(capacity);
+            // SAFETY: `ptr` was allocated by `System` with `old_layout`,
+            // and `new_layout` is validated before `realloc`.
+            let ptr = unsafe { System.realloc(self.ptr.as_ptr(), old_layout, capacity) };
+            self.ptr = allocated(ptr, new_layout);
             self.capacity = capacity;
+            self.mapped_len = capacity;
             return;
         }
         #[cfg(target_os = "linux")]
         if is_mapped(self.capacity) && is_mapped(capacity) {
             let new_capacity = mapped_capacity(capacity);
-            // SAFETY: `ptr` maps exactly `self.capacity` bytes. The kernel
-            // moves the pages instead of copying them, keeping their contents;
-            // on failure the old mapping is untouched.
-            let ptr = unsafe { remap(self.ptr.as_ptr().cast(), self.capacity, new_capacity) };
-            // A seccomp profile can refuse mremap; copying into a new
-            // mapping still works there.
-            if ptr != libc::MAP_FAILED {
-                self.ptr = allocated(ptr.cast(), layout(new_capacity));
+            if new_capacity <= self.mapped_len {
                 self.capacity = new_capacity;
                 return;
             }
+            let new_layout = layout(new_capacity);
+            // SAFETY: `ptr` maps exactly `self.mapped_len` bytes. The kernel
+            // moves the pages instead of copying them, keeping their contents;
+            // on failure the old mapping is untouched.
+            let ptr = unsafe { remap(self.ptr.as_ptr().cast(), self.mapped_len, new_capacity) };
+            // A seccomp profile can refuse mremap; copying into a new
+            // mapping still works there.
+            if ptr != libc::MAP_FAILED {
+                self.ptr = allocated(ptr.cast(), new_layout);
+                self.capacity = new_capacity;
+                self.mapped_len = new_capacity;
+                return;
+            }
         }
-        let (ptr, new_capacity) = allocate(capacity, false);
+        let (ptr, new_capacity, new_mapped_len) = allocate(capacity, false);
         // SAFETY: both allocations are live and distinct; `len <= capacity`.
         unsafe { std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.len) };
-        // SAFETY: the old allocation came from `allocate` with `self.capacity`.
-        unsafe { release(self.ptr, self.capacity) };
+        // SAFETY: the old allocation came from `allocate` with `self.capacity` / `self.mapped_len`.
+        unsafe { release(self.ptr, self.capacity, self.mapped_len) };
         self.ptr = ptr;
         self.capacity = new_capacity;
+        self.mapped_len = new_mapped_len;
     }
 }
 
@@ -216,11 +231,12 @@ mod win_mem {
     }
 }
 
-/// Allocate at least `size` bytes; returns the pointer and the capacity owned.
-fn allocate(size: usize, zeroed: bool) -> (NonNull<u8>, usize) {
+/// Allocate at least `size` bytes; returns `(ptr, logical_capacity, mapped_len)`.
+fn allocate(size: usize, zeroed: bool) -> (NonNull<u8>, usize, usize) {
     #[cfg(unix)]
     if is_mapped(size) {
         let capacity = mapped_capacity(size);
+        let mapped_layout = layout(capacity);
         // SAFETY: an anonymous private mapping with no address hint.
         let ptr = unsafe {
             libc::mmap(
@@ -233,14 +249,15 @@ fn allocate(size: usize, zeroed: bool) -> (NonNull<u8>, usize) {
             )
         };
         if ptr == libc::MAP_FAILED {
-            std::alloc::handle_alloc_error(layout(capacity));
+            std::alloc::handle_alloc_error(mapped_layout);
         }
         // Fresh anonymous pages are already zero.
-        return (allocated(ptr.cast(), layout(capacity)), capacity);
+        return (allocated(ptr.cast(), mapped_layout), capacity, capacity);
     }
     #[cfg(windows)]
     if is_mapped(size) {
         let capacity = mapped_capacity(size);
+        let mapped_layout = layout(capacity);
         // SAFETY: `VirtualAlloc` with a null base address commits fresh zeroed
         // private pages owned exclusively by this buffer.
         let ptr = unsafe {
@@ -251,7 +268,7 @@ fn allocate(size: usize, zeroed: bool) -> (NonNull<u8>, usize) {
                 win_mem::PAGE_READWRITE,
             )
         };
-        return (allocated(ptr.cast(), layout(capacity)), capacity);
+        return (allocated(ptr.cast(), mapped_layout), capacity, capacity);
     }
     let layout = layout(size);
     // SAFETY: `layout` has a non-zero size.
@@ -262,19 +279,20 @@ fn allocate(size: usize, zeroed: bool) -> (NonNull<u8>, usize) {
             System.alloc(layout)
         }
     };
-    (allocated(ptr, layout), size)
+    (allocated(ptr, layout), size, size)
 }
 
-/// Free an allocation made by [`allocate`] with this `capacity`.
-unsafe fn release(ptr: NonNull<u8>, capacity: usize) {
+/// Free an allocation made by [`allocate`] with this `capacity` and `mapped_len`.
+unsafe fn release(ptr: NonNull<u8>, capacity: usize, mapped_len: usize) {
     #[cfg(unix)]
     if is_mapped(capacity) {
-        // SAFETY: the caller passes a mapping of exactly `capacity` bytes.
-        unsafe { libc::munmap(ptr.as_ptr().cast(), capacity) };
+        // SAFETY: the caller passes a mapping of exactly `mapped_len` bytes.
+        unsafe { libc::munmap(ptr.as_ptr().cast(), mapped_len) };
         return;
     }
     #[cfg(windows)]
     if is_mapped(capacity) {
+        let _ = mapped_len;
         // SAFETY: `ptr` was returned by `VirtualAlloc` with `MEM_RESERVE` and is
         // released in full with `dwSize = 0` and `MEM_RELEASE`.
         unsafe {
@@ -282,6 +300,7 @@ unsafe fn release(ptr: NonNull<u8>, capacity: usize) {
         }
         return;
     }
+    let _ = mapped_len;
     // SAFETY: the caller passes a `System` allocation with this layout.
     unsafe { System.dealloc(ptr.as_ptr(), layout(capacity)) }
 }
@@ -303,8 +322,8 @@ impl Default for SystemBuffer {
 impl Drop for SystemBuffer {
     fn drop(&mut self) {
         if self.capacity > 0 {
-            // SAFETY: `ptr` came from `allocate` with this capacity.
-            unsafe { release(self.ptr, self.capacity) }
+            // SAFETY: `ptr` came from `allocate` with this capacity and mapped_len.
+            unsafe { release(self.ptr, self.capacity, self.mapped_len) }
         }
     }
 }

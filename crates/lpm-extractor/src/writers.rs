@@ -4,21 +4,207 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::thread::JoinHandle;
 
 pub(super) const MAX_ENTRY_BYTES: usize = 512 * 1024;
 pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PENDING_ENTRIES: usize = 64;
+pub(crate) const DEFAULT_WRITER_ACTIVATION_MIN_FILES: usize = 256;
 const JOB_BATCH_MAX_FILES: usize = 8;
 const JOB_BATCH_MAX_BYTES: usize = 128 * 1024;
 const MAX_WRITER_POOLS: usize = 4;
 static ACTIVE_WRITER_POOLS: AtomicUsize = AtomicUsize::new(0);
 
+struct GlobalBatch {
+    jobs: Vec<Job>,
+    results: mpsc::Sender<Vec<Completion>>,
+    in_flight: Arc<AtomicUsize>,
+    in_flight_done: Arc<(Mutex<()>, Condvar)>,
+    failure: Option<Arc<FailureSignal>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct GlobalWriterPool {
+    queue: Mutex<VecDeque<GlobalBatch>>,
+    available: Condvar,
+    worker_count: AtomicUsize,
+    idle_workers: AtomicUsize,
+}
+
+impl GlobalWriterPool {
+    fn try_global() -> Option<Arc<Self>> {
+        static POOL: OnceLock<Mutex<Option<Arc<GlobalWriterPool>>>> = OnceLock::new();
+        let slot = POOL.get_or_init(|| Mutex::new(None));
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+        let max_writers = if cfg!(target_os = "macos") { 4 } else { 8 };
+        let default_count = lpm_common::resources::effective_cpu_count().clamp(2, max_writers);
+        let count = std::env::var("LPM_INTERNAL_EXTRACT_WRITERS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(default_count)
+            .clamp(1, 8);
+        let pool = Arc::new(GlobalWriterPool {
+            queue: Mutex::new(VecDeque::new()),
+            available: Condvar::new(),
+            worker_count: AtomicUsize::new(0),
+            idle_workers: AtomicUsize::new(0),
+        });
+        let mut spawned = 0usize;
+        for index in 0..count {
+            let shared = Arc::clone(&pool);
+            if std::thread::Builder::new()
+                .name(format!("lpm-file-pool-{index}"))
+                .spawn(move || {
+                    loop {
+                        let batch = {
+                            let mut guard = shared
+                                .queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let mut marked_idle = false;
+                            let item = loop {
+                                if let Some(item) = guard.pop_front() {
+                                    break item;
+                                }
+                                if !marked_idle {
+                                    shared.idle_workers.fetch_add(1, Ordering::AcqRel);
+                                    marked_idle = true;
+                                }
+                                guard = shared
+                                    .available
+                                    .wait(guard)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            };
+                            if marked_idle {
+                                shared.idle_workers.fetch_sub(1, Ordering::AcqRel);
+                            }
+                            item
+                        };
+                        let _in_flight_guard = GlobalInFlightGuard {
+                            count: Arc::clone(&batch.in_flight),
+                            done: Arc::clone(&batch.in_flight_done),
+                        };
+                        let panic_results = batch.results.clone();
+                        let panic_failure = batch.failure.clone();
+                        let panic_cancelled = Arc::clone(&batch.cancelled);
+                        let mut panic_sequences = [0usize; JOB_BATCH_MAX_FILES];
+                        let panic_len = batch.jobs.len().min(JOB_BATCH_MAX_FILES);
+                        for (slot, job) in panic_sequences.iter_mut().zip(batch.jobs.iter()) {
+                            *slot = job.sequence;
+                        }
+                        let batch_res =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                if batch.cancelled.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let mut completions = Vec::with_capacity(batch.jobs.len());
+                                for job in batch.jobs {
+                                    if batch.cancelled.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    let sequence = job.sequence;
+                                    let result = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            let job = job.open()?;
+                                            write(job)
+                                        }),
+                                    )
+                                    .unwrap_or_else(|_| {
+                                        Err(io::Error::other("tarball file writer panicked").into())
+                                    });
+                                    if result.is_err()
+                                        && let Some(failure) = &batch.failure
+                                    {
+                                        failure.failed.store(true, Ordering::Release);
+                                    }
+                                    completions.push(Completion { sequence, result });
+                                }
+                                let _ = batch.results.send(completions);
+                            }));
+                        if batch_res.is_err() && !panic_cancelled.load(Ordering::Acquire) {
+                            if let Some(failure) = &panic_failure {
+                                failure.failed.store(true, Ordering::Release);
+                            }
+                            let fallback: Vec<Completion> = panic_sequences[..panic_len]
+                                .iter()
+                                .copied()
+                                .map(|sequence| Completion {
+                                    sequence,
+                                    result: Err(
+                                        io::Error::other("tarball file writer panicked").into()
+                                    ),
+                                })
+                                .collect();
+                            let _ = panic_results.send(fallback);
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        if spawned == 0 {
+            return None;
+        }
+        pool.worker_count.store(spawned, Ordering::Release);
+        *guard = Some(Arc::clone(&pool));
+        Some(pool)
+    }
+
+    fn dispatch(&self, batch: GlobalBatch) {
+        let mut guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push_back(batch);
+        self.available.notify_one();
+    }
+
+    fn has_idle_worker(&self) -> bool {
+        self.idle_workers.load(Ordering::Acquire) > 0
+    }
+}
+
+struct GlobalInFlightGuard {
+    count: Arc<AtomicUsize>,
+    done: Arc<(Mutex<()>, Condvar)>,
+}
+
+impl Drop for GlobalInFlightGuard {
+    fn drop(&mut self) {
+        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self
+                .done
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.done.1.notify_all();
+        }
+    }
+}
+
+enum BatchSink {
+    Dedicated(mpsc::Sender<Vec<Job>>),
+    Global {
+        pool: Arc<GlobalWriterPool>,
+        results: mpsc::Sender<Vec<Completion>>,
+        in_flight_done: Arc<(Mutex<()>, Condvar)>,
+        failure: Option<Arc<FailureSignal>>,
+        cancelled: Arc<AtomicBool>,
+    },
+}
+
 struct PendingBatch {
     jobs: Vec<Job>,
     bytes: usize,
-    sender: Option<mpsc::Sender<Vec<Job>>>,
+    sender: Option<BatchSink>,
     in_flight_batches: Arc<AtomicUsize>,
 }
 
@@ -29,14 +215,34 @@ impl PendingBatch {
         }
         let batch = std::mem::take(&mut self.jobs);
         self.bytes = 0;
-        let sender = self
+        let sink = self
             .sender
             .as_ref()
             .ok_or_else(|| io::Error::other("tarball file writers already stopped"))?;
         self.in_flight_batches.fetch_add(1, Ordering::AcqRel);
-        if sender.send(batch).is_err() {
-            self.in_flight_batches.fetch_sub(1, Ordering::AcqRel);
-            return Err(io::Error::other("tarball file writers disconnected").into());
+        match sink {
+            BatchSink::Dedicated(sender) => {
+                if sender.send(batch).is_err() {
+                    self.in_flight_batches.fetch_sub(1, Ordering::AcqRel);
+                    return Err(io::Error::other("tarball file writers disconnected").into());
+                }
+            }
+            BatchSink::Global {
+                pool,
+                results,
+                in_flight_done,
+                failure,
+                cancelled,
+            } => {
+                pool.dispatch(GlobalBatch {
+                    jobs: batch,
+                    results: results.clone(),
+                    in_flight: Arc::clone(&self.in_flight_batches),
+                    in_flight_done: Arc::clone(in_flight_done),
+                    failure: failure.clone(),
+                    cancelled: Arc::clone(cancelled),
+                });
+            }
         }
         Ok(())
     }
@@ -160,7 +366,7 @@ impl WriterSetup {
         } else {
             Self::AfterFiles {
                 count,
-                minimum: 256,
+                minimum: DEFAULT_WRITER_ACTIVATION_MIN_FILES,
                 failure: None,
                 #[cfg(test)]
                 hooks: TestHooks::default(),
@@ -444,6 +650,9 @@ impl PendingEntries {
 pub(super) struct WriterPool {
     pending_batch: Arc<Mutex<PendingBatch>>,
     in_flight_batches: Arc<AtomicUsize>,
+    in_flight_done: Option<Arc<(Mutex<()>, Condvar)>>,
+    global_pool: Option<Arc<GlobalWriterPool>>,
+    cancelled: Option<Arc<AtomicBool>>,
     worker_count: usize,
     ready: mpsc::Receiver<Vec<Completion>>,
     buffered_completions: VecDeque<Completion>,
@@ -476,19 +685,67 @@ impl WriterPool {
         #[cfg(test)] hooks: TestHooks,
         failure: Option<Arc<FailureSignal>>,
     ) -> Result<Self, LpmError> {
-        let (sender, receiver) = mpsc::channel::<Vec<Job>>();
-        let receiver = Arc::new(Mutex::new(receiver));
+        #[cfg(test)]
+        let use_global = !hooks.has_any();
+        #[cfg(not(test))]
+        let use_global = true;
+
         let (completed, ready) = mpsc::channel::<Vec<Completion>>();
         let in_flight_batches = Arc::new(AtomicUsize::new(0));
+
+        if use_global {
+            let Some(global_pool) = GlobalWriterPool::try_global() else {
+                return Err(io::Error::other("failed to spawn global file writer threads").into());
+            };
+            let in_flight_done = Arc::new((Mutex::new(()), Condvar::new()));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let pending_batch = Arc::new(Mutex::new(PendingBatch {
+                jobs: Vec::new(),
+                bytes: 0,
+                sender: Some(BatchSink::Global {
+                    pool: Arc::clone(&global_pool),
+                    results: completed,
+                    in_flight_done: Arc::clone(&in_flight_done),
+                    failure: failure.clone(),
+                    cancelled: Arc::clone(&cancelled),
+                }),
+                in_flight_batches: Arc::clone(&in_flight_batches),
+            }));
+            if let Some(failure) = failure {
+                failure.attach_pending_batch(Arc::downgrade(&pending_batch));
+                failure.active.store(true, Ordering::Release);
+            }
+            let effective_workers = global_pool.worker_count.load(Ordering::Acquire).min(count);
+            return Ok(Self {
+                pending_batch,
+                in_flight_batches,
+                in_flight_done: Some(in_flight_done),
+                global_pool: Some(global_pool),
+                cancelled: Some(cancelled),
+                worker_count: effective_workers,
+                ready,
+                buffered_completions: VecDeque::with_capacity(JOB_BATCH_MAX_FILES),
+                workers: Vec::new(),
+                #[cfg(test)]
+                hooks,
+                admission: None,
+            });
+        }
+
+        let (sender, receiver) = mpsc::channel::<Vec<Job>>();
+        let receiver = Arc::new(Mutex::new(receiver));
         let pending_batch = Arc::new(Mutex::new(PendingBatch {
             jobs: Vec::new(),
             bytes: 0,
-            sender: Some(sender),
+            sender: Some(BatchSink::Dedicated(sender)),
             in_flight_batches: Arc::clone(&in_flight_batches),
         }));
         let mut pool = Self {
             pending_batch: Arc::clone(&pending_batch),
             in_flight_batches: Arc::clone(&in_flight_batches),
+            in_flight_done: None,
+            global_pool: None,
+            cancelled: None,
             worker_count: count,
             ready,
             buffered_completions: VecDeque::with_capacity(JOB_BATCH_MAX_FILES),
@@ -590,9 +847,13 @@ impl WriterPool {
         }
         batch.jobs.push(job);
         batch.bytes = batch.bytes.saturating_add(job_bytes);
-        // Dispatch immediately whenever fewer batches are queued/running than
-        // workers; accumulate up to JOB_BATCH_MAX_FILES while all workers have work.
-        let writer_idle = self.in_flight_batches.load(Ordering::Acquire) < self.worker_count;
+        // Dispatch immediately only when a worker is genuinely idle; otherwise
+        // accumulate up to JOB_BATCH_MAX_FILES / JOB_BATCH_MAX_BYTES to avoid
+        // single-file cross-thread context switches when pools share workers.
+        let writer_idle = match &self.global_pool {
+            Some(global) => global.has_idle_worker(),
+            None => self.in_flight_batches.load(Ordering::Acquire) < self.worker_count,
+        };
         if writer_idle
             || batch.jobs.len() >= JOB_BATCH_MAX_FILES
             || batch.bytes >= JOB_BATCH_MAX_BYTES
@@ -662,10 +923,25 @@ impl WriterPool {
             if flush_pending {
                 let _ = batch.flush();
             } else {
+                if let Some(cancelled) = &self.cancelled {
+                    cancelled.store(true, Ordering::Release);
+                }
                 batch.jobs.clear();
                 batch.bytes = 0;
             }
             batch.sender.take();
+        }
+        if let Some(done) = &self.in_flight_done {
+            let mut guard = done
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while self.in_flight_batches.load(Ordering::Acquire) > 0 {
+                guard = done
+                    .1
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
         }
         let mut failed = false;
         for worker in self.workers.drain(..) {
@@ -733,6 +1009,18 @@ pub(super) struct TestHooks {
     pub after_write: Option<AfterWrite>,
     pub on_exit: Option<Arc<dyn Fn() + Send + Sync>>,
     pub observer: Option<TestObserver>,
+}
+
+#[cfg(test)]
+impl TestHooks {
+    fn has_any(&self) -> bool {
+        self.before_spawn.is_some()
+            || self.before_open.is_some()
+            || self.before_write.is_some()
+            || self.after_write.is_some()
+            || self.on_exit.is_some()
+            || self.observer.is_some()
+    }
 }
 
 #[cfg(test)]

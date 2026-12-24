@@ -510,10 +510,28 @@ impl StreamedTreeBuilder {
 /// a file without a stamp, a path that isn't a plain relative path, two
 /// records for one path, or a file inside a root directory named like store
 /// metadata. Walk the tree then.
+#[cfg(all(test, unix))]
 pub(crate) fn extracted_tree_integrities(
     tree: &ExtractedTree,
     with_clone_preserved: bool,
 ) -> Option<(TreeIntegrities, Option<ClonePreservedDigests>)> {
+    extracted_tree_integrities_with_source_content(tree, with_clone_preserved, None)
+}
+
+/// Like [`extracted_tree_integrities`], but when `source_content_override` is
+/// `Some(source_object_integrity)` (under `ObjectIntegrityPolicy::Source`),
+/// skips the `EntryDigestV2` `content_root` SHA-256 and records the
+/// source-derived content identity directly; future `Tree` policy or `--deep`
+/// verification upgrades the baseline on demand via
+/// `source_object_lacks_tree_baseline`.
+pub(crate) fn extracted_tree_integrities_with_source_content(
+    tree: &ExtractedTree,
+    with_clone_preserved: bool,
+    source_content_override: Option<String>,
+) -> Option<(TreeIntegrities, Option<ClonePreservedDigests>)> {
+    if source_content_override.is_none() && !tree.digests_computed {
+        return None;
+    }
     enum Entry<'a> {
         Directory(&'a ExtractedDirStamp),
         File(&'a ExtractedFileDigest, &'a ExtractedFileStamp),
@@ -548,8 +566,11 @@ pub(crate) fn extracted_tree_integrities(
         return None;
     }
 
-    let mut content_root = Sha256::new();
-    content_root.update(b"lpm-tree-entry-digest-v2\0");
+    let mut content_root = source_content_override.is_none().then(|| {
+        let mut h = Sha256::new();
+        h.update(b"lpm-tree-entry-digest-v2\0");
+        h
+    });
     let mut metadata_hasher = if with_clone_preserved {
         TreeMetadataHasher::with_clone_preserved()
     } else {
@@ -571,14 +592,9 @@ pub(crate) fn extracted_tree_integrities(
         match entry {
             Entry::Directory(directory) => {
                 stats.dir_count = stats.dir_count.saturating_add(1);
-                hash_entry_digest_record(
-                    &mut content_root,
-                    b"dir",
-                    &relative,
-                    directory.mode,
-                    0,
-                    None,
-                );
+                if let Some(root) = content_root.as_mut() {
+                    hash_entry_digest_record(root, b"dir", &relative, directory.mode, 0, None);
+                }
                 metadata_hasher.update_fields(
                     b"dir",
                     &relative,
@@ -592,14 +608,16 @@ pub(crate) fn extracted_tree_integrities(
             Entry::File(file, stamp) => {
                 stats.file_count = stats.file_count.saturating_add(1);
                 stats.unpacked_bytes = stats.unpacked_bytes.saturating_add(stamp.size);
-                hash_entry_digest_record(
-                    &mut content_root,
-                    b"file",
-                    &relative,
-                    stamp.mode,
-                    stamp.size,
-                    Some(&file.blake3_digest),
-                );
+                if let Some(root) = content_root.as_mut() {
+                    hash_entry_digest_record(
+                        root,
+                        b"file",
+                        &relative,
+                        stamp.mode,
+                        stamp.size,
+                        Some(&file.blake3_digest),
+                    );
+                }
                 metadata_hasher.update_fields(
                     b"file",
                     &relative,
@@ -618,13 +636,21 @@ pub(crate) fn extracted_tree_integrities(
     } else {
         (metadata_hasher.finish(), None)
     };
+    let (content, content_schema) = match (source_content_override, content_root) {
+        (Some(source_content), _) => (source_content, TreeContentSchema::SequentialV1),
+        (None, Some(root)) => (
+            format!("sha256-{}", hex::encode(root.finalize())),
+            TreeContentSchema::EntryDigestV2,
+        ),
+        (None, None) => unreachable!("content_root is initialized whenever override is None"),
+    };
     Some((
         TreeIntegrities {
-            content: format!("sha256-{}", hex::encode(content_root.finalize())),
+            content,
             metadata: metadata.metadata,
             metadata_no_ctime: metadata.metadata_no_ctime,
             stats,
-            content_schema: TreeContentSchema::EntryDigestV2,
+            content_schema,
         },
         preserved,
     ))
@@ -704,6 +730,20 @@ pub(crate) fn compute_tree_metadata_integrities(
     compute_tree_metadata_integrities_portable(dir)
 }
 
+/// Like [`compute_tree_metadata_integrities`], while also collecting
+/// `ObjectTreeStats` (`file_count`, `dir_count`, `unpacked_bytes`) in the same
+/// directory walk. Used on fallback paths (such as Windows, where
+/// `ExtractedTree::directories` is `None`) under lazy `EntryDigestV2` so
+/// extraction telemetry and tests receive accurate tree counts.
+pub(crate) fn compute_tree_metadata_integrities_with_stats(
+    dir: &Path,
+) -> Result<(TreeMetadataDigests, ObjectTreeStats), LpmError> {
+    let mut metadata_hasher = TreeMetadataHasher::new();
+    let mut stats = ObjectTreeStats::default();
+    hash_object_tree_dir(dir, dir, None, &mut metadata_hasher, Some(&mut stats))?;
+    Ok((metadata_hasher.finish(), stats))
+}
+
 /// Walk `dir` for a link's warm check: its clone digest and latest change
 /// time, plus its strict digests and whole-second digest when wanted.
 pub(crate) fn compute_tree_clone_check(
@@ -742,6 +782,94 @@ pub(crate) fn compute_tree_metadata_integrity(dir: &Path) -> Result<String, LpmE
         ),
     }
     metadata_walk::tree_metadata_integrity(dir, metadata_walk::MetadataReader::Portable)
+}
+
+/// Slow-path fallback used by `store verify --deep` on self-adopted link
+/// entries: recomputes the strict metadata digest while skipping root-level
+/// OS file-manager metadata files (`.DS_Store`, `Thumbs.db`, `desktop.ini`)
+/// so dropping one beside a package's own files does not falsely flag the
+/// package's files as altered.
+pub(crate) fn compute_tree_metadata_integrity_ignoring_os_junk(
+    dir: &Path,
+) -> Result<String, LpmError> {
+    let mut metadata_hasher = TreeMetadataHasher::strict_only();
+    let mut relative = Vec::new();
+    let mut bulk_buffer = Vec::new();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let root_fd = has_persistent_root_fd_headroom()
+        .then(|| open_root_dir_fd(dir).ok())
+        .flatten();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let root_identity =
+        dir_identity_before_walk(dir, root_fd.as_ref().map(std::os::fd::AsFd::as_fd));
+    let entries = read_object_tree_entries_for_walk(
+        dir,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        root_fd.as_ref().map(std::os::fd::AsFd::as_fd),
+        dir,
+        &mut bulk_buffer,
+    )?;
+    let mut path = dir.to_path_buf();
+    for entry in entries {
+        if entry
+            .name
+            .to_str()
+            .is_some_and(|name| matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini"))
+        {
+            continue;
+        }
+        let entry_name = &entry.name;
+        let relative_len = relative.len();
+        push_os_str_bytes(&mut relative, entry_name);
+        let mut path_pushed = false;
+        let result = if entry.kind == ObjectTreeEntryKind::Symlink {
+            path.push(entry_name);
+            path_pushed = true;
+            let target = std::fs::read_link(&path).map_err(|e| {
+                LpmError::Store(format!(
+                    "failed to read virtual-store object symlink {}: {e}",
+                    path.display()
+                ))
+            })?;
+            let mut target_bytes = Vec::new();
+            push_os_str_bytes(&mut target_bytes, target.as_os_str());
+            metadata_hasher.update_record(b"symlink", relative.as_slice(), &entry, &target_bytes);
+            Ok(())
+        } else if entry.kind == ObjectTreeEntryKind::Directory {
+            path.push(entry_name);
+            path_pushed = true;
+            metadata_hasher.update_record(b"dir", relative.as_slice(), &entry, &[]);
+            hash_object_tree_dir_inner(
+                dir,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                root_fd.as_ref().map(std::os::fd::AsFd::as_fd),
+                &path,
+                &mut relative,
+                None,
+                &mut metadata_hasher,
+                None,
+                &mut bulk_buffer,
+            )
+        } else if entry.kind == ObjectTreeEntryKind::File {
+            metadata_hasher.update_record(b"file", relative.as_slice(), &entry, &[]);
+            Ok(())
+        } else {
+            path.push(entry_name);
+            path_pushed = true;
+            Err(LpmError::Store(format!(
+                "unsupported virtual-store object entry type at {}",
+                path.display()
+            )))
+        };
+        relative.truncate(relative_len);
+        if path_pushed {
+            path.pop();
+        }
+        result?;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    verify_root_identity_after_walk(dir, root_identity)?;
+    Ok(metadata_hasher.finish_strict())
 }
 
 #[cfg(target_os = "macos")]

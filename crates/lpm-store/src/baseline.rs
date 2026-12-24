@@ -336,7 +336,7 @@ impl V2BaselineIndex {
                 );
                 continue;
             }
-            let Ok(pristine_dir) = store_v2.paths().object_dir(&meta_sri) else {
+            let Ok(pristine_dir) = store_v2.paths().resolved_object_dir(&meta_sri) else {
                 continue;
             };
             if !is_real_directory(&pristine_dir) {
@@ -459,7 +459,8 @@ impl V2BaselineIndex {
                 if !is_real_directory(&package_dir) {
                     continue;
                 }
-                let Ok(pristine_dir) = store_v2.paths().object_dir(&meta.source_sri) else {
+                let Ok(pristine_dir) = store_v2.paths().resolved_object_dir(&meta.source_sri)
+                else {
                     continue;
                 };
                 if !is_real_directory(&pristine_dir) {
@@ -899,7 +900,7 @@ fn find_installed_package_baseline_impl(
             if !is_real_directory(&package_dir) {
                 continue;
             }
-            let pristine_dir = match store_v2.paths().object_dir(&meta.source_sri) {
+            let pristine_dir = match store_v2.paths().resolved_object_dir(&meta.source_sri) {
                 Ok(path) if is_real_directory(&path) => path,
                 Ok(path) => {
                     invalid_object.get_or_insert(path);
@@ -1004,7 +1005,7 @@ pub fn find_v2_baseline_for_package_dir(
         let Some(entry) = link_entry_for_package_dir(&store, package_dir) else {
             continue;
         };
-        let Ok(pristine_dir) = store.paths().object_dir(&entry.meta.source_sri) else {
+        let Ok(pristine_dir) = store.paths().resolved_object_dir(&entry.meta.source_sri) else {
             continue;
         };
         if !is_real_directory(&pristine_dir) {
@@ -1633,7 +1634,7 @@ mod tests {
     fn v2_baseline_index_hits_populated_link_entry() {
         let dir = tempfile::tempdir().unwrap();
         let lpm_root = lpm_common::LpmRoot::from_dir(dir.path());
-        let store = V2Store::from_lpm_root(&lpm_root);
+        let store = V2Store::from_lpm_root(&lpm_root).without_direct_link_rename();
 
         let sri = synthetic_sri(b"baseline_index/lodash");
         write_object(
@@ -2501,7 +2502,7 @@ mod tests {
     fn find_v2_baseline_for_package_dir_resolves_link_entry_without_project_walk() {
         let temp = tempfile::tempdir().unwrap();
         let lpm_root = lpm_common::LpmRoot::from_dir(temp.path().join("lpm"));
-        let store = V2Store::from_lpm_root(&lpm_root);
+        let store = V2Store::from_lpm_root(&lpm_root).without_direct_link_rename();
         let key = std::sync::Arc::new(sample_key("demo-patch-pkg", "1.0.0"));
         let sri = synthetic_sri(b"direct-v2-baseline/demo");
         write_object(

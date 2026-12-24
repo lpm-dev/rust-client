@@ -2120,7 +2120,10 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                             &downloaded.sha512_sri,
                                             Some(&downloaded.sri),
                                         )?;
-                                    Ok((store_v2.paths().object_dir(&integrity)?, integrity))
+                                    Ok((
+                                        store_v2.paths().resolved_object_dir(&integrity)?,
+                                        integrity,
+                                    ))
                                 } else {
                                     let package_dir = store.store_tarball_at_cas_path_from_file(
                                         &downloaded.sri,
@@ -2393,7 +2396,10 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                             &downloaded.sha512_sri,
                                             None,
                                         )?;
-                                    Ok((store_v2.paths().object_dir(&integrity)?, integrity))
+                                    Ok((
+                                        store_v2.paths().resolved_object_dir(&integrity)?,
+                                        integrity,
+                                    ))
                                 } else {
                                     let cas_path = store.store_tarball_at_cas_path_from_file(
                                         &downloaded.sri,

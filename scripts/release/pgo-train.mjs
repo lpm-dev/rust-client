@@ -367,6 +367,39 @@ function buildSyntheticCorpus() {
       },
     });
   }
+  // Realistic multi-MB, multi-hundred-file package so PGO profiles WriterPool,
+  // multi-MB libdeflate/inflate, large-buffer SHA-512, and direct-rename paths.
+  specs.push({
+    name: '@acme/heavy-framework',
+    hasBin: true,
+    heavy: true,
+    deps: {
+      '@acme/peer-host': '^2.0.0',
+      'mid-0': '^2.0.0',
+    },
+    peers: {},
+  });
+  // Realistic 220-version packument so PGO profiles large metadata parsing,
+  // gzip decompression, and ManifestProjection encode/decode hot paths.
+  specs.push({
+    name: '@acme/large-packument',
+    hasBin: false,
+    manyVersions: true,
+    deps: {
+      'leaf-0': '^1.4.0',
+      'leaf-1': '^1.4.0',
+    },
+    peers: {},
+  });
+
+  const heavyChunk = `${'export const chunk = "0123456789abcdef";\n'.repeat(320)}`;
+  const manyVersionsList = [];
+  for (let minor = 0; minor < 22; minor += 1) {
+    for (let patch = 0; patch < 10; patch += 1) {
+      manyVersionsList.push(`1.${minor}.${patch}`);
+    }
+  }
+  manyVersionsList.push('2.0.0-rc.1', '2.1.0');
 
   const packages = new Map();
   const tarballs = new Map();
@@ -378,8 +411,9 @@ function buildSyntheticCorpus() {
       modified: '2025-12-01T00:00:00.000Z',
     };
     const safeName = spec.name.replace(/^@/, '').replace(/\//g, '-');
-    for (let vi = 0; vi < versions.length; vi += 1) {
-      const version = versions[vi];
+    const pkgVersions = spec.manyVersions ? manyVersionsList : versions;
+    for (let vi = 0; vi < pkgVersions.length; vi += 1) {
+      const version = pkgVersions[vi];
       const pkgJson = {
         name: spec.name,
         version,
@@ -407,6 +441,30 @@ function buildSyntheticCorpus() {
           content: `# ${spec.name}\n\nSynthetic offline training package ${spec.name}@${version}.\n${'payload '.repeat(64)}\n`,
         },
       ];
+      if (spec.heavy && version === '2.1.0') {
+        for (let fi = 0; fi < 320; fi += 1) {
+          files.push({
+            path: `package/dist/chunks/chunk-${String(fi).padStart(3, '0')}.js`,
+            content: `// ${spec.name}@${version} chunk ${fi}\n${heavyChunk}`,
+          });
+        }
+        // Include an ~8.5 MiB deterministic incompressible blob so the gzipped
+        // tarball exceeds `MAX_HYBRID_BUFFERED_COMPRESSED_SIZE` (8 MiB) and
+        // exercises the pipelined streaming extractor during PGO training.
+        const blobSize = 8_900_000;
+        const blob = Buffer.allocUnsafe(blobSize);
+        let state = 0x9e3779b9;
+        for (let offset = 0; offset < blobSize; offset += 4) {
+          state ^= state << 13;
+          state ^= state >>> 17;
+          state ^= state << 5;
+          blob.writeUInt32LE(state >>> 0, offset);
+        }
+        files.push({
+          path: 'package/dist/native-payload.bin',
+          content: blob,
+        });
+      }
       if (spec.hasBin) {
         const binName = `${safeName}-cli`;
         pkgJson.bin = { [binName]: 'bin/cli.js' };
@@ -446,6 +504,11 @@ function buildSyntheticCorpus() {
 
 function startRegistryServer(corpus) {
   let baseUrl = '';
+  const stats = {
+    notModified304: 0,
+    gzipMetadata: 0,
+    largeTarballs: 0,
+  };
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
     const pathname = reqUrl.pathname;
@@ -455,6 +518,9 @@ function startRegistryServer(corpus) {
         res.writeHead(404);
         res.end('Not found');
         return;
+      }
+      if (tgz.length > 8 * 1024 * 1024) {
+        stats.largeTarballs += 1;
       }
       res.writeHead(200, {
         'content-type': 'application/octet-stream',
@@ -500,8 +566,30 @@ function startRegistryServer(corpus) {
       }),
       'utf8',
     );
+    const etag = `"pgo-${crypto.createHash('sha1').update(entry.name).digest('hex').slice(0, 16)}"`;
+    const ifNoneMatch = String(req.headers['if-none-match'] ?? '').trim();
+    if (ifNoneMatch === etag || ifNoneMatch === `W/${etag}`) {
+      stats.notModified304 += 1;
+      res.writeHead(304, { etag });
+      res.end();
+      return;
+    }
+    const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
+    if (payload.length >= 16384 && acceptEncoding.includes('gzip')) {
+      stats.gzipMetadata += 1;
+      const gz = zlib.gzipSync(payload, { level: 1 });
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+        etag,
+        'content-length': String(gz.length),
+      });
+      res.end(gz);
+      return;
+    }
     res.writeHead(200, {
       'content-type': 'application/json',
+      etag,
       'content-length': String(payload.length),
     });
     res.end(payload);
@@ -518,6 +606,7 @@ function startRegistryServer(corpus) {
       baseUrl = `http://127.0.0.1:${addr.port}`;
       resolve({
         baseUrl,
+        stats,
         close: () => new Promise((done) => server.close(() => done())),
       });
     });
@@ -534,6 +623,8 @@ function writeSingleProject(dir, registryUrl) {
   fs.writeFileSync(path.join(dir, '.npmrc'), `registry=${registryUrl}/\n`, 'utf8');
   const dependencies = {
     '@acme/peer-host': '^2.0.0',
+    '@acme/heavy-framework': '^2.0.0',
+    '@acme/large-packument': '^2.0.0',
   };
   for (let i = 0; i < 8; i += 1) {
     dependencies[`app-lib-${i}`] = '^2.0.0';
@@ -871,6 +962,29 @@ async function main() {
       await runLpm(opts.lpmBin, installFlags, singleDir, env, `single-fresh-warm-${i + 1}`);
     }
 
+    log('single-package: expired-metadata 304 revalidation');
+    {
+      const metaCacheDir = path.join(lpmHome, 'cache', 'metadata');
+      if (fs.existsSync(metaCacheDir)) {
+        const oldTime = new Date(Date.now() - 86_400_000);
+        const touchOld = (dir) => {
+          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+              touchOld(full);
+            } else if (entry.isFile()) {
+              fs.utimesSync(full, oldTime, oldTime);
+            }
+          }
+        };
+        touchOld(metaCacheDir);
+      }
+      rmSafe(path.join(singleDir, 'node_modules'));
+      rmSafe(path.join(singleDir, 'lpm.lock'));
+      rmSafe(path.join(singleDir, 'lpm.lockb'));
+      await runLpm(opts.lpmBin, installFlags, singleDir, env, 'single-expired-304');
+    }
+
     log('single-package: ci-warm (--frozen-lockfile) x5');
     for (let i = 0; i < 5; i += 1) {
       rmSafe(path.join(singleDir, 'node_modules'));
@@ -910,10 +1024,32 @@ async function main() {
       await runLpm(opts.lpmBin, args, wsDir, env, `ws-ci-warm-${i + 1}`);
     }
 
+    log('workspace monorepo: ci-cold (--frozen-lockfile)');
+    cleanWorkspaceNodeModules(wsDir);
+    rmSafe(path.join(lpmHome, 'store'));
+    rmSafe(path.join(lpmHome, 'cache'));
+    await runLpm(opts.lpmBin, [...installFlags, '--frozen-lockfile'], wsDir, env, 'ws-ci-cold');
+
     log('workspace monorepo: up-to-date x3');
     for (let i = 0; i < 3; i += 1) {
       await runLpm(opts.lpmBin, installFlags, wsDir, env, `ws-up-to-date-${i + 1}`);
     }
+
+    assert.ok(
+      server.stats.notModified304 > 0,
+      `expected 304 conditional metadata revalidation hits > 0, got ${server.stats.notModified304}`,
+    );
+    assert.ok(
+      server.stats.gzipMetadata > 0,
+      `expected gzip metadata responses > 0, got ${server.stats.gzipMetadata}`,
+    );
+    assert.ok(
+      server.stats.largeTarballs > 0,
+      `expected >8 MiB tarball responses > 0, got ${server.stats.largeTarballs}`,
+    );
+    log(
+      `verified PGO paths: 304=${server.stats.notModified304} gzip=${server.stats.gzipMetadata} large_tgz=${server.stats.largeTarballs}`,
+    );
 
     if (opts.profrawDir) {
       const files = fs.readdirSync(opts.profrawDir).filter((f) => f.endsWith('.profraw'));
