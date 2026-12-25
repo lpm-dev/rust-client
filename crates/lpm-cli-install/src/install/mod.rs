@@ -1786,6 +1786,7 @@ async fn run_install_pipeline(
     // its lock and before its coordinator snapshots them.
     let allow_member_conflict_repair = frozen_lockfile != FrozenLockfileMode::Always
         && !(frozen_lockfile == FrozenLockfileMode::Auto && validation::install_running_in_ci());
+    let guard_member_lockfile = frozen_lockfile != FrozenLockfileMode::Always;
     let verified: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<InstallCompletion, LpmError>> + Send + '_>,
     > = Box::pin(lockfile_libc::scope_verification(
@@ -1800,6 +1801,7 @@ async fn run_install_pipeline(
                 true,
                 allow_member_conflict_repair,
                 json_output,
+                guard_member_lockfile,
             ),
         ),
     ));

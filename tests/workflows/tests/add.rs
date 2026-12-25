@@ -9892,7 +9892,7 @@ async fn add_failed_external_pm_install_rolls_back_mutated_and_newly_created_loc
     let fake_pnpm = fake_bin.path().join("pnpm");
     std::fs::write(
         &fake_pnpm,
-        "#!/bin/sh\necho 'partial-failed-lockfile' > pnpm-lock.yaml\nexit 1\n",
+        "#!/bin/sh\necho invoked > pnpm-invoked.marker\necho 'partial-failed-lockfile' > pnpm-lock.yaml\nexit 1\n",
     )
     .unwrap();
     std::fs::set_permissions(&fake_pnpm, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -9910,6 +9910,10 @@ async fn add_failed_external_pm_install_rolls_back_mutated_and_newly_created_loc
         .args(["add", source_pkg, "--pm", "pnpm", "--yes", "--no-skills"])
         .assert()
         .failure();
+    assert!(
+        project_existing.file_exists("pnpm-invoked.marker"),
+        "fake pnpm must actually have run"
+    );
     assert_eq!(
         project_existing.read_file("pnpm-lock.yaml"),
         "# original lockfile\n"
@@ -9927,6 +9931,10 @@ async fn add_failed_external_pm_install_rolls_back_mutated_and_newly_created_loc
         .args(["add", source_pkg, "--pm", "pnpm", "--yes", "--no-skills"])
         .assert()
         .failure();
+    assert!(
+        project_missing.file_exists("pnpm-invoked.marker"),
+        "fake pnpm must actually have run"
+    );
     assert!(!project_missing.file_exists("pnpm-lock.yaml"));
     assert!(
         !project_missing

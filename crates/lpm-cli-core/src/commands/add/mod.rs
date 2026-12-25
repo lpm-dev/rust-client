@@ -635,6 +635,23 @@ fn reconcile_stale_dependencies(
     Ok(removed)
 }
 
+fn guard_written_source_state_paths(
+    state_paths: &[PathBuf; 2],
+    written_state_bytes: Option<&[u8]>,
+    transaction: &mut crate::manifest_tx::ManifestTransaction,
+) -> Result<(), LpmError> {
+    let [current_path, legacy_path] = state_paths;
+    match written_state_bytes {
+        Some(bytes) => transaction.restore_only_if_unchanged(current_path, bytes),
+        None => transaction.restore_only_if_missing(current_path),
+    }
+    .map_err(LpmError::Io)?;
+    transaction
+        .restore_only_if_missing(legacy_path)
+        .map_err(LpmError::Io)?;
+    Ok(())
+}
+
 fn snapshot_lockfiles_for_install(
     project_dir: &Path,
     effective_pm: PackageManager,
@@ -2230,17 +2247,13 @@ async fn run_locked(
     for (path, bytes) in added_sources_state_snapshot.files {
         match bytes {
             Some(bytes) => {
-                tx.snapshot_path_with_bytes_if_unchanged(&path, bytes.clone())?;
-                tx.restore_only_if_unchanged(&path, &bytes)
+                let guard_bytes = bytes.clone();
+                tx.snapshot_path_with_bytes_if_unchanged(&path, bytes)
+                    .and_then(|()| tx.restore_only_if_unchanged(&path, &guard_bytes))
             }
-            None if path.symlink_metadata().is_ok() => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{} changed since it was read", path.display()),
-            )),
-            None => {
-                tx.snapshot_optional_path_with_bytes(&path, None)?;
-                tx.restore_only_if_current(&path)
-            }
+            None => tx
+                .snapshot_optional_path_with_bytes(&path, None)
+                .and_then(|()| tx.restore_only_if_missing(&path)),
         }
         .map_err(|error| {
             LpmError::Io(std::io::Error::new(
@@ -2679,6 +2692,7 @@ async fn run_locked(
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
             yielded: Vec::new(),
+            ran_install: false,
         }
     } else {
         let count = planned_dependency_entries.len();
@@ -2693,6 +2707,7 @@ async fn run_locked(
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
             yielded: Vec::new(),
+            ran_install: false,
         }
     };
     // Every other record that lists an entry this add rewrote follows it,
@@ -2707,9 +2722,9 @@ async fn run_locked(
         }
     }
     let installed_with_lpm = effective_pm == PackageManager::Lpm
-        && (!removed_stale_dependencies.is_empty() || !dependency_outcome.requirements.is_empty());
+        && (!removed_stale_dependencies.is_empty() || dependency_outcome.ran_install);
     let mut completion = dependency_outcome.completion;
-    if !removed_stale_dependencies.is_empty() && dependency_outcome.requirements.is_empty() {
+    if !removed_stale_dependencies.is_empty() && !dependency_outcome.ran_install {
         let lockfile_paths = snapshot_lockfiles_for_install(project_dir, effective_pm, &mut tx)?;
         completion.merge(
             refresh_dependency_install(
@@ -2917,10 +2932,13 @@ async fn run_locked(
             ))
         })?;
     }
-    crate::added_sources_state::write_state(project_dir, &added_sources_state)?;
-    for path in &added_sources_state_paths {
-        tx.restore_only_if_current(path).map_err(LpmError::Io)?;
-    }
+    let written_state_bytes =
+        crate::added_sources_state::write_state_returning_bytes(project_dir, &added_sources_state)?;
+    guard_written_source_state_paths(
+        &added_sources_state_paths,
+        written_state_bytes.as_deref(),
+        &mut tx,
+    )?;
 
     let mut materialized_package_skills = false;
     if !no_skills && let AddTarget::Lpm(pkg) = &target {
@@ -2947,23 +2965,24 @@ async fn run_locked(
                 materialized_package_skills = true;
                 added_sources_state
                     .record_package_skill_materialization(&package_state_key, &short_name);
-                let provenance_result = added_sources_state_paths
-                    .iter()
-                    .try_for_each(|path| {
-                        tx.verify_guarded_path(path).map_err(|error| {
-                            LpmError::ProjectFile(format!(
-                                "project files changed during the transaction: {error}"
-                            ))
-                        })
-                    })
-                    .and_then(|()| {
-                        crate::added_sources_state::write_state(project_dir, &added_sources_state)
-                    })
-                    .and_then(|()| {
-                        added_sources_state_paths.iter().try_for_each(|path| {
-                            tx.restore_only_if_current(path).map_err(LpmError::Io)
-                        })
-                    });
+                for path in &added_sources_state_paths {
+                    tx.verify_guarded_path(path).map_err(|error| {
+                        LpmError::ProjectFile(format!(
+                            "project files changed during the transaction: {error}"
+                        ))
+                    })?;
+                }
+                let provenance_result = crate::added_sources_state::write_state_returning_bytes(
+                    project_dir,
+                    &added_sources_state,
+                )
+                .and_then(|written_bytes| {
+                    guard_written_source_state_paths(
+                        &added_sources_state_paths,
+                        written_bytes.as_deref(),
+                        &mut tx,
+                    )
+                });
                 if let Err(error) = provenance_result {
                     let warning = format!(
                         "package skills for {short_name} were materialized, but their cleanup provenance could not be recorded: {error}"

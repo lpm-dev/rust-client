@@ -227,6 +227,22 @@ impl WorkspaceLockfileCoordinator {
         allow_conflict_repair: bool,
         json_output: bool,
     ) -> Result<Self, LpmError> {
+        Self::new_with_conflict_repair_and_guard(
+            root,
+            legacy_importers,
+            allow_conflict_repair,
+            json_output,
+            None,
+        )
+    }
+
+    pub(super) fn new_with_conflict_repair_and_guard(
+        root: &Path,
+        legacy_importers: &[(String, PathBuf)],
+        allow_conflict_repair: bool,
+        json_output: bool,
+        initial_lockfile_fingerprint: Option<crate::manifest_tx::PathFingerprint>,
+    ) -> Result<Self, LpmError> {
         let path = root.join(lpm_lockfile::LOCKFILE_NAME);
         let mut repaired_conflict = false;
         let mut conflict_omitted_importers = BTreeSet::new();
@@ -472,7 +488,7 @@ impl WorkspaceLockfileCoordinator {
         );
         Ok(Self {
             root: root.to_path_buf(),
-            initial_lockfile_fingerprint: Mutex::new(None),
+            initial_lockfile_fingerprint: Mutex::new(initial_lockfile_fingerprint),
             repaired_conflict,
             existing,
             union_before_legacy_importers,
@@ -1552,7 +1568,6 @@ impl WorkspaceLockfileCoordinator {
                 captured: capture.then(|| Arc::new(union)),
             });
         }
-        self.verify_lockfile_unchanged(&path)?;
         let content = union.to_toml().map_err(lockfile_error)?;
         if content.len() as u64 > lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES {
             return Err(lockfile_error(lpm_lockfile::LockfileError::Io(format!(
@@ -1562,6 +1577,9 @@ impl WorkspaceLockfileCoordinator {
                 lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES
             ))));
         }
+        // Verify the lockfile immediately before disk publication (after
+        // serialization and cap checks) to minimize the verify-to-write window.
+        self.verify_lockfile_unchanged(&path)?;
         // Remove obsolete `lpm.lockb` BEFORE publishing the authoritative
         // `lpm.lock` so a cleanup failure (e.g. a directory named `lpm.lockb`)
         // aborts before `lpm.lock` changes on disk.
@@ -1602,27 +1620,6 @@ impl WorkspaceLockfileCoordinator {
         }
     }
 
-    /// Snapshot the root `lpm.lock` fingerprint (fail-closed, bounded, nofollow)
-    /// so commit aborts without clobbering concurrent external edits.
-    pub(super) fn arm_lockfile_guard(&self) -> Result<(), LpmError> {
-        let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
-        let fingerprint = crate::manifest_tx::PathFingerprint::from_path_capped(
-            &path,
-            self.lockfile_fingerprint_cap(),
-        )
-        .map_err(|error| {
-            LpmError::ProjectFile(format!(
-                "failed to fingerprint workspace lockfile {}: {error}",
-                path.display()
-            ))
-        })?;
-        *self
-            .initial_lockfile_fingerprint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fingerprint);
-        Ok(())
-    }
-
     fn verify_lockfile_unchanged(&self, path: &Path) -> Result<(), LpmError> {
         let expected = *self
             .initial_lockfile_fingerprint
@@ -1630,7 +1627,7 @@ impl WorkspaceLockfileCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(expected) = expected {
             let matches = expected
-                .matches_path_capped(path, self.lockfile_fingerprint_cap())
+                .matches_path_following_capped(path, self.lockfile_fingerprint_cap())
                 .map_err(|error| {
                     LpmError::ProjectFile(format!(
                         "failed to verify workspace lockfile before commit: {error}"
@@ -1645,6 +1642,28 @@ impl WorkspaceLockfileCoordinator {
         }
         Ok(())
     }
+}
+
+/// Capture the root `lpm.lock` fingerprint BEFORE reading or verifying it so
+/// non-regular files (e.g. FIFOs) fail immediately via `O_NONBLOCK`, oversized
+/// files fail before hashing, symlinked lockfiles follow consistently with
+/// `Lockfile::read_shared`, and any edit between read and commit fails closed.
+pub(super) fn capture_workspace_lockfile_fingerprint(
+    root: &Path,
+    allow_conflict_repair: bool,
+) -> Result<crate::manifest_tx::PathFingerprint, LpmError> {
+    let path = root.join(lpm_lockfile::LOCKFILE_NAME);
+    let cap = if allow_conflict_repair {
+        lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES.saturating_mul(3)
+    } else {
+        lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES
+    };
+    crate::manifest_tx::PathFingerprint::from_path_following_capped(&path, cap).map_err(|error| {
+        LpmError::ProjectFile(format!(
+            "failed to fingerprint workspace lockfile {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2130,7 +2149,7 @@ pub async fn scope_member_install<F, T>(project_dir: &Path, future: F) -> Result
 where
     F: Future<Output = Result<T, LpmError>>,
 {
-    scope_member_install_with_options(project_dir, future, true, false, false).await
+    scope_member_install_with_options(project_dir, future, true, false, false, true).await
 }
 
 pub async fn scope_member_install_with_options<F, T>(
@@ -2139,6 +2158,7 @@ pub async fn scope_member_install_with_options<F, T>(
     require_projection: bool,
     allow_conflict_repair: bool,
     json_output: bool,
+    guard_lockfile: bool,
 ) -> Result<T, LpmError>
 where
     F: Future<Output = Result<T, LpmError>>,
@@ -2149,6 +2169,7 @@ where
         require_projection,
         allow_conflict_repair,
         json_output,
+        guard_lockfile,
     )
     .await
 }
@@ -2160,7 +2181,8 @@ pub async fn scope_member_source_delivery<F, T>(
 where
     F: Future<Output = Result<T, LpmError>>,
 {
-    scope_member_install_with_projection_requirement(project_dir, future, false, true, false).await
+    scope_member_install_with_projection_requirement(project_dir, future, false, true, false, true)
+        .await
 }
 
 async fn scope_member_install_with_projection_requirement<F, T>(
@@ -2169,6 +2191,7 @@ async fn scope_member_install_with_projection_requirement<F, T>(
     require_projection: bool,
     allow_conflict_repair: bool,
     json_output: bool,
+    guard_lockfile: bool,
 ) -> Result<T, LpmError>
 where
     F: Future<Output = Result<T, LpmError>>,
@@ -2248,14 +2271,19 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?;
         let legacy_lockfiles = legacy_lockfile_paths(&legacy_importers);
+        let initial_lockfile_fingerprint = guard_lockfile
+            .then(|| capture_workspace_lockfile_fingerprint(&workspace.root, allow_conflict_repair))
+            .transpose()?;
         super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
-        let coordinator = Arc::new(WorkspaceLockfileCoordinator::new_with_conflict_repair(
-            &workspace.root,
-            &legacy_importers,
-            allow_conflict_repair,
-            json_output,
-        )?);
-        coordinator.arm_lockfile_guard()?;
+        let coordinator = Arc::new(
+            WorkspaceLockfileCoordinator::new_with_conflict_repair_and_guard(
+                &workspace.root,
+                &legacy_importers,
+                allow_conflict_repair,
+                json_output,
+                initial_lockfile_fingerprint,
+            )?,
+        );
         let transaction_root = workspace.root.clone();
         let (result, remove_legacy_importers) = ACTIVE_TRANSACTION
             .scope(
@@ -2407,14 +2435,20 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?;
         let legacy_lockfiles = legacy_lockfile_paths(&legacy_importers);
-        super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
-        let coordinator = Arc::new(WorkspaceLockfileCoordinator::new_with_conflict_repair(
+        let initial_lockfile_fingerprint = Some(capture_workspace_lockfile_fingerprint(
             &workspace.root,
-            &legacy_importers,
             true,
-            false,
         )?);
-        coordinator.arm_lockfile_guard()?;
+        super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
+        let coordinator = Arc::new(
+            WorkspaceLockfileCoordinator::new_with_conflict_repair_and_guard(
+                &workspace.root,
+                &legacy_importers,
+                true,
+                false,
+                initial_lockfile_fingerprint,
+            )?,
+        );
         let (result, remove_legacy_importers) = ACTIVE_TRANSACTION
             .scope(
                 WorkspaceLockfileTransaction {
@@ -4569,6 +4603,134 @@ mod tests {
             std::fs::read_to_string(&member_pkg).unwrap(),
             original_pkg,
             "staged member package.json must roll back when lockfile commit fails"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_source_delivery_supports_symlinked_lockfile_and_detects_target_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let member = ws.join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"@ws/app"}"#).unwrap();
+
+        let real_lock = dir.path().join("real.lock");
+        let lockfile_link = ws.join(lpm_lockfile::LOCKFILE_NAME);
+        lpm_lockfile::Lockfile::new().write_all(&real_lock).unwrap();
+        std::os::unix::fs::symlink(&real_lock, &lockfile_link).unwrap();
+
+        // Unchanged symlinked root lockfile succeeds cleanly.
+        scope_member_source_delivery(&member, async { Ok::<_, LpmError>(()) })
+            .await
+            .expect("symlinked root lpm.lock should be accepted");
+
+        // Concurrent edit to the symlink target before commit is rejected.
+        let err = scope_member_source_delivery(&member, async {
+            let mut updated = lpm_lockfile::Lockfile::new();
+            add_exact_root(
+                &mut updated,
+                "staged-dep",
+                "1.0.0",
+                exact_package("staged-dep", "1.0.0", "staged-dep@1"),
+            );
+            assert!(stage(&updated));
+            let mut concurrent = std::fs::read(&real_lock).unwrap();
+            concurrent.extend_from_slice(b"\n# target edited\n");
+            std::fs::write(&real_lock, &concurrent).unwrap();
+            Ok::<_, LpmError>(())
+        })
+        .await
+        .expect_err("concurrent edit to symlink target must abort commit");
+        assert!(
+            err.to_string().contains("changed during the transaction"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn workspace_commit_fails_before_mutating_lockfile_when_obsolete_lockb_is_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        lpm_lockfile::Lockfile::new()
+            .write_all(&lockfile_path)
+            .unwrap();
+        let bytes_before = std::fs::read(&lockfile_path).unwrap();
+        std::fs::create_dir(dir.path().join(lpm_lockfile::OBSOLETE_BINARY_LOCKFILE_NAME)).unwrap();
+
+        let fp = capture_workspace_lockfile_fingerprint(dir.path(), false).unwrap();
+        let coordinator = WorkspaceLockfileCoordinator::new_with_conflict_repair_and_guard(
+            dir.path(),
+            &[],
+            false,
+            false,
+            Some(fp),
+        )
+        .unwrap();
+        let mut updated = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut updated,
+            "staged-dep",
+            "1.0.0",
+            exact_package("staged-dep", "1.0.0", "staged-dep@1"),
+        );
+        coordinator.stage(".", updated);
+
+        assert!(coordinator.commit(&[".".to_string()]).is_err());
+        assert_eq!(
+            std::fs::read(&lockfile_path).unwrap(),
+            bytes_before,
+            "lpm.lock must remain unchanged when removing obsolete lpm.lockb fails"
+        );
+    }
+
+    #[test]
+    fn workspace_pre_read_fingerprint_catches_edit_between_capture_and_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        lpm_lockfile::Lockfile::new()
+            .write_all(&lockfile_path)
+            .unwrap();
+
+        // Capture baseline BEFORE an external writer modifies lpm.lock.
+        let fp = capture_workspace_lockfile_fingerprint(dir.path(), true).unwrap();
+        let mut concurrent = std::fs::read(&lockfile_path).unwrap();
+        concurrent.extend_from_slice(b"\n# edited before parse\n");
+        std::fs::write(&lockfile_path, &concurrent).unwrap();
+
+        let coordinator = WorkspaceLockfileCoordinator::new_with_conflict_repair_and_guard(
+            dir.path(),
+            &[],
+            true,
+            false,
+            Some(fp),
+        )
+        .unwrap();
+        let mut updated = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut updated,
+            "staged-dep",
+            "1.0.0",
+            exact_package("staged-dep", "1.0.0", "staged-dep@1"),
+        );
+        coordinator.stage(".", updated);
+
+        let err = coordinator
+            .commit(&[".".to_string()])
+            .expect_err("edit after pre-read fingerprint must be rejected");
+        assert!(
+            err.to_string().contains("changed during the transaction"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            std::fs::read_to_string(&lockfile_path)
+                .unwrap()
+                .contains("# edited before parse")
         );
     }
 }

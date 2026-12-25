@@ -1044,14 +1044,32 @@ fn parse_state_skill_versions(path: &Path, bytes: &[u8]) -> Result<PackageSkillV
 /// Writes the state to `lpm-sources.json`, or removes the record when no
 /// package remains, and removes the earlier `.lpm/added-sources.json`.
 pub fn write_state(project_dir: &Path, state: &AddedSourcesState) -> Result<(), LpmError> {
+    write_state_returning_bytes(project_dir, state).map(|_| ())
+}
+
+/// Like [`write_state`], returning the exact bytes written to `lpm-sources.json`
+/// (or `None` when the file was removed) so callers can arm transaction guards
+/// in memory without re-reading disk.
+pub fn write_state_returning_bytes(
+    project_dir: &Path,
+    state: &AddedSourcesState,
+) -> Result<Option<Vec<u8>>, LpmError> {
     let path = state_path(project_dir);
     ensure_regular_or_missing(&path, "source package record")?;
-    if state.packages.is_empty() {
+    let legacy = if ensure_state_directory(project_dir, false)?.is_some() {
+        let legacy = legacy_state_path(project_dir);
+        ensure_regular_or_missing(&legacy, "added-source state")?;
+        Some(legacy)
+    } else {
+        None
+    };
+    let written_bytes = if state.packages.is_empty() {
         match crate::install_recovery::remove_source(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(LpmError::Io(error)),
         }
+        None
     } else {
         let mut body = serde_json::to_vec_pretty(&to_record(state)?).map_err(|error| {
             LpmError::Internal(format!("failed to serialize {FILENAME}: {error}"))
@@ -1067,17 +1085,16 @@ pub fn write_state(project_dir: &Path, state: &AddedSourcesState) -> Result<(), 
             file.write_all(&body)
         })
         .map_err(LpmError::Io)?;
-    }
-    if ensure_state_directory(project_dir, false)?.is_some() {
-        let legacy = legacy_state_path(project_dir);
-        ensure_regular_or_missing(&legacy, "added-source state")?;
+        Some(body)
+    };
+    if let Some(legacy) = legacy {
         match crate::install_recovery::remove_source(&legacy) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(LpmError::Io(error)),
         }
     }
-    Ok(())
+    Ok(written_bytes)
 }
 
 #[derive(Serialize, Deserialize)]

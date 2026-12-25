@@ -65,6 +65,8 @@ pub(super) struct DependencyOutcome {
     /// Entries this package owned that it removed, as the project has its
     /// own entry for the package in the section it now wants.
     pub yielded: Vec<super::plan::RemovedDependency>,
+    /// Whether `handle_dependencies` actually invoked `refresh_dependency_install`.
+    pub ran_install: bool,
 }
 
 /// A package.json entry other source packages rely on, as an add left it.
@@ -370,6 +372,7 @@ pub(super) async fn handle_dependencies(
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
             yielded: Vec::new(),
+            ran_install: false,
         });
     }
 
@@ -393,6 +396,7 @@ pub(super) async fn handle_dependencies(
                 completion: crate::commands::install::InstallCompletion::confirmed(),
                 moved: Vec::new(),
                 yielded: Vec::new(),
+                ran_install: false,
             });
         }
         Err(e) => {
@@ -863,6 +867,7 @@ pub(super) async fn handle_dependencies(
         completion,
         moved,
         yielded,
+        ran_install: true,
     })
 }
 
