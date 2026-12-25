@@ -1043,30 +1043,22 @@ fn parse_state_skill_versions(path: &Path, bytes: &[u8]) -> Result<PackageSkillV
 
 /// Writes the state to `lpm-sources.json`, or removes the record when no
 /// package remains, and removes the earlier `.lpm/added-sources.json`.
+#[cfg(test)]
 pub fn write_state(project_dir: &Path, state: &AddedSourcesState) -> Result<(), LpmError> {
     if ensure_state_directory(project_dir, false)?.is_some() {
         let legacy = legacy_state_path(project_dir);
         ensure_regular_or_missing(&legacy, "added-source state")?;
     }
-    let _ = write_primary_state(project_dir, state)?;
+    let body = serialize_primary_state(state)?;
+    write_primary_state_bytes(project_dir, body.as_deref())?;
     remove_legacy_state(project_dir)
 }
 
-/// Writes or removes `lpm-sources.json` only (without touching the legacy
-/// `.lpm/added-sources.json`), returning the exact bytes written (or `None`
-/// when removed) so callers can update transaction guards before legacy cleanup.
-pub fn write_primary_state(
-    project_dir: &Path,
-    state: &AddedSourcesState,
-) -> Result<Option<Vec<u8>>, LpmError> {
-    let path = state_path(project_dir);
-    ensure_regular_or_missing(&path, "source package record")?;
+/// Serializes `state` into the exact `lpm-sources.json` payload bytes (or
+/// `None` when no package remains), enforcing the size cap before any disk I/O
+/// so callers can perform serialization prior to their final pre-write guard.
+pub fn serialize_primary_state(state: &AddedSourcesState) -> Result<Option<Vec<u8>>, LpmError> {
     if state.packages.is_empty() {
-        match crate::install_recovery::remove_source(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(LpmError::Io(error)),
-        }
         return Ok(None);
     }
     let mut body = serde_json::to_vec_pretty(&to_record(state)?)
@@ -1078,9 +1070,28 @@ pub fn write_primary_state(
             lpm_common::STATE_FILE_SIZE_CAP_BYTES
         )));
     }
-    crate::install_recovery::write_source_with(&path, Some(0o644), |file| file.write_all(&body))
-        .map_err(LpmError::Io)?;
     Ok(Some(body))
+}
+
+/// Writes or removes `lpm-sources.json` using pre-serialized bytes from
+/// [`serialize_primary_state`] (without touching `.lpm/added-sources.json`).
+pub fn write_primary_state_bytes(project_dir: &Path, body: Option<&[u8]>) -> Result<(), LpmError> {
+    let path = state_path(project_dir);
+    ensure_regular_or_missing(&path, "source package record")?;
+    match body {
+        None => match crate::install_recovery::remove_source(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(LpmError::Io(error)),
+        },
+        Some(bytes) => {
+            crate::install_recovery::write_source_with(&path, Some(0o644), |file| {
+                file.write_all(bytes)
+            })
+            .map_err(LpmError::Io)?;
+        }
+    }
+    Ok(())
 }
 
 /// Validates and removes the legacy `.lpm/added-sources.json` file if present.

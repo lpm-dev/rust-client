@@ -57,8 +57,8 @@ impl LockedIntegrities {
         // the head of the file settles nearly every install without reading
         // the rest.
         let mut head = Vec::with_capacity(LOCKFILE_HEAD_BYTES);
-        match std::fs::File::open(&path) {
-            Ok(file) => {
+        match lpm_common::open_regular_file_nonblocking(&path) {
+            Ok((file, _)) => {
                 use std::io::Read as _;
                 file.take(LOCKFILE_HEAD_BYTES as u64)
                     .read_to_end(&mut head)
@@ -73,9 +73,11 @@ impl LockedIntegrities {
         {
             return Ok(None);
         }
-        let content =
-            lpm_common::read_text_file_capped(&path, lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES)
-                .map_err(|error| unreadable(&error))?;
+        let (content, _) = lpm_common::read_text_regular_file_capped_with_metadata(
+            &path,
+            lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
+        )
+        .map_err(|error| unreadable(&error))?;
         // Install would otherwise resolve again with nothing held to the
         // recorded integrities, as after a merge left conflict markers.
         let lockfile = lpm_lockfile::Lockfile::from_toml_shared(&content).map_err(|error| {

@@ -643,7 +643,20 @@ fn write_and_guard_source_state(
     transaction: &mut crate::manifest_tx::ManifestTransaction,
 ) -> Result<(), LpmError> {
     let [current_path, legacy_path] = state_paths;
-    let written_state_bytes = crate::added_sources_state::write_primary_state(project_dir, state)?;
+    // Serialize BEFORE the final pre-write guard check so large state records
+    // do not widen the verify-to-write window.
+    let written_state_bytes = crate::added_sources_state::serialize_primary_state(state)?;
+    transaction
+        .verify_guarded_path(current_path)
+        .map_err(|error| {
+            LpmError::ProjectFile(format!(
+                "project files changed during the transaction: {error}"
+            ))
+        })?;
+    crate::added_sources_state::write_primary_state_bytes(
+        project_dir,
+        written_state_bytes.as_deref(),
+    )?;
     // Update `lpm-sources.json`'s guard immediately after writing it so that
     // if legacy cleanup fails next, rollback still reverts our own write.
     match written_state_bytes.as_deref() {

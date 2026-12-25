@@ -1507,7 +1507,11 @@ async fn run_selected_workspace_install(
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
         workspace_project_state_coordinator.commit();
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
-            workspace_lockfile::remove_member_lockfiles(&workspace.root, &legacy_importers);
+            workspace_lockfile::remove_member_lockfiles(
+                &workspace.root,
+                workspace_lockfile_coordinator.initial_root_symlink_target(),
+                &legacy_importers,
+            );
         }
         // Run deferred root lifecycle scripts (postinstall/prepare) after lockfile
         // and node_modules commit, matching single-project install so a failing

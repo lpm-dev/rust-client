@@ -630,7 +630,7 @@ pub fn read_lockfile_version_from_header(path: &Path) -> Option<u32> {
     use std::io::Read as _;
 
     let mut head = [0u8; 4096];
-    let mut file = std::fs::File::open(path).ok()?;
+    let (mut file, _) = lpm_common::open_regular_file_nonblocking(path).ok()?;
     let mut filled = 0;
     while filled < head.len() {
         match file.read(&mut head[filled..]) {

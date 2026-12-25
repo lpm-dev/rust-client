@@ -2495,6 +2495,27 @@ fn a_lockfile_that_cannot_be_read_keeps_the_io_kind_and_path_through_every_reade
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn lockfile_header_and_authoritative_readers_reject_fifo_without_blocking() {
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join(LOCKFILE_NAME);
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert_eq!(crate::read_lockfile_version_from_header(&fifo), None);
+    let err = Lockfile::read_shared(&fifo).expect_err("FIFO lockfile must be rejected");
+    assert!(
+        err.to_string().contains("not a regular file"),
+        "unexpected error: {err}"
+    );
+}
+
 #[test]
 fn write_to_file_refuses_content_over_limit_without_replacing_destination() {
     let directory = tempfile::tempdir().unwrap();

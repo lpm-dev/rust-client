@@ -16,6 +16,10 @@ struct CachedProjectionContent {
 pub(super) struct WorkspaceLockfileCoordinator {
     root: PathBuf,
     initial_lockfile_fingerprint: Mutex<Option<crate::manifest_tx::PathFingerprint>>,
+    /// Canonical target of root `lpm.lock` if it was a symlink at coordinator
+    /// construction, preserved through member-lockfile cleanup even after an
+    /// atomic write replaces the symlink with a regular file.
+    initial_root_symlink_target: Option<PathBuf>,
     repaired_conflict: bool,
     existing: Option<lpm_lockfile::ValidatedLockfile>,
     /// The union as the root lockfile held it, before members' own older
@@ -244,6 +248,10 @@ impl WorkspaceLockfileCoordinator {
         initial_lockfile_fingerprint: Option<crate::manifest_tx::PathFingerprint>,
     ) -> Result<Self, LpmError> {
         let path = root.join(lpm_lockfile::LOCKFILE_NAME);
+        let initial_root_symlink_target = std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(lpm_common::is_symlink_or_junction)
+            .and_then(|_| std::fs::canonicalize(&path).ok());
         let mut repaired_conflict = false;
         let mut conflict_omitted_importers = BTreeSet::new();
         let root_lockfile = if path.exists() {
@@ -489,6 +497,7 @@ impl WorkspaceLockfileCoordinator {
         Ok(Self {
             root: root.to_path_buf(),
             initial_lockfile_fingerprint: Mutex::new(initial_lockfile_fingerprint),
+            initial_root_symlink_target,
             repaired_conflict,
             existing,
             union_before_legacy_importers,
@@ -1612,6 +1621,10 @@ impl WorkspaceLockfileCoordinator {
         })
     }
 
+    pub(super) fn initial_root_symlink_target(&self) -> Option<&Path> {
+        self.initial_root_symlink_target.as_deref()
+    }
+
     fn lockfile_fingerprint_cap(&self) -> u64 {
         if self.repaired_conflict {
             lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES.saturating_mul(3)
@@ -2344,7 +2357,11 @@ where
             )
             .await?;
         if remove_legacy_importers {
-            remove_member_lockfiles(&workspace.root, &legacy_importers);
+            remove_member_lockfiles(
+                &workspace.root,
+                coordinator.initial_root_symlink_target(),
+                &legacy_importers,
+            );
         }
         Ok(result)
     };
@@ -2491,7 +2508,11 @@ where
             )
             .await?;
         if remove_legacy_importers {
-            remove_member_lockfiles(&workspace.root, &legacy_importers);
+            remove_member_lockfiles(
+                &workspace.root,
+                coordinator.initial_root_symlink_target(),
+                &legacy_importers,
+            );
         }
         Ok(result)
     };
@@ -2722,20 +2743,25 @@ pub(super) fn importer_key(root: &Path, target: &Path) -> Result<String, LpmErro
     Ok(importer)
 }
 
-pub(super) fn remove_member_lockfiles(workspace_root: &Path, importers: &[(String, PathBuf)]) {
+pub(super) fn remove_member_lockfiles(
+    workspace_root: &Path,
+    initial_root_symlink_target: Option<&Path>,
+    importers: &[(String, PathBuf)],
+) {
     let root_lockfile = workspace_root.join(lpm_lockfile::LOCKFILE_NAME);
-    let root_symlink_target = std::fs::symlink_metadata(&root_lockfile)
+    let current_symlink_target = std::fs::symlink_metadata(&root_lockfile)
         .ok()
         .filter(lpm_common::is_symlink_or_junction)
         .and_then(|_| std::fs::canonicalize(&root_lockfile).ok());
+    let preserved_target = initial_root_symlink_target.or(current_symlink_target.as_deref());
     for (_, member_path) in importers {
         for name in [
             lpm_lockfile::LOCKFILE_NAME,
             lpm_lockfile::OBSOLETE_BINARY_LOCKFILE_NAME,
         ] {
             let path = member_path.join(name);
-            if let Some(target) = &root_symlink_target
-                && std::fs::canonicalize(&path).ok().as_ref() == Some(target)
+            if let Some(target) = preserved_target
+                && std::fs::canonicalize(&path).ok().as_deref() == Some(target)
             {
                 continue;
             }
@@ -4782,10 +4808,49 @@ mod tests {
             .unwrap();
         std::os::unix::fs::symlink(&member_lock, &root_lock).unwrap();
 
-        remove_member_lockfiles(dir.path(), &[("packages/app".to_string(), member)]);
+        remove_member_lockfiles(
+            dir.path(),
+            None,
+            &[("packages/app".to_string(), member.clone())],
+        );
         assert!(
             member_lock.exists(),
             "member lockfile targeted by root lpm.lock symlink must not be deleted"
+        );
+
+        // Even after a mutable rewrite replaces root `lpm.lock` with a regular file,
+        // passing the coordinator's captured initial symlink target still preserves it.
+        let coordinator = WorkspaceLockfileCoordinator::new_with_conflict_repair_and_guard(
+            dir.path(),
+            &[("packages/app".to_string(), member.clone())],
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        let mut updated = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut updated,
+            "staged-dep",
+            "1.0.0",
+            exact_package("staged-dep", "1.0.0", "staged-dep@1"),
+        );
+        coordinator.stage("packages/app", updated);
+        coordinator.commit(&["packages/app".to_string()]).unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&root_lock)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        remove_member_lockfiles(
+            dir.path(),
+            coordinator.initial_root_symlink_target(),
+            &[("packages/app".to_string(), member)],
+        );
+        assert!(
+            member_lock.exists(),
+            "member lockfile targeted by root symlink must survive lockfile rewrite cleanup"
         );
 
         let dir2 = tempfile::tempdir().unwrap();
