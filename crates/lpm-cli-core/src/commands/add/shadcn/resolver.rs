@@ -195,12 +195,12 @@ impl<'a> GraphResolver<'a> {
     /// and `resolved_dependencies` entry from raw `fetch_key` (which may hold
     /// URL query parameters / secrets) to its redacted persisted `item.key`.
     ///
-    /// For query-dispatched endpoint URLs (non-`.json` paths with a query
-    /// string whose path stem does not already match `item.name`, such as
-    /// `/api?name=card`), appends `#<item.name>` deterministically so separate
-    /// runs adding `/api?name=card` and `/api?name=button` never collide on
-    /// `<base>/api`, while `.json?token=...` URLs keep the same `<base>.json`
-    /// key as queryless fetches unless they collide within a graph.
+    /// For URL targets with a query string whose path stem does not already
+    /// match `item.name` (such as `/api?name=card`, `/api.json?name=card`, or
+    /// `/download?version=1`), appends `#<item.name>` deterministically so
+    /// separate runs adding distinct query-selected items never collide on
+    /// `<base>`, while `button.json?token=xyz` (stem `button` == `item.name`)
+    /// keeps the same key as queryless `button.json`.
     fn finalize_persisted_keys(&mut self) {
         // Step 1: assign stable deterministic base keys for query-dispatched URLs.
         for (idx, item) in self.items.iter_mut().enumerate() {
@@ -208,16 +208,13 @@ impl<'a> GraphResolver<'a> {
             if let Ok(parsed) = Url::parse(fetch_key)
                 && parsed.query().is_some()
             {
-                let last_seg = parsed
+                let stem = parsed
                     .path_segments()
                     .and_then(|mut segs| segs.next_back())
-                    .unwrap_or("");
-                if last_seg.ends_with(".json") {
-                    continue;
-                }
+                    .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
                 let item_name = item.item.name.trim();
                 if !item_name.is_empty()
-                    && !last_seg.eq_ignore_ascii_case(item_name)
+                    && !stem.eq_ignore_ascii_case(item_name)
                     && !item_name.contains('#')
                     && !item_name.contains('?')
                 {
@@ -810,8 +807,24 @@ impl<'a> GraphResolver<'a> {
                     lpm_common::sanitize_terminal_inline(&plan.base_key)
                 )));
             }
+            // Only preserve loopback-HTTP inheritance if the FINAL URL after
+            // redirects is still loopback HTTP; a loopback endpoint redirecting
+            // to remote `https://` must never grant loopback access to the
+            // remote item's `registryDependencies`.
+            let child_loopback_origin = Url::parse(&fetched.final_display_url)
+                .ok()
+                .and_then(|u| UrlOrigin::from_url(&u))
+                .filter(UrlOrigin::is_loopback_http)
+                .and_then(|final_origin| {
+                    plan.loopback_origin
+                        .as_ref()
+                        .filter(|orig| *orig == &final_origin)
+                        .cloned()
+                });
             let mut dep_plans = Vec::with_capacity(deps.len().min(MAX_RESOLVED_ITEMS));
             let mut seen_raw_deps: std::collections::HashSet<&str> =
+                std::collections::HashSet::with_capacity(deps.len().min(MAX_RESOLVED_ITEMS));
+            let mut seen_fetch_keys: std::collections::HashSet<String> =
                 std::collections::HashSet::with_capacity(deps.len().min(MAX_RESOLVED_ITEMS));
             let mut new_unseen_plans: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
@@ -821,8 +834,11 @@ impl<'a> GraphResolver<'a> {
                     continue;
                 }
                 let dep_plan = self
-                    .plan_dependency(dep, plan.loopback_origin.as_ref(), allow_public_index)
+                    .plan_dependency(dep, child_loopback_origin.as_ref(), allow_public_index)
                     .await?;
+                if !seen_fetch_keys.insert(dep_plan.fetch_key.clone()) {
+                    continue;
+                }
                 if !self.resolved_indices.contains_key(&dep_plan.fetch_key)
                     && !self.prefetched.contains_key(&dep_plan.fetch_key)
                     && !self.visiting.contains(&dep_plan.fetch_key)
@@ -934,7 +950,11 @@ fn interpolate_url_path_preserving_structure(
                 let raw_val =
                     trust.interpolate(namespace, origin, "registry URL", &format!("${{{var}}}"))?;
                 for byte in raw_val.as_bytes() {
-                    if matches!(*byte, b'?' | b'#' | b'\\') || *byte < 0x20 || *byte == 0x7f {
+                    // Percent-encode URL-structural characters, `%`, ASCII controls,
+                    // and all non-ASCII UTF-8 bytes so UTF-8 secrets are sent cleanly
+                    // without Latin-1 mojibake and remain exact under percent-decoded scrubbing.
+                    if matches!(*byte, b'%' | b'?' | b'#' | b'\\') || *byte < 0x20 || *byte >= 0x7f
+                    {
                         out.push('%');
                         out.push(HEX[(byte >> 4) as usize] as char);
                         out.push(HEX[(byte & 0x0f) as usize] as char);

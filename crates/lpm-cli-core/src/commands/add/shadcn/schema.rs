@@ -295,8 +295,11 @@ impl RegistryItem {
         }
 
         if !self.css.is_empty() {
+            const MAX_CSS_RENDER_BYTES: usize = 16_384;
             let mut rendered = String::new();
-            render_css_map(&self.css, 0, &mut rendered);
+            let top_entries: Vec<(&str, &serde_json::Value)> =
+                self.css.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            render_css_entries(&top_entries, 0, &mut rendered, MAX_CSS_RENDER_BYTES);
             if !rendered.trim().is_empty() {
                 sections.push(rendered.trim_end().to_string());
             }
@@ -337,27 +340,65 @@ pub fn sanitize_multiline_snippet(input: &str, max_chars: usize) -> String {
     out
 }
 
-fn render_css_map(map: &BTreeMap<String, serde_json::Value>, indent: usize, out: &mut String) {
-    let pad = " ".repeat(indent);
-    for (selector, value) in map {
+fn render_css_entries(
+    entries: &[(&str, &serde_json::Value)],
+    indent: usize,
+    out: &mut String,
+    max_bytes: usize,
+) {
+    if out.len() >= max_bytes {
+        return;
+    }
+    let pad = " ".repeat(indent.min(64));
+    for &(selector, value) in entries {
+        if out.len() >= max_bytes {
+            return;
+        }
         match value {
             serde_json::Value::String(v) => {
-                out.push_str(&format!("{pad}{selector}: {v};\n"));
+                let remaining = max_bytes.saturating_sub(out.len());
+                let line = format!("{pad}{selector}: ");
+                out.push_str(&line);
+                if v.len() <= remaining {
+                    out.push_str(v);
+                } else {
+                    let mut end = remaining.min(v.len());
+                    while end > 0 && !v.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    out.push_str(&v[..end]);
+                }
+                out.push_str(";\n");
             }
             serde_json::Value::Object(nested) => {
                 if nested.is_empty() {
                     out.push_str(&format!("{pad}{selector} {{}}\n"));
                 } else {
                     out.push_str(&format!("{pad}{selector} {{\n"));
-                    let ordered: BTreeMap<String, serde_json::Value> =
-                        nested.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    render_css_map(&ordered, indent + 2, out);
-                    out.push_str(&format!("{pad}}}\n"));
+                    let mut child_entries: Vec<(&str, &serde_json::Value)> =
+                        nested.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                    child_entries.sort_by_key(|(k, _)| *k);
+                    render_css_entries(&child_entries, indent + 2, out, max_bytes);
+                    if out.len() < max_bytes {
+                        out.push_str(&format!("{pad}}}\n"));
+                    }
                 }
             }
             serde_json::Value::Null => {}
             other => {
-                out.push_str(&format!("{pad}{selector}: {other};\n"));
+                let rendered_val = other.to_string();
+                let remaining = max_bytes.saturating_sub(out.len());
+                out.push_str(&format!("{pad}{selector}: "));
+                if rendered_val.len() <= remaining {
+                    out.push_str(&rendered_val);
+                } else {
+                    let mut end = remaining.min(rendered_val.len());
+                    while end > 0 && !rendered_val.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    out.push_str(&rendered_val[..end]);
+                }
+                out.push_str(";\n");
             }
         }
     }

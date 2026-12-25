@@ -467,7 +467,7 @@ pub(super) fn parse_env_template(input: &str) -> Result<Vec<TemplateSegment<'_>>
 /// Scrubs any resolved secret strings (raw, slash-normalized, and arbitrarily
 /// percent-encoded forms regardless of hex case, longest-first) from `text`.
 pub fn scrub_secrets(text: &str, secrets: &[String]) -> String {
-    let mut candidates: Vec<String> = Vec::with_capacity(secrets.len() * 2);
+    let mut candidates: Vec<String> = Vec::with_capacity(secrets.len() * 3);
     for secret in secrets {
         if secret.is_empty() {
             continue;
@@ -476,6 +476,18 @@ pub fn scrub_secrets(text: &str, secrets: &[String]) -> String {
         // WHATWG URL parsing converts `\` in HTTP(S) paths to `/`.
         if secret.contains('\\') {
             candidates.push(secret.replace('\\', "/"));
+        }
+        // WHATWG URL parsing also collapses dot-segments (e.g. `ab/./cd` → `ab/cd`).
+        if secret.contains('/')
+            && let Ok(parsed) = reqwest::Url::parse(&format!(
+                "https://placeholder.invalid/{}",
+                secret.trim_start_matches('/')
+            ))
+        {
+            let normalized = parsed.path().trim_start_matches('/').to_string();
+            if !normalized.is_empty() && normalized != *secret {
+                candidates.push(normalized);
+            }
         }
     }
     candidates.sort_by_key(|s| std::cmp::Reverse(s.len()));

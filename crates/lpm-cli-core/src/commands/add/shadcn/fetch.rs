@@ -516,7 +516,16 @@ fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
 }
 
 async fn ensure_host_globally_routable(host: &str, display_url: &str) -> Result<(), LpmError> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
+    if let Ok(ip) = parse_host_ip(host) {
+        if !is_globally_routable_ip(ip) {
+            return Err(LpmError::SourcePackage(format!(
+                "{SSRF_BLOCKED_MARKER}: '{display_url}'"
+            )));
+        }
+        return Ok(());
+    }
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((unbracketed, 0))
         .await
         .map_err(|_| LpmError::SourcePackage(format!("{SSRF_BLOCKED_MARKER}: '{display_url}'")))?
         .collect();

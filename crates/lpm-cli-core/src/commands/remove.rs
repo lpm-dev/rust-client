@@ -46,19 +46,35 @@ fn display_remove_package(package: &str) -> String {
     package.to_string()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FragmentLookupMode {
+    /// Never match `<base>#*` automatically.
+    None,
+    /// When exact lookup misses, prefer a unique `<base>#*` match BEFORE falling
+    /// back to bare `<base>` (for non-named query URLs like `/download?version=1`).
+    PreferUniqueBeforeBase,
+    /// When exact lookup misses, never auto-delete a `<base>#*` record, but if
+    /// `<base>#*` records exist, list them in an error so the user can specify
+    /// the exact `#<name>` explicitly.
+    ListCandidatesOnly,
+}
+
 struct ManifestLookupSpec {
     keys: Vec<String>,
     require_shadcn_origin: bool,
-    /// When set, allows matching a unique `<base>#<suffix>` record if none of
-    /// `keys` matched directly (never set when the caller specified an explicit
-    /// `#fragment` or a query-dispatched `name=`/`item=` selector).
-    unique_fragment_prefix: Option<String>,
+    fragment_prefix: Option<String>,
+    fragment_mode: FragmentLookupMode,
+    /// Optional bare base URL fallback used ONLY when `PreferUniqueBeforeBase`
+    /// finds zero `<base>#*` candidates (e.g. `/r/button.json?token=xyz`).
+    fallback_base_key: Option<String>,
 }
 
 fn push_url_lookup_keys(
     keys: &mut Vec<String>,
     raw_url: &str,
-    unique_fragment_prefix: &mut Option<String>,
+    fragment_prefix: &mut Option<String>,
+    fragment_mode: &mut FragmentLookupMode,
+    fallback_base_key: &mut Option<String>,
 ) {
     let Ok(url) = reqwest::Url::parse(raw_url) else {
         return;
@@ -74,11 +90,22 @@ fn push_url_lookup_keys(
         return;
     }
 
-    let last_seg = url
+    let stem = url
         .path_segments()
         .and_then(|mut segs| segs.next_back())
-        .unwrap_or("");
-    let is_json_path = last_seg.ends_with(".json");
+        .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
+
+    if url.query().is_none() {
+        // Queryless bare URL matches ONLY exact `<redacted>`. If `<redacted>`
+        // is absent while `<redacted>#*` records exist, list them rather than
+        // deleting an unrelated query-dispatched item.
+        if !keys.contains(&redacted) {
+            keys.push(redacted.clone());
+        }
+        *fragment_prefix = Some(format!("{redacted}#"));
+        *fragment_mode = FragmentLookupMode::ListCandidatesOnly;
+        return;
+    }
 
     if let Some((_, name_val)) = url
         .query_pairs()
@@ -88,25 +115,31 @@ fn push_url_lookup_keys(
         if !keys.contains(&named_key) {
             keys.push(named_key);
         }
-        // Only fall back to bare `<redacted>` for `.json` paths (which do not
-        // auto-append `#<name>`). For non-`.json` query-dispatched endpoints
-        // like `/api?name=card`, never delete an unrelated bare `/api` record.
-        if is_json_path && !keys.contains(&redacted) {
-            keys.push(redacted);
+        // Only fall back to bare `<redacted>` when the path stem matches
+        // `name_val` (matching `finalize_persisted_keys`, which omits `#<name>`
+        // when `stem.eq_ignore_ascii_case(item_name)`).
+        if stem.eq_ignore_ascii_case(&name_val) && !keys.contains(&redacted) {
+            keys.push(redacted.clone());
         }
+        *fragment_prefix = Some(format!("{redacted}#"));
+        *fragment_mode = FragmentLookupMode::ListCandidatesOnly;
         return;
     }
 
-    if !keys.contains(&redacted) {
-        keys.push(redacted.clone());
-    }
-    *unique_fragment_prefix = Some(format!("{redacted}#"));
+    // Non-named query URL (e.g. `/download?version=1` or `/r/button.json?token=xyz`):
+    // prefer a unique `<redacted>#*` record before falling back to bare `<redacted>`
+    // so removing `/download?version=1` never deletes a separate bare `/download`.
+    *fragment_prefix = Some(format!("{redacted}#"));
+    *fragment_mode = FragmentLookupMode::PreferUniqueBeforeBase;
+    *fallback_base_key = Some(redacted);
 }
 
 fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
     let require_shadcn_origin = package.starts_with("shadcn:");
     let mut keys = Vec::new();
-    let mut unique_fragment_prefix = None;
+    let mut fragment_prefix = None;
+    let mut fragment_mode = FragmentLookupMode::None;
+    let mut fallback_base_key = None;
     if !require_shadcn_origin {
         keys.push(package.to_string());
         if let Ok(name) = lpm_common::PackageName::parse(package) {
@@ -119,19 +152,33 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
     if let Some(rest) = package.strip_prefix("shadcn:") {
         let trimmed = rest.trim();
         if starts_with_http_scheme_ci(trimmed) {
-            push_url_lookup_keys(&mut keys, trimmed, &mut unique_fragment_prefix);
+            push_url_lookup_keys(
+                &mut keys,
+                trimmed,
+                &mut fragment_prefix,
+                &mut fragment_mode,
+                &mut fallback_base_key,
+            );
         } else if trimmed.starts_with('@') {
             keys.push(trimmed.to_string());
         } else if !trimmed.is_empty() {
             keys.push(format!("@shadcn/{trimmed}"));
         }
     } else if starts_with_http_scheme_ci(package) {
-        push_url_lookup_keys(&mut keys, package, &mut unique_fragment_prefix);
+        push_url_lookup_keys(
+            &mut keys,
+            package,
+            &mut fragment_prefix,
+            &mut fragment_mode,
+            &mut fallback_base_key,
+        );
     }
     ManifestLookupSpec {
         keys,
         require_shadcn_origin,
-        unique_fragment_prefix,
+        fragment_prefix,
+        fragment_mode,
+        fallback_base_key,
     }
 }
 
@@ -3177,7 +3224,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         .into_iter()
         .find(|key| state.package(key).is_some_and(matches_origin));
     if package_key.is_none()
-        && let Some(prefix) = &lookup.unique_fragment_prefix
+        && let Some(prefix) = &lookup.fragment_prefix
     {
         let mut candidates: Vec<String> = state
             .packages
@@ -3186,13 +3233,33 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             .map(|(k, _)| k.clone())
             .collect();
         candidates.sort();
-        match candidates.len() {
-            0 => {}
-            1 => package_key = candidates.into_iter().next(),
-            _ => {
+        match (lookup.fragment_mode, candidates.len()) {
+            (FragmentLookupMode::PreferUniqueBeforeBase, 0) => {
+                if let Some(base) = &lookup.fallback_base_key
+                    && state.package(base).is_some_and(matches_origin)
+                {
+                    package_key = Some(base.clone());
+                }
+            }
+            (FragmentLookupMode::PreferUniqueBeforeBase, 1) => {
+                package_key = candidates.into_iter().next();
+            }
+            (FragmentLookupMode::PreferUniqueBeforeBase, _) => {
                 return Err(LpmError::SourcePackage(format!(
                     "multiple tracked shadcn items match '{}': {}; specify the exact item with #<name>",
                     lpm_common::sanitize_terminal_inline(prefix.trim_end_matches('#')),
+                    candidates
+                        .iter()
+                        .map(|c| lpm_common::sanitize_terminal_inline(c).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            (FragmentLookupMode::ListCandidatesOnly, 0) | (FragmentLookupMode::None, _) => {}
+            (FragmentLookupMode::ListCandidatesOnly, _) => {
+                return Err(LpmError::SourcePackage(format!(
+                    "no exact tracked shadcn item matched '{}'; found: {}; specify the exact item with #<name>",
+                    lpm_common::sanitize_terminal_inline(&display_remove_package(package)),
                     candidates
                         .iter()
                         .map(|c| lpm_common::sanitize_terminal_inline(c).into_owned())
