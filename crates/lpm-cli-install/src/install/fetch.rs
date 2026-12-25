@@ -273,7 +273,9 @@ pub(super) fn default_bounded_fetch_extract_permits() -> usize {
 const DEFAULT_LARGE_V2_STREAMING_EXTRACT_WEIGHT: usize = 2;
 pub(super) const LARGE_V2_STREAMING_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_RETAINED_SPECULATIVE_TASKS: usize = 128;
-const SPECULATIVE_FILE_STREAMING_MIN_BYTES: u64 = 8 * 1024 * 1024;
+fn speculative_file_streaming_min_bytes() -> u64 {
+    lpm_extractor::effective_routed_buffered_decode_size() as u64
+}
 pub(super) const V2_STREAMING_SUPPLEMENTAL_PERMIT_LEASE: std::time::Duration =
     std::time::Duration::from_secs(2);
 
@@ -3904,13 +3906,14 @@ mod tests {
     }
 
     #[test]
-    fn speculative_file_streaming_starts_at_eight_mib_unpacked() {
+    fn speculative_file_streaming_starts_at_configured_threshold() {
+        let min_bytes = speculative_file_streaming_min_bytes();
         assert!(!speculative_file_needs_streaming(None));
         assert!(!speculative_file_needs_streaming(
-            std::num::NonZeroU64::new(SPECULATIVE_FILE_STREAMING_MIN_BYTES - 1)
+            std::num::NonZeroU64::new(min_bytes - 1)
         ));
         assert!(speculative_file_needs_streaming(std::num::NonZeroU64::new(
-            SPECULATIVE_FILE_STREAMING_MIN_BYTES
+            min_bytes
         )));
         assert!(speculative_file_needs_streaming(std::num::NonZeroU64::new(
             u64::MAX
@@ -5944,7 +5947,7 @@ pub(super) async fn speculative_download_and_store(
 }
 
 fn speculative_file_needs_streaming(unpacked_size: Option<std::num::NonZeroU64>) -> bool {
-    unpacked_size.is_some_and(|size| size.get() >= SPECULATIVE_FILE_STREAMING_MIN_BYTES)
+    unpacked_size.is_some_and(|size| size.get() >= speculative_file_streaming_min_bytes())
 }
 
 /// Runs a speculative extraction that reads its download as the bytes

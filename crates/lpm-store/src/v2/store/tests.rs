@@ -7760,17 +7760,10 @@ fn pipelined_object_reuse_still_requires_successful_raw_eof() {
 fn opened_regular_files_stream_only_above_the_hybrid_buffer_limit() {
     let file = tempfile::tempfile().unwrap();
     let reader = std::io::BufReader::new(file);
-    for size in [
-        0,
-        lpm_extractor::MAX_HYBRID_BUFFERED_COMPRESSED_SIZE - 1,
-        lpm_extractor::MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
-        lpm_extractor::MAX_HYBRID_BUFFERED_COMPRESSED_SIZE + 1,
-    ] {
+    let limit = lpm_extractor::effective_hybrid_buffered_compressed_size();
+    for size in [0, limit - 1, limit, limit + 1] {
         reader.get_ref().set_len(size).unwrap();
-        assert_eq!(
-            file_takes_pipelined_decoder(&reader),
-            size > lpm_extractor::MAX_HYBRID_BUFFERED_COMPRESSED_SIZE
-        );
+        assert_eq!(file_takes_pipelined_decoder(&reader), size > limit);
     }
 }
 

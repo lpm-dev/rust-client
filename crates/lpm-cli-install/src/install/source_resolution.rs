@@ -3128,7 +3128,7 @@ pub(super) fn materialize_local_tarball_streaming(
         let cas_path = if let Some(reusable_dir) = store_v2.reusable_object_dir(&integrity_sri)? {
             reusable_dir
         } else {
-            store_v2.extract_object(&integrity_sri, &bytes)?
+            store_v2.extract_object_from_owned_bytes(&integrity_sri, bytes)?
         };
         return Ok((cas_path, integrity_sri));
     }
