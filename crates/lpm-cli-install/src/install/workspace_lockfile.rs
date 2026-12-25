@@ -1689,18 +1689,33 @@ struct WorkspaceLockfileTarget {
     importer: Arc<str>,
 }
 
-struct WorkspaceLockfileTransaction {
-    root: PathBuf,
-    coordinator: Arc<WorkspaceLockfileCoordinator>,
-    manifest_transactions: Mutex<Vec<crate::manifest_tx::ManifestTransaction>>,
+#[derive(Default)]
+struct StagedManifestTransactions(Mutex<Vec<crate::manifest_tx::ManifestTransaction>>);
+
+impl StagedManifestTransactions {
+    fn push(&self, transaction: crate::manifest_tx::ManifestTransaction) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(transaction);
+    }
+
+    fn take(&self) -> Vec<crate::manifest_tx::ManifestTransaction> {
+        std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
 }
 
-impl Drop for WorkspaceLockfileTransaction {
+impl Drop for StagedManifestTransactions {
     fn drop(&mut self) {
         // Roll back staged transactions newest-first (LIFO) so sequential
         // mutations to shared state files restore cleanly to their initial state.
         let mut transactions = self
-            .manifest_transactions
+            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while let Some(transaction) = transactions.pop() {
@@ -1709,8 +1724,10 @@ impl Drop for WorkspaceLockfileTransaction {
     }
 }
 
-pub fn in_workspace_transaction() -> bool {
-    ACTIVE_TRANSACTION.try_with(|_| ()).is_ok()
+struct WorkspaceLockfileTransaction {
+    root: PathBuf,
+    coordinator: Arc<WorkspaceLockfileCoordinator>,
+    manifest_transactions: StagedManifestTransactions,
 }
 
 fn legacy_lockfile_paths(legacy_importers: &[(String, PathBuf)]) -> Vec<PathBuf> {
@@ -1729,6 +1746,7 @@ struct StandaloneRepairedLockfile {
 tokio::task_local! {
     static ACTIVE_TARGET: WorkspaceLockfileTarget;
     static ACTIVE_TRANSACTION: WorkspaceLockfileTransaction;
+    static ACTIVE_STANDALONE_TRANSACTIONS: StagedManifestTransactions;
     static ACTIVE_PROJECT_INSTALL_ROOT: PathBuf;
     static NEVER_WAIT_FOR_INSTALL_LOCK: Arc<std::sync::atomic::AtomicBool>;
     static STANDALONE_REPAIRED: Mutex<Option<StandaloneRepairedLockfile>>;
@@ -2108,7 +2126,13 @@ where
                 )));
             }
             super::lockfile_libc::verify_in_transaction(project_dir, &[]).await;
-            future.await
+            ACTIVE_STANDALONE_TRANSACTIONS
+                .scope(StagedManifestTransactions::default(), async {
+                    let result = future.await?;
+                    commit_pending_standalone_manifest_transactions()?;
+                    Ok(result)
+                })
+                .await
         };
         return with_project_install_lock(project_dir, transaction).await;
     };
@@ -2143,7 +2167,7 @@ where
                 WorkspaceLockfileTransaction {
                     root: transaction_root,
                     coordinator: Arc::clone(&coordinator),
-                    manifest_transactions: Mutex::new(Vec::new()),
+                    manifest_transactions: StagedManifestTransactions::default(),
                 },
                 async {
                     let result = scope(
@@ -2296,7 +2320,7 @@ where
                 WorkspaceLockfileTransaction {
                     root: workspace.root.clone(),
                     coordinator: Arc::clone(&coordinator),
-                    manifest_transactions: Mutex::new(Vec::new()),
+                    manifest_transactions: StagedManifestTransactions::default(),
                 },
                 async {
                     let result = future.await?;
@@ -2337,14 +2361,17 @@ pub fn commit_manifest_transaction(transaction: crate::manifest_tx::ManifestTran
     let staged = ACTIVE_TRANSACTION
         .try_with(|workspace| {
             if let Some(transaction) = transaction.take() {
-                workspace
-                    .manifest_transactions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(transaction);
+                workspace.manifest_transactions.push(transaction);
             }
         })
-        .is_ok();
+        .is_ok()
+        || ACTIVE_STANDALONE_TRANSACTIONS
+            .try_with(|standalone| {
+                if let Some(transaction) = transaction.take() {
+                    standalone.push(transaction);
+                }
+            })
+            .is_ok();
     if !staged && let Some(transaction) = transaction {
         transaction.commit();
     }
@@ -2362,45 +2389,52 @@ pub fn commit_manifest_transaction_checked(
     let staged = ACTIVE_TRANSACTION
         .try_with(|workspace| {
             if let Some(transaction) = transaction.take() {
-                workspace
-                    .manifest_transactions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(transaction);
+                workspace.manifest_transactions.push(transaction);
             }
         })
-        .is_ok();
+        .is_ok()
+        || ACTIVE_STANDALONE_TRANSACTIONS
+            .try_with(|standalone| {
+                if let Some(transaction) = transaction.take() {
+                    standalone.push(transaction);
+                }
+            })
+            .is_ok();
     if !staged && let Some(transaction) = transaction {
         transaction.commit();
     }
     Ok(())
 }
 
-fn commit_pending_manifest_transactions() -> Result<(), LpmError> {
-    ACTIVE_TRANSACTION.with(|workspace| {
-        let mut transactions = std::mem::take(
-            &mut *workspace
-                .manifest_transactions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for idx in 0..transactions.len() {
-            if let Err(error) =
-                transactions[idx].verify_guarded_paths_against_next(&transactions[idx + 1..])
-            {
-                while let Some(transaction) = transactions.pop() {
-                    drop(transaction);
-                }
-                return Err(LpmError::ProjectFile(format!(
-                    "project files changed during the transaction: {error}"
-                )));
+fn verify_and_commit_transactions(
+    mut transactions: Vec<crate::manifest_tx::ManifestTransaction>,
+) -> Result<(), LpmError> {
+    for idx in 0..transactions.len() {
+        if let Err(error) =
+            transactions[idx].verify_guarded_paths_against_next(&transactions[idx + 1..])
+        {
+            while let Some(transaction) = transactions.pop() {
+                drop(transaction);
             }
+            return Err(LpmError::ProjectFile(format!(
+                "project files changed during the transaction: {error}"
+            )));
         }
-        for transaction in transactions {
-            transaction.commit();
-        }
-        Ok(())
-    })
+    }
+    for transaction in transactions {
+        transaction.commit();
+    }
+    Ok(())
+}
+
+fn commit_pending_manifest_transactions() -> Result<(), LpmError> {
+    ACTIVE_TRANSACTION
+        .with(|workspace| verify_and_commit_transactions(workspace.manifest_transactions.take()))
+}
+
+fn commit_pending_standalone_manifest_transactions() -> Result<(), LpmError> {
+    ACTIVE_STANDALONE_TRANSACTIONS
+        .with(|standalone| verify_and_commit_transactions(standalone.take()))
 }
 
 /// The frozen preflight a recursive install runs before any hook, for the
@@ -3150,7 +3184,7 @@ mod tests {
                 WorkspaceLockfileTransaction {
                     root: transaction_root.path().to_path_buf(),
                     coordinator: Arc::new(coordinator),
-                    manifest_transactions: Mutex::new(Vec::new()),
+                    manifest_transactions: StagedManifestTransactions::default(),
                 },
                 async { active_lockfile_snapshot(directory.path()) },
             )
@@ -3171,7 +3205,7 @@ mod tests {
                 WorkspaceLockfileTransaction {
                     root: transaction_root.path().to_path_buf(),
                     coordinator: Arc::new(transaction),
-                    manifest_transactions: Mutex::new(Vec::new()),
+                    manifest_transactions: StagedManifestTransactions::default(),
                 },
                 scope(Arc::new(target), Arc::from("."), async {
                     active_lockfile_snapshot(transaction_root.path())

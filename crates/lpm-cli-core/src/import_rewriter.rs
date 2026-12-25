@@ -357,11 +357,23 @@ pub fn rewrite_imports_with_prefix_map(
         {
             return;
         }
+        // Exact non-slash rules take precedence over trailing-slash barrel
+        // matches of the same base (e.g. `@/foo` vs `@/foo/`).
+        if let Some(&(_, to)) = ordered
+            .iter()
+            .find(|&&(from, _)| !from.ends_with('/') && specifier == from)
+        {
+            let target = to.trim_end_matches('/');
+            if !target.is_empty() && target != specifier {
+                replacements.push((range, target.to_string()));
+            }
+            return;
+        }
         for &(from, to) in &ordered {
             if let Some(from_barrel) = from.strip_suffix('/') {
-                if specifier == from_barrel {
+                if !from_barrel.is_empty() && specifier == from_barrel {
                     let target = to.trim_end_matches('/');
-                    if target != specifier {
+                    if !target.is_empty() && target != specifier {
                         replacements.push((range, target.to_string()));
                     }
                     break;
@@ -377,12 +389,6 @@ pub fn rewrite_imports_with_prefix_map(
                     }
                     break;
                 }
-            } else if specifier == from {
-                let target = to.trim_end_matches('/');
-                if target != specifier {
-                    replacements.push((range, target.to_string()));
-                }
-                break;
             } else if let Some(rest) = specifier
                 .strip_prefix(from)
                 .and_then(|s| s.strip_prefix('/'))
@@ -2340,5 +2346,20 @@ import { Header } from "@/components/header";
             rewritten_moved.contains(r#"from "~/ui""#),
             "{rewritten_moved}"
         );
+    }
+
+    #[test]
+    fn multi_prefix_rewriter_prefers_exact_rule_over_same_base_trailing_slash_rule() {
+        let code = r#"
+import { a } from "@/foo";
+import { b } from "@/foo/bar";
+"#;
+        let rules = vec![
+            ("@/foo/".to_string(), "~/dir/".to_string()),
+            ("@/foo".to_string(), "~/exact".to_string()),
+        ];
+        let rewritten = rewrite_imports_with_prefix_map(code, &rules).expect("rewrites");
+        assert!(rewritten.contains(r#"from "~/exact""#), "{rewritten}");
+        assert!(rewritten.contains(r#"from "~/dir/bar""#), "{rewritten}");
     }
 }

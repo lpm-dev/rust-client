@@ -81,8 +81,16 @@ pub struct ManifestTransaction {
 struct SnapshotEntry {
     path: PathBuf,
     original: Option<SnapshotContent>,
-    original_fingerprint: PathFingerprint,
     restore_guard: Option<PathFingerprint>,
+}
+
+impl SnapshotEntry {
+    fn original_fingerprint(&self) -> std::io::Result<PathFingerprint> {
+        match &self.original {
+            Some(content) => content.fingerprint().map(PathFingerprint::File),
+            None => Ok(PathFingerprint::Missing),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,7 +111,14 @@ impl PathFingerprint {
         match self {
             Self::Missing => match std::fs::symlink_metadata(path) {
                 Ok(_) => Ok(false),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(true)
+                }
                 Err(error) => Err(error),
             },
             Self::File(expected) => expected.matches_path(path),
@@ -141,7 +156,14 @@ impl FileFingerprint {
         }
         let mut file = match options.open(path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let metadata = file.metadata()?;
@@ -181,26 +203,19 @@ enum SnapshotContent {
 }
 
 impl SnapshotContent {
-    fn from_bytes(
-        bytes: Vec<u8>,
-        in_memory_bytes: &mut usize,
-    ) -> std::io::Result<(Self, FileFingerprint)> {
-        let fingerprint = FileFingerprint::from_bytes(&bytes);
+    fn from_bytes(bytes: Vec<u8>, in_memory_bytes: &mut usize) -> std::io::Result<Self> {
         if bytes.len() as u64 <= IN_MEMORY_SNAPSHOT_LIMIT
             && in_memory_bytes.saturating_add(bytes.len()) <= IN_MEMORY_SNAPSHOT_BUDGET
         {
             *in_memory_bytes += bytes.len();
-            return Ok((Self::Memory(bytes), fingerprint));
+            return Ok(Self::Memory(bytes));
         }
         let mut file = tempfile::tempfile()?;
         file.write_all(&bytes)?;
-        Ok((Self::File(file), fingerprint))
+        Ok(Self::File(file))
     }
 
-    fn from_path(
-        path: &Path,
-        in_memory_bytes: &mut usize,
-    ) -> std::io::Result<(Self, FileFingerprint)> {
+    fn from_path(path: &Path, in_memory_bytes: &mut usize) -> std::io::Result<Self> {
         let metadata = std::fs::symlink_metadata(path)?;
         if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
             return Err(std::io::Error::new(
@@ -238,30 +253,37 @@ impl SnapshotContent {
                     ),
                 ));
             }
-            let fingerprint = FileFingerprint::from_bytes(&bytes);
             *in_memory_bytes += bytes.len();
-            return Ok((Self::Memory(bytes), fingerprint));
+            return Ok(Self::Memory(bytes));
         }
         let mut file = tempfile::tempfile()?;
-        let mut sha256 = Sha256::new();
-        let mut len = 0_u64;
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            let read = source.read(&mut buffer)?;
-            if read == 0 {
-                break;
+        std::io::copy(&mut source, &mut file)?;
+        Ok(Self::File(file))
+    }
+
+    fn fingerprint(&self) -> std::io::Result<FileFingerprint> {
+        match self {
+            Self::Memory(bytes) => Ok(FileFingerprint::from_bytes(bytes)),
+            Self::File(file) => {
+                let mut reader = file.try_clone()?;
+                reader.seek(SeekFrom::Start(0))?;
+                let mut sha256 = Sha256::new();
+                let mut len = 0_u64;
+                let mut buffer = [0_u8; 64 * 1024];
+                loop {
+                    let read = reader.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    sha256.update(&buffer[..read]);
+                    len += read as u64;
+                }
+                Ok(FileFingerprint {
+                    len,
+                    sha256: sha256.finalize().into(),
+                })
             }
-            sha256.update(&buffer[..read]);
-            file.write_all(&buffer[..read])?;
-            len += read as u64;
         }
-        Ok((
-            Self::File(file),
-            FileFingerprint {
-                len,
-                sha256: sha256.finalize().into(),
-            },
-        ))
     }
 
     fn restore(&mut self, path: &Path) -> std::io::Result<()> {
@@ -330,13 +352,13 @@ impl ManifestTransaction {
             }
             let bytes = lpm_common::read_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
                 .map_err(std::io::Error::other)?;
-            let (content, fingerprint) =
-                SnapshotContent::from_bytes(bytes, &mut in_memory_snapshot_bytes)?;
             let idx = snapshots.len();
             snapshots.push(SnapshotEntry {
                 path: path.to_path_buf(),
-                original: Some(content),
-                original_fingerprint: PathFingerprint::File(fingerprint),
+                original: Some(SnapshotContent::from_bytes(
+                    bytes,
+                    &mut in_memory_snapshot_bytes,
+                )?),
                 restore_guard: None,
             });
             snapshot_indices.entry(path.to_path_buf()).or_insert(idx);
@@ -391,13 +413,13 @@ impl ManifestTransaction {
                     format!("{} changed since it was read", path.display()),
                 ));
             }
-            let (content, fingerprint) =
-                SnapshotContent::from_bytes(bytes, &mut in_memory_snapshot_bytes)?;
             let idx = snapshots.len();
             snapshots.push(SnapshotEntry {
                 path: path.to_path_buf(),
-                original: Some(content),
-                original_fingerprint: PathFingerprint::File(fingerprint),
+                original: Some(SnapshotContent::from_bytes(
+                    bytes,
+                    &mut in_memory_snapshot_bytes,
+                )?),
                 restore_guard: None,
             });
             snapshot_indices.entry(path.to_path_buf()).or_insert(idx);
@@ -449,21 +471,15 @@ impl ManifestTransaction {
             if snapshot_indices.contains_key(*path) {
                 continue;
             }
-            let (original, original_fingerprint) =
-                match SnapshotContent::from_path(path, in_memory_snapshot_bytes) {
-                    Ok((content, fingerprint)) => {
-                        (Some(content), PathFingerprint::File(fingerprint))
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        (None, PathFingerprint::Missing)
-                    }
-                    Err(e) => return Err(e),
-                };
+            let original = match SnapshotContent::from_path(path, in_memory_snapshot_bytes) {
+                Ok(content) => Some(content),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
             let idx = snapshots.len();
             snapshots.push(SnapshotEntry {
                 path: path.to_path_buf(),
                 original,
-                original_fingerprint,
                 restore_guard: None,
             });
             snapshot_indices.insert(path.to_path_buf(), idx);
@@ -475,19 +491,15 @@ impl ManifestTransaction {
         if self.snapshot_indices.contains_key(path) {
             return Ok(());
         }
-        let (original, original_fingerprint) =
-            match SnapshotContent::from_path(path, &mut self.in_memory_snapshot_bytes) {
-                Ok((content, fingerprint)) => (Some(content), PathFingerprint::File(fingerprint)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    (None, PathFingerprint::Missing)
-                }
-                Err(error) => return Err(error),
-            };
+        let original = match SnapshotContent::from_path(path, &mut self.in_memory_snapshot_bytes) {
+            Ok(content) => Some(content),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         let idx = self.snapshots.len();
         self.snapshots.push(SnapshotEntry {
             path: path.to_path_buf(),
             original,
-            original_fingerprint,
             restore_guard: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
@@ -502,19 +514,12 @@ impl ManifestTransaction {
         if self.snapshot_indices.contains_key(path) {
             return Ok(());
         }
-        let (original, original_fingerprint) = match original_bytes {
-            Some(bytes) => {
-                let (content, fingerprint) =
-                    SnapshotContent::from_bytes(bytes, &mut self.in_memory_snapshot_bytes)?;
-                (Some(content), PathFingerprint::File(fingerprint))
-            }
-            None => (None, PathFingerprint::Missing),
-        };
         let idx = self.snapshots.len();
         self.snapshots.push(SnapshotEntry {
             path: path.to_path_buf(),
-            original,
-            original_fingerprint,
+            original: original_bytes
+                .map(|bytes| SnapshotContent::from_bytes(bytes, &mut self.in_memory_snapshot_bytes))
+                .transpose()?,
             restore_guard: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
@@ -556,27 +561,10 @@ impl ManifestTransaction {
             ));
         }
         original.seek(SeekFrom::Start(0))?;
-        let mut sha256 = Sha256::new();
-        let mut len = 0_u64;
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            let read = original.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            sha256.update(&buffer[..read]);
-            len += read as u64;
-        }
-        let fingerprint = FileFingerprint {
-            len,
-            sha256: sha256.finalize().into(),
-        };
-        original.seek(SeekFrom::Start(0))?;
         let idx = self.snapshots.len();
         self.snapshots.push(SnapshotEntry {
             path: path.to_path_buf(),
             original: Some(SnapshotContent::File(original)),
-            original_fingerprint: PathFingerprint::File(fingerprint),
             restore_guard: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
@@ -629,14 +617,28 @@ impl ManifestTransaction {
         Ok(())
     }
 
+    /// Guards an untouched snapshotted path against its original snapshot
+    /// fingerprint when no explicit guard was set, preventing LIFO rollback
+    /// from overwriting concurrent external edits made after this transaction.
+    pub fn guard_unchanged_path(&mut self, path: &Path) -> std::io::Result<()> {
+        let Some(&idx) = self.snapshot_indices.get(path) else {
+            return Ok(());
+        };
+        if self.snapshots[idx].restore_guard.is_none() {
+            let fingerprint = self.snapshots[idx].original_fingerprint()?;
+            self.snapshots[idx].restore_guard = Some(fingerprint);
+        }
+        Ok(())
+    }
+
     pub fn verify_guarded_paths(&self) -> std::io::Result<()> {
         self.verify_guarded_paths_against_next(&[])
     }
 
-    /// Verifies each guarded path against either the immediately following
-    /// transaction that snapshotted the same path (proving nothing modified it
-    /// between sequential transactions in one scope) or the live file on disk
-    /// when no later transaction touched it.
+    /// Verifies each guarded path against subsequent staged transactions and
+    /// disk: every intervening snapshot of the path must match `expected`, and
+    /// disk verification is handed off only once a later transaction also sets
+    /// its own `restore_guard` on that path.
     pub fn verify_guarded_paths_against_next(
         &self,
         later_transactions: &[ManifestTransaction],
@@ -645,21 +647,24 @@ impl ManifestTransaction {
             let Some(expected) = entry.restore_guard else {
                 continue;
             };
-            if let Some(next_entry) = later_transactions.iter().find_map(|later| {
-                later
-                    .snapshot_indices
-                    .get(&entry.path)
-                    .map(|&idx| &later.snapshots[idx])
-            }) {
-                if next_entry.original_fingerprint != expected {
+            let mut handed_off = false;
+            for later in later_transactions {
+                let Some(&idx) = later.snapshot_indices.get(&entry.path) else {
+                    continue;
+                };
+                let next_entry = &later.snapshots[idx];
+                if next_entry.original_fingerprint()? != expected {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!("{} changed during the transaction", entry.path.display()),
                     ));
                 }
-                continue;
+                if next_entry.restore_guard.is_some() {
+                    handed_off = true;
+                    break;
+                }
             }
-            if !expected.matches_path(&entry.path)? {
+            if !handed_off && !expected.matches_path(&entry.path)? {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("{} changed during the transaction", entry.path.display()),
@@ -1290,5 +1295,69 @@ mod tests {
         );
         tx2.commit();
         tx1.commit();
+    }
+
+    #[test]
+    fn chained_verification_detects_external_edit_after_unguarded_intermediate_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("package.json");
+        write(&pkg, b"v0");
+
+        let mut tx1 = ManifestTransaction::snapshot_install_state(&[], &[&pkg], &[]).unwrap();
+        write(&pkg, b"v1");
+        tx1.restore_only_if_current(&pkg).unwrap();
+
+        // tx2 snapshots package.json but does not modify or guard it.
+        let tx2 = ManifestTransaction::snapshot_install_state(&[], &[&pkg], &[]).unwrap();
+        // External modification happens after tx2 snapshotted package.json.
+        write(&pkg, b"external-edit");
+
+        assert!(
+            tx1.verify_guarded_paths_against_next(std::slice::from_ref(&tx2))
+                .is_err(),
+            "unguarded intermediate snapshot must not terminate guard chain"
+        );
+        tx2.commit();
+        tx1.commit();
+    }
+
+    #[test]
+    fn guard_unchanged_path_preserves_concurrent_edit_during_lifo_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("package.json");
+        write(&pkg, b"v0");
+
+        let mut tx1 = ManifestTransaction::snapshot_install_state(&[], &[&pkg], &[]).unwrap();
+        write(&pkg, b"v1");
+        tx1.restore_only_if_current(&pkg).unwrap();
+
+        let mut tx2 = ManifestTransaction::snapshot_install_state(&[], &[&pkg], &[]).unwrap();
+        tx2.guard_unchanged_path(&pkg).unwrap();
+
+        // External process edits package.json before LIFO rollback.
+        write(&pkg, b"external-user-edit");
+        drop(tx2);
+        drop(tx1);
+
+        assert_eq!(read(&pkg), b"external-user-edit");
+    }
+
+    #[test]
+    fn missing_path_fingerprint_accepts_not_a_directory_when_parent_becomes_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_dir = dir.path().join("Legacy");
+        let old_file = legacy_dir.join("Old.swift");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        write(&old_file, b"old");
+
+        let mut tx = ManifestTransaction::snapshot_install_state(&[], &[&old_file], &[]).unwrap();
+        fs::remove_file(&old_file).unwrap();
+        fs::remove_dir(&legacy_dir).unwrap();
+        tx.restore_only_if_current(&old_file).unwrap();
+
+        // A later child creates a regular file at `Legacy`, so stat'ing `Legacy/Old.swift` yields ENOTDIR.
+        write(&legacy_dir, b"new file");
+        tx.verify_guarded_paths().unwrap();
+        tx.commit();
     }
 }

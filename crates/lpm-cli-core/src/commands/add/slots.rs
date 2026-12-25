@@ -7,9 +7,11 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 const MAX_TSCONFIG_EXTENDS_DEPTH: usize = 16;
 const MAX_TSCONFIG_TOTAL_LOADS: usize = 64;
+const MAX_TSCONFIG_TOTAL_EDGES: usize = 256;
 
 /// Named destination slots shared by `lpm.config.json` and shadcn registry items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -358,10 +360,10 @@ type RawTsconfigPaths = Vec<(String, Vec<String>)>;
 #[derive(Clone, Default)]
 struct RawTsconfigMerge {
     /// `(raw_base_url, declaring_config_dir)`
-    base_url: Option<(String, PathBuf)>,
+    base_url: Option<Rc<(String, PathBuf)>>,
     /// `(raw_paths_entries, declaring_config_dir)` — replaced wholesale when a
     /// child declares `compilerOptions.paths`, matching TypeScript.
-    paths: Option<(RawTsconfigPaths, PathBuf)>,
+    paths: Option<Rc<(RawTsconfigPaths, PathBuf)>>,
 }
 
 /// Loads `compilerOptions.paths` and `baseUrl` from `tsconfig.json` or
@@ -379,20 +381,25 @@ pub(crate) fn load_tsconfig_paths(
 
     for config_name in ["tsconfig.json", "jsconfig.json"] {
         let config_path = project_canonical.join(config_name);
+        let Ok(canonical) = config_path.canonicalize() else {
+            continue;
+        };
         let mut visiting = HashSet::new();
         let mut cache = HashMap::new();
         let mut remaining_loads = MAX_TSCONFIG_TOTAL_LOADS;
+        let mut remaining_edges = MAX_TSCONFIG_TOTAL_EDGES;
         let Some((raw, _)) = load_tsconfig_raw(
-            &config_path,
+            canonical,
             &boundary,
             0,
             &mut visiting,
             &mut cache,
             &mut remaining_loads,
+            &mut remaining_edges,
         ) else {
             continue;
         };
-        let resolved = finalize_tsconfig(&project_canonical, &project_canonical, raw);
+        let resolved = finalize_tsconfig(&project_canonical, &project_canonical, &raw);
         if !resolved.paths.is_empty() || resolved.base_url.is_some() || resolved.base_url_invalid {
             return Some(resolved);
         }
@@ -401,28 +408,28 @@ pub(crate) fn load_tsconfig_paths(
 }
 
 fn load_tsconfig_raw(
-    config_path: &Path,
+    canonical: PathBuf,
     boundary: &Path,
     depth: usize,
     visiting: &mut HashSet<PathBuf>,
-    cache: &mut HashMap<PathBuf, Option<RawTsconfigMerge>>,
+    cache: &mut HashMap<PathBuf, Option<Rc<RawTsconfigMerge>>>,
     remaining_loads: &mut usize,
-) -> Option<(RawTsconfigMerge, bool)> {
+    remaining_edges: &mut usize,
+) -> Option<(Rc<RawTsconfigMerge>, bool)> {
     if depth >= MAX_TSCONFIG_EXTENDS_DEPTH {
         return None;
     }
-    let canonical = config_path.canonicalize().ok()?;
     if !canonical.starts_with(boundary) {
         return None;
     }
     // Track the active recursion stack so diamond `extends` merge left-to-right,
-    // while memoizing acyclic subtrees and bounding total loads to prevent DAG DoS.
+    // while memoizing acyclic subtrees and bounding total loads/edges to prevent DAG DoS.
     if !visiting.insert(canonical.clone()) {
         return None;
     }
     if let Some(cached) = cache.get(&canonical) {
         visiting.remove(&canonical);
-        return cached.clone().map(|merged| (merged, false));
+        return cached.as_ref().map(|merged| (Rc::clone(merged), false));
     }
     if *remaining_loads == 0 {
         visiting.remove(&canonical);
@@ -444,32 +451,56 @@ fn load_tsconfig_raw(
         let mut merged = RawTsconfigMerge::default();
 
         if let Some(extends) = doc.get("extends") {
-            let parents: Vec<&str> = match extends {
+            let raw_parents: Vec<&str> = match extends {
                 serde_json::Value::String(s) => vec![s.as_str()],
                 serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
                 _ => Vec::new(),
             };
+            // Deduplicate repeated parent specs keeping the last occurrence
+            // (preserving TypeScript's left-to-right last-write-wins merge order).
+            let mut seen_specs = HashSet::with_capacity(raw_parents.len());
+            let mut parents: Vec<&str> = Vec::with_capacity(raw_parents.len());
+            for &spec in raw_parents.iter().rev() {
+                if seen_specs.insert(spec) {
+                    parents.push(spec);
+                }
+            }
+            parents.reverse();
+
             for parent_spec in parents {
+                if *remaining_edges == 0 {
+                    hit_cycle_or_cap = true;
+                    break;
+                }
+                *remaining_edges -= 1;
+
+                if depth + 1 >= MAX_TSCONFIG_EXTENDS_DEPTH {
+                    hit_cycle_or_cap = true;
+                    continue;
+                }
                 if let Some(parent_path) = resolve_extends_path(&config_dir, boundary, parent_spec)
                 {
-                    if visiting.contains(&parent_path) || *remaining_loads == 0 {
+                    if visiting.contains(&parent_path)
+                        || (*remaining_loads == 0 && !cache.contains_key(&parent_path))
+                    {
                         hit_cycle_or_cap = true;
                         continue;
                     }
                     if let Some((parent_raw, child_hit_cycle)) = load_tsconfig_raw(
-                        &parent_path,
+                        parent_path,
                         boundary,
                         depth + 1,
                         visiting,
                         cache,
                         remaining_loads,
+                        remaining_edges,
                     ) {
                         hit_cycle_or_cap |= child_hit_cycle;
-                        if parent_raw.base_url.is_some() {
-                            merged.base_url = parent_raw.base_url;
+                        if let Some(base_url) = &parent_raw.base_url {
+                            merged.base_url = Some(Rc::clone(base_url));
                         }
-                        if parent_raw.paths.is_some() {
-                            merged.paths = parent_raw.paths;
+                        if let Some(paths) = &parent_raw.paths {
+                            merged.paths = Some(Rc::clone(paths));
                         }
                     }
                 }
@@ -478,7 +509,7 @@ fn load_tsconfig_raw(
 
         if let Some(compiler_options) = doc.get("compilerOptions").and_then(|v| v.as_object()) {
             if let Some(base) = compiler_options.get("baseUrl").and_then(|v| v.as_str()) {
-                merged.base_url = Some((base.to_owned(), config_dir.clone()));
+                merged.base_url = Some(Rc::new((base.to_owned(), config_dir.clone())));
             }
             if let Some(paths_obj) = compiler_options.get("paths").and_then(|v| v.as_object()) {
                 // TypeScript replaces the entire `paths` map when declared in a child config.
@@ -495,11 +526,11 @@ fn load_tsconfig_raw(
                         entries.push((key.clone(), targets));
                     }
                 }
-                merged.paths = Some((entries, config_dir));
+                merged.paths = Some(Rc::new((entries, config_dir)));
             }
         }
 
-        Some(merged)
+        Some(Rc::new(merged))
     })();
 
     visiting.remove(&canonical);
@@ -512,12 +543,13 @@ fn load_tsconfig_raw(
 fn finalize_tsconfig(
     project_canonical: &Path,
     root_config_dir: &Path,
-    raw: RawTsconfigMerge,
+    raw: &RawTsconfigMerge,
 ) -> ResolvedTsconfigPaths {
     let has_declared_base_url = raw.base_url.is_some();
-    let resolved_base_abs: Option<PathBuf> = raw.base_url.as_ref().and_then(|(raw_base, decl)| {
-        resolve_config_dir_or_relative(root_config_dir, decl, raw_base)
-    });
+    let resolved_base_abs: Option<PathBuf> =
+        raw.base_url.as_deref().and_then(|(raw_base, decl)| {
+            resolve_config_dir_or_relative(root_config_dir, decl, raw_base)
+        });
 
     let base_url_rel = resolved_base_abs.as_deref().and_then(|abs| {
         let rel = pathdiff::diff_paths(abs, project_canonical)?;
@@ -526,7 +558,7 @@ fn finalize_tsconfig(
     let base_url_invalid = has_declared_base_url && base_url_rel.is_none();
 
     let mut paths = Vec::new();
-    if let Some((entries, paths_decl_dir)) = raw.paths {
+    if let Some((entries, paths_decl_dir)) = raw.paths.as_deref() {
         // When `baseUrl` was explicitly declared but invalid (e.g. absolute),
         // non-`${configDir}` targets must be rejected rather than silently
         // falling back to `paths_decl_dir`.
@@ -543,7 +575,7 @@ fn finalize_tsconfig(
                 })
                 .collect();
             if !rebased.is_empty() {
-                paths.push((key, rebased));
+                paths.push((key.clone(), rebased));
             }
         }
     }
@@ -561,8 +593,11 @@ fn resolve_config_dir_or_relative(
     raw: &str,
 ) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+    if trimmed.contains('\0') || trimmed.contains('\\') {
         return None;
+    }
+    if trimmed.is_empty() {
+        return Some(declaring_dir.to_path_buf());
     }
     if let Some(rest) = strip_config_dir_token(trimmed) {
         return join_normalized_abs(root_config_dir, rest);
@@ -1533,6 +1568,86 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "diamond extends DAG should resolve in O(V+E), took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn tsconfig_depth_truncated_branch_does_not_poison_shallower_extends_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("base.json"),
+            r#"{"compilerOptions":{"paths":{"@custom/*":["./src/custom/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("shared.json"),
+            r#"{"extends":"./base.json"}"#,
+        )
+        .unwrap();
+        for i in 1..14 {
+            std::fs::write(
+                dir.path().join(format!("c{i}.json")),
+                format!(r#"{{"extends":"./c{}.json"}}"#, i + 1),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.path().join("c14.json"),
+            r#"{"extends":"./shared.json"}"#,
+        )
+        .unwrap();
+        // `c1.json` reaches `shared.json` at depth 15 (truncating `base.json` at depth 16);
+        // the second entry reaches `shared.json` at depth 1 and must still resolve `base.json`.
+        std::fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{"extends":["./c1.json","./shared.json"]}"#,
+        )
+        .unwrap();
+
+        let resolved =
+            load_tsconfig_paths(dir.path(), None).expect("shallow shared extends must resolve");
+        assert_eq!(
+            resolve_alias_to_project_path(dir.path(), "@custom/ui", Some(&resolved)),
+            Some(PathBuf::from("src/custom/ui"))
+        );
+    }
+
+    #[test]
+    fn tsconfig_repeated_extends_entries_are_deduplicated_and_empty_base_url_uses_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut big_paths = serde_json::Map::new();
+        big_paths.insert("@/*".to_string(), serde_json::json!(["./app/*"]));
+        for i in 0..2_000 {
+            big_paths.insert(format!("@p{i}/*"), serde_json::json!([format!("./p{i}/*")]));
+        }
+        std::fs::write(
+            dir.path().join("base.json"),
+            serde_json::json!({
+                "compilerOptions": {
+                    "baseUrl": "",
+                    "paths": big_paths
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let repeated: Vec<&str> = vec!["./base.json"; 2_000];
+        std::fs::write(
+            dir.path().join("tsconfig.json"),
+            serde_json::json!({ "extends": repeated }).to_string(),
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let resolved = load_tsconfig_paths(dir.path(), None).expect("resolved");
+        assert_eq!(
+            resolve_alias_to_project_path(dir.path(), "@/blocks", Some(&resolved)),
+            Some(PathBuf::from("app/blocks"))
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "repeated extends entries should deduplicate quickly, took {:?}",
             started.elapsed()
         );
     }
