@@ -634,8 +634,8 @@ pub(super) async fn handle_dependencies(
     // [`ManifestTransaction`] owns the rollback boundary — any `?`
     // error from here on propagates up and the caller's `tx` drops
     // without `commit()`, restoring every snapshotted path (manifest,
-    // LPM lockfiles, the selected PM's lockfile, every Step-8 dest
-    // file) and invalidating `.lpm/install-hash`.
+    // LPM lockfiles, every Step-8 dest file) and invalidating
+    // `.lpm/install-hash`.
     let mut requirements = Vec::with_capacity(planned.len());
     let mut written = Vec::with_capacity(entries_needing_spec.len());
     let mut moved = Vec::new();

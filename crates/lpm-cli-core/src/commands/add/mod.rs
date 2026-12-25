@@ -2738,7 +2738,7 @@ async fn run_locked(
             }
         }
     }
-    let installed_with_lpm =
+    let ran_dependency_install =
         !removed_stale_dependencies.is_empty() || dependency_outcome.ran_install;
     let mut completion = dependency_outcome.completion;
     if !removed_stale_dependencies.is_empty() && !dependency_outcome.ran_install {
@@ -3055,8 +3055,9 @@ async fn run_locked(
         swift_deps_needs_skill_reconciliation = swift_deps_outcome.needs_skill_reconciliation;
     }
 
-    let needs_skill_reconciliation =
-        installed_with_lpm || materialized_package_skills || swift_deps_needs_skill_reconciliation;
+    let needs_skill_reconciliation = ran_dependency_install
+        || materialized_package_skills
+        || swift_deps_needs_skill_reconciliation;
     let dependency_skills = (emit_output
         && needs_skill_reconciliation
         && !crate::commands::install::dependency_skills_deferred())

@@ -1506,7 +1506,11 @@ async fn killed_add_retry_tracks_copies_and_restores_overwrite_backups_on_remove
             ("identical.txt", b"user content"),
         ],
     );
-    mock.with_package(package, "1.0.0", &tarball).await;
+    let mut gate = crate::support::request_gate::RequestGate::start(&mock.url(), |request| {
+        request.uri.path() == "/source-leaf"
+    });
+    mock.with_package_at_origin(gate.url(), package, "1.0.0", &tarball)
+        .await;
     let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
     project.write_file("original.txt", "original user content");
     project.write_file("identical.txt", "user content");
@@ -1515,47 +1519,8 @@ async fn killed_add_retry_tracks_copies_and_restores_overwrite_backups_on_remove
         std::fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, ResponseTemplate};
-
-    struct BlockingFailResponder {
-        started: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    }
-    impl wiremock::Respond for BlockingFailResponder {
-        fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
-            self.started
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let (lock, cvar) = &*self.release;
-            let mut released = lock.lock().unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            while !*released {
-                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
-                else {
-                    break;
-                };
-                let (guard, timeout) = cvar.wait_timeout(released, remaining).unwrap();
-                released = guard;
-                if timeout.timed_out() {
-                    break;
-                }
-            }
-            ResponseTemplate::new(404)
-        }
-    }
-
-    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    Mock::given(method("GET"))
-        .and(path("/source-leaf"))
-        .respond_with(BlockingFailResponder {
-            started: std::sync::Arc::clone(&started),
-            release: std::sync::Arc::clone(&release),
-        })
-        .mount(mock.server())
-        .await;
-
-    let mut child = lpm_spawnable_with_registry(&project, &mock.url())
+    let mut std_command = lpm_spawnable_with_registry(&project, gate.url());
+    std_command
         .args([
             "add",
             package,
@@ -1566,27 +1531,24 @@ async fn killed_add_retry_tracks_copies_and_restores_overwrite_backups_on_remove
             "--no-skills",
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !started.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    child.kill().unwrap();
-    child.wait().unwrap();
-    {
-        let (lock, cvar) = &*release;
-        *lock.lock().unwrap() = true;
-        cvar.notify_all();
-    }
-    assert!(
-        started.load(std::sync::atomic::Ordering::SeqCst),
-        "dependency installer did not start"
-    );
+        .stderr(std::process::Stdio::null());
+    let mut command = tokio::process::Command::from(std_command);
+    command.kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let held = tokio::select! {
+        held = gate.next() => held,
+        status = child.wait() => {
+            panic!(
+                "lpm add exited ({}) before dependency installation requested /source-leaf",
+                status.expect("wait for lpm add")
+            );
+        }
+    };
     assert_eq!(project.read_file("new.txt"), "new source");
-    lpm_with_registry(&project, &mock.url())
+    child.start_kill().unwrap();
+    child.wait().await.unwrap();
+    drop(held);
+    lpm_with_registry(&project, gate.url())
         .args([
             "add",
             package,
@@ -6831,35 +6793,6 @@ async fn add_rechecks_engine_constraints_after_waiting_for_the_project_lock() {
 
 #[tokio::test]
 async fn add_rollback_preserves_a_manifest_edit_made_during_dependency_install() {
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, ResponseTemplate};
-
-    struct BlockingNotFoundResponder {
-        started: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    }
-    impl wiremock::Respond for BlockingNotFoundResponder {
-        fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
-            self.started
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let (lock, cvar) = &*self.release;
-            let mut released = lock.lock().unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !*released {
-                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
-                else {
-                    break;
-                };
-                let (guard, timeout) = cvar.wait_timeout(released, remaining).unwrap();
-                released = guard;
-                if timeout.timed_out() {
-                    break;
-                }
-            }
-            ResponseTemplate::new(404)
-        }
-    }
-
     let mock = MockRegistry::start().await;
     let package = "concurrent-manifest-rollback-source";
     let dependency = "concurrent-manifest-leaf";
@@ -6874,43 +6807,30 @@ async fn add_rollback_preserves_a_manifest_edit_made_during_dependency_install()
         }),
         &[("Source.ts", b"export const source = true;\n")],
     );
-    mock.with_package(package, "1.0.0", &tarball).await;
-    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    Mock::given(method("GET"))
-        .and(path(format!("/{dependency}")))
-        .respond_with(BlockingNotFoundResponder {
-            started: std::sync::Arc::clone(&started),
-            release: std::sync::Arc::clone(&release),
-        })
-        .mount(mock.server())
+    let dep_path = format!("/{dependency}");
+    let mut gate = crate::support::request_gate::RequestGate::start(&mock.url(), move |request| {
+        request.uri.path() == dep_path
+    });
+    mock.with_package_at_origin(gate.url(), package, "1.0.0", &tarball)
         .await;
 
     let project = TempProject::empty(r#"{"name":"host","version":"1.0.0","dependencies":{}}"#);
-    let mut command = lpm_spawnable_with_registry(&project, &mock.url());
-    command.args(["add", package, "--yes", "--no-skills"]);
-    let child = command
-        .spawn()
-        .expect("spawn add with failing dependency install");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !started.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(
-        started.load(std::sync::atomic::Ordering::SeqCst),
-        "dependency install was not invoked"
-    );
     let external_edit =
         r#"{"name":"host","version":"1.0.0","description":"concurrent editor change"}"#;
-    project.write_file("package.json", external_edit);
-    {
-        let (lock, cvar) = &*release;
-        *lock.lock().unwrap() = true;
-        cvar.notify_all();
-    }
-    let output = child.wait_with_output().expect("finish failed add");
+    let mut command = lpm_spawnable_with_registry(&project, gate.url());
+    command.args(["add", package, "--yes", "--no-skills"]);
+    let output = crate::support::request_gate::run_while(command, async {
+        let held = gate.next().await;
+        assert!(
+            project.read_file("package.json").contains(dependency),
+            "package.json must contain the added dependency before concurrent edit"
+        );
+        project.write_file("package.json", external_edit);
+        held.release();
+    })
+    .await;
 
+    gate.assert_held(1);
     assert!(!output.status.success());
     assert_eq!(project.read_file("package.json"), external_edit);
 }
@@ -9924,9 +9844,13 @@ async fn add_under_globstar_workspace_allows_non_member_template_configs_while_g
 }
 
 #[tokio::test]
-async fn add_failed_dependency_install_rolls_back_manifest_and_preserves_lpm_lockfile() {
+async fn add_rollback_restores_mutated_existing_and_removes_newly_created_lpm_lockfile() {
     let mock = MockRegistry::start().await;
-    let source_pkg = "failed-dep-install-source";
+    let dep = "rollback-lockfile-dep";
+    let dep_tarball = crate::support::mock_registry::make_tarball(dep, "1.0.0");
+
+    let source_pkg = "rollback-lockfile-source";
+    let missing_pkg = "missing-second-target-for-lockfile-rollback";
     let source_tarball = make_source_pkg_tarball(
         source_pkg,
         "1.0.0",
@@ -9934,43 +9858,79 @@ async fn add_failed_dependency_install_rolls_back_manifest_and_preserves_lpm_loc
             "files": [{
                 "src": "Widget.ts",
                 "include": "always",
-                "dependencies": ["missing-dep-for-rollback@1.0.0"]
+                "dependencies": [format!("{dep}@^1.0.0")]
             }]
         }),
         &[("Widget.ts", b"export const widget = 1;\n")],
     );
-    mock.with_package(source_pkg, "1.0.0", &source_tarball)
+    let mut gate = crate::support::request_gate::RequestGate::start(&mock.url(), move |request| {
+        request.uri.path() == format!("/{missing_pkg}")
+    });
+    mock.with_package_at_origin(gate.url(), dep, "1.0.0", &dep_tarball)
+        .await;
+    mock.with_package_at_origin(gate.url(), source_pkg, "1.0.0", &source_tarball)
         .await;
 
-    // Case 1: Existing `lpm.lock` is preserved when dependency install fails.
+    // Case 1: Pre-existing `lpm.lock` is rewritten during target 1's dependency
+    // install and then restored byte-for-byte when target 2 fails.
     let project_existing = TempProject::empty(r#"{"name":"lpm-dep-existing","version":"1.0.0"}"#);
     lpm_lockfile::Lockfile::new()
         .write_all(&project_existing.path().join("lpm.lock"))
         .unwrap();
     let original_lock = project_existing.read_file("lpm.lock");
-    lpm_with_registry(&project_existing, &mock.url())
-        .args(["add", source_pkg, "--yes", "--no-skills"])
-        .assert()
-        .failure();
-    assert_eq!(project_existing.read_file("lpm.lock"), original_lock);
+    let mut cmd = lpm_spawnable_with_registry(&project_existing, gate.url());
+    cmd.args(["add", source_pkg, missing_pkg, "--yes", "--no-skills"]);
+    let output = crate::support::request_gate::run_while(cmd, async {
+        let held = gate.next().await;
+        let mid_flight_lock = project_existing.read_file("lpm.lock");
+        assert_ne!(
+            mid_flight_lock, original_lock,
+            "target 1 must have rewritten existing lpm.lock before target 2 fails"
+        );
+        assert!(
+            mid_flight_lock.contains(dep),
+            "rewritten lpm.lock must contain {dep}"
+        );
+        held.release();
+    })
+    .await;
+    gate.assert_held(1);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !project_existing
-            .read_file("package.json")
-            .contains("missing-dep-for-rollback")
+        stderr.contains(missing_pkg),
+        "expected failure to name {missing_pkg}, got: {stderr}"
     );
+    assert_eq!(project_existing.read_file("lpm.lock"), original_lock);
+    assert!(!project_existing.read_file("package.json").contains(dep));
     assert!(!project_existing.file_exists("components/Widget.ts"));
 
-    // Case 2: Absent `lpm.lock` stays absent on rollback.
+    // Case 2: Newly created `lpm.lock` is written during target 1's dependency
+    // install and then removed when target 2 fails.
     let project_missing = TempProject::empty(r#"{"name":"lpm-dep-missing","version":"1.0.0"}"#);
-    lpm_with_registry(&project_missing, &mock.url())
-        .args(["add", source_pkg, "--yes", "--no-skills"])
-        .assert()
-        .failure();
-    assert!(!project_missing.file_exists("lpm.lock"));
+    let mut cmd = lpm_spawnable_with_registry(&project_missing, gate.url());
+    cmd.args(["add", source_pkg, missing_pkg, "--yes", "--no-skills"]);
+    let output = crate::support::request_gate::run_while(cmd, async {
+        let held = gate.next().await;
+        assert!(
+            project_missing.file_exists("lpm.lock"),
+            "target 1 must have created lpm.lock before target 2 fails"
+        );
+        assert!(
+            project_missing.read_file("lpm.lock").contains(dep),
+            "created lpm.lock must contain {dep}"
+        );
+        held.release();
+    })
+    .await;
+    gate.assert_held(2);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !project_missing
-            .read_file("package.json")
-            .contains("missing-dep-for-rollback")
+        stderr.contains(missing_pkg),
+        "expected failure to name {missing_pkg}, got: {stderr}"
     );
+    assert!(!project_missing.file_exists("lpm.lock"));
+    assert!(!project_missing.read_file("package.json").contains(dep));
     assert!(!project_missing.file_exists("components/Widget.ts"));
 }

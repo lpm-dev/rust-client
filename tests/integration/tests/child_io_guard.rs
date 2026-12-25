@@ -135,11 +135,6 @@ const REQUIRED_HARDENED_LAUNCHERS: &[(&str, &str)] = &[
 ];
 
 const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
-    // External package manager delegation (`npm`/`pnpm`/`yarn`/`bun install`), no Vault env.
-    (
-        "crates/lpm-cli-core/src/commands/add/dependencies.rs",
-        "refresh_dependency_install",
-    ),
     // `sudo` / platform elevation helper before Vault env loading.
     (
         "crates/lpm-cli-approval/src/elevation.rs",
