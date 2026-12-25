@@ -352,16 +352,28 @@ fn render_css_map(map: &BTreeMap<String, serde_json::Value>, indent: usize, out:
 /// `.env.local`.
 pub fn is_forbidden_item_env_var(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    if upper.starts_with("LPM_") || upper.starts_with("DYLD_") || upper.starts_with("LD_") {
+    if upper.starts_with("LPM_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("LD_")
+        || upper.starts_with("NPM_CONFIG_")
+        || upper.starts_with("BUN_CONFIG_")
+        || upper.starts_with("YARN_")
+        || upper.starts_with("PNPM_")
+        || upper.starts_with("CARGO_")
+        || upper.starts_with("GIT_")
+    {
         return true;
     }
     matches!(
         upper.as_str(),
         "NODE_OPTIONS"
+            | "NODE_PATH"
             | "NODE_EXTRA_CA_CERTS"
             | "NODE_TLS_REJECT_UNAUTHORIZED"
+            | "ELECTRON_RUN_AS_NODE"
             | "SSL_CERT_FILE"
             | "SSL_CERT_DIR"
+            | "SSL_KEYLOG_FILE"
             | "PATH"
             | "BASH_ENV"
             | "ENV"
@@ -375,6 +387,13 @@ pub fn is_forbidden_item_env_var(name: &str) -> bool {
             | "HTTPS_PROXY"
             | "ALL_PROXY"
             | "NO_PROXY"
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "SHELL"
+            | "EDITOR"
+            | "VISUAL"
+            | "BROWSER"
+            | "PAGER"
     )
 }
 

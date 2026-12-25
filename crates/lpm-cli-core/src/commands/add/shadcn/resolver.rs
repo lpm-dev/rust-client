@@ -180,7 +180,7 @@ pub async fn resolve_shadcn_graph(
             .await?;
     }
 
-    resolver.disambiguate_colliding_persisted_keys();
+    resolver.finalize_persisted_keys();
 
     Ok(ResolvedShadcnGraph {
         items: resolver.items,
@@ -188,18 +188,43 @@ pub async fn resolve_shadcn_graph(
 }
 
 impl<'a> GraphResolver<'a> {
-    fn disambiguate_colliding_persisted_keys(&mut self) {
+    /// Finalizes persisted item keys and ALWAYS translates every `required_by`
+    /// and `resolved_dependencies` entry from raw `fetch_key` (which may hold
+    /// URL query parameters / secrets) to its redacted persisted `item.key`.
+    ///
+    /// For URL targets with a query string whose path stem does not already
+    /// match `item.name` (such as `/api?name=card`), appends `#<item.name>`
+    /// deterministically so separate runs adding `/api?name=card` and
+    /// `/api?name=button` never collide on `<base>/api`.
+    fn finalize_persisted_keys(&mut self) {
+        // Step 1: assign stable deterministic base keys for query-dispatched URLs.
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            let fetch_key = &self.fetch_keys_by_item[idx];
+            if let Ok(parsed) = Url::parse(fetch_key)
+                && parsed.query().is_some()
+            {
+                let stem = parsed
+                    .path_segments()
+                    .and_then(|mut segs| segs.next_back())
+                    .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
+                let item_name = item.item.name.trim();
+                if !item_name.is_empty()
+                    && !stem.eq_ignore_ascii_case(item_name)
+                    && !item_name.contains('#')
+                    && !item_name.contains('?')
+                {
+                    item.key = format!("{}#{item_name}", item.key);
+                }
+            }
+        }
+
+        // Step 2: disambiguate any remaining collisions within the graph.
         let mut counts: HashMap<String, usize> = HashMap::new();
         for item in &self.items {
             *counts.entry(item.key.clone()).or_insert(0) += 1;
         }
-        if counts.values().all(|&count| count <= 1) {
-            return;
-        }
-        // Remap colliding redacted URL keys (e.g. `/api?name=a` vs `/api?name=b`)
-        // using a deterministic short hash of the full fetch URL so neither raw
-        // query secrets nor cross-item collisions leak into `lpm-sources.json`.
-        let mut rename_by_fetch_key: HashMap<String, String> = HashMap::new();
+        let mut rename_by_fetch_key: HashMap<String, String> =
+            HashMap::with_capacity(self.items.len());
         let mut used_keys: BTreeSet<String> = self
             .items
             .iter()
@@ -212,13 +237,18 @@ impl<'a> GraphResolver<'a> {
             if counts.get(&item.key).copied().unwrap_or(0) > 1 {
                 let candidate_named = format!("{}#{}", item.key, item.item.name);
                 let disambiguated = if !used_keys.contains(&candidate_named)
+                    && !item.key.contains('#')
                     && !item.item.name.contains('#')
                     && !item.item.name.contains('?')
                 {
                     candidate_named
                 } else {
                     let digest = hex::encode(Sha256::digest(fetch_key.as_bytes()));
-                    format!("{}#q-{}", item.key, &digest[..12])
+                    let base = item
+                        .key
+                        .split_once('#')
+                        .map_or(item.key.as_str(), |(b, _)| b);
+                    format!("{base}#q-{}", &digest[..12])
                 };
                 used_keys.insert(disambiguated.clone());
                 rename_by_fetch_key.insert(fetch_key.clone(), disambiguated);
@@ -227,6 +257,8 @@ impl<'a> GraphResolver<'a> {
             }
         }
 
+        // Step 3: ALWAYS remap `item.key`, `required_by`, and `resolved_dependencies`
+        // from raw `fetch_key` to redacted persisted keys — NEVER early-return.
         for (idx, item) in self.items.iter_mut().enumerate() {
             let fetch_key = &self.fetch_keys_by_item[idx];
             if let Some(new_key) = rename_by_fetch_key.get(fetch_key) {
@@ -239,7 +271,9 @@ impl<'a> GraphResolver<'a> {
                     rename_by_fetch_key
                         .get(parent_fetch_key)
                         .cloned()
-                        .unwrap_or_else(|| parent_fetch_key.clone())
+                        .unwrap_or_else(|| {
+                            lpm_http::redact_urls_in_text(parent_fetch_key).into_owned()
+                        })
                 })
                 .collect();
             item.resolved_dependencies = item
@@ -249,10 +283,16 @@ impl<'a> GraphResolver<'a> {
                     rename_by_fetch_key
                         .get(dep_fetch_key)
                         .cloned()
-                        .unwrap_or_else(|| dep_fetch_key.clone())
+                        .unwrap_or_else(|| {
+                            lpm_http::redact_urls_in_text(dep_fetch_key).into_owned()
+                        })
                 })
                 .collect();
         }
+    }
+
+    fn record_fetched_budget(&mut self, item: &RegistryItem) -> Result<(), LpmError> {
+        record_fetched_budget_counters(&mut self.total_files, &mut self.total_bytes, item)
     }
 
     async fn prefetch_batch(&mut self, plans: &[RequestPlan]) -> Result<(), LpmError> {
@@ -270,7 +310,11 @@ impl<'a> GraphResolver<'a> {
         if unique_plans.is_empty() {
             return Ok(());
         }
-        if self.items.len() + self.visiting.len() + unique_plans.len() > MAX_RESOLVED_ITEMS {
+        // Account for already-prefetched siblings across outer DFS frames so
+        // nested fan-outs can never exceed `MAX_RESOLVED_ITEMS`.
+        if self.items.len() + self.visiting.len() + self.prefetched.len() + unique_plans.len()
+            > MAX_RESOLVED_ITEMS
+        {
             return Err(LpmError::SourcePackage(format!(
                 "shadcn registry resolution exceeded maximum item limit ({MAX_RESOLVED_ITEMS})"
             )));
@@ -298,6 +342,9 @@ impl<'a> GraphResolver<'a> {
 
         while let Some((fetch_key, result)) = fetched_stream.next().await {
             let (item, item_digest, final_display_url) = result?;
+            // Enforce total file and byte limits immediately as responses arrive
+            // so dropping the stream aborts remaining in-flight fetches.
+            record_fetched_budget_counters(&mut self.total_files, &mut self.total_bytes, &item)?;
             self.prefetched.insert(
                 fetch_key,
                 PrefetchedItem {
@@ -500,10 +547,31 @@ impl<'a> GraphResolver<'a> {
         // a URL path segment never leaks into logs, errors, JSON, or state.
         let display_url = build_secret_free_display_url(raw_template, item, style);
 
-        // 4. Interpolate `${ENV_VAR}` values against the validated origin.
-        let interpolated_template =
+        // 4. Expand `{style}` / `{name}` BEFORE `${ENV_VAR}` interpolation so
+        // secret values containing `{name}` or `{style}` are never mangled, and
+        // scrub any URL parse error defensively.
+        let encoded_name = urlencoding::encode(item);
+        let effective_style = style
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(super::fetch::DEFAULT_OFFICIAL_STYLE);
+        validate_item_segment(effective_style, "components.json style")?;
+        let encoded_style = urlencoding::encode(effective_style);
+        let with_style = raw_template.replace("{style}", &encoded_style);
+        let template_with_item = if with_style.contains("{name}") {
+            with_style.replace("{name}", &encoded_name)
+        } else if let Some((before_query, query)) = with_style.split_once('?') {
+            format!(
+                "{}/{encoded_name}.json?{query}",
+                before_query.trim_end_matches('/')
+            )
+        } else {
+            format!("{}/{encoded_name}.json", with_style.trim_end_matches('/'))
+        };
+
+        let interpolated_url_raw =
             self.trust
-                .interpolate(namespace, &origin, "registry URL", raw_template)?;
+                .interpolate(namespace, &origin, "registry URL", &template_with_item)?;
 
         let mut params = BTreeMap::new();
         if let Some(raw_params) = raw_params {
@@ -528,14 +596,26 @@ impl<'a> GraphResolver<'a> {
             }
         }
 
-        let url = expand_registry_url_template(
-            &interpolated_template,
-            item,
-            style,
-            &params,
-            parent_loopback_origin,
-            allow_top_level_loopback,
+        let mut url = Url::parse(&interpolated_url_raw).map_err(|_| {
+            LpmError::SourcePackage(format!(
+                "registry '{}' URL interpolation produced an invalid URL for '{display_url}'",
+                lpm_common::sanitize_terminal_inline(namespace)
+            ))
+        })?;
+        validate_url_syntax(&url, parent_loopback_origin, allow_top_level_loopback).map_err(
+            |err| {
+                LpmError::SourcePackage(super::trust::scrub_secrets(
+                    &err.to_string(),
+                    self.trust.resolved_secrets(),
+                ))
+            },
         )?;
+        if !params.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in &params {
+                pairs.append_pair(k, v);
+            }
+        }
         // Verify interpolation did not alter scheme, host, or port.
         if UrlOrigin::from_url(&url).as_ref() != Some(&origin) {
             return Err(LpmError::SourcePackage(format!(
@@ -625,11 +705,15 @@ impl<'a> GraphResolver<'a> {
             }
 
             if let Some(cycle_start) = self.visiting.iter().position(|k| k == &plan.fetch_key) {
+                let secrets = self.trust.resolved_secrets();
                 let mut chain: Vec<String> = self.visiting[cycle_start..]
                     .iter()
-                    .map(|k| lpm_http::redact_urls_in_text(k).into_owned())
+                    .map(|k| {
+                        let redacted = lpm_http::redact_urls_in_text(k);
+                        super::trust::scrub_secrets(&redacted, secrets)
+                    })
                     .collect();
-                chain.push(plan.base_key.clone());
+                chain.push(super::trust::scrub_secrets(&plan.base_key, secrets));
                 return Err(LpmError::SourcePackage(format!(
                     "circular shadcn registry dependency detected: {}",
                     lpm_common::sanitize_terminal_inline(&chain.join(" -> "))
@@ -647,7 +731,9 @@ impl<'a> GraphResolver<'a> {
                 return Ok(());
             }
 
-            if self.items.len() + self.visiting.len() >= MAX_RESOLVED_ITEMS {
+            if self.items.len() + self.visiting.len() + self.prefetched.len() >= MAX_RESOLVED_ITEMS
+                && !self.prefetched.contains_key(&plan.fetch_key)
+            {
                 return Err(LpmError::SourcePackage(format!(
                     "shadcn registry resolution exceeded maximum item limit ({MAX_RESOLVED_ITEMS})"
                 )));
@@ -666,6 +752,7 @@ impl<'a> GraphResolver<'a> {
                     self.trust.resolved_secrets(),
                 )
                 .await?;
+                self.record_fetched_budget(&item)?;
                 PrefetchedItem {
                     item,
                     item_digest,
@@ -673,27 +760,14 @@ impl<'a> GraphResolver<'a> {
                 }
             };
 
-            let item_bytes: usize = fetched
-                .item
-                .files
-                .iter()
-                .filter_map(|f| f.content.as_ref().map(String::len))
-                .sum();
-            self.total_files = self.total_files.saturating_add(fetched.item.files.len());
-            self.total_bytes = self.total_bytes.saturating_add(item_bytes);
-            if self.total_files > MAX_TOTAL_DELIVERED_FILES {
-                return Err(LpmError::SourcePackage(format!(
-                    "shadcn registry resolution exceeded maximum file limit ({MAX_TOTAL_DELIVERED_FILES})"
-                )));
-            }
-            if self.total_bytes > MAX_TOTAL_DELIVERED_BYTES {
-                return Err(LpmError::SourcePackage(format!(
-                    "shadcn registry resolution exceeded maximum total file size ({MAX_TOTAL_DELIVERED_BYTES} bytes)"
-                )));
-            }
-
             self.visiting.push(plan.fetch_key.clone());
             let deps = fetched.item.registry_dependencies.clone();
+            if !deps.is_empty() && depth >= MAX_RECURSION_DEPTH {
+                return Err(LpmError::SourcePackage(format!(
+                    "shadcn registryDependencies exceeded maximum recursion depth ({MAX_RECURSION_DEPTH}) at '{}'",
+                    lpm_common::sanitize_terminal_inline(&plan.base_key)
+                )));
+            }
             let mut dep_plans = Vec::with_capacity(deps.len());
             for dep in &deps {
                 let dep_plan = self
@@ -738,6 +812,31 @@ impl<'a> GraphResolver<'a> {
             Ok(())
         })
     }
+}
+
+fn record_fetched_budget_counters(
+    total_files: &mut usize,
+    total_bytes: &mut usize,
+    item: &RegistryItem,
+) -> Result<(), LpmError> {
+    let item_bytes: usize = item
+        .files
+        .iter()
+        .filter_map(|f| f.content.as_ref().map(String::len))
+        .sum();
+    *total_files = total_files.saturating_add(item.files.len());
+    *total_bytes = total_bytes.saturating_add(item_bytes);
+    if *total_files > MAX_TOTAL_DELIVERED_FILES {
+        return Err(LpmError::SourcePackage(format!(
+            "shadcn registry resolution exceeded maximum file limit ({MAX_TOTAL_DELIVERED_FILES})"
+        )));
+    }
+    if *total_bytes > MAX_TOTAL_DELIVERED_BYTES {
+        return Err(LpmError::SourcePackage(format!(
+            "shadcn registry resolution exceeded maximum total file size ({MAX_TOTAL_DELIVERED_BYTES} bytes)"
+        )));
+    }
+    Ok(())
 }
 
 fn scrub_env_placeholders_for_precheck(template: &str) -> String {

@@ -46,7 +46,11 @@ const SENSITIVE_ROOT_EXACT_FILES: &[&str] = &[
     "components.json",
     "AGENTS.md",
     "CLAUDE.md",
+    "GEMINI.md",
     ".cursorrules",
+    ".windsurfrules",
+    ".babelrc",
+    ".swcrc",
     "Makefile",
 ];
 
@@ -58,6 +62,7 @@ const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
     ".lefthook-local.",
     ".lintstagedrc",
     "lint-staged.config.",
+    ".babelrc.",
     ".prettierrc.",
     "prettier.config.",
     "next.config.",
@@ -92,6 +97,11 @@ const SENSITIVE_ROOT_DIRS: &[&str] = &[
     ".codex",
     ".gemini",
     ".idea",
+    ".windsurf",
+    ".zed",
+    ".kiro",
+    ".agents",
+    "node_modules",
 ];
 
 const SENSITIVE_GITHUB_SUBDIRS: &[&str] = &["workflows", "actions", "copilot-instructions.md"];
@@ -2416,6 +2426,10 @@ mod tests {
             .is_err()
         );
         assert!(
+            !nm_matcher.matches_lexical_path(&nm_inside),
+            "workspace matcher must ignore directories inside node_modules"
+        );
+        assert!(
             check_sensitive_root_action(
                 &nm_ws_canon,
                 Some(&nm_matcher),
@@ -2423,7 +2437,8 @@ mod tests {
                 "write",
                 false
             )
-            .is_ok()
+            .is_err(),
+            "writes into node_modules under a workspace member must be refused without --force"
         );
         assert!(
             check_sensitive_root_action(

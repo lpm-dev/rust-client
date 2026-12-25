@@ -13,10 +13,15 @@ use super::trust::scrub_secrets;
 use lpm_common::LpmError;
 use reqwest::Url;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
+
+const SSRF_BLOCKED_MARKER: &str =
+    "refusing shadcn registry request to private or non-global address";
+const LOOPBACK_BLOCKED_MARKER: &str =
+    "refusing local HTTP shadcn registry URL resolving to non-loopback address";
 
 pub const DEFAULT_OFFICIAL_STYLE: &str = "new-york";
 pub const DEFAULT_OFFICIAL_REGISTRY_BASE: &str = "https://ui.shadcn.com/r/styles";
@@ -100,10 +105,11 @@ pub struct ShadcnHttpClient {
 
 impl ShadcnHttpClient {
     pub fn new() -> Result<Self, LpmError> {
+        let exempt_proxy_hosts = Arc::new(configured_proxy_hosts());
         let remote = lpm_http::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(FETCH_TIMEOUT)
-            .dns_resolver(Arc::new(GlobalIpOnlyResolver))
+            .dns_resolver(Arc::new(GlobalIpOnlyResolver { exempt_proxy_hosts }))
             .build()
             .map_err(|error| {
                 LpmError::Network(format!("failed to initialize shadcn HTTP client: {error}"))
@@ -131,11 +137,51 @@ impl ShadcnHttpClient {
     }
 }
 
-struct GlobalIpOnlyResolver;
+/// Extracts normalized hostnames of user-configured HTTP/HTTPS proxies so
+/// `GlobalIpOnlyResolver` does not block corporate/local proxies whose own
+/// hostnames resolve to private or loopback addresses.
+fn configured_proxy_hosts() -> HashSet<String> {
+    let mut hosts = HashSet::new();
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        lpm_http::LPM_SESSION_PROXY_ENV,
+    ] {
+        let Ok(raw) = std::env::var(key) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == lpm_http::LPM_SESSION_PROXY_DIRECT {
+            continue;
+        }
+        let with_scheme = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("http://{trimmed}")
+        };
+        if let Ok(parsed) = Url::parse(&with_scheme)
+            && let Some(host) = parsed.host_str()
+        {
+            hosts.insert(super::trust::normalize_host(host));
+        }
+    }
+    hosts
+}
+
+struct GlobalIpOnlyResolver {
+    exempt_proxy_hosts: Arc<HashSet<String>>,
+}
 
 impl reqwest::dns::Resolve for GlobalIpOnlyResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
+        let is_proxy_host = self
+            .exempt_proxy_hosts
+            .contains(&super::trust::normalize_host(&host));
         Box::pin(async move {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
@@ -148,13 +194,15 @@ impl reqwest::dns::Resolve for GlobalIpOnlyResolver {
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
-            for addr in &addrs {
-                if !is_globally_routable_ip(addr.ip()) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "refusing shadcn registry request to private or non-global address",
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
+            if !is_proxy_host {
+                for addr in &addrs {
+                    if !is_globally_routable_ip(addr.ip()) {
+                        return Err(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            SSRF_BLOCKED_MARKER,
+                        ))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
                 }
             }
             let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
@@ -190,7 +238,7 @@ impl reqwest::dns::Resolve for LoopbackOnlyResolver {
                 if !is_loopback {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
-                        "refusing local HTTP shadcn registry URL resolving to non-loopback address",
+                        LOOPBACK_BLOCKED_MARKER,
                     ))
                         as Box<dyn std::error::Error + Send + Sync>);
                 }
@@ -199,6 +247,21 @@ impl reqwest::dns::Resolve for LoopbackOnlyResolver {
             Ok(iter)
         })
     }
+}
+
+fn find_ssrf_refusal_reason(error: &reqwest::Error) -> Option<&'static str> {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        let msg = err.to_string();
+        if msg.contains(SSRF_BLOCKED_MARKER) {
+            return Some(SSRF_BLOCKED_MARKER);
+        }
+        if msg.contains(LOOPBACK_BLOCKED_MARKER) {
+            return Some(LOOPBACK_BLOCKED_MARKER);
+        }
+        current = err.source();
+    }
+    None
 }
 
 /// Validates a custom header name declared in `components.json > registries`,
@@ -545,6 +608,11 @@ pub fn expand_registry_url_template(
     let with_style = template.replace("{style}", &encoded_style);
     let rendered = if with_style.contains("{name}") {
         with_style.replace("{name}", &encoded_name)
+    } else if let Some((before_query, query)) = with_style.split_once('?') {
+        format!(
+            "{}/{encoded_name}.json?{query}",
+            before_query.trim_end_matches('/')
+        )
     } else {
         format!("{}/{encoded_name}.json", with_style.trim_end_matches('/'))
     };
@@ -637,8 +705,11 @@ async fn fetch_json_bytes(
             .send()
             .await
             .map_err(|error| {
+                if let Some(reason) = find_ssrf_refusal_reason(&error) {
+                    return LpmError::SourcePackage(format!("{reason}: '{current_display}'"));
+                }
                 let clean_err = scrub_secrets(
-                    &lpm_http::redact_urls_in_text(&error.to_string()),
+                    &lpm_http::redact_urls_in_text(&error.without_url().to_string()),
                     secrets_to_scrub,
                 );
                 LpmError::Network(format!(
@@ -709,7 +780,7 @@ async fn fetch_json_bytes(
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|error| {
             let clean_err = scrub_secrets(
-                &lpm_http::redact_urls_in_text(&error.to_string()),
+                &lpm_http::redact_urls_in_text(&error.without_url().to_string()),
                 secrets_to_scrub,
             );
             LpmError::Network(format!(

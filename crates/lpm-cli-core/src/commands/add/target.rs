@@ -162,6 +162,12 @@ pub(super) fn resolve_command_line_target(
                 lpm_common::sanitize_terminal_inline(before_query)
             )));
         }
+        if components_json.is_some_and(|cfg| cfg.registries_malformed) {
+            return Err(LpmError::ProjectFile(format!(
+                "cannot disambiguate scoped package '{}': components.json \"registries\" must be a JSON object; fix components.json or pass `--from npm`",
+                lpm_common::sanitize_terminal_inline(before_query)
+            )));
+        }
         if components_json.is_some_and(|cfg| {
             cfg.registries.contains_key(namespace) || cfg.raw_registry_keys.contains(namespace)
         }) {

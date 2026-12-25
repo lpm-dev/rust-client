@@ -1074,6 +1074,7 @@ pub async fn run(
             }
             crate::release_plan::ensure_no_pending_release_transaction(recovery_root)?;
         } else {
+            crate::release_plan::ensure_no_pending_release_transaction(recovery_root)?;
             crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
         }
 
@@ -1961,6 +1962,18 @@ async fn run_locked(
     // - AddTarget::Lpm → lpm.dev metadata API (LpmWorker route, forced
     //   by `@lpm.dev/` prefix in `RouteTable::route_for_package`).
     // - AddTarget::Npm → routed npm metadata via .npmrc / NpmDirect /
+    if let Ok((existing_state, _)) =
+        crate::added_sources_state::load_state_with_snapshot(project_dir)
+        && let Some(existing) = existing_state.package(&target.json_name())
+        && existing.source.is_some()
+    {
+        return Err(LpmError::SourcePackage(format!(
+            "'{}' is already tracked as a shadcn registry item; run `lpm remove {}` before adding an npm/LPM package under the same name",
+            lpm_common::sanitize_terminal_inline(&target.json_name()),
+            lpm_common::sanitize_terminal_inline(&target.json_name()),
+        )));
+    }
+
     //   LpmWorker per the route table.
     let mut metadata = match &target {
         AddTarget::Lpm(pkg) => client.get_package_metadata(pkg).await?,
@@ -2186,6 +2199,15 @@ async fn run_locked(
     // satisfies the non-interactive simple-path guard on re-runs.
     let (mut added_sources_state, added_sources_state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
+    if let Some(existing) = added_sources_state.package(&target.json_name())
+        && existing.source.is_some()
+    {
+        return Err(LpmError::SourcePackage(format!(
+            "'{}' is already tracked as a shadcn registry item; run `lpm remove {}` before adding an npm/LPM package under the same name",
+            lpm_common::sanitize_terminal_inline(&target.json_name()),
+            lpm_common::sanitize_terminal_inline(&target.json_name()),
+        )));
+    }
     let remembered_install_path = added_sources_state
         .package(&target.json_name())
         .and_then(|record| record.install_path.clone());

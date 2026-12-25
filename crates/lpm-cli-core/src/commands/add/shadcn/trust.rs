@@ -464,12 +464,54 @@ fn parse_env_template(input: &str) -> Result<Vec<TemplateSegment<'_>>, LpmError>
     Ok(segments)
 }
 
-/// Scrubs any resolved secret strings from `text`.
+/// Scrubs any resolved secret strings (raw, URL-encoded, and path-encoded forms,
+/// longest-first) from `text`.
 pub fn scrub_secrets(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_string();
+    let mut candidates: Vec<String> = Vec::with_capacity(secrets.len() * 3);
     for secret in secrets {
-        if !secret.is_empty() && out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), "[REDACTED]");
+        if secret.is_empty() {
+            continue;
+        }
+        candidates.push(secret.clone());
+        let encoded = urlencoding::encode(secret).into_owned();
+        if encoded != *secret {
+            candidates.push(encoded);
+        }
+        // `reqwest::Url::parse` percent-encodes path characters (spaces, quotes,
+        // non-ASCII, etc.) while leaving characters like `+`, `=`, `@` literal.
+        let path_encoded = percent_encode_for_url_path(secret);
+        if path_encoded != *secret && !candidates.contains(&path_encoded) {
+            candidates.push(path_encoded);
+        }
+    }
+    candidates.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    candidates.dedup();
+
+    let mut out = text.to_string();
+    for needle in &candidates {
+        if !needle.is_empty() && out.contains(needle.as_str()) {
+            out = out.replace(needle.as_str(), "[REDACTED]");
+        }
+    }
+    out
+}
+
+fn percent_encode_for_url_path(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let needs_encode = *byte <= 0x20
+            || *byte >= 0x7f
+            || matches!(
+                *byte,
+                b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}' | b'\\'
+            );
+        if needs_encode {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        } else {
+            out.push(*byte as char);
         }
     }
     out

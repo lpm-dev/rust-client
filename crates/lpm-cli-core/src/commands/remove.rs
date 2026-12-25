@@ -22,23 +22,55 @@ fn starts_with_http_scheme_ci(raw: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://")
 }
 
+fn redact_url_keeping_fragment(url: &reqwest::Url) -> String {
+    let mut clean = url.clone();
+    clean.set_query(None);
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    clean.to_string()
+}
+
 fn display_remove_package(package: &str) -> String {
     if let Some(rest) = package.strip_prefix("shadcn:") {
         let trimmed = rest.trim();
         if starts_with_http_scheme_ci(trimmed)
             && let Ok(url) = reqwest::Url::parse(trimmed)
         {
-            return format!(
-                "shadcn:{}",
-                crate::commands::add::shadcn::redact_url_for_storage(&url)
-            );
+            return format!("shadcn:{}", redact_url_keeping_fragment(&url));
         }
     } else if starts_with_http_scheme_ci(package)
         && let Ok(url) = reqwest::Url::parse(package)
     {
-        return crate::commands::add::shadcn::redact_url_for_storage(&url);
+        return redact_url_keeping_fragment(&url);
     }
     package.to_string()
+}
+
+fn push_url_lookup_keys(keys: &mut Vec<String>, raw_url: &str) {
+    let Ok(url) = reqwest::Url::parse(raw_url) else {
+        return;
+    };
+    let redacted = crate::commands::add::shadcn::redact_url_for_storage(&url);
+    if url.fragment().is_some() {
+        let with_frag = redact_url_keeping_fragment(&url);
+        if !keys.contains(&with_frag) {
+            keys.push(with_frag);
+        }
+    }
+    // Support removing query-dispatched items (e.g. `lpm remove "https://.../api?name=card"`)
+    // that were persisted under `<redacted_url>#<name>`.
+    if let Some((_, name_val)) = url
+        .query_pairs()
+        .find(|(k, v)| (k == "name" || k == "item") && !v.is_empty())
+    {
+        let named_key = format!("{redacted}#{name_val}");
+        if !keys.contains(&named_key) {
+            keys.push(named_key);
+        }
+    }
+    if !keys.contains(&redacted) {
+        keys.push(redacted);
+    }
 }
 
 fn manifest_lookup_keys(package: &str) -> (Vec<String>, bool) {
@@ -56,21 +88,14 @@ fn manifest_lookup_keys(package: &str) -> (Vec<String>, bool) {
     if let Some(rest) = package.strip_prefix("shadcn:") {
         let trimmed = rest.trim();
         if starts_with_http_scheme_ci(trimmed) {
-            if let Ok(url) = reqwest::Url::parse(trimmed) {
-                keys.push(crate::commands::add::shadcn::redact_url_for_storage(&url));
-            }
+            push_url_lookup_keys(&mut keys, trimmed);
         } else if trimmed.starts_with('@') {
             keys.push(trimmed.to_string());
         } else if !trimmed.is_empty() {
             keys.push(format!("@shadcn/{trimmed}"));
         }
-    } else if starts_with_http_scheme_ci(package)
-        && let Ok(url) = reqwest::Url::parse(package)
-    {
-        let redacted = crate::commands::add::shadcn::redact_url_for_storage(&url);
-        if redacted != package {
-            keys.push(redacted);
-        }
+    } else if starts_with_http_scheme_ci(package) {
+        push_url_lookup_keys(&mut keys, package);
     }
     (keys, require_shadcn_origin)
 }
@@ -3266,6 +3291,13 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             retained.source = record.source.clone();
             retained.required_by = record.required_by.clone();
             retained.transitive = record.transitive;
+            // Release this parent's `requiredBy` lock on other records so a
+            // locally edited parent never permanently deadlocks removing its
+            // dependencies, while leaving those dependencies intact on disk
+            // (no automatic cascade while retained files remain).
+            for other_record in state.packages.values_mut() {
+                other_record.required_by.remove(&current_key);
+            }
             state.packages.insert(current_key, retained);
         } else {
             for (other_key, other_record) in &mut state.packages {

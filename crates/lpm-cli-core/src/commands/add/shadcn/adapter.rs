@@ -65,6 +65,9 @@ pub(in crate::commands::add) struct ShadcnGraphOutcome {
 struct PlannedShadcnItem {
     resolved_idx: usize,
     primary_install_dir: PathBuf,
+    /// Present ONLY when `--path` was explicitly passed or inherited from a
+    /// previously persisted explicit `installPath`.
+    explicit_install_path: Option<PathBuf>,
     display_target: String,
     used_slots: BTreeMap<String, PathBuf>,
     files: Vec<PlannedShadcnFile>,
@@ -130,7 +133,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         }
     }
 
-    // Phase 1: Plan destinations for EVERY item in the graph so we can build
+    // Plan destinations for EVERY item in the graph so we can build
     // the complete cross-item import rewrite table and detect any cross-item
     // file/directory collisions before writing a single byte.
     let mut planned_items: Vec<PlannedShadcnItem> = Vec::with_capacity(graph.items.len());
@@ -141,23 +144,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
     for (idx, resolved) in graph.items.iter().enumerate() {
         let previous_record = added_sources_state.package(&resolved.key);
+        // `installPath` is persisted ONLY when `--path` was explicitly passed,
+        // so restoring it unconditionally preserves `--path src/components`
+        // while default multi-slot installs never accidentally flatten if
+        // project aliases later change.
         let remembered_override = if explicit_target_path.is_none() {
-            previous_record
-                .and_then(|record| record.install_path.as_deref())
-                .filter(|path| {
-                    // Only treat remembered `installPath` as an explicit target
-                    // override if it differs from the default JS install dir
-                    // (i.e. was originally installed with `--path`).
-                    let resolved_remembered = if *path == Path::new(".") {
-                        project_root_canonical.clone()
-                    } else {
-                        project_root_canonical.join(path)
-                    };
-                    let default_canonical =
-                        planned_target_root(&project_ctx.default_js_install_dir)
-                            .unwrap_or_else(|_| project_ctx.default_js_install_dir.clone());
-                    resolved_remembered != default_canonical
-                })
+            previous_record.and_then(|record| record.install_path.as_deref())
         } else {
             None
         };
@@ -224,11 +216,27 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 }
             },
         );
+        let explicit_install_path = effective_target_override.map(|_| {
+            primary_install_dir
+                .strip_prefix(&project_root_canonical)
+                .ok()
+                .map_or_else(
+                    || PathBuf::from("."),
+                    |p| {
+                        if p.as_os_str().is_empty() {
+                            PathBuf::from(".")
+                        } else {
+                            p.to_path_buf()
+                        }
+                    },
+                )
+        });
         let display_target = display_install_path(&project_root_canonical, &primary_install_dir);
 
         planned_items.push(PlannedShadcnItem {
             resolved_idx: idx,
             primary_install_dir,
+            explicit_install_path,
             display_target,
             used_slots,
             files: planned_files,
@@ -257,11 +265,10 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         }
     }
 
-    // Build graph-wide exact-file + slot-prefix import rewrite table and rewrite all JS/TS files.
-    let prefix_map = build_graph_import_prefix_map(
+    // Build compiled O(1) graph-wide import rewriter once and rewrite all JS/TS files.
+    let import_ctx = build_graph_import_context(
         &project_root_canonical,
         project_ctx,
-        graph,
         &planned_items,
         alias_override,
     );
@@ -269,11 +276,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         let resolved = &graph.items[planned.resolved_idx];
         let mut unresolved_registry_imports: BTreeSet<String> = BTreeSet::new();
         for file in &mut planned.files {
-            if file.is_js_ts && !prefix_map.is_empty() {
-                if let Some(rewritten) = crate::import_rewriter::rewrite_imports_with_prefix_map(
-                    &file.content,
-                    &prefix_map,
-                ) {
+            if file.is_js_ts {
+                if let Some(rewritten) = import_ctx.rewrite(&file.dest_path, &file.content) {
                     file.content = rewritten;
                 }
                 for spec in find_unresolved_registry_imports(&file.content) {
@@ -297,6 +301,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             planned.warnings.push(warning);
         }
     }
+
+    // Coalesce npm dependencies upfront (validating conflicting version specs
+    // across graph items even during `--dry-run`).
+    let coalesced_deps = coalesce_graph_dependencies(graph, &planned_items)?;
+    let desired_dep_names: HashSet<&str> = coalesced_deps.iter().map(|d| d.name.as_str()).collect();
 
     // Enforce sensitive-root protection now that final rewritten bytes are known.
     for planned in &mut planned_items {
@@ -352,25 +361,68 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         preflight_no_manifest_with_deps(project_dir, no_install_deps, total_planned_dep_count)?;
     }
 
-    // Phase 2: Dry-run preview (100% parity with real conflict & stale-file rules,
-    // no filesystem writes, no symlink-following reads).
+    // Graph-wide set of all declared manifest paths so stale-file reconciliation
+    // (both in dry-run and real delivery) never removes a file transferred to
+    // another item in the same graph.
+    let graph_declared_manifest_paths: HashSet<PathBuf> = planned_items
+        .iter()
+        .flat_map(|p| p.files.iter())
+        .map(|f| {
+            crate::added_sources_state::manifest_path_for_file(
+                &project_root_canonical,
+                &f.dest_path,
+            )
+        })
+        .collect();
+
+    // Dry-run preview (matching real conflict, stale-file, and
+    // stale-dependency rules, no filesystem writes, no symlink-following reads).
     if dry_run {
-        let mut previews = Vec::with_capacity(planned_items.len());
-        let mut all_warnings = Vec::new();
+        let mut preview_state = added_sources_state.clone();
+        let mut preview_previous_records: Vec<Option<AddedSourceRecord>> =
+            Vec::with_capacity(planned_items.len());
+        let mut preview_prev_graph_files: HashMap<PathBuf, AddedSourceFile> = HashMap::new();
         for planned in &planned_items {
             let resolved = &graph.items[planned.resolved_idx];
-            let previous_record = added_sources_state.package(&resolved.key);
+            let prev = preview_state.take_package(&resolved.key);
+            if let Some(rec) = &prev {
+                for (path, file) in &rec.files {
+                    preview_prev_graph_files
+                        .entry(path.clone())
+                        .or_insert_with(|| file.clone());
+                }
+            }
+            preview_previous_records.push(prev);
+        }
+
+        let mut preview_manifest: Option<serde_json::Value> = if !no_install_deps {
+            let pkg_path = project_dir.join("package.json");
+            match lpm_common::read_text_file_capped_nofollow(
+                &pkg_path,
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            ) {
+                Ok(raw) => serde_json::from_str(lpm_common::strip_utf8_bom_str(&raw)).ok(),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let mut previews = Vec::with_capacity(planned_items.len());
+        let mut all_warnings = Vec::new();
+        for (item_idx, planned) in planned_items.iter().enumerate() {
+            let resolved = &graph.items[planned.resolved_idx];
+            let previous_record = preview_previous_records[item_idx].as_ref();
             let mut preview_files = Vec::with_capacity(planned.files.len());
-            let mut declared_manifest_paths = HashSet::with_capacity(planned.files.len());
 
             for file in &planned.files {
                 let manifest_path = crate::added_sources_state::manifest_path_for_file(
                     &project_root_canonical,
                     &file.dest_path,
                 );
-                declared_manifest_paths.insert(manifest_path.clone());
-                let previous_file =
-                    previous_record.and_then(|record| record.files.get(&manifest_path));
+                let previous_file = previous_record
+                    .and_then(|record| record.files.get(&manifest_path))
+                    .or_else(|| preview_prev_graph_files.get(&manifest_path));
 
                 let current_digest = match std::fs::symlink_metadata(&file.dest_path) {
                     Ok(meta) => {
@@ -388,13 +440,20 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 let incoming_digest =
                     crate::added_sources_state::digest_bytes(file.content.as_bytes());
                 let managed = plan::managed_file_matches(previous_file, current_digest.as_deref());
+                // Matches real delivery: managed unchanged files always skip;
+                // `--force` overwrites unmanaged files even if byte-identical;
+                // non-force unmanaged byte-identical files skip.
                 let action = if current_digest.is_none() {
                     "create"
-                } else if current_digest.as_deref() == Some(incoming_digest.as_str()) {
+                } else if managed && current_digest.as_deref() == Some(incoming_digest.as_str()) {
                     "skip"
                 } else if force || managed {
                     "overwrite"
-                } else if yes || json_output || !is_tty {
+                } else if current_digest.as_deref() == Some(incoming_digest.as_str())
+                    || yes
+                    || json_output
+                    || !is_tty
+                {
                     "skip"
                 } else {
                     "conflict"
@@ -419,14 +478,13 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             // Compute stale files preview if updating an existing shadcn item.
             let mut stale_files = Vec::new();
             if let Some(prev) = previous_record {
-                let shared_by_others: HashSet<&PathBuf> = added_sources_state
+                let shared_by_others: HashSet<&PathBuf> = preview_state
                     .packages
-                    .iter()
-                    .filter(|(k, _)| *k != &resolved.key)
-                    .flat_map(|(_, r)| r.files.keys())
+                    .values()
+                    .flat_map(|r| r.files.keys())
                     .collect();
                 for (manifest_path, file) in &prev.files {
-                    if declared_manifest_paths.contains(manifest_path) {
+                    if graph_declared_manifest_paths.contains(manifest_path) {
                         continue;
                     }
                     let shared = shared_by_others.contains(manifest_path);
@@ -447,6 +505,21 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 }
             }
 
+            let mut dependencies_removed = Vec::new();
+            if !no_install_deps
+                && let Some(manifest) = preview_manifest.as_mut()
+                && previous_record.is_some()
+            {
+                let stale = plan::stale_dependency_candidates(
+                    &mut preview_state,
+                    previous_record,
+                    &desired_dep_names,
+                );
+                if !stale.is_empty() {
+                    dependencies_removed = plan::remove_unchanged_dependencies(manifest, &stale)?;
+                }
+            }
+
             all_warnings.extend(planned.warnings.iter().cloned());
             previews.push(PackagePreview {
                 success: true,
@@ -461,7 +534,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     planned.planned_deps.len()
                 },
                 stale_files,
-                dependencies_removed: Vec::new(),
+                dependencies_removed,
                 source_dependencies: Vec::new(),
                 firewall: None,
                 socket_firewall: None,
@@ -477,7 +550,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         });
     }
 
-    // Phase 3: Real delivery inside ONE transaction with coalesced npm install.
+    // Real delivery inside ONE transaction with coalesced npm install.
     if !json_output && let Some(first) = planned_items.first() {
         let buyer_alias = alias_override.map(String::from).or_else(|| {
             project_ctx.components_json.as_ref().and_then(|c| {
@@ -637,14 +710,25 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     }
 
     // Take all previous records for items in this graph out of `added_sources_state`
-    // before dependency & stale-file reconciliation (so `exclusively_owned_dependencies`
-    // sees only OTHER untouched records in `added_sources_state`).
+    // before dependency & stale-file reconciliation, and index every previously
+    // owned file across the graph so files moving between graph items on update
+    // transfer ownership cleanly without being deleted as stale.
     let mut previous_records: Vec<Option<AddedSourceRecord>> =
         Vec::with_capacity(planned_items.len());
+    let mut previous_graph_files: HashMap<PathBuf, (String, AddedSourceFile)> = HashMap::new();
     for planned in &planned_items {
         let resolved = &graph.items[planned.resolved_idx];
-        previous_records.push(added_sources_state.take_package(&resolved.key));
+        let prev = added_sources_state.take_package(&resolved.key);
+        if let Some(rec) = &prev {
+            for (path, file) in &rec.files {
+                previous_graph_files
+                    .entry(path.clone())
+                    .or_insert_with(|| (resolved.key.clone(), file.clone()));
+            }
+        }
+        previous_records.push(prev);
     }
+    let mut obsolete_transferred_backups: Vec<PathBuf> = Vec::new();
 
     struct PerItemDeliveryStats {
         copied: usize,
@@ -673,8 +757,6 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             Vec::with_capacity(planned.files.len());
         let mut tracked_files: Vec<(PathBuf, AddedSourceFile)> =
             Vec::with_capacity(planned.files.len());
-        let mut declared_manifest_paths: HashSet<PathBuf> =
-            HashSet::with_capacity(planned.files.len());
 
         if !json_output && !planned.files.is_empty() {
             install_ui::phase_line(crate::install_ui::terminal_line!(
@@ -688,10 +770,20 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 &project_root_canonical,
                 dest_path,
             );
-            declared_manifest_paths.insert(manifest_path.clone());
-            let previous_file = previous_record
+            let direct_previous_file = previous_record
                 .and_then(|record| record.files.get(&manifest_path))
                 .cloned();
+            let transferred_previous = if direct_previous_file.is_none() {
+                previous_graph_files
+                    .get(&manifest_path)
+                    .filter(|(owner, _)| owner != &resolved.key)
+                    .cloned()
+            } else {
+                None
+            };
+            let effective_previous = direct_previous_file
+                .as_ref()
+                .or_else(|| transferred_previous.as_ref().map(|(_, f)| f));
 
             let dest_existed = match std::fs::symlink_metadata(dest_path) {
                 Ok(meta) => {
@@ -707,24 +799,39 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 Err(error) => return Err(LpmError::Io(error)),
             };
 
-            let current_digest = (dest_existed && previous_file.is_some())
+            let current_digest = (dest_existed && effective_previous.is_some())
                 .then(|| crate::added_sources_state::digest_file(dest_path))
                 .transpose()?;
             let previous_is_current =
-                plan::managed_file_matches(previous_file.as_ref(), current_digest.as_deref());
+                plan::managed_file_matches(effective_previous, current_digest.as_deref());
             let incoming_digest = crate::added_sources_state::digest_bytes(file.content.as_bytes());
 
             if previous_is_current {
-                let previous = previous_file.as_ref().expect("checked above");
+                let previous = effective_previous.expect("checked above");
                 if previous.installed_digest.as_deref() == Some(incoming_digest.as_str()) {
-                    validate_previous_file_provenance(
-                        project_dir,
-                        &resolved.key,
-                        &manifest_path,
-                        previous,
-                    )?;
-                    let mut tracked = previous.clone();
-                    tracked.source = Some(PathBuf::from(&file.source_path));
+                    let tracked = if let Some((old_owner, old_file)) = &transferred_previous {
+                        transfer_file_provenance(
+                            project_dir,
+                            &project_root_canonical,
+                            old_owner,
+                            &resolved.key,
+                            &manifest_path,
+                            &file.source_path,
+                            old_file,
+                            &mut tx,
+                            &mut obsolete_transferred_backups,
+                        )?
+                    } else {
+                        validate_previous_file_provenance(
+                            project_dir,
+                            &resolved.key,
+                            &manifest_path,
+                            previous,
+                        )?;
+                        let mut tracked = previous.clone();
+                        tracked.source = Some(PathBuf::from(&file.source_path));
+                        tracked
+                    };
                     tracked_files.push((manifest_path, tracked));
                     skipped += 1;
                     file_actions.push((file.source_path.clone(), file.display_rel.clone(), "skip"));
@@ -760,8 +867,21 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                             file.display_rel.clone(),
                             "skip",
                         ));
-                        if let Some(prev) = previous_file {
+                        if let Some(prev) = direct_previous_file {
                             tracked_files.push((manifest_path, prev));
+                        } else if let Some((old_owner, old_file)) = &transferred_previous {
+                            let adopted = transfer_file_provenance(
+                                project_dir,
+                                &project_root_canonical,
+                                old_owner,
+                                &resolved.key,
+                                &manifest_path,
+                                &file.source_path,
+                                old_file,
+                                &mut tx,
+                                &mut obsolete_transferred_backups,
+                            )?;
+                            tracked_files.push((manifest_path, adopted));
                         }
                         continue;
                     }
@@ -769,7 +889,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
 
             let (source_action, backup_path, backup_digest, backup_mode, destination_snapshot) =
-                if let Some(prev) = previous_file.as_ref().filter(|p| p.action.is_some()) {
+                if let Some(prev) = direct_previous_file.as_ref().filter(|p| p.action.is_some()) {
                     let (action, bp, bd, bm) = validate_previous_file_provenance(
                         project_dir,
                         &resolved.key,
@@ -777,6 +897,28 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         prev,
                     )?;
                     (action, bp, bd, bm, None)
+                } else if let Some((old_owner, old_file)) = transferred_previous
+                    .as_ref()
+                    .filter(|(_, f)| f.action.is_some())
+                {
+                    let adopted = transfer_file_provenance(
+                        project_dir,
+                        &project_root_canonical,
+                        old_owner,
+                        &resolved.key,
+                        &manifest_path,
+                        &file.source_path,
+                        old_file,
+                        &mut tx,
+                        &mut obsolete_transferred_backups,
+                    )?;
+                    (
+                        adopted.action.unwrap_or(AddedSourceFileAction::Create),
+                        adopted.backup_path,
+                        adopted.backup_digest,
+                        adopted.backup_mode,
+                        None,
+                    )
                 } else if dest_existed {
                     let backup_path = crate::added_sources_state::backup_path_for_file(
                         &resolved.key,
@@ -815,7 +957,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         Some(snapshot_file),
                     )
                 } else {
-                    if previous_file.as_ref().is_some_and(|p| {
+                    if direct_previous_file.as_ref().is_some_and(|p| {
                         p.backup_path.is_some()
                             || p.backup_digest.is_some()
                             || p.backup_mode.is_some()
@@ -878,7 +1020,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
         }
 
-        // Reconcile any stale files removed when updating an existing shadcn item.
+        // Reconcile stale files against the ENTIRE graph's declared paths so
+        // a file that moved from one graph item to another is never deleted.
         let stale_changes = reconcile_stale_source_files(
             project_dir,
             &project_root_canonical,
@@ -886,7 +1029,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             &resolved.key,
             &added_sources_state,
             previous_record,
-            &declared_manifest_paths,
+            &graph_declared_manifest_paths,
             force,
             &mut tx,
             &mut tracked_files,
@@ -923,6 +1066,18 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         });
     }
 
+    // Remove obsolete overwrite backups belonging to old graph owners whose
+    // files were transferred to a new owner in this update.
+    for old_backup in obsolete_transferred_backups {
+        if old_backup.symlink_metadata().is_ok() {
+            tx.snapshot_optional_path(&old_backup)
+                .map_err(LpmError::Io)?;
+            crate::install_recovery::remove_source(&old_backup).map_err(LpmError::Io)?;
+            tx.restore_only_if_current(&old_backup)
+                .map_err(LpmError::Io)?;
+        }
+    }
+
     // Apply all non-overwriting `.env.local` additions once across the graph.
     if !combined_env_vars.is_empty() {
         let combined_plan = plan_env_local_additions(&project_root_canonical, &combined_env_vars)?;
@@ -945,27 +1100,6 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             ));
         }
     }
-
-    // Coalesce npm dependencies across ALL items in the graph into ONE
-    // `handle_dependencies` / `refresh_dependency_install` pass!
-    let mut coalesced_deps: Vec<PlannedDependency> = Vec::new();
-    let mut coalesced_index: HashMap<String, usize> = HashMap::new();
-    for planned in &planned_items {
-        for dep in &planned.planned_deps {
-            match coalesced_index.get(&dep.name) {
-                Some(&idx) => {
-                    if dep.kind == lpm_source_config::DependencyKind::Runtime {
-                        coalesced_deps[idx].kind = dep.kind;
-                    }
-                }
-                None => {
-                    coalesced_index.insert(dep.name.clone(), coalesced_deps.len());
-                    coalesced_deps.push(dep.clone());
-                }
-            }
-        }
-    }
-    let desired_dep_names: HashSet<&str> = coalesced_deps.iter().map(|d| d.name.as_str()).collect();
 
     // Compute union of exclusively-owned dependencies across updated graph items
     // (remember: all graph items were already taken out of `added_sources_state`).
@@ -1069,6 +1203,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         );
         guard_lockfiles_after_install(&lockfile_paths, &mut tx)?;
     }
+    total_removed_stale_deps.extend(dependency_outcome.yielded);
 
     let req_by_name: HashMap<&str, _> = dependency_outcome
         .requirements
@@ -1107,14 +1242,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     .iter()
                     .filter_map(|dep| {
                         let rec = req_by_name.get(dep.name.as_str())?;
-                        let was_previously_inserted = previous
-                            .and_then(|r| r.dependencies.get(&dep.name))
-                            .is_some_and(|d| d.inserted);
-                        let inserted = if rec.inserted || was_previously_inserted {
-                            claimed_inserted_deps.insert(dep.name.clone())
-                        } else {
-                            false
-                        };
+                        // Honor `rec.inserted` directly from `handle_dependencies` so
+                        // user-edited or yielded entries in `package.json` are never
+                        // reclaimed, and attribute ownership to at most one graph item.
+                        let inserted =
+                            rec.inserted && claimed_inserted_deps.insert(dep.name.clone());
                         Some((
                             dep.name.clone(),
                             AddedSourceDependency {
@@ -1148,20 +1280,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             lpm_source_config::Answers::new(),
         );
 
-        let recorded_install_path = planned
-            .primary_install_dir
-            .strip_prefix(&project_root_canonical)
-            .ok()
-            .map(|p| {
-                if p.as_os_str().is_empty() {
-                    PathBuf::from(".")
-                } else {
-                    p.to_path_buf()
-                }
-            });
         added_sources_state.record_package_paths(
             &resolved.key,
-            recorded_install_path,
+            planned.explicit_install_path.clone(),
             planned.used_slots.clone(),
         );
 
@@ -1449,9 +1570,15 @@ fn plan_item_destinations(
                 .or_insert(slot_rel_buf);
         }
 
+        // Normalize `file.path` to a clean project-relative path upfront so
+        // `--dry-run` and real `lpm-sources.json` serialization agree.
+        let normalized_source_path = validate_relative_file_path(&file.path, &item.name)?
+            .to_string_lossy()
+            .replace('\\', "/");
+
         let is_js_ts = is_js_ts_path(&planned_dest);
         planned.push(PlannedShadcnFile {
-            source_path: file.path.clone(),
+            source_path: normalized_source_path,
             dest_path: planned_dest,
             display_rel,
             content: content.to_string(),
@@ -1810,13 +1937,73 @@ fn strip_js_ts_extension(path_str: &str) -> String {
     normalized
 }
 
-fn build_graph_import_prefix_map(
+struct GraphImportContext {
+    project_root_canonical: PathBuf,
+    compiled_prefixes: crate::import_rewriter::CompiledPrefixRewriter,
+    exact_file_targets: HashMap<String, PathBuf>,
+    slot_alias_dirs: Vec<(PathBuf, String)>,
+    utils_file_alias: Option<(PathBuf, String)>,
+    tsconfig_wildcard_roots: Vec<(PathBuf, String)>,
+}
+
+impl GraphImportContext {
+    fn rewrite(&self, from_dest_path: &Path, content: &str) -> Option<String> {
+        self.compiled_prefixes
+            .rewrite_with_exact_resolver(content, |specifier| {
+                let target_dest = self.exact_file_targets.get(specifier)?;
+                Some(self.buyer_specifier_for_dest(from_dest_path, target_dest))
+            })
+    }
+
+    fn buyer_specifier_for_dest(&self, from_dest_path: &Path, target_dest: &Path) -> String {
+        if let Some((utils_path, alias)) = &self.utils_file_alias {
+            let target_no_ext = strip_js_ts_extension(&target_dest.to_string_lossy());
+            let utils_no_ext = strip_js_ts_extension(&utils_path.to_string_lossy());
+            if target_no_ext == utils_no_ext {
+                return alias.clone();
+            }
+        }
+        for (dir, alias) in &self.slot_alias_dirs {
+            if let Ok(rel) = target_dest.strip_prefix(dir) {
+                let rel_no_ext = strip_js_ts_extension(&rel.to_string_lossy());
+                if rel_no_ext.is_empty() {
+                    return alias.clone();
+                }
+                return format!("{alias}/{rel_no_ext}");
+            }
+        }
+        for (root_dir, prefix) in &self.tsconfig_wildcard_roots {
+            if let Ok(rel) = target_dest.strip_prefix(root_dir) {
+                let rel_no_ext = strip_js_ts_extension(&rel.to_string_lossy());
+                if !rel_no_ext.is_empty() {
+                    return format!("{prefix}/{rel_no_ext}");
+                }
+            }
+        }
+        // Fallback for custom `--path` directories outside any `tsconfig` wildcard
+        // root: emit an exact relative import path from the importing file.
+        if let Some(from_dir) = from_dest_path.parent()
+            && let Some(rel) = pathdiff::diff_paths(target_dest, from_dir)
+        {
+            let rel_no_ext = strip_js_ts_extension(&rel.to_string_lossy());
+            if rel_no_ext.starts_with("../") || rel_no_ext.starts_with("./") {
+                return rel_no_ext;
+            }
+            return format!("./{rel_no_ext}");
+        }
+        let rel = target_dest
+            .strip_prefix(&self.project_root_canonical)
+            .unwrap_or(target_dest);
+        format!("./{}", strip_js_ts_extension(&rel.to_string_lossy()))
+    }
+}
+
+fn build_graph_import_context(
     project_root_canonical: &Path,
     project_ctx: &ProjectAddContext,
-    graph: &ResolvedShadcnGraph,
     planned_items: &[PlannedShadcnItem],
     alias_override: Option<&str>,
-) -> Vec<(String, String)> {
+) -> GraphImportContext {
     let components_json = project_ctx.components_json.as_ref();
     let tsconfig = project_ctx.tsconfig.as_ref();
     let default_prefix = pick_default_import_prefix(tsconfig);
@@ -1873,46 +2060,41 @@ fn build_graph_import_prefix_map(
         ("@lib/".to_string(), format!("{buyer_lib}/")),
     ];
 
-    let mut registry_namespaces: BTreeSet<String> = BTreeSet::new();
+    // Emit directory-prefix rules ONLY for the configured style + official
+    // standard styles (never Cartesian-multiplying arbitrary attacker-supplied
+    // `registry/<ns>/` directory names across all files).
+    let mut standard_styles: BTreeSet<String> = BTreeSet::new();
     if let Some(style) = components_json.and_then(|c| c.style.as_deref())
         && !style.trim().is_empty()
     {
-        registry_namespaces.insert(style.trim().to_string());
+        standard_styles.insert(style.trim().to_string());
     }
-    registry_namespaces.insert("new-york-v4".to_string());
-    registry_namespaces.insert("new-york".to_string());
-    registry_namespaces.insert("default".to_string());
-    for resolved in &graph.items {
-        for file in &resolved.item.files {
-            let mut segments = file.path.split('/');
-            if segments.next() == Some("registry")
-                && let Some(ns) = segments.next()
-                && !ns.is_empty()
-            {
-                registry_namespaces.insert(ns.to_string());
-            }
-        }
-    }
-    for ns in &registry_namespaces {
-        rules.push((format!("@/registry/{ns}/ui/"), format!("{buyer_ui}/")));
+    standard_styles.insert("new-york-v4".to_string());
+    standard_styles.insert("new-york".to_string());
+    standard_styles.insert("default".to_string());
+    for style in &standard_styles {
+        rules.push((format!("@/registry/{style}/ui/"), format!("{buyer_ui}/")));
         rules.push((
-            format!("@/registry/{ns}/components/"),
+            format!("@/registry/{style}/components/"),
             format!("{buyer_components}/"),
         ));
-        rules.push((format!("@/registry/{ns}/hooks/"), format!("{buyer_hooks}/")));
-        rules.push((format!("@/registry/{ns}/lib/utils"), buyer_utils.clone()));
-        rules.push((format!("@/registry/{ns}/lib/"), format!("{buyer_lib}/")));
+        rules.push((
+            format!("@/registry/{style}/hooks/"),
+            format!("{buyer_hooks}/"),
+        ));
+        rules.push((format!("@/registry/{style}/lib/utils"), buyer_utils.clone()));
+        rules.push((format!("@/registry/{style}/lib/"), format!("{buyer_lib}/")));
     }
 
-    // Build exact file-to-import mappings for every delivered file in the graph
-    // (critical for multi-file blocks such as `dashboard-01` whose page imports
-    // `@/registry/new-york-v4/blocks/dashboard-01/components/app-sidebar`).
+    let compiled_prefixes = crate::import_rewriter::CompiledPrefixRewriter::new(rules);
+
+    // Exclude `DestinationSlot::Utils` from directory-prefix slot mapping so
+    // a file alias like `@/helpers/cn` never turns into `@/helpers/cn/cn`.
     let mut slot_alias_dirs: Vec<(PathBuf, String)> = [
         (DestinationSlot::Ui, buyer_ui),
         (DestinationSlot::Components, buyer_components),
         (DestinationSlot::Hooks, buyer_hooks),
         (DestinationSlot::Lib, buyer_lib),
-        (DestinationSlot::Utils, buyer_utils),
     ]
     .into_iter()
     .map(|(slot, alias)| {
@@ -1929,65 +2111,211 @@ fn build_graph_import_prefix_map(
         (planned, alias)
     })
     .collect();
-    // Longest directory prefix matches first (e.g. `src/components/ui` before `src/components`).
     slot_alias_dirs.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
 
+    let utils_file_alias = crate::commands::add::slots::resolve_alias_to_project_path(
+        project_root_canonical,
+        &buyer_utils,
+        tsconfig,
+    )
+    .map(|rel| {
+        let abs = project_root_canonical.join(rel);
+        (planned_target_root(&abs).unwrap_or(abs), buyer_utils)
+    });
+
+    // Extract `(target_root_dir, alias_prefix)` from `tsconfig.paths` wildcard
+    // entries (e.g. `~/* -> ./src/*`) so we only emit `~/...` when the target
+    // file actually lives inside `./src/`.
+    let mut tsconfig_wildcard_roots: Vec<(PathBuf, String)> = Vec::new();
+    if let Some(tsconfig) = tsconfig {
+        for (pattern, targets) in &tsconfig.paths {
+            let Some(prefix) = pattern.strip_suffix("/*") else {
+                continue;
+            };
+            if prefix.is_empty() || prefix.contains('/') {
+                continue;
+            }
+            if let Some(Some(first_target)) = targets.first()
+                && let Some(target_dir_raw) = first_target.strip_suffix("/*")
+            {
+                let trimmed = target_dir_raw.trim_start_matches("./");
+                let abs = if trimmed.is_empty() || trimmed == "." {
+                    project_root_canonical.to_path_buf()
+                } else {
+                    project_root_canonical.join(trimmed)
+                };
+                let planned = planned_target_root(&abs).unwrap_or(abs);
+                tsconfig_wildcard_roots.push((planned, prefix.to_string()));
+            }
+        }
+    }
+    tsconfig_wildcard_roots.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
+
+    // O(F) exact file-to-dest map (at most ~10 entries per file, zero Cartesian blowup).
+    let mut exact_file_targets: HashMap<String, PathBuf> = HashMap::new();
+    let register_slot_specifiers =
+        |map: &mut HashMap<String, PathBuf>, rel_no_ext: &str, dest: &Path| {
+            map.entry(format!("@/{rel_no_ext}"))
+                .or_insert_with(|| dest.to_path_buf());
+            map.entry(format!("~/{rel_no_ext}"))
+                .or_insert_with(|| dest.to_path_buf());
+            if let Some(after_ui) = rel_no_ext.strip_prefix("ui/") {
+                map.entry(format!("@/components/ui/{after_ui}"))
+                    .or_insert_with(|| dest.to_path_buf());
+                map.entry(format!("~/components/ui/{after_ui}"))
+                    .or_insert_with(|| dest.to_path_buf());
+                map.entry(format!("@ui/{after_ui}"))
+                    .or_insert_with(|| dest.to_path_buf());
+            } else if let Some(after_ui) = rel_no_ext.strip_prefix("components/ui/") {
+                map.entry(format!("@ui/{after_ui}"))
+                    .or_insert_with(|| dest.to_path_buf());
+            } else if let Some(after_components) = rel_no_ext.strip_prefix("components/") {
+                map.entry(format!("@components/{after_components}"))
+                    .or_insert_with(|| dest.to_path_buf());
+            } else if let Some(after_hooks) = rel_no_ext.strip_prefix("hooks/") {
+                map.entry(format!("@hooks/{after_hooks}"))
+                    .or_insert_with(|| dest.to_path_buf());
+            } else if let Some(after_lib) = rel_no_ext.strip_prefix("lib/") {
+                map.entry(format!("@lib/{after_lib}"))
+                    .or_insert_with(|| dest.to_path_buf());
+            }
+        };
     for planned in planned_items {
         for file in &planned.files {
-            let dest_spec = compute_buyer_import_specifier(
-                project_root_canonical,
-                &file.dest_path,
-                &slot_alias_dirs,
-                &default_prefix,
-            );
             let source_no_ext = strip_js_ts_extension(&file.source_path);
             if source_no_ext.is_empty() {
                 continue;
             }
-            rules.push((format!("@/{source_no_ext}"), dest_spec.clone()));
-            rules.push((format!("~/{source_no_ext}"), dest_spec.clone()));
+            register_slot_specifiers(&mut exact_file_targets, &source_no_ext, &file.dest_path);
             if let Some(after_reg) = source_no_ext.strip_prefix("registry/") {
                 if let Some((_, rest)) = after_reg.split_once('/') {
-                    rules.push((format!("@/{rest}"), dest_spec.clone()));
-                    for ns in &registry_namespaces {
-                        rules.push((format!("@/registry/{ns}/{rest}"), dest_spec.clone()));
+                    register_slot_specifiers(&mut exact_file_targets, rest, &file.dest_path);
+                    for style in &standard_styles {
+                        exact_file_targets
+                            .entry(format!("@/registry/{style}/{rest}"))
+                            .or_insert_with(|| file.dest_path.clone());
                     }
                 }
             } else {
-                for ns in &registry_namespaces {
-                    rules.push((
-                        format!("@/registry/{ns}/{source_no_ext}"),
-                        dest_spec.clone(),
-                    ));
+                for style in &standard_styles {
+                    exact_file_targets
+                        .entry(format!("@/registry/{style}/{source_no_ext}"))
+                        .or_insert_with(|| file.dest_path.clone());
                 }
             }
         }
     }
 
-    rules
+    GraphImportContext {
+        project_root_canonical: project_root_canonical.to_path_buf(),
+        compiled_prefixes,
+        exact_file_targets,
+        slot_alias_dirs,
+        utils_file_alias,
+        tsconfig_wildcard_roots,
+    }
 }
 
-fn compute_buyer_import_specifier(
+/// Transfers ownership and overwrite backup provenance when an update moves a
+/// file from one item in the shadcn graph (`old_owner`) to another (`new_owner`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "provenance transfer requires project paths, old/new owner keys, file metadata, and transaction handles"
+)]
+fn transfer_file_provenance(
+    project_dir: &Path,
     project_root_canonical: &Path,
-    dest_path: &Path,
-    slot_alias_dirs: &[(PathBuf, String)],
-    default_prefix: &str,
-) -> String {
-    for (dir, alias) in slot_alias_dirs {
-        if let Ok(rel) = dest_path.strip_prefix(dir) {
-            let rel_no_ext = strip_js_ts_extension(&rel.to_string_lossy());
-            if rel_no_ext.is_empty() {
-                return alias.clone();
+    old_owner: &str,
+    new_owner: &str,
+    manifest_path: &Path,
+    new_source_path: &str,
+    old_file: &AddedSourceFile,
+    tx: &mut crate::manifest_tx::ManifestTransaction,
+    obsolete_backups: &mut Vec<PathBuf>,
+) -> Result<AddedSourceFile, LpmError> {
+    let (action, old_backup_path, backup_digest, backup_mode) =
+        validate_previous_file_provenance(project_dir, old_owner, manifest_path, old_file)?;
+    let new_backup_path = match action {
+        AddedSourceFileAction::Create => None,
+        AddedSourceFileAction::Overwrite => {
+            let old_rel = old_backup_path.ok_or_else(|| {
+                LpmError::SourcePackage(format!(
+                    "source state for '{}' is missing its overwrite backup",
+                    manifest_path.display()
+                ))
+            })?;
+            let old_abs = project_root_canonical.join(&old_rel);
+            let new_rel =
+                crate::added_sources_state::backup_path_for_file(new_owner, manifest_path);
+            let new_abs = project_root_canonical.join(&new_rel);
+            if new_abs != old_abs {
+                if let Some(parent) = new_abs.parent() {
+                    let backup_dirs = directories_to_create(project_root_canonical, parent);
+                    crate::install_recovery::record_source_directories(&backup_dirs)?;
+                    tx.remove_dirs_on_rollback(backup_dirs);
+                }
+                tx.snapshot_optional_path(&new_abs).map_err(LpmError::Io)?;
+                crate::added_sources_state::write_backup(project_dir, &new_rel, &old_abs)?;
+                tx.restore_only_if_current(&new_abs).map_err(LpmError::Io)?;
+                obsolete_backups.push(old_abs);
             }
-            return format!("{alias}/{rel_no_ext}");
+            Some(new_rel)
+        }
+    };
+    Ok(AddedSourceFile {
+        source: Some(PathBuf::from(new_source_path)),
+        installed_digest: old_file.installed_digest.clone(),
+        action: Some(action),
+        backup_path: new_backup_path,
+        backup_digest,
+        backup_mode,
+    })
+}
+
+/// Coalesces npm dependencies across all items in the graph, upgrading `Bare`
+/// intents to explicit version specs and failing explicitly if two items
+/// declare conflicting explicit version specs for the same package.
+fn coalesce_graph_dependencies(
+    graph: &ResolvedShadcnGraph,
+    planned_items: &[PlannedShadcnItem],
+) -> Result<Vec<PlannedDependency>, LpmError> {
+    let mut coalesced: Vec<PlannedDependency> = Vec::new();
+    let mut index: HashMap<String, (usize, String)> = HashMap::new();
+    for planned in planned_items {
+        let item_key = &graph.items[planned.resolved_idx].key;
+        for dep in &planned.planned_deps {
+            match index.get(&dep.name) {
+                Some(&(idx, ref existing_item)) => {
+                    if dep.kind == lpm_source_config::DependencyKind::Runtime {
+                        coalesced[idx].kind = dep.kind;
+                    }
+                    let existing_intent = &coalesced[idx].intent;
+                    match (existing_intent, &dep.intent) {
+                        (crate::save_spec::UserSaveIntent::Bare, explicit)
+                            if !matches!(explicit, crate::save_spec::UserSaveIntent::Bare) =>
+                        {
+                            coalesced[idx].intent = explicit.clone();
+                        }
+                        (_, crate::save_spec::UserSaveIntent::Bare) => {}
+                        (a, b) if a == b => {}
+                        _ => {
+                            return Err(LpmError::SourcePackage(format!(
+                                "shadcn items '{}' and '{}' declare conflicting version specs for npm dependency '{}'",
+                                lpm_common::sanitize_terminal_inline(existing_item),
+                                lpm_common::sanitize_terminal_inline(item_key),
+                                lpm_common::sanitize_terminal_inline(&dep.name)
+                            )));
+                        }
+                    }
+                }
+                None => {
+                    index.insert(dep.name.clone(), (coalesced.len(), item_key.clone()));
+                    coalesced.push(dep.clone());
+                }
+            }
         }
     }
-    let rel = dest_path
-        .strip_prefix(project_root_canonical)
-        .unwrap_or(dest_path);
-    let rel_str = strip_js_ts_extension(&rel.to_string_lossy());
-    let stripped_src = rel_str.strip_prefix("src/").unwrap_or(&rel_str);
-    format!("{default_prefix}/{stripped_src}")
+    Ok(coalesced)
 }
 
 fn find_unresolved_registry_imports(content: &str) -> Vec<String> {
@@ -2155,10 +2483,14 @@ fn format_env_value(value: &str) -> String {
     if value.is_empty() {
         return String::new();
     }
-    let needs_quotes = value
+    // Conservatively double-quote any value containing characters outside the
+    // safe unquoted charset so shell metacharacters (`;`, `|`, `&`, `<`, `>`,
+    // `(`, `)`, `*`, `?`, whitespace, `$`, `` ` ``, quotes, etc.) can never
+    // trigger command execution if `.env.local` is sourced.
+    let safe_unquoted = value
         .chars()
-        .any(|c| c.is_ascii_whitespace() || matches!(c, '#' | '"' | '\'' | '$' | '\\' | '`'));
-    if !needs_quotes {
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-'));
+    if safe_unquoted {
         return value.to_string();
     }
     let escaped = value

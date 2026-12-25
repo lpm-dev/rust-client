@@ -86,6 +86,11 @@ pub struct ComponentsJson {
     /// instead of silently falling through to public npm.
     #[serde(skip)]
     pub raw_registry_keys: BTreeSet<String>,
+    /// True when `components.json` declared `"registries"` with a non-object
+    /// value (such as an array or string), so `Auto` disambiguation fails
+    /// closed for scoped packages instead of falling through to public npm.
+    #[serde(skip)]
+    pub registries_malformed: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -316,6 +321,7 @@ pub(crate) fn load_components_json_for_paths(
     };
     let mut registries = BTreeMap::new();
     let mut raw_registry_keys = BTreeSet::new();
+    let mut registries_malformed = false;
     match obj.get("registries") {
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::Object(reg_obj)) => {
@@ -334,6 +340,7 @@ pub(crate) fn load_components_json_for_paths(
             }
         }
         Some(_) => {
+            registries_malformed = true;
             warnings.push("ignoring malformed components.json registries (expected object)".into());
         }
     }
@@ -346,6 +353,7 @@ pub(crate) fn load_components_json_for_paths(
             aliases,
             registries,
             raw_registry_keys,
+            registries_malformed,
             ..Default::default()
         }),
         warning,
