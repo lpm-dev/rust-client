@@ -2753,16 +2753,16 @@ pub(super) fn remove_member_lockfiles(
         .ok()
         .filter(lpm_common::is_symlink_or_junction)
         .and_then(|_| std::fs::canonicalize(&root_lockfile).ok());
-    let preserved_target = initial_root_symlink_target.or(current_symlink_target.as_deref());
     for (_, member_path) in importers {
         for name in [
             lpm_lockfile::LOCKFILE_NAME,
             lpm_lockfile::OBSOLETE_BINARY_LOCKFILE_NAME,
         ] {
             let path = member_path.join(name);
-            if let Some(target) = preserved_target
-                && std::fs::canonicalize(&path).ok().as_deref() == Some(target)
-            {
+            if std::fs::canonicalize(&path).ok().is_some_and(|canon| {
+                initial_root_symlink_target == Some(canon.as_path())
+                    || current_symlink_target.as_deref() == Some(canon.as_path())
+            }) {
                 continue;
             }
             if let Err(error) = std::fs::remove_file(&path)

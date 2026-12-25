@@ -580,7 +580,11 @@ impl Lockfile {
 
     /// Write the lockfile and remove an obsolete `lpm.lockb` beside it.
     pub fn write_all(&self, toml_path: &Path) -> Result<(), LockfileError> {
+        let symlink_targets_binary = symlink_targets_obsolete_binary(toml_path);
         self.write_to_file(toml_path)?;
+        if symlink_targets_binary {
+            return Ok(());
+        }
         remove_obsolete_binary_lockfile(toml_path)
     }
 
@@ -648,23 +652,28 @@ pub fn read_lockfile_version_from_header(path: &Path) -> Option<u32> {
     lockfile_version_from_header(std::str::from_utf8(complete_lines).ok()?)
 }
 
+fn symlink_targets_obsolete_binary(toml_path: &Path) -> bool {
+    let binary_path = toml_path.with_file_name(crate::OBSOLETE_BINARY_LOCKFILE_NAME);
+    std::fs::symlink_metadata(toml_path)
+        .ok()
+        .is_some_and(|meta| lpm_common::is_symlink_or_junction(&meta))
+        && matches!(
+            (
+                std::fs::canonicalize(toml_path),
+                std::fs::canonicalize(&binary_path),
+            ),
+            (Ok(toml_canon), Ok(binary_canon)) if toml_canon == binary_canon
+        )
+}
+
 /// Remove the `lpm.lockb` that earlier LPM CLI versions wrote beside
 /// `toml_path`. Nothing reads it any more. A symlink is removed, not followed,
 /// and a failure other than a missing file is reported.
 pub fn remove_obsolete_binary_lockfile(toml_path: &Path) -> Result<(), LockfileError> {
-    let binary_path = toml_path.with_file_name(crate::OBSOLETE_BINARY_LOCKFILE_NAME);
-    // Never delete `lpm.lockb` when `lpm.lock` is a symlink pointing to it.
-    if std::fs::symlink_metadata(toml_path)
-        .ok()
-        .is_some_and(|meta| lpm_common::is_symlink_or_junction(&meta))
-        && let (Ok(toml_canon), Ok(binary_canon)) = (
-            std::fs::canonicalize(toml_path),
-            std::fs::canonicalize(&binary_path),
-        )
-        && toml_canon == binary_canon
-    {
+    if symlink_targets_obsolete_binary(toml_path) {
         return Ok(());
     }
+    let binary_path = toml_path.with_file_name(crate::OBSOLETE_BINARY_LOCKFILE_NAME);
     match std::fs::remove_file(&binary_path) {
         Ok(()) => {
             tracing::debug!(path = %binary_path.display(), "removed obsolete binary lockfile");
