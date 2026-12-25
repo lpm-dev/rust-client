@@ -2899,20 +2899,12 @@ fn upgrade_interactive_flag_conflicts_with_yes_and_major() {
 }
 
 #[test]
-fn add_package_manager_flag_accepts_only_known_package_managers() {
-    let cli = Cli::try_parse_from(["lpm", "add", "@lpm.dev/acme.button", "--pm", "auto"]).unwrap();
-    match cli.command.expect("test parse missing subcommand") {
-        Commands::Add(args) => {
-            assert_eq!(args.pm, crate::commands::add::PackageManagerChoice::Auto);
-        }
-        _ => panic!("expected Add command"),
-    }
-
-    let error = match Cli::try_parse_from(["lpm", "add", "@lpm.dev/acme.button", "--pm", "deno"]) {
-        Ok(_) => panic!("`--pm deno` must be rejected"),
+fn add_rejects_removed_pm_flag() {
+    let error = match Cli::try_parse_from(["lpm", "add", "@lpm.dev/acme.button", "--pm", "npm"]) {
+        Ok(_) => panic!("`--pm` must be rejected"),
         Err(error) => error,
     };
-    assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+    assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
 }
 
 #[test]
