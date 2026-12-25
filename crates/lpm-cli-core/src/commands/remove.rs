@@ -50,9 +50,12 @@ fn display_remove_package(package: &str) -> String {
 enum FragmentLookupMode {
     /// Never match `<base>#*` automatically.
     None,
-    /// When exact lookup misses, prefer a unique `<base>#*` match BEFORE falling
-    /// back to bare `<base>` (for non-named query URLs like `/download?version=1`).
-    PreferUniqueBeforeBase,
+    /// Match ONLY when there is a single unambiguous record across both bare
+    /// `<base>` and `<base>#*` (for non-named query URLs like `/download?version=1`
+    /// or `/r/button.json?token=xyz`). If both bare `<base>` and `<base>#*` exist
+    /// (or multiple `<base>#*` exist), error listing all matching keys so an
+    /// unrelated item is never silently deleted.
+    UniqueAcrossBaseAndFragments,
     /// When exact lookup misses, never auto-delete a `<base>#*` record, but if
     /// `<base>#*` records exist, list them in an error so the user can specify
     /// the exact `#<name>` explicitly.
@@ -64,8 +67,7 @@ struct ManifestLookupSpec {
     require_shadcn_origin: bool,
     fragment_prefix: Option<String>,
     fragment_mode: FragmentLookupMode,
-    /// Optional bare base URL fallback used ONLY when `PreferUniqueBeforeBase`
-    /// finds zero `<base>#*` candidates (e.g. `/r/button.json?token=xyz`).
+    /// Bare base URL paired with `UniqueAcrossBaseAndFragments`.
     fallback_base_key: Option<String>,
 }
 
@@ -90,11 +92,6 @@ fn push_url_lookup_keys(
         return;
     }
 
-    let stem = url
-        .path_segments()
-        .and_then(|mut segs| segs.next_back())
-        .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
-
     if url.query().is_none() {
         // Queryless bare URL matches ONLY exact `<redacted>`. If `<redacted>`
         // is absent while `<redacted>#*` records exist, list them rather than
@@ -111,15 +108,12 @@ fn push_url_lookup_keys(
         .query_pairs()
         .find(|(k, v)| (k == "name" || k == "item") && !v.is_empty())
     {
+        // Named query selectors (`?name=` / `?item=`) always persist under
+        // `<redacted>#<item_name>`. Match exact `<redacted>#<name_val>` only;
+        // if absent while other `<redacted>#*` records exist, list them.
         let named_key = format!("{redacted}#{name_val}");
         if !keys.contains(&named_key) {
             keys.push(named_key);
-        }
-        // Only fall back to bare `<redacted>` when the path stem matches
-        // `name_val` (matching `finalize_persisted_keys`, which omits `#<name>`
-        // when `stem.eq_ignore_ascii_case(item_name)`).
-        if stem.eq_ignore_ascii_case(&name_val) && !keys.contains(&redacted) {
-            keys.push(redacted.clone());
         }
         *fragment_prefix = Some(format!("{redacted}#"));
         *fragment_mode = FragmentLookupMode::ListCandidatesOnly;
@@ -127,10 +121,10 @@ fn push_url_lookup_keys(
     }
 
     // Non-named query URL (e.g. `/download?version=1` or `/r/button.json?token=xyz`):
-    // prefer a unique `<redacted>#*` record before falling back to bare `<redacted>`
-    // so removing `/download?version=1` never deletes a separate bare `/download`.
+    // succeed ONLY when there is a single unambiguous tracked item across bare
+    // `<redacted>` and `<redacted>#*`; if more than one exists, list all of them.
     *fragment_prefix = Some(format!("{redacted}#"));
-    *fragment_mode = FragmentLookupMode::PreferUniqueBeforeBase;
+    *fragment_mode = FragmentLookupMode::UniqueAcrossBaseAndFragments;
     *fallback_base_key = Some(redacted);
 }
 
@@ -3232,21 +3226,21 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             .filter(|(k, record)| k.starts_with(prefix) && matches_origin(record))
             .map(|(k, _)| k.clone())
             .collect();
+        if lookup.fragment_mode == FragmentLookupMode::UniqueAcrossBaseAndFragments
+            && let Some(base) = &lookup.fallback_base_key
+            && state.package(base).is_some_and(matches_origin)
+        {
+            candidates.push(base.clone());
+        }
         candidates.sort();
         match (lookup.fragment_mode, candidates.len()) {
-            (FragmentLookupMode::PreferUniqueBeforeBase, 0) => {
-                if let Some(base) = &lookup.fallback_base_key
-                    && state.package(base).is_some_and(matches_origin)
-                {
-                    package_key = Some(base.clone());
-                }
-            }
-            (FragmentLookupMode::PreferUniqueBeforeBase, 1) => {
+            (FragmentLookupMode::UniqueAcrossBaseAndFragments, 0) => {}
+            (FragmentLookupMode::UniqueAcrossBaseAndFragments, 1) => {
                 package_key = candidates.into_iter().next();
             }
-            (FragmentLookupMode::PreferUniqueBeforeBase, _) => {
+            (FragmentLookupMode::UniqueAcrossBaseAndFragments, _) => {
                 return Err(LpmError::SourcePackage(format!(
-                    "multiple tracked shadcn items match '{}': {}; specify the exact item with #<name>",
+                    "multiple tracked shadcn items match '{}': {}; specify the exact item key",
                     lpm_common::sanitize_terminal_inline(prefix.trim_end_matches('#')),
                     candidates
                         .iter()

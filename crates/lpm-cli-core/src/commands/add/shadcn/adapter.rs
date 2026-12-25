@@ -155,18 +155,21 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
     for (idx, resolved) in graph.items.iter().enumerate() {
         let previous_record = added_sources_state.package(&resolved.key);
-        // When a non-direct dependency is already tracked and still required by
-        // another item outside this graph (or was installed directly earlier),
-        // preserve its recorded location so adding a second parent with `--path`
-        // never moves/deletes files imported by existing parents.
-        let preserve_existing_shared_location = !resolved.direct
-            && previous_record.is_some_and(|rec| {
-                !rec.transitive
-                    || rec
-                        .required_by
-                        .iter()
-                        .any(|parent| !graph_keys.contains(parent.as_str()))
-            });
+        let has_external_dependent = previous_record.is_some_and(|rec| {
+            rec.required_by
+                .iter()
+                .any(|parent| !graph_keys.contains(parent.as_str()))
+        });
+        // Preserve recorded file locations when an item is already tracked and
+        // either:
+        // - it is pulled in transitively while already direct or still required
+        //   by an external parent (so a second parent with `--path` never moves
+        //   files imported by existing parents), or
+        // - it is promoted/updated directly without an explicit `--path` while
+        //   an external parent still depends on it (e.g. after `[add.paths]` changed).
+        let preserve_existing_shared_location = (!resolved.direct
+            && previous_record.is_some_and(|rec| !rec.transitive || has_external_dependent))
+            || (explicit_target_path.is_none() && has_external_dependent);
         // `installPath` is persisted ONLY when `--path` was explicitly passed,
         // so restoring it unconditionally preserves `--path src/components`
         // while default multi-slot installs never accidentally flatten if
@@ -184,6 +187,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             )?;
         }
 
+        let preserved_previous_record = preserve_existing_shared_location
+            .then_some(previous_record)
+            .flatten();
         let remembered_slot_paths = preserve_existing_shared_location
             .then(|| previous_record.map(|record| &record.slot_paths))
             .flatten()
@@ -193,6 +199,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             project_ctx,
             &resolved.item,
             effective_target_override,
+            preserved_previous_record,
             remembered_slot_paths,
         )?;
         let planned_deps =
@@ -310,7 +317,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         let mut unresolved_registry_imports: BTreeSet<String> = BTreeSet::new();
         for file in &mut planned.files {
             if file.is_js_ts {
-                if let Some(rewritten) = import_ctx.rewrite(&file.dest_path, &file.content) {
+                if let Some(rewritten) =
+                    import_ctx.rewrite(&file.source_path, &file.dest_path, &file.content)
+                {
                     file.content = rewritten;
                 }
                 for spec in find_unresolved_registry_imports(&file.content) {
@@ -394,9 +403,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         preflight_no_manifest_with_deps(project_dir, no_install_deps, total_planned_dep_count)?;
     }
 
-    // Graph-wide map of declared manifest paths and their planned absolute
-    // destinations so stale-file reconciliation never deletes a transferred
-    // file or a case-only rename that aliases the same file inode on disk.
+    // Graph-wide set of declared manifest paths so stale-file reconciliation
+    // never deletes a transferred file or a case-only rename matched pre-write.
     let graph_declared_manifest_paths: HashSet<PathBuf> = planned_items
         .iter()
         .flat_map(|p| p.files.iter())
@@ -407,20 +415,6 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             )
         })
         .collect();
-    let graph_declared_dest_by_id: HashMap<String, PathBuf> = planned_items
-        .iter()
-        .flat_map(|p| p.files.iter())
-        .map(|f| {
-            let manifest_path = crate::added_sources_state::manifest_path_for_file(
-                &project_root_canonical,
-                &f.dest_path,
-            );
-            (
-                portable_manifest_identity(&manifest_path),
-                f.dest_path.clone(),
-            )
-        })
-        .collect();
 
     // Dry-run preview (matching real conflict, stale-file, and
     // stale-dependency rules, no filesystem writes, no symlink-following reads).
@@ -428,9 +422,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         let mut preview_state = added_sources_state.clone();
         let mut preview_previous_records: Vec<Option<AddedSourceRecord>> =
             Vec::with_capacity(planned_items.len());
-        let mut preview_prev_graph_files: HashMap<PathBuf, AddedSourceFile> = HashMap::new();
-        let mut preview_prev_graph_files_by_id: HashMap<String, (PathBuf, AddedSourceFile)> =
+        let mut preview_prev_graph_files: HashMap<PathBuf, (String, AddedSourceFile)> =
             HashMap::new();
+        let mut preview_prev_graph_files_by_id: HashMap<
+            String,
+            Vec<(PathBuf, String, AddedSourceFile)>,
+        > = HashMap::new();
         for planned in &planned_items {
             let resolved = &graph.items[planned.resolved_idx];
             let prev = preview_state.take_package(&resolved.key);
@@ -438,10 +435,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 for (path, file) in &rec.files {
                     preview_prev_graph_files
                         .entry(path.clone())
-                        .or_insert_with(|| file.clone());
+                        .or_insert_with(|| (resolved.key.clone(), file.clone()));
                     preview_prev_graph_files_by_id
                         .entry(portable_manifest_identity(path))
-                        .or_insert_with(|| (path.clone(), file.clone()));
+                        .or_default()
+                        .push((path.clone(), resolved.key.clone(), file.clone()));
                 }
             }
             preview_previous_records.push(prev);
@@ -460,8 +458,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             None
         };
 
-        let mut previews = Vec::with_capacity(planned_items.len());
-        let mut all_warnings = Vec::new();
+        let mut preview_files_by_item: Vec<Vec<FileAction>> =
+            Vec::with_capacity(planned_items.len());
+        let mut preview_matched_old_paths: HashSet<PathBuf> = HashSet::new();
         for (item_idx, planned) in planned_items.iter().enumerate() {
             let resolved = &graph.items[planned.resolved_idx];
             let previous_record = preview_previous_records[item_idx].as_ref();
@@ -472,29 +471,38 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     &project_root_canonical,
                     &file.dest_path,
                 );
-                let manifest_id = portable_manifest_identity(&manifest_path);
-                let previous_file = previous_record
-                    .and_then(|record| {
-                        find_previous_file_for_dest(
-                            &project_root_canonical,
-                            record,
-                            &manifest_path,
-                            &file.dest_path,
-                        )
-                        .map(|(_, f)| f)
-                    })
-                    .or_else(|| preview_prev_graph_files.get(&manifest_path))
-                    .or_else(|| {
-                        preview_prev_graph_files_by_id
-                            .get(&manifest_id)
-                            .filter(|(old_path, _)| {
-                                paths_refer_to_same_regular_file(
-                                    &project_root_canonical.join(old_path),
-                                    &file.dest_path,
-                                )
-                            })
-                            .map(|(_, f)| f)
-                    });
+                let direct_match = previous_record.and_then(|record| {
+                    find_previous_file_for_dest(
+                        &project_root_canonical,
+                        record,
+                        &manifest_path,
+                        &file.dest_path,
+                    )
+                });
+                let transferred_match = if direct_match.is_none() {
+                    find_transferred_previous_file(
+                        &project_root_canonical,
+                        &resolved.key,
+                        &preview_prev_graph_files,
+                        &preview_prev_graph_files_by_id,
+                        &manifest_path,
+                        &file.dest_path,
+                    )
+                } else {
+                    None
+                };
+                if let Some((old_path, _, kind)) = direct_match
+                    && kind != PreviousFileMatchKind::Exact
+                {
+                    preview_matched_old_paths.insert(old_path.clone());
+                } else if let Some((old_path, _, _, kind)) = &transferred_match
+                    && *kind != PreviousFileMatchKind::Exact
+                {
+                    preview_matched_old_paths.insert(old_path.clone());
+                }
+                let previous_file = direct_match
+                    .map(|(_, f, _)| f)
+                    .or_else(|| transferred_match.as_ref().map(|(_, _, f, _)| f));
 
                 let current_digest = match std::fs::symlink_metadata(&file.dest_path) {
                     Ok(meta) => {
@@ -546,26 +554,30 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     },
                 });
             }
+            preview_files_by_item.push(preview_files);
+        }
+
+        let mut preview_declared_paths = graph_declared_manifest_paths;
+        preview_declared_paths.extend(preview_matched_old_paths);
+        let shared_by_others: HashSet<PathBuf> = preview_state
+            .packages
+            .values()
+            .flat_map(|r| r.files.keys().cloned())
+            .collect();
+
+        let mut previews = Vec::with_capacity(planned_items.len());
+        let mut all_warnings = Vec::new();
+        for ((item_idx, planned), preview_files) in
+            planned_items.iter().enumerate().zip(preview_files_by_item)
+        {
+            let resolved = &graph.items[planned.resolved_idx];
+            let previous_record = preview_previous_records[item_idx].as_ref();
 
             // Compute stale files preview if updating an existing shadcn item.
             let mut stale_files = Vec::new();
             if let Some(prev) = previous_record {
-                let shared_by_others: HashSet<&PathBuf> = preview_state
-                    .packages
-                    .values()
-                    .flat_map(|r| r.files.keys())
-                    .collect();
                 for (manifest_path, file) in &prev.files {
-                    if graph_declared_manifest_paths.contains(manifest_path) {
-                        continue;
-                    }
-                    if let Some(declared_dest) =
-                        graph_declared_dest_by_id.get(&portable_manifest_identity(manifest_path))
-                        && paths_refer_to_same_regular_file(
-                            &project_root_canonical.join(manifest_path),
-                            declared_dest,
-                        )
-                    {
+                    if preview_declared_paths.contains(manifest_path) {
                         continue;
                     }
                     let shared = shared_by_others.contains(manifest_path);
@@ -806,7 +818,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     let mut previous_records: Vec<Option<AddedSourceRecord>> =
         Vec::with_capacity(planned_items.len());
     let mut previous_graph_files: HashMap<PathBuf, (String, AddedSourceFile)> = HashMap::new();
-    let mut previous_graph_files_by_id: HashMap<String, (PathBuf, String, AddedSourceFile)> =
+    let mut previous_graph_files_by_id: HashMap<String, Vec<(PathBuf, String, AddedSourceFile)>> =
         HashMap::new();
     for planned in &planned_items {
         let resolved = &graph.items[planned.resolved_idx];
@@ -818,12 +830,14 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     .or_insert_with(|| (resolved.key.clone(), file.clone()));
                 previous_graph_files_by_id
                     .entry(portable_manifest_identity(path))
-                    .or_insert_with(|| (path.clone(), resolved.key.clone(), file.clone()));
+                    .or_default()
+                    .push((path.clone(), resolved.key.clone(), file.clone()));
             }
         }
         previous_records.push(prev);
     }
     let mut obsolete_transferred_backups: Vec<PathBuf> = Vec::new();
+    let mut matched_old_manifest_paths: HashSet<PathBuf> = HashSet::new();
 
     struct PerItemDeliveryStats {
         copied: usize,
@@ -839,7 +853,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
     let mut per_item_stats: Vec<PerItemDeliveryStats> = Vec::with_capacity(planned_items.len());
 
-    // Write files and reconcile stale files per item.
+    // Pass 1: write files across all items so `matched_old_manifest_paths` is
+    // complete (including cross-item case-only transfers in any order) before
+    // stale-file reconciliation runs.
     for (item_idx, planned) in planned_items.iter().enumerate() {
         let resolved = &graph.items[planned.resolved_idx];
         let previous_record = previous_records[item_idx].as_ref();
@@ -865,7 +881,6 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 &project_root_canonical,
                 dest_path,
             );
-            let manifest_id = portable_manifest_identity(&manifest_path);
             let direct_previous_match = previous_record
                 .and_then(|record| {
                     find_previous_file_for_dest(
@@ -875,43 +890,51 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         dest_path,
                     )
                 })
-                .map(|(old_path, old_file)| (old_path.clone(), old_file.clone()));
-            let direct_previous_file = direct_previous_match.as_ref().map(|(_, f)| f.clone());
+                .map(|(old_path, old_file, kind)| (old_path.clone(), old_file.clone(), kind));
+            let direct_previous_file = direct_previous_match.as_ref().map(|(_, f, _)| f.clone());
             let transferred_previous = if direct_previous_file.is_none() {
-                previous_graph_files
-                    .get(&manifest_path)
-                    .filter(|(owner, _)| owner != &resolved.key)
-                    .map(|(owner, file)| (manifest_path.clone(), owner.clone(), file.clone()))
-                    .or_else(|| {
-                        previous_graph_files_by_id
-                            .get(&manifest_id)
-                            .filter(|(old_path, owner, _)| {
-                                owner != &resolved.key
-                                    && paths_refer_to_same_regular_file(
-                                        &project_root_canonical.join(old_path),
-                                        dest_path,
-                                    )
-                            })
-                            .cloned()
-                    })
+                find_transferred_previous_file(
+                    &project_root_canonical,
+                    &resolved.key,
+                    &previous_graph_files,
+                    &previous_graph_files_by_id,
+                    &manifest_path,
+                    dest_path,
+                )
             } else {
                 None
             };
-            // Only set when `old_path != manifest_path` AND both paths alias the
-            // exact same regular file on disk (case-insensitive filesystems).
+            // On-disk case-only rename source: ONLY set when `old_path != manifest_path`
+            // AND both paths alias the exact same existing regular file on disk.
             let case_only_rename_from = direct_previous_match
                 .as_ref()
-                .filter(|(old_path, _)| old_path != &manifest_path)
-                .map(|(old_path, _)| old_path.clone())
+                .filter(|(_, _, kind)| *kind == PreviousFileMatchKind::SameFileAlias)
+                .map(|(old_path, _, _)| old_path.clone())
                 .or_else(|| {
                     transferred_previous
                         .as_ref()
-                        .filter(|(old_path, _, _)| old_path != &manifest_path)
-                        .map(|(old_path, _, _)| old_path.clone())
+                        .filter(|(_, _, _, kind)| *kind == PreviousFileMatchKind::SameFileAlias)
+                        .map(|(old_path, _, _, _)| old_path.clone())
                 });
+            // Provenance-migration source: set for BOTH on-disk `SameFileAlias`
+            // and `MissingCaseAlias` (when the prior file was deleted on disk)
+            // so backups migrate cleanly and stale reconciliation skips `old_path`.
+            let migrated_old_manifest_path = direct_previous_match
+                .as_ref()
+                .filter(|(_, _, kind)| *kind != PreviousFileMatchKind::Exact)
+                .map(|(old_path, _, _)| old_path.clone())
+                .or_else(|| {
+                    transferred_previous
+                        .as_ref()
+                        .filter(|(_, _, _, kind)| *kind != PreviousFileMatchKind::Exact)
+                        .map(|(old_path, _, _, _)| old_path.clone())
+                });
+            if let Some(old_path) = &migrated_old_manifest_path {
+                matched_old_manifest_paths.insert(old_path.clone());
+            }
             let effective_previous = direct_previous_file
                 .as_ref()
-                .or_else(|| transferred_previous.as_ref().map(|(_, _, f)| f));
+                .or_else(|| transferred_previous.as_ref().map(|(_, _, f, _)| f));
 
             let dest_existed = match std::fs::symlink_metadata(dest_path) {
                 Ok(meta) => {
@@ -939,7 +962,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 if previous.installed_digest.as_deref() == Some(incoming_digest.as_str()) {
                     // Validate/migrate provenance BEFORE renaming on disk so a
                     // missing/corrupt backup never leaves disk mutated.
-                    let tracked = if let Some((old_manifest_path, old_owner, old_file)) =
+                    let tracked = if let Some((old_manifest_path, old_owner, old_file, _)) =
                         &transferred_previous
                     {
                         transfer_file_provenance(
@@ -954,7 +977,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                             &mut tx,
                             &mut obsolete_transferred_backups,
                         )?
-                    } else if let Some(old_rel) = &case_only_rename_from {
+                    } else if let Some(old_rel) = &migrated_old_manifest_path {
                         transfer_file_provenance(
                             project_dir,
                             &project_root_canonical,
@@ -982,6 +1005,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         rename_case_only_with_rollback(
                             &project_root_canonical.join(old_rel),
                             dest_path,
+                            Some(file.content.as_bytes()),
                             &mut tx,
                         )?;
                     }
@@ -1023,7 +1047,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         if let Some(prev) = direct_previous_file {
                             let kept_path = case_only_rename_from.unwrap_or(manifest_path);
                             tracked_files.push((kept_path, prev));
-                        } else if let Some((old_manifest_path, old_owner, old_file)) =
+                        } else if let Some((old_manifest_path, old_owner, old_file, _)) =
                             &transferred_previous
                         {
                             let kept_path = case_only_rename_from.unwrap_or(manifest_path);
@@ -1048,7 +1072,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
             let (source_action, backup_path, backup_digest, backup_mode, destination_snapshot) =
                 if let Some(prev) = direct_previous_file.as_ref().filter(|p| p.action.is_some()) {
-                    if let Some(old_rel) = &case_only_rename_from {
+                    if let Some(old_rel) = &migrated_old_manifest_path {
                         let adopted = transfer_file_provenance(
                             project_dir,
                             &project_root_canonical,
@@ -1077,9 +1101,10 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         )?;
                         (action, bp, bd, bm, None)
                     }
-                } else if let Some((old_manifest_path, old_owner, old_file)) = transferred_previous
-                    .as_ref()
-                    .filter(|(_, _, f)| f.action.is_some())
+                } else if let Some((old_manifest_path, old_owner, old_file, _)) =
+                    transferred_previous
+                        .as_ref()
+                        .filter(|(_, _, f, _)| f.action.is_some())
                 {
                     let adopted = transfer_file_provenance(
                         project_dir,
@@ -1151,35 +1176,47 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     (AddedSourceFileAction::Create, None, None, None, None)
                 };
 
+            // For an in-place case-only rename on case-insensitive filesystems,
+            // snapshot, write, and guard through `old_abs` FIRST, then rename
+            // `old_abs -> dest_path`. Because `ManifestTransaction::drop` runs
+            // `on_rollback` hooks BEFORE snapshot restores, rollback renames
+            // `dest_path -> old_abs` (only if bytes match) and then restores
+            // the original bytes directly onto `old_abs`, preserving both bytes
+            // and original filename casing on APFS and Windows NTFS.
+            let write_target = case_only_rename_from.as_ref().map_or_else(
+                || dest_path.clone(),
+                |old_rel| project_root_canonical.join(old_rel),
+            );
             let snap = if let Some(snapshot_file) = destination_snapshot {
-                tx.snapshot_optional_path_from_file(dest_path, snapshot_file)
+                tx.snapshot_optional_path_from_file(&write_target, snapshot_file)
             } else {
-                tx.snapshot_optional_path(dest_path)
+                tx.snapshot_optional_path(&write_target)
             };
             snap.map_err(|error| {
                 LpmError::Io(std::io::Error::new(
                     error.kind(),
                     format!(
                         "failed to snapshot destination '{}': {error}",
-                        dest_path.display()
+                        write_target.display()
                     ),
                 ))
             })?;
 
-            if let Some(old_rel) = &case_only_rename_from {
-                rename_case_only_with_rollback(
-                    &project_root_canonical.join(old_rel),
-                    dest_path,
-                    &mut tx,
-                )?;
-            }
-
-            crate::install_recovery::write_source_with(dest_path, None, |writer| {
+            crate::install_recovery::write_source_with(&write_target, None, |writer| {
                 writer.write_all(file.content.as_bytes())
             })
             .map_err(LpmError::Io)?;
-            tx.restore_only_if_unchanged(dest_path, file.content.as_bytes())
+            tx.restore_only_if_unchanged(&write_target, file.content.as_bytes())
                 .map_err(LpmError::Io)?;
+
+            if case_only_rename_from.is_some() {
+                rename_case_only_with_rollback(
+                    &write_target,
+                    dest_path,
+                    Some(file.content.as_bytes()),
+                    &mut tx,
+                )?;
+            }
 
             tracked_files.push((
                 manifest_path,
@@ -1209,23 +1246,28 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
         }
 
-        // Reconcile stale files against the ENTIRE graph's declared paths,
-        // excluding a previous path with different casing ONLY when it aliases
-        // the exact same file inode on disk (case-insensitive filesystems).
-        let mut item_declared_paths = graph_declared_manifest_paths.clone();
-        if let Some(prev) = previous_record {
-            for prev_path in prev.files.keys() {
-                if let Some(declared_dest) =
-                    graph_declared_dest_by_id.get(&portable_manifest_identity(prev_path))
-                    && paths_refer_to_same_regular_file(
-                        &project_root_canonical.join(prev_path),
-                        declared_dest,
-                    )
-                {
-                    item_declared_paths.insert(prev_path.clone());
-                }
-            }
-        }
+        per_item_stats.push(PerItemDeliveryStats {
+            copied,
+            updated,
+            skipped,
+            file_actions,
+            tracked_files,
+            stale_changes: Vec::new(),
+            stale_owned_directories: Vec::new(),
+            added_env_keys: Vec::new(),
+            removed_deps: Vec::new(),
+        });
+    }
+
+    // Pass 2: reconcile stale files against the complete declared set plus any
+    // pre-write matched alias paths (zero redundant `lstat`/`same_file` calls).
+    let mut all_declared_paths = graph_declared_manifest_paths;
+    all_declared_paths.extend(matched_old_manifest_paths);
+    for (item_idx, planned) in planned_items.iter().enumerate() {
+        let resolved = &graph.items[planned.resolved_idx];
+        let previous_record = previous_records[item_idx].as_ref();
+        let stats = &mut per_item_stats[item_idx];
+
         let stale_changes = reconcile_stale_source_files(
             project_dir,
             &project_root_canonical,
@@ -1233,14 +1275,14 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             &resolved.key,
             &added_sources_state,
             previous_record,
-            &item_declared_paths,
+            &all_declared_paths,
             force,
             &mut tx,
-            &mut tracked_files,
+            &mut stats.tracked_files,
         )?;
 
         let tracked_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
-            tracked_files.iter().map(|(path, _)| path.as_path()),
+            stats.tracked_files.iter().map(|(path, _)| path.as_path()),
         );
         let reconciled_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
             stale_changes
@@ -1256,18 +1298,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 }
             }
         }
-
-        per_item_stats.push(PerItemDeliveryStats {
-            copied,
-            updated,
-            skipped,
-            file_actions,
-            tracked_files,
-            stale_changes,
-            stale_owned_directories,
-            added_env_keys: Vec::new(),
-            removed_deps: Vec::new(),
-        });
+        stats.stale_changes = stale_changes;
+        stats.stale_owned_directories = stale_owned_directories;
     }
 
     // Remove obsolete overwrite backups belonging to old graph owners whose
@@ -1727,6 +1759,47 @@ fn emit_multiline_warning(warning: &str) {
     }
 }
 
+/// Splits a previously recorded manifest path into `(slot_base_rel, rel_inside_slot)`
+/// while rejecting any non-normal path components (traversal, root, prefix).
+fn split_preserved_manifest_path(
+    prev_manifest_path: &Path,
+    default_rel_inside_slot: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    let mut prev_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in prev_manifest_path.components() {
+        match component {
+            Component::Normal(seg) => prev_parts.push(seg),
+            _ => return None,
+        }
+    }
+    if prev_parts.is_empty() {
+        return None;
+    }
+    let rel_parts: Vec<&std::ffi::OsStr> = default_rel_inside_slot
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
+    if !rel_parts.is_empty()
+        && prev_parts.len() >= rel_parts.len()
+        && prev_parts[prev_parts.len() - rel_parts.len()..] == rel_parts[..]
+    {
+        let mut base_rel = PathBuf::new();
+        for seg in &prev_parts[..prev_parts.len() - rel_parts.len()] {
+            base_rel.push(seg);
+        }
+        return Some((base_rel, default_rel_inside_slot.to_path_buf()));
+    }
+    let file_name = prev_manifest_path.file_name()?;
+    let base_rel = prev_manifest_path
+        .parent()
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
+    Some((base_rel, PathBuf::from(file_name)))
+}
+
 /// Resolves all files declared by `item` into validated project destination
 /// paths (portability, containment, namespace, intra-item dedup).
 fn plan_item_destinations(
@@ -1734,6 +1807,7 @@ fn plan_item_destinations(
     project_ctx: &ProjectAddContext,
     item: &RegistryItem,
     explicit_target_path: Option<&Path>,
+    preserved_previous_record: Option<&AddedSourceRecord>,
     remembered_slot_paths: Option<&BTreeMap<String, PathBuf>>,
 ) -> Result<(Vec<PlannedShadcnFile>, BTreeMap<String, PathBuf>), LpmError> {
     let mut planned = Vec::with_capacity(item.files.len());
@@ -1750,7 +1824,13 @@ fn plan_item_destinations(
             ))
         })?;
 
-        let (slot, slot_base_dir, rel_inside_slot) = resolve_file_destination(
+        // Normalize `file.path` to a clean project-relative path upfront so
+        // preserved-location lookup, `--dry-run`, and `lpm-sources.json` agree.
+        let normalized_source_path = validate_relative_file_path(&file.path, &item.name)?
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let (slot, default_slot_base_dir, default_rel_inside_slot) = resolve_file_destination(
             project_root_canonical,
             project_ctx,
             item,
@@ -1758,6 +1838,33 @@ fn plan_item_destinations(
             explicit_target_path,
             remembered_slot_paths,
         )?;
+
+        // When preserving an existing shared item's locations, prefer each
+        // file's exact previously recorded manifest path over the lossy
+        // per-slot map (so mixed `--path` and explicit `target: "@ui/..."`
+        // files within the same slot each stay where existing parents import them).
+        let (slot_base_dir, rel_inside_slot) = preserved_previous_record
+            .and_then(|record| {
+                record.files.iter().find_map(|(prev_path, prev_file)| {
+                    (prev_file.source.as_deref() == Some(Path::new(&normalized_source_path)))
+                        .then_some(prev_path)
+                })
+            })
+            .and_then(|prev_path| {
+                split_preserved_manifest_path(prev_path, &default_rel_inside_slot)
+            })
+            .map_or(
+                (default_slot_base_dir, default_rel_inside_slot),
+                |(base_rel, rel)| {
+                    let base_dir = if base_rel.as_os_str().is_empty() || base_rel == Path::new(".")
+                    {
+                        project_root_canonical.to_path_buf()
+                    } else {
+                        project_root_canonical.join(base_rel)
+                    };
+                    (base_dir, rel)
+                },
+            );
 
         let slot_base_planned = planned_target_root(&slot_base_dir).unwrap_or(slot_base_dir);
         let rel_str = rel_inside_slot.to_string_lossy().replace('\\', "/");
@@ -1802,12 +1909,6 @@ fn plan_item_destinations(
                 .entry(slot.as_str().to_string())
                 .or_insert(slot_rel_buf);
         }
-
-        // Normalize `file.path` to a clean project-relative path upfront so
-        // `--dry-run` and real `lpm-sources.json` serialization agree.
-        let normalized_source_path = validate_relative_file_path(&file.path, &item.name)?
-            .to_string_lossy()
-            .replace('\\', "/");
 
         let is_js_ts = is_js_ts_path(&planned_dest);
         planned.push(PlannedShadcnFile {
@@ -2004,7 +2105,9 @@ fn resolve_explicit_file_target(
 
     let base_dir = if slot == DestinationSlot::Root {
         project_root_canonical.to_path_buf()
-    } else if let Some(remembered) = remembered_slot_paths.and_then(|s| s.get(slot.as_str())) {
+    } else if explicit_target_path.is_none()
+        && let Some(remembered) = remembered_slot_paths.and_then(|s| s.get(slot.as_str()))
+    {
         if remembered == Path::new(".") {
             project_root_canonical.to_path_buf()
         } else {
@@ -2201,10 +2304,57 @@ fn strip_js_ts_extension(path_str: &str) -> String {
     normalized
 }
 
+fn resolve_relative_source_specifier(from_source_path: &str, specifier: &str) -> Option<String> {
+    let parent = Path::new(from_source_path).parent()?;
+    let mut parts: Vec<String> = parent
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    for seg in specifier.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let stripped = strip_js_ts_extension(&parts.join("/"));
+    Some(
+        stripped
+            .strip_suffix("/index")
+            .unwrap_or(&stripped)
+            .to_string(),
+    )
+}
+
+fn normalize_lexical_join(base: &Path, rel: &str) -> Option<PathBuf> {
+    let mut out = base.to_path_buf();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
 struct GraphImportContext {
     project_root_canonical: PathBuf,
     compiled_prefixes: crate::import_rewriter::CompiledPrefixRewriter,
     exact_file_targets: HashMap<String, PathBuf>,
+    source_file_targets: HashMap<String, PathBuf>,
     slot_alias_dirs: Vec<(PathBuf, String)>,
     utils_file_alias: Option<(PathBuf, String)>,
     tsconfig_wildcard_roots: Vec<(PathBuf, String)>,
@@ -2216,9 +2366,39 @@ struct GraphImportContext {
 }
 
 impl GraphImportContext {
-    fn rewrite(&self, from_dest_path: &Path, content: &str) -> Option<String> {
+    fn rewrite(
+        &self,
+        from_source_path: &str,
+        from_dest_path: &Path,
+        content: &str,
+    ) -> Option<String> {
         self.compiled_prefixes
             .rewrite_with_exact_resolver(content, |specifier| {
+                if specifier.starts_with("./") || specifier.starts_with("../") {
+                    if let Some(resolved_source) =
+                        resolve_relative_source_specifier(from_source_path, specifier)
+                        && let Some(target_dest) = self.source_file_targets.get(&resolved_source)
+                    {
+                        let still_resolves_to_same = from_dest_path
+                            .parent()
+                            .and_then(|dir| normalize_lexical_join(dir, specifier))
+                            .is_some_and(|resolved_dest| {
+                                let resolved_no_ext =
+                                    strip_js_ts_extension(&resolved_dest.to_string_lossy());
+                                let resolved_clean = resolved_no_ext
+                                    .strip_suffix("/index")
+                                    .unwrap_or(&resolved_no_ext);
+                                resolved_clean
+                                    == strip_js_ts_extension(&target_dest.to_string_lossy())
+                            });
+                        if !still_resolves_to_same {
+                            return Some(
+                                self.buyer_specifier_for_dest(from_dest_path, target_dest),
+                            );
+                        }
+                    }
+                    return None;
+                }
                 if let Some(target_dest) = self.exact_file_targets.get(specifier) {
                     return Some(self.buyer_specifier_for_dest(from_dest_path, target_dest));
                 }
@@ -2482,8 +2662,10 @@ fn build_graph_import_context(
     }
     tsconfig_wildcard_roots.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
 
-    // O(F) exact file-to-dest map (at most ~12 entries per file, zero Cartesian blowup).
+    // O(F) exact file-to-dest map (at most ~12 entries per file, zero Cartesian blowup)
+    // plus source-relative map for cross-slot relative import rewriting.
     let mut exact_file_targets: HashMap<String, PathBuf> = HashMap::new();
+    let mut source_file_targets: HashMap<String, PathBuf> = HashMap::new();
     let register_slot_specifiers =
         |map: &mut HashMap<String, PathBuf>, rel_no_ext: &str, dest: &Path| {
             map.entry(format!("@/{rel_no_ext}"))
@@ -2566,6 +2748,14 @@ fn build_graph_import_context(
             if source_no_ext.is_empty() {
                 continue;
             }
+            source_file_targets
+                .entry(source_no_ext.clone())
+                .or_insert_with(|| file.dest_path.clone());
+            if let Some(after_src) = source_no_ext.strip_prefix("src/") {
+                source_file_targets
+                    .entry(after_src.to_string())
+                    .or_insert_with(|| file.dest_path.clone());
+            }
             register_slot_specifiers(&mut exact_file_targets, &source_no_ext, &file.dest_path);
             if let Some(after_src) = source_no_ext.strip_prefix("src/") {
                 register_slot_specifiers(&mut exact_file_targets, after_src, &file.dest_path);
@@ -2593,6 +2783,7 @@ fn build_graph_import_context(
         project_root_canonical: project_root_canonical.to_path_buf(),
         compiled_prefixes,
         exact_file_targets,
+        source_file_targets,
         slot_alias_dirs,
         utils_file_alias,
         tsconfig_wildcard_roots,
@@ -2662,9 +2853,7 @@ fn transfer_file_provenance(
 }
 
 fn portable_manifest_identity(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase()
+    lpm_common::names::fold_name(&path.to_string_lossy().replace('\\', "/")).to_lowercase()
 }
 
 fn paths_refer_to_same_regular_file(a: &Path, b: &Path) -> bool {
@@ -2684,9 +2873,31 @@ fn paths_refer_to_same_regular_file(a: &Path, b: &Path) -> bool {
     same_file::is_same_file(a, b).unwrap_or(false)
 }
 
+/// Returns true only when `dest_path`'s exact filename does NOT exist as a
+/// distinct entry in its parent directory (distinguishing case-insensitive /
+/// Unicode-normalizing aliases on APFS/NTFS from distinct hard links on Linux).
+fn is_case_or_normalization_alias(old_abs: &Path, dest_path: &Path) -> bool {
+    if !paths_refer_to_same_regular_file(old_abs, dest_path) {
+        return false;
+    }
+    if old_abs.parent() == dest_path.parent()
+        && let (Some(parent), Some(dest_name)) = (dest_path.parent(), dest_path.file_name())
+        && let Ok(entries) = std::fs::read_dir(parent)
+    {
+        let has_exact_dest = entries
+            .flatten()
+            .any(|entry| entry.file_name() == dest_name);
+        if has_exact_dest {
+            return false;
+        }
+    }
+    true
+}
+
 fn rename_case_only_with_rollback(
     old_abs: &Path,
     dest_path: &Path,
+    expected_bytes: Option<&[u8]>,
     tx: &mut crate::manifest_tx::ManifestTransaction,
 ) -> Result<(), LpmError> {
     if !paths_refer_to_same_regular_file(old_abs, dest_path) {
@@ -2695,10 +2906,25 @@ fn rename_case_only_with_rollback(
     std::fs::rename(old_abs, dest_path).map_err(LpmError::Io)?;
     let rollback_from = dest_path.to_path_buf();
     let rollback_to = old_abs.to_path_buf();
+    let expected = expected_bytes.map(<[u8]>::to_vec);
     tx.on_rollback(move || {
-        let _ = std::fs::rename(&rollback_from, &rollback_to);
+        if let Some(expected) = expected.as_deref()
+            && std::fs::read(&rollback_from).ok().as_deref() != Some(expected)
+        {
+            return;
+        }
+        if paths_refer_to_same_regular_file(&rollback_from, &rollback_to) {
+            let _ = std::fs::rename(&rollback_from, &rollback_to);
+        }
     });
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviousFileMatchKind {
+    Exact,
+    SameFileAlias,
+    MissingCaseAlias,
 }
 
 fn find_previous_file_for_dest<'a>(
@@ -2706,15 +2932,97 @@ fn find_previous_file_for_dest<'a>(
     record: &'a AddedSourceRecord,
     manifest_path: &Path,
     dest_path: &Path,
-) -> Option<(&'a PathBuf, &'a AddedSourceFile)> {
+) -> Option<(&'a PathBuf, &'a AddedSourceFile, PreviousFileMatchKind)> {
     if let Some((k, v)) = record.files.get_key_value(manifest_path) {
-        return Some((k, v));
+        return Some((k, v, PreviousFileMatchKind::Exact));
     }
-    let target_id = portable_manifest_identity(manifest_path);
-    record.files.iter().find(|(k, _)| {
-        portable_manifest_identity(k) == target_id
-            && paths_refer_to_same_regular_file(&project_root_canonical.join(k), dest_path)
-    })
+    match std::fs::symlink_metadata(dest_path) {
+        Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() => record
+            .files
+            .iter()
+            .find(|(k, _)| {
+                is_case_or_normalization_alias(&project_root_canonical.join(k), dest_path)
+            })
+            .map(|(k, v)| (k, v, PreviousFileMatchKind::SameFileAlias)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let target_id = portable_manifest_identity(manifest_path);
+            record
+                .files
+                .iter()
+                .find(|(k, _)| {
+                    portable_manifest_identity(k) == target_id
+                        && matches!(
+                            std::fs::symlink_metadata(project_root_canonical.join(k)),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                        )
+                })
+                .map(|(k, v)| (k, v, PreviousFileMatchKind::MissingCaseAlias))
+        }
+        _ => None,
+    }
+}
+
+fn find_transferred_previous_file(
+    project_root_canonical: &Path,
+    current_owner: &str,
+    previous_graph_files: &HashMap<PathBuf, (String, AddedSourceFile)>,
+    previous_graph_files_by_id: &HashMap<String, Vec<(PathBuf, String, AddedSourceFile)>>,
+    manifest_path: &Path,
+    dest_path: &Path,
+) -> Option<(PathBuf, String, AddedSourceFile, PreviousFileMatchKind)> {
+    if let Some((owner, file)) = previous_graph_files
+        .get(manifest_path)
+        .filter(|(owner, _)| owner != current_owner)
+    {
+        return Some((
+            manifest_path.to_path_buf(),
+            owner.clone(),
+            file.clone(),
+            PreviousFileMatchKind::Exact,
+        ));
+    }
+    match std::fs::symlink_metadata(dest_path) {
+        Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() => {
+            previous_graph_files
+                .iter()
+                .find_map(|(old_path, (owner, file))| {
+                    (owner != current_owner
+                        && is_case_or_normalization_alias(
+                            &project_root_canonical.join(old_path),
+                            dest_path,
+                        ))
+                    .then(|| {
+                        (
+                            old_path.clone(),
+                            owner.clone(),
+                            file.clone(),
+                            PreviousFileMatchKind::SameFileAlias,
+                        )
+                    })
+                })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let target_id = portable_manifest_identity(manifest_path);
+            previous_graph_files_by_id.get(&target_id)?.iter().find_map(
+                |(old_path, owner, file)| {
+                    (owner != current_owner
+                        && matches!(
+                            std::fs::symlink_metadata(project_root_canonical.join(old_path)),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                        ))
+                    .then(|| {
+                        (
+                            old_path.clone(),
+                            owner.clone(),
+                            file.clone(),
+                            PreviousFileMatchKind::MissingCaseAlias,
+                        )
+                    })
+                },
+            )
+        }
+        _ => None,
+    }
 }
 
 /// Computes the exact half-open interval `[min, max_excl)` for a single
@@ -3101,6 +3409,56 @@ mod tests {
             "/etc/passwd",
         ] {
             assert!(validate_relative_file_path(bad, "evil").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_simple_half_open_bounds_covers_zero_major_tilde_and_rejects_invalid_ranges() {
+        use lpm_semver::Version;
+        assert_eq!(
+            parse_simple_half_open_bounds("^0"),
+            Some((Version::new(0, 0, 0), Version::new(1, 0, 0)))
+        );
+        assert_eq!(
+            parse_simple_half_open_bounds("^0.0"),
+            Some((Version::new(0, 0, 0), Version::new(0, 1, 0)))
+        );
+        assert_eq!(
+            parse_simple_half_open_bounds("^0.0.3"),
+            Some((Version::new(0, 0, 3), Version::new(0, 0, 4)))
+        );
+        assert_eq!(
+            parse_simple_half_open_bounds("^0.2.3"),
+            Some((Version::new(0, 2, 3), Version::new(0, 3, 0)))
+        );
+        assert_eq!(
+            parse_simple_half_open_bounds("^1.2.3"),
+            Some((Version::new(1, 2, 3), Version::new(2, 0, 0)))
+        );
+        assert_eq!(
+            parse_simple_half_open_bounds("~1"),
+            Some((Version::new(1, 0, 0), Version::new(2, 0, 0)))
+        );
+        assert_eq!(
+            parse_simple_half_open_bounds("~1.2"),
+            Some((Version::new(1, 2, 0), Version::new(1, 3, 0)))
+        );
+        assert_eq!(
+            parse_simple_half_open_bounds("~1.2.3"),
+            Some((Version::new(1, 2, 3), Version::new(1, 3, 0)))
+        );
+        for rejected in [
+            "",
+            "^1.0.0 || ^2.0.0",
+            ">=1.0.0 <2.0.0",
+            "^1.0.0-alpha.1",
+            "^1.0.0+build.1",
+            "^1.2.3.4",
+            "^18446744073709551615.0.0",
+            "^0.0.18446744073709551615",
+            "~1.18446744073709551615.0",
+        ] {
+            assert_eq!(parse_simple_half_open_bounds(rejected), None, "{rejected}");
         }
     }
 

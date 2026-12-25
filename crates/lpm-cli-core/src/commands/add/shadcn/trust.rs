@@ -473,21 +473,23 @@ pub fn scrub_secrets(text: &str, secrets: &[String]) -> String {
             continue;
         }
         candidates.push(secret.clone());
+        // Collapse lexical `/` dot-segments directly on raw bytes (without
+        // `Url::parse` splitting on `?`/`#`, mutating `\`, or pre-encoding UTF-8)
+        // so `replace_percent_encoded_occurrences` matches any hex case and encoding.
+        if let Some(collapsed) = collapse_slash_dot_segments(secret)
+            && collapsed != *secret
+        {
+            candidates.push(collapsed);
+        }
         // WHATWG URL parsing converts `\` in HTTP(S) paths to `/`.
         if secret.contains('\\') {
-            candidates.push(secret.replace('\\', "/"));
-        }
-        // WHATWG URL parsing also collapses dot-segments (e.g. `ab/./cd` → `ab/cd`).
-        if secret.contains('/')
-            && let Ok(parsed) = reqwest::Url::parse(&format!(
-                "https://placeholder.invalid/{}",
-                secret.trim_start_matches('/')
-            ))
-        {
-            let normalized = parsed.path().trim_start_matches('/').to_string();
-            if !normalized.is_empty() && normalized != *secret {
-                candidates.push(normalized);
+            let slashed = secret.replace('\\', "/");
+            if let Some(collapsed) = collapse_slash_dot_segments(&slashed)
+                && collapsed != slashed
+            {
+                candidates.push(collapsed);
             }
+            candidates.push(slashed);
         }
     }
     candidates.sort_by_key(|s| std::cmp::Reverse(s.len()));
@@ -504,6 +506,31 @@ pub fn scrub_secrets(text: &str, secrets: &[String]) -> String {
         out = replace_percent_encoded_occurrences(&out, needle.as_bytes(), "[REDACTED]");
     }
     out
+}
+
+/// Lexically resolves `.` and `..` path segments inside a `/`-delimited string
+/// without touching `?`, `#`, `\`, `%`, or UTF-8 bytes. Returns `None` when
+/// there are no `.` or `..` segments.
+fn collapse_slash_dot_segments(input: &str) -> Option<String> {
+    if !input.contains('/') {
+        return None;
+    }
+    let segments: Vec<&str> = input.split('/').collect();
+    if !segments.iter().any(|s| *s == "." || *s == "..") {
+        return None;
+    }
+    let mut stack: Vec<&str> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        match seg {
+            "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    let collapsed = stack.join("/");
+    (!collapsed.is_empty()).then_some(collapsed)
 }
 
 fn decode_hex_nibble(byte: u8) -> Option<u8> {

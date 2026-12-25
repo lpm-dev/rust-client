@@ -252,54 +252,81 @@ impl RegistryItem {
             return None;
         }
 
+        const MAX_SECTION_RENDER_BYTES: usize = 16_384;
+        let mut truncated = false;
         let mut sections = Vec::new();
         if let Some(vars) = self.css_vars.as_ref().filter(|v| !v.is_empty()) {
             let mut css_block = String::new();
-            if !vars.theme.is_empty() {
-                css_block.push_str("@theme inline {\n");
-                for (k, v) in &vars.theme {
-                    let key = if k.starts_with("--") {
-                        k.clone()
-                    } else {
-                        format!("--{k}")
-                    };
-                    css_block.push_str(&format!("  {key}: {v};\n"));
+            let mut append_vars_block = |header: &str, entries: &BTreeMap<String, String>| {
+                if entries.is_empty() || css_block.len() >= MAX_SECTION_RENDER_BYTES {
+                    return;
                 }
-                css_block.push_str("}\n");
-            }
-            if !vars.light.is_empty() {
-                css_block.push_str(":root {\n");
-                for (k, v) in &vars.light {
-                    let key = if k.starts_with("--") {
-                        k.clone()
-                    } else {
-                        format!("--{k}")
-                    };
-                    css_block.push_str(&format!("  {key}: {v};\n"));
+                push_bounded_str(
+                    &mut css_block,
+                    header,
+                    MAX_SECTION_RENDER_BYTES,
+                    &mut truncated,
+                );
+                for (k, v) in entries {
+                    if css_block.len() >= MAX_SECTION_RENDER_BYTES {
+                        truncated = true;
+                        return;
+                    }
+                    push_bounded_str(
+                        &mut css_block,
+                        "  ",
+                        MAX_SECTION_RENDER_BYTES,
+                        &mut truncated,
+                    );
+                    if !k.starts_with("--") {
+                        push_bounded_str(
+                            &mut css_block,
+                            "--",
+                            MAX_SECTION_RENDER_BYTES,
+                            &mut truncated,
+                        );
+                    }
+                    push_bounded_str(&mut css_block, k, MAX_SECTION_RENDER_BYTES, &mut truncated);
+                    push_bounded_str(
+                        &mut css_block,
+                        ": ",
+                        MAX_SECTION_RENDER_BYTES,
+                        &mut truncated,
+                    );
+                    push_bounded_str(&mut css_block, v, MAX_SECTION_RENDER_BYTES, &mut truncated);
+                    push_bounded_str(
+                        &mut css_block,
+                        ";\n",
+                        MAX_SECTION_RENDER_BYTES,
+                        &mut truncated,
+                    );
                 }
-                css_block.push_str("}\n");
+                push_bounded_str(
+                    &mut css_block,
+                    "}\n",
+                    MAX_SECTION_RENDER_BYTES,
+                    &mut truncated,
+                );
+            };
+            append_vars_block("@theme inline {\n", &vars.theme);
+            append_vars_block(":root {\n", &vars.light);
+            append_vars_block(".dark {\n", &vars.dark);
+            if !css_block.trim().is_empty() {
+                sections.push(css_block.trim_end().to_string());
             }
-            if !vars.dark.is_empty() {
-                css_block.push_str(".dark {\n");
-                for (k, v) in &vars.dark {
-                    let key = if k.starts_with("--") {
-                        k.clone()
-                    } else {
-                        format!("--{k}")
-                    };
-                    css_block.push_str(&format!("  {key}: {v};\n"));
-                }
-                css_block.push_str("}\n");
-            }
-            sections.push(css_block.trim_end().to_string());
         }
 
         if !self.css.is_empty() {
-            const MAX_CSS_RENDER_BYTES: usize = 16_384;
             let mut rendered = String::new();
             let top_entries: Vec<(&str, &serde_json::Value)> =
                 self.css.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            render_css_entries(&top_entries, 0, &mut rendered, MAX_CSS_RENDER_BYTES);
+            render_css_entries(
+                &top_entries,
+                0,
+                &mut rendered,
+                MAX_SECTION_RENDER_BYTES,
+                &mut truncated,
+            );
             if !rendered.trim().is_empty() {
                 sections.push(rendered.trim_end().to_string());
             }
@@ -307,13 +334,21 @@ impl RegistryItem {
 
         if let Some(tailwind) = self.tailwind.as_ref().filter(|t| !t.is_empty())
             && let Some(config) = &tailwind.config
-            && let Ok(pretty) = serde_json::to_string_pretty(config)
         {
-            sections.push(format!("// tailwind.config\n{pretty}"));
+            let (pretty, tw_truncated) =
+                serialize_json_bounded(config, true, MAX_SECTION_RENDER_BYTES);
+            truncated |= tw_truncated;
+            if !pretty.trim().is_empty() {
+                sections.push(format!("// tailwind.config\n{}", pretty.trim_end()));
+            }
         }
 
         let snippet = sections.join("\n\n");
-        let sanitized_snippet = sanitize_multiline_snippet(&snippet, 8192);
+        let (mut sanitized_snippet, snippet_truncated) =
+            sanitize_multiline_snippet_with_flag(&snippet, 8192);
+        if truncated || snippet_truncated {
+            sanitized_snippet.push_str("\n... (truncated)");
+        }
         Some(format!(
             "shadcn item '{}' declares CSS/Tailwind updates that require manual setup in your global CSS or Tailwind config:\n{sanitized_snippet}",
             lpm_common::sanitize_terminal_inline(&self.name)
@@ -322,22 +357,115 @@ impl RegistryItem {
 }
 
 pub fn sanitize_multiline_snippet(input: &str, max_chars: usize) -> String {
+    sanitize_multiline_snippet_with_flag(input, max_chars).0
+}
+
+fn sanitize_multiline_snippet_with_flag(input: &str, max_chars: usize) -> (String, bool) {
     let mut out = String::new();
     let mut remaining = max_chars;
+    let mut truncated = false;
     for (idx, line) in input.lines().enumerate() {
         if remaining == 0 {
+            truncated = true;
             break;
         }
         if idx > 0 {
             out.push('\n');
             remaining = remaining.saturating_sub(1);
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
         }
         let clean = lpm_common::sanitize_terminal_inline(line);
-        let taken: String = clean.chars().take(remaining).collect();
-        remaining = remaining.saturating_sub(taken.chars().count());
-        out.push_str(&taken);
+        let clean_chars = clean.chars().count();
+        if clean_chars > remaining {
+            let taken: String = clean.chars().take(remaining).collect();
+            out.push_str(&taken);
+            remaining = 0;
+            truncated = true;
+        } else {
+            out.push_str(&clean);
+            remaining -= clean_chars;
+        }
     }
-    out
+    (out, truncated)
+}
+
+fn push_bounded_str(out: &mut String, s: &str, max_bytes: usize, truncated: &mut bool) {
+    if out.len() >= max_bytes {
+        if !s.is_empty() {
+            *truncated = true;
+        }
+        return;
+    }
+    let remaining = max_bytes - out.len();
+    if s.len() <= remaining {
+        out.push_str(s);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&s[..end]);
+        *truncated = true;
+    }
+}
+
+struct BoundedByteWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl std::io::Write for BoundedByteWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if remaining == 0 {
+            self.truncated = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "bounded snippet limit reached",
+            ));
+        }
+        let take = data.len().min(remaining);
+        self.buf.extend_from_slice(&data[..take]);
+        if take < data.len() {
+            self.truncated = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "bounded snippet limit reached",
+            ));
+        }
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_json_bounded(
+    value: &serde_json::Value,
+    pretty: bool,
+    max_bytes: usize,
+) -> (String, bool) {
+    let mut writer = BoundedByteWriter {
+        buf: Vec::with_capacity(max_bytes.min(1024)),
+        limit: max_bytes,
+        truncated: false,
+    };
+    let _ = if pretty {
+        serde_json::to_writer_pretty(&mut writer, value)
+    } else {
+        serde_json::to_writer(&mut writer, value)
+    };
+    // Trim any incomplete trailing UTF-8 sequence if cut mid-codepoint.
+    while !writer.buf.is_empty() && std::str::from_utf8(&writer.buf).is_err() {
+        writer.buf.pop();
+    }
+    let text = String::from_utf8(writer.buf).unwrap_or_default();
+    (text, writer.truncated)
 }
 
 fn render_css_entries(
@@ -345,60 +473,60 @@ fn render_css_entries(
     indent: usize,
     out: &mut String,
     max_bytes: usize,
+    truncated: &mut bool,
 ) {
     if out.len() >= max_bytes {
+        if !entries.is_empty() {
+            *truncated = true;
+        }
         return;
     }
     let pad = " ".repeat(indent.min(64));
     for &(selector, value) in entries {
         if out.len() >= max_bytes {
+            *truncated = true;
             return;
         }
         match value {
             serde_json::Value::String(v) => {
-                let remaining = max_bytes.saturating_sub(out.len());
-                let line = format!("{pad}{selector}: ");
-                out.push_str(&line);
-                if v.len() <= remaining {
-                    out.push_str(v);
-                } else {
-                    let mut end = remaining.min(v.len());
-                    while end > 0 && !v.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    out.push_str(&v[..end]);
-                }
-                out.push_str(";\n");
+                push_bounded_str(out, &pad, max_bytes, truncated);
+                push_bounded_str(out, selector, max_bytes, truncated);
+                push_bounded_str(out, ": ", max_bytes, truncated);
+                push_bounded_str(out, v, max_bytes, truncated);
+                push_bounded_str(out, ";\n", max_bytes, truncated);
             }
             serde_json::Value::Object(nested) => {
                 if nested.is_empty() {
-                    out.push_str(&format!("{pad}{selector} {{}}\n"));
+                    push_bounded_str(out, &pad, max_bytes, truncated);
+                    push_bounded_str(out, selector, max_bytes, truncated);
+                    push_bounded_str(out, " {}\n", max_bytes, truncated);
                 } else {
-                    out.push_str(&format!("{pad}{selector} {{\n"));
+                    push_bounded_str(out, &pad, max_bytes, truncated);
+                    push_bounded_str(out, selector, max_bytes, truncated);
+                    push_bounded_str(out, " {\n", max_bytes, truncated);
                     let mut child_entries: Vec<(&str, &serde_json::Value)> =
                         nested.iter().map(|(k, v)| (k.as_str(), v)).collect();
                     child_entries.sort_by_key(|(k, _)| *k);
-                    render_css_entries(&child_entries, indent + 2, out, max_bytes);
-                    if out.len() < max_bytes {
-                        out.push_str(&format!("{pad}}}\n"));
-                    }
+                    render_css_entries(&child_entries, indent + 2, out, max_bytes, truncated);
+                    push_bounded_str(out, &pad, max_bytes, truncated);
+                    push_bounded_str(out, "}\n", max_bytes, truncated);
                 }
             }
             serde_json::Value::Null => {}
             other => {
-                let rendered_val = other.to_string();
+                push_bounded_str(out, &pad, max_bytes, truncated);
+                push_bounded_str(out, selector, max_bytes, truncated);
+                push_bounded_str(out, ": ", max_bytes, truncated);
                 let remaining = max_bytes.saturating_sub(out.len());
-                out.push_str(&format!("{pad}{selector}: "));
-                if rendered_val.len() <= remaining {
-                    out.push_str(&rendered_val);
+                if remaining > 0 {
+                    let (rendered_val, val_truncated) =
+                        serialize_json_bounded(other, false, remaining);
+                    *truncated |= val_truncated;
+                    push_bounded_str(out, &rendered_val, max_bytes, truncated);
                 } else {
-                    let mut end = remaining.min(rendered_val.len());
-                    while end > 0 && !rendered_val.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    out.push_str(&rendered_val[..end]);
+                    *truncated = true;
                 }
-                out.push_str(";\n");
+                push_bounded_str(out, ";\n", max_bytes, truncated);
             }
         }
     }

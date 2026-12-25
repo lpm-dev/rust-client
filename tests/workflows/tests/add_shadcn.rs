@@ -3490,7 +3490,10 @@ async fn shadcn_url_remove_handles_download_pair_repeated_base_matching_stem_and
     let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
     write_shadcn_project_configs(&project, json!({}));
 
-    // 1. Add /download and /download?version=1; removing /download?version=1 must keep /download.
+    // 1. Add /download and /download?version=1; removing /download?version=1
+    //    must FAIL listing both `/download` and `/download#dl-card` instead of
+    //    silently deleting either item, while `/download#dl-card` removes only
+    //    the card and leaves `/download` intact.
     let dl_base = format!("{}/download", shadcn_server.uri());
     let dl_v1 = format!("{dl_base}?version=1");
     lpm(&project)
@@ -3501,11 +3504,26 @@ async fn shadcn_url_remove_handles_download_pair_repeated_base_matching_stem_and
         .args(["add", &dl_v1, "--yes", "--no-install-deps", "--no-skills"])
         .assert()
         .success();
-    lpm(&project).args(["remove", &dl_v1]).assert().success();
+    let ambiguous_dl = lpm(&project).args(["remove", &dl_v1]).output().unwrap();
+    assert!(
+        !ambiguous_dl.status.success(),
+        "removing non-named query URL when both bare and fragment exist must error"
+    );
+    let ambiguous_err = String::from_utf8_lossy(&ambiguous_dl.stderr);
+    assert!(
+        ambiguous_err.contains(&dl_base) && ambiguous_err.contains(&format!("{dl_base}#dl-card")),
+        "ambiguity error must list both bare and fragment keys, got: {ambiguous_err}"
+    );
+    assert!(project.file_exists("src/components/ui/dl-base.tsx"));
+    assert!(project.file_exists("src/components/ui/dl-card.tsx"));
+    lpm(&project)
+        .args(["remove", &format!("{dl_base}#dl-card")])
+        .assert()
+        .success();
     assert!(!project.file_exists("src/components/ui/dl-card.tsx"));
     assert!(
         project.file_exists("src/components/ui/dl-base.tsx"),
-        "removing /download?version=1 must not delete separate bare /download"
+        "removing /download#dl-card must not delete separate bare /download"
     );
 
     // 2. Add /api and /api?name=card; removing /api TWICE must NOT delete /api#card.
@@ -3846,4 +3864,651 @@ async fn shadcn_shared_transitive_preserves_slot_paths_partial_semver_and_deep_c
         ])
         .assert()
         .success();
+}
+
+#[tokio::test]
+async fn shadcn_query_url_disambiguation_separates_matching_stem_named_query_and_token_pair() {
+    let shadcn_server = MockServer::start().await;
+
+    // Pair A: `/api.json` (returns `default`) + `/api.json?name=api` (returns `api`, same as stem!).
+    Mock::given(method("GET"))
+        .and(path("/api.json"))
+        .and(query_param("name", "api"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "api",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/api-named.tsx", "type": "registry:ui", "content": "export const ApiNamed = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "default",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/api-default.tsx", "type": "registry:ui", "content": "export const ApiDefault = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // Pair B: `/button.json?token=sample` (returns `button` -> bare) + `/button.json?name=card` (`#card`).
+    Mock::given(method("GET"))
+        .and(path("/button.json"))
+        .and(query_param("name", "card"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "card",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/btn-card.tsx", "type": "registry:ui", "content": "export const BtnCard = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/button.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "button",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/btn-base.tsx", "type": "registry:ui", "content": "export const BtnBase = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project, json!({}));
+
+    let api_base = format!("{}/api.json", shadcn_server.uri());
+    lpm(&project)
+        .args([
+            "add",
+            &api_base,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "add",
+            &format!("{api_base}?name=api"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(
+        project.file_exists("src/components/ui/api-default.tsx"),
+        "/api.json?name=api must not overwrite bare /api.json"
+    );
+    assert!(project.file_exists("src/components/ui/api-named.tsx"));
+    let sources: serde_json::Value =
+        serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
+    assert!(sources["packages"].get(&api_base).is_some());
+    assert!(sources["packages"].get(format!("{api_base}#api")).is_some());
+
+    let btn_base = format!("{}/button.json", shadcn_server.uri());
+    lpm(&project)
+        .args([
+            "add",
+            &format!("{btn_base}?token=sample"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "add",
+            &format!("{btn_base}?name=card"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    // Removing `/button.json?token=sample` must refuse with both candidates, never deleting `card`.
+    let out = lpm(&project)
+        .args(["remove", &format!("{btn_base}?token=sample")])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&btn_base) && stderr.contains(&format!("{btn_base}#card")),
+        "expected both candidates in error, got: {stderr}"
+    );
+    assert!(project.file_exists("src/components/ui/btn-base.tsx"));
+    assert!(project.file_exists("src/components/ui/btn-card.tsx"));
+}
+
+#[tokio::test]
+async fn shadcn_dot_segment_secrets_with_special_chars_and_echoed_dep_urls_stay_redacted() {
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Secret `ab/./café?x#y` collapses dot-segments lexically without
+    //    truncating at `?`/`#` and scrubs both uppercase and lowercase percent-hex.
+    Mock::given(method("GET"))
+        .and(path("/vault/ab/caf%C3%A9%3Fx%23y/a.json"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "/vault/ab/caf%c3%a9%3fx%23y/final-a.json"),
+        )
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/vault/ab/caf%c3%a9%3fx%23y/final-a.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "a",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/a.tsx", "type": "registry:ui", "content": "export const A = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Secret `a?foo/bar` (contains `?` before `/` and NO dot-segment) must
+    //    NOT over-redact unrelated `/a` path segments in URLs.
+    Mock::given(method("GET"))
+        .and(path("/vault/a%3Ffoo/bar/b.json"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/vault/a/final-b.json"))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/vault/a/final-b.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "b",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/b.tsx", "type": "registry:ui", "content": "export const B = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 3. Path secret echoed inside an absolute `registryDependencies` URL is scrubbed
+    //    from `lpm-sources.json` keys, origin URLs, `requiredBy`, and JSON output.
+    let echoed_child_url = format!("{}/vault/echo-secret-999/child.json", shadcn_server.uri());
+    Mock::given(method("GET"))
+        .and(path("/vault/echo-secret-999/parent.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "parent",
+            "type": "registry:ui",
+            "registryDependencies": [echoed_child_url],
+            "files": [{ "path": "ui/parent.tsx", "type": "registry:ui", "content": "export const P = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/vault/echo-secret-999/child.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "child",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/child.tsx", "type": "registry:ui", "content": "export const C = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({
+            "@priv": format!("{}/vault/${{PRIV_TOK}}/{{name}}.json", shadcn_server.uri())
+        }),
+    );
+    let port = shadcn_server.address().port();
+    let allow_flag = format!("127.0.0.1:{port}:PRIV_TOK");
+
+    // Case 1: dot-segment + UTF-8 + ? + #
+    let out1 = lpm(&project)
+        .env("PRIV_TOK", "ab/./café?x#y")
+        .args([
+            "add",
+            "@priv/a",
+            "--allow-registry-env",
+            &allow_flag,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let sources1 = project.read_file("lpm-sources.json");
+    assert!(
+        !sources1.to_ascii_lowercase().contains("caf%c3%a9"),
+        "dot-segment UTF-8 secret leaked in lpm-sources.json: {sources1}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out1.stdout)
+            .to_ascii_lowercase()
+            .contains("caf%c3%a9"),
+        "dot-segment UTF-8 secret leaked in stdout"
+    );
+
+    // Case 2: `a?foo/bar` must NOT corrupt `/vault/a/final-b.json` into `/vault/<redacted>/final-b.json`
+    let out2 = lpm(&project)
+        .env("PRIV_TOK", "a?foo/bar")
+        .args([
+            "add",
+            "@priv/b",
+            "--allow-registry-env",
+            &allow_flag,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let sources2 = project.read_file("lpm-sources.json");
+    assert!(
+        sources2.contains("/vault/a/final-b.json"),
+        "unrelated /a segment must not be over-redacted: {sources2}"
+    );
+
+    // Case 3: echoed secret in absolute `registryDependencies` URL is scrubbed everywhere.
+    let out3 = lpm(&project)
+        .env("PRIV_TOK", "echo-secret-999")
+        .args([
+            "add",
+            "@priv/parent",
+            "--allow-registry-env",
+            &allow_flag,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out3.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let sources3 = project.read_file("lpm-sources.json");
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(
+        !sources3.contains("echo-secret-999"),
+        "echoed path secret leaked in lpm-sources.json: {sources3}"
+    );
+    assert!(
+        !stdout3.contains("echo-secret-999"),
+        "echoed path secret leaked in stdout: {stdout3}"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_unicode_case_only_rename_deleted_backup_migration_and_failed_install_rollback() {
+    let shadcn_server = MockServer::start().await;
+
+    // Item 1: Unicode case-only rename (`Übersicht.tsx` -> `übersicht.tsx`).
+    Mock::given(method("GET"))
+        .and(path("/r/uni.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "uni",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/Übersicht.tsx", "type": "registry:ui", "content": "export const U = 1;\n" }]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/uni.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "uni",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/übersicht.tsx", "type": "registry:ui", "content": "export const U = 2;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // Item 2: Overwritten `Button.tsx` deleted before rename to `button.tsx`.
+    Mock::given(method("GET"))
+        .and(path("/r/delcase.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "delcase",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/Button.tsx", "type": "registry:ui", "content": "export const B = 1;\n" }]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/delcase.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "delcase",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/button.tsx", "type": "registry:ui", "content": "export const B = 2;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // Item 3: Case-only rename with content change + failing npm dep to verify rollback casing.
+    Mock::given(method("GET"))
+        .and(path("/r/rollcase.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "rollcase",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/Panel.tsx", "type": "registry:ui", "content": "export const Panel = 1;\n" }]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/rollcase.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "rollcase",
+            "type": "registry:ui",
+            "dependencies": ["definitely-missing-rollback-dep@1.0.0"],
+            "files": [{ "path": "ui/panel.tsx", "type": "registry:ui", "content": "export const Panel = 2;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 1. Unicode case-only rename preserves file and updates casing cleanly.
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project, json!({}));
+    let uni_url = format!("{}/r/uni.json", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &uni_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    lpm(&project)
+        .args(["add", &uni_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("src/components/ui/übersicht.tsx"),
+        "export const U = 2;\n"
+    );
+
+    // 2. Deleted pre-rename file migrates overwrite backup cleanly with dry-run parity.
+    let project_del = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project_del, json!({}));
+    project_del.write_file(
+        "src/components/ui/Button.tsx",
+        "export const UserOrig = 1;\n",
+    );
+    let del_url = format!("{}/r/delcase.json", shadcn_server.uri());
+    lpm(&project_del)
+        .args([
+            "add",
+            &del_url,
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    std::fs::remove_file(project_del.path().join("src/components/ui/Button.tsx")).unwrap();
+
+    let dry_out = lpm(&project_del)
+        .args([
+            "add",
+            &del_url,
+            "--dry-run",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_out.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert!(
+        dry_json["stale_files"].as_array().is_none_or(Vec::is_empty),
+        "dry-run must not report deleted pre-rename Button.tsx as stale: {dry_json}"
+    );
+
+    lpm(&project_del)
+        .args(["add", &del_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        project_del.read_file("src/components/ui/button.tsx"),
+        "export const B = 2;\n"
+    );
+    // Removing must restore the original pre-`--force` user file from the migrated backup.
+    lpm(&project_del)
+        .args(["remove", &del_url])
+        .assert()
+        .success();
+    assert_eq!(
+        project_del.read_file("src/components/ui/button.tsx"),
+        "export const UserOrig = 1;\n"
+    );
+
+    // 3. Failed dependency install during case-only rename rolls back BOTH bytes AND filename casing.
+    let npm_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/definitely-missing-rollback-dep"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&npm_server)
+        .await;
+    let project_roll = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project_roll, json!({}));
+    let roll_url = format!("{}/r/rollcase.json", shadcn_server.uri());
+    lpm(&project_roll)
+        .args([
+            "add",
+            &roll_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let fail_out = lpm(&project_roll)
+        .args([
+            "add",
+            &roll_url,
+            "--registry",
+            &npm_server.uri(),
+            "--yes",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    assert_eq!(
+        project_roll.read_file("src/components/ui/Panel.tsx"),
+        "export const Panel = 1;\n"
+    );
+    let entries: Vec<String> = std::fs::read_dir(project_roll.path().join("src/components/ui"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.contains(&"Panel.tsx".to_string()),
+        "rollback must restore original filename casing 'Panel.tsx', got: {entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_preserves_mixed_target_shared_locations_direct_promotion_and_cross_slot_relative_imports()
+ {
+    let shadcn_server = MockServer::start().await;
+
+    // Shared item with BOTH an implicit `registry:ui` file (`ui/a.tsx`) AND an
+    // explicit `target: "@ui/b.tsx"` file (`ui/b.tsx`).
+    Mock::given(method("GET"))
+        .and(path("/r/mixed-shared.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "mixed-shared",
+            "type": "registry:ui",
+            "files": [
+                { "path": "ui/a.tsx", "type": "registry:ui", "content": "export const A = 1;\n" },
+                { "path": "ui/b.tsx", "type": "registry:ui", "target": "@ui/b.tsx", "content": "export const B = 1;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    for parent in ["p1", "p2"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/r/{parent}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": parent,
+                "type": "registry:ui",
+                "registryDependencies": ["@t/mixed-shared"],
+                "files": [{ "path": format!("ui/{parent}.tsx"), "type": "registry:ui", "content": "export const P = 1;\n" }]
+            })))
+            .mount(&shadcn_server)
+            .await;
+    }
+
+    // Cross-slot relative import item: `ui/block.tsx` imports `../lib/utils` and `./sibling`.
+    Mock::given(method("GET"))
+        .and(path("/r/cross-rel.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "cross-rel",
+            "type": "registry:block",
+            "files": [
+                {
+                    "path": "ui/block.tsx",
+                    "type": "registry:ui",
+                    "content": "import { cn } from \"../lib/utils\";\nimport { Sib } from \"./sibling\";\nexport const Block = () => [cn, Sib];\n"
+                },
+                {
+                    "path": "ui/sibling.tsx",
+                    "type": "registry:ui",
+                    "content": "export const Sib = 1;\n"
+                },
+                {
+                    "path": "lib/utils.ts",
+                    "type": "registry:lib",
+                    "content": "export const cn = () => \"\";\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // Deeply nested `tailwind.config` to verify bounded serialization + truncation marker.
+    let mut deep_tw = json!("leaf");
+    for _ in 0..80 {
+        deep_tw = json!([deep_tw, "pad-value-0123456789"]);
+    }
+    Mock::given(method("GET"))
+        .and(path("/r/deep-tw.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "deep-tw",
+            "type": "registry:ui",
+            "tailwind": { "config": { "theme": { "extend": deep_tw } } },
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+
+    // 1. Add p1 with `--path custom-ui`: `a.tsx` goes to `custom-ui/a.tsx`, `b.tsx` goes to `src/components/ui/b.tsx`.
+    lpm(&project)
+        .args([
+            "add",
+            "@t/p1",
+            "--path",
+            "custom-ui",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("custom-ui/a.tsx"));
+    assert!(project.file_exists("src/components/ui/b.tsx"));
+
+    // 2. Add p2 with `--path other-ui`: BOTH files of `mixed-shared` must remain at their exact original locations!
+    lpm(&project)
+        .args([
+            "add",
+            "@t/p2",
+            "--path",
+            "other-ui",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("custom-ui/a.tsx"));
+    assert!(
+        project.file_exists("src/components/ui/b.tsx"),
+        "explicit @ui/b.tsx must stay at src/components/ui/b.tsx and not move into custom-ui/b.tsx"
+    );
+    assert!(!project.file_exists("custom-ui/b.tsx"));
+
+    // 3. Change `[add.paths]` and promote `@t/mixed-shared` directly without `--path`:
+    //    existing external dependents (`p1`, `p2`) still require it, so locations stay put!
+    project.write_file("lpm.toml", "[add.paths]\nui = \"src/new-ui\"\n");
+    lpm(&project)
+        .args([
+            "add",
+            "@t/mixed-shared",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("custom-ui/a.tsx"));
+    assert!(project.file_exists("src/components/ui/b.tsx"));
+    assert!(!project.file_exists("src/new-ui/a.tsx"));
+    assert!(!project.file_exists("src/new-ui/b.tsx"));
+
+    // 4. Cross-slot relative import rewrites `../lib/utils` -> `~/lib/utils` while keeping `./sibling`.
+    let project_rel = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project_rel, json!({}));
+    lpm(&project_rel)
+        .args([
+            "add",
+            &format!("{}/r/cross-rel.json", shadcn_server.uri()),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let block = project_rel.read_file("src/components/ui/block.tsx");
+    assert!(
+        block.contains(r#"from "~/lib/utils""#),
+        "cross-slot ../lib/utils must rewrite to ~/lib/utils, got: {block}"
+    );
+    assert!(
+        block.contains(r#"from "./sibling""#),
+        "same-slot ./sibling must stay unchanged, got: {block}"
+    );
+
+    // 5. Deeply nested `tailwind.config` stays bounded and marks truncation.
+    let tw_out = lpm(&project_rel)
+        .args([
+            "add",
+            &format!("{}/r/deep-tw.json", shadcn_server.uri()),
+            "--yes",
+            "--dry-run",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(tw_out.status.success());
+    let tw_stderr = String::from_utf8_lossy(&tw_out.stderr);
+    assert!(
+        tw_stderr.contains("tailwind.config") && tw_stderr.contains("... (truncated)"),
+        "expected bounded tailwind.config warning with truncation marker, got: {tw_stderr}"
+    );
 }

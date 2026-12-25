@@ -342,12 +342,7 @@ impl CompiledPrefixRewriter {
         let mut replacements = Vec::new();
         visit_code_specifier_ranges(content, |range| {
             let specifier = &content[range.clone()];
-            if specifier.starts_with("./")
-                || specifier.starts_with("../")
-                || specifier == "."
-                || specifier == ".."
-                || specifier.starts_with("//")
-            {
+            if specifier.starts_with("//") {
                 return;
             }
             if let Some(resolved) = resolve_exact(specifier) {
@@ -355,6 +350,13 @@ impl CompiledPrefixRewriter {
                 if !target.is_empty() && target != specifier {
                     replacements.push((range, target.to_string()));
                 }
+                return;
+            }
+            if specifier.starts_with("./")
+                || specifier.starts_with("../")
+                || specifier == "."
+                || specifier == ".."
+            {
                 return;
             }
             if let Some(to) = self.exact.get(specifier) {

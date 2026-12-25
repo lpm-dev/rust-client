@@ -212,9 +212,12 @@ impl<'a> GraphResolver<'a> {
                     .path_segments()
                     .and_then(|mut segs| segs.next_back())
                     .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
+                let has_explicit_selector = parsed
+                    .query_pairs()
+                    .any(|(k, v)| (k == "name" || k == "item") && !v.is_empty());
                 let item_name = item.item.name.trim();
                 if !item_name.is_empty()
-                    && !stem.eq_ignore_ascii_case(item_name)
+                    && (has_explicit_selector || !stem.eq_ignore_ascii_case(item_name))
                     && !item_name.contains('#')
                     && !item_name.contains('?')
                 {
@@ -695,8 +698,11 @@ impl<'a> GraphResolver<'a> {
             })?;
             // Transitive HTTP dependencies are rejected unless they match the
             // exact same loopback dev origin as the parent.
-            validate_url_syntax(&parsed, parent_loopback_origin, false)?;
-            let redacted = redact_url_for_storage(&parsed);
+            let secrets = self.trust.resolved_secrets();
+            validate_url_syntax(&parsed, parent_loopback_origin, false).map_err(|err| {
+                LpmError::SourcePackage(super::trust::scrub_secrets(&err.to_string(), secrets))
+            })?;
+            let redacted = super::trust::scrub_secrets(&redact_url_for_storage(&parsed), secrets);
             return Ok(RequestPlan {
                 fetch_key: parsed.to_string(),
                 base_key: redacted.clone(),
