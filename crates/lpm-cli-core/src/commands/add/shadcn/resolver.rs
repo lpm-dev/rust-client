@@ -202,12 +202,25 @@ impl<'a> GraphResolver<'a> {
     /// keeps the same key as queryless `button.json`.
     fn finalize_persisted_keys(&mut self) -> Result<(), LpmError> {
         let secrets = self.trust.resolved_secrets();
+        // Only treat env values of length >= 6 as high-entropy secrets for
+        // item-name echo rejection so short non-secret template params (e.g.
+        // `?v=2` or `?ver=1`) never block legitimate names like `heading-2`.
+        let long_secrets: Vec<String> = secrets.iter().filter(|s| s.len() >= 6).cloned().collect();
         // Step 1: assign stable deterministic base keys for query-dispatched URLs.
         // Only applies to direct URL keys (never namespaced `@scope/item` keys
         // whose template URL happens to carry `?name={name}` / `?token=...`).
         for (idx, item) in self.items.iter_mut().enumerate() {
             let item_name = item.item.name.trim();
-            if !item_name.is_empty() && super::trust::scrub_secrets(item_name, secrets) != item_name
+            let requested_namespaced_item = item
+                .key
+                .starts_with('@')
+                .then(|| item.key.split_once('/').map(|(_, name)| name))
+                .flatten();
+            let matches_user_requested_name = requested_namespaced_item == Some(item_name);
+            if !item_name.is_empty()
+                && !long_secrets.is_empty()
+                && !matches_user_requested_name
+                && super::trust::scrub_secrets(item_name, &long_secrets) != item_name
             {
                 return Err(LpmError::SourcePackage(
                     "shadcn registry item name echoed a resolved environment secret and was rejected"
@@ -219,36 +232,60 @@ impl<'a> GraphResolver<'a> {
                 continue;
             }
             let fetch_key = &self.fetch_keys_by_item[idx];
-            if let Ok(parsed) = Url::parse(fetch_key)
-                && parsed.query().is_some()
-            {
-                let stem = parsed
-                    .path_segments()
-                    .and_then(|mut segs| segs.next_back())
-                    .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
-                let mut has_explicit_selector = false;
-                for (k, v) in parsed.query_pairs() {
-                    if (k == "name" || k == "item") && !v.is_empty() {
-                        has_explicit_selector = true;
-                        if v.as_ref() != item_name {
-                            let scrubbed_base = super::trust::scrub_secrets(&item.key, secrets);
-                            let scrubbed_val = super::trust::scrub_secrets(v.as_ref(), secrets);
-                            let scrubbed_name = super::trust::scrub_secrets(item_name, secrets);
-                            return Err(LpmError::SourcePackage(format!(
-                                "shadcn item URL '{}' requested '{}' via '{k}=' query parameter, but the registry returned item '{}'",
-                                lpm_common::sanitize_terminal_inline(&scrubbed_base),
-                                lpm_common::sanitize_terminal_inline(&scrubbed_val),
-                                lpm_common::sanitize_terminal_inline(&scrubbed_name),
-                            )));
+            if let Ok(parsed) = Url::parse(fetch_key) {
+                let explicit_fragment = parsed.fragment().filter(|f| !f.is_empty());
+                if parsed.query().is_some() {
+                    let stem = parsed
+                        .path_segments()
+                        .and_then(|mut segs| segs.next_back())
+                        .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
+                    let mut has_explicit_selector = false;
+                    for (k, v) in parsed.query_pairs() {
+                        if (k == "name" || k == "item") && !v.is_empty() {
+                            has_explicit_selector = true;
+                            if let Some(frag) = explicit_fragment
+                                && frag != v.as_ref()
+                            {
+                                let scrubbed_base = super::trust::scrub_secrets(&item.key, secrets);
+                                return Err(LpmError::SourcePackage(format!(
+                                    "shadcn item URL '{}' has conflicting fragment and '{k}=' query selector",
+                                    lpm_common::sanitize_terminal_inline(&scrubbed_base),
+                                )));
+                            }
+                            if v.as_ref() != item_name {
+                                let scrubbed_base = super::trust::scrub_secrets(&item.key, secrets);
+                                let scrubbed_val = super::trust::scrub_secrets(v.as_ref(), secrets);
+                                let scrubbed_name = super::trust::scrub_secrets(item_name, secrets);
+                                return Err(LpmError::SourcePackage(format!(
+                                    "shadcn item URL '{}' requested '{}' via '{k}=' query parameter, but the registry returned item '{}'",
+                                    lpm_common::sanitize_terminal_inline(&scrubbed_base),
+                                    lpm_common::sanitize_terminal_inline(&scrubbed_val),
+                                    lpm_common::sanitize_terminal_inline(&scrubbed_name),
+                                )));
+                            }
                         }
                     }
-                }
-                if !item_name.is_empty()
-                    && (has_explicit_selector || !stem.eq_ignore_ascii_case(item_name))
-                    && !item_name.contains('#')
-                    && !item_name.contains('?')
-                {
-                    item.key = format!("{}#{item_name}", item.key);
+                    if let Some(frag) = explicit_fragment
+                        && !item_name.is_empty()
+                        && frag != item_name
+                    {
+                        let scrubbed_base = super::trust::scrub_secrets(&item.key, secrets);
+                        let scrubbed_frag = super::trust::scrub_secrets(frag, secrets);
+                        let scrubbed_name = super::trust::scrub_secrets(item_name, secrets);
+                        return Err(LpmError::SourcePackage(format!(
+                            "shadcn item URL '{}' requested '#{}' fragment, but the registry returned item '{}'",
+                            lpm_common::sanitize_terminal_inline(&scrubbed_base),
+                            lpm_common::sanitize_terminal_inline(&scrubbed_frag),
+                            lpm_common::sanitize_terminal_inline(&scrubbed_name),
+                        )));
+                    }
+                    if !item_name.is_empty()
+                        && (has_explicit_selector || !stem.eq_ignore_ascii_case(item_name))
+                        && !item_name.contains('#')
+                        && !item_name.contains('?')
+                    {
+                        item.key = format!("{}#{item_name}", item.key);
+                    }
                 }
             }
         }

@@ -85,9 +85,28 @@ fn push_url_lookup_keys(
         return;
     };
     let redacted = crate::commands::add::shadcn::redact_url_for_storage(&url);
+    let mut named_selectors: Vec<String> = url
+        .query_pairs()
+        .filter_map(|(k, v)| {
+            ((k == "name" || k == "item") && !v.is_empty()).then(|| v.into_owned())
+        })
+        .collect();
+    named_selectors.sort();
+    named_selectors.dedup();
+    if named_selectors.len() > 1 {
+        // Conflicting `name=` / `item=` selectors must NEVER fall through to
+        // `UniqueAcrossBaseAndFragments` and delete an unrelated item.
+        *conflicting_selectors = true;
+        return;
+    }
+
     // Explicit `#fragment` targets ONLY that exact record — never fall back to
-    // the bare base URL or another fragment.
-    if url.fragment().is_some() {
+    // the bare base URL or another fragment. Reject if a query selector disagrees.
+    if let Some(frag) = url.fragment() {
+        if !frag.is_empty() && named_selectors.len() == 1 && named_selectors[0] != frag {
+            *conflicting_selectors = true;
+            return;
+        }
         let with_frag = redact_url_keeping_fragment(&url);
         if !keys.contains(&with_frag) {
             keys.push(with_frag);
@@ -107,20 +126,6 @@ fn push_url_lookup_keys(
         return;
     }
 
-    let mut named_selectors: Vec<String> = url
-        .query_pairs()
-        .filter_map(|(k, v)| {
-            ((k == "name" || k == "item") && !v.is_empty()).then(|| v.into_owned())
-        })
-        .collect();
-    named_selectors.sort();
-    named_selectors.dedup();
-    if named_selectors.len() > 1 {
-        // Conflicting `name=` / `item=` selectors must NEVER fall through to
-        // `UniqueAcrossBaseAndFragments` and delete an unrelated item.
-        *conflicting_selectors = true;
-        return;
-    }
     if named_selectors.len() == 1 {
         let name_val = &named_selectors[0];
         // Named query selectors (`?name=` / `?item=`) always persist under

@@ -560,7 +560,13 @@ pub async fn fetch_registry_item(
     )
     .await?;
     let raw_bytes = bytes.len();
-    let (item, digest) = RegistryItem::parse_and_digest(&bytes, &final_display_url)?;
+    let (item, digest) =
+        RegistryItem::parse_and_digest(&bytes, &final_display_url).map_err(|err| {
+            LpmError::SourcePackage(super::trust::scrub_secrets(
+                &err.to_string(),
+                secrets_to_scrub,
+            ))
+        })?;
     Ok((item, digest, final_display_url, raw_bytes))
 }
 

@@ -5270,3 +5270,472 @@ async fn shadcn_handles_conflicting_remove_selectors_dir_case_reinstall_two_pass
         "multi-level `../..` must resolve to root index.ts at ~/lib/index, got: {leaf}"
     );
 }
+
+#[tokio::test]
+async fn shadcn_exact_and_relative_imports_preserve_js_extensions_trailing_slashes_and_shadowed_indexes()
+ {
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Explicit `.mjs`, `.cjs`, `.mts` (`.mjs` specifier), `.js` extensions preserved on exact & registry rewrites.
+    Mock::given(method("GET"))
+        .and(path("/r/exts.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "exts",
+            "type": "registry:block",
+            "files": [
+                { "path": "lib/worker.mjs", "type": "registry:lib", "content": "export const w = 1;\n" },
+                { "path": "lib/data.cjs", "type": "registry:lib", "content": "module.exports = { d: 2 };\n" },
+                { "path": "lib/typed.mts", "type": "registry:lib", "content": "export const t = 3;\n" },
+                { "path": "hooks/use-x/index.ts", "type": "registry:hook", "content": "export const useX = () => 4;\n" },
+                {
+                    "path": "ui/entry.tsx",
+                    "type": "registry:ui",
+                    "content": "import { w } from \"@/lib/worker.mjs\";\nimport d from \"@/lib/data.cjs\";\nimport { t } from \"@/lib/typed.mjs\";\nimport { w2 } from \"@/registry/new-york/lib/worker.mjs\";\nimport { useX } from \"@/hooks/use-x/index.js\";\nexport const Entry = () => [w, d, t, w2, useX];\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Trailing-slash alias imports & shadowed sibling `foo.tsx` vs `foo/index.tsx`.
+    Mock::given(method("GET"))
+        .and(path("/r/shadowed.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "shadowed",
+            "type": "registry:block",
+            "files": [
+                { "path": "ui/unrelated.tsx", "type": "registry:ui", "target": "@ui/group/foo.tsx", "content": "export const SiblingFile = 1;\n" },
+                { "path": "ui/barrel/index.tsx", "type": "registry:ui", "target": "@ui/group/foo/index.tsx", "content": "export const BarrelDir = 2;\n" },
+                {
+                    "path": "ui/use-barrel.tsx",
+                    "type": "registry:ui",
+                    "content": "import { A } from \"./barrel\";\nimport { B } from \"@/components/ui/barrel\";\nimport { C } from \"@/components/ui/barrel/\";\nimport { D } from \"@/registry/custom/ui/barrel/\";\nexport const Use = () => [A, B, C, D];\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project_stock = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    project_stock.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    project_stock.write_file(
+        "components.json",
+        &json!({
+            "style": "new-york-v4",
+            "tsx": true,
+            "aliases": {
+                "components": "@/components",
+                "utils": "@/lib/utils",
+                "ui": "@/components/ui",
+                "lib": "@/lib",
+                "hooks": "@/hooks"
+            },
+            "registries": { "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }
+        })
+        .to_string(),
+    );
+    lpm(&project_stock)
+        .args([
+            "add",
+            "@t/exts",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let entry = project_stock.read_file("src/components/ui/entry.tsx");
+    assert!(entry.contains(r#"w } from "@/lib/worker.mjs""#), "{entry}");
+    assert!(entry.contains(r#"d from "@/lib/data.cjs""#), "{entry}");
+    assert!(entry.contains(r#"t } from "@/lib/typed.mjs""#), "{entry}");
+    assert!(entry.contains(r#"w2 } from "@/lib/worker.mjs""#), "{entry}");
+    assert!(
+        entry.contains(r#"useX } from "@/hooks/use-x/index.js""#),
+        "{entry}"
+    );
+
+    let project_shadow = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project_shadow,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&project_shadow)
+        .args([
+            "add",
+            "@t/shadowed",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let use_barrel = project_shadow.read_file("src/components/ui/use-barrel.tsx");
+    assert!(
+        use_barrel.contains(r#"A } from "~/components/ui/group/foo/index""#),
+        "implicit ./barrel shadowed by group/foo.tsx must emit /index: {use_barrel}"
+    );
+    assert!(
+        use_barrel.contains(r#"B } from "~/components/ui/group/foo/index""#),
+        "alias @/components/ui/barrel shadowed by group/foo.tsx must emit /index: {use_barrel}"
+    );
+    assert!(
+        use_barrel.contains(r#"C } from "~/components/ui/group/foo/index""#),
+        "trailing-slash alias @/components/ui/barrel/ must resolve to group/foo/index: {use_barrel}"
+    );
+    assert!(
+        use_barrel.contains(r#"D } from "~/components/ui/group/foo/index""#),
+        "trailing-slash registry alias must resolve to group/foo/index: {use_barrel}"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_intermediate_local_spelling_rollback_and_invisible_char_unmanaged_file_protection()
+{
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Intermediate local spelling rollback (`foo.tsx` -> local `FOO.tsx` -> upstream `Foo.tsx` failing dep).
+    Mock::given(method("GET"))
+        .and(path("/r/inter.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "inter",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/foo.tsx", "type": "registry:ui", "content": "export const Foo = 1;\n" }]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/inter.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "inter",
+            "type": "registry:ui",
+            "dependencies": ["missing-inter-rollback-dep@1.0.0"],
+            "files": [{ "path": "ui/Foo.tsx", "type": "registry:ui", "content": "export const Foo = 2;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Invisible-char filename (`foo\u{200b}.ts`) deleted while user has distinct `foo.ts` with identical bytes.
+    Mock::given(method("GET"))
+        .and(path("/r/zwsp.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "zwsp",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/foo\u{200b}.ts", "type": "registry:ui", "content": "export const Same = 1;\n" }]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/zwsp.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "zwsp",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/foo.ts", "type": "registry:ui", "content": "export const Overwritten = 2;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // Case 1: Rollback restores local spelling `FOO.tsx` and original bytes.
+    let npm_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/missing-inter-rollback-dep"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&npm_server)
+        .await;
+    let project_inter = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project_inter, json!({}));
+    let inter_url = format!("{}/r/inter.json", shadcn_server.uri());
+    lpm(&project_inter)
+        .args([
+            "add",
+            &inter_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    std::fs::rename(
+        project_inter.path().join("src/components/ui/foo.tsx"),
+        project_inter.path().join("src/components/ui/FOO.tsx"),
+    )
+    .unwrap();
+    let fail = lpm(&project_inter)
+        .args([
+            "add",
+            &inter_url,
+            "--registry",
+            &npm_server.uri(),
+            "--yes",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail.status.success());
+    let entries: Vec<String> = std::fs::read_dir(project_inter.path().join("src/components/ui"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.contains(&"FOO.tsx".to_string()),
+        "rollback must preserve user's intermediate local spelling FOO.tsx, got: {entries:?}"
+    );
+    assert_eq!(
+        project_inter.read_file("src/components/ui/FOO.tsx"),
+        "export const Foo = 1;\n"
+    );
+
+    // Case 2: Deleting `foo\u{200b}.ts` must NEVER let an update hijack unmanaged user `foo.ts`.
+    let project_zwsp = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project_zwsp, json!({}));
+    let zwsp_url = format!("{}/r/zwsp.json", shadcn_server.uri());
+    lpm(&project_zwsp)
+        .args([
+            "add",
+            &zwsp_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    project_zwsp.write_file("src/components/ui/foo.ts", "export const Same = 1;\n");
+    std::fs::remove_file(project_zwsp.path().join("src/components/ui/foo\u{200b}.ts")).unwrap();
+    lpm(&project_zwsp)
+        .args([
+            "add",
+            &zwsp_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project_zwsp.read_file("src/components/ui/foo.ts"),
+        "export const Same = 1;\n",
+        "unmanaged user foo.ts must not be overwritten without --force"
+    );
+    lpm(&project_zwsp)
+        .args(["remove", &zwsp_url])
+        .assert()
+        .success();
+    assert!(
+        project_zwsp.file_exists("src/components/ui/foo.ts"),
+        "lpm remove must never delete unmanaged user foo.ts"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_shared_explicit_target_moves_conflicting_fragment_query_and_parse_error_scrubbing()
+{
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Shared explicit target directory moves (`~/a/index.ts` -> `~/c/index.ts`, `@ui/v1/card.tsx` -> `@ui/v2/card.tsx`).
+    Mock::given(method("GET"))
+        .and(path("/r/move-shared.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "move-shared",
+            "type": "registry:ui",
+            "files": [
+                { "path": "tpl.ts", "type": "registry:file", "target": "~/a/index.ts", "content": "export const A = 1;\n" },
+                { "path": "tpl.ts", "type": "registry:file", "target": "~/b/index.ts", "content": "export const B = 2;\n" },
+                { "path": "card.tsx", "type": "registry:ui", "target": "@ui/v1/card.tsx", "content": "export const CardV1 = 1;\n" }
+            ]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/move-shared.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "move-shared",
+            "type": "registry:ui",
+            "files": [
+                { "path": "tpl.ts", "type": "registry:file", "target": "~/c/index.ts", "content": "export const C = 3;\n" },
+                { "path": "tpl.ts", "type": "registry:file", "target": "~/b/index.ts", "content": "export const B = 2;\n" },
+                { "path": "card.tsx", "type": "registry:ui", "target": "@ui/v2/card.tsx", "content": "export const CardV2 = 2;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/move-par.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "move-par",
+            "type": "registry:ui",
+            "registryDependencies": ["@t/move-shared"],
+            "files": [{ "path": "ui/par.tsx", "type": "registry:ui", "content": "export const P = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Conflicting `#fragment` + `?name=` selector.
+    Mock::given(method("GET"))
+        .and(path("/frag"))
+        .and(query_param("name", "button"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "button",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/button.tsx", "type": "registry:ui", "content": "export const Btn = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/frag"))
+        .and(query_param("name", "card"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "card",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/card.tsx", "type": "registry:ui", "content": "export const Card = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 3. Parse/validation errors echoing `${PRIV_TOK}` must be scrubbed; short `${REG_VER}=1` allows `login-01`.
+    Mock::given(method("GET"))
+        .and(path("/vault/sec-echo-888/bad-name.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "sec-echo-888!",
+            "type": "registry:ui",
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/vault/sec-echo-888/bad-type.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "sec-echo-888",
+            "type": "registry:theme",
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ver/login-01.json"))
+        .and(query_param("v", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "login-01",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/login-01.tsx", "type": "registry:ui", "content": "export const Login = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({
+            "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()),
+            "@priv": format!("{}/vault/${{PRIV_TOK}}/{{name}}.json", shadcn_server.uri()),
+            "@ver": format!("{}/ver/{{name}}.json?v=${{REG_VER}}", shadcn_server.uri())
+        }),
+    );
+
+    // 1. Explicit target moves create `c/index.ts` and `v2/card.tsx` without hijacking old paths.
+    lpm(&project)
+        .args([
+            "add",
+            "@t/move-par",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "add",
+            "@t/move-shared",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(project.read_file("c/index.ts"), "export const C = 3;\n");
+    assert_eq!(project.read_file("b/index.ts"), "export const B = 2;\n");
+    assert_eq!(
+        project.read_file("src/components/ui/v2/card.tsx"),
+        "export const CardV2 = 2;\n"
+    );
+    assert!(!project.file_exists("a/index.ts"));
+    assert!(!project.file_exists("src/components/ui/v1/card.tsx"));
+
+    // 2. Conflicting `#button` + `?name=card` rejected on both add and remove without deleting `button.tsx`.
+    let frag_url = format!("{}/frag", shadcn_server.uri());
+    lpm(&project)
+        .args([
+            "add",
+            &format!("{frag_url}?name=button"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let bad_add = lpm(&project)
+        .args([
+            "add",
+            &format!("{frag_url}?name=card#button"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_add.status.success());
+    let bad_rm = lpm(&project)
+        .args(["remove", &format!("{frag_url}?name=card#button")])
+        .output()
+        .unwrap();
+    assert!(!bad_rm.status.success());
+    assert!(
+        project.file_exists("src/components/ui/button.tsx"),
+        "conflicting fragment+query remove must never delete button.tsx"
+    );
+
+    // 3. Parse/validation errors scrub secret; short `${REG_VER}=1` allows `login-01`.
+    let port = shadcn_server.address().port();
+    let allow_priv = format!("127.0.0.1:{port}:PRIV_TOK");
+    let allow_ver = format!("127.0.0.1:{port}:REG_VER");
+    for item in ["@priv/bad-name", "@priv/bad-type"] {
+        let out = lpm(&project)
+            .env("PRIV_TOK", "sec-echo-888")
+            .args([
+                "add",
+                item,
+                "--allow-registry-env",
+                &allow_priv,
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("sec-echo-888"),
+            "parse/validation error for {item} leaked secret: {stderr}"
+        );
+    }
+    lpm(&project)
+        .env("REG_VER", "1")
+        .args([
+            "add",
+            "@ver/login-01",
+            "--allow-registry-env",
+            &allow_ver,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("src/components/ui/login-01.tsx"));
+}

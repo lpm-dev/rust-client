@@ -403,22 +403,19 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         preflight_no_manifest_with_deps(project_dir, no_install_deps, total_planned_dep_count)?;
     }
 
-    // Graph-wide set of declared manifest paths so stale-file reconciliation
-    // never deletes a transferred file or a case-only rename matched pre-write.
-    let graph_declared_manifest_paths: HashSet<PathBuf> = planned_items
-        .iter()
-        .flat_map(|p| p.files.iter())
-        .map(|f| {
-            crate::added_sources_state::manifest_path_for_file(
-                &project_root_canonical,
-                &f.dest_path,
-            )
-        })
-        .collect();
-
     // Dry-run preview (matching real conflict, stale-file, and
     // stale-dependency rules, no filesystem writes, no symlink-following reads).
     if dry_run {
+        let graph_declared_manifest_paths: HashSet<PathBuf> = planned_items
+            .iter()
+            .flat_map(|p| p.files.iter())
+            .map(|f| {
+                crate::added_sources_state::manifest_path_for_file(
+                    &project_root_canonical,
+                    &f.dest_path,
+                )
+            })
+            .collect();
         let mut preview_state = added_sources_state.clone();
         let mut preview_previous_records: Vec<Option<AddedSourceRecord>> =
             Vec::with_capacity(planned_items.len());
@@ -479,16 +476,17 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     &project_root_canonical,
                     &file.dest_path,
                 );
-                let direct_match = previous_record.and_then(|record| {
-                    find_previous_file_for_dest(
+                let direct_match = match previous_record {
+                    Some(record) => find_previous_file_for_dest(
                         &project_root_canonical,
                         record,
                         rec_by_id,
                         &graph_declared_manifest_paths,
                         &manifest_path,
                         &file.dest_path,
-                    )
-                });
+                    )?,
+                    None => None,
+                };
                 let transferred_match = if direct_match.is_none() {
                     find_transferred_previous_file(
                         &project_root_canonical,
@@ -498,7 +496,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         &graph_declared_manifest_paths,
                         &manifest_path,
                         &file.dest_path,
-                    )
+                    )?
                 } else {
                     None
                 };
@@ -592,7 +590,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         continue;
                     }
                     let shared = shared_by_others.contains(manifest_path);
-                    let dest = crate::added_sources_state::resolve_tracked_manifest_path(
+                    let dest = crate::added_sources_state::resolve_tracked_manifest_path_from_root(
                         &project_root_canonical,
                         manifest_path,
                     )?;
@@ -911,18 +909,18 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 &project_root_canonical,
                 dest_path,
             );
-            let direct_previous_match = previous_record
-                .and_then(|record| {
-                    find_previous_file_for_dest(
-                        &project_root_canonical,
-                        record,
-                        rec_by_id,
-                        &final_declared_manifest_paths,
-                        &manifest_path,
-                        dest_path,
-                    )
-                })
-                .map(|(old_path, old_file, kind)| (old_path.clone(), old_file.clone(), kind));
+            let direct_previous_match = match previous_record {
+                Some(record) => find_previous_file_for_dest(
+                    &project_root_canonical,
+                    record,
+                    rec_by_id,
+                    &final_declared_manifest_paths,
+                    &manifest_path,
+                    dest_path,
+                )?
+                .map(|(old_path, old_file, kind)| (old_path.clone(), old_file.clone(), kind)),
+                None => None,
+            };
             let direct_previous_file = direct_previous_match.as_ref().map(|(_, f, _)| f.clone());
             let transferred_previous = if direct_previous_file.is_none() {
                 find_transferred_previous_file(
@@ -933,7 +931,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     &final_declared_manifest_paths,
                     &manifest_path,
                     dest_path,
-                )
+                )?
             } else {
                 None
             };
@@ -1941,7 +1939,9 @@ fn plan_item_destinations(
             let mut managed_cache: HashMap<PathBuf, bool> = HashMap::new();
             let mut default_manifests: Vec<Option<PathBuf>> = vec![None; default_plans.len()];
 
-            // Pass 2a: reserve ALL exact `default_manifest_path` matches first.
+            // Pass 2a: reserve ALL exact `default_manifest_path` matches first,
+            // canonicalizing the parent of the joined destination so pre-existing
+            // case-differing directories match their recorded paths cleanly.
             for (idx, dp) in default_plans.iter().enumerate() {
                 let Some(candidates) = candidates_by_source.get(&dp.normalized_source_path) else {
                     continue;
@@ -1949,9 +1949,18 @@ fn plan_item_destinations(
                 let base_planned = planned_target_root(&dp.default_slot_base_dir)
                     .unwrap_or_else(|_| dp.default_slot_base_dir.clone());
                 let joined = base_planned.join(&dp.default_rel_inside_slot);
+                let canonical_joined = if let (Some(parent), Some(file_name)) =
+                    (joined.parent(), joined.file_name())
+                {
+                    planned_target_root(parent)
+                        .map(|p| p.join(file_name))
+                        .unwrap_or(joined)
+                } else {
+                    joined
+                };
                 let default_manifest = crate::added_sources_state::manifest_path_for_file(
                     project_root_canonical,
-                    &joined,
+                    &canonical_joined,
                 );
                 if let Some((exact, _)) = candidates
                     .iter()
@@ -1964,23 +1973,23 @@ fn plan_item_destinations(
                 }
             }
 
-            let check_managed = |prev_path: &PathBuf,
-                                 prev_file: &AddedSourceFile,
-                                 project_root: &Path|
-             -> bool {
-                let Ok(resolved_abs) = crate::added_sources_state::resolve_tracked_manifest_path(
-                    project_root,
-                    prev_path,
-                ) else {
-                    return false;
+            let check_managed =
+                |prev_path: &PathBuf, prev_file: &AddedSourceFile, project_root: &Path| -> bool {
+                    let Ok(resolved_abs) =
+                        crate::added_sources_state::resolve_tracked_manifest_path_from_root(
+                            project_root,
+                            prev_path,
+                        )
+                    else {
+                        return false;
+                    };
+                    let current = resolved_abs
+                        .symlink_metadata()
+                        .ok()
+                        .filter(|m| !lpm_common::is_symlink_or_junction(m) && m.is_file())
+                        .and_then(|_| crate::added_sources_state::digest_file(&resolved_abs).ok());
+                    plan::managed_file_matches(Some(prev_file), current.as_deref())
                 };
-                let current = resolved_abs
-                    .symlink_metadata()
-                    .ok()
-                    .filter(|m| !lpm_common::is_symlink_or_junction(m) && m.is_file())
-                    .and_then(|_| crate::added_sources_state::digest_file(&resolved_abs).ok());
-                plan::managed_file_matches(Some(prev_file), current.as_deref())
-            };
 
             let pick_best = |pool: &[(&PathBuf, &AddedSourceFile)],
                              slot: DestinationSlot,
@@ -2025,11 +2034,22 @@ fn plan_item_destinations(
                 Some(active_pool[0].0.clone())
             };
 
-            // Pass 2b: suffix-matching (`ends_with(&default_rel_inside_slot)`) matches.
-            for (idx, dp) in default_plans.iter().enumerate() {
-                if chosen_prev_paths[idx].is_some() || default_manifests[idx].is_none() {
-                    continue;
-                }
+            // Pass 2b: suffix-matching (`ends_with(&default_rel_inside_slot)`),
+            // ordered longest-suffix-first so nested `sub/widget.tsx` reserves its
+            // path before shorter `widget.tsx`.
+            let mut pass2b_order: Vec<usize> = (0..default_plans.len())
+                .filter(|&idx| chosen_prev_paths[idx].is_none() && default_manifests[idx].is_some())
+                .collect();
+            pass2b_order.sort_by_key(|&idx| {
+                std::cmp::Reverse(
+                    default_plans[idx]
+                        .default_rel_inside_slot
+                        .components()
+                        .count(),
+                )
+            });
+            for idx in pass2b_order {
+                let dp = &default_plans[idx];
                 let Some(candidates) = candidates_by_source.get(&dp.normalized_source_path) else {
                     continue;
                 };
@@ -2050,8 +2070,10 @@ fn plan_item_destinations(
             }
 
             // Pass 2c: remaining unconsumed fallback ONLY for implicit slot-routed
-            // files (or candidates sharing the same filename) so an explicit
-            // renamed `target:` never steals or swaps an unrelated file.
+            // files (or non-tilde `app/`/`pages/` Next.js `src/` auto-prefixing).
+            // Never apply basename-only fallback to explicit `target:` files so
+            // directory moves like `~/a/index.ts` -> `~/c/index.ts` or
+            // `@ui/v1/card.tsx` -> `@ui/v2/card.tsx` are never hijacked or swapped.
             for (idx, dp) in default_plans.iter().enumerate() {
                 if chosen_prev_paths[idx].is_some() || default_manifests[idx].is_none() {
                     continue;
@@ -2059,19 +2081,28 @@ fn plan_item_destinations(
                 let Some(candidates) = candidates_by_source.get(&dp.normalized_source_path) else {
                     continue;
                 };
-                let has_explicit_target = dp
+                let explicit_target = dp
                     .file
                     .target
                     .as_deref()
                     .map(str::trim)
-                    .is_some_and(|s| !s.is_empty());
+                    .filter(|s| !s.is_empty());
                 let remaining: Vec<(&PathBuf, &AddedSourceFile)> = candidates
                     .iter()
                     .copied()
                     .filter(|(p, _)| {
-                        !consumed_prev_paths.contains(*p)
-                            && (!has_explicit_target
-                                || p.file_name() == dp.default_rel_inside_slot.file_name())
+                        if consumed_prev_paths.contains(*p) {
+                            return false;
+                        }
+                        match explicit_target {
+                            None => true,
+                            Some(raw_target) => {
+                                dp.slot == DestinationSlot::Root
+                                    && !raw_target.starts_with("~/")
+                                    && dp.default_rel_inside_slot.strip_prefix("src").ok()
+                                        == Some(p.as_path())
+                            }
+                        }
                     })
                     .collect();
                 if let Some(picked) = pick_best(&remaining, dp.slot, &mut managed_cache)
@@ -2533,14 +2564,18 @@ fn pick_default_import_prefix(tsconfig: Option<&ResolvedTsconfigPaths>) -> Strin
     "@".to_string()
 }
 
-fn strip_js_ts_extension_preserving_index(path_str: &str) -> String {
-    let normalized = path_str.replace('\\', "/");
+fn split_js_ts_extension(spec: &str) -> (&str, Option<&str>) {
     for ext in [".tsx", ".ts", ".jsx", ".js", ".mts", ".cts", ".mjs", ".cjs"] {
-        if let Some(without) = normalized.strip_suffix(ext) {
-            return without.to_string();
+        if let Some(without) = spec.strip_suffix(ext) {
+            return (without, Some(ext));
         }
     }
-    normalized
+    (spec, None)
+}
+
+fn strip_js_ts_extension_preserving_index(path_str: &str) -> String {
+    let normalized = path_str.replace('\\', "/");
+    split_js_ts_extension(&normalized).0.to_string()
 }
 
 fn strip_js_ts_extension(path_str: &str) -> String {
@@ -2655,6 +2690,7 @@ struct GraphImportContext {
     project_root_canonical: PathBuf,
     compiled_prefixes: crate::import_rewriter::CompiledPrefixRewriter,
     per_item: Vec<PerItemImportTables>,
+    all_dest_file_keys: HashSet<String>,
     exact_file_targets: HashMap<String, Option<PathBuf>>,
     exact_dir_index_targets: HashMap<String, Option<PathBuf>>,
     source_file_targets: HashMap<String, Option<PathBuf>>,
@@ -2670,22 +2706,39 @@ struct GraphImportContext {
 }
 
 impl GraphImportContext {
-    fn lookup_exact_target(&self, item_idx: usize, raw_key: &str) -> Option<(&PathBuf, bool)> {
-        let key = strip_js_ts_extension_preserving_index(raw_key);
+    fn lookup_exact_target<'a>(
+        &self,
+        item_idx: usize,
+        raw_key: &'a str,
+    ) -> Option<(&PathBuf, bool, Option<&'a str>)> {
+        if let Some(trimmed_dir) = raw_key.strip_suffix('/') {
+            let dir_key = trimmed_dir.trim_end_matches('/');
+            if let Some(item_tables) = self.per_item.get(item_idx)
+                && let Some(entry) = item_tables.exact_dir_index_targets.get(dir_key)
+            {
+                return entry.as_ref().map(|d| (d, true, None));
+            }
+            if let Some(entry) = self.exact_dir_index_targets.get(dir_key) {
+                return entry.as_ref().map(|d| (d, true, None));
+            }
+            return None;
+        }
+        let (key_no_ext, preserved_ext) = split_js_ts_extension(raw_key);
+        let key = key_no_ext.replace('\\', "/");
         let explicit_index = key == "index" || key.ends_with("/index");
         if let Some(item_tables) = self.per_item.get(item_idx) {
             if let Some(entry) = item_tables.exact_file_targets.get(&key) {
-                return entry.as_ref().map(|d| (d, explicit_index));
+                return entry.as_ref().map(|d| (d, explicit_index, preserved_ext));
             }
             if !explicit_index && let Some(entry) = item_tables.exact_dir_index_targets.get(&key) {
-                return entry.as_ref().map(|d| (d, false));
+                return entry.as_ref().map(|d| (d, false, preserved_ext));
             }
         }
         if let Some(entry) = self.exact_file_targets.get(&key) {
-            return entry.as_ref().map(|d| (d, explicit_index));
+            return entry.as_ref().map(|d| (d, explicit_index, preserved_ext));
         }
         if !explicit_index && let Some(entry) = self.exact_dir_index_targets.get(&key) {
-            return entry.as_ref().map(|d| (d, false));
+            return entry.as_ref().map(|d| (d, false, preserved_ext));
         }
         None
     }
@@ -2707,6 +2760,11 @@ impl GraphImportContext {
                     let resolved_rel = resolve_relative_source_path(from_source_path, specifier)?;
                     let is_dir_only = specifier.ends_with('/')
                         || matches!(specifier.rsplit('/').next(), Some("." | ".."));
+                    let (_, preserved_ext) = if is_dir_only {
+                        (specifier, None)
+                    } else {
+                        split_js_ts_extension(specifier)
+                    };
                     let spec_no_ext = strip_js_ts_extension_preserving_index(&resolved_rel);
                     let explicit_index =
                         !is_dir_only && (spec_no_ext == "index" || spec_no_ext.ends_with("/index"));
@@ -2783,17 +2841,19 @@ impl GraphImportContext {
                             from_dest_path,
                             target_dest,
                             explicit_index || is_dir_only,
+                            preserved_ext,
                         ));
                     }
                     return None;
                 }
-                if let Some((target_dest, preserve_index)) =
+                if let Some((target_dest, preserve_index, preserved_ext)) =
                     self.lookup_exact_target(item_idx, specifier)
                 {
                     return Some(self.buyer_specifier_for_dest(
                         from_dest_path,
                         target_dest,
                         preserve_index,
+                        preserved_ext,
                     ));
                 }
                 // Handle any third-party `@/registry/<ns>/...` or `~/registry/<ns>/...`
@@ -2807,35 +2867,49 @@ impl GraphImportContext {
                     // Always consult in-graph exact file targets FIRST so custom
                     // `--path` / `[add.paths]` destinations take precedence over
                     // default `buyer_*` aliases for arbitrary registry namespaces.
-                    if let Some((target_dest, preserve_index)) =
-                        self.lookup_exact_target(item_idx, &format!("@/{rest}"))
+                    let rest_key = format!("@/{rest}");
+                    if let Some((target_dest, preserve_index, preserved_ext)) =
+                        self.lookup_exact_target(item_idx, &rest_key)
                     {
                         return Some(self.buyer_specifier_for_dest(
                             from_dest_path,
                             target_dest,
                             preserve_index,
+                            preserved_ext,
                         ));
                     }
+                    let format_fallback = |prefix: &str, sub: &str| {
+                        if let Some(dir_sub) = sub.strip_suffix('/') {
+                            let clean = dir_sub.trim_end_matches('/');
+                            if clean.is_empty() {
+                                format!("{prefix}/index")
+                            } else {
+                                format!("{prefix}/{clean}/index")
+                            }
+                        } else {
+                            format!("{prefix}/{sub}")
+                        }
+                    };
                     if rest == "lib/utils" {
                         return Some(self.buyer_utils.clone());
                     }
                     if let Some(sub) = rest.strip_prefix("lib/utils/") {
-                        return Some(format!("{}/{sub}", self.buyer_utils));
+                        return Some(format_fallback(&self.buyer_utils, sub));
                     }
                     if let Some(sub) = rest.strip_prefix("ui/") {
-                        return Some(format!("{}/{sub}", self.buyer_ui));
+                        return Some(format_fallback(&self.buyer_ui, sub));
                     }
                     if let Some(sub) = rest.strip_prefix("components/ui/") {
-                        return Some(format!("{}/{sub}", self.buyer_ui));
+                        return Some(format_fallback(&self.buyer_ui, sub));
                     }
                     if let Some(sub) = rest.strip_prefix("components/") {
-                        return Some(format!("{}/{sub}", self.buyer_components));
+                        return Some(format_fallback(&self.buyer_components, sub));
                     }
                     if let Some(sub) = rest.strip_prefix("hooks/") {
-                        return Some(format!("{}/{sub}", self.buyer_hooks));
+                        return Some(format_fallback(&self.buyer_hooks, sub));
                     }
                     if let Some(sub) = rest.strip_prefix("lib/") {
-                        return Some(format!("{}/{sub}", self.buyer_lib));
+                        return Some(format_fallback(&self.buyer_lib, sub));
                     }
                 }
                 None
@@ -2847,35 +2921,50 @@ impl GraphImportContext {
         from_dest_path: &Path,
         target_dest: &Path,
         preserve_index: bool,
+        preserved_ext: Option<&str>,
     ) -> String {
+        let target_full_no_ext =
+            strip_js_ts_extension_preserving_index(&target_dest.to_string_lossy());
+        let shadowed_by_sibling_file = target_full_no_ext
+            .strip_suffix("/index")
+            .is_some_and(|parent_stem| self.all_dest_file_keys.contains(parent_stem));
+        let keep_index = preserve_index || shadowed_by_sibling_file;
         let strip_ext = |s: &str| {
-            if preserve_index {
+            if keep_index {
                 strip_js_ts_extension_preserving_index(s)
             } else {
                 strip_js_ts_extension(s)
             }
         };
-        if !preserve_index && let Some((utils_path, alias)) = &self.utils_file_alias {
+        let attach_ext = |mut spec: String| {
+            if let Some(ext) = preserved_ext
+                && !spec.ends_with(ext)
+            {
+                spec.push_str(ext);
+            }
+            spec
+        };
+        if !keep_index && let Some((utils_path, alias)) = &self.utils_file_alias {
             let target_no_ext = strip_js_ts_extension(&target_dest.to_string_lossy());
             let utils_no_ext = strip_js_ts_extension(&utils_path.to_string_lossy());
             if target_no_ext == utils_no_ext {
-                return alias.clone();
+                return attach_ext(alias.clone());
             }
         }
         for (dir, alias) in &self.slot_alias_dirs {
             if let Ok(rel) = target_dest.strip_prefix(dir) {
                 let rel_no_ext = strip_ext(&rel.to_string_lossy());
                 if rel_no_ext.is_empty() {
-                    return alias.clone();
+                    return attach_ext(alias.clone());
                 }
-                return format!("{alias}/{rel_no_ext}");
+                return attach_ext(format!("{alias}/{rel_no_ext}"));
             }
         }
         for (root_dir, prefix) in &self.tsconfig_wildcard_roots {
             if let Ok(rel) = target_dest.strip_prefix(root_dir) {
                 let rel_no_ext = strip_ext(&rel.to_string_lossy());
                 if !rel_no_ext.is_empty() {
-                    return format!("{prefix}/{rel_no_ext}");
+                    return attach_ext(format!("{prefix}/{rel_no_ext}"));
                 }
             }
         }
@@ -2886,14 +2975,14 @@ impl GraphImportContext {
         {
             let rel_no_ext = strip_ext(&rel.to_string_lossy());
             if rel_no_ext.starts_with("../") || rel_no_ext.starts_with("./") {
-                return rel_no_ext;
+                return attach_ext(rel_no_ext);
             }
-            return format!("./{rel_no_ext}");
+            return attach_ext(format!("./{rel_no_ext}"));
         }
         let rel = target_dest
             .strip_prefix(&self.project_root_canonical)
             .unwrap_or(target_dest);
-        format!("./{}", strip_ext(&rel.to_string_lossy()))
+        attach_ext(format!("./{}", strip_ext(&rel.to_string_lossy())))
     }
 }
 
@@ -3079,6 +3168,7 @@ fn build_graph_import_context(
     // and separate file vs directory-index tables so `foo.tsx` and `foo/index.tsx`
     // never shadow or collide with each other.
     let mut per_item: Vec<PerItemImportTables> = Vec::with_capacity(planned_items.len());
+    let mut all_dest_file_keys: HashSet<String> = HashSet::new();
     let mut exact_file_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut exact_dir_index_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut source_file_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
@@ -3132,6 +3222,7 @@ fn build_graph_import_context(
             if let Some(dir_key) = dest_no_ext.strip_suffix("/index") {
                 dest_dir_index_keys.insert(dir_key.to_string());
             }
+            all_dest_file_keys.insert(dest_no_ext.clone());
             dest_file_keys.insert(dest_no_ext);
 
             // Register normalized destination-slot specifiers so flat paths
@@ -3299,6 +3390,7 @@ fn build_graph_import_context(
         project_root_canonical: project_root_canonical.to_path_buf(),
         compiled_prefixes,
         per_item,
+        all_dest_file_keys,
         exact_file_targets,
         exact_dir_index_targets,
         source_file_targets,
@@ -3404,30 +3496,36 @@ enum ExistingAliasKind {
 }
 
 /// Classifies two paths with the same folded+NFC identity when `dest_path`
-/// already exists on disk. Fails closed on distinct parent directories,
-/// `read_dir` errors (including per-entry I/O errors), and distinct same-directory
-/// hard links (where BOTH exact names appear simultaneously in `read_dir`).
-fn classify_existing_alias(old_abs: &Path, dest_path: &Path) -> Option<ExistingAliasKind> {
+/// already exists on disk. Propagates `read_dir` I/O errors (instead of
+/// returning `Ok(None)`, which could leave the old spelling eligible for Pass 2
+/// stale deletion) and rejects distinct parent directories and distinct
+/// same-directory hard links (where BOTH exact names appear in `read_dir`).
+fn classify_existing_alias(
+    old_abs: &Path,
+    dest_path: &Path,
+) -> Result<Option<ExistingAliasKind>, LpmError> {
     if !paths_refer_to_same_regular_file(old_abs, dest_path) {
-        return None;
+        return Ok(None);
     }
-    let old_parent = old_abs.parent()?;
-    let dest_parent = dest_path.parent()?;
+    let (Some(old_parent), Some(dest_parent)) = (old_abs.parent(), dest_path.parent()) else {
+        return Ok(None);
+    };
     if !same_file::is_same_file(old_parent, dest_parent).unwrap_or(false) {
-        return None;
+        return Ok(None);
     }
-    let old_name = old_abs.file_name()?;
-    let dest_name = dest_path.file_name()?;
+    let (Some(old_name), Some(dest_name)) = (old_abs.file_name(), dest_path.file_name()) else {
+        return Ok(None);
+    };
     if old_name == dest_name {
-        return Some(ExistingAliasKind::AlreadyAtDestSpelling);
+        return Ok(Some(ExistingAliasKind::AlreadyAtDestSpelling));
     }
-    let entries = std::fs::read_dir(dest_parent).ok()?;
+    let entries = std::fs::read_dir(dest_parent).map_err(LpmError::Io)?;
     let mut has_exact_old = false;
     let mut has_exact_dest = false;
     let mut actual_disk_abs: Option<PathBuf> = None;
     let dest_id = portable_manifest_identity(Path::new(dest_name));
     for entry in entries {
-        let entry = entry.ok()?;
+        let entry = entry.map_err(LpmError::Io)?;
         let name = entry.file_name();
         if name == old_name {
             has_exact_old = true;
@@ -3444,22 +3542,37 @@ fn classify_existing_alias(old_abs: &Path, dest_path: &Path) -> Option<ExistingA
     }
     if has_exact_old && has_exact_dest {
         // Both spellings exist simultaneously as distinct hard links.
-        return None;
+        return Ok(None);
     }
     if !has_exact_old && has_exact_dest {
-        return Some(ExistingAliasKind::AlreadyAtDestSpelling);
+        return Ok(Some(ExistingAliasKind::AlreadyAtDestSpelling));
     }
     let actual_disk_abs = if has_exact_old {
         old_abs.to_path_buf()
     } else {
         actual_disk_abs.unwrap_or_else(|| old_abs.to_path_buf())
     };
-    Some(ExistingAliasKind::NeedsRename { actual_disk_abs })
+    Ok(Some(ExistingAliasKind::NeedsRename { actual_disk_abs }))
+}
+
+/// Strict case-and-NFC-only equality (does NOT strip default-ignorable code
+/// points like U+200B, so distinct filenames such as `foo\u{200b}.ts` and
+/// `foo.ts` are never equated when checking case-sensitive pre-renames).
+fn case_or_nfc_only_equal(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    let (Some(a_str), Some(b_str)) = (a.to_str(), b.to_str()) else {
+        return false;
+    };
+    let normalize = |s: &str| {
+        let nfc = lpm_common::names::composed(s);
+        lpm_common::names::composed(&nfc.to_lowercase()).into_owned()
+    };
+    normalize(a_str) == normalize(b_str)
 }
 
 /// On case-sensitive filesystems (Linux), detects a file that was locally
 /// renamed in-place (`mv foo.tsx Foo.tsx`) before an upstream rename to `Foo.tsx`:
-/// `old_abs` is `NotFound`, both paths share the same parent directory, and
+/// `old_abs` is `NotFound`, both paths share the same parent directory, their
+/// filenames differ ONLY by Unicode case or NFC/NFD normalization, and
 /// `dest_path`'s content still matches the tracked `installed_digest`.
 fn is_case_sensitive_prerenamed_managed_file(
     old_abs: &Path,
@@ -3467,6 +3580,12 @@ fn is_case_sensitive_prerenamed_managed_file(
     candidate_file: &AddedSourceFile,
     dest_digest_cache: &mut Option<Option<String>>,
 ) -> bool {
+    let (Some(old_name), Some(dest_name)) = (old_abs.file_name(), dest_path.file_name()) else {
+        return false;
+    };
+    if !case_or_nfc_only_equal(old_name, dest_name) {
+        return false;
+    }
     if !matches!(
         std::fs::symlink_metadata(old_abs),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound
@@ -3568,12 +3687,14 @@ fn find_previous_file_for_dest<'a>(
     graph_declared_manifest_paths: &HashSet<PathBuf>,
     manifest_path: &Path,
     dest_path: &Path,
-) -> Option<(&'a PathBuf, &'a AddedSourceFile, PreviousFileMatchKind)> {
+) -> Result<Option<(&'a PathBuf, &'a AddedSourceFile, PreviousFileMatchKind)>, LpmError> {
     if let Some((k, v)) = record.files.get_key_value(manifest_path) {
-        return Some((k, v, PreviousFileMatchKind::Exact));
+        return Ok(Some((k, v, PreviousFileMatchKind::Exact)));
     }
     let target_id = portable_manifest_identity(manifest_path);
-    let bucket = record_by_id.get(&target_id)?;
+    let Some(bucket) = record_by_id.get(&target_id) else {
+        return Ok(None);
+    };
     match std::fs::symlink_metadata(dest_path) {
         Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() => {
             let mut dest_digest_cache: Option<Option<String>> = None;
@@ -3582,7 +3703,7 @@ fn find_previous_file_for_dest<'a>(
                     continue;
                 }
                 let old_abs = project_root_canonical.join(candidate);
-                if let Some(alias_kind) = classify_existing_alias(&old_abs, dest_path)
+                if let Some(alias_kind) = classify_existing_alias(&old_abs, dest_path)?
                     && let Some((k, v)) = record.files.get_key_value(candidate)
                 {
                     let match_kind = match alias_kind {
@@ -3598,7 +3719,7 @@ fn find_previous_file_for_dest<'a>(
                             PreviousFileMatchKind::SameFileAlreadyRenamed
                         }
                     };
-                    return Some((k, v, match_kind));
+                    return Ok(Some((k, v, match_kind)));
                 }
                 if let Some((k, v)) = record.files.get_key_value(candidate)
                     && is_case_sensitive_prerenamed_managed_file(
@@ -3608,10 +3729,10 @@ fn find_previous_file_for_dest<'a>(
                         &mut dest_digest_cache,
                     )
                 {
-                    return Some((k, v, PreviousFileMatchKind::SameFileAlreadyRenamed));
+                    return Ok(Some((k, v, PreviousFileMatchKind::SameFileAlreadyRenamed)));
                 }
             }
-            None
+            Ok(None)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             for candidate in bucket {
@@ -3623,12 +3744,12 @@ fn find_previous_file_for_dest<'a>(
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound
                 ) && let Some((k, v)) = record.files.get_key_value(candidate)
                 {
-                    return Some((k, v, PreviousFileMatchKind::MissingCaseAlias));
+                    return Ok(Some((k, v, PreviousFileMatchKind::MissingCaseAlias)));
                 }
             }
-            None
+            Ok(None)
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -3640,20 +3761,22 @@ fn find_transferred_previous_file(
     graph_declared_manifest_paths: &HashSet<PathBuf>,
     manifest_path: &Path,
     dest_path: &Path,
-) -> Option<(PathBuf, String, AddedSourceFile, PreviousFileMatchKind)> {
+) -> Result<Option<(PathBuf, String, AddedSourceFile, PreviousFileMatchKind)>, LpmError> {
     if let Some((owner, file)) = previous_graph_files
         .get(manifest_path)
         .filter(|(owner, _)| owner != current_owner)
     {
-        return Some((
+        return Ok(Some((
             manifest_path.to_path_buf(),
             owner.clone(),
             file.clone(),
             PreviousFileMatchKind::Exact,
-        ));
+        )));
     }
     let target_id = portable_manifest_identity(manifest_path);
-    let bucket = previous_graph_files_by_id.get(&target_id)?;
+    let Some(bucket) = previous_graph_files_by_id.get(&target_id) else {
+        return Ok(None);
+    };
     match std::fs::symlink_metadata(dest_path) {
         Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() => {
             let mut dest_digest_cache: Option<Option<String>> = None;
@@ -3662,7 +3785,7 @@ fn find_transferred_previous_file(
                     continue;
                 }
                 let old_abs = project_root_canonical.join(old_path);
-                if let Some(alias_kind) = classify_existing_alias(&old_abs, dest_path) {
+                if let Some(alias_kind) = classify_existing_alias(&old_abs, dest_path)? {
                     let match_kind = match alias_kind {
                         ExistingAliasKind::NeedsRename { actual_disk_abs } => {
                             PreviousFileMatchKind::SameFileNeedsRename(
@@ -3676,7 +3799,12 @@ fn find_transferred_previous_file(
                             PreviousFileMatchKind::SameFileAlreadyRenamed
                         }
                     };
-                    return Some((old_path.clone(), owner.clone(), file.clone(), match_kind));
+                    return Ok(Some((
+                        old_path.clone(),
+                        owner.clone(),
+                        file.clone(),
+                        match_kind,
+                    )));
                 }
                 if is_case_sensitive_prerenamed_managed_file(
                     &old_abs,
@@ -3684,15 +3812,15 @@ fn find_transferred_previous_file(
                     file,
                     &mut dest_digest_cache,
                 ) {
-                    return Some((
+                    return Ok(Some((
                         old_path.clone(),
                         owner.clone(),
                         file.clone(),
                         PreviousFileMatchKind::SameFileAlreadyRenamed,
-                    ));
+                    )));
                 }
             }
-            None
+            Ok(None)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             for (old_path, owner, file) in bucket {
@@ -3703,17 +3831,17 @@ fn find_transferred_previous_file(
                     std::fs::symlink_metadata(project_root_canonical.join(old_path)),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound
                 ) {
-                    return Some((
+                    return Ok(Some((
                         old_path.clone(),
                         owner.clone(),
                         file.clone(),
                         PreviousFileMatchKind::MissingCaseAlias,
-                    ));
+                    )));
                 }
             }
-            None
+            Ok(None)
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
