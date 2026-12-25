@@ -264,6 +264,16 @@ impl<'a> GraphResolver<'a> {
                         .or_else(|| {
                             super::trust::find_echoed_secret_var(fetch_key, &secret_entries)
                         })
+                        .or_else(|| {
+                            Url::parse(&item.redacted_url).ok().and_then(|u| {
+                                super::fetch::find_echoed_host_secret_var(&u, &secret_entries)
+                            })
+                        })
+                        .or_else(|| {
+                            Url::parse(fetch_key).ok().and_then(|u| {
+                                super::fetch::find_echoed_host_secret_var(&u, &secret_entries)
+                            })
+                        })
                 {
                     return Err(LpmError::SourcePackage(format!(
                         "shadcn transitive registry dependency echoed resolved environment variable '${{{var_name}}}' and was rejected"
@@ -364,49 +374,61 @@ impl<'a> GraphResolver<'a> {
             rename_by_fetch_key.insert(fetch_key.clone(), item.key.clone());
         }
 
-        // Step 2b: when the same item is reached in one batch via two distinct
-        // keys with the exact same `(redacted_url, item_digest)` (e.g. a
-        // namespaced `@ns/item` and a non-fragment URL, or bare `/r/card-v2.json`
-        // and `/r/card-v2.json#card`), merge them into the earlier topological
-        // index (`min(a, b)`) so post-order (dependencies before dependents) is
-        // always preserved and mixed blocks never self-collide on destinations.
-        let mut canonical_by_url_digest: HashMap<(String, String), usize> = HashMap::new();
-        let mut merged_into: HashMap<usize, usize> = HashMap::new();
+        // Step 2b: deterministically merge items in the same batch that share
+        // the exact same `(redacted_url, item_digest)` (e.g. any combination of
+        // `@ns/item`, bare URL, and `#fragment` URL) into the earliest
+        // topological index (`indices[0]`) so post-order is always preserved and
+        // every member's fetch key maps to the single final canonical key.
+        let mut groups_by_url_digest: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
         for (idx, item) in self.items.iter().enumerate() {
             if item.redacted_url.contains("${") {
                 continue;
             }
-            let group_key = (item.redacted_url.clone(), item.item_digest.clone());
-            if let Some(&first_idx) = canonical_by_url_digest.get(&group_key) {
-                let first_key = &self.items[first_idx].key;
-                let second_key = &item.key;
-                let pair_eligible = (first_key.starts_with('@') != second_key.starts_with('@')
-                    && !first_key.contains('#')
-                    && !second_key.contains('#'))
-                    || (!first_key.starts_with('@')
-                        && !second_key.starts_with('@')
-                        && first_key.contains('#') != second_key.contains('#'));
-                if pair_eligible {
-                    merged_into.insert(idx, first_idx);
-                }
-            } else {
-                canonical_by_url_digest.insert(group_key, idx);
-            }
+            groups_by_url_digest
+                .entry((item.redacted_url.clone(), item.item_digest.clone()))
+                .or_default()
+                .push(idx);
         }
-        if !merged_into.is_empty() {
-            for (&dup_idx, &keep_idx) in &merged_into {
-                let prefer_dup_key = !self.items[keep_idx].key.starts_with('@')
-                    && self.items[dup_idx].key.starts_with('@');
-                let chosen_key = if prefer_dup_key {
-                    self.items[dup_idx].key.clone()
-                } else {
-                    self.items[keep_idx].key.clone()
-                };
-                self.items[keep_idx].key = chosen_key.clone();
-                let keep_fetch_key = self.fetch_keys_by_item[keep_idx].clone();
+        let mut dropped_indices: BTreeSet<usize> = BTreeSet::new();
+        for indices in groups_by_url_digest.values() {
+            if indices.len() < 2 {
+                continue;
+            }
+            // Never silently collapse two distinct `@ns/item` aliases into one.
+            let mut distinct_ns_keys: BTreeSet<&str> = BTreeSet::new();
+            for &i in indices {
+                if self.items[i].key.starts_with('@') {
+                    distinct_ns_keys.insert(self.items[i].key.as_str());
+                }
+            }
+            if distinct_ns_keys.len() > 1 {
+                continue;
+            }
+            let keep_idx = indices[0];
+            let chosen_key = indices
+                .iter()
+                .map(|&i| &self.items[i])
+                .min_by(|a, b| {
+                    fn rank(it: &ResolvedShadcnItem) -> (u8, u8, u8, &str) {
+                        (
+                            u8::from(!it.key.starts_with('@')),
+                            u8::from(!it.direct),
+                            u8::from(it.key.contains('#')),
+                            it.key.as_str(),
+                        )
+                    }
+                    rank(a).cmp(&rank(b))
+                })
+                .expect("group has at least two items")
+                .key
+                .clone();
+            self.items[keep_idx].key = chosen_key.clone();
+            let keep_fetch_key = self.fetch_keys_by_item[keep_idx].clone();
+            rename_by_fetch_key.insert(keep_fetch_key, chosen_key.clone());
+            for &dup_idx in &indices[1..] {
+                dropped_indices.insert(dup_idx);
                 let dup_fetch_key = self.fetch_keys_by_item[dup_idx].clone();
-                rename_by_fetch_key.insert(keep_fetch_key, chosen_key.clone());
-                rename_by_fetch_key.insert(dup_fetch_key, chosen_key);
+                rename_by_fetch_key.insert(dup_fetch_key, chosen_key.clone());
                 let dup_direct = self.items[dup_idx].direct;
                 let dup_req = self.items[dup_idx].required_by.clone();
                 let dup_deps = self.items[dup_idx].resolved_dependencies.clone();
@@ -414,15 +436,17 @@ impl<'a> GraphResolver<'a> {
                 self.items[keep_idx].required_by.extend(dup_req);
                 self.items[keep_idx].resolved_dependencies.extend(dup_deps);
             }
-            let mut kept_items = Vec::with_capacity(self.items.len() - merged_into.len());
-            let mut kept_fetch_keys = Vec::with_capacity(self.items.len() - merged_into.len());
+        }
+        if !dropped_indices.is_empty() {
+            let mut kept_items = Vec::with_capacity(self.items.len() - dropped_indices.len());
+            let mut kept_fetch_keys = Vec::with_capacity(self.items.len() - dropped_indices.len());
             for (idx, (item, fk)) in self
                 .items
                 .drain(..)
                 .zip(self.fetch_keys_by_item.drain(..))
                 .enumerate()
             {
-                if !merged_into.contains_key(&idx) {
+                if !dropped_indices.contains(&idx) {
                     kept_items.push(item);
                     kept_fetch_keys.push(fk);
                 }
@@ -875,11 +899,6 @@ impl<'a> GraphResolver<'a> {
                     lpm_common::sanitize_terminal_inline(&scrubbed)
                 ))
             })?;
-            // Transitive HTTP dependencies are rejected unless they match the
-            // exact same loopback dev origin as the parent.
-            validate_url_syntax(&parsed, parent_loopback_origin, false)
-                .map_err(|err| super::trust::scrub_lpm_error(err, &secrets))?;
-            let redacted_raw = redact_url_for_storage(&parsed);
             let dep_fetch_key = url_fetch_key_without_fragment(&parsed);
             let decoded_frag =
                 super::fetch::decoded_non_empty_fragment(&parsed).map(std::borrow::Cow::into_owned);
@@ -890,22 +909,33 @@ impl<'a> GraphResolver<'a> {
                             .get(&dep_fetch_key)
                             .is_some_and(|frags| frags.contains(frag))
                     });
+            // Check echoed secrets (including case-insensitive lowercased hostnames
+            // after WHATWG `Url::parse`) BEFORE `validate_url_syntax` so disallowed
+            // schemes/hosts cannot leak lowercased secrets in validation errors.
             if !secret_entries.is_empty()
                 && !directly_requested_exact
                 && let Some(var_name) =
-                    super::trust::find_echoed_secret_var(trimmed, &secret_entries).or_else(|| {
-                        super::trust::find_echoed_secret_var(parsed.as_str(), &secret_entries)
-                    })
+                    super::trust::find_echoed_secret_var(trimmed, &secret_entries)
+                        .or_else(|| {
+                            super::trust::find_echoed_secret_var(parsed.as_str(), &secret_entries)
+                        })
+                        .or_else(|| {
+                            super::fetch::find_echoed_host_secret_var(&parsed, &secret_entries)
+                        })
             {
                 return Err(LpmError::SourcePackage(format!(
                     "shadcn transitive registryDependency URL echoed resolved environment variable '${{{var_name}}}' and was rejected"
                 )));
             }
+            // Transitive HTTP dependencies are rejected unless they match the
+            // exact same loopback dev origin as the parent.
+            validate_url_syntax(&parsed, parent_loopback_origin, false)
+                .map_err(|err| super::fetch::scrub_lpm_error_for_url(err, &parsed, &secrets))?;
             let mut requested_fragments = BTreeSet::new();
             if let Some(frag) = decoded_frag {
                 requested_fragments.insert(frag);
             }
-            let redacted = super::trust::scrub_secrets(&redacted_raw, &secrets);
+            let redacted = super::fetch::scrub_url_for_display(&parsed, &secrets);
             return Ok(RequestPlan {
                 fetch_key: dep_fetch_key,
                 requested_fragments,

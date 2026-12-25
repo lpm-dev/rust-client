@@ -1023,6 +1023,7 @@ fn validate_file_record(
     package_key: &str,
     manifest_path: &Path,
     file: &AddedSourceFile,
+    pending_backup_sources: &HashMap<PathBuf, PathBuf>,
 ) -> Result<RecordedBackup, LpmError> {
     match file.action {
         None if file.installed_digest.is_none()
@@ -1073,16 +1074,27 @@ fn validate_file_record(
                 manifest_path,
                 recorded_backup,
             )?;
-            if file.backup_digest.is_none() {
+            let Some(expected_digest) = file.backup_digest.as_deref() else {
                 return Err(LpmError::SourcePackage(format!(
                     "source overwrite backup '{}' has no recorded backup integrity",
                     relative_backup.display()
                 )));
+            };
+            let planned_abs = project_dir.join(&relative_backup);
+            if let Some(actual_on_disk) = pending_backup_sources.get(&planned_abs) {
+                let actual_digest = crate::added_sources_state::digest_file(actual_on_disk)?;
+                if actual_digest != expected_digest {
+                    return Err(LpmError::ProjectFile(format!(
+                        "source overwrite backup changed during removal: {}",
+                        actual_on_disk.display()
+                    )));
+                }
+                return Ok(RecordedBackup::Here(planned_abs));
             }
             Ok(crate::added_sources_state::local_backup(
                 project_dir,
                 &relative_backup,
-                file.backup_digest.as_deref(),
+                Some(expected_digest),
             )?
             .map_or(RecordedBackup::Elsewhere, RecordedBackup::Here))
         }
@@ -1105,10 +1117,14 @@ fn plan_file_removals(
     package_key: &str,
     remaining_state: &mut AddedSourcesState,
     record: &AddedSourceRecord,
+    pending_backup_sources: &mut HashMap<PathBuf, PathBuf>,
 ) -> Result<FileRemovalPlan, LpmError> {
     let target_paths: HashSet<&Path> = record.files.keys().map(PathBuf::as_path).collect();
     let mut shared_paths = HashSet::with_capacity(record.files.len());
     let mut managed_digests = HashSet::with_capacity(record.files.len());
+    let mut active_same_digest_peers = HashSet::with_capacity(record.files.len());
+    let mut same_digest_create_peers: HashMap<(&Path, &str), Vec<String>> =
+        HashMap::with_capacity(record.files.len());
     let mut successors: HashMap<(&Path, &str), Vec<String>> =
         HashMap::with_capacity(record.files.len());
     for (candidate_package, candidate_record) in &remaining_state.packages {
@@ -1119,6 +1135,15 @@ fn plan_file_removals(
             shared_paths.insert(path.as_path());
             if let Some(digest) = file.installed_digest.as_deref() {
                 managed_digests.insert((path.as_path(), digest));
+                if file.action.is_some() {
+                    active_same_digest_peers.insert((path.as_path(), digest));
+                    if file.action == Some(AddedSourceFileAction::Create) {
+                        same_digest_create_peers
+                            .entry((path.as_path(), digest))
+                            .or_default()
+                            .push(candidate_package.clone());
+                    }
+                }
             }
             if file.action == Some(AddedSourceFileAction::Overwrite)
                 && let Some(backup_digest) = file.backup_digest.as_deref()
@@ -1133,6 +1158,7 @@ fn plan_file_removals(
     let mut removals = Vec::with_capacity(record.files.len());
     let mut backup_mutations = Vec::new();
     let mut transfers = Vec::new();
+    let mut peer_upgrades: Vec<(String, PathBuf, PathBuf, String, Option<u32>)> = Vec::new();
     let mut retained = AddedSourceRecord::default();
     let mut preserved = Vec::new();
     let mut originals_elsewhere = Vec::new();
@@ -1142,7 +1168,13 @@ fn plan_file_removals(
             canonical_project,
             manifest_path,
         )?;
-        let backup = validate_file_record(project_dir, package_key, manifest_path, file)?;
+        let backup = validate_file_record(
+            project_dir,
+            package_key,
+            manifest_path,
+            file,
+            pending_backup_sources,
+        )?;
         let destination_state = PlannedDestinationState::from_path(&destination)?;
         let exists = matches!(destination_state, PlannedDestinationState::File(_));
         let shared = shared_paths.contains(manifest_path.as_path());
@@ -1159,6 +1191,76 @@ fn plan_file_removals(
 
         let action = file.action.expect("validated above");
         let installed_digest = file.installed_digest.as_deref().expect("validated above");
+        let fingerprint = |path: &Path, pending: &HashMap<PathBuf, PathBuf>| {
+            let disk_path = pending.get(path).map_or(path, PathBuf::as_path);
+            RemovalFileFingerprint::from_path(disk_path)?.ok_or_else(|| {
+                LpmError::ProjectFile(format!(
+                    "source overwrite backup disappeared during planning: {}",
+                    disk_path.display()
+                ))
+            })
+        };
+
+        // If another remaining package still actively owns this exact
+        // `(manifest_path, installed_digest)`, never touch an overwrite
+        // successor's backup or restore underneath the remaining peer.
+        // When removing an `Overwrite` owner with a `Create` peer, transfer the
+        // overwrite backup provenance onto that peer so removing the last owner
+        // restores the original file cleanly.
+        if active_same_digest_peers.contains(&(manifest_path.as_path(), installed_digest)) {
+            match action {
+                AddedSourceFileAction::Create => {
+                    if exists {
+                        preserved.push(crate::added_sources_state::display_manifest_path(
+                            manifest_path,
+                        ));
+                    }
+                    continue;
+                }
+                AddedSourceFileAction::Overwrite => {
+                    if let Some(peer_package) = same_digest_create_peers
+                        .get(&(manifest_path.as_path(), installed_digest))
+                        .and_then(|peers| peers.first())
+                    {
+                        let new_backup_rel = crate::added_sources_state::backup_path_for_file(
+                            peer_package,
+                            manifest_path,
+                        );
+                        if let Some(source) = backup.here() {
+                            let expected_source = fingerprint(&source, pending_backup_sources)?;
+                            let dest = project_dir.join(&new_backup_rel);
+                            let actual_disk = pending_backup_sources
+                                .remove(&source)
+                                .unwrap_or_else(|| source.clone());
+                            pending_backup_sources.insert(dest.clone(), actual_disk);
+                            backup_mutations.push(PlannedBackupMutation::Move {
+                                source,
+                                expected_source,
+                                destination: dest,
+                            });
+                        }
+                        peer_upgrades.push((
+                            peer_package.clone(),
+                            manifest_path.clone(),
+                            new_backup_rel,
+                            file.backup_digest
+                                .clone()
+                                .expect("validated overwrite backup digest"),
+                            file.backup_mode,
+                        ));
+                    } else {
+                        retained.files.insert(manifest_path.clone(), file.clone());
+                    }
+                    if exists {
+                        preserved.push(crate::added_sources_state::display_manifest_path(
+                            manifest_path,
+                        ));
+                    }
+                    continue;
+                }
+            }
+        }
+
         if let Some(candidate_packages) =
             successors.get(&(manifest_path.as_path(), installed_digest))
         {
@@ -1181,21 +1283,15 @@ fn plan_file_removals(
                 candidate_package,
                 manifest_path,
                 candidate_file,
+                pending_backup_sources,
             )?
             .here();
-            let fingerprint = |path: &Path| {
-                RemovalFileFingerprint::from_path(path)?.ok_or_else(|| {
-                    LpmError::ProjectFile(format!(
-                        "source overwrite backup disappeared during planning: {}",
-                        path.display()
-                    ))
-                })
-            };
 
             match action {
                 AddedSourceFileAction::Create => {
                     if let Some(candidate_backup) = candidate_backup {
-                        let expected = fingerprint(&candidate_backup)?;
+                        let expected = fingerprint(&candidate_backup, pending_backup_sources)?;
+                        pending_backup_sources.remove(&candidate_backup);
                         backup_mutations.push(PlannedBackupMutation::Delete {
                             path: candidate_backup,
                             expected,
@@ -1210,8 +1306,13 @@ fn plan_file_removals(
                     // where it isn't.
                     match (backup.here(), candidate_backup) {
                         (Some(source), Some(destination)) => {
-                            let expected_source = fingerprint(&source)?;
-                            let expected_destination = fingerprint(&destination)?;
+                            let expected_source = fingerprint(&source, pending_backup_sources)?;
+                            let expected_destination =
+                                fingerprint(&destination, pending_backup_sources)?;
+                            let actual_disk = pending_backup_sources
+                                .remove(&source)
+                                .unwrap_or_else(|| source.clone());
+                            pending_backup_sources.insert(destination.clone(), actual_disk);
                             backup_mutations.push(PlannedBackupMutation::Promote {
                                 source,
                                 expected_source,
@@ -1222,20 +1323,25 @@ fn plan_file_removals(
                         (Some(source), None)
                             if candidate_file.action == Some(AddedSourceFileAction::Overwrite) =>
                         {
-                            let expected_source = fingerprint(&source)?;
+                            let expected_source = fingerprint(&source, pending_backup_sources)?;
+                            let destination =
+                                project_dir.join(crate::added_sources_state::backup_path_for_file(
+                                    candidate_package,
+                                    manifest_path,
+                                ));
+                            let actual_disk = pending_backup_sources
+                                .remove(&source)
+                                .unwrap_or_else(|| source.clone());
+                            pending_backup_sources.insert(destination.clone(), actual_disk);
                             backup_mutations.push(PlannedBackupMutation::Move {
                                 source,
                                 expected_source,
-                                destination: project_dir.join(
-                                    crate::added_sources_state::backup_path_for_file(
-                                        candidate_package,
-                                        manifest_path,
-                                    ),
-                                ),
+                                destination,
                             });
                         }
                         (None, Some(stale)) => {
-                            let expected = fingerprint(&stale)?;
+                            let expected = fingerprint(&stale, pending_backup_sources)?;
+                            pending_backup_sources.remove(&stale);
                             backup_mutations.push(PlannedBackupMutation::Delete {
                                 path: stale,
                                 expected,
@@ -1327,8 +1433,21 @@ fn plan_file_removals(
     }
 
     drop(successors);
+    drop(same_digest_create_peers);
+    drop(active_same_digest_peers);
     drop(managed_digests);
     drop(shared_paths);
+    for (owner, manifest_path, new_backup_rel, backup_digest, backup_mode) in peer_upgrades {
+        let file = remaining_state
+            .packages
+            .get_mut(&owner)
+            .and_then(|record| record.files.get_mut(&manifest_path))
+            .expect("planned peer upgrade references an existing owner");
+        file.action = Some(AddedSourceFileAction::Overwrite);
+        file.backup_path = Some(new_backup_rel);
+        file.backup_digest = Some(backup_digest);
+        file.backup_mode = backup_mode;
+    }
     for (owner, manifest_path, inherited_backup) in transfers {
         let file = remaining_state
             .packages
@@ -3422,6 +3541,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     let mut processed: HashSet<String> = HashSet::new();
     let mut all_file_removals: Vec<PlannedFileRemoval> = Vec::new();
     let mut all_backup_mutations: Vec<PlannedBackupMutation> = Vec::new();
+    let mut pending_backup_sources: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut all_preserved: Vec<String> = Vec::new();
     let mut all_originals_elsewhere: Vec<String> = Vec::new();
     let mut all_removable_files: HashSet<PathBuf> = HashSet::new();
@@ -3447,6 +3567,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             &current_key,
             &mut state,
             &record,
+            &mut pending_backup_sources,
         )?;
         for planned in &file_removals {
             all_removable_files.insert(planned.manifest_path.clone());
@@ -3897,8 +4018,14 @@ mod tests {
             backup_mode: Some(0o10000),
         };
 
-        let error =
-            validate_file_record(project.path(), "source-pkg", &manifest_path, &file).unwrap_err();
+        let error = validate_file_record(
+            project.path(),
+            "source-pkg",
+            &manifest_path,
+            &file,
+            &HashMap::new(),
+        )
+        .unwrap_err();
 
         assert!(error.to_string().contains("invalid backup mode"));
     }
@@ -4775,12 +4902,14 @@ mod tests {
         );
         let canonical_project = project.path().canonicalize().unwrap();
         let mut remaining = AddedSourcesState::default();
+        let mut pending = HashMap::new();
         let removals = plan_file_removals(
             project.path(),
             &canonical_project,
             "source-pkg",
             &mut remaining,
             &record,
+            &mut pending,
         )
         .unwrap()
         .removals;

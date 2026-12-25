@@ -725,11 +725,24 @@ fn host_echoes_secret_ci(url: &Url, secrets: &[String]) -> bool {
         .any(|secret| !secret.is_empty() && host_lower.contains(&secret.to_ascii_lowercase()))
 }
 
-/// Scrubs `secrets` from `redact_url_for_storage(url)` including case-insensitive
-/// matches inside the lowercased hostname label (WHATWG `Url` lowercases hosts,
-/// which would otherwise miss mixed-case secrets echoed in a redirect hostname).
-fn scrub_url_for_display(url: &Url, secrets: &[String]) -> String {
-    let mut display = redact_url_for_storage(url);
+pub(super) fn find_echoed_host_secret_var<'a>(
+    url: &Url,
+    secret_entries: &'a [(String, String)],
+) -> Option<&'a str> {
+    let host_lower = url.host_str()?.to_ascii_lowercase();
+    for (var_name, secret) in secret_entries {
+        if !secret.is_empty() && host_lower.contains(&secret.to_ascii_lowercase()) {
+            return Some(var_name.as_str());
+        }
+    }
+    None
+}
+
+/// Scrubs `secrets` from a URL display string, including case-insensitive
+/// matches inside the authority hostname (WHATWG `Url` lowercases hosts,
+/// which would otherwise miss mixed-case secrets echoed in a hostname).
+pub(super) fn scrub_url_string_with_host(display: &str, url: &Url, secrets: &[String]) -> String {
+    let mut result = display.to_string();
     if !secrets.is_empty()
         && let Some(host) = url.host_str()
     {
@@ -742,11 +755,56 @@ fn scrub_url_for_display(url: &Url, secrets: &[String]) -> String {
                 scrubbed_host = scrubbed_host.replace(&lower, "[REDACTED]");
             }
         }
-        if scrubbed_host != host {
-            display = display.replacen(host, &scrubbed_host, 1);
+        if scrubbed_host != host
+            && let Some(scheme_end) = result.find("://")
+        {
+            let auth_start = scheme_end + 3;
+            let auth_end = result[auth_start..]
+                .find(['/', '?', '#'])
+                .map_or(result.len(), |off| auth_start + off);
+            let auth = &result[auth_start..auth_end];
+            if let Some(host_rel) = auth.find(host) {
+                let abs_start = auth_start + host_rel;
+                result.replace_range(abs_start..abs_start + host.len(), &scrubbed_host);
+            }
         }
     }
-    scrub_secrets(&display, secrets)
+    scrub_secrets(&result, secrets)
+}
+
+/// Scrubs `secrets` from `redact_url_for_storage(url)` including case-insensitive
+/// matches inside the lowercased hostname label.
+pub(super) fn scrub_url_for_display(url: &Url, secrets: &[String]) -> String {
+    scrub_url_string_with_host(&redact_url_for_storage(url), url, secrets)
+}
+
+pub(super) fn scrub_lpm_error_for_url(error: LpmError, url: &Url, secrets: &[String]) -> LpmError {
+    if secrets.is_empty() {
+        return error;
+    }
+    let raw_redacted = redact_url_for_storage(url);
+    let scrubbed_display = scrub_url_for_display(url, secrets);
+    let error = if raw_redacted != scrubbed_display {
+        match error {
+            LpmError::SourcePackage(msg) => {
+                LpmError::SourcePackage(msg.replace(&raw_redacted, &scrubbed_display))
+            }
+            LpmError::Network(msg) => {
+                LpmError::Network(msg.replace(&raw_redacted, &scrubbed_display))
+            }
+            LpmError::ProjectFile(msg) => {
+                LpmError::ProjectFile(msg.replace(&raw_redacted, &scrubbed_display))
+            }
+            LpmError::Usage { kind, message } => LpmError::Usage {
+                kind,
+                message: message.replace(&raw_redacted, &scrubbed_display),
+            },
+            other => other,
+        }
+    } else {
+        error
+    };
+    scrub_lpm_error(error, secrets)
 }
 
 #[expect(
@@ -768,10 +826,11 @@ async fn fetch_json_bytes(
         allowed_loopback_origin,
         allow_any_loopback_http,
     )
-    .map_err(|err| scrub_lpm_error(err, secrets_to_scrub))?;
+    .map_err(|err| scrub_lpm_error_for_url(err, initial_url, secrets_to_scrub))?;
 
     let mut current_url = initial_url.clone();
-    let mut current_display = scrub_secrets(initial_display_url, secrets_to_scrub);
+    let mut current_display =
+        scrub_url_string_with_host(initial_display_url, &current_url, secrets_to_scrub);
     let mut chain_used_https = current_url.scheme() == "https";
     let mut send_custom_headers = true;
 
@@ -867,7 +926,7 @@ async fn fetch_json_bytes(
                 )));
             }
             validate_url_syntax(&next_url, allowed_loopback_origin, false)
-                .map_err(|err| scrub_lpm_error(err, secrets_to_scrub))?;
+                .map_err(|err| scrub_lpm_error_for_url(err, &next_url, secrets_to_scrub))?;
             let _ = next_url.set_username("");
             let _ = next_url.set_password(None);
             send_custom_headers = false;
@@ -1087,5 +1146,12 @@ mod tests {
             final_req.url.query().is_none(),
             "query string must not be forwarded across redirect"
         );
+    }
+
+    #[test]
+    fn scrub_url_for_display_only_scrubs_authority_host_not_scheme() {
+        let url = Url::parse("https://https/r/x.json").unwrap();
+        let scrubbed = scrub_url_for_display(&url, &["HTTPS".to_string()]);
+        assert_eq!(scrubbed, "https://[REDACTED]/r/x.json");
     }
 }
