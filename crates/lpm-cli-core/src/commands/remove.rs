@@ -2347,7 +2347,7 @@ fn apply_planned_file_removal(
     transaction: &mut RemovalTransaction,
     canonical_project: &Path,
     planned: PlannedFileRemoval,
-) -> Result<String, LpmError> {
+) -> Result<Option<String>, LpmError> {
     let current_destination = crate::added_sources_state::resolve_tracked_manifest_path_from_root(
         canonical_project,
         &planned.manifest_path,
@@ -2363,7 +2363,15 @@ fn apply_planned_file_removal(
         )));
     }
     match planned.operation {
-        FileRemoval::Delete => transaction.quarantine_path(&planned.destination)?,
+        FileRemoval::Delete => {
+            if !matches!(
+                planned.expected_destination,
+                PlannedDestinationState::File(_)
+            ) {
+                return Ok(None);
+            }
+            transaction.quarantine_path(&planned.destination)?;
+        }
         FileRemoval::Restore {
             backup,
             original_mode,
@@ -2377,9 +2385,9 @@ fn apply_planned_file_removal(
             transaction.restore_file(&backup, &planned.destination, original_mode)?;
         }
     }
-    Ok(crate::added_sources_state::display_manifest_path(
+    Ok(Some(crate::added_sources_state::display_manifest_path(
         &planned.manifest_path,
-    ))
+    )))
 }
 
 fn plan_owned_directory_cleanup(
@@ -4508,21 +4516,34 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     }
 
     // Deduplicate `preserved` / `originals_elsewhere` across cascaded packages
-    // using physical-file equivalence. Only a final `Delete` supersedes an
-    // `originals_elsewhere` notice (an upper-layer `Restore` into a lower-layer
-    // `Elsewhere` backup still leaves the lower layer's original missing).
-    let deleted_paths: Vec<PathBuf> = all_file_removals
-        .iter()
-        .filter(|r| matches!(r.operation, FileRemoval::Delete))
-        .map(|r| r.manifest_path.clone())
-        .collect();
-    let mutated_paths: Vec<PathBuf> = all_file_removals
-        .iter()
-        .map(|r| r.manifest_path.clone())
-        .collect();
-    let matches_any_physical = |candidate: &str, paths: &[PathBuf]| -> Result<bool, LpmError> {
-        let cand_path = Path::new(candidate);
-        for p in paths {
+    // using identity-bucketed physical-file equivalence in O(N). Only a final
+    // `Delete` supersedes an `originals_elsewhere` notice (an upper-layer
+    // `Restore` into a lower-layer `Elsewhere` backup still leaves the lower
+    // layer's original missing).
+    let mut deleted_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut mutated_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for r in &all_file_removals {
+        let id =
+            crate::commands::add::shadcn::adapter::portable_manifest_identity(&r.manifest_path);
+        if matches!(r.operation, FileRemoval::Delete) {
+            deleted_by_id
+                .entry(id.clone())
+                .or_default()
+                .push(r.manifest_path.clone());
+        }
+        mutated_by_id
+            .entry(id)
+            .or_default()
+            .push(r.manifest_path.clone());
+    }
+    let matches_in_index = |cand_id: &str,
+                            cand_path: &Path,
+                            index: &HashMap<String, Vec<PathBuf>>|
+     -> Result<bool, LpmError> {
+        let Some(bucket) = index.get(cand_id) else {
+            return Ok(false);
+        };
+        for p in bucket {
             if crate::commands::add::shadcn::adapter::same_physical_manifest_file(
                 &canonical_project,
                 p,
@@ -4533,28 +4554,38 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         }
         Ok(false)
     };
-    let mut kept_elsewhere_paths: Vec<PathBuf> = Vec::new();
+    let mut kept_elsewhere_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut deduped_elsewhere: Vec<String> = Vec::new();
     for path in all_originals_elsewhere {
-        if matches_any_physical(&path, &deleted_paths)?
-            || matches_any_physical(&path, &kept_elsewhere_paths)?
+        let cand_path = Path::new(&path);
+        let cand_id = crate::commands::add::shadcn::adapter::portable_manifest_identity(cand_path);
+        if matches_in_index(&cand_id, cand_path, &deleted_by_id)?
+            || matches_in_index(&cand_id, cand_path, &kept_elsewhere_by_id)?
         {
             continue;
         }
-        kept_elsewhere_paths.push(PathBuf::from(&path));
+        kept_elsewhere_by_id
+            .entry(cand_id)
+            .or_default()
+            .push(PathBuf::from(&path));
         deduped_elsewhere.push(path);
     }
     let all_originals_elsewhere = deduped_elsewhere;
-    let mut kept_preserved_paths: Vec<PathBuf> = Vec::new();
+    let mut kept_preserved_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut deduped_preserved: Vec<String> = Vec::new();
     for path in all_preserved {
-        if matches_any_physical(&path, &mutated_paths)?
-            || matches_any_physical(&path, &kept_elsewhere_paths)?
-            || matches_any_physical(&path, &kept_preserved_paths)?
+        let cand_path = Path::new(&path);
+        let cand_id = crate::commands::add::shadcn::adapter::portable_manifest_identity(cand_path);
+        if matches_in_index(&cand_id, cand_path, &mutated_by_id)?
+            || matches_in_index(&cand_id, cand_path, &kept_elsewhere_by_id)?
+            || matches_in_index(&cand_id, cand_path, &kept_preserved_by_id)?
         {
             continue;
         }
-        kept_preserved_paths.push(PathBuf::from(&path));
+        kept_preserved_by_id
+            .entry(cand_id)
+            .or_default()
+            .push(PathBuf::from(&path));
         deduped_preserved.push(path);
     }
     let all_preserved = deduped_preserved;
@@ -4658,11 +4689,11 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     }
 
     for planned in all_file_removals {
-        removed.push(apply_planned_file_removal(
-            &mut removal_transaction,
-            &canonical_project,
-            planned,
-        )?);
+        if let Some(display) =
+            apply_planned_file_removal(&mut removal_transaction, &canonical_project, planned)?
+        {
+            removed.push(display);
+        }
     }
 
     let removed_package_skills = !skill_plans.is_empty();

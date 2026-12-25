@@ -226,8 +226,76 @@ pub(super) fn plan_package(
             state
         }
     };
+    let canonical_project = project.canonicalize().map_err(LpmError::Io)?;
     let key = package.json_name();
-    let previous = state.take_package(&key);
+    let mut previous = state.take_package(&key);
+    let mut shared_by_id: std::collections::HashMap<String, Vec<(String, PathBuf)>> =
+        std::collections::HashMap::new();
+    for (other_pkg, record) in &state.packages {
+        for path in record.files.keys() {
+            shared_by_id
+                .entry(super::shadcn::adapter::portable_manifest_identity(path))
+                .or_default()
+                .push((other_pkg.clone(), path.clone()));
+        }
+    }
+    // Mirror `add/mod.rs`: backfill layers on any declared file that mixes
+    // layered and unlayered owners so shadowing checks match real delivery.
+    {
+        let mut mixed_ids: HashSet<String> = HashSet::new();
+        for destination in destinations {
+            let mp = added_sources_state::manifest_path_for_file(project, destination);
+            let id = super::shadcn::adapter::portable_manifest_identity(&mp);
+            let mut has_layered = false;
+            let mut has_unlayered = false;
+            if let Some(prev_f) = previous
+                .as_ref()
+                .and_then(|rec| rec.files.get(&mp))
+                .filter(|f| f.action.is_some())
+            {
+                if prev_f.layer.is_some() {
+                    has_layered = true;
+                } else {
+                    has_unlayered = true;
+                }
+            }
+            if let Some(cands) = shared_by_id.get(&id) {
+                for (other_pkg, other_path) in cands {
+                    let Some(other_f) = state
+                        .packages
+                        .get(other_pkg)
+                        .and_then(|rec| rec.files.get(other_path))
+                    else {
+                        continue;
+                    };
+                    if other_f.action.is_some()
+                        && super::shadcn::adapter::same_physical_manifest_file(
+                            &canonical_project,
+                            other_path,
+                            &mp,
+                        )?
+                    {
+                        if other_f.layer.is_some() {
+                            has_layered = true;
+                        } else {
+                            has_unlayered = true;
+                        }
+                    }
+                }
+            }
+            if has_layered && has_unlayered {
+                mixed_ids.insert(id);
+            }
+        }
+        if !mixed_ids.is_empty() {
+            super::shadcn::adapter::backfill_layers_for_touched_files(
+                &canonical_project,
+                &mixed_ids,
+                &mut state.packages,
+                std::slice::from_mut(&mut previous),
+            )?;
+        }
+    }
     let mut tracked_files = Vec::with_capacity(files.len());
     let mut actions = Vec::with_capacity(files.len());
     let mut declared = HashSet::with_capacity(files.len());
@@ -240,6 +308,36 @@ pub(super) fn plan_package(
         let previous_file = previous
             .as_ref()
             .and_then(|record| record.files.get(&manifest_path));
+        let manifest_id = super::shadcn::adapter::portable_manifest_identity(&manifest_path);
+        let mut other_max_layer: Option<u64> = None;
+        if let Some(cands) = shared_by_id.get(&manifest_id) {
+            for (other_pkg, other_path) in cands {
+                let Some(other_f) = state
+                    .packages
+                    .get(other_pkg)
+                    .and_then(|rec| rec.files.get(other_path))
+                else {
+                    continue;
+                };
+                if other_f.action.is_none() {
+                    continue;
+                }
+                if super::shadcn::adapter::same_physical_manifest_file(
+                    &canonical_project,
+                    other_path,
+                    &manifest_path,
+                )? && let Some(l) = other_f.layer
+                {
+                    other_max_layer = Some(other_max_layer.map_or(l, |cur| cur.max(l)));
+                }
+            }
+        }
+        let prev_layer = previous_file
+            .filter(|f| f.action.is_some())
+            .and_then(|f| f.layer);
+        let shadowed_by_higher_layer = prev_layer
+            .zip(other_max_layer)
+            .is_some_and(|(pl, other_max)| other_max > pl);
         let current = preview.current(destination)?;
         let prepared = content.prepare(
             &source,
@@ -251,7 +349,8 @@ pub(super) fn plan_package(
             Some(text) => added_sources_state::digest_bytes(text.as_bytes()),
             None => added_sources_state::digest_file(&source)?,
         };
-        let managed = plan::managed_file_matches(previous_file, current.as_deref());
+        let managed = !shadowed_by_higher_layer
+            && plan::managed_file_matches(previous_file, current.as_deref());
         let action = if current.is_none() {
             "create"
         } else if managed && current.as_ref() == Some(&incoming) {
@@ -274,40 +373,52 @@ pub(super) fn plan_package(
                 tracked_files.push((manifest_path, previous_file.clone()));
             }
         } else {
-            let file =
-                if let Some(previous_file) = previous_file.filter(|file| file.action.is_some()) {
-                    super::validate_previous_file_provenance(
-                        project,
-                        &key,
-                        &manifest_path,
-                        previous_file,
-                    )?;
-                    AddedSourceFile {
-                        source: Some(PathBuf::from(source_relative)),
-                        installed_digest: Some(incoming.clone()),
-                        ..previous_file.clone()
-                    }
-                } else {
-                    let backup_path = current
-                        .as_ref()
-                        .map(|_| added_sources_state::backup_path_for_file(&key, &manifest_path));
-                    if let Some(backup) = &backup_path {
-                        preview.set(&project.join(backup), current.clone());
-                    }
-                    AddedSourceFile {
-                        source: Some(PathBuf::from(source_relative)),
-                        installed_digest: Some(incoming.clone()),
-                        action: Some(if current.is_some() {
-                            AddedSourceFileAction::Overwrite
-                        } else {
-                            AddedSourceFileAction::Create
-                        }),
-                        backup_path,
-                        backup_digest: current.clone(),
-                        backup_mode: None,
-                        layer: None,
-                    }
-                };
+            let max_layer = other_max_layer.unwrap_or(0).max(prev_layer.unwrap_or(0));
+            let file_layer = if shadowed_by_higher_layer {
+                Some(super::shadcn::adapter::checked_next_layer(max_layer)?)
+            } else if let Some(pl) = prev_layer {
+                Some(pl)
+            } else if let Some(other_max) = other_max_layer {
+                Some(super::shadcn::adapter::checked_next_layer(other_max)?)
+            } else {
+                None
+            };
+            let file = if !shadowed_by_higher_layer
+                && let Some(previous_file) = previous_file.filter(|file| file.action.is_some())
+            {
+                super::validate_previous_file_provenance(
+                    project,
+                    &key,
+                    &manifest_path,
+                    previous_file,
+                )?;
+                AddedSourceFile {
+                    source: Some(PathBuf::from(source_relative)),
+                    installed_digest: Some(incoming.clone()),
+                    layer: file_layer,
+                    ..previous_file.clone()
+                }
+            } else {
+                let backup_path = current
+                    .as_ref()
+                    .map(|_| added_sources_state::backup_path_for_file(&key, &manifest_path));
+                if let Some(backup) = &backup_path {
+                    preview.set(&project.join(backup), current.clone());
+                }
+                AddedSourceFile {
+                    source: Some(PathBuf::from(source_relative)),
+                    installed_digest: Some(incoming.clone()),
+                    action: Some(if current.is_some() {
+                        AddedSourceFileAction::Overwrite
+                    } else {
+                        AddedSourceFileAction::Create
+                    }),
+                    backup_path,
+                    backup_digest: current.clone(),
+                    backup_mode: None,
+                    layer: file_layer,
+                }
+            };
             preview.set(destination, Some(incoming));
             tracked_files.push((manifest_path, file));
         }
@@ -315,17 +426,6 @@ pub(super) fn plan_package(
             path: destination_relative.clone(),
             action,
         });
-    }
-    let canonical_project = project.canonicalize().map_err(LpmError::Io)?;
-    let mut shared_by_id: std::collections::HashMap<String, Vec<PathBuf>> =
-        std::collections::HashMap::new();
-    for record in state.packages.values() {
-        for path in record.files.keys() {
-            shared_by_id
-                .entry(super::shadcn::adapter::portable_manifest_identity(path))
-                .or_default()
-                .push(path.clone());
-        }
     }
     let mut stale_files = Vec::new();
     let mut reconciled = Vec::new();
@@ -338,7 +438,7 @@ pub(super) fn plan_package(
             if let Some(cands) =
                 shared_by_id.get(&super::shadcn::adapter::portable_manifest_identity(path))
             {
-                for other_path in cands {
+                for (_, other_path) in cands {
                     if super::shadcn::adapter::same_physical_manifest_file(
                         &canonical_project,
                         other_path,

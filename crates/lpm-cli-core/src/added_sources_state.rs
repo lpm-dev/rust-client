@@ -784,6 +784,7 @@ pub fn copy_file_atomic_with_mode(
     Ok(format!("sha256-{}", hex::encode(hasher.finalize())))
 }
 
+#[cfg(test)]
 pub fn resolve_tracked_manifest_path(
     project_dir: &Path,
     manifest_path: &Path,

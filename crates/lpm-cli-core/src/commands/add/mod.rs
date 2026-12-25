@@ -472,7 +472,6 @@ struct StaleChange {
     reason = "stale file reconciliation keeps project, workspace matcher, force, and transaction explicit"
 )]
 fn reconcile_stale_source_files(
-    project_dir: &Path,
     project_root_canonical: &Path,
     workspace_matcher: Option<&lpm_workspace::WorkspaceMemberMatcher>,
     package: &str,
@@ -529,8 +528,10 @@ fn reconcile_stale_source_files(
             continue;
         }
 
-        let destination =
-            crate::added_sources_state::resolve_tracked_manifest_path(project_dir, manifest_path)?;
+        let destination = crate::added_sources_state::resolve_tracked_manifest_path_from_root(
+            project_root_canonical,
+            manifest_path,
+        )?;
         if file.installed_digest.is_none() {
             tracked_files.push((manifest_path.clone(), file.clone()));
             reconciled.push(kept(manifest_path, false));
@@ -579,6 +580,12 @@ fn reconcile_stale_source_files(
                 });
             }
             plan::StaleFileAction::Restore => {
+                if file.backup_mode.is_some_and(|mode| mode & !0o7777 != 0) {
+                    return Err(LpmError::SourcePackage(format!(
+                        "source state for '{}' has an invalid backup mode",
+                        manifest_path.display()
+                    )));
+                }
                 let recorded_backup = file.backup_path.as_deref().ok_or_else(|| {
                     LpmError::SourcePackage(format!(
                         "source state for '{}' is missing its overwrite backup",
@@ -2634,6 +2641,7 @@ async fn run_locked(
     // package delivers the exact same bytes (i.e. a no-op skip).
     let mut owned_unchanged_sensitive: HashSet<PathBuf> = HashSet::new();
     if !force {
+        let this_package = target.json_name();
         for ((src_rel, dest_rel), dest_path) in files.iter().zip(planned_destinations.iter()) {
             if paths::sensitive_root_target_reason_with_workspace(
                 &project_root_canonical,
@@ -2648,7 +2656,35 @@ async fn run_locked(
                 crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
             let previous_file =
                 existing_package_record.and_then(|record| record.files.get(&manifest_path));
-            let is_unchanged = if let Some(previous) = previous_file
+            let shadowed_by_higher_layer = if let Some(prev_l) = previous_file
+                .filter(|f| f.action.is_some())
+                .and_then(|f| f.layer)
+            {
+                let mut shadowed = false;
+                'shadow_check: for (pkg, rec) in &added_sources_state.packages {
+                    if pkg == &this_package {
+                        continue;
+                    }
+                    for (other_path, other_file) in &rec.files {
+                        if other_file.action.is_some()
+                            && other_file.layer.is_some_and(|l| l > prev_l)
+                            && shadcn::adapter::same_physical_manifest_file(
+                                &project_root_canonical,
+                                other_path,
+                                &manifest_path,
+                            )?
+                        {
+                            shadowed = true;
+                            break 'shadow_check;
+                        }
+                    }
+                }
+                shadowed
+            } else {
+                false
+            };
+            let is_unchanged = if !shadowed_by_higher_layer
+                && let Some(previous) = previous_file
                 && dest_path
                     .symlink_metadata()
                     .is_ok_and(|meta| !lpm_common::is_symlink_or_junction(&meta) && meta.is_file())
@@ -2920,7 +2956,7 @@ async fn run_locked(
         })?;
     }
     let package_state_key = target.json_name();
-    let previous_package_record = added_sources_state.take_package(&package_state_key);
+    let mut previous_package_record = added_sources_state.take_package(&package_state_key);
     let mut created_directories = previous_package_record
         .as_ref()
         .map(|record| record.created_directories.clone())
@@ -3055,6 +3091,63 @@ async fn run_locked(
                 .entry(shadcn::adapter::portable_manifest_identity(other_path))
                 .or_default()
                 .push((other_pkg.clone(), other_path.clone()));
+        }
+    }
+    // If any declared file mixes layered (`Some(layer)`) and unlayered (`None`)
+    // active owners (e.g. merged legacy + v4 state), backfill layers on those
+    // touched files before computing shadowing or unwinding.
+    {
+        let mut mixed_ids: HashSet<String> = HashSet::new();
+        for mp in &declared_manifest_paths {
+            let id = shadcn::adapter::portable_manifest_identity(mp);
+            let mut has_layered = false;
+            let mut has_unlayered = false;
+            if let Some(prev_f) = previous_package_record
+                .as_ref()
+                .and_then(|rec| rec.files.get(mp))
+                .filter(|f| f.action.is_some())
+            {
+                if prev_f.layer.is_some() {
+                    has_layered = true;
+                } else {
+                    has_unlayered = true;
+                }
+            }
+            if let Some(cands) = other_owners_by_id.get(&id) {
+                for (other_pkg, other_path) in cands {
+                    let Some(other_f) = added_sources_state
+                        .packages
+                        .get(other_pkg)
+                        .and_then(|rec| rec.files.get(other_path))
+                    else {
+                        continue;
+                    };
+                    if other_f.action.is_some()
+                        && shadcn::adapter::same_physical_manifest_file(
+                            &project_root_canonical,
+                            other_path,
+                            mp,
+                        )?
+                    {
+                        if other_f.layer.is_some() {
+                            has_layered = true;
+                        } else {
+                            has_unlayered = true;
+                        }
+                    }
+                }
+            }
+            if has_layered && has_unlayered {
+                mixed_ids.insert(id);
+            }
+        }
+        if !mixed_ids.is_empty() {
+            shadcn::adapter::backfill_layers_for_touched_files(
+                &project_root_canonical,
+                &mixed_ids,
+                &mut added_sources_state.packages,
+                std::slice::from_mut(&mut previous_package_record),
+            )?;
         }
     }
     let mut obsolete_transferred_backups: Vec<PathBuf> = Vec::new();
@@ -3357,7 +3450,6 @@ async fn run_locked(
 
     let empty_force_unshared = HashSet::new();
     let stale_changes = reconcile_stale_source_files(
-        project_dir,
         &project_root_canonical,
         project_ctx.workspace_matcher.as_ref(),
         &package_state_key,
