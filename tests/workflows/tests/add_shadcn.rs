@@ -15105,3 +15105,673 @@ async fn native_add_reconciles_case_aliased_previous_record_without_deleting_fil
         "re-adding native package must not delete its own case-aliased file"
     );
 }
+
+#[tokio::test]
+async fn legacy_backfill_orders_rooted_cycles_convergent_roots_reverse_manual_edits_and_native_creates()
+ {
+    use sha2::{Digest as _, Sha256};
+
+    let digest_of = |s: &str| format!("sha256-{}", hex::encode(Sha256::digest(s.as_bytes())));
+    let backup_rel = |pkg: &str, path: &str| {
+        let mut h = Sha256::new();
+        h.update(pkg.as_bytes());
+        h.update([0]);
+        h.update(path.as_bytes());
+        format!(
+            ".lpm/added-source-backups/{}.bak",
+            hex::encode(h.finalize())
+        )
+    };
+
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/top.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "top",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// TOP\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let path_str = "src/components/ui/shared.tsx";
+    let d_u = digest_of("// U\n");
+    let d_a = digest_of("// A\n");
+    let d_b = digest_of("// B\n");
+    let d_c = digest_of("// C\n");
+    let d_d = digest_of("// D\n");
+    let d_x = digest_of("// X\n");
+    let d_y = digest_of("// Y\n");
+    let d_edit = digest_of("// EDIT\n");
+
+    // Part A: Rooted cycle + live tail (`base: U->A`, `zb: A->B`, `zc: B->A`, `aa: A->C`, disk = `C`)
+    // must place the cycle above `base` and live tail `aa` at layer 4.
+    {
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p.write_file(path_str, "// C\n");
+        p.write_file(&backup_rel("base", path_str), "// U\n");
+        p.write_file(&backup_rel("zb", path_str), "// A\n");
+        p.write_file(&backup_rel("zc", path_str), "// B\n");
+        p.write_file(&backup_rel("aa", path_str), "// A\n");
+        p.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "base": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_a, "action": "overwrite", "originalDigest": d_u } } },
+                    "zb": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_b, "action": "overwrite", "originalDigest": d_a } } },
+                    "zc": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_a, "action": "overwrite", "originalDigest": d_b } } },
+                    "aa": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_c, "action": "overwrite", "originalDigest": d_a } } }
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st: serde_json::Value = serde_json::from_str(&p.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(st["packages"]["base"]["files"][path_str]["layer"], json!(1));
+        assert_eq!(st["packages"]["zb"]["files"][path_str]["layer"], json!(2));
+        assert_eq!(st["packages"]["zc"]["files"][path_str]["layer"], json!(3));
+        assert_eq!(st["packages"]["aa"]["files"][path_str]["layer"], json!(4));
+        for pkg in ["@t/top", "aa", "zc", "zb", "base"] {
+            lpm(&p).args(["remove", pkg]).assert().success();
+        }
+        assert_eq!(p.read_file(path_str), "// U\n");
+        assert!(!p.file_exists("lpm-sources.json"));
+    }
+
+    // Part B: Reverse-named manual-edit gap `@t/za(Create A) -> @t/mb(A->B) -> edit C -> @t/ac(C->A)`
+    // (disk = `A`) must keep `@t/za` at layer 1 and `@t/ac` at layer 3.
+    {
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p.write_file(path_str, "// A\n");
+        p.write_file(&backup_rel("@t/mb", path_str), "// A\n");
+        p.write_file(&backup_rel("@t/ac", path_str), "// C\n");
+        let shadcn_src = |name: &str| {
+            json!({
+                "kind": "shadcn",
+                "url": format!("{}/r/{name}.json", shadcn_server.uri()),
+                "itemDigest": digest_of(name),
+                "itemName": name
+            })
+        };
+        p.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "@t/za": { "version": "1.0.0", "installPath": "src/components/ui", "source": shadcn_src("za"), "files": { path_str: { "source": "ui/shared.tsx", "digest": d_a, "action": "create" } } },
+                    "@t/mb": { "version": "1.0.0", "installPath": "src/components/ui", "source": shadcn_src("mb"), "files": { path_str: { "source": "ui/shared.tsx", "digest": d_b, "action": "overwrite", "originalDigest": d_a } } },
+                    "@t/ac": { "version": "1.0.0", "installPath": "src/components/ui", "source": shadcn_src("ac"), "files": { path_str: { "source": "ui/shared.tsx", "digest": d_a, "action": "overwrite", "originalDigest": d_c } } }
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st: serde_json::Value = serde_json::from_str(&p.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st["packages"]["@t/za"]["files"][path_str]["layer"],
+            json!(1)
+        );
+        assert_eq!(
+            st["packages"]["@t/mb"]["files"][path_str]["layer"],
+            json!(2)
+        );
+        assert_eq!(
+            st["packages"]["@t/ac"]["files"][path_str]["layer"],
+            json!(3)
+        );
+    }
+
+    // Part C: Two convergent roots (`nd: U->Y`, `ng: EDIT->Y`, `nc: Y->X`, disk = `X`)
+    // must place `nc` at layer 3 above both `nd` and `ng`.
+    {
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p.write_file(path_str, "// X\n");
+        p.write_file(&backup_rel("nd", path_str), "// U\n");
+        p.write_file(&backup_rel("ng", path_str), "// EDIT\n");
+        p.write_file(&backup_rel("nc", path_str), "// Y\n");
+        p.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "nd": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_y, "action": "overwrite", "originalDigest": d_u } } },
+                    "ng": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_y, "action": "overwrite", "originalDigest": d_edit } } },
+                    "nc": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_x, "action": "overwrite", "originalDigest": d_y } } }
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st: serde_json::Value = serde_json::from_str(&p.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(st["packages"]["nc"]["files"][path_str]["layer"], json!(3));
+    }
+
+    // Part D: Dead root into live cycle (`pkg_c: C->A`, `pkg_m: B->A`, `pkg_z: A->B`, disk = `B`)
+    // and live cycle + dead branch (`z-cycle: A->B`, `m-top: B->A`, `a-dead: A->D`, disk = `A`).
+    {
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p.write_file(path_str, "// B\n");
+        p.write_file(&backup_rel("pkg_c", path_str), "// C\n");
+        p.write_file(&backup_rel("pkg_m", path_str), "// B\n");
+        p.write_file(&backup_rel("pkg_z", path_str), "// A\n");
+        p.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "pkg_c": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_a, "action": "overwrite", "originalDigest": d_c } } },
+                    "pkg_m": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_a, "action": "overwrite", "originalDigest": d_b } } },
+                    "pkg_z": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_b, "action": "overwrite", "originalDigest": d_a } } }
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st: serde_json::Value = serde_json::from_str(&p.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st["packages"]["pkg_z"]["files"][path_str]["layer"],
+            json!(3)
+        );
+
+        let p2 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p2,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p2.write_file(path_str, "// A\n");
+        p2.write_file(&backup_rel("z-cycle", path_str), "// A\n");
+        p2.write_file(&backup_rel("m-top", path_str), "// B\n");
+        p2.write_file(&backup_rel("a-dead", path_str), "// A\n");
+        p2.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "z-cycle": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_b, "action": "overwrite", "originalDigest": d_a } } },
+                    "m-top": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_a, "action": "overwrite", "originalDigest": d_b } } },
+                    "a-dead": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_d, "action": "overwrite", "originalDigest": d_a } } }
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p2)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st2: serde_json::Value =
+            serde_json::from_str(&p2.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st2["packages"]["m-top"]["files"][path_str]["layer"],
+            json!(3)
+        );
+    }
+
+    // Part E: Two native `Create(Y)` separated by `nb(Ow Y->X)` (disk = `Y`)
+    // must never merge both native `Create`s into layer 1.
+    {
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p.write_file(path_str, "// Y\n");
+        p.write_file(&backup_rel("nb", path_str), "// Y\n");
+        p.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "nc": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_y, "action": "create" } } },
+                    "nb": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_x, "action": "overwrite", "originalDigest": d_y } } },
+                    "nf": { "version": "1.0.0", "installPath": "src/components/ui", "files": { path_str: { "source": "shared.tsx", "digest": d_y, "action": "create" } } }
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st: serde_json::Value = serde_json::from_str(&p.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(st["packages"]["nc"]["files"][path_str]["layer"], json!(1));
+        assert_eq!(st["packages"]["nb"]["files"][path_str]["layer"], json!(2));
+        assert_eq!(st["packages"]["nf"]["files"][path_str]["layer"], json!(3));
+    }
+}
+
+#[tokio::test]
+async fn relink_retire_dry_run_transferred_skip_and_case_aliased_top_drop_maintain_parity() {
+    use sha2::{Digest as _, Sha256};
+
+    let backup_rel = |pkg: &str, path: &str| {
+        let mut h = Sha256::new();
+        h.update(pkg.as_bytes());
+        h.update([0]);
+        h.update(path.as_bytes());
+        format!(
+            ".lpm/added-source-backups/{}.bak",
+            hex::encode(h.finalize())
+        )
+    };
+
+    let shadcn_server = MockServer::start().await;
+    let a_files = std::sync::Arc::new(std::sync::Mutex::new(
+        json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// A\n" }]),
+    ));
+    let b_files = std::sync::Arc::new(std::sync::Mutex::new(
+        json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// B\n" }]),
+    ));
+    let c_files = std::sync::Arc::new(std::sync::Mutex::new(
+        json!([{ "path": "ui/other.tsx", "type": "registry:ui", "content": "// C\n" }]),
+    ));
+    for (name, store) in [
+        ("a", a_files.clone()),
+        ("b", b_files.clone()),
+        ("c", c_files.clone()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/r/{name}.json")))
+            .respond_with(move |_req: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "name": name,
+                    "type": "registry:ui",
+                    "files": *store.lock().unwrap()
+                }))
+            })
+            .mount(&shadcn_server)
+            .await;
+    }
+
+    // Part A: Self-same Overwrite(X->X) below Overwrite(X->B) rejects tampered B backup
+    // in BOTH dry-run AND real delivery.
+    {
+        *a_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// X\n" }]);
+        *b_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// B\n" }]);
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p.write_file("src/components/ui/shared.tsx", "// X\n");
+        lpm(&p)
+            .args([
+                "add",
+                "@t/a",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p)
+            .args([
+                "add",
+                "@t/b",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        p.write_file(
+            &backup_rel("@t/b", "src/components/ui/shared.tsx"),
+            "// TAMPER\n",
+        );
+        *a_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// A2\n" }]);
+        let dry = lpm(&p)
+            .args([
+                "add",
+                "@t/a",
+                "--force",
+                "--dry-run",
+                "--json",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        let real = lpm(&p)
+            .args([
+                "add",
+                "@t/a",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        assert!(!dry.status.success());
+        assert!(!real.status.success());
+    }
+
+    // Part B: `Create(A)` below `Overwrite(A->B)` with tampered B backup rejects
+    // BOTH dry-run AND real delivery (retire_validated_backup integrity check).
+    {
+        *a_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// A\n" }]);
+        *b_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// B\n" }]);
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        lpm(&p)
+            .args(["add", "@t/a", "--yes", "--no-install-deps", "--no-skills"])
+            .assert()
+            .success();
+        lpm(&p)
+            .args([
+                "add",
+                "@t/b",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        p.write_file(
+            &backup_rel("@t/b", "src/components/ui/shared.tsx"),
+            "// TAMPER\n",
+        );
+        *a_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// A2\n" }]);
+        let dry = lpm(&p)
+            .args([
+                "add",
+                "@t/a",
+                "--force",
+                "--dry-run",
+                "--json",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        let real = lpm(&p)
+            .args([
+                "add",
+                "@t/a",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        assert!(!dry.status.success());
+        assert!(!real.status.success());
+    }
+
+    // Part C: Dry-run Pre-Pass-2 catches tampered lower drop into surviving Pass-1 writer,
+    // AND succeeds when transferring a valid skipped file from `@t/a` to `@t/c` while `@t/b` drops it.
+    {
+        *a_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// A\n" }]);
+        *b_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// B\n" }]);
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p.write_file("src/components/ui/shared.tsx", "// U\n");
+        lpm(&p)
+            .args([
+                "add",
+                "@t/a",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p)
+            .args([
+                "add",
+                "@t/b",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        p.write_file(
+            &backup_rel("@t/a", "src/components/ui/shared.tsx"),
+            "// TAMPER\n",
+        );
+        *a_files.lock().unwrap() =
+            json!([{ "path": "ui/a-only.tsx", "type": "registry:ui", "content": "// AONLY\n" }]);
+        *b_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// B2\n" }]);
+        let dry = lpm(&p)
+            .args([
+                "add",
+                "@t/a",
+                "@t/b",
+                "--dry-run",
+                "--json",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        let real = lpm(&p)
+            .args([
+                "add",
+                "@t/a",
+                "@t/b",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !dry.status.success(),
+            "dry-run must validate dropped lower backup into Pass-1 writer"
+        );
+        assert!(!real.status.success());
+
+        // Valid transfer from @t/a to @t/c (skipped) while @t/b drops it.
+        *a_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// Y\n" }]);
+        *b_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// X\n" }]);
+        *c_files.lock().unwrap() =
+            json!([{ "path": "ui/other.tsx", "type": "registry:ui", "content": "// C\n" }]);
+        let p2 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p2,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        lpm(&p2)
+            .args(["add", "@t/b", "--yes", "--no-install-deps", "--no-skills"])
+            .assert()
+            .success();
+        lpm(&p2)
+            .args([
+                "add",
+                "@t/a",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p2)
+            .args(["add", "@t/c", "--yes", "--no-install-deps", "--no-skills"])
+            .assert()
+            .success();
+        *a_files.lock().unwrap() =
+            json!([{ "path": "ui/a-only.tsx", "type": "registry:ui", "content": "// A\n" }]);
+        *b_files.lock().unwrap() =
+            json!([{ "path": "ui/b-only.tsx", "type": "registry:ui", "content": "// B\n" }]);
+        *c_files.lock().unwrap() = json!([
+            { "path": "ui/other.tsx", "type": "registry:ui", "content": "// C\n" },
+            { "path": "ui/shared.tsx", "type": "registry:ui", "content": "// Y\n" }
+        ]);
+        lpm(&p2)
+            .args([
+                "add",
+                "@t/a",
+                "@t/b",
+                "@t/c",
+                "--dry-run",
+                "--json",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p2)
+            .args([
+                "add",
+                "@t/a",
+                "@t/b",
+                "@t/c",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+    }
+
+    // Part D (case-insensitive fs): Case-aliased top-layer drop restores lower layer cleanly.
+    let probe = TempProject::empty(r#"{"name":"probe","version":"1.0.0"}"#);
+    probe.write_file("probe.txt", "1");
+    if probe.path().join("PROBE.TXT").exists() {
+        *a_files.lock().unwrap() =
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// LOW\n" }]);
+        *b_files.lock().unwrap() =
+            json!([{ "path": "ui/Shared.tsx", "type": "registry:ui", "content": "// HIGH\n" }]);
+        let p3 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p3,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        lpm(&p3)
+            .args(["add", "@t/a", "--yes", "--no-install-deps", "--no-skills"])
+            .assert()
+            .success();
+        lpm(&p3)
+            .args([
+                "add",
+                "@t/b",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        *b_files.lock().unwrap() =
+            json!([{ "path": "ui/other.tsx", "type": "registry:ui", "content": "// OTHER\n" }]);
+        lpm(&p3)
+            .args([
+                "add",
+                "@t/a",
+                "@t/b",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        assert_eq!(
+            p3.read_file("src/components/ui/shared.tsx"),
+            "// LOW\n",
+            "dropping case-aliased top layer while lower layer survives must restore lower bytes"
+        );
+        assert!(
+            !p3.file_exists(&backup_rel("@t/b", "src/components/ui/Shared.tsx")),
+            "dropped case-aliased top layer backup must not be orphaned"
+        );
+    }
+}

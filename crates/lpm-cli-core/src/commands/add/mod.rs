@@ -309,8 +309,29 @@ fn validate_destination_plan(
         {
             let manifest_path =
                 crate::added_sources_state::manifest_path_for_file(project_dir, &resolved);
-            let owned_by_package = previous_package_record
-                .is_some_and(|record| record.files.contains_key(&manifest_path));
+            let owned_by_package = if let Some(record) = previous_package_record {
+                if record.files.contains_key(&manifest_path) {
+                    true
+                } else {
+                    let target_id = shadcn::adapter::portable_manifest_identity(&manifest_path);
+                    let mut aliased = false;
+                    for old_path in record.files.keys() {
+                        if shadcn::adapter::portable_manifest_identity(old_path) == target_id
+                            && shadcn::adapter::same_physical_manifest_file(
+                                project_root_canonical,
+                                old_path,
+                                &manifest_path,
+                            )?
+                        {
+                            aliased = true;
+                            break;
+                        }
+                    }
+                    aliased
+                }
+            } else {
+                false
+            };
             if !owned_by_package {
                 paths::check_sensitive_root_action(
                     project_root_canonical,
@@ -467,9 +488,23 @@ struct StaleChange {
     changed_in_project: bool,
 }
 
+fn index_record_files_by_id(
+    record: &crate::added_sources_state::AddedSourceRecord,
+) -> HashMap<String, Vec<PathBuf>> {
+    let mut by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for path in record.files.keys() {
+        by_id
+            .entry(shadcn::adapter::portable_manifest_identity(path))
+            .or_default()
+            .push(path.clone());
+    }
+    by_id
+}
+
 fn find_native_previous_file<'a>(
     project_root_canonical: &Path,
     record: &'a crate::added_sources_state::AddedSourceRecord,
+    record_by_id: &HashMap<String, Vec<PathBuf>>,
     declared: &HashSet<PathBuf>,
     manifest_path: &Path,
 ) -> Result<Option<(&'a PathBuf, &'a crate::added_sources_state::AddedSourceFile)>, LpmError> {
@@ -477,13 +512,17 @@ fn find_native_previous_file<'a>(
         return Ok(Some((k, v)));
     }
     let target_id = shadcn::adapter::portable_manifest_identity(manifest_path);
+    let Some(cands) = record_by_id.get(&target_id) else {
+        return Ok(None);
+    };
     let mut best: Option<(&'a PathBuf, &'a crate::added_sources_state::AddedSourceFile)> = None;
-    for (old_path, old_file) in &record.files {
-        if declared.contains(old_path)
-            || shadcn::adapter::portable_manifest_identity(old_path) != target_id
-        {
+    for cand in cands {
+        if declared.contains(cand) {
             continue;
         }
+        let Some((old_path, old_file)) = record.files.get_key_value(cand) else {
+            continue;
+        };
         if shadcn::adapter::same_physical_manifest_file(
             project_root_canonical,
             old_path,
@@ -560,8 +599,9 @@ fn reconcile_stale_source_files(
             continue;
         }
         let mut aliases_declared = false;
-        if let Some(cands) =
-            declared_by_id.get(&shadcn::adapter::portable_manifest_identity(manifest_path))
+        if !force_unshared_paths.contains(manifest_path)
+            && let Some(cands) =
+                declared_by_id.get(&shadcn::adapter::portable_manifest_identity(manifest_path))
         {
             for decl_path in cands {
                 if shadcn::adapter::same_physical_manifest_file(
@@ -2729,7 +2769,32 @@ async fn run_locked(
             .is_some()
             {
                 let mp = crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
-                sensitive_ids.insert(shadcn::adapter::portable_manifest_identity(&mp));
+                let id = shadcn::adapter::portable_manifest_identity(&mp);
+                // Mirror native delivery & preview: backfill only when a
+                // touched sensitive file mixes layered and unlayered owners.
+                let mut has_layered = false;
+                let mut has_unlayered = false;
+                for rec in added_sources_state.packages.values() {
+                    for (other_path, other_f) in &rec.files {
+                        if other_f.action.is_some()
+                            && shadcn::adapter::portable_manifest_identity(other_path) == id
+                            && shadcn::adapter::same_physical_manifest_file(
+                                &project_root_canonical,
+                                other_path,
+                                &mp,
+                            )?
+                        {
+                            if other_f.layer.is_some() {
+                                has_layered = true;
+                            } else {
+                                has_unlayered = true;
+                            }
+                        }
+                    }
+                }
+                if has_layered && has_unlayered {
+                    sensitive_ids.insert(id);
+                }
             }
         }
         let sensitive_check_packages = if sensitive_ids.is_empty() {
@@ -2742,6 +2807,7 @@ async fn run_locked(
                 &project_root_canonical,
                 &sensitive_ids,
                 &mut tmp_packages,
+                &[],
                 &mut empty_prevs,
             )?;
             Some(tmp_packages)
@@ -2750,6 +2816,7 @@ async fn run_locked(
             .as_ref()
             .unwrap_or(&added_sources_state.packages);
         let check_prev_record = check_packages.get(&this_package);
+        let check_prev_by_id = check_prev_record.map(index_record_files_by_id);
         for ((src_rel, dest_rel), dest_path) in files.iter().zip(planned_destinations.iter()) {
             if paths::sensitive_root_target_reason_with_workspace(
                 &project_root_canonical,
@@ -2763,10 +2830,12 @@ async fn run_locked(
             let manifest_path =
                 crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
             let previous_file = check_prev_record
-                .map(|record| {
+                .zip(check_prev_by_id.as_ref())
+                .map(|(record, by_id)| {
                     find_native_previous_file(
                         &project_root_canonical,
                         record,
+                        by_id,
                         &planned_declared_paths,
                         &manifest_path,
                     )
@@ -2849,9 +2918,34 @@ async fn run_locked(
                 .iter()
                 .map(|path| crate::added_sources_state::manifest_path_for_file(project_dir, path))
                 .collect();
+            let mut planned_by_id: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+            for p in &planned_manifest_paths {
+                planned_by_id
+                    .entry(shadcn::adapter::portable_manifest_identity(p))
+                    .or_default()
+                    .push(p);
+            }
             let this_package = target.json_name();
             for (stale_rel, previous_file) in &previous.files {
                 if planned_manifest_paths.contains(stale_rel) {
+                    continue;
+                }
+                let mut aliases_planned = false;
+                if let Some(cands) =
+                    planned_by_id.get(&shadcn::adapter::portable_manifest_identity(stale_rel))
+                {
+                    for planned_path in cands {
+                        if shadcn::adapter::same_physical_manifest_file(
+                            &project_root_canonical,
+                            planned_path,
+                            stale_rel,
+                        )? {
+                            aliases_planned = true;
+                            break;
+                        }
+                    }
+                }
+                if aliases_planned {
                     continue;
                 }
                 let stale_abs = project_root_canonical.join(stale_rel);
@@ -3211,6 +3305,9 @@ async fn run_locked(
                 .push((other_pkg.clone(), other_path.clone()));
         }
     }
+    let previous_record_by_id = previous_package_record
+        .as_ref()
+        .map(index_record_files_by_id);
     // If any declared file mixes layered (`Some(layer)`) and unlayered (`None`)
     // active owners (e.g. merged legacy + v4 state), backfill layers on those
     // touched files before computing shadowing or unwinding.
@@ -3222,10 +3319,12 @@ async fn run_locked(
             let mut has_unlayered = false;
             if let Some(prev_f) = previous_package_record
                 .as_ref()
-                .map(|rec| {
+                .zip(previous_record_by_id.as_ref())
+                .map(|(rec, by_id)| {
                     find_native_previous_file(
                         &project_root_canonical,
                         rec,
+                        by_id,
                         &declared_manifest_paths,
                         mp,
                     )
@@ -3274,6 +3373,7 @@ async fn run_locked(
                 &project_root_canonical,
                 &mixed_ids,
                 &mut added_sources_state.packages,
+                &[package_state_key.as_str()],
                 std::slice::from_mut(&mut previous_package_record),
             )?;
         }
@@ -3296,10 +3396,12 @@ async fn run_locked(
             crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
         let matched_prev = previous_package_record
             .as_ref()
-            .map(|record| {
+            .zip(previous_record_by_id.as_ref())
+            .map(|(record, by_id)| {
                 find_native_previous_file(
                     &project_root_canonical,
                     record,
+                    by_id,
                     &declared_manifest_paths,
                     &manifest_path,
                 )

@@ -1527,6 +1527,18 @@ fn plan_file_removals(
                                 }
                                 (None, _) => {}
                             }
+                            if peer_file.backup_mode.is_none() && file.backup_mode.is_some() {
+                                transfers.push((
+                                    peer_pkg.clone(),
+                                    peer_path.clone(),
+                                    Some((
+                                        file.backup_digest
+                                            .clone()
+                                            .expect("validated overwrite backup digest"),
+                                        file.backup_mode,
+                                    )),
+                                ));
+                            }
                             if exists {
                                 preserved.push(crate::added_sources_state::display_manifest_path(
                                     manifest_path,
@@ -1638,6 +1650,11 @@ fn plan_file_removals(
                                 }
                                 (None, Some(_) | None) => {}
                             }
+                            let merged_mode = if succ_file.backup_digest == file.backup_digest {
+                                succ_file.backup_mode.or(file.backup_mode)
+                            } else {
+                                file.backup_mode
+                            };
                             transfers.push((
                                 succ_pkg.clone(),
                                 succ_path.clone(),
@@ -1645,7 +1662,7 @@ fn plan_file_removals(
                                     file.backup_digest
                                         .clone()
                                         .expect("validated overwrite backup digest"),
-                                    file.backup_mode,
+                                    merged_mode,
                                 )),
                             ));
                         }
@@ -1700,6 +1717,18 @@ fn plan_file_removals(
                             });
                         }
                         (None, _) => {}
+                    }
+                    if succ_file.backup_mode.is_none() && file.backup_mode.is_some() {
+                        transfers.push((
+                            succ_pkg.clone(),
+                            succ_path.clone(),
+                            Some((
+                                file.backup_digest
+                                    .clone()
+                                    .expect("validated overwrite backup digest"),
+                                file.backup_mode,
+                            )),
+                        ));
                     }
                     if exists {
                         preserved.push(crate::added_sources_state::display_manifest_path(

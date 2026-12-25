@@ -243,6 +243,7 @@ pub(super) fn plan_package(
         .iter()
         .map(|d| added_sources_state::manifest_path_for_file(project, d))
         .collect();
+    let previous_by_id = previous.as_ref().map(super::index_record_files_by_id);
     // Mirror `add/mod.rs`: backfill layers on any declared file that mixes
     // layered and unlayered owners so shadowing checks match real delivery.
     {
@@ -254,8 +255,15 @@ pub(super) fn plan_package(
             let mut has_unlayered = false;
             if let Some(prev_f) = previous
                 .as_ref()
-                .map(|rec| {
-                    super::find_native_previous_file(&canonical_project, rec, &declared_all, &mp)
+                .zip(previous_by_id.as_ref())
+                .map(|(rec, by_id)| {
+                    super::find_native_previous_file(
+                        &canonical_project,
+                        rec,
+                        by_id,
+                        &declared_all,
+                        &mp,
+                    )
                 })
                 .transpose()?
                 .flatten()
@@ -301,6 +309,7 @@ pub(super) fn plan_package(
                 &canonical_project,
                 &mixed_ids,
                 &mut state.packages,
+                &[key.as_str()],
                 std::slice::from_mut(&mut previous),
             )?;
         }
@@ -316,10 +325,12 @@ pub(super) fn plan_package(
         declared.insert(manifest_path.clone());
         let matched_prev = previous
             .as_ref()
-            .map(|record| {
+            .zip(previous_by_id.as_ref())
+            .map(|(record, by_id)| {
                 super::find_native_previous_file(
                     &canonical_project,
                     record,
+                    by_id,
                     &declared_all,
                     &manifest_path,
                 )
