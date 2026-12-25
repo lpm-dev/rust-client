@@ -11,8 +11,10 @@ pub(super) const MAX_ENTRY_BYTES: usize = 512 * 1024;
 pub(super) const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const MAX_PENDING_ENTRIES: usize = 64;
 pub(crate) const DEFAULT_WRITER_ACTIVATION_MIN_FILES: usize = 256;
-const JOB_BATCH_MAX_FILES: usize = 16;
-const JOB_BATCH_MAX_BYTES: usize = 128 * 1024;
+const JOB_BATCH_MAX_FILES: usize = 24;
+const JOB_BATCH_MAX_BYTES: usize = 256 * 1024;
+const IDLE_FLUSH_MIN_FILES: usize = 4;
+const IDLE_FLUSH_MIN_BYTES: usize = 32 * 1024;
 const MAX_WRITER_POOLS: usize = 4;
 static ACTIVE_WRITER_POOLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -42,8 +44,15 @@ impl GlobalWriterPool {
         if let Some(existing) = guard.as_ref() {
             return Some(Arc::clone(existing));
         }
-        let max_writers = if cfg!(target_os = "macos") { 4 } else { 8 };
-        let default_count = lpm_common::resources::effective_cpu_count().clamp(2, max_writers);
+        let cpus = lpm_common::resources::effective_cpu_count();
+        let max_writers = if cfg!(target_os = "macos") {
+            4
+        } else if cpus <= 4 {
+            3
+        } else {
+            8
+        };
+        let default_count = cpus.clamp(2, max_writers);
         let count = std::env::var("LPM_INTERNAL_EXTRACT_WRITERS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -848,14 +857,19 @@ impl WriterPool {
         }
         batch.jobs.push(job);
         batch.bytes = batch.bytes.saturating_add(job_bytes);
-        // Dispatch immediately only when a worker is genuinely idle; otherwise
-        // accumulate up to JOB_BATCH_MAX_FILES / JOB_BATCH_MAX_BYTES to avoid
-        // single-file cross-thread context switches when pools share workers.
-        let writer_idle = match &self.global_pool {
-            Some(global) => global.has_idle_worker(),
+        // For the shared global writer pool, require at least a small batch
+        // before waking an idle worker so tiny files don't trigger one condvar
+        // wakeup and context switch per file. Dedicated pools (used by hook
+        // tests) still dispatch immediately when idle.
+        let idle_flush = match &self.global_pool {
+            Some(global) => {
+                global.has_idle_worker()
+                    && (batch.jobs.len() >= IDLE_FLUSH_MIN_FILES
+                        || batch.bytes >= IDLE_FLUSH_MIN_BYTES)
+            }
             None => self.in_flight_batches.load(Ordering::Acquire) < self.worker_count,
         };
-        if writer_idle
+        if idle_flush
             || batch.jobs.len() >= JOB_BATCH_MAX_FILES
             || batch.bytes >= JOB_BATCH_MAX_BYTES
         {

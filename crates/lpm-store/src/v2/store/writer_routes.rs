@@ -71,7 +71,7 @@ fn compressible_many_file_archive() -> Vec<u8> {
     use std::io::Read;
     let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     let mut archive = tar::Builder::new(gzip);
-    let size = 32 * 1024 * 1024;
+    let size = 64 * 1024 * 1024;
     let mut header = tar::Header::new_gnu();
     header.set_size(size);
     header.set_mode(0o644);
@@ -140,7 +140,7 @@ fn small_downloads_that_decode_past_the_buffer_keep_parallel_writers() {
     );
     assert_eq!(
         std::fs::metadata(object.join("large")).unwrap().len(),
-        32 * 1024 * 1024
+        64 * 1024 * 1024
     );
     for index in 0..270 {
         assert_eq!(
@@ -240,7 +240,7 @@ fn parallel_extraction_scans_mid_sized_js_and_shebang_scripts() {
         "package.json".to_string(),
         br#"{"name":"mid-sized-scan","version":"1.0.0","main":"index.js"}"#.to_vec(),
     )];
-    for i in 0..80 {
+    for i in 0..260 {
         entries.push((
             format!("lib/f-{i:03}.js"),
             format!("module.exports = {i};\n").into_bytes(),

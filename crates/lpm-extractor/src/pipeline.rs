@@ -5,9 +5,11 @@ use super::{
     ArchiveEnd, DecompressedLimitReader, ExtractedFileDigest, ExtractionLimits, ExtractionRecord,
     InspectionMode, extract_tar_archive_until,
 };
+use flate2::bufread::GzDecoder as BufReadGzDecoder;
+#[cfg(test)]
 use flate2::read::GzDecoder;
 use lpm_common::LpmError;
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -133,7 +135,9 @@ impl StreamFormat {
 }
 
 type GzipDecoder<R> = DecompressedLimitReader<
-    super::timeline::TimelineReader<GzDecoder<super::timeline::TimelineReader<R>>>,
+    super::timeline::TimelineReader<
+        BufReadGzDecoder<BufReader<super::timeline::TimelineReader<R>>>,
+    >,
 >;
 
 enum SerialDecoder<R> {
@@ -197,8 +201,11 @@ fn serial_decoder<R: Read>(
     let limit = limits.max_decompressed_stream_size();
     match format {
         StreamFormat::Gzip => SerialDecoder::Gzip(Box::new(DecompressedLimitReader::new(
-            super::timeline::TimelineReader::decoded(GzDecoder::new(
-                super::timeline::TimelineReader::input(reader),
+            super::timeline::TimelineReader::decoded(BufReadGzDecoder::new(
+                BufReader::with_capacity(
+                    super::STREAM_INPUT_BUFFER_SIZE,
+                    super::timeline::TimelineReader::input(reader),
+                ),
             )),
             limit,
         ))),
@@ -271,7 +278,7 @@ pub(super) fn extract_private_staging<E: ExtractionRecord>(
                 crate::writers::WriterSetup::Disabled,
                 |signal| {
                     crate::writers::WriterSetup::configured()
-                        .with_minimum_files(4)
+                        .with_minimum_files(32)
                         .with_failure_signal(signal)
                 },
             );
@@ -319,7 +326,7 @@ where
                 crate::writers::WriterSetup::Disabled,
                 |signal| {
                     crate::writers::WriterSetup::configured()
-                        .with_minimum_files(4)
+                        .with_minimum_files(32)
                         .with_failure_signal(signal)
                 },
             );

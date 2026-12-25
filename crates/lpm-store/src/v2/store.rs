@@ -126,7 +126,7 @@ struct FileCasFinishContext<'a> {
 
 /// Bytes read from a tarball file at a time. A larger buffer than the
 /// default 8 KiB cuts read syscalls for multi-megabyte tarballs.
-const TARBALL_FILE_READ_BUFFER_BYTES: usize = 64 * 1024;
+const TARBALL_FILE_READ_BUFFER_BYTES: usize = lpm_extractor::STREAM_INPUT_BUFFER_SIZE;
 
 fn tarball_file_reader(file: std::fs::File) -> std::io::BufReader<std::fs::File> {
     std::io::BufReader::with_capacity(TARBALL_FILE_READ_BUFFER_BYTES, file)
@@ -3616,6 +3616,22 @@ impl Store {
     /// per-source-file disk re-read of the unfused path.
     pub fn extract_object(&self, sri: &str, tarball_data: &[u8]) -> Result<PathBuf, LpmError> {
         Ok(self.extract_object_with_timings(sri, tarball_data)?.0)
+    }
+
+    /// Extract an owned in-memory tarball into `objects/<sri>`, allowing
+    /// `lpm-extractor` to release the compressed bytes before tar walking and
+    /// route contended >16 MiB decodes through the parallel pipelined fallback.
+    pub fn extract_object_from_owned_bytes(
+        &self,
+        sri: &str,
+        tarball_data: Vec<u8>,
+    ) -> Result<PathBuf, LpmError> {
+        self.extract_object_from_input_with_policy(
+            sri,
+            TarballInput::OwnedBytes(tarball_data),
+            self.object_integrity_policy,
+        )
+        .map(|(object, _)| object.path)
     }
 
     /// Same as [`Self::extract_object`] plus a [`StageTimings`]

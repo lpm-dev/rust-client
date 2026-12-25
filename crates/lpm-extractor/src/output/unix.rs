@@ -1,13 +1,42 @@
 use crate::{ExtractedDirStamp, ExtractedFileStamp, ExtractionRecord, PathLedgerBudget};
 use lpm_common::LpmError;
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
+
+/// Randomized `HashMap` keyed by raw normalized byte slices so lookups avoid
+/// `Path::components()` / `compare_components` while preserving HashDoS
+/// resistance from `std`'s `RandomState`.
+type BytePathMap<V> = HashMap<Box<[u8]>, V>;
+
+#[inline]
+fn path_from_bytes(bytes: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(bytes))
+}
+
+#[inline]
+fn cmp_path_segments(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    a.split(|&c| c == b'/').cmp(b.split(|&c| c == b'/'))
+}
+
+#[inline]
+fn is_path_prefix(path: &[u8], prefix: &[u8]) -> bool {
+    path == prefix
+        || (path.len() > prefix.len() && path.starts_with(prefix) && path[prefix.len()] == b'/')
+}
+
+#[inline]
+fn parent_bytes_of(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(pos) => &path[..pos],
+        None => b"",
+    }
+}
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(crate) struct Identity {
@@ -80,7 +109,7 @@ struct LruNode {
 struct ParentCache {
     nodes: Vec<Option<LruNode>>,
     free_slots: Vec<usize>,
-    index: HashMap<PathBuf, usize>,
+    index: BytePathMap<usize>,
     head: Option<usize>,
     tail: Option<usize>,
     capacity: usize,
@@ -92,7 +121,7 @@ impl ParentCache {
         Self {
             nodes: Vec::with_capacity(initial),
             free_slots: Vec::new(),
-            index: HashMap::with_capacity(initial),
+            index: BytePathMap::with_capacity(initial),
             head: None,
             tail: None,
             capacity,
@@ -129,8 +158,8 @@ impl ParentCache {
         node.parent
     }
 
-    fn take(&mut self, path: &Path) -> Option<Parent> {
-        let slot = self.index.remove(path)?;
+    fn take(&mut self, path_bytes: &[u8]) -> Option<Parent> {
+        let slot = self.index.remove(path_bytes)?;
         Some(self.unlink(slot))
     }
 
@@ -138,15 +167,16 @@ impl ParentCache {
         if self.capacity == 0 {
             return;
         }
-        if let Some(existing) = self.index.remove(&parent.path) {
+        let parent_bytes = parent.path.as_os_str().as_bytes();
+        if let Some(existing) = self.index.remove(parent_bytes) {
             let _ = self.unlink(existing);
         } else if self.index.len() >= self.capacity
             && let Some(lru_slot) = self.tail
         {
             let evicted = self.unlink(lru_slot);
-            self.index.remove(&evicted.path);
+            self.index.remove(evicted.path.as_os_str().as_bytes());
         }
-        let path_key = parent.path.clone();
+        let path_key: Box<[u8]> = parent_bytes.into();
         let old_head = self.head;
         let node = LruNode {
             parent,
@@ -178,7 +208,7 @@ pub(crate) struct OutputTree {
     visible_root_path: PathBuf,
     root: Arc<File>,
     root_identity: Identity,
-    directories: HashMap<PathBuf, DirectoryRecord>,
+    directories: BytePathMap<DirectoryRecord>,
     directory_identities: HashMap<Identity, PathBuf>,
     parent: Option<Parent>,
     recent_parents: Arc<Mutex<ParentCache>>,
@@ -213,7 +243,7 @@ impl OutputTree {
             visible_root_path,
             root: Arc::new(root),
             root_identity,
-            directories: HashMap::with_capacity(16),
+            directories: BytePathMap::with_capacity(16),
             directory_identities,
             parent: None,
             recent_parents: Arc::new(Mutex::new(ParentCache::with_capacity(
@@ -238,34 +268,35 @@ impl OutputTree {
         path: &Path,
         budget: &mut PathLedgerBudget,
     ) -> Result<(), LpmError> {
-        let parent = path.parent().unwrap_or(Path::new(""));
-        if parent.as_os_str().is_empty() {
+        let parent_bytes = parent_bytes_of(path.as_os_str().as_bytes());
+        if parent_bytes.is_empty() {
             self.park_current_parent();
             return Ok(());
         }
         if self
             .parent
             .as_ref()
-            .is_some_and(|cached| cached.path == parent)
+            .is_some_and(|cached| cached.path.as_os_str().as_bytes() == parent_bytes)
         {
             return Ok(());
         }
+        let parent = path_from_bytes(parent_bytes);
         self.park_current_parent();
         let taken = self
             .recent_parents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take(parent);
+            .take(parent_bytes);
         if let Some(cached) = taken
             && self
                 .directories
-                .get(parent)
+                .get(parent_bytes)
                 .is_some_and(|record| record.identity == cached.identity)
         {
             self.parent = Some(cached);
             return Ok(());
         }
-        if let Some(record) = self.directories.get(parent) {
+        if let Some(record) = self.directories.get(parent_bytes) {
             let opened = match open_known_parent(&self.root, parent) {
                 Ok(opened) => opened,
                 Err(error) if is_descriptor_exhaustion(&error) => {
@@ -301,40 +332,45 @@ impl OutputTree {
             }
         }
         let mut current: Option<Arc<File>> = None;
-        let mut prefix = PathBuf::with_capacity(parent.as_os_str().len());
+        let mut prefix = PathBuf::with_capacity(parent_bytes.len());
         let mut identity = self.root_identity;
         // Start from the deepest ancestor already open in `recent_parents` so
         // sibling subdirectories avoid re-opening every ancestor from root.
-        let mut start_ancestor: Option<&Path> = None;
+        let mut start_ancestor: Option<&[u8]> = None;
         {
             let recent = self
                 .recent_parents
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for ancestor in parent.ancestors().skip(1) {
-                if ancestor.as_os_str().is_empty() {
+            let mut ancestor_bytes = parent_bytes;
+            while let Some(pos) = ancestor_bytes.iter().rposition(|&b| b == b'/') {
+                ancestor_bytes = &ancestor_bytes[..pos];
+                if ancestor_bytes.is_empty() {
                     break;
                 }
-                let Some(record) = self.directories.get(ancestor) else {
+                let Some(record) = self.directories.get(ancestor_bytes) else {
                     continue;
                 };
                 if let Some((file, cached_identity)) = recent
                     .index
-                    .get(ancestor)
+                    .get(ancestor_bytes)
                     .and_then(|&slot| recent.nodes.get(slot).and_then(Option::as_ref))
                     .filter(|node| node.parent.identity == record.identity)
                     .map(|node| (Arc::clone(&node.parent.file), node.parent.identity))
                 {
                     current = Some(file);
-                    prefix.push(ancestor);
+                    prefix.push(path_from_bytes(ancestor_bytes));
                     identity = cached_identity;
-                    start_ancestor = Some(ancestor);
+                    start_ancestor = Some(ancestor_bytes);
                     break;
                 }
             }
         }
         let mut remaining_components = match start_ancestor {
-            Some(ancestor) => parent.strip_prefix(ancestor).unwrap_or(parent).components(),
+            Some(ancestor) => parent
+                .strip_prefix(path_from_bytes(ancestor))
+                .unwrap_or(parent)
+                .components(),
             None => parent.components(),
         }
         .peekable();
@@ -342,7 +378,8 @@ impl OutputTree {
             prefix.push(component);
             let name = CString::new(component.as_os_str().as_bytes()).map_err(invalid_path)?;
             let base = current.as_deref().unwrap_or(&self.root).as_raw_fd();
-            let known = self.directories.get(&prefix);
+            let prefix_bytes = prefix.as_os_str().as_bytes();
+            let known = self.directories.get(prefix_bytes);
             let open_or_retry = || match open_directory(base, &name) {
                 Ok(next) => Ok(next),
                 Err(error) if is_descriptor_exhaustion(&error) => {
@@ -411,7 +448,7 @@ impl OutputTree {
                     )));
                 }
                 self.directories
-                    .insert(prefix.clone(), DirectoryRecord { identity, created });
+                    .insert(prefix_bytes.into(), DirectoryRecord { identity, created });
                 self.directory_identities.insert(identity, prefix.clone());
             }
             let next_arc = Arc::new(next);
@@ -507,7 +544,7 @@ impl OutputTree {
             prefix.push(component);
             let record = self
                 .directories
-                .get(&prefix)
+                .get(prefix.as_os_str().as_bytes())
                 .ok_or_else(|| changed_directory(&prefix))?;
             let name = CString::new(component.as_os_str().as_bytes()).map_err(invalid_path)?;
             let next = open_directory(current.as_ref().unwrap_or(&self.root).as_raw_fd(), &name)
@@ -534,33 +571,34 @@ impl OutputTree {
             recent.capacity
         };
         self.validate_root()?;
-        let mut sorted: Vec<(&Path, Identity)> = self
+        let mut sorted: Vec<(&[u8], Identity)> = self
             .directories
             .iter()
-            .map(|(path, record)| (path.as_path(), record.identity))
+            .map(|(path, record)| (path.as_ref(), record.identity))
             .collect();
-        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        sorted.sort_unstable_by(|a, b| cmp_path_segments(a.0, b.0));
 
         let mut stamps = Some(Vec::with_capacity(sorted.len()));
-        let mut stack: Vec<(&Path, File)> = Vec::new();
+        let mut stack: Vec<(&[u8], File)> = Vec::new();
 
-        for (index, &(path, expected_identity)) in sorted.iter().enumerate() {
-            let parent_path = path.parent().unwrap_or(Path::new(""));
-            while let Some((top_path, _)) = stack.last() {
-                if parent_path == *top_path || parent_path.starts_with(top_path) {
+        for (index, &(path_bytes, expected_identity)) in sorted.iter().enumerate() {
+            let path = path_from_bytes(path_bytes);
+            let parent_bytes = parent_bytes_of(path_bytes);
+            while let Some((top_bytes, _)) = stack.last() {
+                if is_path_prefix(parent_bytes, top_bytes) {
                     break;
                 }
                 stack.pop();
             }
             let next_is_descendant = sorted
                 .get(index + 1)
-                .is_some_and(|(next_path, _)| next_path.starts_with(path));
-            let direct_parent_fd = if parent_path.as_os_str().is_empty() {
+                .is_some_and(|(next_bytes, _)| is_path_prefix(next_bytes, path_bytes));
+            let direct_parent_fd = if parent_bytes.is_empty() {
                 Some(self.root.as_raw_fd())
             } else {
                 stack
                     .last()
-                    .filter(|(top_path, _)| *top_path == parent_path)
+                    .filter(|(top_bytes, _)| *top_bytes == parent_bytes)
                     .map(|(_, dir)| dir.as_raw_fd())
             };
 
@@ -647,7 +685,7 @@ impl OutputTree {
                     }
                 }
                 if next_is_descendant && stack.len() < validate_stack_cap {
-                    stack.push((path, directory));
+                    stack.push((path_bytes, directory));
                 }
             }
         }
@@ -699,7 +737,7 @@ impl OutputTree {
         let mut created = self
             .directories
             .iter()
-            .filter_map(|(path, record)| record.created.then_some(path.as_path()))
+            .filter_map(|(path, record)| record.created.then_some(path_from_bytes(path)))
             .collect::<Vec<_>>();
         created.sort_unstable_by_key(|path| std::cmp::Reverse(path.components().count()));
         for path in created {
@@ -717,7 +755,7 @@ impl OutputTree {
                     && metadata.st_mode & libc::S_IFMT == libc::S_IFDIR
                     && self
                         .directories
-                        .get(path)
+                        .get(path.as_os_str().as_bytes())
                         .is_some_and(|record| record.identity == Identity::from_stat(&metadata))
                 {
                     let _ = unlink(base, &name, libc::AT_REMOVEDIR);
@@ -1241,15 +1279,15 @@ mod parent_cache_tests {
         cache.insert(dummy_parent(&file, "c", 3));
 
         // Promote `a` by taking and re-inserting it, then insert `d` so `b` is evicted.
-        let promoted = cache.take(Path::new("a")).unwrap();
+        let promoted = cache.take(b"a").unwrap();
         assert_eq!(promoted.identity.inode, 1);
         cache.insert(promoted);
         cache.insert(dummy_parent(&file, "d", 4));
 
-        assert!(cache.take(Path::new("b")).is_none());
-        assert_eq!(cache.take(Path::new("a")).unwrap().identity.inode, 1);
-        assert_eq!(cache.take(Path::new("c")).unwrap().identity.inode, 3);
-        assert_eq!(cache.take(Path::new("d")).unwrap().identity.inode, 4);
+        assert!(cache.take(b"b").is_none());
+        assert_eq!(cache.take(b"a").unwrap().identity.inode, 1);
+        assert_eq!(cache.take(b"c").unwrap().identity.inode, 3);
+        assert_eq!(cache.take(b"d").unwrap().identity.inode, 4);
     }
 
     #[test]

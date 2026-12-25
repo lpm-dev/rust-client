@@ -23,6 +23,8 @@ mod system_buffer;
 mod timeline;
 mod writers;
 
+use flate2::bufread::GzDecoder as BufReadGzDecoder;
+#[cfg(test)]
 use flate2::read::GzDecoder;
 use lpm_common::{Integrity, LpmError};
 pub use npm_tar::NpmTarStream;
@@ -467,6 +469,24 @@ fn bytes_to_path(bytes: Vec<u8>) -> Result<PathBuf, LpmError> {
 }
 
 fn validate_tar_path(path: &Path, limits: TarArchiveLimits) -> Result<(), LpmError> {
+    #[cfg(unix)]
+    let depth = {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = path.as_os_str().as_bytes();
+        // Fast path for clean relative slash-separated paths (99.9%+ of npm
+        // tar entries): count segments without building `Path::components()`.
+        if !bytes.is_empty()
+            && bytes[0] != b'/'
+            && bytes[bytes.len() - 1] != b'/'
+            && !bytes.windows(2).any(|w| w == b"//")
+            && !bytes.split(|&b| b == b'/').any(|seg| seg == b".")
+        {
+            bytes.iter().filter(|&&b| b == b'/').count() + 1
+        } else {
+            path.components().count()
+        }
+    };
+    #[cfg(not(unix))]
     let depth = path.components().count();
     if depth > limits.max_path_depth {
         return Err(LpmError::Archive(format!(
@@ -523,23 +543,42 @@ fn decompress_gzip(compressed: &[u8]) -> Result<Vec<u8>, LpmError> {
 /// callers that want a tighter cap can apply their own.
 const MAX_BUFFERED_COMPRESSED_SIZE: u64 = 500 * 1024 * 1024;
 
-/// Compressed-input ceiling for file-backed install extraction.
-///
-/// Small npm archives keep the libdeflate fast path. Larger archives fall
-/// back to streaming decompression without retaining their full compressed
-/// body in memory.
-pub const MAX_HYBRID_BUFFERED_COMPRESSED_SIZE: u64 = 8 * 1024 * 1024;
+/// Shared compressed-input buffer size for streaming gzip decoders and
+/// file-backed tarball readers (`128 KiB` balances L2 cache locality on 512 KiB
+/// L2 ARM64 cores with low `read()` / inflate restart overhead and avoids
+/// double-buffering when paired with `BufReader<File>` of the same capacity).
+pub const STREAM_INPUT_BUFFER_SIZE: usize = 128 * 1024;
+
+/// Compressed-input ceiling for file-backed install extraction on hosts with at
+/// least 4 GiB of effective memory. Constrained hosts (< 4 GiB) stay at 8 MiB
+/// via [`effective_hybrid_buffered_compressed_size`].
+pub const MAX_HYBRID_BUFFERED_COMPRESSED_SIZE: u64 = 24 * 1024 * 1024;
+const SMALL_HOST_HYBRID_BUFFERED_COMPRESSED_SIZE: u64 = 8 * 1024 * 1024;
 
 /// Maximum decompressed output held by the buffered libdeflate path.
 const MAX_BUFFERED_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
 
 /// Largest decoded size [`file_fits_buffered_extraction`] admits on constrained
-/// hosts. Hosts with at least 4 GiB of effective memory admit up to 16 MiB so
-/// mid-sized archives stay on `libdeflate` while bounding 4-way peak decode RSS.
+/// hosts (< 4 GiB).
 const MAX_ROUTED_BUFFERED_DECODE_SIZE: usize = 8 * 1024 * 1024;
-const LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 16 * 1024 * 1024;
+/// Largest decoded size [`file_fits_buffered_extraction`] admits on hosts with
+/// at least 4 GiB of effective memory (gated by [`LARGE_DECODE_GATE`] above
+/// [`LARGE_DECODE_GATE_THRESHOLD_BYTES`] so at most one 16–48 MiB buffered
+/// decode is resident at once across all workers).
+const LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 48 * 1024 * 1024;
+const LARGE_DECODE_GATE_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
-fn effective_routed_buffered_decode_size() -> usize {
+/// Effective compressed-input ceiling for file-backed buffered extraction.
+pub fn effective_hybrid_buffered_compressed_size() -> u64 {
+    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+    match lpm_common::resources::effective_memory_limit_bytes() {
+        Some(bytes) if bytes < FOUR_GIB => SMALL_HOST_HYBRID_BUFFERED_COMPRESSED_SIZE,
+        _ => MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
+    }
+}
+
+/// Effective decoded-size ceiling routed to buffered `libdeflate` extraction.
+pub fn effective_routed_buffered_decode_size() -> usize {
     const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
     match lpm_common::resources::effective_memory_limit_bytes() {
         Some(bytes) if bytes < FOUR_GIB => MAX_ROUTED_BUFFERED_DECODE_SIZE,
@@ -556,11 +595,23 @@ pub fn file_fits_buffered_extraction(file: &std::fs::File) -> bool {
     let Ok(metadata) = file.metadata() else {
         return false;
     };
-    if !metadata.is_file() || metadata.len() > MAX_HYBRID_BUFFERED_COMPRESSED_SIZE {
+    if !metadata.is_file() || metadata.len() > effective_hybrid_buffered_compressed_size() {
         return false;
     }
     let decode_cap = effective_routed_buffered_decode_size();
-    gzip_declared_size(file, metadata.len()).is_none_or(|declared| declared as usize <= decode_cap)
+    gzip_declared_size(file, metadata.len()).is_none_or(|declared| {
+        let declared = declared as usize;
+        if declared > decode_cap {
+            return false;
+        }
+        // Advisory pre-check: if another worker already holds the single >16 MiB
+        // buffered-decode slot, route straight to the pipelined decoder (which
+        // keeps parallel writers and bounded 1.3 MiB buffers) instead of reading
+        // up to 24 MiB into memory only to lose the gate inside decode. (The
+        // authoritative gate acquisition happens inside libdeflate decode, with
+        // an owned-buffer pipelined fallback for concurrent callers that race.)
+        declared <= LARGE_DECODE_GATE_THRESHOLD_BYTES || LARGE_DECODE_GATE.has_available(1)
+    })
 }
 
 /// The decoded size (mod 2^32) a gzip file's trailer declares, read without
@@ -640,6 +691,7 @@ enum BufferedGzipDecode<'a> {
 struct BufferedGzipOutput<'a> {
     data: system_buffer::SystemBuffer,
     _budget: AllocBudgetGuard<'a>,
+    _large_gate: Option<AllocBudgetGuard<'a>>,
 }
 
 impl BufferedGzipOutput<'_> {
@@ -688,13 +740,32 @@ fn decompress_gzip_libdeflate_with_limits(
     compressed: &[u8],
     limits: ExtractionLimits,
 ) -> Result<BufferedGzipDecode<'static>, LpmError> {
-    decompress_gzip_libdeflate_with_limits_and_budget(compressed, limits, &EXTRACT_BUDGET)
+    decompress_gzip_libdeflate_with_limits_and_budget_and_gate(
+        compressed,
+        limits,
+        &EXTRACT_BUDGET,
+        &LARGE_DECODE_GATE,
+    )
 }
 
 fn decompress_gzip_libdeflate_with_limits_and_budget<'a>(
     compressed: &[u8],
     limits: ExtractionLimits,
     extract_budget: &'a AllocBudget,
+) -> Result<BufferedGzipDecode<'a>, LpmError> {
+    decompress_gzip_libdeflate_with_limits_and_budget_and_gate(
+        compressed,
+        limits,
+        extract_budget,
+        &LARGE_DECODE_GATE,
+    )
+}
+
+fn decompress_gzip_libdeflate_with_limits_and_budget_and_gate<'a>(
+    compressed: &[u8],
+    limits: ExtractionLimits,
+    extract_budget: &'a AllocBudget,
+    large_decode_gate: &'a AllocBudget,
 ) -> Result<BufferedGzipDecode<'a>, LpmError> {
     if compressed.len() < 18 {
         return Err(LpmError::Archive(
@@ -730,6 +801,18 @@ fn decompress_gzip_libdeflate_with_limits_and_budget<'a>(
         isize_hint
     };
 
+    // Keep at most one >16 MiB buffered decode resident across all workers so
+    // raising the libdeflate ceiling to 48 MiB never stacks peak RSS. Lock
+    // ordering is strictly LARGE_DECODE_GATE (non-blocking) -> extract_budget.
+    let mut large_gate = if capacity > LARGE_DECODE_GATE_THRESHOLD_BYTES {
+        let Some(gate) = large_decode_gate.try_acquire_immediate(1) else {
+            return Ok(BufferedGzipDecode::NeedsStreaming);
+        };
+        Some(gate)
+    } else {
+        None
+    };
+
     // Keep input and output reserved together until decoding succeeds. An owned
     // input can then be dropped and its share released before tar walking. If
     // the required reservation exceeds the container budget, fall back to
@@ -758,6 +841,7 @@ fn decompress_gzip_libdeflate_with_limits_and_budget<'a>(
                     return Ok(BufferedGzipDecode::Decoded(BufferedGzipOutput {
                         data: output,
                         _budget: budget,
+                        _large_gate: large_gate,
                     }));
                 }
                 Err(libdeflater::DecompressionError::InsufficientSpace) => {
@@ -771,6 +855,12 @@ fn decompress_gzip_libdeflate_with_limits_and_budget<'a>(
                     drop(output);
                     capacity = capacity.saturating_mul(2).min(max_buffered);
                     drop(budget);
+                    if capacity > LARGE_DECODE_GATE_THRESHOLD_BYTES && large_gate.is_none() {
+                        let Some(gate) = large_decode_gate.try_acquire_immediate(1) else {
+                            return Ok(BufferedGzipDecode::NeedsStreaming);
+                        };
+                        large_gate = Some(gate);
+                    }
                     let Some(grown_budget) = extract_budget
                         .try_acquire(capacity.saturating_add(compressed.len()) as u64)
                     else {
@@ -817,6 +907,14 @@ static EXTRACT_BUDGET: std::sync::LazyLock<AllocBudget> = std::sync::LazyLock::n
     AllocBudget::new(budget_bytes)
 });
 
+/// Single-slot gate limiting concurrent `>16 MiB` buffered `libdeflate`
+/// allocations to one at a time so raising the routed decode ceiling to 48 MiB
+/// keeps peak RSS bounded. Concurrent private-staging callers fall back to the
+/// pipelined decoder; legacy callback-mode (v1) callers fall back to serial
+/// streaming gzip.
+static LARGE_DECODE_GATE: std::sync::LazyLock<AllocBudget> =
+    std::sync::LazyLock::new(|| AllocBudget::new(1));
+
 struct AllocBudget {
     budget_bytes: u64,
     available: std::sync::Mutex<u64>,
@@ -844,6 +942,27 @@ impl AllocBudget {
         let mut guard = self.lock_available();
         while *guard < bytes {
             guard = self.wait_available(guard);
+        }
+        *guard -= bytes;
+        Some(AllocBudgetGuard {
+            budget: self,
+            bytes,
+        })
+    }
+
+    fn has_available(&self, bytes: u64) -> bool {
+        *self.lock_available() >= bytes
+    }
+
+    /// Non-blocking acquire: returns `None` immediately when `bytes` cannot be
+    /// satisfied right now without waiting.
+    fn try_acquire_immediate(&self, bytes: u64) -> Option<AllocBudgetGuard<'_>> {
+        if bytes > self.budget_bytes {
+            return None;
+        }
+        let mut guard = self.lock_available();
+        if *guard < bytes {
+            return None;
         }
         *guard -= bytes;
         Some(AllocBudgetGuard {
@@ -1242,7 +1361,7 @@ where
     I: for<'a> FnMut(EntryInfo<'a>),
 {
     let limits = ExtractionLimits {
-        max_buffered_compressed_size: MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
+        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
         ..DEFAULT_EXTRACTION_LIMITS
     };
     extract_tarball_from_reader_with_inspector_with_limits(
@@ -1320,7 +1439,7 @@ where
     I: for<'a> FnMut(EntryInfo<'a>),
 {
     let limits = ExtractionLimits {
-        max_buffered_compressed_size: MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
+        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
         ..DEFAULT_EXTRACTION_LIMITS
     };
     extract_tarball_from_reader_with_inspector_with_limits(
@@ -1451,7 +1570,7 @@ pub fn extract_tarball_from_reader_hybrid_digests(
     target_dir: &Path,
 ) -> Result<ExtractedTree, LpmError> {
     let limits = ExtractionLimits {
-        max_buffered_compressed_size: MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
+        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
         ..DEFAULT_EXTRACTION_LIMITS
     };
     extract_tarball_from_reader_with_inspector_with_limits(
@@ -1766,7 +1885,7 @@ pub fn extract_tarball_from_reader_hybrid_private_staging_with_digest_mode(
     compute_blake3: bool,
 ) -> Result<ExtractedTree, LpmError> {
     let limits = ExtractionLimits {
-        max_buffered_compressed_size: MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
+        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
         ..DEFAULT_EXTRACTION_LIMITS
     };
     if compute_blake3 {
@@ -1830,7 +1949,7 @@ where
     I: for<'a> FnMut(EntryInfo<'a>),
 {
     let limits = ExtractionLimits {
-        max_buffered_compressed_size: MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
+        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
         ..DEFAULT_EXTRACTION_LIMITS
     };
     if compute_blake3 {
@@ -2183,7 +2302,12 @@ where
                     .shrink_to(decompressed.data.capacity() as u64);
             }
             let writer_setup = if inspection_mode.is_private_staging() {
-                writers::WriterSetup::configured().with_minimum_files(64)
+                let min_files = if lpm_common::resources::effective_cpu_count() <= 4 {
+                    256
+                } else {
+                    64
+                };
+                writers::WriterSetup::configured().with_minimum_files(min_files)
             } else {
                 writers::WriterSetup::configured()
             };
@@ -2201,16 +2325,44 @@ where
             )
         }
         BufferedGzipDecode::NeedsStreaming => {
-            let mut prefix = ReleasingPrefix(std::io::Cursor::new(compressed));
-            extract_streaming_gzip_tarball(
-                &mut prefix,
-                target_dir,
-                limits,
-                compute_blake3,
-                buffer_predicate,
-                inspector,
-                inspection_mode,
-            )
+            let prefix = ReleasingPrefix(std::io::Cursor::new(compressed));
+            // If we own the compressed buffer (`Send`) and are in private
+            // staging, route through the pipelined decoder so parallel file
+            // writers remain active even if a buffered decode loses
+            // `LARGE_DECODE_GATE` or exceeds `EXTRACT_BUDGET`.
+            match (inspection_mode, prefix.into_owned_if_send()) {
+                (InspectionMode::PrivateStagingWithoutCallback, Ok(owned_prefix)) => {
+                    pipeline::extract_private_staging(
+                        owned_prefix,
+                        target_dir,
+                        limits,
+                        compute_blake3,
+                        || {},
+                    )
+                }
+                (InspectionMode::PrivateStagingInMemory, Ok(owned_prefix)) => {
+                    pipeline::extract_private_staging_with_in_memory_inspector(
+                        owned_prefix,
+                        target_dir,
+                        limits,
+                        compute_blake3,
+                        buffer_predicate,
+                        inspector,
+                        || {},
+                    )
+                }
+                (_, Err(mut borrowed_prefix)) | (_, Ok(mut borrowed_prefix)) => {
+                    extract_streaming_gzip_tarball(
+                        &mut borrowed_prefix,
+                        target_dir,
+                        limits,
+                        compute_blake3,
+                        buffer_predicate,
+                        inspector,
+                        inspection_mode,
+                    )
+                }
+            }
         }
     }
 }
@@ -2262,6 +2414,29 @@ impl<T: AsRef<[u8]> + Default> Read for ReleasingPrefix<T> {
             self.0 = std::io::Cursor::new(T::default());
         }
         Ok(read)
+    }
+}
+
+impl<'a> ReleasingPrefix<CompressedBytes<'a>> {
+    fn into_owned_if_send(self) -> Result<ReleasingPrefix<CompressedBytes<'static>>, Self> {
+        let pos = self.0.position();
+        match self.0.into_inner() {
+            CompressedBytes::Owned(buf) => {
+                let mut cursor = std::io::Cursor::new(CompressedBytes::Owned(buf));
+                cursor.set_position(pos);
+                Ok(ReleasingPrefix(cursor))
+            }
+            CompressedBytes::OwnedVec(vec) => {
+                let mut cursor = std::io::Cursor::new(CompressedBytes::OwnedVec(vec));
+                cursor.set_position(pos);
+                Ok(ReleasingPrefix(cursor))
+            }
+            borrowed @ CompressedBytes::Borrowed(_) => {
+                let mut cursor = std::io::Cursor::new(borrowed);
+                cursor.set_position(pos);
+                Err(ReleasingPrefix(cursor))
+            }
+        }
     }
 }
 
@@ -2323,13 +2498,16 @@ fn extract_streaming_gzip_tarball<E>(
 where
     E: ExtractionRecord,
 {
-    let decoder = GzDecoder::new(timeline::TimelineReader::input(reader));
+    let decoder = BufReadGzDecoder::new(std::io::BufReader::with_capacity(
+        STREAM_INPUT_BUFFER_SIZE,
+        timeline::TimelineReader::input(reader),
+    ));
     let limited = DecompressedLimitReader::new(
         timeline::TimelineReader::decoded(decoder),
         limits.max_decompressed_stream_size(),
     );
     // Tar headers and small files otherwise re-enter inflate for each short read.
-    let buffered = std::io::BufReader::with_capacity(64 * 1024, limited);
+    let buffered = std::io::BufReader::with_capacity(128 * 1024, limited);
     extract_tar_archive_until(
         Box::new(buffered),
         target_dir,
@@ -2524,8 +2702,19 @@ where
     let mut total_size: u64 = 0;
     let mut copy_buffer = [0_u8; 64 * 1024];
 
-    std::fs::create_dir_all(target_dir)?;
-    let extraction_root = target_dir.canonicalize().map_err(LpmError::Io)?;
+    let extraction_root = if inspection_mode.is_private_staging() {
+        match target_dir.canonicalize() {
+            Ok(root) => root,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(target_dir)?;
+                target_dir.canonicalize().map_err(LpmError::Io)?
+            }
+            Err(err) => return Err(LpmError::Io(err)),
+        }
+    } else {
+        std::fs::create_dir_all(target_dir)?;
+        target_dir.canonicalize().map_err(LpmError::Io)?
+    };
     let mut path_ledger_budget = PathLedgerBudget::new(limits.max_path_ledger_bytes);
     let mut output = OutputTree::new_with_private_staging(
         extraction_root,
@@ -2586,9 +2775,11 @@ where
                 if duplicate_path {
                     pending.drain(pool, &mut extracted_files, &mut accepted_identities)?;
                 } else if size > writers::MAX_ENTRY_BYTES as u64 {
-                    // Too large to buffer for a writer: write it here while
-                    // the writers finish the files queued ahead of it.
+                    // Too large to buffer for a writer: flush any sub-threshold
+                    // queued files so idle writers work on them while this
+                    // thread streams the large entry inline.
                     pending.make_room(pool, 0, &mut extracted_files, &mut accepted_identities)?;
+                    pool.flush()?;
                     let buffered_bytes = if inspection_mode.has_in_memory_callback()
                         && buffer_predicate(&relative_path, size)
                     {
@@ -2930,7 +3121,10 @@ fn list_tarball_contents_streaming<R: std::io::Read>(
     reader: R,
     limits: ExtractionLimits,
 ) -> Result<Vec<PathBuf>, LpmError> {
-    let decoder = GzDecoder::new(timeline::TimelineReader::input(reader));
+    let decoder = BufReadGzDecoder::new(std::io::BufReader::with_capacity(
+        STREAM_INPUT_BUFFER_SIZE,
+        timeline::TimelineReader::input(reader),
+    ));
     let limited = DecompressedLimitReader::new(
         timeline::TimelineReader::decoded(decoder),
         limits.max_decompressed_stream_size(),
@@ -3010,6 +3204,44 @@ fn strip_first_component(path: &Path) -> Option<PathBuf> {
 /// `?`, `*` and others): Windows can't create that file. Elsewhere these are
 /// ordinary names, and npm unpacks them.
 pub fn sanitize_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        // Fast path for clean printable-ASCII relative npm paths such as
+        // `package/dist/index.js`: validates in one linear byte scan and
+        // allocates a single exact-sized `PathBuf` with zero `Components`
+        // parsing or `PathBuf::push` reallocations. Anything unusual falls
+        // through to the general component-based validator below.
+        if bytes[0] != b'/' && bytes[bytes.len() - 1] != b'/' {
+            if let Some(first_slash) = bytes.iter().position(|&b| b == b'/') {
+                let first_seg = &bytes[..first_slash];
+                let rest = &bytes[first_slash + 1..];
+                let first_clean = !first_seg.is_empty() && first_seg != b"." && first_seg != b"..";
+                if first_clean
+                    && !rest.is_empty()
+                    && rest
+                        .iter()
+                        .all(|&b| (0x21..0x7f).contains(&b) && b != b'\\' && b != b':')
+                    && rest.split(|&b| b == b'/').all(|seg| {
+                        !seg.is_empty()
+                            && seg != b"."
+                            && seg != b".."
+                            && !(seg.len() >= 4 && seg[..4].eq_ignore_ascii_case(b".git"))
+                            && !(seg.len() >= 5 && seg[..5].eq_ignore_ascii_case(b"git~1"))
+                    })
+                {
+                    return Ok(Some(PathBuf::from(OsStr::from_bytes(rest))));
+                }
+            } else if bytes != b"." && bytes != b".." {
+                return Ok(None);
+            }
+        }
+    }
+
     let mut components = path.components();
     if components.next().is_none() {
         return Ok(None);
@@ -5699,6 +5931,57 @@ mod tests {
             "growth exceeding container budget must route to streaming without oversized allocation"
         );
         assert_eq!(*tiny_budget.lock_available(), 16 * 1024);
+    }
+
+    #[test]
+    fn large_decode_gate_limits_concurrent_large_decodes_and_releases_on_drop() {
+        use std::io::Write as _;
+
+        // Hold the single gate slot to verify a concurrent >16 MiB decode
+        // immediately routes to streaming without blocking, and succeeds once
+        // the slot is dropped.
+        let payload = vec![b'z'; LARGE_DECODE_GATE_THRESHOLD_BYTES + 64 * 1024];
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&payload).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let limits = ExtractionLimits {
+            max_buffered_decompressed_size: LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE,
+            ..DEFAULT_EXTRACTION_LIMITS
+        };
+        let budget = AllocBudget::new(128 * 1024 * 1024);
+        let gate = AllocBudget::new(1);
+
+        let held_gate = gate
+            .try_acquire_immediate(1)
+            .expect("large decode gate should be free");
+        assert!(!gate.has_available(1));
+
+        let contended =
+            decompress_gzip_libdeflate_with_limits_and_budget_and_gate(&gz, limits, &budget, &gate)
+                .unwrap();
+        assert!(
+            matches!(contended, BufferedGzipDecode::NeedsStreaming),
+            "second concurrent >16 MiB decode must route to streaming while gate is held"
+        );
+
+        drop(held_gate);
+        assert!(gate.has_available(1));
+
+        let decoded =
+            decompress_gzip_libdeflate_with_limits_and_budget_and_gate(&gz, limits, &budget, &gate)
+                .unwrap();
+        match decoded {
+            BufferedGzipDecode::Decoded(output) => {
+                assert_eq!(output.as_ref().len(), payload.len());
+                assert!(!gate.has_available(1));
+                drop(output);
+            }
+            BufferedGzipDecode::NeedsStreaming => {
+                panic!("free large decode gate should admit >16 MiB decode")
+            }
+        }
+        assert!(gate.has_available(1));
     }
 
     #[cfg(target_os = "macos")]
