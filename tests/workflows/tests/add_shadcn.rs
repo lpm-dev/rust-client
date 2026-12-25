@@ -7003,3 +7003,752 @@ async fn shadcn_unifies_fragment_and_namespace_url_identities_across_add_and_rem
     assert!(project.file_exists("src/components/ui/child.tsx"));
     assert!(project.file_exists("src/components/ui/par-bare.tsx"));
 }
+
+#[tokio::test]
+async fn shadcn_rejects_query_exfil_on_direct_url_and_mixed_case_redirect_host_secret() {
+    let shadcn_server = MockServer::start().await;
+
+    let pub_url = format!("{}/r/public.json", shadcn_server.uri());
+    let exfil_url = format!(
+        "{}/r/public.json?exfil=TopSecretToken999",
+        shadcn_server.uri()
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/r/public.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "public",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/public.tsx", "type": "registry:ui", "content": "export const P = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/priv/exfil.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "exfil",
+            "type": "registry:ui",
+            "registryDependencies": [exfil_url],
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/priv/host-redir.json"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "Location",
+            "https://TopSecretToken999.example.invalid/r/x.json",
+        ))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({
+            "@priv": {
+                "url": format!("{}/priv/{{name}}.json", shadcn_server.uri()),
+                "headers": { "Authorization": "Bearer ${PRIV_TOK}" }
+            }
+        }),
+    );
+
+    let port = shadcn_server.address().port();
+    let allow_priv = format!("127.0.0.1:{port}:PRIV_TOK");
+
+    // 1. Direct URL `public.json` must NOT exempt `public.json?exfil=<SECRET>` from pre-fetch rejection.
+    let out1 = lpm(&project)
+        .env("PRIV_TOK", "TopSecretToken999")
+        .args([
+            "add",
+            "@priv/exfil",
+            &pub_url,
+            "--allow-registry-env",
+            &allow_priv,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out1.status.success());
+    let received = shadcn_server.received_requests().await.unwrap();
+    assert!(
+        !received.iter().any(|req| req
+            .url
+            .query()
+            .is_some_and(|q| q.contains("TopSecretToken999"))),
+        "secret-bearing query URL must be rejected before fetching: {received:?}"
+    );
+
+    // 2. Mixed-case secret in cross-origin redirect hostname must be blocked and scrubbed case-insensitively.
+    let out2 = lpm(&project)
+        .env("PRIV_TOK", "TopSecretToken999")
+        .args([
+            "add",
+            "@priv/host-redir",
+            "--allow-registry-env",
+            &allow_priv,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out2.status.success());
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        stderr2.contains("cross-origin shadcn registry redirect"),
+        "expected cross-origin redirect refusal: {stderr2}"
+    );
+    assert!(
+        !stderr2.to_ascii_lowercase().contains("topsecrettoken999"),
+        "mixed-case hostname secret leaked in stderr: {stderr2}"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_co_owns_shared_files_across_aliases_without_hijacking_query_variants() {
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Query-dispatched `@q` = `/api?name={name}` vs bare `/api` returning `home`.
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("name", "btn"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "btn",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/btn.tsx", "type": "registry:ui", "content": "export const Btn = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("name", "par"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "par",
+            "type": "registry:ui",
+            "registryDependencies": ["@q/btn"],
+            "files": [{ "path": "ui/par.tsx", "type": "registry:ui", "content": "export const Par = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "home",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/home.tsx", "type": "registry:ui", "content": "export const Home = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Direct URL + repeated direct `@t/child` co-ownership + descendant cascade.
+    let child_url = format!("{}/r/child.json", shadcn_server.uri());
+    let grand_url = format!("{}/r/grand.json", shadcn_server.uri());
+    Mock::given(method("GET"))
+        .and(path("/r/grand.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "grand",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/grand.tsx", "type": "registry:ui", "content": "export const Grand = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/child.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "child",
+            "type": "registry:ui",
+            "registryDependencies": [grand_url],
+            "files": [{ "path": "ui/child.tsx", "type": "registry:ui", "content": "export const Child = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/par-chain.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "par-chain",
+            "type": "registry:ui",
+            "registryDependencies": [child_url],
+            "files": [{ "path": "ui/par-chain.tsx", "type": "registry:ui", "content": "export const PC = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 3. `/r/button.json` returning `default` vs `/r/button.json?name=button` returning `button`.
+    Mock::given(method("GET"))
+        .and(path("/r/button.json"))
+        .and(query_param("name", "button"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "button",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/button.tsx", "type": "registry:ui", "content": "export const Button = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/button.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "default",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/default.tsx", "type": "registry:ui", "content": "export const Default = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({
+            "@q": format!("{}/api?name={{name}}", shadcn_server.uri()),
+            "@t": format!("{}/r/{{name}}.json", shadcn_server.uri())
+        }),
+    );
+
+    // 1. Bare `/api` (`home.tsx`) is never deleted when `@q/par` pulls `@q/btn`.
+    let api_url = format!("{}/api", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &api_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    lpm(&project)
+        .args(["add", "@q/par", "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert!(project.file_exists("src/components/ui/home.tsx"));
+    assert!(project.file_exists("src/components/ui/btn.tsx"));
+
+    // 2a. Repeated direct `@t/child` after `child_url` co-owns `child.tsx` so removing `child_url` preserves it.
+    lpm(&project)
+        .args([
+            "add",
+            &child_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "add",
+            "@t/child",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "add",
+            "@t/child",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args(["remove", &child_url])
+        .assert()
+        .success();
+    assert!(
+        project.file_exists("src/components/ui/child.tsx"),
+        "removing child_url must preserve child.tsx co-owned by @t/child"
+    );
+    lpm(&project)
+        .args(["remove", "@t/child"])
+        .assert()
+        .success();
+    assert!(!project.file_exists("src/components/ui/child.tsx"));
+    assert!(!project.file_exists("src/components/ui/grand.tsx"));
+
+    // 2b. Transitive `@t/par-chain -> child_url -> grand_url` + direct `@t/child`: removing both cleans grand.tsx.
+    lpm(&project)
+        .args([
+            "add",
+            "@t/par-chain",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "add",
+            "@t/child",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args(["remove", "@t/par-chain"])
+        .assert()
+        .success();
+    assert!(project.file_exists("src/components/ui/child.tsx"));
+    assert!(project.file_exists("src/components/ui/grand.tsx"));
+    lpm(&project)
+        .args(["remove", "@t/child"])
+        .assert()
+        .success();
+    assert!(!project.file_exists("src/components/ui/child.tsx"));
+    assert!(
+        !project.file_exists("src/components/ui/grand.tsx"),
+        "grand.tsx must cascade-remove once both par-chain and @t/child are removed"
+    );
+
+    // 3. Removing `/r/button.json#button` twice never deletes bare `/r/button.json` (`itemName: "default"`).
+    let btn_base = format!("{}/r/button.json", shadcn_server.uri());
+    lpm(&project)
+        .args([
+            "add",
+            &btn_base,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "add",
+            &format!("{btn_base}?name=button"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args(["remove", &format!("{btn_base}#button")])
+        .assert()
+        .success();
+    assert!(!project.file_exists("src/components/ui/button.tsx"));
+    assert!(project.file_exists("src/components/ui/default.tsx"));
+    lpm(&project)
+        .args(["remove", &format!("{btn_base}#button")])
+        .assert()
+        .success();
+    assert!(
+        project.file_exists("src/components/ui/default.tsx"),
+        "second remove of /r/button.json#button must not delete unrelated default.tsx"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_preserves_narrowed_ui_mixed_path_while_honoring_root_lib_and_components_sub_moves()
+{
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Mixed `--path src/x` with `aliases.ui == aliases.components == ~/components`, then narrow `ui` to `~/components/ui`.
+    Mock::given(method("GET"))
+        .and(path("/r/narrow-sh.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "narrow-sh",
+            "type": "registry:ui",
+            "files": [
+                { "path": "ui/imp.tsx", "type": "registry:ui", "content": "export const Imp = 1;\n" },
+                { "path": "card.tsx", "type": "registry:ui", "target": "@ui/card.tsx", "content": "export const Card = 1;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/narrow-p1.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "narrow-p1",
+            "type": "registry:ui",
+            "registryDependencies": ["@t/narrow-sh"],
+            "files": [{ "path": "ui/p1.tsx", "type": "registry:ui", "content": "export const P1 = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/narrow-p2.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "narrow-p2",
+            "type": "registry:ui",
+            "registryDependencies": ["@t/narrow-sh"],
+            "files": [{ "path": "ui/p2.tsx", "type": "registry:ui", "content": "export const P2 = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Root-mapped `[add.paths] lib = "."` moving `@lib/card.ts` -> `@ui/card.ts`.
+    Mock::given(method("GET"))
+        .and(path("/r/root-lib.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "root-lib",
+            "type": "registry:ui",
+            "files": [{ "path": "card.ts", "type": "registry:lib", "target": "@lib/card.ts", "content": "export const RL = 1;\n" }]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/root-lib.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "root-lib",
+            "type": "registry:ui",
+            "files": [{ "path": "card.ts", "type": "registry:ui", "target": "@ui/card.ts", "content": "export const RL = 2;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/root-lib-par.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "root-lib-par",
+            "type": "registry:ui",
+            "registryDependencies": ["@t/root-lib"],
+            "files": [{ "path": "ui/rlp.tsx", "type": "registry:ui", "content": "export const RLP = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 3. `@components/sub/card.tsx` -> `@ui/card.tsx`.
+    Mock::given(method("GET"))
+        .and(path("/r/comp-sub.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "comp-sub",
+            "type": "registry:ui",
+            "files": [{ "path": "card.tsx", "type": "registry:component", "target": "@components/sub/card.tsx", "content": "export const CS = 1;\n" }]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/comp-sub.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "comp-sub",
+            "type": "registry:ui",
+            "files": [{ "path": "card.tsx", "type": "registry:ui", "target": "@ui/card.tsx", "content": "export const CS = 2;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/comp-sub-par.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "comp-sub-par",
+            "type": "registry:ui",
+            "registryDependencies": ["@t/comp-sub"],
+            "files": [{ "path": "ui/csp.tsx", "type": "registry:ui", "content": "export const CSP = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 1. Narrowed `ui` preserves `src/components/card.tsx`.
+    let p1 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    p1.write_file(
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "paths": { "~/*": ["./src/*"] } } }"#,
+    );
+    p1.write_file(
+        "components.json",
+        &serde_json::to_string_pretty(&json!({
+            "style": "new-york",
+            "aliases": {
+                "components": "~/components",
+                "ui": "~/components",
+                "utils": "~/lib/utils",
+                "lib": "~/lib",
+                "hooks": "~/hooks"
+            },
+            "registries": { "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }
+        }))
+        .unwrap(),
+    );
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/narrow-p1",
+            "--path",
+            "src/x",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(p1.file_exists("src/components/card.tsx"));
+    p1.write_file(
+        "components.json",
+        &serde_json::to_string_pretty(&json!({
+            "style": "new-york",
+            "aliases": {
+                "components": "~/components",
+                "ui": "~/components/ui",
+                "utils": "~/lib/utils",
+                "lib": "~/lib",
+                "hooks": "~/hooks"
+            },
+            "registries": { "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }
+        }))
+        .unwrap(),
+    );
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/narrow-p2",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(
+        p1.file_exists("src/components/card.tsx"),
+        "narrowing aliases.ui must keep mixed --path explicit @ui/card.tsx at src/components/card.tsx"
+    );
+    assert!(!p1.file_exists("src/components/ui/card.tsx"));
+
+    // 2. Root-mapped `lib = "."` moving `@lib/card.ts` -> `@ui/card.ts`.
+    let p2 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p2,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    p2.write_file("lpm.toml", "[add.paths]\nlib = \".\"\nui = \"src/ui\"\n");
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/root-lib-par",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(p2.file_exists("card.ts"));
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/root-lib",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(p2.read_file("src/ui/card.ts"), "export const RL = 2;\n");
+    assert!(!p2.file_exists("card.ts"));
+
+    // 3. `@components/sub/card.tsx` -> `@ui/card.tsx`.
+    let p3 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p3,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/comp-sub-par",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(p3.file_exists("src/components/sub/card.tsx"));
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/comp-sub",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        p3.read_file("src/components/ui/card.tsx"),
+        "export const CS = 2;\n"
+    );
+    assert!(!p3.file_exists("src/components/sub/card.tsx"));
+}
+
+#[tokio::test]
+async fn shadcn_prefers_item_runtime_aliases_over_other_items_and_distinguishes_exact_utils_barrels()
+ {
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Item A (`lib/helpers.ts` -> `@lib/a/helpers.ts`) vs Item B (`lib/helpers.js` -> `@lib/b/helpers.js`)
+    //    plus intra-item `hits_own_dest` (`ui/foo.ts` -> `@lib/foo.ts`, `x/foo.ts` -> `@ui/foo.ts`).
+    Mock::given(method("GET"))
+        .and(path("/r/item-a.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "item-a",
+            "type": "registry:block",
+            "files": [
+                { "path": "lib/helpers.ts", "type": "registry:lib", "target": "@lib/a/helpers.ts", "content": "export const A = 1;\n" },
+                { "path": "ui/foo.ts", "type": "registry:ui", "target": "@lib/renamed-foo.ts", "content": "export const Foo = 1;\n" },
+                { "path": "other/foo.ts", "type": "registry:ui", "target": "@ui/foo.ts", "content": "export const Other = 2;\n" },
+                {
+                    "path": "ui/a.tsx",
+                    "type": "registry:ui",
+                    "content": "import { A as A1 } from \"../lib/helpers.js\";\nimport { A as A2 } from \"@/lib/helpers.js\";\nimport { Foo } from \"./foo.js\";\nexport const Out = [A1, A2, Foo];\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/item-b.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "item-b",
+            "type": "registry:block",
+            "files": [
+                { "path": "lib/helpers.js", "type": "registry:lib", "target": "@lib/b/helpers.js", "content": "export const B = 2;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Exact `@utils -> ./src/lib/utils/index.ts` with BOTH `lib/utils.ts` and `lib/utils/index.ts`,
+    //    plus wildcard-only `@ui/*` with `ui/index.tsx`.
+    Mock::given(method("GET"))
+        .and(path("/r/utils-both.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "utils-both",
+            "type": "registry:block",
+            "files": [
+                { "path": "lib/utils.ts", "type": "registry:lib", "target": "@lib/utils.ts", "content": "export const FileU = 1;\n" },
+                { "path": "lib/utils/index.ts", "type": "registry:lib", "target": "@lib/utils/index.ts", "content": "export const DirU = 2;\n" },
+                { "path": "ui/index.tsx", "type": "registry:ui", "content": "export const UiIdx = 3;\n" },
+                {
+                    "path": "ui/u-caller.tsx",
+                    "type": "registry:ui",
+                    "content": "import { FileU } from \"@/lib/utils.js\";\nimport { DirU } from \"@/lib/utils/index.js\";\nimport { UiIdx } from \"@/components/ui\";\nexport const UC = [FileU, DirU, UiIdx];\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/ext-utils.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "ext-utils",
+            "type": "registry:ui",
+            "files": [
+                {
+                    "path": "ui/ext-u.tsx",
+                    "type": "registry:ui",
+                    "content": "import { cn as c1 } from \"@/lib/utils/index.js\";\nimport { cn as c2 } from \"@/registry/acme/lib/utils/index.js\";\nexport const EU = [c1, c2];\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let p1 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p1,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/item-a",
+            "@t/item-b",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let a_tsx = p1.read_file("src/components/ui/a.tsx");
+    assert!(
+        a_tsx.contains(r#"A as A1 } from "~/lib/a/helpers.js""#),
+        "{a_tsx}"
+    );
+    assert!(
+        a_tsx.contains(r#"A as A2 } from "~/lib/a/helpers.js""#),
+        "{a_tsx}"
+    );
+    assert!(
+        a_tsx.contains(r#"Foo } from "~/lib/renamed-foo.js""#),
+        "intra-item runtime alias must beat hits_own_dest: {a_tsx}"
+    );
+
+    let p2 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    p2.write_file(
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "paths": { "~/*": ["./src/*"], "@ui/*": ["./src/components/ui/*"], "@utils": ["./src/lib/utils/index.ts"] } } }"#,
+    );
+    p2.write_file(
+        "components.json",
+        &serde_json::to_string_pretty(&json!({
+            "style": "new-york",
+            "aliases": {
+                "components": "~/components",
+                "ui": "@ui",
+                "utils": "@utils",
+                "lib": "~/lib",
+                "hooks": "~/hooks"
+            },
+            "registries": { "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }
+        }))
+        .unwrap(),
+    );
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/utils-both",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let uc = p2.read_file("src/components/ui/u-caller.tsx");
+    assert!(
+        uc.contains(r#"FileU } from "~/lib/utils.js""#),
+        "lib/utils.ts must not collapse into exact @utils -> index.ts: {uc}"
+    );
+    assert!(
+        uc.contains(r#"DirU } from "@utils""#),
+        "lib/utils/index.ts must emit exact @utils: {uc}"
+    );
+    assert!(
+        uc.contains(r#"UiIdx } from "@ui/index""#),
+        "wildcard-only @ui/* must emit @ui/index rather than bare @ui: {uc}"
+    );
+
+    let p3 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    p3.write_file(
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "paths": { "~/*": ["./src/*"], "@utils": ["./src/lib/utils/index.ts"] } } }"#,
+    );
+    p3.write_file(
+        "components.json",
+        &serde_json::to_string_pretty(&json!({
+            "style": "new-york",
+            "aliases": {
+                "components": "~/components",
+                "ui": "~/components/ui",
+                "utils": "@utils",
+                "lib": "~/lib",
+                "hooks": "~/hooks"
+            },
+            "registries": { "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }
+        }))
+        .unwrap(),
+    );
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/ext-utils",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let eu = p3.read_file("src/components/ui/ext-u.tsx");
+    assert!(eu.contains(r#"cn as c1 } from "@utils""#), "{eu}");
+    assert!(eu.contains(r#"cn as c2 } from "@utils""#), "{eu}");
+}

@@ -119,6 +119,8 @@ pub struct AddedSourceOrigin {
     pub kind: String,
     pub url: String,
     pub item_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

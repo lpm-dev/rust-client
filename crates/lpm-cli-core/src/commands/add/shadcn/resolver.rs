@@ -130,7 +130,8 @@ struct GraphResolver<'a> {
     components_json: Option<&'a ComponentsJson>,
     trust: &'a mut RegistryEnvTrust,
     public_directory: Option<(RegistriesDirectory, Option<UrlOrigin>)>,
-    direct_requested_keys: std::collections::HashSet<String>,
+    direct_requested_fetch_keys: std::collections::HashSet<String>,
+    direct_requested_fragments: HashMap<String, BTreeSet<String>>,
     visiting: Vec<String>,
     resolved_indices: HashMap<String, usize>,
     prefetched: HashMap<String, PrefetchedItem>,
@@ -161,7 +162,8 @@ pub async fn resolve_shadcn_graph(
         components_json,
         trust,
         public_directory: None,
-        direct_requested_keys: std::collections::HashSet::new(),
+        direct_requested_fetch_keys: std::collections::HashSet::new(),
+        direct_requested_fragments: HashMap::new(),
         visiting: Vec::new(),
         resolved_indices: HashMap::new(),
         prefetched: HashMap::new(),
@@ -184,7 +186,16 @@ pub async fn resolve_shadcn_graph(
                 }
         );
         let plan = resolver.plan_top_level(target).await?;
-        resolver.direct_requested_keys.insert(plan.base_key.clone());
+        resolver
+            .direct_requested_fetch_keys
+            .insert(plan.fetch_key.clone());
+        if !plan.requested_fragments.is_empty() {
+            resolver
+                .direct_requested_fragments
+                .entry(plan.fetch_key.clone())
+                .or_default()
+                .extend(plan.requested_fragments.iter().cloned());
+        }
         top_plans.push((plan, allow_public_index));
     }
 
@@ -353,41 +364,55 @@ impl<'a> GraphResolver<'a> {
             rename_by_fetch_key.insert(fetch_key.clone(), item.key.clone());
         }
 
-        // Step 2b: when the same item is reached in one batch via both a
-        // namespaced `@ns/item` key and a non-fragment URL with the exact same
-        // `redacted_url` and `item_digest`, merge the URL node into the
-        // namespaced node so mixed blocks do not self-collide on destinations.
-        let mut ns_by_url_digest: HashMap<(String, String), usize> = HashMap::new();
-        for (idx, item) in self.items.iter().enumerate() {
-            if item.key.starts_with('@') && !item.redacted_url.contains("${") {
-                ns_by_url_digest
-                    .entry((item.redacted_url.clone(), item.item_digest.clone()))
-                    .or_insert(idx);
-            }
-        }
+        // Step 2b: when the same item is reached in one batch via two distinct
+        // keys with the exact same `(redacted_url, item_digest)` (e.g. a
+        // namespaced `@ns/item` and a non-fragment URL, or bare `/r/card-v2.json`
+        // and `/r/card-v2.json#card`), merge them into the earlier topological
+        // index (`min(a, b)`) so post-order (dependencies before dependents) is
+        // always preserved and mixed blocks never self-collide on destinations.
+        let mut canonical_by_url_digest: HashMap<(String, String), usize> = HashMap::new();
         let mut merged_into: HashMap<usize, usize> = HashMap::new();
         for (idx, item) in self.items.iter().enumerate() {
-            if !item.key.starts_with('@')
-                && !item.key.contains('#')
-                && let Some(&target_idx) =
-                    ns_by_url_digest.get(&(item.redacted_url.clone(), item.item_digest.clone()))
-            {
-                merged_into.insert(idx, target_idx);
+            if item.redacted_url.contains("${") {
+                continue;
+            }
+            let group_key = (item.redacted_url.clone(), item.item_digest.clone());
+            if let Some(&first_idx) = canonical_by_url_digest.get(&group_key) {
+                let first_key = &self.items[first_idx].key;
+                let second_key = &item.key;
+                let pair_eligible = (first_key.starts_with('@') != second_key.starts_with('@')
+                    && !first_key.contains('#')
+                    && !second_key.contains('#'))
+                    || (!first_key.starts_with('@')
+                        && !second_key.starts_with('@')
+                        && first_key.contains('#') != second_key.contains('#'));
+                if pair_eligible {
+                    merged_into.insert(idx, first_idx);
+                }
+            } else {
+                canonical_by_url_digest.insert(group_key, idx);
             }
         }
         if !merged_into.is_empty() {
-            for (&dup_idx, &target_idx) in &merged_into {
+            for (&dup_idx, &keep_idx) in &merged_into {
+                let prefer_dup_key = !self.items[keep_idx].key.starts_with('@')
+                    && self.items[dup_idx].key.starts_with('@');
+                let chosen_key = if prefer_dup_key {
+                    self.items[dup_idx].key.clone()
+                } else {
+                    self.items[keep_idx].key.clone()
+                };
+                self.items[keep_idx].key = chosen_key.clone();
+                let keep_fetch_key = self.fetch_keys_by_item[keep_idx].clone();
                 let dup_fetch_key = self.fetch_keys_by_item[dup_idx].clone();
-                let target_key = self.items[target_idx].key.clone();
-                rename_by_fetch_key.insert(dup_fetch_key, target_key);
+                rename_by_fetch_key.insert(keep_fetch_key, chosen_key.clone());
+                rename_by_fetch_key.insert(dup_fetch_key, chosen_key);
                 let dup_direct = self.items[dup_idx].direct;
                 let dup_req = self.items[dup_idx].required_by.clone();
                 let dup_deps = self.items[dup_idx].resolved_dependencies.clone();
-                self.items[target_idx].direct |= dup_direct;
-                self.items[target_idx].required_by.extend(dup_req);
-                self.items[target_idx]
-                    .resolved_dependencies
-                    .extend(dup_deps);
+                self.items[keep_idx].direct |= dup_direct;
+                self.items[keep_idx].required_by.extend(dup_req);
+                self.items[keep_idx].resolved_dependencies.extend(dup_deps);
             }
             let mut kept_items = Vec::with_capacity(self.items.len() - merged_into.len());
             let mut kept_fetch_keys = Vec::with_capacity(self.items.len() - merged_into.len());
@@ -855,8 +880,18 @@ impl<'a> GraphResolver<'a> {
             validate_url_syntax(&parsed, parent_loopback_origin, false)
                 .map_err(|err| super::trust::scrub_lpm_error(err, &secrets))?;
             let redacted_raw = redact_url_for_storage(&parsed);
+            let dep_fetch_key = url_fetch_key_without_fragment(&parsed);
+            let decoded_frag =
+                super::fetch::decoded_non_empty_fragment(&parsed).map(std::borrow::Cow::into_owned);
+            let directly_requested_exact =
+                self.direct_requested_fetch_keys.contains(&dep_fetch_key)
+                    && decoded_frag.as_ref().is_none_or(|frag| {
+                        self.direct_requested_fragments
+                            .get(&dep_fetch_key)
+                            .is_some_and(|frags| frags.contains(frag))
+                    });
             if !secret_entries.is_empty()
-                && !self.direct_requested_keys.contains(&redacted_raw)
+                && !directly_requested_exact
                 && let Some(var_name) =
                     super::trust::find_echoed_secret_var(trimmed, &secret_entries).or_else(|| {
                         super::trust::find_echoed_secret_var(parsed.as_str(), &secret_entries)
@@ -867,12 +902,12 @@ impl<'a> GraphResolver<'a> {
                 )));
             }
             let mut requested_fragments = BTreeSet::new();
-            if let Some(frag) = super::fetch::decoded_non_empty_fragment(&parsed) {
-                requested_fragments.insert(frag.into_owned());
+            if let Some(frag) = decoded_frag {
+                requested_fragments.insert(frag);
             }
             let redacted = super::trust::scrub_secrets(&redacted_raw, &secrets);
             return Ok(RequestPlan {
-                fetch_key: url_fetch_key_without_fragment(&parsed),
+                fetch_key: dep_fetch_key,
                 requested_fragments,
                 base_key: redacted.clone(),
                 display_url: redacted,
@@ -889,7 +924,7 @@ impl<'a> GraphResolver<'a> {
         if let Some((namespace, item)) = split_namespaced_dep(trimmed) {
             let candidate_key = format!("{namespace}/{item}");
             if !secret_entries.is_empty()
-                && !self.direct_requested_keys.contains(&candidate_key)
+                && !self.direct_requested_fetch_keys.contains(&candidate_key)
                 && let Some(var_name) =
                     super::trust::find_echoed_secret_var(namespace, &secret_entries)
                         .or_else(|| super::trust::find_echoed_secret_var(item, &secret_entries))
@@ -914,7 +949,7 @@ impl<'a> GraphResolver<'a> {
 
         let official_key = format!("@shadcn/{trimmed}");
         if !secret_entries.is_empty()
-            && !self.direct_requested_keys.contains(&official_key)
+            && !self.direct_requested_fetch_keys.contains(&official_key)
             && let Some(var_name) = super::trust::find_echoed_secret_var(trimmed, &secret_entries)
         {
             return Err(LpmError::SourcePackage(format!(

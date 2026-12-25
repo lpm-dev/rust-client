@@ -76,6 +76,10 @@ struct ManifestLookupSpec {
     fragment_mode: FragmentLookupMode,
     /// Bare base URL paired with `UniqueAcrossBaseAndFragments`.
     fallback_base_key: Option<String>,
+    /// Verified `(redacted_base, expected_item_name)` fallback when an explicit
+    /// `#<frag>` matched the URL path stem (only accepted if the bare record's
+    /// persisted `source.item_name` equals `expected_item_name`).
+    fragment_bare_fallback: Option<(String, String)>,
     /// Set when the URL carries conflicting query/fragment selectors.
     selector_conflict: RemoveUrlConflict,
 }
@@ -86,6 +90,7 @@ fn push_url_lookup_keys(
     fragment_prefix: &mut Option<String>,
     fragment_mode: &mut FragmentLookupMode,
     fallback_base_key: &mut Option<String>,
+    fragment_bare_fallback: &mut Option<(String, String)>,
     selector_conflict: &mut RemoveUrlConflict,
 ) {
     let Ok(url) = reqwest::Url::parse(raw_url) else {
@@ -110,8 +115,9 @@ fn push_url_lookup_keys(
     // Explicit non-empty `#fragment` targets `<redacted>#<frag>`. When no
     // `name=`/`item=` query selector is present and the URL path stem already
     // equals `<frag>` (e.g. `/r/button.json#button` or `/r/button.json?v=1#button`),
-    // `add` normalizes to bare `<redacted>`, so check `<redacted>` second.
-    // Non-matching stems (e.g. `/api#card`) NEVER fall back to bare `/api`.
+    // `add` normalizes to bare `<redacted>`, so record a verified fallback that
+    // only matches `<redacted>` if its persisted `source.item_name == Some(frag)`.
+    // Non-matching stems or different item names NEVER fall back to bare `<redacted>`.
     if let Some(frag) = crate::commands::add::shadcn::decoded_non_empty_fragment(&url) {
         if named_selectors.len() == 1 && named_selectors[0] != frag.as_ref() {
             *selector_conflict = RemoveUrlConflict::FragmentVsQuerySelector;
@@ -125,11 +131,8 @@ fn push_url_lookup_keys(
             .path_segments()
             .and_then(|mut segs| segs.next_back())
             .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
-        if named_selectors.is_empty()
-            && stem.eq_ignore_ascii_case(frag.as_ref())
-            && !keys.contains(&redacted)
-        {
-            keys.push(redacted);
+        if named_selectors.is_empty() && stem.eq_ignore_ascii_case(frag.as_ref()) {
+            *fragment_bare_fallback = Some((redacted, frag.into_owned()));
         }
         return;
     }
@@ -174,6 +177,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
     let mut fragment_prefix = None;
     let mut fragment_mode = FragmentLookupMode::None;
     let mut fallback_base_key = None;
+    let mut fragment_bare_fallback = None;
     let mut selector_conflict = RemoveUrlConflict::None;
     if !require_shadcn_origin {
         keys.push(package.to_string());
@@ -193,6 +197,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
                 &mut fragment_prefix,
                 &mut fragment_mode,
                 &mut fallback_base_key,
+                &mut fragment_bare_fallback,
                 &mut selector_conflict,
             );
         } else if trimmed.starts_with('@') {
@@ -207,6 +212,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
             &mut fragment_prefix,
             &mut fragment_mode,
             &mut fallback_base_key,
+            &mut fragment_bare_fallback,
             &mut selector_conflict,
         );
     }
@@ -216,6 +222,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
         fragment_prefix,
         fragment_mode,
         fallback_base_key,
+        fragment_bare_fallback,
         selector_conflict,
     }
 }
@@ -3276,6 +3283,19 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         .keys
         .into_iter()
         .find(|key| state.package(key).is_some_and(matches_origin));
+    if package_key.is_none()
+        && let Some((base, expected_name)) = &lookup.fragment_bare_fallback
+        && state.package(base).is_some_and(|record| {
+            matches_origin(record)
+                && record
+                    .source
+                    .as_ref()
+                    .and_then(|src| src.item_name.as_deref())
+                    == Some(expected_name.as_str())
+        })
+    {
+        package_key = Some(base.clone());
+    }
     if package_key.is_none()
         && let Some(prefix) = &lookup.fragment_prefix
     {

@@ -93,7 +93,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     route_table: &RouteTable,
     project_dir: &Path,
     project_ctx: &ProjectAddContext,
-    graph: &mut ResolvedShadcnGraph,
+    graph: &ResolvedShadcnGraph,
     explicit_target_path: Option<&Path>,
     alias_override: Option<&str>,
     yes: bool,
@@ -120,71 +120,6 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
     let (mut added_sources_state, added_sources_state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
-
-    // Reconcile cross-command URL <-> `@ns/item` identity aliases for the exact
-    // same `source.url` (non-fragment keys only) so adding `@t/button` after
-    // `@t/par` pulled `.../button.json` (or vice versa) never splits ownership
-    // or lets `lpm remove` delete files still required by the other record.
-    let mut adopted_from: HashMap<String, String> = HashMap::new();
-    let mut extra_required_by_aliases: Vec<(String, String)> = Vec::new();
-    {
-        let initial_graph_keys: HashSet<String> =
-            graph.items.iter().map(|r| r.key.clone()).collect();
-        let mut key_remaps: HashMap<String, String> = HashMap::new();
-        for resolved in &mut graph.items {
-            if added_sources_state.package(&resolved.key).is_some()
-                || resolved.key.contains('#')
-                || resolved.redacted_url.contains("${")
-            {
-                continue;
-            }
-            let matching_existing: Vec<(String, bool)> = added_sources_state
-                .packages
-                .iter()
-                .filter(|(existing_key, rec)| {
-                    *existing_key != &resolved.key
-                        && !existing_key.contains('#')
-                        && existing_key.starts_with('@') != resolved.key.starts_with('@')
-                        && !initial_graph_keys.contains(existing_key.as_str())
-                        && rec.source.as_ref().is_some_and(|src| {
-                            src.kind == "shadcn" && src.url == resolved.redacted_url
-                        })
-                })
-                .map(|(k, rec)| (k.clone(), rec.transitive))
-                .collect();
-            if matching_existing.len() != 1 {
-                continue;
-            }
-            let (existing_key, existing_transitive) = matching_existing.into_iter().next().unwrap();
-            if !resolved.direct {
-                key_remaps.insert(resolved.key.clone(), existing_key);
-            } else if existing_transitive {
-                adopted_from.insert(resolved.key.clone(), existing_key);
-            } else {
-                resolved.resolved_dependencies.insert(existing_key.clone());
-                extra_required_by_aliases.push((existing_key, resolved.key.clone()));
-            }
-        }
-        if !key_remaps.is_empty() {
-            for item in &mut graph.items {
-                if let Some(mapped) = key_remaps.get(&item.key) {
-                    item.key = mapped.clone();
-                }
-                item.required_by = item
-                    .required_by
-                    .iter()
-                    .map(|k| key_remaps.get(k).cloned().unwrap_or_else(|| k.clone()))
-                    .filter(|k| k != &item.key)
-                    .collect();
-                item.resolved_dependencies = item
-                    .resolved_dependencies
-                    .iter()
-                    .map(|k| key_remaps.get(k).cloned().unwrap_or_else(|| k.clone()))
-                    .filter(|k| k != &item.key)
-                    .collect();
-            }
-        }
-    }
 
     // Refuse overwriting an existing non-shadcn (npm / @lpm.dev) record with
     // the same key so separate origins never clobber each other's state.
@@ -219,11 +154,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     let mut total_planned_dep_count = 0usize;
 
     for (idx, resolved) in graph.items.iter().enumerate() {
-        let previous_record = added_sources_state.package(&resolved.key).or_else(|| {
-            adopted_from
-                .get(&resolved.key)
-                .and_then(|old| added_sources_state.package(old))
-        });
+        let previous_record = added_sources_state.package(&resolved.key);
         let has_external_dependent = previous_record.is_some_and(|rec| {
             rec.required_by
                 .iter()
@@ -422,11 +353,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     // Enforce sensitive-root protection now that final rewritten bytes are known.
     for planned in &mut planned_items {
         let resolved = &graph.items[planned.resolved_idx];
-        let previous_record = added_sources_state.package(&resolved.key).or_else(|| {
-            adopted_from
-                .get(&resolved.key)
-                .and_then(|old| added_sources_state.package(old))
-        });
+        let previous_record = added_sources_state.package(&resolved.key);
         for file in &planned.files {
             if sensitive_root_target_reason_with_workspace(
                 &project_root_canonical,
@@ -503,10 +430,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         > = HashMap::new();
         for planned in &planned_items {
             let resolved = &graph.items[planned.resolved_idx];
-            let prev_owner = adopted_from
-                .get(&resolved.key)
-                .map_or(resolved.key.as_str(), String::as_str);
-            let prev = preview_state.take_package(prev_owner);
+            let prev = preview_state.take_package(&resolved.key);
             let mut rec_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
             if let Some(rec) = &prev {
                 for (path, file) in &rec.files {
@@ -514,10 +438,10 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     rec_by_id.entry(id.clone()).or_default().push(path.clone());
                     preview_prev_graph_files
                         .entry(path.clone())
-                        .or_insert_with(|| (prev_owner.to_string(), file.clone()));
+                        .or_insert_with(|| (resolved.key.clone(), file.clone()));
                     preview_prev_graph_files_by_id.entry(id).or_default().push((
                         path.clone(),
-                        prev_owner.to_string(),
+                        resolved.key.clone(),
                         file.clone(),
                     ));
                 }
@@ -553,20 +477,16 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     &project_root_canonical,
                     &file.dest_path,
                 );
-                let direct_match = if adopted_from.contains_key(&resolved.key) {
-                    None
-                } else {
-                    match previous_record {
-                        Some(record) => find_previous_file_for_dest(
-                            &project_root_canonical,
-                            record,
-                            rec_by_id,
-                            &graph_declared_manifest_paths,
-                            &manifest_path,
-                            &file.dest_path,
-                        )?,
-                        None => None,
-                    }
+                let direct_match = match previous_record {
+                    Some(record) => find_previous_file_for_dest(
+                        &project_root_canonical,
+                        record,
+                        rec_by_id,
+                        &graph_declared_manifest_paths,
+                        &manifest_path,
+                        &file.dest_path,
+                    )?,
+                    None => None,
                 };
                 let transferred_match = if direct_match.is_none() {
                     find_transferred_previous_file(
@@ -925,10 +845,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         HashMap::new();
     for planned in &planned_items {
         let resolved = &graph.items[planned.resolved_idx];
-        let prev_owner = adopted_from
-            .get(&resolved.key)
-            .map_or(resolved.key.as_str(), String::as_str);
-        let prev = added_sources_state.take_package(prev_owner);
+        let prev = added_sources_state.take_package(&resolved.key);
         let mut rec_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
         if let Some(rec) = &prev {
             for (path, file) in &rec.files {
@@ -936,10 +853,10 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 rec_by_id.entry(id.clone()).or_default().push(path.clone());
                 previous_graph_files
                     .entry(path.clone())
-                    .or_insert_with(|| (prev_owner.to_string(), file.clone()));
+                    .or_insert_with(|| (resolved.key.clone(), file.clone()));
                 previous_graph_files_by_id.entry(id).or_default().push((
                     path.clone(),
-                    prev_owner.to_string(),
+                    resolved.key.clone(),
                     file.clone(),
                 ));
             }
@@ -993,21 +910,17 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 &project_root_canonical,
                 dest_path,
             );
-            let direct_previous_match = if adopted_from.contains_key(&resolved.key) {
-                None
-            } else {
-                match previous_record {
-                    Some(record) => find_previous_file_for_dest(
-                        &project_root_canonical,
-                        record,
-                        rec_by_id,
-                        &final_declared_manifest_paths,
-                        &manifest_path,
-                        dest_path,
-                    )?
-                    .map(|(old_path, old_file, kind)| (old_path.clone(), old_file.clone(), kind)),
-                    None => None,
-                }
+            let direct_previous_match = match previous_record {
+                Some(record) => find_previous_file_for_dest(
+                    &project_root_canonical,
+                    record,
+                    rec_by_id,
+                    &final_declared_manifest_paths,
+                    &manifest_path,
+                    dest_path,
+                )?
+                .map(|(old_path, old_file, kind)| (old_path.clone(), old_file.clone(), kind)),
+                None => None,
             };
             let direct_previous_file = direct_previous_match.as_ref().map(|(_, f, _)| f.clone());
             let transferred_previous = if direct_previous_file.is_none() {
@@ -1213,6 +1126,29 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                 &mut obsolete_transferred_backups,
                             )?;
                             tracked_files.push((kept_path, adopted));
+                        } else if matches!(action, ConflictAction::Unchanged)
+                            && added_sources_state.packages.values().any(|rec| {
+                                rec.files.get(&manifest_path).is_some_and(|f| {
+                                    f.action.is_some()
+                                        && f.installed_digest.as_deref()
+                                            == Some(incoming_digest.as_str())
+                                })
+                            })
+                        {
+                            // Another tracked record already delivered this exact
+                            // file; record co-ownership so removing that record
+                            // preserves the file while this record stays installed.
+                            tracked_files.push((
+                                manifest_path,
+                                AddedSourceFile {
+                                    source: Some(PathBuf::from(&file.source_path)),
+                                    installed_digest: Some(incoming_digest),
+                                    action: Some(AddedSourceFileAction::Create),
+                                    backup_path: None,
+                                    backup_digest: None,
+                                    backup_mode: None,
+                                },
+                            ));
                         }
                         continue;
                     }
@@ -1704,24 +1640,23 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         merged_required_by.extend(resolved.required_by.iter().cloned());
         let previously_direct = previous.is_some_and(|r| !r.transitive);
 
+        let persisted_item_name = {
+            let trimmed = resolved.item.name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
         added_sources_state.record_source_origin(
             &resolved.key,
             AddedSourceOrigin {
                 kind: "shadcn".to_string(),
                 url: resolved.redacted_url.clone(),
                 item_digest: resolved.item_digest.clone(),
+                item_name: persisted_item_name,
             },
             merged_required_by,
             resolved.direct,
             previously_direct,
         );
         all_warnings.extend(planned.warnings.iter().cloned());
-    }
-
-    for (existing_key, new_direct_key) in &extra_required_by_aliases {
-        if let Some(existing_rec) = added_sources_state.packages.get_mut(existing_key) {
-            existing_rec.required_by.insert(new_direct_key.clone());
-        }
     }
 
     // Prune obsolete `requiredBy` edges on OTHER records when an updated item
@@ -2247,27 +2182,54 @@ fn plan_item_destinations(
                             }
                             // Reject candidates that belong to a different slot's
                             // directory (preventing cross-slot moves such as
-                            // `@lib/card.ts` -> `@ui/card.ts` from being hijacked).
-                            let matches_other_slot =
-                                |other_slot: DestinationSlot, other_rel: &Path| -> bool {
-                                    if other_slot == dp.slot
-                                        || other_rel == Path::new(".")
-                                        || default_slot_base_rel.as_deref() == Some(other_rel)
-                                        || remembered_slot_rel.as_deref() == Some(other_rel)
-                                    {
-                                        return false;
+                            // `@lib/card.ts` -> `@ui/card.ts` or
+                            // `@components/sub/card.tsx` -> `@ui/card.tsx` from
+                            // being hijacked).
+                            let matches_other_slot = |other_slot: DestinationSlot,
+                                                      other_rel: &Path,
+                                                      from_remembered: bool|
+                             -> bool {
+                                if other_slot == dp.slot
+                                    || default_slot_base_rel.as_deref() == Some(other_rel)
+                                    || remembered_slot_rel.as_deref() == Some(other_rel)
+                                {
+                                    return false;
+                                }
+                                // `Utils` defaults to the `Lib` directory;
+                                // don't let an unchanged `Utils` slot reject
+                                // a preserved `Lib` file when `Lib` moves.
+                                if !from_remembered
+                                    && dp.slot == DestinationSlot::Lib
+                                    && other_slot == DestinationSlot::Utils
+                                {
+                                    return false;
+                                }
+                                if other_rel == Path::new(".") {
+                                    return cand_base == Path::new(".");
+                                }
+                                let is_subslot = matches!(
+                                    (dp.slot, other_slot),
+                                    (DestinationSlot::Ui, DestinationSlot::Components)
+                                        | (DestinationSlot::Utils, DestinationSlot::Lib)
+                                );
+                                if is_subslot {
+                                    if cand_base == other_rel {
+                                        return true;
                                     }
-                                    let is_subslot = matches!(
-                                        (dp.slot, other_slot),
-                                        (DestinationSlot::Ui, DestinationSlot::Components)
-                                            | (DestinationSlot::Utils, DestinationSlot::Lib)
-                                    );
-                                    cand_base == other_rel
-                                        || (!is_subslot && cand_base.starts_with(other_rel))
-                                };
+                                    // If the record already remembered `other_slot`
+                                    // (e.g. `components`) and did NOT remember
+                                    // `dp.slot` (e.g. `ui`), reject nested
+                                    // subpaths of `other_slot` (`@components/sub`
+                                    // -> `@ui/`).
+                                    return from_remembered
+                                        && remembered_slot_rel.is_none()
+                                        && cand_base.starts_with(other_rel);
+                                }
+                                cand_base == other_rel || cand_base.starts_with(other_rel)
+                            };
                             if current_slot_rels
                                 .iter()
-                                .any(|(s, rel)| matches_other_slot(*s, rel))
+                                .any(|(s, rel)| matches_other_slot(*s, rel, false))
                             {
                                 return false;
                             }
@@ -2283,7 +2245,7 @@ fn plan_item_destinations(
                                     };
                                     other_slot.is_some_and(|s| {
                                         let norm = normalize_slot_rel(rel);
-                                        matches_other_slot(s, &norm)
+                                        matches_other_slot(s, &norm, true)
                                     })
                                 })
                             {
@@ -2417,7 +2379,18 @@ fn plan_item_destinations(
             )));
         }
 
+        // Only record `slotPaths` for files whose slot directory was NOT
+        // overridden by `--path` (implicit `--path` files already restore from
+        // `installPath`, so explicit `@slot/...` files keep their true alias
+        // slot directory cleanly in `slotPaths`).
+        let has_explicit_target = dp
+            .file
+            .target
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         if dp.slot != DestinationSlot::Root
+            && (explicit_target_path.is_none() || has_explicit_target)
             && let Ok(slot_rel) = slot_base_planned.strip_prefix(project_root_canonical)
         {
             let slot_rel_buf = if slot_rel.as_os_str().is_empty() {
@@ -2627,8 +2600,8 @@ fn resolve_explicit_file_target(
 
     let base_dir = if slot == DestinationSlot::Root {
         project_root_canonical.to_path_buf()
-    } else if explicit_target_path.is_none()
-        && let Some(remembered) = remembered_slot_paths.and_then(|s| s.get(slot.as_str()))
+    } else if let Some(remembered) = remembered_slot_paths.and_then(|s| s.get(slot.as_str()))
+        && explicit_target_path.is_none_or(|override_p| override_p != remembered.as_path())
     {
         if remembered == Path::new(".") {
             project_root_canonical.to_path_buf()
@@ -3028,7 +3001,7 @@ struct GraphImportContext {
     source_literal_ext_file_targets: HashMap<String, Option<PathBuf>>,
     source_alias_ext_file_targets: HashMap<String, Option<PathBuf>>,
     source_dir_index_targets: HashMap<String, Option<PathBuf>>,
-    slot_alias_dirs: Vec<(PathBuf, String)>,
+    slot_alias_dirs: Vec<(PathBuf, String, bool)>,
     utils_file_alias: Option<(PathBuf, String)>,
     utils_alias_is_exact: bool,
     tsconfig_wildcard_roots: Vec<(PathBuf, String)>,
@@ -3061,14 +3034,19 @@ impl GraphImportContext {
         let key = key_no_ext.replace('\\', "/");
         let explicit_index = key == "index" || key.ends_with("/index");
         if let Some(ext) = preserved_ext {
-            // Explicit-extension imports match ONLY literal-extension tables
-            // first (item -> graph), then TS->JS runtime alias tables
-            // (item -> graph). Never fall back to extensionless or directory
-            // tables so incompatible formats (e.g. `.mjs` vs `.cjs`) or
-            // directory barrels are never hijacked.
+            // Scope explicit-extension lookup strictly per-item first
+            // (`item literal -> item alias`), then graph-wide
+            // (`graph literal -> graph alias`). Never fall back to
+            // extensionless or directory tables so incompatible formats
+            // (`.mjs` vs `.cjs`) or directory barrels are never hijacked.
             let ext_key = format!("{key}{ext}");
             if let Some(item_tables) = self.per_item.get(item_idx) {
                 match lookup_exact_ext(&item_tables.exact_literal_ext_file_targets, &ext_key) {
+                    TargetLookup::Found(d) => return Some((d, explicit_index, Some(ext))),
+                    TargetLookup::Ambiguous => return None,
+                    TargetLookup::Missing => {}
+                }
+                match lookup_exact_ext(&item_tables.exact_alias_ext_file_targets, &ext_key) {
                     TargetLookup::Found(d) => return Some((d, explicit_index, Some(ext))),
                     TargetLookup::Ambiguous => return None,
                     TargetLookup::Missing => {}
@@ -3078,13 +3056,6 @@ impl GraphImportContext {
                 TargetLookup::Found(d) => return Some((d, explicit_index, Some(ext))),
                 TargetLookup::Ambiguous => return None,
                 TargetLookup::Missing => {}
-            }
-            if let Some(item_tables) = self.per_item.get(item_idx) {
-                match lookup_exact_ext(&item_tables.exact_alias_ext_file_targets, &ext_key) {
-                    TargetLookup::Found(d) => return Some((d, explicit_index, Some(ext))),
-                    TargetLookup::Ambiguous => return None,
-                    TargetLookup::Missing => {}
-                }
             }
             match lookup_exact_ext(&self.exact_alias_ext_file_targets, &ext_key) {
                 TargetLookup::Found(d) => return Some((d, explicit_index, Some(ext))),
@@ -3164,47 +3135,40 @@ impl GraphImportContext {
                     };
 
                     let target_dest = if preserved_ext.is_some() {
-                        // Prefer literal extension matches (item -> graph) over
-                        // TS->JS runtime aliases (item -> graph), and never fall
+                        // Resolve item-local tables completely (`item literal ->
+                        // item alias`) BEFORE `hits_own_dest(true)` and graph-wide
+                        // tables (`graph literal -> graph alias`), and never fall
                         // back to extensionless or directory-index tables.
-                        let literal_lookup = match item_tables.map(|tables| {
-                            lookup_exact_ext(&tables.source_literal_ext_file_targets, &resolved_rel)
-                        }) {
-                            Some(TargetLookup::Found(dest)) => TargetLookup::Found(dest),
-                            Some(TargetLookup::Ambiguous) => TargetLookup::Ambiguous,
-                            Some(TargetLookup::Missing) | None => {
-                                if hits_own_dest(true) {
-                                    return None;
-                                }
-                                lookup_exact_ext(
-                                    &self.source_literal_ext_file_targets,
+                        let item_lookup = item_tables.map_or(TargetLookup::Missing, |tables| {
+                            match lookup_exact_ext(
+                                &tables.source_literal_ext_file_targets,
+                                &resolved_rel,
+                            ) {
+                                TargetLookup::Missing => lookup_exact_ext(
+                                    &tables.source_alias_ext_file_targets,
                                     &resolved_rel,
-                                )
+                                ),
+                                other => other,
                             }
-                        };
-                        match literal_lookup {
+                        });
+                        match item_lookup {
                             TargetLookup::Found(dest) => dest,
                             TargetLookup::Ambiguous => return None,
                             TargetLookup::Missing => {
-                                let alias_lookup = match item_tables.map(|tables| {
-                                    lookup_exact_ext(
-                                        &tables.source_alias_ext_file_targets,
+                                if hits_own_dest(true) {
+                                    return None;
+                                }
+                                let graph_lookup = match lookup_exact_ext(
+                                    &self.source_literal_ext_file_targets,
+                                    &resolved_rel,
+                                ) {
+                                    TargetLookup::Missing => lookup_exact_ext(
+                                        &self.source_alias_ext_file_targets,
                                         &resolved_rel,
-                                    )
-                                }) {
-                                    Some(TargetLookup::Found(dest)) => TargetLookup::Found(dest),
-                                    Some(TargetLookup::Ambiguous) => TargetLookup::Ambiguous,
-                                    Some(TargetLookup::Missing) | None => {
-                                        if hits_own_dest(true) {
-                                            return None;
-                                        }
-                                        lookup_exact_ext(
-                                            &self.source_alias_ext_file_targets,
-                                            &resolved_rel,
-                                        )
-                                    }
+                                    ),
+                                    other => other,
                                 };
-                                match alias_lookup {
+                                match graph_lookup {
                                     TargetLookup::Found(dest) => dest,
                                     TargetLookup::Ambiguous | TargetLookup::Missing => return None,
                                 }
@@ -3338,6 +3302,13 @@ impl GraphImportContext {
                         });
                     }
                     if let Some(sub) = rest.strip_prefix("lib/utils/") {
+                        let (sub_no_ext, _) = split_js_ts_extension(sub);
+                        if sub_no_ext == "index"
+                            && (self.utils_alias_is_exact
+                                || split_js_ts_extension(&self.buyer_utils).1.is_some())
+                        {
+                            return Some(self.buyer_utils.clone());
+                        }
                         return Some(format_fallback(&self.buyer_utils, sub));
                     }
                     match rest {
@@ -3364,6 +3335,14 @@ impl GraphImportContext {
                     }
                 }
                 let (spec_no_ext, spec_ext) = split_js_ts_extension(specifier);
+                if matches!(
+                    spec_no_ext,
+                    "@/lib/utils/index" | "~/lib/utils/index" | "@utils/index"
+                ) && (self.utils_alias_is_exact
+                    || split_js_ts_extension(&self.buyer_utils).1.is_some())
+                {
+                    return Some(self.buyer_utils.clone());
+                }
                 if let Some(ext) = spec_ext
                     && matches!(spec_no_ext, "@/lib/utils" | "~/lib/utils" | "@utils")
                 {
@@ -3412,27 +3391,38 @@ impl GraphImportContext {
             spec
         };
         if let Some((utils_path, alias)) = &self.utils_file_alias {
-            let target_no_ext = strip_js_ts_extension(&target_dest.to_string_lossy());
-            let utils_no_ext = strip_js_ts_extension(&utils_path.to_string_lossy());
-            if target_no_ext == utils_no_ext && (target_is_index || !alias.ends_with("/index")) {
-                if self.utils_alias_is_exact {
+            let utils_full_no_ext =
+                strip_js_ts_extension_preserving_index(&utils_path.to_string_lossy());
+            let utils_is_index =
+                utils_full_no_ext == "index" || utils_full_no_ext.ends_with("/index");
+            let alias_has_ext = split_js_ts_extension(alias).1.is_some();
+            if self.utils_alias_is_exact {
+                if target_full_no_ext == utils_full_no_ext {
                     return alias.clone();
                 }
-                if target_is_index
-                    && keep_index
-                    && !alias.ends_with("/index")
-                    && split_js_ts_extension(alias).1.is_none()
+            } else {
+                let target_no_ext = strip_js_ts_extension(&target_dest.to_string_lossy());
+                let utils_no_ext = strip_js_ts_extension(&utils_path.to_string_lossy());
+                if target_no_ext == utils_no_ext
+                    && (target_is_index || !alias.ends_with("/index"))
+                    && (!alias_has_ext || !target_is_index || utils_is_index)
                 {
-                    return attach_ext(format!("{alias}/index"));
+                    if target_is_index && keep_index && !alias.ends_with("/index") && !alias_has_ext
+                    {
+                        return attach_ext(format!("{alias}/index"));
+                    }
+                    return attach_ext(alias.clone());
                 }
-                return attach_ext(alias.clone());
             }
         }
-        for (dir, alias) in &self.slot_alias_dirs {
+        for (dir, alias, can_import_bare) in &self.slot_alias_dirs {
             if let Ok(rel) = target_dest.strip_prefix(dir) {
                 let rel_no_ext = strip_ext(&rel.to_string_lossy());
                 if rel_no_ext.is_empty() || (!keep_index && rel_no_ext == "index") {
-                    return attach_ext(alias.clone());
+                    if *can_import_bare && !keep_index {
+                        return attach_ext(alias.clone());
+                    }
+                    return attach_ext(format!("{alias}/index"));
                 }
                 return attach_ext(format!("{alias}/{rel_no_ext}"));
             }
@@ -3559,7 +3549,7 @@ fn build_graph_import_context(
     // `dir` in `tsconfig.json` (otherwise fall through to wildcard roots or
     // relative paths so overrides like `[add.paths] ui = "src/widgets"` or
     // external monorepo aliases never emit broken imports).
-    let mut slot_alias_dirs: Vec<(PathBuf, String)> = [
+    let mut slot_alias_dirs: Vec<(PathBuf, String, bool)> = [
         (DestinationSlot::Ui, buyer_ui.clone()),
         (DestinationSlot::Components, buyer_components.clone()),
         (DestinationSlot::Hooks, buyer_hooks.clone()),
@@ -3587,7 +3577,16 @@ fn build_graph_import_context(
             let resolved = planned_target_root(&abs).unwrap_or(abs);
             resolved == planned
         });
-        alias_matches_dir.then_some((planned, alias))
+        // A bare alias like `"@ui"` matched only via wildcard `"@ui/*"` in
+        // `tsconfig.paths` cannot be imported bare without `/index` unless an
+        // exact non-wildcard `"@ui"` entry exists.
+        let can_import_bare = alias.contains('/')
+            || tsconfig.is_none_or(|cfg| {
+                cfg.paths
+                    .iter()
+                    .any(|(pattern, _)| !pattern.contains('*') && pattern == &alias)
+            });
+        alias_matches_dir.then_some((planned, alias, can_import_bare))
     })
     .collect();
     slot_alias_dirs.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));

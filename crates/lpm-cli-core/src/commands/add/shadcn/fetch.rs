@@ -715,6 +715,40 @@ pub fn validate_item_segment(segment: &str, label: &str) -> Result<(), LpmError>
     Ok(())
 }
 
+fn host_echoes_secret_ci(url: &Url, secrets: &[String]) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    secrets
+        .iter()
+        .any(|secret| !secret.is_empty() && host_lower.contains(&secret.to_ascii_lowercase()))
+}
+
+/// Scrubs `secrets` from `redact_url_for_storage(url)` including case-insensitive
+/// matches inside the lowercased hostname label (WHATWG `Url` lowercases hosts,
+/// which would otherwise miss mixed-case secrets echoed in a redirect hostname).
+fn scrub_url_for_display(url: &Url, secrets: &[String]) -> String {
+    let mut display = redact_url_for_storage(url);
+    if !secrets.is_empty()
+        && let Some(host) = url.host_str()
+    {
+        let mut scrubbed_host = host.to_ascii_lowercase();
+        let mut sorted: Vec<&String> = secrets.iter().filter(|s| !s.is_empty()).collect();
+        sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        for secret in sorted {
+            let lower = secret.to_ascii_lowercase();
+            if scrubbed_host.contains(&lower) {
+                scrubbed_host = scrubbed_host.replace(&lower, "[REDACTED]");
+            }
+        }
+        if scrubbed_host != host {
+            display = display.replacen(host, &scrubbed_host, 1);
+        }
+    }
+    scrub_secrets(&display, secrets)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal fetch loop keeps client, URLs, headers, loopback policy, byte cap, and secret scrub list explicit"
@@ -816,10 +850,12 @@ async fn fetch_json_bytes(
                     "invalid redirect target from shadcn registry '{current_display}'"
                 ))
             })?;
-            let next_display = scrub_secrets(&redact_url_for_storage(&next_url), secrets_to_scrub);
+            let next_display = scrub_url_for_display(&next_url, secrets_to_scrub);
             if !secrets_to_scrub.is_empty()
                 && UrlOrigin::from_url(&next_url) != UrlOrigin::from_url(&current_url)
-                && scrub_secrets(next_url.as_str(), secrets_to_scrub) != next_url.as_str()
+                && (scrub_secrets(location, secrets_to_scrub) != location
+                    || scrub_secrets(next_url.as_str(), secrets_to_scrub) != next_url.as_str()
+                    || host_echoes_secret_ci(&next_url, secrets_to_scrub))
             {
                 return Err(LpmError::SourcePackage(format!(
                     "refusing cross-origin shadcn registry redirect from '{current_display}' to '{next_display}' that echoes a resolved environment secret"
