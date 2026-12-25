@@ -134,19 +134,57 @@ fn completed_file_rolls_back_on_unwind_or_failed_delivery() {
 #[cfg(windows)]
 #[test]
 fn completed_file_retains_the_file_handle_until_commit() {
-    use std::os::windows::fs::OpenOptionsExt;
     let root = tempfile::tempdir().unwrap();
     let path = Path::new("file");
+    let full = root.path().join(path);
+
+    // The attribute-only pin handle retains the open OS handle (keeping the
+    // NTFS/ReFS file identity pinned against MFT reuse without triggering
+    // Defender content scans) until `commit()` drops `CompletedFile`.
     let completed = pending(root.path(), path).complete().unwrap();
-    let exclusive = || {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(root.path().join(path))
-    };
-    assert!(exclusive().is_err());
+    let pin = completed
+        .pin
+        .as_ref()
+        .expect("CompletedFile must hold an open pin handle until commit");
+    let pinned_id = Identity::from_std_file(pin).unwrap();
+    let disk_file = std::fs::File::open(&full).unwrap();
+    assert_eq!(pinned_id, Identity::from_std_file(&disk_file).unwrap());
+    drop(disk_file);
     completed.commit().unwrap();
-    assert!(exclusive().is_ok());
+
+    // After commit drops the pin handle, deleting and recreating the path
+    // succeeds immediately without hitting delete-pending contention.
+    std::fs::remove_file(&full).unwrap();
+    let recreated = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&full);
+    assert!(
+        recreated.is_ok(),
+        "committed file must release its pin handle so replacement succeeds: {recreated:?}"
+    );
+    drop(recreated);
+
+    // While a `CompletedFile` still holds its pin handle, deleting the path
+    // cannot reuse the pinned file identity (classic DeleteFileW leaves the
+    // path delete-pending; POSIX-semantics unlink allocates a fresh file ID).
+    let root2 = tempfile::tempdir().unwrap();
+    let full2 = root2.path().join(path);
+    let completed2 = pending(root2.path(), path).complete().unwrap();
+    let pinned_id2 = Identity::from_std_file(completed2.pin.as_ref().unwrap()).unwrap();
+    if std::fs::remove_file(&full2).is_ok()
+        && let Ok(replacement) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&full2)
+    {
+        let new_id = Identity::from_std_file(&replacement).unwrap();
+        assert_ne!(
+            new_id, pinned_id2,
+            "open pin handle must prevent NTFS/ReFS file-ID reuse before commit/drop"
+        );
+    }
+    drop(completed2);
 }
 
 #[cfg(unix)]

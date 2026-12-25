@@ -375,28 +375,12 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "publishes or discards a complete local-source object directory after a concurrent transaction",
     ),
     (
-        "crates/lpm-store/src/v2/store.rs::publish_staged_object",
-        "writes are inside an object staging directory that is published as a directory transaction",
+        "crates/lpm-store/src/v2/store.rs::rename_entry_with_retry",
+        "performs directory-transaction renames (object publish, link-entry publish/swap, direct-rename adoption, rollback, and adopted-object promotion) with bounded retry on transient Windows Defender sharing/access-denied errors only when the destination does not exist",
     ),
     (
         "crates/lpm-store/src/v2/store.rs::populate_object_from_existing_tree",
         "writes are inside an object staging directory that is published as a directory transaction",
-    ),
-    (
-        "crates/lpm-store/src/v2/store.rs::populate_link_entry_with_stage_hook",
-        "publishes a complete link-entry directory after staging",
-    ),
-    (
-        "crates/lpm-store/src/v2/store.rs::populate_into",
-        "moves a verified scriptless object directory directly into an unpublished link-entry staging directory on non-reflink Linux volumes under the object move write lock and build-entry lock, with rollback on failure",
-    ),
-    (
-        "crates/lpm-store/src/v2/store.rs::promote_adopted_object_segment_for_prune",
-        "moves a verified adopted link package directory back into its canonical objects/<sri> directory under the store's exclusive prune lock before deleting an orphaned link entry",
-    ),
-    (
-        "crates/lpm-store/src/v2/store.rs::promote_adopted_object_for_security_backfill",
-        "publishes a freshly materialized copy of a verified adopted link package directory from a private staging directory back to objects/<sri> under the object move write lock so opt-in security caches are never written inside links/",
     ),
     (
         "crates/lpm-store/src/v2/store.rs::populate_linked_directory_entry",
@@ -407,16 +391,8 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "renames a whole abandoned streamed-object staging directory, whose lock the sweep holds, to a fresh randomized trash name for removal; it never rewrites file contents",
     ),
     (
-        "crates/lpm-store/src/v2/store.rs::finish_entry_swap",
-        "publishes a staged link entry and attempts to restore the previous entry on failure",
-    ),
-    (
         "crates/lpm-store/src/v2/store.rs::move_entry_aside",
         "moves a complete link-entry directory to a sibling before replacing it",
-    ),
-    (
-        "crates/lpm-store/src/v2/store.rs::swap_into_place_by_renames",
-        "swaps a complete staged link-entry directory for the published one, which it moves to a randomized sibling first and puts back if the swap fails; it never rewrites file contents",
     ),
     (
         "crates/lpm-store/src/v3/cas.rs::quarantine_entry",

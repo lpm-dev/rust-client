@@ -60,9 +60,10 @@ impl Identity {
     fn from_regular_entry(dir: &Dir, name: &Path) -> io::Result<Option<Self>> {
         #[cfg(windows)]
         {
-            let mut options = OpenOptions::new();
-            options.read(true).follow(FollowSymlinks::No);
-            let file = dir.open_with(name, &options)?.into_std();
+            // Open with `FILE_READ_ATTRIBUTES` instead of `GENERIC_READ` so
+            // identity verification does not trigger Windows Defender content
+            // scans on every extracted file.
+            let file = lpm_common::windows_open_cap_file_attributes_nofollow(dir, name)?;
             let meta = file.metadata()?;
             if !meta.file_type().is_file() || lpm_common::is_symlink_or_junction(&meta) {
                 return Ok(None);
@@ -83,9 +84,10 @@ fn open_read_pin_nofollow(
     name: &Path,
     expected_identity: Identity,
 ) -> Result<File, LpmError> {
-    let mut options = OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    let file = dir.open_with(name, &options)?.into_std();
+    // Attribute-only pin handle (`FILE_READ_ATTRIBUTES`): keeps the inode
+    // pinned across write-handle close without triggering a second Defender
+    // AV content scan.
+    let file = lpm_common::windows_open_cap_file_attributes_nofollow(dir, name)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file()
         || lpm_common::is_symlink_or_junction(&meta)
@@ -258,9 +260,15 @@ impl OutputTree {
         let root_identity = Identity::from_dir(&root)?;
         let mut directory_identities = HashMap::with_capacity(16);
         directory_identities.insert(root_identity, PathBuf::new());
-        // Windows staging directories do not carry owner-only ACLs, so keep
-        // `verify_for_commit` identity checks enabled on Windows.
-        let effective_private_staging = private_staging && !cfg!(windows);
+        // On Windows, enable private-staging fast path only when `root`
+        // actually carries an owner-only DACL (inherited from `objects/` on
+        // NTFS/ReFS); keep `verify_for_commit` active on unprotected or
+        // non-ACL volumes (FAT32/exFAT).
+        #[cfg(windows)]
+        let effective_private_staging =
+            private_staging && lpm_common::owner_only::directory_keeps_others_out(&root);
+        #[cfg(not(windows))]
+        let effective_private_staging = private_staging;
         Ok(Self {
             root_path,
             visible_root_path,

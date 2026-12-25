@@ -385,14 +385,49 @@ fn emit_bin_specs(
                     }
                 };
             let cmd_path = bin_dir.join(format!("{}.cmd", spec.cmd_name));
-            if lpm_common::read_file_capped(&cmd_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
-                .is_ok_and(|existing| existing == cmd_content.as_bytes())
-            {
-                count += 1;
-                continue;
-            }
-            if cmd_path.symlink_metadata().is_ok() {
-                remove_node_modules_entry(&cmd_path, "stale .cmd shim")?;
+            match lpm_common::read_file_capped(&cmd_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES) {
+                Ok(existing) if existing == cmd_content.as_bytes() => {
+                    count += 1;
+                    continue;
+                }
+                Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+                    // Cold write: create exclusively (`create_new`) so a
+                    // dangling symlink at `cmd_path` cannot be followed into an
+                    // arbitrary target while avoiding an upfront `lstat`.
+                    use std::io::Write as _;
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&cmd_path)
+                    {
+                        Ok(mut file) => {
+                            file.write_all(cmd_content.as_bytes()).map_err(|e| {
+                                LpmError::Store(format!(
+                                    "virtual-store linker: failed to write .cmd shim at {}: {e}",
+                                    cmd_path.display()
+                                ))
+                            })?;
+                            count += 1;
+                            continue;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if cmd_path.symlink_metadata().is_ok() {
+                                remove_node_modules_entry(&cmd_path, "stale .cmd shim")?;
+                            }
+                        }
+                        Err(e) => {
+                            return Err(LpmError::Store(format!(
+                                "virtual-store linker: failed to write .cmd shim at {}: {e}",
+                                cmd_path.display()
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    if cmd_path.symlink_metadata().is_ok() {
+                        remove_node_modules_entry(&cmd_path, "stale .cmd shim")?;
+                    }
+                }
             }
             std::fs::write(&cmd_path, cmd_content).map_err(|e| {
                 LpmError::Store(format!(

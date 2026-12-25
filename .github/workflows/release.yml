@@ -1544,12 +1544,15 @@ jobs:
 
       - name: Configure release path remapping
         shell: pwsh
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           $rustflags = $env:RUSTFLAGS
           $repoDir = (Get-Location).Path
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
           if ($repoDir -notmatch '\s') { $rustflags = "$rustflags --remap-path-prefix=$repoDir=/lpm" }
           if ($cargoHome -notmatch '\s') { $rustflags = "$rustflags --remap-path-prefix=$cargoHome=/c" }
+          if ($env:MATRIX_TARGET -eq 'aarch64-pc-windows-msvc') { $rustflags = "$rustflags -C target-feature=+sha2" }
           "RUSTFLAGS=$rustflags" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build CLI (PGO)

@@ -96,8 +96,10 @@ pub use bounded_read::{
 };
 #[cfg(windows)]
 pub use bounded_read::{
-    WindowsFileStamp, windows_regular_file_stamp_from_cap_dir,
-    windows_regular_file_stamp_from_open_file, windows_regular_file_stamp_from_path,
+    WindowsFileStamp, read_text_file_capped_nofollow_with_windows_stamp,
+    windows_dir_stamp_from_path, windows_open_cap_file_attributes_nofollow,
+    windows_regular_file_stamp_from_cap_dir, windows_regular_file_stamp_from_open_file,
+    windows_regular_file_stamp_from_path, windows_reparse_point_stamp_from_path,
 };
 pub use command_name::{PortableCommandNameError, validate_portable_command_name};
 

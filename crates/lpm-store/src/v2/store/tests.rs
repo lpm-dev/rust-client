@@ -12320,7 +12320,7 @@ fn ext4_direct_link_rename_restored_lazy_object_misses_cleanly_without_trust_and
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn ext4_direct_link_rename_replacing_stale_adopted_link_updates_object_record() {
     let dir = tempfile::tempdir().unwrap();
@@ -12573,7 +12573,7 @@ fn strict_non_racy_shallow_guard_reuses_without_fine_ctime_volume_and_does_not_d
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn object_adopt_lock_forces_concurrent_process_to_copy_instead_of_clobbering_object_record() {
     let dir = tempfile::tempdir().unwrap();
@@ -12637,7 +12637,7 @@ fn object_adopt_lock_forces_concurrent_process_to_copy_instead_of_clobbering_obj
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn self_adopted_warm_link_index_hits_and_invalidates_on_object_record_tamper() {
     let dir = tempfile::tempdir().unwrap();
@@ -12787,4 +12787,176 @@ fn self_adopted_link_entry_files_honors_trust_restored_store() {
             Some(LinkEntryFiles::Kept)
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_is_readonly_owned_real_dir_rejects_access_denied() {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_WRITE_PROTECT};
+
+    let dir = tempfile::tempdir().unwrap();
+    let denied = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+    assert!(
+        !is_readonly_owned_real_dir(dir.path(), &denied),
+        "transient ERROR_ACCESS_DENIED (e.g. Defender) must never degrade build-entry locking"
+    );
+    let write_protected = std::io::Error::from_raw_os_error(ERROR_WRITE_PROTECT as i32);
+    assert!(
+        is_readonly_owned_real_dir(dir.path(), &write_protected),
+        "ERROR_WRITE_PROTECT on a real directory must still degrade cleanly"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_warm_link_index_hits_and_detects_manifest_tamper() {
+    let dir = tempfile::tempdir().unwrap();
+    let new_store = || {
+        Store::at_with_policies(
+            dir.path(),
+            ObjectIntegrityPolicy::Source,
+            SecurityAnalysisPolicy::Disabled,
+        )
+        .without_direct_link_rename()
+    };
+    let store = new_store();
+    assert!(
+        store.warm_link_index_enabled(),
+        "warm link index must be enabled on Windows under Source policy"
+    );
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"win-warm","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 42;\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let key = arc_key("win-warm", "1.0.0");
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: object.path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(entry.freshly_populated);
+
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    let settler = new_store();
+    let reused = settler
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: object.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(!reused.freshly_populated);
+    settler.flush_warm_link_index();
+
+    let reopened = new_store();
+    let hit = reopened.try_warm_link_hit(&key, &sri, &[]);
+    assert!(
+        hit.is_some(),
+        "Windows NTFS/ReFS warm link index must hit after 2s window"
+    );
+
+    // Modifying package.json must invalidate the warm hit immediately.
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    std::fs::write(
+        pkg_dir.join("package.json"),
+        br#"{"name":"win-warm","version":"1.0.0","scripts":{"postinstall":"echo pwn"}}"#,
+    )
+    .unwrap();
+    assert!(
+        reopened.try_warm_link_hit(&key, &sri, &[]).is_none(),
+        "tampering package.json must invalidate Windows warm link hit"
+    );
+
+    // Invalidating a key on a bypassed store must flush its tombstone on Windows.
+    let bypassed = new_store().with_warm_link_index_bypassed(true);
+    bypassed.invalidate_warm_link_entry(&key);
+    bypassed.flush_warm_link_index();
+    let after_tombstone = new_store();
+    assert!(
+        !after_tombstone.has_warm_link_candidate(&key),
+        "bypassed Windows store must flush pending tombstones to disk"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dependency_links_match_treats_plain_directory_as_stale_instead_of_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    )
+    .without_direct_link_rename();
+    let dep_tb = build_test_tarball(&[
+        ("package.json", br#"{"name":"win-dep","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (dep_obj, dep_sri, _) = store
+        .extract_object_from_bytes_with_policy(&dep_tb, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let dep_key = arc_key("win-dep", "1.0.0");
+    store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&dep_key),
+            source_sri: dep_sri,
+            object_dir: dep_obj.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    let app_tb = build_test_tarball(&[
+        ("package.json", br#"{"name":"win-app","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = require('win-dep');\n"),
+    ]);
+    let (app_obj, app_sri, _) = store
+        .extract_object_from_bytes_with_policy(&app_tb, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let app_key = arc_key("win-app", "1.0.0");
+    let deps = vec![DepLink {
+        local: "win-dep".to_string(),
+        target: Arc::clone(&dep_key),
+    }];
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&app_key),
+            source_sri: app_sri.clone(),
+            object_dir: app_obj.path.clone(),
+            deps: deps.clone(),
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(entry.freshly_populated);
+
+    // Replace the dependency junction with a plain directory (e.g. from a
+    // careless cache restore). `populate_link_entry` must treat it as stale
+    // and repair it instead of returning a Store error on ERROR_NOT_A_REPARSE_POINT.
+    let dep_slot = entry.link_dir.join(LINK_NODE_MODULES).join("win-dep");
+    lpm_common::remove_path_entry(&dep_slot).unwrap();
+    std::fs::create_dir(&dep_slot).unwrap();
+
+    let repaired = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&app_key),
+            source_sri: app_sri,
+            object_dir: app_obj.path,
+            deps,
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(
+        repaired.freshly_populated,
+        "plain directory in dependency slot must be detected as stale and repaired"
+    );
 }
