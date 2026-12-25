@@ -1670,6 +1670,54 @@ fn a_link_entry_that_takes_a_copy_made_at_publish_reports_it_and_keeps_its_own_i
     store.finish_link_preclones();
 }
 
+/// A guard says nothing about files below the package root, and one recorded
+/// for a copy made two seconds before linking would be trusted at once.
+#[cfg(unix)]
+#[test]
+fn a_store_distrusting_clone_guards_records_no_guard_for_an_entry_that_takes_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, object_dir, sri) = precopied_store(dir.path(), "scripted");
+    let store = store.distrusting_clone_guards();
+
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: arc_key("scripted", "1.0.0"),
+            source_sri: sri,
+            object_dir,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    assert!(entry.timings.adopted_preclone);
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    assert_eq!(snapshot.metadata_basis, MetadataBasis::Strict);
+    assert!(snapshot.shallow_guard().is_none());
+    store.finish_link_preclones();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_store_trusting_clone_guards_records_a_guard_for_an_entry_that_takes_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, object_dir, sri) = precopied_store(dir.path(), "unscripted");
+
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: arc_key("unscripted", "1.0.0"),
+            source_sri: sri,
+            object_dir,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    assert!(entry.timings.adopted_preclone);
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    assert!(snapshot.shallow_guard().is_some());
+    store.finish_link_preclones();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_scoped_package_entry_takes_its_copy_and_is_reused_afterwards() {
@@ -9442,37 +9490,63 @@ fn a_clone_snapshot_with_an_empty_clone_window_is_not_valid() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn a_clone_snapshot_walked_unchanged_past_the_racy_window_turns_strict_where_its_guard_is_not_trusted()
- {
+fn a_clone_walked_past_the_racy_window_by_a_store_distrusting_guards_is_walked_again_by_the_next() {
+    let _trust = crate::v2::override_trust_restored_store_for_test(Some(false));
     let (dir, store, object, sri, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
     drop(store);
-    let untrusting = Store::at_with_policies(
-        dir.path(),
-        ObjectIntegrityPolicy::Source,
-        crate::SecurityAnalysisPolicy::Disabled,
-    )
-    .distrusting_clone_guards();
+    let open = || {
+        Store::at_with_policies(
+            dir.path(),
+            ObjectIntegrityPolicy::Source,
+            crate::SecurityAnalysisPolicy::Disabled,
+        )
+    };
     let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
     std::thread::sleep(std::time::Duration::from_nanos(
         crate::v2::integrity::SHALLOW_GUARD_RACILY_CLEAN_WINDOW_NANOS as u64 + 200_000_000,
     ));
 
-    let reused = {
-        let _trust = crate::v2::override_trust_restored_store_for_test(Some(false));
-        repopulate(&untrusting, &object, &sri, &key)
-    };
+    let reused = repopulate(&open().distrusting_clone_guards(), &object, &sri, &key);
 
     assert!(!reused.freshly_populated);
-    let healed = read_tree_snapshot(&entry.link_dir).unwrap();
-    assert_eq!(healed.metadata_basis, MetadataBasis::Strict);
-    assert_eq!(
-        healed.metadata_integrity,
-        compute_tree_metadata_integrity(&pkg_dir).unwrap()
+    assert!(
+        read_tree_snapshot(&entry.link_dir)
+            .unwrap()
+            .shallow_guard()
+            .is_none()
     );
-    assert_eq!(
-        healed.metadata_integrity_no_ctime, None,
-        "the walk's heal, not a content check, which would record a ctime-free digest"
+    edit_keeping_size_and_mtime(
+        &pkg_dir.join("lib/index.js"),
+        b"module.exports = 'patched!';\n",
+    );
+    assert!(repopulate(&open(), &object, &sri, &key).freshly_populated);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_store_distrusting_clone_guards_records_no_guard_for_an_entry_it_checks_by_content() {
+    let _trust = crate::v2::override_trust_restored_store_for_test(Some(false));
+    let (dir, store, object, sri, key, entry) = trusted_strict_link();
+    drop(store);
+    let open = || {
+        Store::at_with_policies(
+            dir.path(),
+            ObjectIntegrityPolicy::Source,
+            crate::SecurityAnalysisPolicy::Disabled,
+        )
+        .without_direct_link_rename()
+    };
+    assert!(crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir).unwrap());
+
+    let reused = repopulate_any(&open().distrusting_clone_guards(), &object, &sri, &key);
+
+    assert!(!reused.freshly_populated);
+    assert!(
+        read_tree_snapshot(&entry.link_dir)
+            .unwrap()
+            .shallow_guard()
+            .is_none()
     );
 }
 

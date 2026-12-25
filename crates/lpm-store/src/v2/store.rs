@@ -1126,10 +1126,10 @@ static CLONE_GUARDS_DISTRUSTED: std::sync::atomic::AtomicBool =
 /// without write containment. Those can edit below the package root, where
 /// no guard looks, so each link is walked on its first reuse after its
 /// clone, as on any volume whose clone change times can't be trusted. Links
-/// this process clones record no guard at all, so a later install, with or
-/// without such scripts, walks them too. A walk that finds the clone
-/// unchanged heals it to a strict snapshot, which later reuses trust once it
-/// is past the racily clean window.
+/// this process publishes or checks keep no guard at all, so a later install,
+/// with or without such scripts, walks them too. A walk by an install without
+/// such scripts heals an unchanged clone to a strict snapshot, which later
+/// reuses trust once it is past the racily clean window.
 pub fn distrust_clone_guards() {
     CLONE_GUARDS_DISTRUSTED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -5759,6 +5759,7 @@ impl Store {
                 // package in place, possibly from a process that never sees
                 // the links again, so its replacement is walked on reuse.
                 records_clone_guard: self.trusts_clone_guards() && !stale_entry,
+                records_strict_guard: self.clone_trust().non_racy_guard && !stale_entry,
                 #[cfg(unix)]
                 taken_copy,
                 direct_rename_record: rename_guard.as_ref().map(|g| &g.original_record),
@@ -7463,6 +7464,7 @@ struct PopulateObject<'a> {
     local_source: bool,
     records_clone_change_times: bool,
     records_clone_guard: bool,
+    records_strict_guard: bool,
     #[cfg(unix)]
     taken_copy: Option<super::link_preclone::TakenCopy>,
     direct_rename_record: Option<&'a ObjectRecord>,
@@ -7694,6 +7696,7 @@ fn populate_into(
                     stats: ObjectTreeStats::default(),
                     content_schema: TreeContentSchema::SequentialV1,
                 },
+                object.records_strict_guard,
                 populated_after_nanos,
                 did_direct_rename,
             )?;
@@ -7780,7 +7783,8 @@ fn clone_preserved_link_reuse(
     }
     // The strict digest only matters for a rewrite, and the whole-second one
     // only for a restored store, so the usual check hashes one digest.
-    let heal_guard = observed_guard.filter(|guard| root_from_clone && guard.is_non_racy());
+    let heal_guard = observed_guard
+        .filter(|guard| root_from_clone && clone_trust.non_racy_guard && guard.is_non_racy());
     let check = compute_tree_clone_check(package_dir, heal_guard.is_some(), trust_restored)?;
     let unchanged_since_clone = root_from_clone
         && check.clone == snapshot.metadata_integrity
@@ -8076,6 +8080,7 @@ enum DeferredLinkSnapshotHeal {
     },
     FullSnapshot {
         integrities: TreeIntegrities,
+        record_guard: bool,
     },
     LayoutSnapshot {
         content_integrity: String,
@@ -8184,11 +8189,14 @@ fn apply_deferred_link_snapshot_heal(
                 return Ok(None);
             }
         }
-        DeferredLinkSnapshotHeal::FullSnapshot { integrities } => {
+        DeferredLinkSnapshotHeal::FullSnapshot {
+            integrities,
+            record_guard,
+        } => {
             if compute_tree_metadata_integrity(package_dir)? != integrities.metadata.as_str() {
                 return Ok(None);
             }
-            write_link_tree_snapshot_best_effort(dir, package_dir, integrities);
+            write_link_tree_snapshot_best_effort(dir, package_dir, integrities, *record_guard);
         }
         DeferredLinkSnapshotHeal::LayoutSnapshot {
             content_integrity,
@@ -8537,13 +8545,19 @@ fn link_entry_is_reusable(
     let actual = compute_object_tree_integrities_for_schema(&package_dir, primary_schema)?;
     if !require_layout_snapshot && actual.content == expected.as_ref() {
         if allow_snapshot_writes {
-            write_link_tree_snapshot_best_effort(dir, &package_dir, &actual);
+            write_link_tree_snapshot_best_effort(
+                dir,
+                &package_dir,
+                &actual,
+                clone_trust.non_racy_guard,
+            );
             return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
         }
         return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
             sidecar_mtime,
             Some(DeferredLinkSnapshotHeal::FullSnapshot {
                 integrities: actual,
+                record_guard: clone_trust.non_racy_guard,
             }),
         )));
     }
@@ -8597,12 +8611,20 @@ fn link_entry_is_reusable(
                     content_schema: actual.content_schema,
                 };
                 if allow_snapshot_writes {
-                    write_link_tree_snapshot_best_effort(dir, &package_dir, &integrities);
+                    write_link_tree_snapshot_best_effort(
+                        dir,
+                        &package_dir,
+                        &integrities,
+                        clone_trust.non_racy_guard,
+                    );
                     return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
                 }
                 return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
                     sidecar_mtime,
-                    Some(DeferredLinkSnapshotHeal::FullSnapshot { integrities }),
+                    Some(DeferredLinkSnapshotHeal::FullSnapshot {
+                        integrities,
+                        record_guard: clone_trust.non_racy_guard,
+                    }),
                 )));
             }
             if obj_snapshot.content_schema() != actual.content_schema {
@@ -8619,12 +8641,20 @@ fn link_entry_is_reusable(
                         content_schema: alt.content_schema,
                     };
                     if allow_snapshot_writes {
-                        write_link_tree_snapshot_best_effort(dir, &package_dir, &integrities);
+                        write_link_tree_snapshot_best_effort(
+                            dir,
+                            &package_dir,
+                            &integrities,
+                            clone_trust.non_racy_guard,
+                        );
                         return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
                     }
                     return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
                         sidecar_mtime,
-                        Some(DeferredLinkSnapshotHeal::FullSnapshot { integrities }),
+                        Some(DeferredLinkSnapshotHeal::FullSnapshot {
+                            integrities,
+                            record_guard: clone_trust.non_racy_guard,
+                        }),
                     )));
                 }
             }
@@ -8638,12 +8668,20 @@ fn link_entry_is_reusable(
                 content_schema: actual.content_schema,
             };
             if allow_snapshot_writes {
-                write_link_tree_snapshot_best_effort(dir, &package_dir, &integrities);
+                write_link_tree_snapshot_best_effort(
+                    dir,
+                    &package_dir,
+                    &integrities,
+                    clone_trust.non_racy_guard,
+                );
                 return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
             }
             return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
                 sidecar_mtime,
-                Some(DeferredLinkSnapshotHeal::FullSnapshot { integrities }),
+                Some(DeferredLinkSnapshotHeal::FullSnapshot {
+                    integrities,
+                    record_guard: clone_trust.non_racy_guard,
+                }),
             )));
         }
     } else {
@@ -8660,13 +8698,19 @@ fn link_entry_is_reusable(
                 compute_object_tree_integrities_for_schema(&package_dir, alternate_schema)?;
             if alternate.content == expected.as_ref() {
                 if allow_snapshot_writes {
-                    write_link_tree_snapshot_best_effort(dir, &package_dir, &alternate);
+                    write_link_tree_snapshot_best_effort(
+                        dir,
+                        &package_dir,
+                        &alternate,
+                        clone_trust.non_racy_guard,
+                    );
                     return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
                 }
                 return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
                     sidecar_mtime,
                     Some(DeferredLinkSnapshotHeal::FullSnapshot {
                         integrities: alternate,
+                        record_guard: clone_trust.non_racy_guard,
                     }),
                 )));
             }

@@ -1254,9 +1254,11 @@ async fn assert_linked_member_script_edit_is_undone(
     install(&app);
     assert!(sibling_in(&app).contains("//edited"));
     #[cfg(target_os = "macos")]
-    if !published_elsewhere && !envs.is_empty() {
+    {
         let snapshot = dependency_link_snapshot(&project, SIBLING);
-        assert_eq!(snapshot["metadata_basis"], "clone_preserved", "{snapshot}");
+        if !published_elsewhere && !envs.is_empty() {
+            assert_eq!(snapshot["metadata_basis"], "clone_preserved", "{snapshot}");
+        }
         assert!(
             snapshot.get("package_dir_mtime_nanos").is_none(),
             "{snapshot}"
