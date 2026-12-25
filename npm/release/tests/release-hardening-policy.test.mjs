@@ -752,6 +752,17 @@ test("macOS signing checks the release executable for UI frameworks before assem
   assert.ok(check >= 0 && check < assemble);
 });
 
+test("the update gate can install a previous stable below the installer's version floor", () => {
+  // The floor rises to each new stable, and until the next nightly the gate
+  // updates from the stable before it.
+  const install = read("scripts/ci/previous-stable-update-gate.sh")
+    .replaceAll("\\\n", " ")
+    .split("\n")
+    .find((line) => line.includes('sh "$repo_root/install.sh"'));
+  assert.match(install ?? "", /LPM_INSTALL_VERSION="v\$previous"/);
+  assert.match(install, /LPM_INSTALL_MIN_VERSION_OVERRIDE=1/);
+});
+
 test("only the Apple silicon build can move to another runner, never a job with signing secrets", () => {
   const users = jobsOf(read(".github/workflows/release.yml"))
     .filter(([, source]) => source.includes("vars.RELEASE_MACOS_ARM64_RUNNER"))

@@ -204,7 +204,9 @@ run_isolated() {
 }
 
 echo "Installing LPM $previous through the official installer"
-run_isolated LPM_INSTALL_VERSION="v$previous" LPM_INSTALL_CHANNEL=stable sh "$repo_root/install.sh"
+# The installer's floor is the newest stable, which $previous can predate.
+run_isolated LPM_INSTALL_VERSION="v$previous" LPM_INSTALL_CHANNEL=stable \
+  LPM_INSTALL_MIN_VERSION_OVERRIDE=1 sh "$repo_root/install.sh"
 lpm="$account_lpm/bin/lpm"
 actual=$(run_isolated "$lpm" --version)
 if [ "$actual" != "lpm $previous" ]; then
