@@ -832,9 +832,10 @@ pub(super) async fn handle_dependencies(
         }
     }
 
-    // Snapshot and pre-guard lockfiles right before invoking the package manager
-    // so dependency-free or early-failing targets never disturb unrelated
-    // lockfiles or clobber concurrent user edits on install failure.
+    // Snapshot lockfiles right before invoking the package manager so
+    // dependency-free or early-failing targets never disturb unrelated
+    // lockfiles, while a failed install still rolls back any partial lockfile
+    // it wrote. Post-install guards are armed right after refresh succeeds.
     let lockfile_paths =
         super::snapshot_lockfiles_for_install(project_dir, effective_pm, transaction)?;
 
@@ -991,12 +992,13 @@ pub(super) fn pm_lockfile_paths(pm: PackageManager, project_dir: &Path) -> Vec<P
     };
     let mut roots = Vec::with_capacity(2);
     roots.push(project_dir.to_path_buf());
-    if let Some(workspace_root) = lpm_workspace::find_workspace_root(project_dir)
+    if let Some(location) = lpm_workspace::find_workspace_location(project_dir)
         .ok()
         .flatten()
-        && !lpm_workspace::is_same_directory(&workspace_root, project_dir)
+        && location.undeclared_project.is_none()
+        && !lpm_workspace::is_same_directory(&location.root, project_dir)
     {
-        roots.push(workspace_root);
+        roots.push(location.root);
     }
     let mut paths = Vec::with_capacity(roots.len() * names.len());
     for root in roots {

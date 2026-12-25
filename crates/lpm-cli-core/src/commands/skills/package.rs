@@ -237,7 +237,22 @@ pub(crate) fn materialize(
     let mut manifest_skills = BTreeMap::new();
     for entry in &entries {
         let bytes = entry.content.as_bytes();
-        std::fs::write(staging.path().join(format!("{}.md", entry.name)), bytes)?;
+        let staged_file = staging.path().join(format!("{}.md", entry.name));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_file)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    LpmError::Registry(format!(
+                        "registry returned colliding package skill name: {}",
+                        entry.name
+                    ))
+                } else {
+                    LpmError::Io(error)
+                }
+            })?;
+        std::io::Write::write_all(&mut file, bytes)?;
         manifest_skills.insert(entry.name.to_string(), digest(bytes));
     }
     let manifest = PackageSkillsManifest {
@@ -323,6 +338,10 @@ pub(crate) fn materialize(
         let _ = std::fs::remove_dir_all(&staging_path);
         return Err(LpmError::Io(error));
     }
+    let logical_directory = project_dir
+        .join(".lpm")
+        .join("skills")
+        .join(&manifest.package);
     let rollback = MaterializedSkillsRollback {
         project_dir: project_dir.to_path_buf(),
         package: manifest.package,
@@ -338,7 +357,7 @@ pub(crate) fn materialize(
 
     Ok(PackageSkillsResult {
         installed: entries.len() + directory_count,
-        directory: target,
+        directory: logical_directory,
         rollback,
     })
 }
@@ -362,6 +381,12 @@ pub(crate) fn mark_added(project_dir: &Path, package: &str) -> Result<(), LpmErr
         )))
     })?;
     content.push(b'\n');
+    if content.len() as u64 > MAX_MANIFEST_SIZE {
+        return Err(LpmError::Skills(format!(
+            "package skill manifest exceeds the {MAX_MANIFEST_SIZE}-byte limit ({} bytes)",
+            content.len()
+        )));
+    }
     lpm_common::write_file_atomic(&directory.join(MANIFEST_FILE), content)?;
     Ok(())
 }
@@ -832,6 +857,7 @@ struct ValidatedEntry<'a> {
 
 fn validated_entries(skills: &[Skill]) -> Result<Vec<ValidatedEntry<'_>>, LpmError> {
     let mut seen = BTreeSet::new();
+    let mut seen_folded = BTreeSet::new();
     let mut entries = Vec::with_capacity(skills.len());
     for skill in skills {
         if !lpm_common::is_safe_skill_name(&skill.name) {
@@ -840,7 +866,8 @@ fn validated_entries(skills: &[Skill]) -> Result<Vec<ValidatedEntry<'_>>, LpmErr
                 skill.name
             )));
         }
-        if !seen.insert(skill.name.as_str()) {
+        let folded = lpm_common::names::fold_name(&skill.name).to_ascii_lowercase();
+        if !seen.insert(skill.name.as_str()) || !seen_folded.insert(folded) {
             return Err(LpmError::Registry(format!(
                 "registry returned duplicate package skill name: {}",
                 skill.name
@@ -1393,5 +1420,19 @@ mod tests {
             .is_err()
         );
         assert!(!many_dir.exists());
+
+        // Case-colliding skill names are rejected before staging.
+        let collide_dir = large_project.path().join(".lpm/skills/owner.collide");
+        assert!(
+            materialize(
+                large_project.path(),
+                "owner.collide",
+                Some("1.0.0"),
+                &[skill("Guide", "first"), skill("guide", "second")],
+                &[],
+            )
+            .is_err()
+        );
+        assert!(!collide_dir.exists());
     }
 }

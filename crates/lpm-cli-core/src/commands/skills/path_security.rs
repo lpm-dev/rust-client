@@ -12,6 +12,7 @@ pub(super) fn ensure_contained_directory(
         std::fs::create_dir_all(anchor)?;
     }
     let canonical_anchor = anchor.canonicalize().map_err(LpmError::Io)?;
+    let mut canonical_directory = canonical_anchor.clone();
     let mut current = anchor.to_path_buf();
     for component in relative.components() {
         current.push(component.as_os_str());
@@ -45,15 +46,15 @@ pub(super) fn ensure_contained_directory(
                 current.display()
             )));
         }
-        let canonical = current.canonicalize().map_err(LpmError::Io)?;
-        if !canonical.starts_with(&canonical_anchor) {
+        canonical_directory = current.canonicalize().map_err(LpmError::Io)?;
+        if !canonical_directory.starts_with(&canonical_anchor) {
             return Err(LpmError::Skills(format!(
                 "refusing {label} path outside its intended root: {}",
                 current.display()
             )));
         }
     }
-    directory.canonicalize().map_err(LpmError::Io)
+    Ok(canonical_directory)
 }
 
 pub(super) fn canonicalize_contained_directory(

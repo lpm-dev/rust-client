@@ -16,6 +16,7 @@ struct CachedProjectionContent {
 pub(super) struct WorkspaceLockfileCoordinator {
     root: PathBuf,
     initial_lockfile_fingerprint: Mutex<Option<crate::manifest_tx::PathFingerprint>>,
+    repaired_conflict: bool,
     existing: Option<lpm_lockfile::ValidatedLockfile>,
     /// The union as the root lockfile held it, before members' own older
     /// lockfiles joined `existing` at their versions. A migration projects
@@ -227,8 +228,6 @@ impl WorkspaceLockfileCoordinator {
         json_output: bool,
     ) -> Result<Self, LpmError> {
         let path = root.join(lpm_lockfile::LOCKFILE_NAME);
-        let initial_lockfile_fingerprint =
-            crate::manifest_tx::PathFingerprint::from_path(&path).ok();
         let mut repaired_conflict = false;
         let mut conflict_omitted_importers = BTreeSet::new();
         let root_lockfile = if path.exists() {
@@ -473,7 +472,8 @@ impl WorkspaceLockfileCoordinator {
         );
         Ok(Self {
             root: root.to_path_buf(),
-            initial_lockfile_fingerprint: Mutex::new(initial_lockfile_fingerprint),
+            initial_lockfile_fingerprint: Mutex::new(None),
+            repaired_conflict,
             existing,
             union_before_legacy_importers,
             migration_pending,
@@ -1553,12 +1553,36 @@ impl WorkspaceLockfileCoordinator {
             });
         }
         self.verify_lockfile_unchanged(&path)?;
-        union.write_all(&path).map_err(lockfile_error)?;
-        *self
-            .initial_lockfile_fingerprint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            crate::manifest_tx::PathFingerprint::from_path(&path).ok();
+        let content = union.to_toml().map_err(lockfile_error)?;
+        if content.len() as u64 > lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES {
+            return Err(lockfile_error(lpm_lockfile::LockfileError::Io(format!(
+                "lockfile {} is {} bytes and exceeds {}-byte limit",
+                path.display(),
+                content.len(),
+                lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES
+            ))));
+        }
+        // Remove obsolete `lpm.lockb` BEFORE publishing the authoritative
+        // `lpm.lock` so a cleanup failure (e.g. a directory named `lpm.lockb`)
+        // aborts before `lpm.lock` changes on disk.
+        lpm_lockfile::remove_obsolete_binary_lockfile(&path).map_err(lockfile_error)?;
+        lpm_common::write_file_atomic(&path, &content).map_err(|e| {
+            lockfile_error(lpm_lockfile::LockfileError::Io(format!(
+                "failed to write {}: {e}",
+                path.display()
+            )))
+        })?;
+        {
+            let mut guard = self
+                .initial_lockfile_fingerprint
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_some() {
+                *guard = Some(crate::manifest_tx::PathFingerprint::File(
+                    crate::manifest_tx::FileFingerprint::from_bytes(content.as_bytes()),
+                ));
+            }
+        }
         *self
             .committed_sync_noop_flags
             .lock()
@@ -1570,17 +1594,48 @@ impl WorkspaceLockfileCoordinator {
         })
     }
 
+    fn lockfile_fingerprint_cap(&self) -> u64 {
+        if self.repaired_conflict {
+            lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES.saturating_mul(3)
+        } else {
+            lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES
+        }
+    }
+
+    /// Snapshot the root `lpm.lock` fingerprint (fail-closed, bounded, nofollow)
+    /// so commit aborts without clobbering concurrent external edits.
+    pub(super) fn arm_lockfile_guard(&self) -> Result<(), LpmError> {
+        let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
+        let fingerprint = crate::manifest_tx::PathFingerprint::from_path_capped(
+            &path,
+            self.lockfile_fingerprint_cap(),
+        )
+        .map_err(|error| {
+            LpmError::ProjectFile(format!(
+                "failed to fingerprint workspace lockfile {}: {error}",
+                path.display()
+            ))
+        })?;
+        *self
+            .initial_lockfile_fingerprint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fingerprint);
+        Ok(())
+    }
+
     fn verify_lockfile_unchanged(&self, path: &Path) -> Result<(), LpmError> {
         let expected = *self
             .initial_lockfile_fingerprint
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(expected) = expected {
-            let matches = expected.matches_path(path).map_err(|error| {
-                LpmError::ProjectFile(format!(
-                    "failed to verify workspace lockfile before commit: {error}"
-                ))
-            })?;
+            let matches = expected
+                .matches_path_capped(path, self.lockfile_fingerprint_cap())
+                .map_err(|error| {
+                    LpmError::ProjectFile(format!(
+                        "failed to verify workspace lockfile before commit: {error}"
+                    ))
+                })?;
             if !matches {
                 return Err(LpmError::ProjectFile(format!(
                     "project files changed during the transaction: {} changed during the transaction",
@@ -2200,6 +2255,7 @@ where
             allow_conflict_repair,
             json_output,
         )?);
+        coordinator.arm_lockfile_guard()?;
         let transaction_root = workspace.root.clone();
         let (result, remove_legacy_importers) = ACTIVE_TRANSACTION
             .scope(
@@ -2358,6 +2414,7 @@ where
             true,
             false,
         )?);
+        coordinator.arm_lockfile_guard()?;
         let (result, remove_legacy_importers) = ACTIVE_TRANSACTION
             .scope(
                 WorkspaceLockfileTransaction {

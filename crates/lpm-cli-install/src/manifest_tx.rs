@@ -107,7 +107,22 @@ impl PathFingerprint {
         })
     }
 
+    pub(crate) fn from_path_capped(path: &Path, max_bytes: u64) -> std::io::Result<Self> {
+        FileFingerprint::from_path_capped(path, max_bytes).map(|fingerprint| match fingerprint {
+            Some(fingerprint) => Self::File(fingerprint),
+            None => Self::Missing,
+        })
+    }
+
     pub(crate) fn matches_path(self, path: &Path) -> std::io::Result<bool> {
+        self.matches_path_inner(path, None)
+    }
+
+    pub(crate) fn matches_path_capped(self, path: &Path, max_bytes: u64) -> std::io::Result<bool> {
+        self.matches_path_inner(path, Some(max_bytes))
+    }
+
+    fn matches_path_inner(self, path: &Path, max_bytes: Option<u64>) -> std::io::Result<bool> {
         match self {
             Self::Missing => match std::fs::symlink_metadata(path) {
                 Ok(_) => Ok(false),
@@ -121,7 +136,10 @@ impl PathFingerprint {
                 }
                 Err(error) => Err(error),
             },
-            Self::File(expected) => expected.matches_path(path),
+            Self::File(expected) => match max_bytes {
+                Some(limit) => expected.matches_path_capped(path, limit),
+                None => expected.matches_path(path),
+            },
         }
     }
 }
@@ -133,7 +151,7 @@ pub(crate) struct FileFingerprint {
 }
 
 impl FileFingerprint {
-    fn from_bytes(bytes: &[u8]) -> Self {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
         Self {
             len: bytes.len() as u64,
             sha256: Sha256::digest(bytes).into(),
@@ -141,20 +159,15 @@ impl FileFingerprint {
     }
 
     fn from_path(path: &Path) -> std::io::Result<Option<Self>> {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let mut file = match options.open(path) {
+        Self::from_path_inner(path, None)
+    }
+
+    fn from_path_capped(path: &Path, max_bytes: u64) -> std::io::Result<Option<Self>> {
+        Self::from_path_inner(path, Some(max_bytes))
+    }
+
+    fn from_path_inner(path: &Path, max_bytes: Option<u64>) -> std::io::Result<Option<Self>> {
+        let mut file = match lpm_common::open_nofollow(path) {
             Ok(file) => file,
             Err(error)
                 if matches!(
@@ -176,23 +189,55 @@ impl FileFingerprint {
                 ),
             ));
         }
+        if let Some(limit) = max_bytes
+            && metadata.len() > limit
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "transaction guard path {} is {} bytes and exceeds {}-byte limit",
+                    path.display(),
+                    metadata.len(),
+                    limit
+                ),
+            ));
+        }
         let mut sha256 = Sha256::new();
+        let mut len = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
         loop {
             let read = file.read(&mut buffer)?;
             if read == 0 {
                 break;
             }
+            len = len.saturating_add(read as u64);
+            if let Some(limit) = max_bytes
+                && len > limit
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "transaction guard path {} exceeds {}-byte limit",
+                        path.display(),
+                        limit
+                    ),
+                ));
+            }
             sha256.update(&buffer[..read]);
         }
         Ok(Some(Self {
-            len: metadata.len(),
+            len,
             sha256: sha256.finalize().into(),
         }))
     }
 
     fn matches_path(self, path: &Path) -> std::io::Result<bool> {
         Ok(Self::from_path(path)?
+            .is_some_and(|current| current.len == self.len && current.sha256 == self.sha256))
+    }
+
+    fn matches_path_capped(self, path: &Path, max_bytes: u64) -> std::io::Result<bool> {
+        Ok(Self::from_path_capped(path, max_bytes)?
             .is_some_and(|current| current.len == self.len && current.sha256 == self.sha256))
     }
 }
@@ -532,14 +577,17 @@ impl ManifestTransaction {
         original_bytes: Vec<u8>,
     ) -> std::io::Result<()> {
         let fingerprint = FileFingerprint::from_bytes(&original_bytes);
-        if let Some(&idx) = self.snapshot_indices.get(path)
-            && let Some(expected) = self.snapshots[idx].restore_guard
-            && expected != PathFingerprint::File(fingerprint)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{} changed since it was last written", path.display()),
-            ));
+        if let Some(&idx) = self.snapshot_indices.get(path) {
+            let expected = match self.snapshots[idx].restore_guard {
+                Some(guard) => guard,
+                None => self.snapshots[idx].original_fingerprint()?,
+            };
+            if expected != PathFingerprint::File(fingerprint) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{} changed since it was last snapshotted", path.display()),
+                ));
+            }
         }
         if !fingerprint.matches_path(path)? {
             return Err(std::io::Error::new(
@@ -721,6 +769,13 @@ impl Drop for ManifestTransaction {
                         continue;
                     }
                 }
+            } else if entry
+                .original_fingerprint()
+                .ok()
+                .is_some_and(|orig| orig.matches_path(&entry.path).unwrap_or(false))
+            {
+                // Avoid needlessly rewriting an untouched file on rollback.
+                continue;
             }
             match &mut entry.original {
                 Some(original) => {

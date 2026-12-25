@@ -9862,3 +9862,75 @@ async fn add_under_globstar_workspace_allows_non_member_template_configs_while_g
         .failure();
     assert!(!project.file_exists("packages/app/src/templates/starter/Package.json"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn add_failed_external_pm_install_rolls_back_mutated_and_newly_created_lockfile() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mock = MockRegistry::start().await;
+    let dep_tarball = crate::support::mock_registry::make_tarball("ext-pm-dep", "1.0.0");
+    mock.with_package("ext-pm-dep", "1.0.0", &dep_tarball).await;
+
+    let source_pkg = "ext-pm-source";
+    let source_tarball = make_source_pkg_tarball(
+        source_pkg,
+        "1.0.0",
+        json!({
+            "files": [{
+                "src": "Widget.ts",
+                "include": "always",
+                "dependencies": ["ext-pm-dep@^1.0.0"]
+            }]
+        }),
+        &[("Widget.ts", b"export const widget = 1;\n")],
+    );
+    mock.with_package(source_pkg, "1.0.0", &source_tarball)
+        .await;
+
+    let fake_bin = tempfile::tempdir().unwrap();
+    let fake_pnpm = fake_bin.path().join("pnpm");
+    std::fs::write(
+        &fake_pnpm,
+        "#!/bin/sh\necho 'partial-failed-lockfile' > pnpm-lock.yaml\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_pnpm, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // Case 1: Existing `pnpm-lock.yaml` is restored to its original contents.
+    let project_existing = TempProject::empty(r#"{"name":"ext-pm-existing","version":"1.0.0"}"#);
+    project_existing.write_file("pnpm-lock.yaml", "# original lockfile\n");
+    lpm_with_registry(&project_existing, &mock.url())
+        .env("PATH", &path_env)
+        .args(["add", source_pkg, "--pm", "pnpm", "--yes", "--no-skills"])
+        .assert()
+        .failure();
+    assert_eq!(
+        project_existing.read_file("pnpm-lock.yaml"),
+        "# original lockfile\n"
+    );
+    assert!(
+        !project_existing
+            .read_file("package.json")
+            .contains("ext-pm-dep")
+    );
+
+    // Case 2: Newly created `pnpm-lock.yaml` is removed on rollback.
+    let project_missing = TempProject::empty(r#"{"name":"ext-pm-missing","version":"1.0.0"}"#);
+    lpm_with_registry(&project_missing, &mock.url())
+        .env("PATH", &path_env)
+        .args(["add", source_pkg, "--pm", "pnpm", "--yes", "--no-skills"])
+        .assert()
+        .failure();
+    assert!(!project_missing.file_exists("pnpm-lock.yaml"));
+    assert!(
+        !project_missing
+            .read_file("package.json")
+            .contains("ext-pm-dep")
+    );
+}

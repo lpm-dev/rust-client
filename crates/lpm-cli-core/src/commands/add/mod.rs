@@ -662,11 +662,6 @@ fn snapshot_lockfiles_for_install(
                 format!("failed to snapshot lockfile '{}': {error}", path.display()),
             ))
         })?;
-        // Arm the guard before running the installer so a failed install never
-        // overwrites concurrent user edits made while fetching.
-        transaction
-            .restore_only_if_current(path)
-            .map_err(LpmError::Io)?;
     }
     Ok(paths)
 }
@@ -2229,15 +2224,23 @@ async fn run_locked(
         ))
     })?;
     // The record was read before the questions, so a change made while
-    // they were open stops the add instead of being overwritten.
+    // they were open stops the add instead of being overwritten, and arming
+    // the guard immediately protects concurrent edits made during dependency
+    // installation or skill fetches.
     for (path, bytes) in added_sources_state_snapshot.files {
         match bytes {
-            Some(bytes) => tx.snapshot_path_with_bytes_if_unchanged(&path, bytes),
+            Some(bytes) => {
+                tx.snapshot_path_with_bytes_if_unchanged(&path, bytes.clone())?;
+                tx.restore_only_if_unchanged(&path, &bytes)
+            }
             None if path.symlink_metadata().is_ok() => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("{} changed since it was read", path.display()),
             )),
-            None => tx.snapshot_optional_path_with_bytes(&path, None),
+            None => {
+                tx.snapshot_optional_path_with_bytes(&path, None)?;
+                tx.restore_only_if_current(&path)
+            }
         }
         .map_err(|error| {
             LpmError::Io(std::io::Error::new(
@@ -2907,6 +2910,13 @@ async fn run_locked(
         recorded_install_path,
         std::collections::BTreeMap::new(),
     );
+    for path in &added_sources_state_paths {
+        tx.verify_guarded_path(path).map_err(|error| {
+            LpmError::ProjectFile(format!(
+                "project files changed during the transaction: {error}"
+            ))
+        })?;
+    }
     crate::added_sources_state::write_state(project_dir, &added_sources_state)?;
     for path in &added_sources_state_paths {
         tx.restore_only_if_current(path).map_err(LpmError::Io)?;
@@ -2937,13 +2947,23 @@ async fn run_locked(
                 materialized_package_skills = true;
                 added_sources_state
                     .record_package_skill_materialization(&package_state_key, &short_name);
-                let provenance_result =
-                    crate::added_sources_state::write_state(project_dir, &added_sources_state)
-                        .and_then(|()| {
-                            added_sources_state_paths.iter().try_for_each(|path| {
-                                tx.restore_only_if_current(path).map_err(LpmError::Io)
-                            })
-                        });
+                let provenance_result = added_sources_state_paths
+                    .iter()
+                    .try_for_each(|path| {
+                        tx.verify_guarded_path(path).map_err(|error| {
+                            LpmError::ProjectFile(format!(
+                                "project files changed during the transaction: {error}"
+                            ))
+                        })
+                    })
+                    .and_then(|()| {
+                        crate::added_sources_state::write_state(project_dir, &added_sources_state)
+                    })
+                    .and_then(|()| {
+                        added_sources_state_paths.iter().try_for_each(|path| {
+                            tx.restore_only_if_current(path).map_err(LpmError::Io)
+                        })
+                    });
                 if let Err(error) = provenance_result {
                     let warning = format!(
                         "package skills for {short_name} were materialized, but their cleanup provenance could not be recorded: {error}"
