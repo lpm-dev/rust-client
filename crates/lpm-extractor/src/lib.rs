@@ -2694,7 +2694,7 @@ fn write_entry_here(
     exec_bits: u32,
     compute_blake3: bool,
 ) -> Result<(output::PendingFile, Option<[u8; 32]>), LpmError> {
-    let mut pending = output.create_file(relative_path, duplicate_path)?;
+    let mut pending = output.create_file(relative_path, duplicate_path, 0o644 | exec_bits)?;
     let digest = match bytes {
         EntryBytes::Buffered(bytes) => {
             use std::io::Write;
@@ -2708,9 +2708,17 @@ fn write_entry_here(
     #[cfg(unix)]
     if exec_bits != 0 {
         use std::os::unix::fs::PermissionsExt;
-        pending
+        let desired = 0o644 | exec_bits;
+        let current_mode = pending
             .file
-            .set_permissions(std::fs::Permissions::from_mode(0o644 | exec_bits))?;
+            .metadata()
+            .ok()
+            .map(|m| m.permissions().mode() & 0o7777);
+        if current_mode != Some(desired) {
+            pending
+                .file
+                .set_permissions(std::fs::Permissions::from_mode(desired))?;
+        }
     }
     #[cfg(not(unix))]
     let _ = exec_bits;

@@ -384,25 +384,37 @@ impl FetchCoordinator {
         {
             return None;
         }
+        let key = (
+            store.paths().root().to_path_buf(),
+            false,
+            true,
+            false,
+            source_sri.to_string(),
+        );
+        // Clone and release the DashMap shard lock BEFORE doing any filesystem
+        // I/O or acquiring `object_move_lock` inside `resolved_object_dir`.
         let mut reusable = self
             .fresh_v2_objects
-            .get(&(
-                store.paths().root().to_path_buf(),
-                false,
-                true,
-                false,
-                source_sri.to_string(),
-            ))
+            .get(&key)
             .map(|entry| entry.value().clone())?;
-        if reusable.path.is_dir() {
+        if std::fs::symlink_metadata(&reusable.path)
+            .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
+        {
             return Some(reusable);
         }
-        // On non-reflink Linux volumes (ext4), the object may have been
-        // adopted directly into its first link entry since extraction.
+        // On direct-rename Linux volumes (ext4/xfs/btrfs/zfs/bcachefs/f2fs/
+        // overlayfs/tmpfs), the object may have been adopted directly into its
+        // first link entry since extraction. Persist the resolved adopted path
+        // under a brief write lock so subsequent lookups skip repeated ENOENT
+        // statx + object.json probes.
         if let Ok(resolved) = store.resolved_object_dir(source_sri)
-            && resolved.is_dir()
+            && std::fs::symlink_metadata(&resolved)
+                .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
         {
-            reusable.path = resolved;
+            reusable.path = resolved.clone();
+            if let Some(mut entry) = self.fresh_v2_objects.get_mut(&key) {
+                entry.path = resolved;
+            }
             return Some(reusable);
         }
         None

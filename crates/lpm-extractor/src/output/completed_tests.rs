@@ -6,7 +6,7 @@ fn pending(root: &Path, path: &Path) -> PendingFile {
     let mut tree = OutputTree::new(root.clone(), root).unwrap();
     tree.prepare_parent(path, &mut PathLedgerBudget::new(usize::MAX))
         .unwrap();
-    let mut file = tree.create_file(path, false).unwrap();
+    let mut file = tree.create_file(path, false, 0o644).unwrap();
     file.file.write_all(b"written").unwrap();
     file
 }

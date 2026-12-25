@@ -465,6 +465,14 @@ impl StoreV2Paths {
             .join(format!("{graph_key_digest}.lock")))
     }
 
+    /// Advisory lock path serializing cross-process direct-rename adoption of
+    /// one v2 object SRI so two processes can never clobber `object.json`.
+    pub fn object_adopt_lock_path(&self, sri: &str) -> Result<PathBuf, LpmError> {
+        Ok(self
+            .build_entry_locks_root
+            .join(format!("adopt-{}.lock", sri_to_segment(sri)?)))
+    }
+
     /// `~/.lpm/store/v2/build-entry-locks/` — per-graph-entry advisory locks.
     #[inline]
     pub fn build_entry_locks_root(&self) -> &Path {
@@ -508,7 +516,7 @@ impl StoreV2Paths {
         let _move_read_guard = global_object_move_lock(self.root(), sri)
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if canonical.exists() {
+        if super::integrity::is_real_directory(&canonical) {
             return Ok(f(&canonical));
         }
         if let Some(record) = read_object_record(&canonical)
@@ -529,7 +537,7 @@ impl StoreV2Paths {
         let _move_read_guard = global_object_move_lock(self.root(), sri)
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if canonical.exists() {
+        if super::integrity::is_real_directory(&canonical) {
             return true;
         }
         read_object_record(&canonical).is_some_and(|record| {
@@ -1014,6 +1022,11 @@ pub struct Store {
     cap_concurrent_link_populates: Arc<std::sync::OnceLock<bool>>,
     #[cfg(target_os = "linux")]
     linux_direct_link_rename: Arc<std::sync::OnceLock<bool>>,
+    /// Latches `true` for this store handle if a direct-rename attempt ever
+    /// hits `EXDEV` (e.g. Bcachefs same-`st_dev` subvolumes or XFS `projid`
+    /// quota boundaries), avoiding repeated failing renames + rollbacks.
+    #[cfg(target_os = "linux")]
+    linux_direct_link_rename_exdev: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "linux")]
     volume_has_fine_ctime: Arc<std::sync::OnceLock<bool>>,
     allow_direct_link_rename: bool,
@@ -1074,13 +1087,17 @@ pub fn clone_guards_distrusted() -> bool {
     CLONE_GUARDS_DISTRUSTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// How far link reuse may rely on a clone-preserved snapshot.
+/// How far link reuse may rely on a clone-preserved or strict shallow guard.
 #[derive(Debug, Clone, Copy)]
 struct CloneTrust {
     /// The volume stamps change times finely enough for the clone window to
-    /// tell a later change from the clone.
+    /// tell a later change from the clone (`FS_MGTIME` on Linux 6.13+ / APFS).
     volume: bool,
-    /// The guard read right after the clone may stand for the tree.
+    /// This process has not called [`distrust_clone_guards`], so non-racy
+    /// (>2s old) strict shallow guards remain valid on any filesystem.
+    non_racy_guard: bool,
+    /// `volume && non_racy_guard`: sub-2s clone-capture guards may stand for
+    /// the tree immediately after populate.
     guard: bool,
 }
 
@@ -1274,6 +1291,8 @@ impl Store {
             #[cfg(target_os = "linux")]
             linux_direct_link_rename: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "linux")]
+            linux_direct_link_rename_exdev: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
             volume_has_fine_ctime: Arc::new(std::sync::OnceLock::new()),
             allow_direct_link_rename: true,
             #[cfg(target_os = "macos")]
@@ -1335,6 +1354,8 @@ impl Store {
             #[cfg(target_os = "linux")]
             linux_direct_link_rename: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "linux")]
+            linux_direct_link_rename_exdev: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
             volume_has_fine_ctime: Arc::new(std::sync::OnceLock::new()),
             allow_direct_link_rename: true,
             #[cfg(target_os = "macos")]
@@ -1392,6 +1413,8 @@ impl Store {
             #[cfg(target_os = "linux")]
             linux_direct_link_rename: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "linux")]
+            linux_direct_link_rename_exdev: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
             volume_has_fine_ctime: Arc::new(std::sync::OnceLock::new()),
             allow_direct_link_rename: true,
             #[cfg(target_os = "macos")]
@@ -1441,6 +1464,8 @@ impl Store {
             cap_concurrent_link_populates: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "linux")]
             linux_direct_link_rename: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "linux")]
+            linux_direct_link_rename_exdev: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             volume_has_fine_ctime: Arc::new(std::sync::OnceLock::new()),
             allow_direct_link_rename: true,
@@ -1574,18 +1599,24 @@ impl Store {
             ExistingBuildEntryReadLock::ReadOnlyFilesystem
         );
         // Ensure the links tier is hardened and `links/<key>` itself is a real
-        // directory (not symlink-substituted).
-        if harden_tier_of(&final_dir, "links").is_err()
-            || !is_real_link_directory(&final_dir).unwrap_or(false)
-        {
+        // directory (not symlink-substituted). On Unix, open `final_dir` once
+        // with `O_DIRECTORY | O_NOFOLLOW` to both validate it and stat child
+        // entries via `fstatat` without re-walking the full store path.
+        if harden_tier_of(&final_dir, "links").is_err() {
+            return None;
+        }
+        #[cfg(unix)]
+        let final_dir_fd = super::warm_index::open_real_dir_fd(&final_dir)?;
+        #[cfg(not(unix))]
+        if !is_real_link_directory(&final_dir).unwrap_or(false) {
             return None;
         }
         // Keep `objects/<sri>` tier hardening and existence invariant intact so
         // missing/incomplete objects are re-fetched instead of breaking `--offline`.
-        // On non-reflink Linux filesystems, an object may have been atomically
-        // adopted into its first `links/<key>/node_modules/<pkg>` directory; in
-        // that case `object.json` in `.lpm-object-meta/<sri>` records the
-        // validated adopted path.
+        // On direct-rename Linux filesystems, an object may have been atomically
+        // adopted into its first `links/<key>/node_modules/<pkg>` directory; for
+        // self-adopted entries `WarmLinkRecord` pins `object_record_stamp` so
+        // validation takes a single `lstat` with zero opens and zero JSON parses.
         let object_dir = self.paths.object_dir(source_sri).ok()?;
         let _move_read_guard = self
             .object_move_lock(source_sri)
@@ -1599,12 +1630,12 @@ impl Store {
         }
         match std::fs::symlink_metadata(&object_dir) {
             Ok(obj_meta) => {
-                if obj_meta.file_type().is_symlink() || !obj_meta.is_dir() {
+                if lpm_common::is_symlink_or_junction(&obj_meta) || !obj_meta.is_dir() {
                     return None;
                 }
                 let obj_pkg_meta =
                     std::fs::symlink_metadata(object_dir.join("package.json")).ok()?;
-                if obj_pkg_meta.file_type().is_symlink() || !obj_pkg_meta.is_file() {
+                if lpm_common::is_symlink_or_junction(&obj_pkg_meta) || !obj_pkg_meta.is_file() {
                     return None;
                 }
                 if !super::integrity::object_has_identity_no_symlink(&object_dir) {
@@ -1612,41 +1643,129 @@ impl Store {
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let obj_rec = super::object_record::read_object_record(&object_dir)?;
-                if obj_rec.source_sri != source_sri {
-                    return None;
+                if record.is_self_adopted() {
+                    let record_path = super::object_record::object_record_path(&object_dir).ok()?;
+                    if !super::integrity::parent_is_real_dir(&record_path) {
+                        return None;
+                    }
+                    let rec_meta = std::fs::symlink_metadata(&record_path).ok()?;
+                    let observed_rec = super::warm_index::FileStamp::from_file_metadata(&rec_meta)?;
+                    if observed_rec != record.object_record_stamp {
+                        return None;
+                    }
+                } else {
+                    let obj_rec = super::object_record::read_object_record(&object_dir)?;
+                    if obj_rec.source_sri != source_sri {
+                        return None;
+                    }
+                    super::object_record::resolve_adopted_link_pkg_dir(
+                        self.paths.root(),
+                        &obj_rec,
+                    )?;
                 }
-                super::object_record::resolve_adopted_link_pkg_dir(self.paths.root(), &obj_rec)?;
             }
             Err(_) => return None,
         }
 
         let pkg_dir = link_entry_package_dir(&final_dir, key);
-        let dir_meta = std::fs::symlink_metadata(&pkg_dir).ok()?;
-        let observed_dir = super::warm_index::FileStamp::from_dir_metadata(&dir_meta)?;
-        if observed_dir != record.pkg_dir_stamp {
-            return None;
-        }
-        let pkg_json = pkg_dir.join("package.json");
-        let meta = std::fs::symlink_metadata(&pkg_json).ok()?;
-        let observed_pkg = super::warm_index::FileStamp::from_file_metadata(&meta)?;
-        if observed_pkg != record.pkg_json_stamp {
-            return None;
-        }
         let sidecar_path = final_dir.join(LINK_META_FILENAME);
-        let sidecar_meta = std::fs::symlink_metadata(&sidecar_path).ok()?;
-        let observed_sidecar = super::warm_index::FileStamp::from_file_metadata(&sidecar_meta)?;
-        if observed_sidecar != record.sidecar_stamp {
-            return None;
-        }
-        let snapshot_path = final_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME);
-        let snapshot_meta = std::fs::symlink_metadata(&snapshot_path).ok()?;
-        let observed_snapshot = super::warm_index::FileStamp::from_file_metadata(&snapshot_meta)?;
-        if observed_snapshot != record.snapshot_stamp {
-            return None;
-        }
-        let (dep_dirs_fp, dep_dirs_max_change) =
-            super::warm_index::compute_dep_dirs_fingerprint(&final_dir, key, deps)?;
+        #[cfg(unix)]
+        let (
+            observed_dir,
+            observed_pkg,
+            observed_sidecar,
+            observed_snapshot,
+            dep_dirs_fp,
+            dep_dirs_max_change,
+        ) = {
+            use std::os::fd::AsRawFd as _;
+            let fd = final_dir_fd.as_raw_fd();
+            let mut rel =
+                String::with_capacity(LINK_NODE_MODULES.len() + 1 + key.name().len() + 14);
+            rel.push_str(LINK_NODE_MODULES);
+            rel.push('/');
+            rel.push_str(key.name());
+            let observed_dir = super::warm_index::fstatat_rel_dir_stamp(fd, &rel)?;
+            if observed_dir != record.pkg_dir_stamp {
+                return None;
+            }
+            rel.push_str("/package.json");
+            let observed_pkg = super::warm_index::fstatat_rel_file_stamp(fd, &rel)?;
+            if observed_pkg != record.pkg_json_stamp {
+                return None;
+            }
+            let observed_sidecar =
+                super::warm_index::fstatat_rel_file_stamp(fd, LINK_META_FILENAME)?;
+            if observed_sidecar != record.sidecar_stamp {
+                return None;
+            }
+            let observed_snapshot = super::warm_index::fstatat_rel_file_stamp(
+                fd,
+                super::integrity::TREE_SNAPSHOT_FILENAME,
+            )?;
+            if observed_snapshot != record.snapshot_stamp {
+                return None;
+            }
+            let (dep_dirs_fp, dep_dirs_max_change) =
+                super::warm_index::compute_dep_dirs_fingerprint_with_fd(fd, key, deps)?;
+            (
+                observed_dir,
+                observed_pkg,
+                observed_sidecar,
+                observed_snapshot,
+                dep_dirs_fp,
+                dep_dirs_max_change,
+            )
+        };
+        #[cfg(not(unix))]
+        let (
+            observed_dir,
+            observed_pkg,
+            observed_sidecar,
+            observed_snapshot,
+            dep_dirs_fp,
+            dep_dirs_max_change,
+        ) = {
+            let dir_meta = std::fs::symlink_metadata(&pkg_dir).ok()?;
+            let observed_dir = super::warm_index::FileStamp::from_dir_metadata(&dir_meta)?;
+            if observed_dir != record.pkg_dir_stamp {
+                return None;
+            }
+            let pkg_json = pkg_dir.join("package.json");
+            let meta = std::fs::symlink_metadata(&pkg_json).ok()?;
+            let observed_pkg = super::warm_index::FileStamp::from_file_metadata(&meta)?;
+            if observed_pkg != record.pkg_json_stamp {
+                return None;
+            }
+            let sidecar_meta = std::fs::symlink_metadata(&sidecar_path).ok()?;
+            let observed_sidecar = super::warm_index::FileStamp::from_file_metadata(&sidecar_meta)?;
+            if observed_sidecar != record.sidecar_stamp {
+                return None;
+            }
+            let snapshot_path = final_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME);
+            let snapshot_meta = std::fs::symlink_metadata(&snapshot_path).ok()?;
+            let observed_snapshot =
+                super::warm_index::FileStamp::from_file_metadata(&snapshot_meta)?;
+            if observed_snapshot != record.snapshot_stamp {
+                return None;
+            }
+            let (dep_dirs_fp, dep_dirs_max_change) =
+                super::warm_index::compute_dep_dirs_fingerprint(&final_dir, key, deps)?;
+            (
+                observed_dir,
+                observed_pkg,
+                observed_sidecar,
+                observed_snapshot,
+                dep_dirs_fp,
+                dep_dirs_max_change,
+            )
+        };
+        let _ = (
+            observed_dir,
+            observed_pkg,
+            observed_sidecar,
+            observed_snapshot,
+        );
         if dep_dirs_fp != record.dep_dirs_fingerprint {
             return None;
         }
@@ -1656,6 +1775,30 @@ impl Store {
         }
         if !lock_held && !read_only_fs && lock_path.exists() {
             return None;
+        }
+        // Verify `final_dir` was not renamed aside and replaced after we opened
+        // `final_dir_fd` (which would otherwise validate the obsolete directory
+        // while returning paths pointing at the replacement).
+        #[cfg(unix)]
+        #[allow(clippy::unnecessary_cast)]
+        {
+            use std::os::fd::AsRawFd as _;
+            use std::os::unix::fs::MetadataExt as _;
+            let mut fd_stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `final_dir_fd` is a valid open fd and `fd_stat` is writable.
+            if unsafe { libc::fstat(final_dir_fd.as_raw_fd(), fd_stat.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: `fstat` succeeded and initialized `fd_stat`.
+            let fd_stat = unsafe { fd_stat.assume_init() };
+            let live_meta = std::fs::symlink_metadata(&final_dir).ok()?;
+            if !live_meta.is_dir()
+                || lpm_common::is_symlink_or_junction(&live_meta)
+                || live_meta.dev() != fd_stat.st_dev as u64
+                || live_meta.ino() != fd_stat.st_ino as u64
+            {
+                return None;
+            }
         }
 
         // Preserve `cache prune --max-age` LRU tracking on warm hits while
@@ -1794,13 +1937,32 @@ impl Store {
             return;
         };
 
+        let (flags, object_record_stamp) = if let Ok(object_dir) = self.paths.object_dir(source_sri)
+            && !super::integrity::is_real_directory(&object_dir)
+            && let Some(obj_rec) = super::object_record::read_object_record(&object_dir)
+            && obj_rec.source_sri == source_sri
+            && super::object_record::resolve_adopted_link_details(self.paths.root(), &obj_rec)
+                .is_some_and(|(_, link_dir, _)| link_dir == final_dir)
+            && let Ok(rec_path) = super::object_record::object_record_path(&object_dir)
+            && super::integrity::parent_is_real_dir(&rec_path)
+            && let Ok(rec_meta) = std::fs::symlink_metadata(&rec_path)
+            && let Some(rec_stamp) = super::warm_index::FileStamp::from_file_metadata(&rec_meta)
+        {
+            (super::warm_index::FLAG_SELF_ADOPTED, rec_stamp)
+        } else {
+            (0, super::warm_index::FileStamp::ZERO)
+        };
+
         // Exclude `sidecar_stamp` and `snapshot_stamp` from the racily-clean
         // content window because `reused_link_entry` and shallow-guard refresh
         // atomically update them on reuse (atomic rename changes their inode).
-        let max_change = pkg_json_stamp
+        let mut max_change = pkg_json_stamp
             .latest_change_nanos()
             .max(pkg_dir_stamp.latest_change_nanos())
             .max(dep_dirs_max_change);
+        if flags & super::warm_index::FLAG_SELF_ADOPTED != 0 {
+            max_change = max_change.max(object_record_stamp.latest_change_nanos());
+        }
         // Never persist a record captured inside the racily-clean window; a
         // subsequent slow-path reuse after the window will record it safely.
         if !super::warm_index::is_capture_non_racy(captured_total, max_change) {
@@ -1815,9 +1977,10 @@ impl Store {
             pkg_dir_stamp,
             sidecar_stamp,
             snapshot_stamp,
+            object_record_stamp,
             captured_at_secs,
             captured_at_nanos,
-            flags: 0,
+            flags,
         };
         self.warm_index_lock()
             .write()
@@ -1990,17 +2153,19 @@ impl Store {
     ) -> bool {
         // O(1) fast path on warm hits: if the adopting link's tree snapshot
         // shares the same recorded `metadata_integrity` and its shallow guard
-        // matches (non-racy or within a fine-ctime capture window), ctimes and
-        // mtimes have not shifted (e.g. not an `actions/cache` restore).
+        // matches (non-racy >2s on any filesystem when clone guards are not
+        // distrusted, or within a fine-ctime capture window on APFS/6.13+),
+        // ctimes and mtimes have not shifted (e.g. not an `actions/cache` restore).
         let clone_trust = self.clone_trust();
-        if clone_trust.guard
+        if clone_trust.non_racy_guard
             && let Some(snapshot) = read_tree_snapshot(link_dir)
             && snapshot.metadata_integrity == record.tree_snapshot.metadata_integrity
             && let Some(recorded_guard) = snapshot.shallow_guard()
             && let Some(current_guard) = read_shallow_package_guard(adopted)
             && (current_guard.matches_non_racy(&recorded_guard)
-                || current_guard
-                    .matches_clone_capture(&recorded_guard, snapshot.cloned_after_nanos))
+                || (clone_trust.guard
+                    && current_guard
+                        .matches_clone_capture(&recorded_guard, snapshot.cloned_after_nanos)))
         {
             return true;
         }
@@ -2035,7 +2200,7 @@ impl Store {
         // adopted tree: drop the stale object record once synchronized so the
         // fetch phase cleanly re-downloads instead of failing during linking.
         let lock = self.acquire_build_entry_read_lock_or_readonly(adopted_key_digest);
-        if !object_dir.exists() && matches!(lock, Ok(Some(_))) {
+        if !super::integrity::is_real_directory(object_dir) && matches!(lock, Ok(Some(_))) {
             remove_object_record_best_effort(object_dir);
         }
         false
@@ -2072,11 +2237,20 @@ impl Store {
                 .then_some((adopted, record));
         }
         // Cross-process mid-adoption window: another process may have moved
-        // `objects/<sri>` into `links/<key1>.tmp.*` and still hold
-        // `build-entry-locks/<digest>` while staging symlinks/sidecars. Wait
-        // on that lock before concluding the adopted entry is gone!
+        // `objects/<sri>` into `links/<key1>.tmp.*` and still hold the per-SRI
+        // adopt lock and `build-entry-locks/<digest>` while staging symlinks
+        // and sidecars. Wait on both before concluding the adopted entry is gone!
+        let _adopt_wait_lock = self.wait_for_existing_object_adopt_lock(sri).ok().flatten();
         if let Some(adopted_digest) = record.adopted_link_graph_key_digest.as_deref() {
             let lock = self.acquire_build_entry_read_lock_or_readonly(adopted_digest);
+            // Re-read the record after synchronizing in case another adopter won
+            // or rolled back while we waited.
+            if let Some(fresh_record) = read_object_record(object_dir)
+                && fresh_record.source_sri == sri
+                && fresh_record.object_integrity == source_object_integrity(sri)
+            {
+                record = fresh_record;
+            }
             if let Some((adopted, link_dir, adopted_key_digest)) =
                 super::object_record::resolve_adopted_link_details(self.paths.root(), &record)
             {
@@ -2091,7 +2265,7 @@ impl Store {
                     )
                     .then_some((adopted, record));
             }
-            if object_dir.exists() {
+            if super::integrity::is_real_directory(object_dir) {
                 // Adopting process rolled back and restored `objects/<sri>`.
                 return None;
             }
@@ -2109,10 +2283,18 @@ impl Store {
 
     /// Whether this store may move freshly extracted scriptless objects
     /// directly into their first `links/<graph-key>` entry via `rename()` on
-    /// non-reflink Linux filesystems (`ext4`, `overlayfs`, `tmpfs`).
+    /// local Linux filesystems (`ext4`, `xfs`, `btrfs`, `zfs`, `bcachefs`,
+    /// `f2fs`, `overlayfs`, `tmpfs`) when `objects/` and `links/` share a
+    /// rename domain.
     pub fn uses_direct_link_rename(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
+            use super::fs_util::linux_copy::{
+                BCACHEFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, F2FS_SUPER_MAGIC,
+                OVERLAYFS_SUPER_MAGIC, TMPFS_MAGIC, XFS_SB_MAGIC, ZFS_SUPER_MAGIC,
+                statfs_type_cached,
+            };
+
             #[cfg(test)]
             if self.distrusts_clone_guards {
                 return false;
@@ -2123,15 +2305,33 @@ impl Store {
                 || self.security_analysis_policy.is_enabled()
                 || clone_guards_distrusted()
                 || std::env::var_os("LPM_DISABLE_EXT4_DIRECT_RENAME").is_some()
+                || self
+                    .linux_direct_link_rename_exdev
+                    .load(std::sync::atomic::Ordering::Relaxed)
             {
                 return false;
             }
-            *self.linux_direct_link_rename.get_or_init(|| {
+            let fs_ok = *self.linux_direct_link_rename.get_or_init(|| {
                 matches!(
-                    linux_statfs_type(self.paths.root()),
-                    Some(EXT4_SUPER_MAGIC | OVERLAYFS_SUPER_MAGIC | TMPFS_MAGIC)
+                    statfs_type_cached(self.paths.root()),
+                    Some(
+                        EXT4_SUPER_MAGIC
+                            | OVERLAYFS_SUPER_MAGIC
+                            | TMPFS_MAGIC
+                            | XFS_SB_MAGIC
+                            | BTRFS_SUPER_MAGIC
+                            | ZFS_SUPER_MAGIC
+                            | BCACHEFS_SUPER_MAGIC
+                            | F2FS_SUPER_MAGIC
+                    )
                 )
-            })
+            });
+            if !fs_ok {
+                return false;
+            }
+            // Reject distinct subvolumes/datasets (e.g. separate Btrfs
+            // subvolumes or ZFS datasets for `objects/` and `links/`).
+            same_linux_device_if_both_present(&self.paths.objects_root(), &self.paths.links_root())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -2173,7 +2373,7 @@ impl Store {
             return Ok(false);
         }
         let canonical = self.paths.objects_root().join(segment);
-        if canonical.exists() {
+        if super::integrity::is_real_directory(&canonical) {
             return Ok(false);
         }
         let Some(mut record) = super::object_record::read_object_record(&canonical) else {
@@ -2222,13 +2422,53 @@ impl Store {
                 LpmError::Store(format!("failed to ensure virtual-store objects dir: {e}"))
             })?;
         }
-        std::fs::rename(&pkg_dir, &canonical).map_err(|e| {
-            LpmError::Store(format!(
-                "cache prune: failed to promote adopted object {} back to {}: {e}",
-                pkg_dir.display(),
-                canonical.display()
-            ))
-        })?;
+        match std::fs::rename(&pkg_dir, &canonical) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                // Subvolume/dataset/projid boundary: copy-promote into a temp
+                // sibling inside `objects/` and atomically rename into place.
+                let promote_tmp = tmp_sibling(&canonical);
+                let _ = std::fs::remove_dir_all(&promote_tmp);
+                let promoted_meta = match materialize_into_with_integrity(
+                    &pkg_dir,
+                    &promote_tmp,
+                    false,
+                    false,
+                    !self.uses_serialized_volume_metadata(),
+                ) {
+                    Ok(Some(digests)) => digests,
+                    Ok(None) => match compute_tree_metadata_integrities(&promote_tmp) {
+                        Ok(digests) => digests,
+                        Err(err) => {
+                            let _ = std::fs::remove_dir_all(&promote_tmp);
+                            return Err(err);
+                        }
+                    },
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&promote_tmp);
+                        return Err(err);
+                    }
+                };
+                if let Err(rename_err) = std::fs::rename(&promote_tmp, &canonical) {
+                    let _ = std::fs::remove_dir_all(&promote_tmp);
+                    return Err(LpmError::Store(format!(
+                        "cache prune: failed to copy-promote adopted object {} back to {}: {rename_err}",
+                        pkg_dir.display(),
+                        canonical.display()
+                    )));
+                }
+                record.tree_snapshot.metadata_integrity = promoted_meta.metadata;
+                record.tree_snapshot.metadata_integrity_no_ctime =
+                    Some(promoted_meta.metadata_no_ctime);
+            }
+            Err(e) => {
+                return Err(LpmError::Store(format!(
+                    "cache prune: failed to promote adopted object {} back to {}: {e}",
+                    pkg_dir.display(),
+                    canonical.display()
+                )));
+            }
+        }
         record.adopted_link_pkg_dir = None;
         record.adopted_link_graph_key_digest = None;
         replace_object_record(&canonical, &record)?;
@@ -2440,59 +2680,89 @@ impl Store {
         let Some(prior_paths) = &self.migration_paths else {
             return Ok(false);
         };
+        // Never materialize an inactive sibling store tier (for example
+        // `store/v3/build-entry-locks/`) when no prior `objects/` directory
+        // exists to migrate from.
+        if !super::integrity::is_real_directory(&prior_paths.objects_root()) {
+            return Ok(false);
+        }
         let source_dir = prior_paths.object_dir(source_sri)?;
-        if !source_dir.exists() {
+        // Hold the prior store's shared per-SRI adopt lock across BOTH the
+        // canonical check AND the copy so a concurrent prior-store install
+        // cannot direct-rename `source_dir` away mid-migration.
+        let _prior_adopt_lock =
+            acquire_paths_object_adopt_read_lock_or_readonly(prior_paths, source_sri)
+                .ok()
+                .flatten();
+        let mut _prior_entry_lock = None;
+        if !super::integrity::is_real_directory(&source_dir) {
             // Support migrating objects that were atomically direct-renamed into
             // their first `links/<graph-key>/node_modules/<pkg>` entry on Linux
-            // non-reflink filesystems (ext4/overlayfs/tmpfs).
-            let Some(record) = read_object_record(&source_dir) else {
+            // direct-rename filesystems.
+            let Some(mut record) = read_object_record(&source_dir) else {
                 return Ok(false);
             };
-            if record.source_sri != source_sri
-                || record.object_integrity != source_object_integrity(source_sri)
-            {
-                return Ok(false);
-            }
-            let Some((adopted_dir, _, _)) =
-                super::object_record::resolve_adopted_link_details(prior_paths.root(), &record)
-            else {
-                return Ok(false);
-            };
-            if has_local_source_sentinel(&adopted_dir) {
-                return Ok(false);
-            }
-            let has_tree_baseline = record.tree_snapshot.content_integrity
-                != source_object_integrity(&record.source_sri);
-            if matches!(policy, ObjectIntegrityPolicy::Tree) && !has_tree_baseline {
-                return Ok(false);
-            }
-            let Ok(actual_meta) = compute_tree_metadata_integrities(&adopted_dir) else {
-                return Ok(false);
-            };
-            let valid = if actual_meta.metadata == record.tree_snapshot.metadata_integrity
-                || (trust_restored_store_enabled(policy)
-                    && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
-                        == Some(actual_meta.metadata_no_ctime.as_str()))
-            {
-                true
-            } else if has_tree_baseline {
-                compute_object_tree_integrities_for_schema(
+            _prior_entry_lock = record
+                .adopted_link_graph_key_digest
+                .as_deref()
+                .and_then(|digest| prior_paths.build_entry_lock_path(digest).ok())
+                .and_then(|path| {
+                    lpm_common::try_acquire_existing_single_file_shared_lock(&path)
+                        .ok()
+                        .flatten()
+                });
+            // Re-read after acquiring prior locks in case the adopter finished
+            // or rolled back to canonical `objects/<sri>`.
+            if !super::integrity::is_real_directory(&source_dir) {
+                if let Some(fresh_record) = read_object_record(&source_dir) {
+                    record = fresh_record;
+                }
+                if record.source_sri != source_sri
+                    || record.object_integrity != source_object_integrity(source_sri)
+                {
+                    return Ok(false);
+                }
+                let Some((adopted_dir, _, _)) =
+                    super::object_record::resolve_adopted_link_details(prior_paths.root(), &record)
+                else {
+                    return Ok(false);
+                };
+                if has_local_source_sentinel(&adopted_dir) {
+                    return Ok(false);
+                }
+                let has_tree_baseline = record.tree_snapshot.content_integrity
+                    != source_object_integrity(&record.source_sri);
+                if matches!(policy, ObjectIntegrityPolicy::Tree) && !has_tree_baseline {
+                    return Ok(false);
+                }
+                let Ok(actual_meta) = compute_tree_metadata_integrities(&adopted_dir) else {
+                    return Ok(false);
+                };
+                let valid = if actual_meta.metadata == record.tree_snapshot.metadata_integrity
+                    || (trust_restored_store_enabled(policy)
+                        && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
+                            == Some(actual_meta.metadata_no_ctime.as_str()))
+                {
+                    true
+                } else if has_tree_baseline {
+                    compute_object_tree_integrities_for_schema(
+                        &adopted_dir,
+                        record.tree_snapshot.content_schema(),
+                    )
+                    .is_ok_and(|actual| actual.content == record.tree_snapshot.content_integrity)
+                } else {
+                    false
+                };
+                if !valid {
+                    return Ok(false);
+                }
+                self.populate_object_from_existing_tree(
                     &adopted_dir,
-                    record.tree_snapshot.content_schema(),
-                )
-                .is_ok_and(|actual| actual.content == record.tree_snapshot.content_integrity)
-            } else {
-                false
-            };
-            if !valid {
-                return Ok(false);
+                    source_sri,
+                    "virtual-store generation migration",
+                )?;
+                return Ok(true);
             }
-            self.populate_object_from_existing_tree(
-                &adopted_dir,
-                source_sri,
-                "virtual-store generation migration",
-            )?;
-            return Ok(true);
         }
         if !is_complete_object_dir(&source_dir) || has_local_source_sentinel(&source_dir) {
             return Ok(false);
@@ -2698,6 +2968,76 @@ impl Store {
         Ok((lock_path, outcome))
     }
 
+    /// Non-blocking cross-process exclusive lock for adopting `objects/<sri>`
+    /// into its first link entry. Non-blocking acquisition preserves a strict
+    /// deadlock-free lock order (`build_entry_lock(own) -> object_move_lock ->
+    /// object_adopt_lock(try)`) across concurrent `lpm` processes.
+    fn try_acquire_object_adopt_lock(
+        &self,
+        sri: &str,
+    ) -> Result<Option<lpm_common::SingleFileExclusiveLockHandle>, LpmError> {
+        let locks_root = self.paths.build_entry_locks_root();
+        ensure_store_tier_dir_locked_once(locks_root).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to create virtual-store build-entry locks dir: {error}"
+            ))
+        })?;
+        let lock_path = self.paths.object_adopt_lock_path(sri)?;
+        let file = match lpm_common::open_lock_file_nofollow(&lock_path) {
+            Ok(file) => file,
+            Err(_) if !locks_root.exists() => {
+                invalidate_hardened_store_tier(locks_root);
+                ensure_store_tier_dir_locked_once(locks_root).map_err(|error| {
+                    LpmError::Store(format!(
+                        "failed to create virtual-store build-entry locks dir: {error}"
+                    ))
+                })?;
+                lpm_common::open_lock_file_nofollow(&lock_path)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        lpm_common::try_acquire_single_file_exclusive_lock_from_file(file)
+    }
+
+    /// Blocking shared cross-process lock on `adopt-<sri>.lock` (creating the
+    /// lock file on Linux when writable, degrading cleanly on read-only stores).
+    /// Prevents another process from direct-renaming `objects/<sri>` away while
+    /// this process copies from it or publishes & settles its `ObjectRecord`.
+    /// Because adopters only ever non-blocking `try_lock` exclusively, holding
+    /// this shared lock cannot form a deadlock cycle.
+    fn acquire_object_adopt_read_lock_or_readonly(
+        &self,
+        sri: &str,
+    ) -> Result<Option<lpm_common::SingleFileSharedLockHandle>, LpmError> {
+        acquire_paths_object_adopt_read_lock_or_readonly(&self.paths, sri)
+    }
+
+    /// If another process created `adopt-<sri>.lock` while adopting
+    /// `objects/<sri>`, wait on a shared lock until that adoption completes or
+    /// rolls back. Never creates a lock file when none exists.
+    fn wait_for_existing_object_adopt_lock(
+        &self,
+        sri: &str,
+    ) -> Result<Option<lpm_common::SingleFileSharedLockHandle>, LpmError> {
+        let locks_root = self.paths.build_entry_locks_root();
+        let lock_path = self.paths.object_adopt_lock_path(sri)?;
+        let locks_dir_present = match harden_store_tier_once_if_present(locks_root) {
+            Ok(present) => present,
+            Err(error) if is_readonly_owned_real_dir(locks_root, &error) => true,
+            Err(_) => return Ok(None),
+        };
+        if !locks_dir_present {
+            return Ok(None);
+        }
+        match lpm_common::try_acquire_existing_single_file_shared_lock(&lock_path) {
+            Ok(handle) => Ok(handle),
+            Err(LpmError::Io(error)) if error.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Return the object directory when `sri` is already present and
     /// its object identity is reusable. Incomplete or stale
     /// objects are removed so callers can safely refetch before
@@ -2726,7 +3066,7 @@ impl Store {
             .object_move_lock(sri)
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if object_dir.exists() {
+        if super::integrity::is_real_directory(object_dir) {
             return true;
         }
         let Some(parent) = object_dir.parent() else {
@@ -2774,7 +3114,9 @@ impl Store {
             .object_move_lock(sri)
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !object_dir.exists() && !self.try_migrate_prior_virtual_object(sri, policy)? {
+        let object_missing = std::fs::symlink_metadata(&object_dir)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if object_missing && !self.try_migrate_prior_virtual_object(sri, policy)? {
             if let Some((adopted_dir, record)) =
                 self.resolve_adopted_object_dir(&object_dir, sri, policy)
             {
@@ -2867,7 +3209,9 @@ impl Store {
             .object_move_lock(sri)
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !object_dir.exists() && !self.try_migrate_prior_virtual_object(sri, policy)? {
+        let object_missing = std::fs::symlink_metadata(&object_dir)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if object_missing && !self.try_migrate_prior_virtual_object(sri, policy)? {
             if let Some((adopted_dir, record)) =
                 self.resolve_adopted_object_dir(&object_dir, sri, policy)
             {
@@ -3973,6 +4317,16 @@ impl Store {
             arrived.wait();
             resume.wait();
         }
+        // Hold the shared per-SRI adopt lock across publish rename + record
+        // settlement on Linux so a concurrent adopter cannot move `objects/<sri>`
+        // and write its adopted `ObjectRecord` before our settle step runs.
+        let _publish_adopt_read_lock = if record.is_some() {
+            self.acquire_object_adopt_read_lock_or_readonly(sri)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         tracing::event!(name: "rename_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let rename_start = std::time::Instant::now();
         let rename_result = std::fs::rename(tmp_dir, &object_dir);
@@ -4926,19 +5280,29 @@ impl Store {
         } else {
             None
         };
-        let original_adopt_record = move_write_guard.as_ref().and_then(|_| {
+        let adopt_process_lock = if move_write_guard.is_some() {
+            self.try_acquire_object_adopt_lock(&source_sri)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let original_adopt_record = if move_write_guard.is_some() && adopt_process_lock.is_some() {
             read_object_record(&object_dir).filter(|record| {
                 record.adopted_link_pkg_dir.is_none()
                     && record.source_sri == source_sri
                     && record.object_integrity == source_object_integrity(&source_sri)
                     && super::integrity::is_real_directory(&object_dir)
             })
-        });
-        let move_write_guard = if original_adopt_record.is_some() {
-            move_write_guard
         } else {
-            drop(move_write_guard);
             None
+        };
+        let (move_write_guard, adopt_process_lock) = if original_adopt_record.is_some() {
+            (move_write_guard, adopt_process_lock)
+        } else {
+            drop(adopt_process_lock);
+            drop(move_write_guard);
+            (None, None)
         };
         let _move_read_guard = if move_write_guard.is_none() && self.file_cas.is_none() {
             Some(
@@ -4951,9 +5315,19 @@ impl Store {
         };
         let mut _adopted_source_read_lock = None;
         let mut adopted_self_record: Option<ObjectRecord> = None;
+        // Hold the blocking shared per-SRI adopt lock whenever we are NOT
+        // adopting `source_sri` ourselves — even if `objects/<sri>` currently
+        // exists — so another process cannot direct-rename `objects/<sri>` away
+        // mid-copy, and so we wait cleanly if another process is mid-adoption.
+        // Adopters only non-blocking `try_lock`, so no deadlock is possible.
+        let _adopt_wait_lock = if move_write_guard.is_none() && self.file_cas.is_none() {
+            self.acquire_object_adopt_read_lock_or_readonly(&source_sri)?
+        } else {
+            None
+        };
         let adopted_copy_source = if move_write_guard.is_none()
             && self.file_cas.is_none()
-            && !object_dir.exists()
+            && !super::integrity::is_real_directory(&object_dir)
         {
             let Some(mut record) = read_object_record(&object_dir).filter(|record| {
                 record.adopted_link_pkg_dir.is_some()
@@ -4980,7 +5354,7 @@ impl Store {
                 _adopted_source_read_lock =
                     self.acquire_build_entry_read_lock_or_readonly(digest)?;
             }
-            if object_dir.exists() {
+            if super::integrity::is_real_directory(&object_dir) {
                 // Adopting process rolled back and restored `objects/<sri>`
                 // while we waited on its build lock.
                 _adopted_source_read_lock = None;
@@ -5152,7 +5526,10 @@ impl Store {
                     return;
                 }
                 self.armed = false;
-                if self.moved || self.staged_pkg_dir.exists() {
+                if self.moved
+                    || (self.staged_pkg_dir.exists()
+                        && !super::integrity::is_real_directory(self.object_dir))
+                {
                     let restored = std::fs::rename(&self.staged_pkg_dir, self.object_dir).is_ok();
                     self.moved = false;
                     if restored {
@@ -5232,6 +5609,13 @@ impl Store {
                 #[cfg(unix)]
                 taken_copy,
                 direct_rename_record: rename_guard.as_ref().map(|g| &g.original_record),
+                #[cfg(target_os = "linux")]
+                direct_rename_exdev_latch: (super::fs_util::linux_copy::statfs_type_cached(
+                    self.paths.root(),
+                ) != Some(
+                    super::fs_util::linux_copy::OVERLAYFS_SUPER_MAGIC,
+                ))
+                .then_some(self.linux_direct_link_rename_exdev.as_ref()),
             },
             &deps,
             &platform,
@@ -5258,6 +5642,7 @@ impl Store {
                 if let Some(guard) = rename_guard.as_mut() {
                     guard.rollback_now();
                 }
+                drop(adopt_process_lock);
                 drop(move_write_guard);
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 return Err(e);
@@ -5284,6 +5669,7 @@ impl Store {
                 if let Some(guard) = rename_guard.as_mut() {
                     guard.rollback_now();
                 }
+                drop(adopt_process_lock);
                 drop(move_write_guard);
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 return Err(e);
@@ -5349,7 +5735,13 @@ impl Store {
             Ok(()) => {
                 if let Some(guard) = rename_guard.as_mut() {
                     guard.disarm();
-                    if did_direct_rename && !super::object_record::has_object_record(&object_dir) {
+                    // Post-publish verification under the exclusive per-SRI
+                    // adopt lock: ensure `object.json` still matches our
+                    // adopted record (and wasn't removed or clobbered).
+                    if did_direct_rename
+                        && !super::integrity::is_real_directory(&object_dir)
+                        && read_object_record(&object_dir).as_ref() != Some(&guard.adopted_record)
+                    {
                         let _ = replace_object_record(&object_dir, &guard.adopted_record);
                     }
                 } else if replacing
@@ -5365,6 +5757,7 @@ impl Store {
                         Some(new_meta.metadata_no_ctime);
                     let _ = replace_object_record(&object_dir, &self_record);
                 }
+                drop(adopt_process_lock);
                 drop(move_write_guard);
                 if !local_source
                     && !stale_entry
@@ -5388,6 +5781,7 @@ impl Store {
                 if let Some(guard) = rename_guard.as_mut() {
                     guard.rollback_now();
                 }
+                drop(adopt_process_lock);
                 drop(move_write_guard);
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 Err(LpmError::Store(format!(
@@ -5420,6 +5814,7 @@ impl Store {
                     if let Some(guard) = rename_guard.as_mut() {
                         guard.rollback_now();
                     }
+                    drop(adopt_process_lock);
                     drop(move_write_guard);
                     let _ = std::fs::remove_dir_all(&tmp_dir);
                     let touch_start = std::time::Instant::now();
@@ -5471,12 +5866,15 @@ impl Store {
                             if let Some(guard) = rename_guard.as_mut() {
                                 guard.disarm();
                                 if did_direct_rename
-                                    && !super::object_record::has_object_record(&object_dir)
+                                    && !super::integrity::is_real_directory(&object_dir)
+                                    && read_object_record(&object_dir).as_ref()
+                                        != Some(&guard.adopted_record)
                                 {
                                     let _ =
                                         replace_object_record(&object_dir, &guard.adopted_record);
                                 }
                             }
+                            drop(adopt_process_lock);
                             drop(move_write_guard);
                             Ok(LinkEntry {
                                 link_dir: final_dir,
@@ -5493,6 +5891,7 @@ impl Store {
                             if let Some(guard) = rename_guard.as_mut() {
                                 guard.rollback_now();
                             }
+                            drop(adopt_process_lock);
                             drop(move_write_guard);
                             let _ = std::fs::remove_dir_all(&tmp_dir);
                             Err(LpmError::Store(format!(
@@ -5504,6 +5903,7 @@ impl Store {
                 if let Some(guard) = rename_guard.as_mut() {
                     guard.rollback_now();
                 }
+                drop(adopt_process_lock);
                 drop(move_write_guard);
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 Err(LpmError::Store(format!(
@@ -5594,7 +5994,7 @@ impl Store {
             }
             let link_dir = entry.path();
             let file_type = entry.file_type().ok()?;
-            if file_type.is_symlink() {
+            if dir_entry_is_symlink_or_junction(&entry, &file_type) {
                 tracing::warn!(
                     "virtual store: refusing symlinked link entry at {} (store writer never creates symlinks here; tamper signal)",
                     link_dir.display()
@@ -5649,7 +6049,7 @@ impl Store {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if file_type.is_symlink() {
+            if dir_entry_is_symlink_or_junction(&entry, &file_type) {
                 out.push((
                     link_dir,
                     Err(LpmError::Store(
@@ -5726,7 +6126,7 @@ impl Store {
             return Ok(None);
         }
         let snapshot = read_tree_snapshot(link_dir);
-        let self_adopted_record = if !object_dir.exists() {
+        let self_adopted_record = if !super::integrity::is_real_directory(&object_dir) {
             read_object_record(&object_dir).filter(|record| {
                 record.source_sri == source_sri
                     && resolve_adopted_link_pkg_dir(self.paths.root(), record).as_deref()
@@ -5742,8 +6142,11 @@ impl Store {
             // `links/<key>/node_modules` can forge that file too. Verify
             // against the external `ObjectRecord.tree_snapshot` under
             // `objects/.lpm-object-meta/`.
-            let actual_meta = compute_tree_metadata_integrity(&package_dir)?;
-            if actual_meta == record.tree_snapshot.metadata_integrity
+            let actual_meta = compute_tree_metadata_integrities(&package_dir)?;
+            if actual_meta.metadata == record.tree_snapshot.metadata_integrity
+                || (trust_restored_store_enabled(self.object_integrity_policy)
+                    && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
+                        == Some(actual_meta.metadata_no_ctime.as_str()))
                 || super::tree_hash::compute_tree_metadata_integrity_ignoring_os_junk(&package_dir)?
                     == record.tree_snapshot.metadata_integrity
             {
@@ -6382,7 +6785,7 @@ impl Store {
             let entry = entry.ok()?;
             let object_dir = entry.path();
             let file_type = entry.file_type().ok()?;
-            if file_type.is_symlink() {
+            if dir_entry_is_symlink_or_junction(&entry, &file_type) {
                 tracing::warn!(
                     "virtual store: refusing symlinked object entry at {} (store writer never creates symlinks here; tamper signal)",
                     object_dir.display()
@@ -6910,6 +7313,8 @@ struct PopulateObject<'a> {
     #[cfg(unix)]
     taken_copy: Option<super::link_preclone::TakenCopy>,
     direct_rename_record: Option<&'a ObjectRecord>,
+    #[cfg(target_os = "linux")]
+    direct_rename_exdev_latch: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 /// A staged object's tree digests, and what every clone of its tree keeps
@@ -7005,18 +7410,28 @@ fn populate_into(
             mode = "direct_rename"
         )
         .entered();
-        if std::fs::rename(object.dir, &pkg_dir).is_ok() {
-            did_direct_rename = true;
-            Some(super::tree_hash::TreeMetadataDigests {
-                metadata: record.tree_snapshot.metadata_integrity.clone(),
-                metadata_no_ctime: record
-                    .tree_snapshot
-                    .metadata_integrity_no_ctime
-                    .clone()
-                    .unwrap_or_else(|| record.tree_snapshot.metadata_integrity.clone()),
-            })
-        } else {
-            None
+        match std::fs::rename(object.dir, &pkg_dir) {
+            Ok(()) => {
+                did_direct_rename = true;
+                Some(super::tree_hash::TreeMetadataDigests {
+                    metadata: record.tree_snapshot.metadata_integrity.clone(),
+                    metadata_no_ctime: record
+                        .tree_snapshot
+                        .metadata_integrity_no_ctime
+                        .clone()
+                        .unwrap_or_else(|| record.tree_snapshot.metadata_integrity.clone()),
+                })
+            }
+            Err(error) => {
+                #[cfg(target_os = "linux")]
+                if error.kind() == std::io::ErrorKind::CrossesDevices
+                    && let Some(latch) = object.direct_rename_exdev_latch
+                {
+                    latch.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let _ = error;
+                None
+            }
         }
     } else {
         None
@@ -7034,13 +7449,22 @@ fn populate_into(
     timings.adopted_preclone = adopted.is_some() || did_direct_rename;
     let materialized_metadata_integrity = match direct_renamed_digests.or(adopted) {
         Some(digests) => Some(digests),
-        None => materialize_into_with_integrity(
-            object.materialize_dir,
-            &pkg_dir,
-            local_source,
-            object.fresh_object_integrity.is_none(),
-            object.allow_parallel_files,
-        )?,
+        None => {
+            // Only treat the source as warm (lower 4 KiB reflink cutoff) when
+            // it was NOT extracted in this install and its directory mtime is
+            // older than 5 seconds — avoiding synchronous dirty-page `FICLONE`
+            // flushes on 2nd peer-context / `fetch_overlap` objects during the
+            // same cold install.
+            let warm_source = object.fresh_object_integrity.is_none()
+                && object_dir_is_cold_aged(object.materialize_dir);
+            materialize_into_with_integrity(
+                object.materialize_dir,
+                &pkg_dir,
+                local_source,
+                warm_source,
+                object.allow_parallel_files,
+            )?
+        }
     };
     timings.materialize_ms = materialize_start.elapsed().as_millis();
 
@@ -7408,7 +7832,9 @@ fn ensure_sibling_parent_dir(base: &Path, link_path: &Path, label: &str) -> Resu
 
 fn ensure_real_dir_or_create(path: &Path, label: &str) -> Result<(), LpmError> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
+        Ok(metadata)
+            if metadata.file_type().is_dir() && !lpm_common::is_symlink_or_junction(&metadata) =>
+        {
             Ok(())
         }
         Ok(_) => Err(LpmError::Store(format!(
@@ -7756,9 +8182,9 @@ fn link_entry_is_reusable(
             observed_guard,
         ) && match snapshot.metadata_basis {
             MetadataBasis::Strict => {
-                clone_trust.guard
-                    && (current_guard.matches_non_racy(&recorded_guard)
-                        || current_guard
+                (clone_trust.non_racy_guard && current_guard.matches_non_racy(&recorded_guard))
+                    || (clone_trust.guard
+                        && current_guard
                             .matches_clone_capture(&recorded_guard, snapshot.cloned_after_nanos))
             }
             MetadataBasis::ClonePreserved => {
@@ -7789,7 +8215,7 @@ fn link_entry_is_reusable(
         } else if !trust_restored {
             let actual_metadata = compute_tree_metadata_integrity(&package_dir)?;
             if actual_metadata == snapshot.metadata_integrity {
-                if !clone_trust.guard && snapshot.shallow_guard().is_some() {
+                if !clone_trust.non_racy_guard && snapshot.shallow_guard().is_some() {
                     if !allow_snapshot_writes {
                         let mut hit = LinkEntryReuseHit::with_deferred_heal(
                             sidecar_mtime,
@@ -7812,7 +8238,7 @@ fn link_entry_is_reusable(
                         warm_eligible,
                     )));
                 }
-                if allow_snapshot_writes && wants_guard && clone_trust.guard {
+                if allow_snapshot_writes && wants_guard && clone_trust.non_racy_guard {
                     if let Some(guard) = observed_guard {
                         refresh_link_snapshot_shallow_guard_with_guard_best_effort(
                             dir,
@@ -7827,16 +8253,17 @@ fn link_entry_is_reusable(
                         warm_eligible,
                     )));
                 }
-                let deferred = (!allow_snapshot_writes && wants_guard && clone_trust.guard)
-                    .then_some(observed_guard)
-                    .flatten()
-                    .filter(|guard| guard.is_non_racy())
-                    .map(|observed_guard| DeferredLinkSnapshotHeal::ShallowGuard {
-                        snapshot: Box::new(snapshot.clone()),
-                        expected_metadata: actual_metadata,
-                        expected_no_ctime: snapshot.metadata_integrity_no_ctime.clone(),
-                        observed_guard,
-                    });
+                let deferred =
+                    (!allow_snapshot_writes && wants_guard && clone_trust.non_racy_guard)
+                        .then_some(observed_guard)
+                        .flatten()
+                        .filter(|guard| guard.is_non_racy())
+                        .map(|observed_guard| DeferredLinkSnapshotHeal::ShallowGuard {
+                            snapshot: Box::new(snapshot.clone()),
+                            expected_metadata: actual_metadata,
+                            expected_no_ctime: snapshot.metadata_integrity_no_ctime.clone(),
+                            observed_guard,
+                        });
                 let mut hit = LinkEntryReuseHit::with_deferred_heal(sidecar_mtime, deferred);
                 hit.warm_index_eligible = warm_eligible;
                 return Ok(Some(hit));
@@ -7844,7 +8271,7 @@ fn link_entry_is_reusable(
         } else {
             let actual_metadata = compute_tree_metadata_integrities(&package_dir)?;
             if actual_metadata.metadata == snapshot.metadata_integrity {
-                if !clone_trust.guard && snapshot.shallow_guard().is_some() {
+                if !clone_trust.non_racy_guard && snapshot.shallow_guard().is_some() {
                     if !allow_snapshot_writes {
                         let mut hit = LinkEntryReuseHit::with_deferred_heal(
                             sidecar_mtime,
@@ -7867,7 +8294,7 @@ fn link_entry_is_reusable(
                         warm_eligible,
                     )));
                 }
-                if allow_snapshot_writes && wants_guard && clone_trust.guard {
+                if allow_snapshot_writes && wants_guard && clone_trust.non_racy_guard {
                     if let Some(guard) = observed_guard {
                         refresh_link_snapshot_shallow_guard_with_guard_best_effort(
                             dir,
@@ -7882,16 +8309,17 @@ fn link_entry_is_reusable(
                         warm_eligible,
                     )));
                 }
-                let deferred = (!allow_snapshot_writes && wants_guard && clone_trust.guard)
-                    .then_some(observed_guard)
-                    .flatten()
-                    .filter(|guard| guard.is_non_racy())
-                    .map(|observed_guard| DeferredLinkSnapshotHeal::ShallowGuard {
-                        snapshot: Box::new(snapshot.clone()),
-                        expected_metadata: actual_metadata.metadata,
-                        expected_no_ctime: Some(actual_metadata.metadata_no_ctime),
-                        observed_guard,
-                    });
+                let deferred =
+                    (!allow_snapshot_writes && wants_guard && clone_trust.non_racy_guard)
+                        .then_some(observed_guard)
+                        .flatten()
+                        .filter(|guard| guard.is_non_racy())
+                        .map(|observed_guard| DeferredLinkSnapshotHeal::ShallowGuard {
+                            snapshot: Box::new(snapshot.clone()),
+                            expected_metadata: actual_metadata.metadata,
+                            expected_no_ctime: Some(actual_metadata.metadata_no_ctime),
+                            observed_guard,
+                        });
                 let mut hit = LinkEntryReuseHit::with_deferred_heal(sidecar_mtime, deferred);
                 hit.warm_index_eligible = warm_eligible;
                 return Ok(Some(hit));
@@ -8592,11 +9020,15 @@ impl Store {
         {
             macos_volume_is_apfs(self.paths.root())
         }
-        // Native btrfs only: through overlayfs a reflink fails and every copy
-        // is a byte copy.
+        // Native btrfs only when direct-link-rename is inactive (e.g. Tree
+        // integrity policy or source analysis enabled): through overlayfs a
+        // reflink fails and every copy is a byte copy, while direct-rename
+        // dominates precloning under default Source policy.
         #[cfg(target_os = "linux")]
         {
-            linux_statfs_type(self.paths.root()) == Some(BTRFS_SUPER_MAGIC)
+            super::fs_util::linux_copy::statfs_type_cached(self.paths.root())
+                == Some(super::fs_util::linux_copy::BTRFS_SUPER_MAGIC)
+                && !self.uses_direct_link_rename()
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -8617,12 +9049,15 @@ impl Store {
         if self.distrusts_clone_guards {
             return CloneTrust {
                 volume,
+                non_racy_guard: false,
                 guard: false,
             };
         }
+        let non_racy_guard = !clone_guards_distrusted();
         CloneTrust {
             volume,
-            guard: volume && !clone_guards_distrusted(),
+            non_racy_guard,
+            guard: volume && non_racy_guard,
         }
     }
 
@@ -8735,16 +9170,127 @@ fn global_object_move_lock(store_root: &Path, sri: &str) -> &'static std::sync::
     &locks[(hash as usize) & (GLOBAL_OBJECT_MOVE_LOCK_STRIPES - 1)]
 }
 
+/// Cross-platform symlink/junction check for `std::fs::DirEntry` without extra
+/// syscalls on Unix (`file_type.is_symlink()`) or Windows (`entry.metadata()`
+/// reads `WIN32_FIND_DATAW`).
+#[inline]
+fn dir_entry_is_symlink_or_junction(
+    entry: &std::fs::DirEntry,
+    file_type: &std::fs::FileType,
+) -> bool {
+    #[cfg(windows)]
+    {
+        file_type.is_symlink()
+            || entry
+                .metadata()
+                .is_ok_and(|meta| lpm_common::is_symlink_or_junction(&meta))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        file_type.is_symlink()
+    }
+}
+
+/// Returns `true` when `dir`'s mtime is at least 5 seconds old so reflinking
+/// smaller warm files (`>= 4 KiB`) avoids flushing dirty pages from an object
+/// extracted earlier in the same cold install.
+fn object_dir_is_cold_aged(dir: &Path) -> bool {
+    const WARM_REFLINK_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+    std::fs::symlink_metadata(dir)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age >= WARM_REFLINK_MIN_AGE)
+}
+
 #[cfg(target_os = "linux")]
-const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+fn acquire_paths_object_adopt_read_lock_or_readonly(
+    paths: &StoreV2Paths,
+    sri: &str,
+) -> Result<Option<lpm_common::SingleFileSharedLockHandle>, LpmError> {
+    let locks_root = paths.build_entry_locks_root();
+    let lock_path = paths.object_adopt_lock_path(sri)?;
+    if let Err(error) = ensure_store_tier_dir_locked_once(locks_root) {
+        if error.kind() == std::io::ErrorKind::ReadOnlyFilesystem
+            || is_readonly_owned_real_dir(locks_root, &error)
+        {
+            return match lpm_common::try_acquire_existing_single_file_shared_lock(&lock_path) {
+                Ok(handle) => Ok(handle),
+                Err(LpmError::Io(e)) if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            };
+        }
+        return Err(LpmError::Store(format!(
+            "failed to create virtual-store build-entry locks dir: {error}"
+        )));
+    }
+    match lpm_common::acquire_single_file_shared_lock(lock_path.clone()) {
+        Ok(handle) => Ok(Some(handle)),
+        Err(LpmError::Io(error)) if error.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {
+            Ok(None)
+        }
+        Err(_) if !locks_root.exists() => {
+            invalidate_hardened_store_tier(locks_root);
+            ensure_store_tier_dir_locked_once(locks_root).map_err(|error| {
+                LpmError::Store(format!(
+                    "failed to create virtual-store build-entry locks dir: {error}"
+                ))
+            })?;
+            Ok(Some(lpm_common::acquire_single_file_shared_lock(
+                lock_path,
+            )?))
+        }
+        Err(error) => {
+            if let Ok(Some(handle)) =
+                lpm_common::try_acquire_existing_single_file_shared_lock(&lock_path)
+            {
+                return Ok(Some(handle));
+            }
+            if locks_root.is_dir()
+                && std::fs::metadata(locks_root).is_ok_and(|m| m.permissions().readonly())
+            {
+                return Ok(None);
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn acquire_paths_object_adopt_read_lock_or_readonly(
+    paths: &StoreV2Paths,
+    sri: &str,
+) -> Result<Option<lpm_common::SingleFileSharedLockHandle>, LpmError> {
+    let locks_root = paths.build_entry_locks_root();
+    let lock_path = paths.object_adopt_lock_path(sri)?;
+    let locks_dir_present = match harden_store_tier_once_if_present(locks_root) {
+        Ok(present) => present,
+        Err(error) if is_readonly_owned_real_dir(locks_root, &error) => true,
+        Err(_) => return Ok(None),
+    };
+    if !locks_dir_present {
+        return Ok(None);
+    }
+    match lpm_common::try_acquire_existing_single_file_shared_lock(&lock_path) {
+        Ok(handle) => Ok(handle),
+        Err(LpmError::Io(error)) if error.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(target_os = "linux")]
-const EXT4_SUPER_MAGIC: u64 = 0x0000_ef53;
-#[cfg(target_os = "linux")]
-const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
-#[cfg(target_os = "linux")]
-const TMPFS_MAGIC: u64 = 0x0102_1994;
-#[cfg(target_os = "linux")]
-const XFS_SB_MAGIC: u64 = 0x5846_5342;
+fn same_linux_device_if_both_present(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+        _ => true,
+    }
+}
 
 /// Start timestamp for fine-grained `ctime` capture windows.
 ///
@@ -8840,10 +9386,16 @@ fn linux_volume_has_fine_ctime(path: &Path, store_root: &Path) -> Option<bool> {
         return None;
     };
 
-    let fs_type = linux_statfs_type(probe_dir)?;
+    let fs_type = super::fs_util::linux_copy::statfs_type_cached(probe_dir)?;
     if !matches!(
         fs_type,
-        EXT4_SUPER_MAGIC | XFS_SB_MAGIC | BTRFS_SUPER_MAGIC | TMPFS_MAGIC
+        super::fs_util::linux_copy::EXT4_SUPER_MAGIC
+            | super::fs_util::linux_copy::XFS_SB_MAGIC
+            | super::fs_util::linux_copy::BTRFS_SUPER_MAGIC
+            | super::fs_util::linux_copy::TMPFS_MAGIC
+            | super::fs_util::linux_copy::F2FS_SUPER_MAGIC
+            | super::fs_util::linux_copy::ZFS_SUPER_MAGIC
+            | super::fs_util::linux_copy::BCACHEFS_SUPER_MAGIC
     ) {
         return Some(false);
     }
@@ -8972,31 +9524,6 @@ fn linux_volume_has_fine_ctime(path: &Path, store_root: &Path) -> Option<bool> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(dev, proved_fine);
     Some(proved_fine)
-}
-
-#[cfg(target_os = "linux")]
-fn linux_statfs_type(path: &Path) -> Option<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let mut candidate = path;
-    while !candidate.exists() {
-        match candidate.parent()? {
-            parent if parent.as_os_str().is_empty() => {
-                candidate = Path::new(".");
-                break;
-            }
-            parent => candidate = parent,
-        }
-    }
-    let c_path = CString::new(candidate.as_os_str().as_bytes()).ok()?;
-    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `c_path` is NUL-terminated and `stats` is writable.
-    if unsafe { libc::statfs(c_path.as_ptr(), stats.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: `statfs` initialized `stats` on success.
-    Some(unsafe { stats.assume_init().f_type } as u64)
 }
 
 #[cfg(target_os = "linux")]
@@ -9161,8 +9688,10 @@ fn linux_overlay_upperdir_is_btrfs_from_mountinfo(path: &Path, mountinfo: &[u8])
 
 #[cfg(target_os = "linux")]
 fn linux_path_needs_populate_cap(path: &Path) -> bool {
+    use super::fs_util::linux_copy::{
+        BTRFS_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC, statfs_type_cached,
+    };
     use std::os::unix::fs::MetadataExt;
-    const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
 
     let dev = std::fs::metadata(path).ok().map(|m| m.dev());
     static DEV_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
@@ -9177,7 +9706,7 @@ fn linux_path_needs_populate_cap(path: &Path) -> bool {
         }
     }
 
-    let needs_cap = match linux_statfs_type(path) {
+    let needs_cap = match statfs_type_cached(path) {
         Some(BTRFS_SUPER_MAGIC) => true,
         Some(OVERLAYFS_SUPER_MAGIC) => {
             let Ok(mountinfo) =
@@ -9187,7 +9716,7 @@ fn linux_path_needs_populate_cap(path: &Path) -> bool {
             };
             if let Some(upper) = linux_overlay_upperdir_from_mountinfo(path, &mountinfo)
                 && upper.exists()
-                && let Some(fs_type) = linux_statfs_type(&upper)
+                && let Some(fs_type) = statfs_type_cached(&upper)
                 && fs_type != OVERLAYFS_SUPER_MAGIC
             {
                 fs_type == BTRFS_SUPER_MAGIC

@@ -352,7 +352,7 @@ pub(super) fn create_self_ref(
         Path::new("..")
     };
     if let Ok(meta) = link_path.symlink_metadata() {
-        if !meta.file_type().is_symlink() {
+        if !lpm_common::is_symlink_or_junction(&meta) {
             return Ok(false);
         }
         #[cfg(unix)]

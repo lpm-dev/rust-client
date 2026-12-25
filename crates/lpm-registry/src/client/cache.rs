@@ -7,6 +7,100 @@ mod write_buffer;
 
 use write_buffer::{BufferLimit, MetadataCacheBuffer};
 
+/// Returns `true` when `dir` lives on a networked or VM-shared filesystem
+/// (NFS, SMB/CIFS, AFP, FUSE/virtiofs, 9p/DrvFs) where doing an inline
+/// `symlink_metadata` on the Tokio worker thread before `spawn_blocking`
+/// adds a slow remote round-trip and risks stalling async workers.
+fn cache_dir_avoids_inline_stat(dir: &std::path::Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static PATH_CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, bool>>> = OnceLock::new();
+    let path_cache = PATH_CACHE.get_or_init(Default::default);
+    if let Some(&cached) = path_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(dir)
+    {
+        return cached;
+    }
+
+    let mut probe = dir;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+            _ => {
+                probe = std::path::Path::new(".");
+                break;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    let dev_id = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(probe).ok().map(|meta| meta.dev())
+    };
+    #[cfg(unix)]
+    static DEV_CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+    #[cfg(unix)]
+    if let Some(dev) = dev_id
+        && let Some(&cached) = DEV_CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&dev)
+    {
+        let mut guard = path_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(dir.to_path_buf(), cached);
+        return cached;
+    }
+
+    #[allow(unused_mut)]
+    let mut remote = matches!(lpm_common::is_local_fs(probe), lpm_common::FsKind::Network);
+    #[cfg(target_os = "linux")]
+    if !remote {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+        const V9FS_MAGIC: u64 = 0x0102_1997;
+
+        if let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) {
+            let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: `c_path` is NUL-terminated and `buf` is writable.
+            if unsafe { libc::statfs(c_path.as_ptr(), buf.as_mut_ptr()) } == 0 {
+                // SAFETY: `statfs` initialized `buf` on success.
+                let fs_type = unsafe { buf.assume_init().f_type } as u64;
+                if matches!(fs_type, FUSE_SUPER_MAGIC | V9FS_MAGIC) {
+                    remote = true;
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(dev) = dev_id {
+        DEV_CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dev, remote);
+    }
+    let mut guard = path_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(dir.to_path_buf(), remote);
+    remote
+}
+
 pub(super) const METADATA_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Max bytes accepted from a single on-disk metadata cache entry.
@@ -2324,13 +2418,18 @@ impl RegistryClient {
         self.read_metadata_cache_as_async(key).await
     }
 
-    /// Return the cache path for `key` only if the entry currently exists on
-    /// disk. On cold installs this turns thousands of `spawn_blocking` probes
-    /// into ~0.5 µs inline negative-dentry lookups without ever skipping files
-    /// written externally.
+    /// Return the cache path for `key`, skipping `spawn_blocking` on local
+    /// filesystems when the entry is absent (~0.5 µs negative-dentry lookup).
+    /// On remote or VM-shared filesystems (NFS, SMB, virtiofs/FUSE, 9p/DrvFs),
+    /// skip the synchronous Tokio-worker `symlink_metadata` probe so warm hits
+    /// avoid a redundant VM/network round-trip and never stall async workers.
     #[inline]
     fn existing_cache_path(&self, key: &str) -> Option<std::path::PathBuf> {
+        let dir = self.cache_dir.as_ref()?;
         let path = self.cache_path(key)?;
+        if cache_dir_avoids_inline_stat(dir) {
+            return Some(path);
+        }
         let meta = std::fs::symlink_metadata(&path).ok()?;
         meta.file_type().is_file().then_some(path)
     }

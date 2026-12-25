@@ -429,12 +429,13 @@ impl OutputTree {
         &self,
         path: &Path,
         duplicate: bool,
+        mode: u32,
     ) -> Result<PendingFile, LpmError> {
         let file = self.new_file(path)?;
         if duplicate {
-            file.replace()
+            file.replace_with_mode(mode)
         } else {
-            file.create()
+            file.create_with_mode(mode)
         }
     }
 
@@ -720,12 +721,12 @@ pub(crate) struct NewFile {
 impl NewFile {
     /// Create a brand-new regular file without following a symlink or
     /// overwriting an already-existing aliased entry (e.g. APFS NFC/NFD).
-    pub(crate) fn create(self) -> Result<PendingFile, LpmError> {
-        self.open(libc::O_EXCL)
+    pub(crate) fn create_with_mode(self, mode: u32) -> Result<PendingFile, LpmError> {
+        self.open(libc::O_EXCL, mode)
     }
 
     /// Remove the regular file an earlier entry wrote at this name, then create it.
-    fn replace(self) -> Result<PendingFile, LpmError> {
+    fn replace_with_mode(self, mode: u32) -> Result<PendingFile, LpmError> {
         let base = self.directory.as_raw_fd();
         let metadata = stat_at(base, &self.name)?;
         if metadata.st_mode & libc::S_IFMT != libc::S_IFREG {
@@ -735,13 +736,13 @@ impl NewFile {
             )));
         }
         unlink(base, &self.name, 0)?;
-        self.open(libc::O_EXCL)
+        self.open(libc::O_EXCL, mode)
     }
 
-    fn open(self, mode_flag: i32) -> Result<PendingFile, LpmError> {
+    fn open(self, mode_flag: i32, mode: u32) -> Result<PendingFile, LpmError> {
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW | mode_flag;
         let base = self.directory.as_raw_fd();
-        let open_result = match open_at(base, &self.name, flags, 0o666) {
+        let open_result = match open_at(base, &self.name, flags, mode) {
             Ok(file) => Ok(file),
             Err(error) if is_descriptor_exhaustion(&error) => {
                 let evicted = self.recent_parents.upgrade().is_some_and(|cache| {
@@ -753,7 +754,7 @@ impl NewFile {
                     had_entries
                 });
                 if evicted {
-                    open_at(base, &self.name, flags, 0o666)
+                    open_at(base, &self.name, flags, mode)
                 } else {
                     Err(error)
                 }
@@ -1292,7 +1293,7 @@ mod parent_cache_tests {
         for idx in 0..16 {
             let rel = PathBuf::from(format!("sub{idx}/file.js"));
             output.prepare_parent(&rel, &mut budget).unwrap();
-            let pending = output.create_file(&rel, false).unwrap();
+            let pending = output.create_file(&rel, false, 0o644).unwrap();
             pending.commit();
         }
         // Park the last parent into recent_parents by preparing a root-level file.
@@ -1307,7 +1308,7 @@ mod parent_cache_tests {
 
         // Creating the root-level file must evict cached parent dirfds and succeed.
         let pending = output
-            .create_file(root_file, false)
+            .create_file(root_file, false, 0o644)
             .expect("file creation must evict cached parent dirfds on EMFILE");
         pending.commit();
         drop(fillers);
@@ -1328,14 +1329,23 @@ mod parent_cache_tests {
         }
         let deep_file = deep.join("leaf.js");
         output.prepare_parent(&deep_file, &mut budget).unwrap();
-        output.create_file(&deep_file, false).unwrap().commit();
+        output
+            .create_file(&deep_file, false, 0o644)
+            .unwrap()
+            .commit();
 
         let sibling_a = PathBuf::from("d00/d01/sib-a/a.js");
         let sibling_b = PathBuf::from("d00/d01/sib-b/b.js");
         output.prepare_parent(&sibling_a, &mut budget).unwrap();
-        output.create_file(&sibling_a, false).unwrap().commit();
+        output
+            .create_file(&sibling_a, false, 0o644)
+            .unwrap()
+            .commit();
         output.prepare_parent(&sibling_b, &mut budget).unwrap();
-        output.create_file(&sibling_b, false).unwrap().commit();
+        output
+            .create_file(&sibling_b, false, 0o644)
+            .unwrap()
+            .commit();
 
         // Build a long nested path (>1024 bytes total so root-relative `openat`
         // hits `ENAMETOOLONG` on macOS when the fd stack cap is exceeded).
@@ -1345,7 +1355,10 @@ mod parent_cache_tests {
         }
         let long_file = long_path.join("deep.js");
         output.prepare_parent(&long_file, &mut budget).unwrap();
-        output.create_file(&long_file, false).unwrap().commit();
+        output
+            .create_file(&long_file, false, 0o644)
+            .unwrap()
+            .commit();
 
         let stamps = output
             .validate()
