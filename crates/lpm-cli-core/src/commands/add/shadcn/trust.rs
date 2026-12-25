@@ -1,11 +1,12 @@
 //! Tiered `${ENV_VAR}` trust and approval for `components.json > registries`.
 //!
-//! Approvals are stored only in gitignored local state
-//! (`.lpm/trusted-registry-env.json`, mode `0o600` on Unix) or passed
-//! explicitly via `--allow-registry-env <HOST:ENV_VAR>`. Approval is never read
-//! from committed project files, and `LPM_*` variables are refused for
-//! non-`lpm.dev` hosts.
+//! Approvals live outside the project repository under `$LPM_HOME`
+//! (`trusted-registry-env.json`, mode `0o600` on Unix) or are passed
+//! explicitly via `--allow-registry-env <HOST[:PORT]:ENV_VAR>`. Approval is
+//! never read from committed or project-local files, and `LPM_*` variables are
+//! refused for non-`lpm.dev` origins.
 
+use super::fetch::UrlOrigin;
 use super::schema::validate_env_var_name;
 use lpm_common::LpmError;
 use serde::{Deserialize, Serialize};
@@ -15,67 +16,195 @@ use std::path::{Path, PathBuf};
 const TRUST_FILE_NAME: &str = "trusted-registry-env.json";
 const TRUST_SCHEMA_VERSION: u32 = 1;
 
-/// Parsed `--allow-registry-env <HOST:ENV_VAR>` grant.
+/// Parsed `--allow-registry-env <HOST[:PORT]:ENV_VAR>` grant.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AllowRegistryEnv {
     pub host: String,
+    pub port: Option<u16>,
     pub env_var: String,
 }
 
 impl AllowRegistryEnv {
     pub fn parse(raw: &str) -> Result<Self, LpmError> {
-        let Some((raw_host, raw_var)) = raw.rsplit_once(':') else {
+        let Some((raw_authority, raw_var)) = raw.rsplit_once(':') else {
             return Err(LpmError::Usage {
                 kind: lpm_common::UsageKind::InvalidValue,
                 message: format!(
-                    "invalid --allow-registry-env value '{}'; expected <host>:<ENV_VAR> (for example, ui.acme.com:ACME_TOKEN)",
+                    "invalid --allow-registry-env value '{}'; expected <host[:port]>:<ENV_VAR> (for example, ui.acme.com:ACME_TOKEN)",
                     lpm_common::sanitize_terminal_inline(raw)
                 ),
             });
         };
+        let env_var = raw_var.trim();
+        validate_env_var_name(env_var).map_err(|reason| LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!("invalid --allow-registry-env variable name: {reason}"),
+        })?;
+
+        let authority = raw_authority.trim();
+        let (raw_host, port) = parse_authority_host_port(authority, raw)?;
         let host = normalize_host(raw_host);
         if host.is_empty()
             || host.contains('/')
             || host.contains(' ')
             || host.contains('\t')
             || host.contains('@')
+            || host.contains('?')
+            || host.contains('#')
+            || (!raw_authority.starts_with('[') && host.contains(':'))
         {
             return Err(LpmError::Usage {
                 kind: lpm_common::UsageKind::InvalidValue,
                 message: format!(
-                    "invalid host in --allow-registry-env '{}'; pass a hostname without scheme or path",
+                    "invalid host in --allow-registry-env '{}'; pass <host[:port]>:<ENV_VAR> without scheme or path",
                     lpm_common::sanitize_terminal_inline(raw)
                 ),
             });
         }
-        let env_var = raw_var.trim();
-        validate_env_var_name(env_var).map_err(|reason| LpmError::Usage {
-            kind: lpm_common::UsageKind::InvalidValue,
-            message: format!("invalid --allow-registry-env variable name: {reason}"),
-        })?;
         Ok(Self {
             host,
+            port,
             env_var: env_var.to_string(),
         })
     }
+
+    pub fn matches_origin(&self, origin: &UrlOrigin) -> bool {
+        if origin.host != self.host {
+            return false;
+        }
+        match self.port {
+            Some(port) => origin.port == port,
+            None => origin.scheme == "https" && origin.port == 443,
+        }
+    }
+}
+
+fn parse_authority_host_port<'a>(
+    authority: &'a str,
+    full_raw: &str,
+) -> Result<(&'a str, Option<u16>), LpmError> {
+    if authority.contains("://") {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!(
+                "invalid host in --allow-registry-env '{}'; omit the URL scheme and pass <host[:port]>:<ENV_VAR>",
+                lpm_common::sanitize_terminal_inline(full_raw)
+            ),
+        });
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6_host, rest)) = after_bracket.split_once(']') else {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message: format!(
+                    "invalid IPv6 host in --allow-registry-env '{}'",
+                    lpm_common::sanitize_terminal_inline(full_raw)
+                ),
+            });
+        };
+        if rest.is_empty() {
+            return Ok((ipv6_host, None));
+        }
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message: format!(
+                    "invalid host/port in --allow-registry-env '{}'",
+                    lpm_common::sanitize_terminal_inline(full_raw)
+                ),
+            });
+        };
+        let port = port_str.parse::<u16>().map_err(|_| LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!(
+                "invalid port in --allow-registry-env '{}'",
+                lpm_common::sanitize_terminal_inline(full_raw)
+            ),
+        })?;
+        return Ok((ipv6_host, Some(port)));
+    }
+
+    if let Some((host_part, port_str)) = authority.split_once(':') {
+        if port_str.contains(':') {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message: format!(
+                    "invalid host/port in --allow-registry-env '{}'; wrap IPv6 addresses in brackets like [::1]:3000:TOKEN",
+                    lpm_common::sanitize_terminal_inline(full_raw)
+                ),
+            });
+        }
+        let port = port_str.parse::<u16>().map_err(|_| LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!(
+                "invalid port in --allow-registry-env '{}'",
+                lpm_common::sanitize_terminal_inline(full_raw)
+            ),
+        })?;
+        return Ok((host_part, Some(port)));
+    }
+
+    Ok((authority, None))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TrustedRegistryEnvStore {
     schema_version: u32,
-    #[serde(default)]
+    /// Global origin-scoped approvals (`origin_key -> {ENV_VAR}`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     approved: BTreeMap<String, BTreeSet<String>>,
+    /// Per-project origin-scoped approvals (`canonical_project_dir -> origin_key -> {ENV_VAR}`),
+    /// persisted in `$LPM_HOME` outside any checked-out repository.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    projects: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+}
+
+impl TrustedRegistryEnvStore {
+    fn normalized(mut self) -> Self {
+        let normalize_map = |map: BTreeMap<String, BTreeSet<String>>| {
+            let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (raw_key, vars) in map {
+                if let Some(norm_key) = normalize_store_origin_key(&raw_key) {
+                    out.entry(norm_key).or_default().extend(vars);
+                }
+            }
+            out
+        };
+        self.approved = normalize_map(self.approved);
+        for project_map in self.projects.values_mut() {
+            let taken = std::mem::take(project_map);
+            *project_map = normalize_map(taken);
+        }
+        self
+    }
+}
+
+fn normalize_store_origin_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        let parsed = reqwest::Url::parse(trimmed).ok()?;
+        return UrlOrigin::from_url(&parsed).map(|origin| origin.trust_key());
+    }
+    let host = normalize_host(trimmed);
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("https://{host}:443"))
 }
 
 /// Manages `${ENV_VAR}` approval and redaction-safe interpolation for one `lpm add` run.
 pub struct RegistryEnvTrust {
-    project_dir: PathBuf,
-    cli_grants: BTreeSet<(String, String)>,
-    allowed_lpm_hosts: BTreeSet<String>,
-    project_store: TrustedRegistryEnvStore,
-    global_approved: BTreeMap<String, BTreeSet<String>>,
+    canonical_project_key: String,
+    trust_store_path: Option<PathBuf>,
+    cli_grants: Vec<AllowRegistryEnv>,
+    allowed_lpm_origins: BTreeSet<UrlOrigin>,
+    store: TrustedRegistryEnvStore,
     session_approved: BTreeSet<(String, String)>,
+    resolved_secrets: Vec<String>,
     yes: bool,
     json_output: bool,
     is_tty: bool,
@@ -86,30 +215,34 @@ impl RegistryEnvTrust {
     pub fn load(
         project_dir: &Path,
         cli_allows: &[AllowRegistryEnv],
-        allowed_lpm_hosts: BTreeSet<String>,
+        allowed_lpm_origins: BTreeSet<UrlOrigin>,
         yes: bool,
         json_output: bool,
         is_tty: bool,
         dry_run: bool,
     ) -> Result<Self, LpmError> {
-        let cli_grants = cli_allows
-            .iter()
-            .map(|entry| (entry.host.clone(), entry.env_var.clone()))
-            .collect();
-        let project_store = load_trust_store(&project_trust_path(project_dir))?;
-        let global_approved = global_trust_path()
-            .map(|path| load_trust_store(&path))
-            .transpose()?
-            .map(|store| store.approved)
-            .unwrap_or_default();
+        let canonical_project = project_dir
+            .canonicalize()
+            .unwrap_or_else(|_| project_dir.to_path_buf());
+        let canonical_project_key = canonical_project.to_string_lossy().to_string();
+        let trust_store_path = global_trust_path();
+        let store = match &trust_store_path {
+            Some(path) => load_trust_store(path)?,
+            None => TrustedRegistryEnvStore {
+                schema_version: TRUST_SCHEMA_VERSION,
+                approved: BTreeMap::new(),
+                projects: BTreeMap::new(),
+            },
+        };
 
         Ok(Self {
-            project_dir: project_dir.to_path_buf(),
-            cli_grants,
-            allowed_lpm_hosts,
-            project_store,
-            global_approved,
+            canonical_project_key,
+            trust_store_path,
+            cli_grants: cli_allows.to_vec(),
+            allowed_lpm_origins,
+            store,
             session_approved: BTreeSet::new(),
+            resolved_secrets: Vec::new(),
             yes,
             json_output,
             is_tty,
@@ -118,12 +251,12 @@ impl RegistryEnvTrust {
     }
 
     /// Interpolates `${ENV_VAR}` templates in `template` for a registry request
-    /// targeting `host`, enforcing `LPM_*` host restrictions and tiered user
+    /// targeting `origin`, enforcing `LPM_*` origin restrictions and tiered user
     /// approval before reading any environment variable value.
     pub fn interpolate(
         &mut self,
         namespace: &str,
-        host: &str,
+        origin: &UrlOrigin,
         location: &str,
         template: &str,
     ) -> Result<String, LpmError> {
@@ -135,14 +268,12 @@ impl RegistryEnvTrust {
             return Ok(template.to_string());
         }
 
-        let normalized_host = normalize_host(host);
         let mut rendered = String::with_capacity(template.len());
         for segment in segments {
             match segment {
                 TemplateSegment::Literal(lit) => rendered.push_str(lit),
                 TemplateSegment::EnvVar(var_name) => {
-                    let value =
-                        self.resolve_env_var(namespace, &normalized_host, location, var_name)?;
+                    let value = self.resolve_env_var(namespace, origin, location, var_name)?;
                     rendered.push_str(&value);
                 }
             }
@@ -150,18 +281,73 @@ impl RegistryEnvTrust {
         Ok(rendered)
     }
 
+    /// Returns any secret values interpolated during this session so callers can
+    /// defensively scrub them from unexpected diagnostic text.
+    pub fn resolved_secrets(&self) -> &[String] {
+        &self.resolved_secrets
+    }
+
     fn resolve_env_var(
         &mut self,
         namespace: &str,
-        host: &str,
+        origin: &UrlOrigin,
         location: &str,
         var_name: &str,
     ) -> Result<String, LpmError> {
-        if is_lpm_reserved_env_var(var_name) && !self.is_trusted_lpm_host(host) {
+        if is_lpm_reserved_env_var(var_name) && !self.is_trusted_lpm_origin(origin) {
             return Err(LpmError::SourcePackage(format!(
                 "refusing to send LPM credential '{var_name}' to non-lpm.dev host '{}'",
-                lpm_common::sanitize_terminal_inline(host)
+                lpm_common::sanitize_terminal_inline(&origin.display())
             )));
+        }
+
+        // Enforce approval BEFORE reading `std::env::var` so unapproved
+        // requests cannot probe whether sensitive environment variables are set.
+        if !self.is_approved(origin, var_name) {
+            let safe_location = lpm_common::sanitize_terminal_inline(location);
+            let origin_display = origin.display();
+            let safe_origin = lpm_common::sanitize_terminal_inline(&origin_display);
+            let grant_hint = origin.allow_flag_authority();
+
+            if !self.is_tty || self.yes || self.json_output {
+                return Err(LpmError::SourcePackage(format!(
+                    "components.json wants to send environment variable '{var_name}' to '{safe_origin}' (in {safe_location}), which is not approved; pass `--allow-registry-env {grant_hint}:{var_name}` or approve interactively"
+                )));
+            }
+
+            let prompt = format!(
+                "components.json wants to send environment variable {var_name} to {safe_origin} (in {safe_location}). Allow for this project?"
+            );
+            let allowed = cliclack::confirm(prompt)
+                .initial_value(false)
+                .interact()
+                .map_err(crate::prompt::prompt_err)?;
+            if !allowed {
+                return Err(LpmError::SourcePackage(format!(
+                    "denied sending environment variable '{var_name}' to '{safe_origin}'"
+                )));
+            }
+
+            let origin_key = origin.trust_key();
+            self.session_approved
+                .insert((origin_key.clone(), var_name.to_string()));
+            if !self.dry_run
+                && let Some(store_path) = self.trust_store_path.clone()
+            {
+                self.store
+                    .projects
+                    .entry(self.canonical_project_key.clone())
+                    .or_default()
+                    .entry(origin_key.clone())
+                    .or_default()
+                    .insert(var_name.to_string());
+                save_project_grant(
+                    &store_path,
+                    &self.canonical_project_key,
+                    &origin_key,
+                    var_name,
+                )?;
+            }
         }
 
         let value = std::env::var(var_name).ok().filter(|v| !v.is_empty());
@@ -171,63 +357,47 @@ impl RegistryEnvTrust {
                 lpm_common::sanitize_terminal_inline(namespace)
             )));
         };
-
-        if self.is_approved(host, var_name) {
-            return Ok(value);
-        }
-
-        if !self.is_tty || self.yes || self.json_output {
-            return Err(LpmError::SourcePackage(format!(
-                "components.json wants to send environment variable '{var_name}' to host '{}' (in {location}), which is not approved; pass `--allow-registry-env {}:{var_name}` or approve interactively",
-                lpm_common::sanitize_terminal_inline(host),
-                lpm_common::sanitize_terminal_inline(host)
-            )));
-        }
-
-        let prompt = format!(
-            "components.json wants to send environment variable {var_name} to https://{host} (in {location}). Allow for this project?"
-        );
-        let allowed = cliclack::confirm(prompt)
-            .initial_value(false)
-            .interact()
-            .map_err(crate::prompt::prompt_err)?;
-        if !allowed {
-            return Err(LpmError::SourcePackage(format!(
-                "denied sending environment variable '{var_name}' to host '{}'",
-                lpm_common::sanitize_terminal_inline(host)
-            )));
-        }
-
-        self.session_approved
-            .insert((host.to_string(), var_name.to_string()));
-        if !self.dry_run {
-            self.project_store
-                .approved
-                .entry(host.to_string())
-                .or_default()
-                .insert(var_name.to_string());
-            save_trust_store(&self.project_dir, &self.project_store)?;
+        if !self.resolved_secrets.iter().any(|s| s == &value) {
+            self.resolved_secrets.push(value.clone());
         }
         Ok(value)
     }
 
-    fn is_approved(&self, host: &str, var_name: &str) -> bool {
-        let key = (host.to_string(), var_name.to_string());
-        self.cli_grants.contains(&key)
-            || self.session_approved.contains(&key)
-            || self
-                .project_store
-                .approved
-                .get(host)
-                .is_some_and(|vars| vars.contains(var_name))
-            || self
-                .global_approved
-                .get(host)
-                .is_some_and(|vars| vars.contains(var_name))
+    fn is_approved(&self, origin: &UrlOrigin, var_name: &str) -> bool {
+        if self
+            .cli_grants
+            .iter()
+            .any(|grant| grant.env_var == var_name && grant.matches_origin(origin))
+        {
+            return true;
+        }
+        let origin_key = origin.trust_key();
+        if self
+            .session_approved
+            .contains(&(origin_key.clone(), var_name.to_string()))
+        {
+            return true;
+        }
+        if self
+            .store
+            .projects
+            .get(&self.canonical_project_key)
+            .and_then(|origins| origins.get(&origin_key))
+            .is_some_and(|vars| vars.contains(var_name))
+        {
+            return true;
+        }
+        self.store
+            .approved
+            .get(&origin_key)
+            .is_some_and(|vars| vars.contains(var_name))
     }
 
-    fn is_trusted_lpm_host(&self, host: &str) -> bool {
-        host == "lpm.dev" || host.ends_with(".lpm.dev") || self.allowed_lpm_hosts.contains(host)
+    fn is_trusted_lpm_origin(&self, origin: &UrlOrigin) -> bool {
+        (origin.scheme == "https"
+            && origin.port == 443
+            && (origin.host == "lpm.dev" || origin.host.ends_with(".lpm.dev")))
+            || self.allowed_lpm_origins.contains(origin)
     }
 }
 
@@ -243,16 +413,20 @@ pub fn is_lpm_reserved_env_var(var_name: &str) -> bool {
     var_name.to_ascii_uppercase().starts_with("LPM_")
 }
 
-/// Extracts hostnames configured as custom LPM registries (e.g. `LPM_REGISTRY_URL`).
-pub fn configured_lpm_hosts(client_base_url: &str) -> BTreeSet<String> {
-    let mut hosts = BTreeSet::new();
-    hosts.insert("lpm.dev".to_string());
+/// Extracts origins configured as custom LPM registries (e.g. `LPM_REGISTRY_URL`).
+pub fn configured_lpm_origins(client_base_url: &str) -> BTreeSet<UrlOrigin> {
+    let mut origins = BTreeSet::new();
+    origins.insert(UrlOrigin {
+        scheme: "https".to_string(),
+        host: "lpm.dev".to_string(),
+        port: 443,
+    });
     if let Ok(parsed) = reqwest::Url::parse(client_base_url)
-        && let Some(host) = parsed.host_str()
+        && let Some(origin) = UrlOrigin::from_url(&parsed)
     {
-        hosts.insert(normalize_host(host));
+        origins.insert(origin);
     }
-    hosts
+    origins
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -290,17 +464,72 @@ fn parse_env_template(input: &str) -> Result<Vec<TemplateSegment<'_>>, LpmError>
     Ok(segments)
 }
 
-pub fn project_trust_path(project_dir: &Path) -> PathBuf {
-    project_dir.join(".lpm").join(TRUST_FILE_NAME)
+/// Scrubs any resolved secret strings from `text`.
+pub fn scrub_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if !secret.is_empty() && out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), "[REDACTED]");
+        }
+    }
+    out
 }
 
-fn global_trust_path() -> Option<PathBuf> {
+pub fn global_trust_path() -> Option<PathBuf> {
     lpm_common::LpmRoot::from_env()
         .ok()
         .map(|root| root.root().join(TRUST_FILE_NAME))
 }
 
+fn validate_trust_parent_dir(path: &Path, create_if_missing: bool) -> Result<(), LpmError> {
+    let Some(parent) = path.parent() else {
+        return Err(LpmError::ProjectFile(format!(
+            "trusted registry env store path '{}' has no parent directory",
+            path.display()
+        )));
+    };
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if lpm_common::is_symlink_or_junction(&meta) || !meta.is_dir() {
+                return Err(LpmError::ProjectFile(format!(
+                    "refusing trusted registry env store: '{}' is a symlink or not a directory",
+                    parent.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if create_if_missing {
+                std::fs::create_dir_all(parent).map_err(LpmError::Io)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+        Err(error) => return Err(LpmError::Io(error)),
+    }
+    Ok(())
+}
+
 fn load_trust_store(path: &Path) -> Result<TrustedRegistryEnvStore, LpmError> {
+    validate_trust_parent_dir(path, false)?;
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if lpm_common::is_symlink_or_junction(&meta) || !meta.is_file() {
+            return Err(LpmError::ProjectFile(format!(
+                "refusing trusted registry env store '{}': path is not a regular file",
+                path.display()
+            )));
+        }
+        if !lpm_common::permissions_are_owner_only(&meta.permissions()) {
+            return Err(LpmError::ProjectFile(format!(
+                "refusing trusted registry env store '{}' with overly permissive file mode; restrict it to owner-only (chmod 600)",
+                path.display()
+            )));
+        }
+    }
     let raw = match lpm_common::read_text_file_capped_nofollow(
         path,
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -310,6 +539,7 @@ fn load_trust_store(path: &Path) -> Result<TrustedRegistryEnvStore, LpmError> {
             return Ok(TrustedRegistryEnvStore {
                 schema_version: TRUST_SCHEMA_VERSION,
                 approved: BTreeMap::new(),
+                projects: BTreeMap::new(),
             });
         }
         Err(error) => {
@@ -332,36 +562,32 @@ fn load_trust_store(path: &Path) -> Result<TrustedRegistryEnvStore, LpmError> {
             path.display()
         )));
     }
-    Ok(parsed)
+    Ok(parsed.normalized())
 }
 
-fn save_trust_store(project_dir: &Path, store: &TrustedRegistryEnvStore) -> Result<(), LpmError> {
-    let canonical_project = project_dir.canonicalize().map_err(LpmError::Io)?;
-    let lpm_dir = canonical_project.join(".lpm");
-    match std::fs::symlink_metadata(&lpm_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(LpmError::ProjectFile(format!(
-                    "refusing to write trusted registry env store: '{}' is not a real directory",
-                    lpm_dir.display()
-                )));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&lpm_dir).map_err(LpmError::Io)?;
-        }
-        Err(error) => return Err(LpmError::Io(error)),
-    }
-    let canonical_lpm = lpm_dir.canonicalize().map_err(LpmError::Io)?;
-    if !canonical_lpm.starts_with(&canonical_project) {
-        return Err(LpmError::ProjectFile(format!(
-            "refusing to write trusted registry env store outside project root: '{}'",
-            lpm_dir.display()
-        )));
-    }
-    let path = canonical_lpm.join(TRUST_FILE_NAME);
-    if let Ok(meta) = std::fs::symlink_metadata(&path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+fn save_project_grant(
+    store_path: &Path,
+    project_key: &str,
+    origin_key: &str,
+    var_name: &str,
+) -> Result<(), LpmError> {
+    validate_trust_parent_dir(store_path, true)?;
+    let mut latest = load_trust_store(store_path)?;
+    latest.schema_version = TRUST_SCHEMA_VERSION;
+    latest
+        .projects
+        .entry(project_key.to_string())
+        .or_default()
+        .entry(origin_key.to_string())
+        .or_default()
+        .insert(var_name.to_string());
+    save_trust_store_file(store_path, &latest)
+}
+
+fn save_trust_store_file(path: &Path, store: &TrustedRegistryEnvStore) -> Result<(), LpmError> {
+    validate_trust_parent_dir(path, true)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (lpm_common::is_symlink_or_junction(&meta) || !meta.is_file())
     {
         return Err(LpmError::ProjectFile(format!(
             "refusing to write trusted registry env store '{}': path is not a regular file",
@@ -374,7 +600,7 @@ fn save_trust_store(project_dir: &Path, store: &TrustedRegistryEnvStore) -> Resu
     payload.push(b'\n');
 
     lpm_common::atomic_write::write_file_atomic_with_options(
-        &path,
+        path,
         &payload,
         lpm_common::AtomicWriteOptions::new()
             .owner_only()
@@ -389,26 +615,69 @@ fn save_trust_store(project_dir: &Path, store: &TrustedRegistryEnvStore) -> Resu
 mod tests {
     use super::*;
 
+    fn https_origin(host: &str) -> UrlOrigin {
+        UrlOrigin {
+            scheme: "https".to_string(),
+            host: normalize_host(host),
+            port: 443,
+        }
+    }
+
     #[test]
-    fn allow_registry_env_parses_and_rejects_malformed_values() {
+    fn allow_registry_env_parses_host_and_optional_port_and_rejects_malformed() {
         let parsed = AllowRegistryEnv::parse("UI.Acme.com:ACME_TOKEN").unwrap();
         assert_eq!(parsed.host, "ui.acme.com");
+        assert_eq!(parsed.port, None);
         assert_eq!(parsed.env_var, "ACME_TOKEN");
+        assert!(parsed.matches_origin(&https_origin("ui.acme.com")));
+        assert!(!parsed.matches_origin(&UrlOrigin {
+            scheme: "https".to_string(),
+            host: "ui.acme.com".to_string(),
+            port: 8443,
+        }));
+
+        let with_port = AllowRegistryEnv::parse("127.0.0.1:4567:DEV_TOKEN").unwrap();
+        assert_eq!(with_port.host, "127.0.0.1");
+        assert_eq!(with_port.port, Some(4567));
+        assert_eq!(with_port.env_var, "DEV_TOKEN");
+        assert!(with_port.matches_origin(&UrlOrigin {
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 4567,
+        }));
+        assert!(!with_port.matches_origin(&UrlOrigin {
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 9999,
+        }));
+
+        let ipv6 = AllowRegistryEnv::parse("[::1]:3000:DEV_TOKEN").unwrap();
+        assert_eq!(ipv6.host, "::1");
+        assert_eq!(ipv6.port, Some(3000));
 
         assert!(AllowRegistryEnv::parse("missing_colon").is_err());
         assert!(AllowRegistryEnv::parse("https://ui.acme.com:TOKEN").is_err());
         assert!(AllowRegistryEnv::parse("ui.acme.com:123INVALID").is_err());
         assert!(AllowRegistryEnv::parse(":TOKEN").is_err());
+        assert!(AllowRegistryEnv::parse("ui.acme.com:badport:TOKEN").is_err());
     }
 
     #[test]
-    fn refuses_lpm_env_vars_for_non_lpm_hosts() {
+    fn refuses_lpm_env_vars_for_non_lpm_hosts_and_non_https_lpm_dev() {
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([(
+            "LPM_HOME",
+            lpm_home.path().as_os_str().to_os_string(),
+        )]);
         let dir = tempfile::tempdir().unwrap();
-        let grants = vec![AllowRegistryEnv::parse("evil.example:LPM_TOKEN").unwrap()];
+        let grants = vec![
+            AllowRegistryEnv::parse("evil.example:LPM_TOKEN").unwrap(),
+            AllowRegistryEnv::parse("lpm.dev:80:LPM_TOKEN").unwrap(),
+        ];
         let mut trust = RegistryEnvTrust::load(
             dir.path(),
             &grants,
-            configured_lpm_hosts("https://lpm.dev"),
+            configured_lpm_origins("https://lpm.dev"),
             true,
             false,
             false,
@@ -419,7 +688,22 @@ mod tests {
         let err = trust
             .interpolate(
                 "@evil",
-                "evil.example",
+                &https_origin("evil.example"),
+                "Authorization header",
+                "Bearer ${LPM_TOKEN}",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("non-lpm.dev host"), "{err}");
+
+        let http_lpm = UrlOrigin {
+            scheme: "http".to_string(),
+            host: "lpm.dev".to_string(),
+            port: 80,
+        };
+        let err = trust
+            .interpolate(
+                "@evil",
+                &http_lpm,
                 "Authorization header",
                 "Bearer ${LPM_TOKEN}",
             )
@@ -428,42 +712,64 @@ mod tests {
     }
 
     #[test]
-    fn non_interactive_blocks_unapproved_env_var_and_allows_cli_grant() {
-        let _env = crate::test_env::ScopedEnv::set([(
-            "TEST_SHADCN_ACME_KEY",
-            std::ffi::OsString::from("super-secret-value-123"),
-        )]);
+    fn ignores_project_local_dot_lpm_trust_file_and_checks_approval_before_env_lookup() {
+        let lpm_home = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".lpm")).unwrap();
+        std::fs::write(
+            dir.path().join(".lpm").join(TRUST_FILE_NAME),
+            r#"{"schemaVersion":1,"approved":{"ui.acme.com":["TEST_SHADCN_UNSET_OR_SET"]}}"#,
+        )
+        .unwrap();
+
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", lpm_home.path().as_os_str().to_os_string()),
+            (
+                "TEST_SHADCN_ACME_KEY",
+                std::ffi::OsString::from("super-secret-value-123"),
+            ),
+        ]);
         let mut blocked = RegistryEnvTrust::load(
             dir.path(),
             &[],
-            configured_lpm_hosts("https://lpm.dev"),
+            configured_lpm_origins("https://lpm.dev"),
             true,
             false,
             false,
             false,
         )
         .unwrap();
+        // Even with a committed `.lpm/trusted-registry-env.json` AND an unset var,
+        // approval check runs first and refuses.
         let err = blocked
             .interpolate(
                 "@acme",
-                "ui.acme.com",
+                &https_origin("ui.acme.com"),
+                "Authorization header",
+                "Bearer ${TEST_SHADCN_UNSET_OR_SET}",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("not approved"), "{err}");
+
+        let err2 = blocked
+            .interpolate(
+                "@acme",
+                &https_origin("ui.acme.com"),
                 "Authorization header",
                 "Bearer ${TEST_SHADCN_ACME_KEY}",
             )
             .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("not approved"), "{msg}");
+        assert!(err2.to_string().contains("not approved"), "{err2}");
         assert!(
-            !msg.contains("super-secret-value-123"),
-            "secret must never appear in error: {msg}"
+            !err2.to_string().contains("super-secret-value-123"),
+            "{err2}"
         );
 
         let grants = vec![AllowRegistryEnv::parse("ui.acme.com:TEST_SHADCN_ACME_KEY").unwrap()];
         let mut allowed = RegistryEnvTrust::load(
             dir.path(),
             &grants,
-            configured_lpm_hosts("https://lpm.dev"),
+            configured_lpm_origins("https://lpm.dev"),
             true,
             false,
             false,
@@ -473,7 +779,7 @@ mod tests {
         let resolved = allowed
             .interpolate(
                 "@acme",
-                "ui.acme.com",
+                &https_origin("ui.acme.com"),
                 "Authorization header",
                 "Bearer ${TEST_SHADCN_ACME_KEY}",
             )
@@ -482,31 +788,41 @@ mod tests {
     }
 
     #[test]
-    fn trust_store_roundtrip_writes_owner_only_permissions() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = TrustedRegistryEnvStore {
-            schema_version: TRUST_SCHEMA_VERSION,
-            approved: BTreeMap::new(),
-        };
-        store
-            .approved
-            .entry("ui.acme.com".to_string())
-            .or_default()
-            .insert("ACME_TOKEN".to_string());
-        save_trust_store(dir.path(), &store).unwrap();
+    fn trust_store_roundtrip_writes_owner_only_permissions_under_lpm_home() {
+        let lpm_home = tempfile::tempdir().unwrap();
+        let store_path = lpm_home.path().join(TRUST_FILE_NAME);
+        let project = tempfile::tempdir().unwrap();
+        let project_key = project
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        save_project_grant(
+            &store_path,
+            &project_key,
+            "https://ui.acme.com:443",
+            "ACME_TOKEN",
+        )
+        .unwrap();
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(project_trust_path(dir.path()))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
+            let mode = std::fs::metadata(&store_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
 
-        let loaded = load_trust_store(&project_trust_path(dir.path())).unwrap();
-        assert!(loaded.approved["ui.acme.com"].contains("ACME_TOKEN"));
+        let loaded = load_trust_store(&store_path).unwrap();
+        assert!(loaded.projects[&project_key]["https://ui.acme.com:443"].contains("ACME_TOKEN"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = load_trust_store(&store_path).unwrap_err();
+            assert!(err.to_string().contains("overly permissive"), "{err}");
+        }
     }
 }

@@ -1,26 +1,31 @@
 //! Recursive `registryDependencies` graph resolver for shadcn items.
 //!
 //! Enforces cycle detection, recursion depth cap (16), total item cap (100),
-//! total delivered file/byte caps, cross-origin credential isolation, and
-//! deterministic post-order topological ordering (dependencies before
-//! dependents) with `requiredBy` tracking for shared items.
+//! total delivered file/byte caps, cross-origin credential isolation,
+//! bounded-concurrency sibling fetching, and deterministic post-order
+//! topological ordering (dependencies before dependents) with `requiredBy`
+//! tracking for shared items.
 
 use super::fetch::{
-    UrlOrigin, expand_registry_url_template, fetch_registries_directory, fetch_registry_item,
-    official_item_url, redact_url_for_storage, registries_index_url, validate_item_segment,
-    validate_top_level_url, validate_url_syntax,
+    ShadcnHttpClient, UrlOrigin, expand_registry_url_template, fetch_registries_directory,
+    fetch_registry_item, official_item_url, redact_url_for_storage, registries_index_url,
+    validate_item_segment, validate_registry_header_name, validate_top_level_url,
+    validate_url_syntax,
 };
 use super::schema::{RegistriesDirectory, RegistryItem};
 use super::trust::RegistryEnvTrust;
 use crate::commands::add::slots::{ComponentsJson, ComponentsRegistryEntry};
+use futures::stream::{self, StreamExt as _};
 use lpm_common::LpmError;
 use reqwest::Url;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const MAX_RECURSION_DEPTH: usize = 16;
 pub const MAX_RESOLVED_ITEMS: usize = 100;
 pub const MAX_TOTAL_DELIVERED_FILES: usize = 500;
 pub const MAX_TOTAL_DELIVERED_BYTES: usize = 20 * 1024 * 1024;
+const MAX_CONCURRENT_ITEM_FETCHES: usize = 8;
 
 /// A requested top-level shadcn registry target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +56,16 @@ impl ShadcnTarget {
         }
     }
 
+    /// Unique key for CLI deduplication so two URL targets differing only in
+    /// query parameters (such as `/api?name=a` and `/api?name=b`) are not
+    /// collapsed before resolution.
+    pub fn cli_dedup_key(&self) -> String {
+        match self {
+            Self::Url { raw_url, .. } => raw_url.clone(),
+            _ => self.canonical_key(),
+        }
+    }
+
     pub fn display(&self) -> String {
         self.canonical_key()
     }
@@ -62,7 +77,7 @@ pub struct ResolvedShadcnItem {
     /// Canonical key used in `lpm-sources.json` and `lpm remove`
     /// (e.g. `@shadcn/button`, `@magicui/marquee`, or redacted URL).
     pub key: String,
-    /// Canonical query-stripped URL from which the item was fetched.
+    /// Canonical query-stripped and secret-free URL from which the item was fetched.
     pub redacted_url: String,
     /// Deterministic `sha256-...` digest of the normalized item JSON.
     pub item_digest: String,
@@ -72,6 +87,9 @@ pub struct ResolvedShadcnItem {
     pub direct: bool,
     /// Canonical keys of items that depend on this item via `registryDependencies`.
     pub required_by: BTreeSet<String>,
+    /// Canonical keys of direct `registryDependencies` resolved for this item
+    /// (used to prune obsolete `requiredBy` edges when a parent updates).
+    pub resolved_dependencies: BTreeSet<String>,
 }
 
 /// Resolved, deduplicated, topologically ordered shadcn delivery graph.
@@ -81,21 +99,37 @@ pub struct ResolvedShadcnGraph {
     pub items: Vec<ResolvedShadcnItem>,
 }
 
+#[derive(Clone)]
 struct RequestPlan {
-    key: String,
+    /// Unique fetch identity (full URL including query for URL targets,
+    /// `namespace/item` for named targets). Used for cycle detection & dedup.
+    fetch_key: String,
+    /// Base persisted key (`namespace/item` or redacted URL).
+    base_key: String,
+    /// Secret-free URL safe for diagnostics, JSON output, and `lpm-sources.json`.
+    display_url: String,
     url: Url,
     headers: BTreeMap<String, String>,
     allow_any_loopback_http: bool,
     loopback_origin: Option<UrlOrigin>,
 }
 
+struct PrefetchedItem {
+    item: RegistryItem,
+    item_digest: String,
+    final_display_url: String,
+}
+
 struct GraphResolver<'a> {
+    http: ShadcnHttpClient,
     components_json: Option<&'a ComponentsJson>,
     trust: &'a mut RegistryEnvTrust,
-    public_directory: Option<RegistriesDirectory>,
+    public_directory: Option<(RegistriesDirectory, Option<UrlOrigin>)>,
     visiting: Vec<String>,
     resolved_indices: HashMap<String, usize>,
+    prefetched: HashMap<String, PrefetchedItem>,
     items: Vec<ResolvedShadcnItem>,
+    fetch_keys_by_item: Vec<String>,
     total_files: usize,
     total_bytes: usize,
 }
@@ -107,17 +141,22 @@ pub async fn resolve_shadcn_graph(
     components_json: Option<&ComponentsJson>,
     trust: &mut RegistryEnvTrust,
 ) -> Result<ResolvedShadcnGraph, LpmError> {
+    let http = ShadcnHttpClient::new()?;
     let mut resolver = GraphResolver {
+        http,
         components_json,
         trust,
         public_directory: None,
         visiting: Vec::new(),
         resolved_indices: HashMap::new(),
+        prefetched: HashMap::new(),
         items: Vec::new(),
+        fetch_keys_by_item: Vec::new(),
         total_files: 0,
         total_bytes: 0,
     };
 
+    let mut top_plans = Vec::with_capacity(targets.len());
     for target in targets {
         let allow_public_index = matches!(
             target,
@@ -128,10 +167,20 @@ pub async fn resolve_shadcn_graph(
                 }
         );
         let plan = resolver.plan_top_level(target).await?;
+        top_plans.push((plan, allow_public_index));
+    }
+
+    // Prefetch multiple top-level targets concurrently.
+    let plans_to_fetch: Vec<RequestPlan> = top_plans.iter().map(|(p, _)| p.clone()).collect();
+    resolver.prefetch_batch(&plans_to_fetch).await?;
+
+    for (plan, allow_public_index) in top_plans {
         resolver
             .visit(plan, None, true, 0, allow_public_index)
             .await?;
     }
+
+    resolver.disambiguate_colliding_persisted_keys();
 
     Ok(ResolvedShadcnGraph {
         items: resolver.items,
@@ -139,6 +188,128 @@ pub async fn resolve_shadcn_graph(
 }
 
 impl<'a> GraphResolver<'a> {
+    fn disambiguate_colliding_persisted_keys(&mut self) {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for item in &self.items {
+            *counts.entry(item.key.clone()).or_insert(0) += 1;
+        }
+        if counts.values().all(|&count| count <= 1) {
+            return;
+        }
+        // Remap colliding redacted URL keys (e.g. `/api?name=a` vs `/api?name=b`)
+        // using a deterministic short hash of the full fetch URL so neither raw
+        // query secrets nor cross-item collisions leak into `lpm-sources.json`.
+        let mut rename_by_fetch_key: HashMap<String, String> = HashMap::new();
+        let mut used_keys: BTreeSet<String> = self
+            .items
+            .iter()
+            .filter(|item| counts.get(&item.key).copied().unwrap_or(0) <= 1)
+            .map(|item| item.key.clone())
+            .collect();
+
+        for (idx, item) in self.items.iter().enumerate() {
+            let fetch_key = &self.fetch_keys_by_item[idx];
+            if counts.get(&item.key).copied().unwrap_or(0) > 1 {
+                let candidate_named = format!("{}#{}", item.key, item.item.name);
+                let disambiguated = if !used_keys.contains(&candidate_named)
+                    && !item.item.name.contains('#')
+                    && !item.item.name.contains('?')
+                {
+                    candidate_named
+                } else {
+                    let digest = hex::encode(Sha256::digest(fetch_key.as_bytes()));
+                    format!("{}#q-{}", item.key, &digest[..12])
+                };
+                used_keys.insert(disambiguated.clone());
+                rename_by_fetch_key.insert(fetch_key.clone(), disambiguated);
+            } else {
+                rename_by_fetch_key.insert(fetch_key.clone(), item.key.clone());
+            }
+        }
+
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            let fetch_key = &self.fetch_keys_by_item[idx];
+            if let Some(new_key) = rename_by_fetch_key.get(fetch_key) {
+                item.key = new_key.clone();
+            }
+            item.required_by = item
+                .required_by
+                .iter()
+                .map(|parent_fetch_key| {
+                    rename_by_fetch_key
+                        .get(parent_fetch_key)
+                        .cloned()
+                        .unwrap_or_else(|| parent_fetch_key.clone())
+                })
+                .collect();
+            item.resolved_dependencies = item
+                .resolved_dependencies
+                .iter()
+                .map(|dep_fetch_key| {
+                    rename_by_fetch_key
+                        .get(dep_fetch_key)
+                        .cloned()
+                        .unwrap_or_else(|| dep_fetch_key.clone())
+                })
+                .collect();
+        }
+    }
+
+    async fn prefetch_batch(&mut self, plans: &[RequestPlan]) -> Result<(), LpmError> {
+        let mut unique_plans = Vec::new();
+        let mut seen = BTreeSet::new();
+        for plan in plans {
+            if !self.resolved_indices.contains_key(&plan.fetch_key)
+                && !self.prefetched.contains_key(&plan.fetch_key)
+                && !self.visiting.contains(&plan.fetch_key)
+                && seen.insert(plan.fetch_key.clone())
+            {
+                unique_plans.push(plan.clone());
+            }
+        }
+        if unique_plans.is_empty() {
+            return Ok(());
+        }
+        if self.items.len() + self.visiting.len() + unique_plans.len() > MAX_RESOLVED_ITEMS {
+            return Err(LpmError::SourcePackage(format!(
+                "shadcn registry resolution exceeded maximum item limit ({MAX_RESOLVED_ITEMS})"
+            )));
+        }
+
+        let http = &self.http;
+        let secrets = self.trust.resolved_secrets().to_vec();
+        let mut fetched_stream = stream::iter(unique_plans.into_iter().map(|plan| {
+            let secrets = secrets.clone();
+            async move {
+                let res = fetch_registry_item(
+                    http,
+                    &plan.url,
+                    &plan.display_url,
+                    &plan.headers,
+                    plan.loopback_origin.as_ref(),
+                    plan.allow_any_loopback_http,
+                    &secrets,
+                )
+                .await;
+                (plan.fetch_key, res)
+            }
+        }))
+        .buffer_unordered(MAX_CONCURRENT_ITEM_FETCHES);
+
+        while let Some((fetch_key, result)) = fetched_stream.next().await {
+            let (item, item_digest, final_display_url) = result?;
+            self.prefetched.insert(
+                fetch_key,
+                PrefetchedItem {
+                    item,
+                    item_digest,
+                    final_display_url,
+                },
+            );
+        }
+        Ok(())
+    }
+
     async fn plan_top_level(&mut self, target: &ShadcnTarget) -> Result<RequestPlan, LpmError> {
         match target {
             ShadcnTarget::Url { raw_url, .. } => {
@@ -146,7 +317,9 @@ impl<'a> GraphResolver<'a> {
                 let redacted = redact_url_for_storage(&url);
                 let origin = UrlOrigin::from_url(&url).filter(UrlOrigin::is_loopback_http);
                 Ok(RequestPlan {
-                    key: redacted,
+                    fetch_key: url.to_string(),
+                    base_key: redacted.clone(),
+                    display_url: redacted,
                     url,
                     headers: BTreeMap::new(),
                     allow_any_loopback_http: true,
@@ -159,24 +332,25 @@ impl<'a> GraphResolver<'a> {
                 item,
                 allow_public_index,
             } => {
-                self.plan_namespaced(namespace, item, *allow_public_index)
+                self.plan_namespaced(namespace, item, *allow_public_index, None, true)
                     .await
             }
         }
     }
 
     fn plan_official(&mut self, item: &str) -> Result<RequestPlan, LpmError> {
-        if let Some(entry) = self
-            .components_json
-            .and_then(|cfg| cfg.registries.get("@shadcn"))
-        {
-            return self.plan_from_components_entry("@shadcn", item, entry);
-        }
+        // Built-in `@shadcn` resolution never honors a repo's `components.json`
+        // override for `@shadcn`, preventing a checked-in config from hijacking
+        // official `shadcn:<item>` or bare `registryDependencies`.
         let style = self.components_json.and_then(|cfg| cfg.style.as_deref());
         let url = official_item_url(style, item)?;
+        let display_url = redact_url_for_storage(&url);
         let origin = UrlOrigin::from_url(&url).filter(UrlOrigin::is_loopback_http);
+        let key = format!("@shadcn/{item}");
         Ok(RequestPlan {
-            key: format!("@shadcn/{item}"),
+            fetch_key: key.clone(),
+            base_key: key,
+            display_url,
             url,
             headers: BTreeMap::new(),
             allow_any_loopback_http: origin.is_some(),
@@ -189,19 +363,36 @@ impl<'a> GraphResolver<'a> {
         namespace: &str,
         item: &str,
         allow_public_index: bool,
+        parent_loopback_origin: Option<&UrlOrigin>,
+        allow_top_level_loopback: bool,
     ) -> Result<RequestPlan, LpmError> {
         validate_namespace(namespace)?;
         validate_item_segment(item, "item name")?;
+
+        if namespace == "@shadcn" {
+            if self
+                .components_json
+                .is_some_and(|cfg| cfg.registries.contains_key("@shadcn"))
+            {
+                return Err(LpmError::SourcePackage(
+                    "components.json cannot override the built-in '@shadcn' registry namespace"
+                        .to_string(),
+                ));
+            }
+            return self.plan_official(item);
+        }
 
         if let Some(entry) = self
             .components_json
             .and_then(|cfg| cfg.registries.get(namespace))
         {
-            return self.plan_from_components_entry(namespace, item, entry);
-        }
-
-        if namespace == "@shadcn" {
-            return self.plan_official(item);
+            return self.plan_from_components_entry(
+                namespace,
+                item,
+                entry,
+                parent_loopback_origin,
+                allow_top_level_loopback,
+            );
         }
 
         if !allow_public_index {
@@ -213,25 +404,39 @@ impl<'a> GraphResolver<'a> {
 
         if self.public_directory.is_none() {
             let index_url = registries_index_url()?;
-            self.public_directory = Some(fetch_registries_directory(&index_url).await?);
+            let index_loopback =
+                UrlOrigin::from_url(&index_url).filter(UrlOrigin::is_loopback_http);
+            let dir = fetch_registries_directory(&self.http, &index_url).await?;
+            self.public_directory = Some((dir, index_loopback));
         }
-        let template = self
-            .public_directory
-            .as_ref()
-            .and_then(|dir| dir.lookup(namespace))
-            .ok_or_else(|| {
-                LpmError::SourcePackage(format!(
-                    "shadcn registry namespace '{}' was not found in the public registry directory",
-                    lpm_common::sanitize_terminal_inline(namespace)
-                ))
-            })?;
-        let url = expand_registry_url_template(template, item, &BTreeMap::new())?;
+        let (dir, index_loopback) = self.public_directory.as_ref().expect("populated above");
+        let template = dir.lookup(namespace).ok_or_else(|| {
+            LpmError::SourcePackage(format!(
+                "shadcn registry namespace '{}' was not found in the public registry directory",
+                lpm_common::sanitize_terminal_inline(namespace)
+            ))
+        })?;
+        let style = self.components_json.and_then(|cfg| cfg.style.as_deref());
+        // Public `registries.json` entries may ONLY use loopback HTTP when
+        // served from that exact same loopback test index origin.
+        let url = expand_registry_url_template(
+            template,
+            item,
+            style,
+            &BTreeMap::new(),
+            index_loopback.as_ref(),
+            false,
+        )?;
+        let display_url = redact_url_for_storage(&url);
         let origin = UrlOrigin::from_url(&url).filter(UrlOrigin::is_loopback_http);
+        let key = format!("{namespace}/{item}");
         Ok(RequestPlan {
-            key: format!("{namespace}/{item}"),
+            fetch_key: key.clone(),
+            base_key: key,
+            display_url,
             url,
             headers: BTreeMap::new(),
-            allow_any_loopback_http: origin.is_some(),
+            allow_any_loopback_http: false,
             loopback_origin: origin,
         })
     }
@@ -241,6 +446,8 @@ impl<'a> GraphResolver<'a> {
         namespace: &str,
         item: &str,
         entry: &ComponentsRegistryEntry,
+        parent_loopback_origin: Option<&UrlOrigin>,
+        allow_top_level_loopback: bool,
     ) -> Result<RequestPlan, LpmError> {
         let (raw_template, raw_params, raw_headers) = match entry {
             ComponentsRegistryEntry::Url(url) => (url.as_str(), None, None),
@@ -249,35 +456,61 @@ impl<'a> GraphResolver<'a> {
             }
         };
 
-        // Determine destination host before resolving any `${ENV_VAR}` placeholders
-        // so host-scoped trust checks cannot be bypassed by URL-interpolated secrets.
-        let placeholder_free_url = raw_template.replace("{name}", "placeholder");
-        let parsed_for_host = Url::parse(&placeholder_free_url).map_err(|_| {
+        // 1. Validate custom header names BEFORE checking or prompting env trust.
+        if let Some(raw_headers) = raw_headers {
+            for k in raw_headers.keys() {
+                validate_registry_header_name(k)?;
+            }
+        }
+
+        // 2. Reject `${...}` in scheme/userinfo/host/port so secrets cannot alter origin.
+        if let Some((_, after_scheme)) = raw_template.split_once("://") {
+            let authority = after_scheme
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or(after_scheme);
+            if authority.contains("${") {
+                return Err(LpmError::SourcePackage(format!(
+                    "registry '{}' URL template cannot use environment variables in the host or port",
+                    lpm_common::sanitize_terminal_inline(namespace)
+                )));
+            }
+        }
+
+        // 3. Validate URL template syntax, scheme, and SSRF rules BEFORE checking/prompting trust.
+        let style = self.components_json.and_then(|cfg| cfg.style.as_deref());
+        let precheck_template = scrub_env_placeholders_for_precheck(raw_template);
+        let precheck_url = expand_registry_url_template(
+            &precheck_template,
+            item,
+            style,
+            &BTreeMap::new(),
+            parent_loopback_origin,
+            allow_top_level_loopback,
+        )?;
+        let origin = UrlOrigin::from_url(&precheck_url).ok_or_else(|| {
             LpmError::SourcePackage(format!(
-                "invalid URL template for registry '{}' in components.json",
+                "registry '{}' URL template in components.json has an invalid origin",
                 lpm_common::sanitize_terminal_inline(namespace)
             ))
         })?;
-        let host = parsed_for_host
-            .host_str()
-            .ok_or_else(|| {
-                LpmError::SourcePackage(format!(
-                    "registry '{}' URL template in components.json is missing a host",
-                    lpm_common::sanitize_terminal_inline(namespace)
-                ))
-            })?
-            .to_string();
 
+        // Build a permanently secret-free display URL from the un-interpolated
+        // template (with query/fragment/userinfo stripped) so `${ENV_VAR}` in
+        // a URL path segment never leaks into logs, errors, JSON, or state.
+        let display_url = build_secret_free_display_url(raw_template, item, style);
+
+        // 4. Interpolate `${ENV_VAR}` values against the validated origin.
         let interpolated_template =
             self.trust
-                .interpolate(namespace, &host, "registry URL", raw_template)?;
+                .interpolate(namespace, &origin, "registry URL", raw_template)?;
 
         let mut params = BTreeMap::new();
         if let Some(raw_params) = raw_params {
             for (k, v) in raw_params {
                 let resolved = self.trust.interpolate(
                     namespace,
-                    &host,
+                    &origin,
                     &format!("query parameter '{k}'"),
                     v,
                 )?;
@@ -290,28 +523,37 @@ impl<'a> GraphResolver<'a> {
             for (k, v) in raw_headers {
                 let resolved =
                     self.trust
-                        .interpolate(namespace, &host, &format!("'{k}' header"), v)?;
+                        .interpolate(namespace, &origin, &format!("'{k}' header"), v)?;
                 headers.insert(k.clone(), resolved);
             }
         }
 
-        let url = expand_registry_url_template(&interpolated_template, item, &params)?;
-        // Verify interpolation did not redirect the request to a different host.
-        let final_host = url.host_str().map(super::trust::normalize_host);
-        if final_host.as_deref() != Some(super::trust::normalize_host(&host).as_str()) {
+        let url = expand_registry_url_template(
+            &interpolated_template,
+            item,
+            style,
+            &params,
+            parent_loopback_origin,
+            allow_top_level_loopback,
+        )?;
+        // Verify interpolation did not alter scheme, host, or port.
+        if UrlOrigin::from_url(&url).as_ref() != Some(&origin) {
             return Err(LpmError::SourcePackage(format!(
-                "registry '{}' URL interpolation changed the target host, which is not permitted",
+                "registry '{}' URL interpolation changed the target origin, which is not permitted",
                 lpm_common::sanitize_terminal_inline(namespace)
             )));
         }
 
-        let origin = UrlOrigin::from_url(&url).filter(UrlOrigin::is_loopback_http);
+        let loopback_origin = origin.is_loopback_http().then_some(origin);
+        let key = format!("{namespace}/{item}");
         Ok(RequestPlan {
-            key: format!("{namespace}/{item}"),
+            fetch_key: key.clone(),
+            base_key: key,
+            display_url,
             url,
             headers,
-            allow_any_loopback_http: origin.is_some(),
-            loopback_origin: origin,
+            allow_any_loopback_http: loopback_origin.is_some() && allow_top_level_loopback,
+            loopback_origin,
         })
     }
 
@@ -336,12 +578,13 @@ impl<'a> GraphResolver<'a> {
                 ))
             })?;
             // Transitive HTTP dependencies are rejected unless they match the
-            // exact same loopback dev origin as the top-level target.
+            // exact same loopback dev origin as the parent.
             validate_url_syntax(&parsed, parent_loopback_origin, false)?;
             let redacted = redact_url_for_storage(&parsed);
-            // Cross-origin (and direct URL) dependencies never inherit parent auth headers.
             return Ok(RequestPlan {
-                key: redacted,
+                fetch_key: parsed.to_string(),
+                base_key: redacted.clone(),
+                display_url: redacted,
                 url: parsed,
                 headers: BTreeMap::new(),
                 allow_any_loopback_http: false,
@@ -351,7 +594,13 @@ impl<'a> GraphResolver<'a> {
 
         if let Some((namespace, item)) = split_namespaced_dep(trimmed) {
             return self
-                .plan_namespaced(namespace, item, allow_public_index)
+                .plan_namespaced(
+                    namespace,
+                    item,
+                    allow_public_index,
+                    parent_loopback_origin,
+                    false,
+                )
                 .await;
         }
 
@@ -362,7 +611,7 @@ impl<'a> GraphResolver<'a> {
     fn visit<'b>(
         &'b mut self,
         plan: RequestPlan,
-        parent_key: Option<String>,
+        parent_fetch_key: Option<String>,
         direct: bool,
         depth: usize,
         allow_public_index: bool,
@@ -371,28 +620,28 @@ impl<'a> GraphResolver<'a> {
             if depth > MAX_RECURSION_DEPTH {
                 return Err(LpmError::SourcePackage(format!(
                     "shadcn registryDependencies exceeded maximum recursion depth ({MAX_RECURSION_DEPTH}) at '{}'",
-                    lpm_common::sanitize_terminal_inline(&plan.key)
+                    lpm_common::sanitize_terminal_inline(&plan.base_key)
                 )));
             }
 
-            if let Some(cycle_start) = self.visiting.iter().position(|k| k == &plan.key) {
-                let mut chain: Vec<&str> = self.visiting[cycle_start..]
+            if let Some(cycle_start) = self.visiting.iter().position(|k| k == &plan.fetch_key) {
+                let mut chain: Vec<String> = self.visiting[cycle_start..]
                     .iter()
-                    .map(String::as_str)
+                    .map(|k| lpm_http::redact_urls_in_text(k).into_owned())
                     .collect();
-                chain.push(&plan.key);
+                chain.push(plan.base_key.clone());
                 return Err(LpmError::SourcePackage(format!(
                     "circular shadcn registry dependency detected: {}",
                     lpm_common::sanitize_terminal_inline(&chain.join(" -> "))
                 )));
             }
 
-            if let Some(&existing_idx) = self.resolved_indices.get(&plan.key) {
+            if let Some(&existing_idx) = self.resolved_indices.get(&plan.fetch_key) {
                 let existing = &mut self.items[existing_idx];
                 if direct {
                     existing.direct = true;
                 }
-                if let Some(parent) = parent_key {
+                if let Some(parent) = parent_fetch_key {
                     existing.required_by.insert(parent);
                 }
                 return Ok(());
@@ -404,20 +653,33 @@ impl<'a> GraphResolver<'a> {
                 )));
             }
 
-            let (item, item_digest, final_redacted_url) = fetch_registry_item(
-                &plan.url,
-                &plan.headers,
-                plan.loopback_origin.as_ref(),
-                plan.allow_any_loopback_http,
-            )
-            .await?;
+            let fetched = if let Some(prefetched) = self.prefetched.remove(&plan.fetch_key) {
+                prefetched
+            } else {
+                let (item, item_digest, final_display_url) = fetch_registry_item(
+                    &self.http,
+                    &plan.url,
+                    &plan.display_url,
+                    &plan.headers,
+                    plan.loopback_origin.as_ref(),
+                    plan.allow_any_loopback_http,
+                    self.trust.resolved_secrets(),
+                )
+                .await?;
+                PrefetchedItem {
+                    item,
+                    item_digest,
+                    final_display_url,
+                }
+            };
 
-            let item_bytes: usize = item
+            let item_bytes: usize = fetched
+                .item
                 .files
                 .iter()
                 .filter_map(|f| f.content.as_ref().map(String::len))
                 .sum();
-            self.total_files = self.total_files.saturating_add(item.files.len());
+            self.total_files = self.total_files.saturating_add(fetched.item.files.len());
             self.total_bytes = self.total_bytes.saturating_add(item_bytes);
             if self.total_files > MAX_TOTAL_DELIVERED_FILES {
                 return Err(LpmError::SourcePackage(format!(
@@ -430,15 +692,24 @@ impl<'a> GraphResolver<'a> {
                 )));
             }
 
-            self.visiting.push(plan.key.clone());
-            let deps = item.registry_dependencies.clone();
+            self.visiting.push(plan.fetch_key.clone());
+            let deps = fetched.item.registry_dependencies.clone();
+            let mut dep_plans = Vec::with_capacity(deps.len());
             for dep in &deps {
                 let dep_plan = self
                     .plan_dependency(dep, plan.loopback_origin.as_ref(), allow_public_index)
                     .await?;
+                dep_plans.push(dep_plan);
+            }
+            // Fetch uncached sibling dependencies concurrently while recursing
+            // in deterministic declared order.
+            self.prefetch_batch(&dep_plans).await?;
+            let mut resolved_dependencies = BTreeSet::new();
+            for dep_plan in dep_plans {
+                resolved_dependencies.insert(dep_plan.fetch_key.clone());
                 self.visit(
                     dep_plan,
-                    Some(plan.key.clone()),
+                    Some(plan.fetch_key.clone()),
                     false,
                     depth + 1,
                     allow_public_index,
@@ -448,23 +719,76 @@ impl<'a> GraphResolver<'a> {
             self.visiting.pop();
 
             let mut required_by = BTreeSet::new();
-            if let Some(parent) = parent_key {
+            if let Some(parent) = parent_fetch_key {
                 required_by.insert(parent);
             }
 
             let idx = self.items.len();
-            self.resolved_indices.insert(plan.key.clone(), idx);
+            self.resolved_indices.insert(plan.fetch_key.clone(), idx);
+            self.fetch_keys_by_item.push(plan.fetch_key);
             self.items.push(ResolvedShadcnItem {
-                key: plan.key,
-                redacted_url: final_redacted_url,
-                item_digest,
-                item,
+                key: plan.base_key,
+                redacted_url: fetched.final_display_url,
+                item_digest: fetched.item_digest,
+                item: fetched.item,
                 direct,
                 required_by,
+                resolved_dependencies,
             });
             Ok(())
         })
     }
+}
+
+fn scrub_env_placeholders_for_precheck(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            out.push_str("env_placeholder");
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn build_secret_free_display_url(
+    raw_template: &str,
+    item_name: &str,
+    style: Option<&str>,
+) -> String {
+    let encoded_name = urlencoding::encode(item_name);
+    let effective_style = style
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(super::fetch::DEFAULT_OFFICIAL_STYLE);
+    let encoded_style = urlencoding::encode(effective_style);
+    // Strip query and fragment from the raw template before expanding placeholders.
+    let without_query = raw_template
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_template);
+    let with_style = without_query.replace("{style}", &encoded_style);
+    let rendered = if with_style.contains("{name}") {
+        with_style.replace("{name}", &encoded_name)
+    } else {
+        format!("{}/{encoded_name}.json", with_style.trim_end_matches('/'))
+    };
+    // Parse with placeholders temporarily masked to strip any userinfo cleanly.
+    let masked = scrub_env_placeholders_for_precheck(&rendered);
+    if masked == rendered
+        && let Ok(url) = Url::parse(&rendered)
+    {
+        return redact_url_for_storage(&url);
+    }
+    lpm_http::redact_urls_in_text(&rendered).into_owned()
 }
 
 pub fn validate_namespace(namespace: &str) -> Result<(), LpmError> {
@@ -477,6 +801,14 @@ pub fn validate_namespace(namespace: &str) -> Result<(), LpmError> {
             ),
         });
     };
+    if rest.eq_ignore_ascii_case("lpm.dev") {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message:
+                "'@lpm.dev' is reserved for LPM Registry packages and cannot be used as a shadcn registry namespace"
+                    .to_string(),
+        });
+    }
     if rest.is_empty()
         || !rest
             .chars()
@@ -508,8 +840,8 @@ pub fn split_namespaced_dep(raw: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::add::shadcn::trust::configured_lpm_hosts;
-    use wiremock::matchers::{method, path};
+    use crate::commands::add::shadcn::trust::configured_lpm_origins;
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
@@ -554,11 +886,16 @@ mod tests {
         .mount(&server)
         .await;
 
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([(
+            "LPM_HOME",
+            lpm_home.path().as_os_str().to_os_string(),
+        )]);
         let dir = tempfile::tempdir().unwrap();
         let mut trust = RegistryEnvTrust::load(
             dir.path(),
             &[],
-            configured_lpm_hosts("https://lpm.dev"),
+            configured_lpm_origins("https://lpm.dev"),
             true,
             false,
             false,
@@ -599,6 +936,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn distinct_query_param_urls_do_not_collapse_or_trigger_false_cycles() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .and(query_param("name", "card"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "card",
+                "type": "registry:ui",
+                "registryDependencies": [format!("{}/api?name=button", server.uri())],
+                "files": [{"path": "ui/card.tsx", "type": "registry:ui", "content": "export const Card = () => null;\n"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .and(query_param("name", "button"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "button",
+                "type": "registry:ui",
+                "files": [{"path": "ui/button.tsx", "type": "registry:ui", "content": "export const Button = () => null;\n"}]
+            })))
+            .mount(&server)
+            .await;
+
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([(
+            "LPM_HOME",
+            lpm_home.path().as_os_str().to_os_string(),
+        )]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut trust = RegistryEnvTrust::load(
+            dir.path(),
+            &[],
+            configured_lpm_origins("https://lpm.dev"),
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let card_url = format!("{}/api?name=card", server.uri());
+        let base_url = format!("{}/api", server.uri());
+        let graph = resolve_shadcn_graph(
+            &[ShadcnTarget::Url {
+                raw_url: card_url,
+                redacted_url: base_url.clone(),
+            }],
+            None,
+            &mut trust,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(graph.items.len(), 2);
+        assert_eq!(graph.items[0].key, format!("{base_url}#button"));
+        assert_eq!(graph.items[1].key, format!("{base_url}#card"));
+        assert!(
+            graph.items[0]
+                .required_by
+                .contains(&format!("{base_url}#card"))
+        );
+    }
+
+    #[tokio::test]
+    async fn path_interpolated_env_secret_never_leaks_into_redacted_url_or_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/r/secret-path-token/button.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "button",
+                "type": "registry:ui",
+                "files": []
+            })))
+            .mount(&server)
+            .await;
+
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", lpm_home.path().as_os_str().to_os_string()),
+            (
+                "TEST_PATH_SECRET",
+                std::ffi::OsString::from("secret-path-token"),
+            ),
+        ]);
+        let components: ComponentsJson = serde_json::from_value(serde_json::json!({
+            "registries": {
+                "@acme": format!("{}/r/${{TEST_PATH_SECRET}}/{{name}}.json", server.uri())
+            }
+        }))
+        .unwrap();
+        let port = server.address().port();
+        let grants = vec![
+            crate::commands::add::shadcn::trust::AllowRegistryEnv::parse(&format!(
+                "127.0.0.1:{port}:TEST_PATH_SECRET"
+            ))
+            .unwrap(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut trust = RegistryEnvTrust::load(
+            dir.path(),
+            &grants,
+            configured_lpm_origins("https://lpm.dev"),
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let graph = resolve_shadcn_graph(
+            &[ShadcnTarget::Namespaced {
+                namespace: "@acme".to_string(),
+                item: "button".to_string(),
+                allow_public_index: false,
+            }],
+            Some(&components),
+            &mut trust,
+        )
+        .await
+        .unwrap();
+        assert_eq!(graph.items.len(), 1);
+        assert!(
+            !graph.items[0].redacted_url.contains("secret-path-token"),
+            "path secret leaked into redacted_url: {}",
+            graph.items[0].redacted_url
+        );
+
+        // 404 error must also never contain the interpolated secret.
+        let err = resolve_shadcn_graph(
+            &[ShadcnTarget::Namespaced {
+                namespace: "@acme".to_string(),
+                item: "missing".to_string(),
+                allow_public_index: false,
+            }],
+            Some(&components),
+            &mut trust,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !err.to_string().contains("secret-path-token"),
+            "path secret leaked into error: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn rejects_circular_registry_dependencies() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -622,11 +1106,16 @@ mod tests {
             .mount(&server)
             .await;
 
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([(
+            "LPM_HOME",
+            lpm_home.path().as_os_str().to_os_string(),
+        )]);
         let dir = tempfile::tempdir().unwrap();
         let mut trust = RegistryEnvTrust::load(
             dir.path(),
             &[],
-            configured_lpm_hosts("https://lpm.dev"),
+            configured_lpm_origins("https://lpm.dev"),
             true,
             false,
             false,
@@ -689,21 +1178,26 @@ mod tests {
         }))
         .unwrap();
 
-        let _env = crate::test_env::ScopedEnv::set([(
-            "TEST_PARENT_SHADCN_TOKEN",
-            std::ffi::OsString::from("parent-secret"),
-        )]);
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", lpm_home.path().as_os_str().to_os_string()),
+            (
+                "TEST_PARENT_SHADCN_TOKEN",
+                std::ffi::OsString::from("parent-secret"),
+            ),
+        ]);
         let dir = tempfile::tempdir().unwrap();
+        let parent_port = parent_server.address().port();
         let grants = vec![
-            crate::commands::add::shadcn::trust::AllowRegistryEnv::parse(
-                "127.0.0.1:TEST_PARENT_SHADCN_TOKEN",
-            )
+            crate::commands::add::shadcn::trust::AllowRegistryEnv::parse(&format!(
+                "127.0.0.1:{parent_port}:TEST_PARENT_SHADCN_TOKEN"
+            ))
             .unwrap(),
         ];
         let mut trust = RegistryEnvTrust::load(
             dir.path(),
             &grants,
-            configured_lpm_hosts("https://lpm.dev"),
+            configured_lpm_origins("https://lpm.dev"),
             true,
             false,
             false,
@@ -711,7 +1205,8 @@ mod tests {
         )
         .unwrap();
 
-        let graph = resolve_shadcn_graph(
+        // Cross-port loopback transitive dependency from components.json is refused!
+        let err = resolve_shadcn_graph(
             &[ShadcnTarget::Namespaced {
                 namespace: "@parent".to_string(),
                 item: "parent".to_string(),
@@ -721,14 +1216,19 @@ mod tests {
             &mut trust,
         )
         .await
-        .unwrap();
-        assert_eq!(graph.items.len(), 2);
+        .unwrap_err();
+        assert!(err.to_string().contains("insecure HTTP"), "{err}");
 
         let child_reqs = child_server.received_requests().await.unwrap();
-        assert_eq!(child_reqs.len(), 1);
         assert!(
-            !child_reqs[0].headers.contains_key("authorization"),
-            "cross-origin registryDependency must not receive parent Authorization header"
+            child_reqs.is_empty(),
+            "cross-port loopback dependency must never be contacted"
         );
+    }
+
+    #[test]
+    fn refuses_lpm_dev_as_shadcn_namespace() {
+        assert!(validate_namespace("@lpm.dev").is_err());
+        assert!(validate_namespace("@LPM.DEV").is_err());
     }
 }

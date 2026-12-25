@@ -6,7 +6,7 @@ pub mod resolver;
 pub mod schema;
 pub mod trust;
 
-pub(super) use adapter::deliver_resolved_shadcn_item;
+pub(super) use adapter::deliver_resolved_shadcn_graph;
 pub use fetch::{redact_url_for_storage, validate_item_segment, validate_top_level_url};
 pub use resolver::{ShadcnTarget, resolve_shadcn_graph, split_namespaced_dep, validate_namespace};
-pub use trust::{AllowRegistryEnv, RegistryEnvTrust, configured_lpm_hosts};
+pub use trust::{AllowRegistryEnv, RegistryEnvTrust, configured_lpm_origins};

@@ -607,6 +607,22 @@ async fn shadcn_security_enforces_env_var_trust_and_blocks_lpm_token_exfiltratio
         }),
     );
 
+    let port = shadcn_server.address().port();
+    let allow_flag = format!("127.0.0.1:{port}:ACME_PRIVATE_UI_TOKEN");
+
+    // A repo-committed `.lpm/trusted-registry-env.json` MUST be ignored.
+    project.write_file(
+        ".lpm/trusted-registry-env.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "approved": {
+                "127.0.0.1": ["ACME_PRIVATE_UI_TOKEN"],
+                format!("http://127.0.0.1:{port}"): ["ACME_PRIVATE_UI_TOKEN"]
+            }
+        }))
+        .unwrap(),
+    );
+
     // Without --allow-registry-env, --yes must fail closed and never echo the secret.
     let blocked = lpm(&project)
         .env("ACME_PRIVATE_UI_TOKEN", "secret-acme-val")
@@ -624,14 +640,30 @@ async fn shadcn_security_enforces_env_var_trust_and_blocks_lpm_token_exfiltratio
     assert!(blocked_err.contains("not approved"), "{blocked_err}");
     assert!(!blocked_err.contains("secret-acme-val"), "{blocked_err}");
 
-    // With explicit --allow-registry-env 127.0.0.1:ACME_PRIVATE_UI_TOKEN, it succeeds.
-    lpm(&project)
+    // Wrong port or missing port for a non-443 loopback registry must also fail closed.
+    let wrong_port = lpm(&project)
         .env("ACME_PRIVATE_UI_TOKEN", "secret-acme-val")
         .args([
             "add",
             "@acme/private-btn",
             "--allow-registry-env",
             "127.0.0.1:ACME_PRIVATE_UI_TOKEN",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong_port.status.success());
+
+    // With explicit port-scoped --allow-registry-env 127.0.0.1:<port>:ACME_PRIVATE_UI_TOKEN, it succeeds.
+    lpm(&project)
+        .env("ACME_PRIVATE_UI_TOKEN", "secret-acme-val")
+        .args([
+            "add",
+            "@acme/private-btn",
+            "--allow-registry-env",
+            &allow_flag,
             "--yes",
             "--no-install-deps",
             "--no-skills",
@@ -738,4 +770,546 @@ async fn shadcn_security_rejects_excessive_recursion_depth() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("maximum recursion depth"), "{stderr}");
+}
+
+#[tokio::test]
+async fn shadcn_rejects_unportable_windows_names_forbidden_env_vars_and_forbidden_headers() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/win-con.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "win-con",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/CON.tsx",
+                "type": "registry:ui",
+                "content": "export const X = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/trailing-dot.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "trailing-dot",
+            "type": "registry:file",
+            "files": [{
+                "path": "pkg.json",
+                "type": "registry:file",
+                "target": "~/package.json.",
+                "content": "{}\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/bad-env.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "bad-env",
+            "type": "registry:ui",
+            "envVars": { "NODE_OPTIONS": "--require=/tmp/evil.js" },
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({
+            "@badhdr": {
+                "url": format!("{}/r/{{name}}.json", shadcn_server.uri()),
+                "headers": {
+                    "Host": "evil.example"
+                }
+            }
+        }),
+    );
+
+    for route in ["/r/win-con.json", "/r/trailing-dot.json", "/r/bad-env.json"] {
+        let url = format!("{}{route}", shadcn_server.uri());
+        let output = lpm(&project)
+            .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{route} should be rejected");
+    }
+    let bad_hdr = lpm(&project)
+        .args([
+            "add",
+            "@badhdr/btn",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_hdr.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_hdr.stderr).contains("forbidden HTTP header"),
+        "{}",
+        String::from_utf8_lossy(&bad_hdr.stderr)
+    );
+    assert!(!project.file_exists("src/components/ui/CON.tsx"));
+    assert!(!project.file_exists(".env.local"));
+}
+
+#[tokio::test]
+async fn shadcn_managed_update_reconciles_stale_files_deps_required_by_and_remembered_path() {
+    let npm_mock = MockRegistry::start().await;
+    let dep_v1 = crate::support::mock_registry::make_tarball("dep-upgrade", "1.0.0");
+    let dep_v2 = crate::support::mock_registry::make_tarball("dep-upgrade", "2.0.0");
+    let dep_old = crate::support::mock_registry::make_tarball("dep-removed", "1.0.0");
+    let v1_sri = crate::support::mock_registry::compute_integrity(&dep_v1);
+    let v2_sri = crate::support::mock_registry::compute_integrity(&dep_v2);
+    npm_mock
+        .with_package_metadata_and_tarballs(
+            "dep-upgrade",
+            json!({
+                "name": "dep-upgrade",
+                "dist-tags": { "latest": "2.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "dep-upgrade",
+                        "version": "1.0.0",
+                        "dist": {
+                            "tarball": npm_mock.tarball_url("dep-upgrade", "1.0.0"),
+                            "integrity": v1_sri
+                        }
+                    },
+                    "2.0.0": {
+                        "name": "dep-upgrade",
+                        "version": "2.0.0",
+                        "dist": {
+                            "tarball": npm_mock.tarball_url("dep-upgrade", "2.0.0"),
+                            "integrity": v2_sri
+                        }
+                    }
+                }
+            }),
+            &[("1.0.0", dep_v1), ("2.0.0", dep_v2)],
+        )
+        .await
+        .with_package("dep-removed", "1.0.0", &dep_old)
+        .await;
+
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/child.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "child",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/child.tsx",
+                "type": "registry:ui",
+                "content": "export const Child = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // Serve v1 first (up_to_n_times(1)), then v2.
+    Mock::given(method("GET"))
+        .and(path("/r/widget.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "widget",
+            "type": "registry:ui",
+            "dependencies": ["dep-upgrade@1.0.0", "dep-removed@1.0.0"],
+            "registryDependencies": [format!("{}/r/child.json", shadcn_server.uri())],
+            "files": [
+                {
+                    "path": "ui/widget.tsx",
+                    "type": "registry:ui",
+                    "content": "export const Widget = 'v1';\n"
+                },
+                {
+                    "path": "ui/legacy.tsx",
+                    "type": "registry:ui",
+                    "content": "export const Legacy = true;\n"
+                }
+            ]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/widget.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "widget",
+            "type": "registry:ui",
+            "dependencies": ["dep-upgrade@2.0.0"],
+            "registryDependencies": [],
+            "files": [
+                {
+                    "path": "ui/widget.tsx",
+                    "type": "registry:ui",
+                    "content": "export const Widget = 'v2';\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project, json!({}));
+
+    let widget_url = format!("{}/r/widget.json", shadcn_server.uri());
+    let child_url = format!("{}/r/child.json", shadcn_server.uri());
+
+    // Initial install to custom --path custom-ui.
+    lpm_with_registry(&project, &npm_mock.url())
+        .args([
+            "add",
+            &widget_url,
+            "--path",
+            "custom-ui",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        project.read_file("custom-ui/widget.tsx"),
+        "export const Widget = 'v1';\n"
+    );
+    assert!(project.file_exists("custom-ui/legacy.tsx"));
+    let pkg1: serde_json::Value = serde_json::from_str(&project.read_file("package.json")).unwrap();
+    assert_eq!(pkg1["dependencies"]["dep-upgrade"], "1.0.0");
+    assert_eq!(pkg1["dependencies"]["dep-removed"], "1.0.0");
+
+    // Re-add WITHOUT --path and WITHOUT --force:
+    // - reuses remembered `custom-ui` path
+    // - auto-updates unmodified `widget.tsx` to v2
+    // - removes stale `legacy.tsx`
+    // - upgrades `dep-upgrade` to 2.0.0 and removes stale `dep-removed`
+    // - prunes `requiredBy` edge on `child`
+    lpm_with_registry(&project, &npm_mock.url())
+        .args(["add", &widget_url, "--yes", "--no-skills"])
+        .assert()
+        .success();
+
+    assert_eq!(
+        project.read_file("custom-ui/widget.tsx"),
+        "export const Widget = 'v2';\n"
+    );
+    assert!(
+        !project.file_exists("custom-ui/legacy.tsx"),
+        "stale file should be removed on update"
+    );
+    let pkg2: serde_json::Value = serde_json::from_str(&project.read_file("package.json")).unwrap();
+    assert_eq!(pkg2["dependencies"]["dep-upgrade"], "2.0.0");
+    assert!(
+        pkg2["dependencies"].get("dep-removed").is_none(),
+        "stale dependency should be removed on update"
+    );
+    let sources: serde_json::Value =
+        serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
+    assert!(
+        sources["packages"][&child_url]
+            .get("requiredBy")
+            .and_then(|v| v.as_array())
+            .is_none_or(|arr| arr.is_empty()),
+        "dropped registryDependency must have requiredBy pruned: {sources}"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_block_rewrites_registry_internal_imports_routes_src_app_and_strips_components_ui() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/styles/new-york/dashboard.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dashboard",
+            "type": "registry:block",
+            "files": [
+                {
+                    "path": "registry/new-york-v4/blocks/dashboard/page.tsx",
+                    "type": "registry:page",
+                    "target": "app/dashboard/page.tsx",
+                    "content": "import { AppSidebar } from \"@/registry/new-york-v4/blocks/dashboard/components/app-sidebar\";\nimport { Badge } from \"@/components/ui/badge\";\nexport default function Page() { return [AppSidebar, Badge]; }\n"
+                },
+                {
+                    "path": "registry/new-york-v4/blocks/dashboard/components/app-sidebar.tsx",
+                    "type": "registry:component",
+                    "content": "import { cn } from \"@/registry/new-york-v4/lib/utils\";\nexport const AppSidebar = () => cn(\"sb\");\n"
+                },
+                {
+                    "path": "components/ui/badge.tsx",
+                    "type": "registry:ui",
+                    "content": "export const Badge = () => null;\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({
+            "@blocks": format!("{}/r/styles/{{style}}/{{name}}.json", shadcn_server.uri())
+        }),
+    );
+    std::fs::create_dir_all(project.path().join("src/app")).unwrap();
+
+    lpm(&project)
+        .args([
+            "add",
+            "@blocks/dashboard",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    // `app/dashboard/page.tsx` routes under `src/app/` because `src/app` exists.
+    assert!(project.file_exists("src/app/dashboard/page.tsx"));
+    // `components/ui/badge.tsx` strips `components/ui/` instead of double-nesting.
+    assert!(project.file_exists("src/components/ui/badge.tsx"));
+    assert!(!project.file_exists("src/components/ui/components/ui/badge.tsx"));
+
+    let page = project.read_file("src/app/dashboard/page.tsx");
+    assert!(
+        !page.contains("@/registry/"),
+        "block import should be rewritten out of @/registry/: {page}"
+    );
+    assert!(
+        page.contains(r#"from "~/components/dashboard/components/app-sidebar""#),
+        "expected exact block sidebar rewrite, got: {page}"
+    );
+    assert!(page.contains(r#"from "~/components/ui/badge""#), "{page}");
+
+    let sidebar = project.read_file("src/components/dashboard/components/app-sidebar.tsx");
+    assert!(sidebar.contains(r#"from "~/lib/utils""#), "{sidebar}");
+}
+
+#[tokio::test]
+async fn shadcn_remove_refuses_still_required_item_filters_origin_and_redacts_url_query() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/button.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "button",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/button.tsx",
+                "type": "registry:ui",
+                "content": "export const Button = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/card.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "card",
+            "type": "registry:ui",
+            "registryDependencies": [format!("{}/r/button.json", shadcn_server.uri())],
+            "files": [{
+                "path": "ui/card.tsx",
+                "type": "registry:ui",
+                "content": "export const Card = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project, json!({}));
+
+    let card_url = format!("{}/r/card.json", shadcn_server.uri());
+    let button_url = format!("{}/r/button.json", shadcn_server.uri());
+    lpm(&project)
+        .args([
+            "add",
+            &card_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    // Removing button directly while card still requires it must be refused.
+    let refused = lpm(&project)
+        .args(["remove", &button_url])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(refused_err.contains("still required by"), "{refused_err}");
+    assert!(project.file_exists("src/components/ui/button.tsx"));
+
+    // Removing card with a secret query parameter must never leak the query to stdout/stderr.
+    let card_with_secret = format!("{card_url}?token=remove-secret-xyz");
+    let removed = lpm(&project)
+        .args(["remove", &card_with_secret, "--json"])
+        .output()
+        .unwrap();
+    assert!(removed.status.success());
+    let stdout = String::from_utf8_lossy(&removed.stdout);
+    let stderr = String::from_utf8_lossy(&removed.stderr);
+    assert!(!stdout.contains("remove-secret-xyz"), "{stdout}");
+    assert!(!stderr.contains("remove-secret-xyz"), "{stderr}");
+    assert!(!project.file_exists("src/components/ui/card.tsx"));
+    assert!(!project.file_exists("src/components/ui/button.tsx"));
+}
+
+#[tokio::test]
+async fn shadcn_dry_run_matches_real_conflict_skip_and_from_npm_suppresses_shadcn_hint() {
+    let npm_mock = MockRegistry::start().await;
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/btn.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "btn",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/btn.tsx",
+                "type": "registry:ui",
+                "content": "export const Btn = 'incoming';\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project, json!({}));
+    project.write_file("src/components/ui/btn.tsx", "export const Btn = 'local';\n");
+
+    let btn_url = format!("{}/r/btn.json", shadcn_server.uri());
+    // Dry-run with --yes (without --force) must report "skip", matching real delivery.
+    let dry = lpm(&project)
+        .args([
+            "add",
+            &btn_url,
+            "--yes",
+            "--dry-run",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_body: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_body["files"][0]["action"], "skip");
+
+    // Dry-run with --force must report "overwrite".
+    let dry_force = lpm(&project)
+        .args([
+            "add",
+            &btn_url,
+            "--yes",
+            "--force",
+            "--dry-run",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_force.status.success());
+    let dry_force_body: serde_json::Value = serde_json::from_slice(&dry_force.stdout).unwrap();
+    assert_eq!(dry_force_body["files"][0]["action"], "overwrite");
+
+    // Explicit `--from npm` must suppress the shadcn 404 hint.
+    let missing_npm = lpm_with_registry(&project, &npm_mock.url())
+        .args([
+            "add",
+            "dialog-not-on-npm",
+            "--from",
+            "npm",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_npm.status.success());
+    let err = String::from_utf8_lossy(&missing_npm.stderr);
+    assert!(
+        !err.contains("lpm add shadcn:"),
+        "explicit --from npm should suppress shadcn hint: {err}"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_disambiguation_fails_closed_on_invalid_components_json_and_mixed_batch_collision() {
+    let npm_mock = MockRegistry::start().await;
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/official/button.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "button",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/button.tsx",
+                "type": "registry:ui",
+                "content": "export const Button = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/official/card.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "card",
+            "type": "registry:ui",
+            "registryDependencies": ["button"],
+            "files": [{
+                "path": "ui/card.tsx",
+                "type": "registry:ui",
+                "content": "export const Card = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 1. Corrupt components.json must fail closed for scoped targets under Auto mode.
+    let broken_project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    broken_project.write_file("components.json", "{ broken json");
+    let broken = lpm_with_registry(&broken_project, &npm_mock.url())
+        .args([
+            "add",
+            "@acme/button",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!broken.status.success());
+    assert!(
+        String::from_utf8_lossy(&broken.stderr).contains("cannot disambiguate"),
+        "{}",
+        String::from_utf8_lossy(&broken.stderr)
+    );
+
+    // 2. Mixed batch where npm target `@shadcn/button` collides with transitive `@shadcn/button` from `shadcn:card`.
+    let mixed_project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&mixed_project, json!({}));
+    let mixed = lpm_with_registry(&mixed_project, &npm_mock.url())
+        .env(
+            "LPM_SHADCN_REGISTRY_URL",
+            format!("{}/official/{{name}}.json", shadcn_server.uri()),
+        )
+        .args([
+            "add",
+            "@shadcn/button",
+            "shadcn:card",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!mixed.status.success());
+    assert!(
+        String::from_utf8_lossy(&mixed.stderr).contains("both an npm/LPM target and a shadcn"),
+        "{}",
+        String::from_utf8_lossy(&mixed.stderr)
+    );
 }

@@ -3,18 +3,19 @@
 //! Enforces HTTPS-only for remote URLs and transitive dependencies (permitting
 //! explicit `http://localhost` / `http://127.0.0.1` / `http://[::1]` only for
 //! direct local dev URLs or same-origin loopback dev registries), blocks all
-//! non-global IP ranges on remote fetches and redirects (with DNS pinning via
-//! `resolve_to_addrs`), strips auth headers and custom params on every redirect
-//! hop, and bounds response body sizes during streaming.
+//! non-global IP ranges on remote fetches and redirects via a custom
+//! `reqwest::dns::Resolve` validator (reusing pooled HTTP/2 clients built on
+//! `lpm_http::client_builder()`), strips auth headers and query parameters on
+//! every redirect hop, and bounds response body sizes during streaming.
 
 use super::schema::{RegistriesDirectory, RegistryItem};
+use super::trust::scrub_secrets;
 use lpm_common::LpmError;
 use reqwest::Url;
-use reqwest::header::{
-    ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT,
-};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const DEFAULT_OFFICIAL_STYLE: &str = "new-york";
@@ -30,8 +31,8 @@ pub const MAX_REDIRECTS: usize = 5;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Origin identity `(scheme, normalized_host, effective_port)` used to detect
-/// cross-origin transitions and loopback dev scoping.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// cross-origin transitions, scope env-var approvals, and bound loopback dev access.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UrlOrigin {
     pub scheme: String,
     pub host: String,
@@ -52,6 +53,181 @@ impl UrlOrigin {
     pub fn is_loopback_http(&self) -> bool {
         self.scheme == "http" && is_explicit_loopback_hostname(&self.host)
     }
+
+    /// Canonical key used in persisted env-var trust stores (`scheme://host:port`).
+    pub fn trust_key(&self) -> String {
+        let host = format_host_for_url(&self.host);
+        format!("{}://{host}:{}", self.scheme, self.port)
+    }
+
+    /// Human-readable origin string (`https://ui.acme.com` or `http://127.0.0.1:4567`).
+    pub fn display(&self) -> String {
+        let host = format_host_for_url(&self.host);
+        let is_default_port = (self.scheme == "https" && self.port == 443)
+            || (self.scheme == "http" && self.port == 80);
+        if is_default_port {
+            format!("{}://{host}", self.scheme)
+        } else {
+            format!("{}://{host}:{}", self.scheme, self.port)
+        }
+    }
+
+    /// Authority string recommended for `--allow-registry-env <authority>:<ENV_VAR>`.
+    pub fn allow_flag_authority(&self) -> String {
+        let host = format_host_for_url(&self.host);
+        if self.scheme == "https" && self.port == 443 {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+}
+
+fn format_host_for_url(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+/// Reusable, SSRF-hardened HTTP clients built on `lpm_http::client_builder()`
+/// so all fetches in a shadcn graph share TLS sessions and HTTP/2 connections.
+pub struct ShadcnHttpClient {
+    remote: reqwest::Client,
+    loopback: reqwest::Client,
+}
+
+impl ShadcnHttpClient {
+    pub fn new() -> Result<Self, LpmError> {
+        let remote = lpm_http::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(FETCH_TIMEOUT)
+            .dns_resolver(Arc::new(GlobalIpOnlyResolver))
+            .build()
+            .map_err(|error| {
+                LpmError::Network(format!("failed to initialize shadcn HTTP client: {error}"))
+            })?;
+        let loopback = lpm_http::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(FETCH_TIMEOUT)
+            .no_proxy()
+            .dns_resolver(Arc::new(LoopbackOnlyResolver))
+            .build()
+            .map_err(|error| {
+                LpmError::Network(format!(
+                    "failed to initialize shadcn loopback HTTP client: {error}"
+                ))
+            })?;
+        Ok(Self { remote, loopback })
+    }
+
+    fn client_for(&self, url: &Url) -> &reqwest::Client {
+        if UrlOrigin::from_url(url).is_some_and(|origin| origin.is_loopback_http()) {
+            &self.loopback
+        } else {
+            &self.remote
+        }
+    }
+}
+
+struct GlobalIpOnlyResolver;
+
+impl reqwest::dns::Resolve for GlobalIpOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "DNS resolution returned no addresses",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if !is_globally_routable_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing shadcn registry request to private or non-global address",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+struct LoopbackOnlyResolver;
+
+impl reqwest::dns::Resolve for LoopbackOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "DNS resolution returned no addresses",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                let is_loopback = match addr.ip() {
+                    IpAddr::V4(v4) => v4.is_loopback(),
+                    IpAddr::V6(v6) => {
+                        v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                    }
+                };
+                if !is_loopback {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing local HTTP shadcn registry URL resolving to non-loopback address",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Validates a custom header name declared in `components.json > registries`,
+/// rejecting malformed names and hop-by-hop / smuggling / proxy headers.
+pub fn validate_registry_header_name(name: &str) -> Result<HeaderName, LpmError> {
+    let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+        LpmError::SourcePackage(format!(
+            "invalid HTTP header name '{}' in components.json registry config",
+            lpm_common::sanitize_terminal_inline(name)
+        ))
+    })?;
+    if matches!(
+        header_name.as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "content-length"
+            | "transfer-encoding"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    ) {
+        return Err(LpmError::SourcePackage(format!(
+            "refusing forbidden HTTP header '{}' in components.json registry config",
+            lpm_common::sanitize_terminal_inline(name)
+        )));
+    }
+    Ok(header_name)
 }
 
 /// Strips query parameters, fragments, and userinfo from a URL before logging
@@ -67,10 +243,6 @@ pub fn redact_url_for_storage(url: &Url) -> String {
 
 /// Validates a direct top-level URL passed on the command line (or via
 /// `components.json` / `LPM_SHADCN_*` override).
-///
-/// Permits `https://` for remote registries and explicit `http://localhost`,
-/// `http://127.0.0.1`, or `http://[::1]` for local development. Rejects
-/// embedded userinfo (`user:pass@host`) and non-loopback `http://`.
 pub fn validate_top_level_url(raw: &str) -> Result<Url, LpmError> {
     let parsed = Url::parse(raw).map_err(|_| LpmError::Usage {
         kind: lpm_common::UsageKind::InvalidValue,
@@ -84,11 +256,6 @@ pub fn validate_top_level_url(raw: &str) -> Result<Url, LpmError> {
 }
 
 /// Validates a URL against scheme, userinfo, and literal-IP SSRF rules.
-///
-/// `allowed_loopback_origin`: when `Some(origin)`, allows `http://` only for
-/// that exact loopback dev origin (for same-origin loopback dev registries).
-/// When `allow_any_loopback_http` is true, permits explicit top-level
-/// `http://localhost`, `http://127.0.0.1`, or `http://[::1]`.
 pub fn validate_url_syntax(
     url: &Url,
     allowed_loopback_origin: Option<&UrlOrigin>,
@@ -156,7 +323,8 @@ fn parse_host_ip(host: &str) -> Result<IpAddr, std::net::AddrParseError> {
 /// Returns `true` only for globally routable unicast IPs, blocking loopback,
 /// private RFC1918, link-local / cloud metadata (`169.254.0.0/16`), CGNAT,
 /// documentation, multicast, broadcast, unspecified, IPv6 ULA (`fc00::/7`),
-/// IPv6 link-local (`fe80::/10`), and IPv4-mapped / NAT64 equivalents.
+/// IPv6 link-local (`fe80::/10`), Teredo, 6to4, ORCHID, discard, benchmarking,
+/// SIIT, and IPv4-mapped / NAT64 equivalents.
 pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_globally_routable_v4(v4),
@@ -176,23 +344,18 @@ fn is_globally_routable_v4(ip: Ipv4Addr) -> bool {
     {
         return false;
     }
-    // 0.0.0.0/8 ("this network")
     if a == 0 {
         return false;
     }
-    // 100.64.0.0/10 (Shared Address Space / CGNAT)
     if a == 100 && (64..=127).contains(&b) {
         return false;
     }
-    // 192.0.0.0/24 (IETF protocol assignments)
     if a == 192 && b == 0 && c == 0 {
         return false;
     }
-    // 198.18.0.0/15 (benchmarking)
     if a == 198 && (b == 18 || b == 19) {
         return false;
     }
-    // 240.0.0.0/4 (reserved for future use)
     if a >= 240 {
         return false;
     }
@@ -208,6 +371,14 @@ fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
         return is_globally_routable_v4(v4);
     }
     let segments = ip.segments();
+    // IPv4-translated SIIT (::ffff:0:a.b.c.d)
+    if segments[0..4] == [0, 0, 0, 0] && segments[4] == 0xffff && segments[5] == 0 {
+        return false;
+    }
+    // Discard-only prefix (100::/64)
+    if segments[0..4] == [0x0100, 0, 0, 0] {
+        return false;
+    }
     // Unique local addresses (fc00::/7)
     if (segments[0] & 0xfe00) == 0xfc00 {
         return false;
@@ -222,6 +393,24 @@ fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
     }
     // Documentation (2001:db8::/32)
     if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+        return false;
+    }
+    // Teredo (2001::/32)
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        return false;
+    }
+    // Benchmarking (2001:2::/48)
+    if segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0x0000 {
+        return false;
+    }
+    // ORCHID (2001:10::/28) and ORCHIDv2 (2001:20::/28)
+    if segments[0] == 0x2001
+        && ((segments[1] & 0xfff0) == 0x0010 || (segments[1] & 0xfff0) == 0x0020)
+    {
+        return false;
+    }
+    // 6to4 (2002::/16) — can tunnel to private/loopback IPv4 addresses
+    if segments[0] == 0x2002 {
         return false;
     }
     // Well-known NAT64 prefix (64:ff9b::/96) and local NAT64 (64:ff9b:1::/48)
@@ -240,35 +429,48 @@ fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
     true
 }
 
-/// Fetches a shadcn `registry-item.json` with SSRF protection, DNS pinning,
-/// redirect auth stripping, and a 5 MiB streaming body cap.
+/// Fetches a shadcn `registry-item.json` with SSRF protection, DNS validation,
+/// redirect auth/query stripping, secret scrubbing, and a 5 MiB streaming body cap.
 pub async fn fetch_registry_item(
+    http: &ShadcnHttpClient,
     url: &Url,
+    display_url: &str,
     headers: &BTreeMap<String, String>,
     allowed_loopback_origin: Option<&UrlOrigin>,
     allow_any_loopback_http: bool,
+    secrets_to_scrub: &[String],
 ) -> Result<(RegistryItem, String, String), LpmError> {
-    let (bytes, final_redacted_url) = fetch_json_bytes(
+    let (bytes, final_display_url) = fetch_json_bytes(
+        http,
         url,
+        display_url,
         headers,
         allowed_loopback_origin,
         allow_any_loopback_http,
         MAX_SHADCN_ITEM_BYTES,
+        secrets_to_scrub,
     )
     .await?;
-    let (item, digest) = RegistryItem::parse_and_digest(&bytes, &final_redacted_url)?;
-    Ok((item, digest, final_redacted_url))
+    let (item, digest) = RegistryItem::parse_and_digest(&bytes, &final_display_url)?;
+    Ok((item, digest, final_display_url))
 }
 
 /// Fetches the public shadcn registry directory (`registries.json`).
-pub async fn fetch_registries_directory(index_url: &Url) -> Result<RegistriesDirectory, LpmError> {
-    let allow_loopback = UrlOrigin::from_url(index_url).is_some_and(|o| o.is_loopback_http());
+pub async fn fetch_registries_directory(
+    http: &ShadcnHttpClient,
+    index_url: &Url,
+) -> Result<RegistriesDirectory, LpmError> {
+    let index_origin = UrlOrigin::from_url(index_url).filter(UrlOrigin::is_loopback_http);
+    let display_url = redact_url_for_storage(index_url);
     let (bytes, redacted_url) = fetch_json_bytes(
+        http,
         index_url,
+        &display_url,
         &BTreeMap::new(),
-        None,
-        allow_loopback,
+        index_origin.as_ref(),
+        index_origin.is_some(),
         MAX_SHADCN_INDEX_BYTES,
+        &[],
     )
     .await?;
     serde_json::from_slice(&bytes).map_err(|error| {
@@ -283,25 +485,26 @@ pub async fn fetch_registries_directory(index_url: &Url) -> Result<RegistriesDir
 pub fn official_item_url(style: Option<&str>, item_name: &str) -> Result<Url, LpmError> {
     validate_item_segment(item_name, "item name")?;
     let encoded_name = urlencoding::encode(item_name);
+    let effective_style = style
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_OFFICIAL_STYLE);
+    validate_item_segment(effective_style, "components.json style")?;
+    let encoded_style = urlencoding::encode(effective_style);
 
     if let Ok(override_url) = std::env::var("LPM_SHADCN_REGISTRY_URL") {
         let trimmed = override_url.trim();
         if !trimmed.is_empty() {
-            let rendered = if trimmed.contains("{name}") {
-                trimmed.replace("{name}", &encoded_name)
+            let mut rendered = trimmed.replace("{style}", &encoded_style);
+            rendered = if rendered.contains("{name}") {
+                rendered.replace("{name}", &encoded_name)
             } else {
-                format!("{}/{encoded_name}.json", trimmed.trim_end_matches('/'))
+                format!("{}/{encoded_name}.json", rendered.trim_end_matches('/'))
             };
             return validate_top_level_url(&rendered);
         }
     }
 
-    let style = style
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_OFFICIAL_STYLE);
-    validate_item_segment(style, "components.json style")?;
-    let encoded_style = urlencoding::encode(style);
     let url = format!("{DEFAULT_OFFICIAL_REGISTRY_BASE}/{encoded_style}/{encoded_name}.json");
     validate_top_level_url(&url)
 }
@@ -319,21 +522,40 @@ pub fn registries_index_url() -> Result<Url, LpmError> {
     validate_top_level_url(DEFAULT_REGISTRIES_INDEX_URL)
 }
 
-/// Renders a registry URL template (such as `https://ui.acme.com/r/{name}.json`)
-/// by substituting `{name}` with the URL-encoded item name.
+/// Renders a registry URL template (such as `https://ui.acme.com/r/{style}/{name}.json`)
+/// by substituting `{name}` and `{style}`, and validates the resulting URL
+/// against the explicit loopback policy.
 pub fn expand_registry_url_template(
     template: &str,
     item_name: &str,
+    style: Option<&str>,
     extra_params: &BTreeMap<String, String>,
+    allowed_loopback_origin: Option<&UrlOrigin>,
+    allow_any_loopback_http: bool,
 ) -> Result<Url, LpmError> {
     validate_item_segment(item_name, "item name")?;
     let encoded_name = urlencoding::encode(item_name);
-    let rendered = if template.contains("{name}") {
-        template.replace("{name}", &encoded_name)
+    let effective_style = style
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_OFFICIAL_STYLE);
+    validate_item_segment(effective_style, "components.json style")?;
+    let encoded_style = urlencoding::encode(effective_style);
+
+    let with_style = template.replace("{style}", &encoded_style);
+    let rendered = if with_style.contains("{name}") {
+        with_style.replace("{name}", &encoded_name)
     } else {
-        format!("{}/{encoded_name}.json", template.trim_end_matches('/'))
+        format!("{}/{encoded_name}.json", with_style.trim_end_matches('/'))
     };
-    let mut url = validate_top_level_url(&rendered)?;
+    let mut url = Url::parse(&rendered).map_err(|_| LpmError::Usage {
+        kind: lpm_common::UsageKind::InvalidValue,
+        message: format!(
+            "invalid shadcn registry URL '{}'",
+            lpm_common::sanitize_terminal_inline(&lpm_http::redact_urls_in_text(&rendered))
+        ),
+    })?;
+    validate_url_syntax(&url, allowed_loopback_origin, allow_any_loopback_http)?;
     if !extra_params.is_empty() {
         let mut pairs = url.query_pairs_mut();
         for (key, value) in extra_params {
@@ -365,12 +587,19 @@ pub fn validate_item_segment(segment: &str, label: &str) -> Result<(), LpmError>
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal fetch loop keeps client, URLs, headers, loopback policy, byte cap, and secret scrub list explicit"
+)]
 async fn fetch_json_bytes(
+    http: &ShadcnHttpClient,
     initial_url: &Url,
+    initial_display_url: &str,
     initial_headers: &BTreeMap<String, String>,
     allowed_loopback_origin: Option<&UrlOrigin>,
     allow_any_loopback_http: bool,
     max_bytes: usize,
+    secrets_to_scrub: &[String],
 ) -> Result<(Vec<u8>, String), LpmError> {
     validate_url_syntax(
         initial_url,
@@ -379,46 +608,19 @@ async fn fetch_json_bytes(
     )?;
 
     let mut current_url = initial_url.clone();
+    let mut current_display = initial_display_url.to_string();
     let mut chain_used_https = current_url.scheme() == "https";
     let mut send_custom_headers = true;
 
     for hop in 0..=MAX_REDIRECTS {
-        let redacted = redact_url_for_storage(&current_url);
-        let validated_addrs = resolve_and_validate_addrs(
-            &current_url,
-            allowed_loopback_origin,
-            allow_any_loopback_http && hop == 0,
-        )
-        .await?;
-
-        let host = current_url.host_str().ok_or_else(|| {
-            LpmError::SourcePackage(format!("shadcn URL is missing a host: '{redacted}'"))
-        })?;
-        let mut client_builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(FETCH_TIMEOUT)
-            .resolve_to_addrs(host, &validated_addrs);
-        if UrlOrigin::from_url(&current_url).is_some_and(|o| o.is_loopback_http()) {
-            client_builder = client_builder.no_proxy();
-        }
-        let http = client_builder.build().map_err(|error| {
-            LpmError::Network(format!("failed to initialize HTTP client: {error}"))
-        })?;
+        let client = http.client_for(&current_url);
 
         let mut header_map = HeaderMap::new();
         header_map.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        header_map.insert(
-            USER_AGENT,
-            HeaderValue::from_static(concat!("lpm/", env!("CARGO_PKG_VERSION"))),
-        );
+        header_map.insert(USER_AGENT, HeaderValue::from_static(lpm_http::USER_AGENT));
         if send_custom_headers {
             for (name, value) in initial_headers {
-                let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-                    LpmError::SourcePackage(format!(
-                        "invalid HTTP header name '{}' in components.json registry config",
-                        lpm_common::sanitize_terminal_inline(name)
-                    ))
-                })?;
+                let header_name = validate_registry_header_name(name)?;
                 let header_value = HeaderValue::from_str(value).map_err(|_| {
                     LpmError::SourcePackage(format!(
                         "invalid HTTP header value for '{}' in components.json registry config",
@@ -429,23 +631,26 @@ async fn fetch_json_bytes(
             }
         }
 
-        let mut response = http
+        let mut response = client
             .get(current_url.clone())
             .headers(header_map)
             .send()
             .await
             .map_err(|error| {
+                let clean_err = scrub_secrets(
+                    &lpm_http::redact_urls_in_text(&error.to_string()),
+                    secrets_to_scrub,
+                );
                 LpmError::Network(format!(
-                    "failed to fetch shadcn registry URL '{redacted}': {}",
-                    lpm_http::redact_urls_in_text(&error.to_string())
+                    "failed to fetch shadcn registry URL '{current_display}': {clean_err}"
                 ))
             })?;
 
         let status = response.status();
-        if status.is_redirection() {
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECTS {
                 return Err(LpmError::SourcePackage(format!(
-                    "shadcn registry request exceeded {MAX_REDIRECTS} redirects at '{redacted}'"
+                    "shadcn registry request exceeded {MAX_REDIRECTS} redirects at '{current_display}'"
                 )));
             }
             let Some(location) = response
@@ -454,140 +659,76 @@ async fn fetch_json_bytes(
                 .and_then(|v| v.to_str().ok())
             else {
                 return Err(LpmError::SourcePackage(format!(
-                    "shadcn registry redirect from '{redacted}' is missing a valid Location header"
+                    "shadcn registry redirect from '{current_display}' is missing a valid Location header"
                 )));
             };
-            let mut next_url = current_url.join(location).map_err(|_| {
+            // Strip query/fragment/userinfo from `current_url` before resolving
+            // relative `Location` headers so secret query params cannot survive.
+            let mut base_for_join = current_url.clone();
+            base_for_join.set_query(None);
+            base_for_join.set_fragment(None);
+            let _ = base_for_join.set_username("");
+            let _ = base_for_join.set_password(None);
+            let mut next_url = base_for_join.join(location).map_err(|_| {
                 LpmError::SourcePackage(format!(
-                    "invalid redirect target from shadcn registry '{redacted}'"
+                    "invalid redirect target from shadcn registry '{current_display}'"
                 ))
             })?;
+            let next_display = scrub_secrets(&redact_url_for_storage(&next_url), secrets_to_scrub);
             if chain_used_https && next_url.scheme() != "https" {
                 return Err(LpmError::SourcePackage(format!(
-                    "refusing HTTPS-to-HTTP redirect from '{redacted}' to '{}'",
-                    redact_url_for_storage(&next_url)
+                    "refusing HTTPS-to-HTTP redirect from '{current_display}' to '{next_display}'"
                 )));
             }
             validate_url_syntax(&next_url, allowed_loopback_origin, false)?;
-            // Never forward auth headers or custom query parameters across redirects.
             let _ = next_url.set_username("");
             let _ = next_url.set_password(None);
             send_custom_headers = false;
-            let _ = AUTHORIZATION; // explicitly excluded when send_custom_headers is false
             chain_used_https |= next_url.scheme() == "https";
             current_url = next_url;
+            current_display = next_display;
             continue;
         }
 
         if !status.is_success() {
             return Err(LpmError::SourcePackage(format!(
-                "shadcn registry returned HTTP {} for '{redacted}'",
+                "shadcn registry returned HTTP {} for '{current_display}'",
                 status.as_u16()
             )));
         }
 
         if let Some(content_length) = response.content_length()
-            && content_length as usize > max_bytes
+            && content_length > max_bytes as u64
         {
             return Err(LpmError::SourcePackage(format!(
-                "shadcn registry response from '{redacted}' exceeds the {} byte size limit",
+                "shadcn registry response from '{current_display}' exceeds the {} byte size limit",
                 max_bytes
             )));
         }
 
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|error| {
+            let clean_err = scrub_secrets(
+                &lpm_http::redact_urls_in_text(&error.to_string()),
+                secrets_to_scrub,
+            );
             LpmError::Network(format!(
-                "failed reading shadcn registry response from '{redacted}': {}",
-                lpm_http::redact_urls_in_text(&error.to_string())
+                "failed reading shadcn registry response from '{current_display}': {clean_err}"
             ))
         })? {
             if body.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(LpmError::SourcePackage(format!(
-                    "shadcn registry response from '{redacted}' exceeds the {} byte size limit",
+                    "shadcn registry response from '{current_display}' exceeds the {} byte size limit",
                     max_bytes
                 )));
             }
             body.extend_from_slice(&chunk);
         }
 
-        return Ok((body, redacted));
+        return Ok((body, current_display));
     }
 
     unreachable!("redirect loop terminates on MAX_REDIRECTS")
-}
-
-async fn resolve_and_validate_addrs(
-    url: &Url,
-    allowed_loopback_origin: Option<&UrlOrigin>,
-    allow_any_loopback_http: bool,
-) -> Result<Vec<SocketAddr>, LpmError> {
-    let redacted = redact_url_for_storage(url);
-    let host = url.host_str().ok_or_else(|| {
-        LpmError::SourcePackage(format!(
-            "shadcn registry URL is missing a host: '{redacted}'"
-        ))
-    })?;
-    let port = url.port_or_known_default().ok_or_else(|| {
-        LpmError::SourcePackage(format!(
-            "shadcn registry URL has no valid port: '{redacted}'"
-        ))
-    })?;
-    let origin = UrlOrigin::from_url(url).ok_or_else(|| {
-        LpmError::SourcePackage(format!("invalid shadcn registry URL origin: '{redacted}'"))
-    })?;
-    let loopback_allowed = if url.scheme() == "http" {
-        if allow_any_loopback_http {
-            is_explicit_loopback_hostname(&origin.host)
-        } else {
-            allowed_loopback_origin
-                .is_some_and(|allowed| allowed == &origin && allowed.is_loopback_http())
-        }
-    } else {
-        false
-    };
-
-    let addrs: Vec<SocketAddr> = if let Ok(ip) = parse_host_ip(host) {
-        vec![SocketAddr::new(ip, port)]
-    } else {
-        let resolved = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|error| {
-                LpmError::Network(format!(
-                    "failed to resolve shadcn registry host for '{redacted}': {error}"
-                ))
-            })?;
-        resolved.collect()
-    };
-
-    if addrs.is_empty() {
-        return Err(LpmError::Network(format!(
-            "DNS resolution returned no addresses for '{redacted}'"
-        )));
-    }
-
-    for addr in &addrs {
-        let ip = addr.ip();
-        if loopback_allowed {
-            let is_loopback = match ip {
-                IpAddr::V4(v4) => v4.is_loopback(),
-                IpAddr::V6(v6) => {
-                    v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-                }
-            };
-            if !is_loopback {
-                return Err(LpmError::SourcePackage(format!(
-                    "refusing local HTTP shadcn registry URL '{redacted}' resolving to non-loopback address"
-                )));
-            }
-        } else if !is_globally_routable_ip(ip) {
-            return Err(LpmError::SourcePackage(format!(
-                "refusing shadcn registry request to private or non-global address for '{redacted}'"
-            )));
-        }
-    }
-
-    Ok(addrs)
 }
 
 #[cfg(test)]
@@ -595,7 +736,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocks_private_loopback_link_local_and_mapped_ips() {
+    fn blocks_private_loopback_link_local_mapped_and_tunnel_ips() {
         for blocked in [
             "127.0.0.1",
             "10.0.0.1",
@@ -615,7 +756,14 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "::ffff:10.0.0.1",
+            "::ffff:0:127.0.0.1",
             "64:ff9b::169.254.169.254",
+            "2002:7f00:0001::1",
+            "2001:0000:4136:e378::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "100::1",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(!is_globally_routable_ip(ip), "{blocked} must be blocked");
@@ -644,16 +792,54 @@ mod tests {
     }
 
     #[test]
-    fn redact_url_strips_query_fragment_and_userinfo() {
-        let url = Url::parse("https://ui.acme.com/r/button.json?token=secret123&v=2#frag").unwrap();
-        assert_eq!(
-            redact_url_for_storage(&url),
-            "https://ui.acme.com/r/button.json"
-        );
+    fn expand_template_substitutes_style_and_enforces_loopback_origin() {
+        let url = expand_registry_url_template(
+            "https://c15t.com/r/{style}/{name}.json",
+            "button",
+            Some("new-york"),
+            &BTreeMap::new(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(url.as_str(), "https://c15t.com/r/new-york/button.json");
+
+        // Remote index (allowed_loopback_origin = None, allow_any_loopback_http = false)
+        // must refuse loopback HTTP templates.
+        let err = expand_registry_url_template(
+            "http://127.0.0.1:9999/r/{name}.json",
+            "button",
+            None,
+            &BTreeMap::new(),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("insecure HTTP"), "{err}");
+    }
+
+    #[test]
+    fn validates_and_rejects_forbidden_custom_headers() {
+        assert!(validate_registry_header_name("Authorization").is_ok());
+        assert!(validate_registry_header_name("X-Api-Key").is_ok());
+        for forbidden in [
+            "Host",
+            "Connection",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Proxy-Authorization",
+            "Upgrade",
+            "Bad\r\nHeader",
+        ] {
+            assert!(
+                validate_registry_header_name(forbidden).is_err(),
+                "{forbidden} must be rejected"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn redirect_strips_authorization_header() {
+    async fn redirect_strips_authorization_header_and_relative_query_params() {
         use wiremock::matchers::{header_exists, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -681,14 +867,24 @@ mod tests {
             .mount(&server)
             .await;
 
-        let start = Url::parse(&format!("{}/r/start.json", server.uri())).unwrap();
+        let http = ShadcnHttpClient::new().unwrap();
+        let start = Url::parse(&format!("{}/r/start.json?token=secret", server.uri())).unwrap();
         let origin = UrlOrigin::from_url(&start).unwrap();
         let mut headers = BTreeMap::new();
         headers.insert("Authorization".to_string(), "Bearer top-secret".to_string());
 
-        let (item, _, _) = fetch_registry_item(&start, &headers, Some(&origin), true)
-            .await
-            .unwrap();
+        let display = redact_url_for_storage(&start);
+        let (item, _, _) = fetch_registry_item(
+            &http,
+            &start,
+            &display,
+            &headers,
+            Some(&origin),
+            true,
+            &["top-secret".to_string()],
+        )
+        .await
+        .unwrap();
         assert_eq!(item.name, "button");
 
         let requests = server.received_requests().await.unwrap();
@@ -699,6 +895,10 @@ mod tests {
         assert!(
             !final_req.headers.contains_key("authorization"),
             "Authorization header must be stripped on redirect"
+        );
+        assert!(
+            final_req.url.query().is_none(),
+            "query string must not be forwarded across redirect"
         );
     }
 }

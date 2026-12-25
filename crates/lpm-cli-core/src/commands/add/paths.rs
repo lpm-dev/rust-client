@@ -44,6 +44,10 @@ const SENSITIVE_ROOT_EXACT_FILES: &[&str] = &[
     "tsconfig.json",
     "jsconfig.json",
     "components.json",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".cursorrules",
+    "Makefile",
 ];
 
 const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
@@ -52,6 +56,8 @@ const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
     ".lefthook.",
     "lefthook-local.",
     ".lefthook-local.",
+    ".lintstagedrc",
+    "lint-staged.config.",
     ".prettierrc.",
     "prettier.config.",
     "next.config.",
@@ -83,9 +89,12 @@ const SENSITIVE_ROOT_DIRS: &[&str] = &[
     ".devcontainer",
     ".claude",
     ".cursor",
+    ".codex",
+    ".gemini",
+    ".idea",
 ];
 
-const SENSITIVE_GITHUB_SUBDIRS: &[&str] = &["workflows", "actions"];
+const SENSITIVE_GITHUB_SUBDIRS: &[&str] = &["workflows", "actions", "copilot-instructions.md"];
 
 fn matches_folded_name(folded: &str, candidates: &[&str]) -> bool {
     candidates

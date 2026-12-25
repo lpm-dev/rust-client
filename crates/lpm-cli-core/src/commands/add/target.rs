@@ -81,6 +81,7 @@ pub(super) fn resolve_command_line_target(
     argument: &str,
     source_origin: AddSourceOrigin,
     components_json: Option<&ComponentsJson>,
+    components_json_error: Option<&str>,
     route_table: Option<&RouteTable>,
 ) -> Result<(AddTarget, Option<String>, Answers), LpmError> {
     let trimmed = argument.trim();
@@ -92,7 +93,7 @@ pub(super) fn resolve_command_line_target(
 
     // Step 1: `@lpm.dev/*` always identifies an lpm.dev package.
     let before_query = trimmed.split_once('?').map_or(trimmed, |(head, _)| head);
-    if before_query.starts_with("@lpm.dev/") {
+    if before_query.to_ascii_lowercase().starts_with("@lpm.dev/") {
         if source_origin == AddSourceOrigin::Shadcn {
             return Err(LpmError::Usage {
                 kind: lpm_common::UsageKind::InvalidValue,
@@ -146,31 +147,54 @@ pub(super) fn resolve_command_line_target(
     }
 
     // Step 4: `@namespace/item` declared in `components.json > registries`.
+    // Fail closed if `components.json` exists but could not be parsed, or if
+    // the namespace is declared in `registries` (even with a malformed entry or
+    // inline `?query`), so scoped shadcn targets never silently fall through to
+    // public npm.
     if source_origin == AddSourceOrigin::Auto
-        && !trimmed.contains('?')
-        && let Some((namespace, item)) = split_namespaced_dep(trimmed)
-        && components_json.is_some_and(|cfg| cfg.registries.contains_key(namespace))
+        && let Some((namespace, item)) = split_namespaced_dep(before_query)
     {
-        if route_table.is_some_and(|rt| rt.has_scoped_registry(namespace)) {
-            return Err(LpmError::Usage {
-                kind: lpm_common::UsageKind::InvalidValue,
-                message: format!(
-                    "namespace '{}' is configured in both components.json (shadcn registry) and .npmrc (npm registry); pass `--from shadcn` or `--from npm` to disambiguate",
-                    lpm_common::sanitize_terminal_inline(namespace)
-                ),
-            });
+        if components_json.is_none()
+            && let Some(err) = components_json_error
+        {
+            return Err(LpmError::ProjectFile(format!(
+                "cannot disambiguate scoped package '{}': {err}; fix components.json or pass `--from npm`",
+                lpm_common::sanitize_terminal_inline(before_query)
+            )));
         }
-        validate_namespace(namespace)?;
-        validate_item_segment(item, "item name")?;
-        return Ok((
-            AddTarget::Shadcn(ShadcnTarget::Namespaced {
-                namespace: namespace.to_string(),
-                item: item.to_string(),
-                allow_public_index: false,
-            }),
-            None,
-            Answers::new(),
-        ));
+        if components_json.is_some_and(|cfg| {
+            cfg.registries.contains_key(namespace) || cfg.raw_registry_keys.contains(namespace)
+        }) {
+            if trimmed.contains('?') {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidValue,
+                    message: format!(
+                        "shadcn registry target '{}' does not accept inline `?key=value` configuration; pass `--from npm` if you intended an npm package",
+                        lpm_common::sanitize_terminal_inline(before_query)
+                    ),
+                });
+            }
+            if route_table.is_some_and(|rt| rt.has_scoped_registry(namespace)) {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidValue,
+                    message: format!(
+                        "namespace '{}' is configured in both components.json (shadcn registry) and .npmrc (npm registry); pass `--from shadcn` or `--from npm` to disambiguate",
+                        lpm_common::sanitize_terminal_inline(namespace)
+                    ),
+                });
+            }
+            validate_namespace(namespace)?;
+            validate_item_segment(item, "item name")?;
+            return Ok((
+                AddTarget::Shadcn(ShadcnTarget::Namespaced {
+                    namespace: namespace.to_string(),
+                    item: item.to_string(),
+                    allow_public_index: false,
+                }),
+                None,
+                Answers::new(),
+            ));
+        }
     }
 
     // Step 5: Everything else falls through to npm / `.npmrc`.
@@ -523,6 +547,7 @@ mod tests {
             AddSourceOrigin::Auto,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(version.is_none());
@@ -569,6 +594,7 @@ mod tests {
             "@magicui/marquee",
             AddSourceOrigin::Auto,
             Some(&components),
+            None,
             Some(&route_table),
         )
         .unwrap();
@@ -586,6 +612,7 @@ mod tests {
             "@acme/button",
             AddSourceOrigin::Auto,
             Some(&components),
+            None,
             Some(&route_table),
         )
         .unwrap_err();
@@ -597,6 +624,7 @@ mod tests {
             "@acme/button",
             AddSourceOrigin::Npm,
             Some(&components),
+            None,
             Some(&route_table),
         )
         .unwrap();
@@ -606,6 +634,7 @@ mod tests {
             "@acme/button",
             AddSourceOrigin::Shadcn,
             Some(&components),
+            None,
             Some(&route_table),
         )
         .unwrap();
@@ -630,6 +659,7 @@ mod tests {
             AddSourceOrigin::Auto,
             Some(&components),
             None,
+            None,
         )
         .unwrap();
         assert!(matches!(
@@ -641,6 +671,7 @@ mod tests {
             "shadcn:@magicui/marquee",
             AddSourceOrigin::Auto,
             Some(&components),
+            None,
             None,
         )
         .unwrap();

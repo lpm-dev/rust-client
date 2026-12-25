@@ -1011,8 +1011,14 @@ pub async fn run(
     let project_dir = canonical_project.as_path();
 
     // Disambiguate every CLI target upfront using `components.json` and `.npmrc`.
-    let route_table_for_disambiguation = RouteTable::from_env_and_filesystem(project_dir).ok();
-    let (lenient_components, _) = slots::load_components_json_for_paths(project_dir);
+    let route_table_for_disambiguation = RouteTable::from_env_and_filesystem(project_dir)?;
+    let (lenient_components, lenient_components_warning) =
+        slots::load_components_json_for_paths(project_dir);
+    let components_load_error = lenient_components
+        .is_none()
+        .then_some(lenient_components_warning.as_deref())
+        .flatten();
+    let show_shadcn_hint = source_origin != AddSourceOrigin::Npm;
 
     enum DisambiguatedSpec {
         Native(String),
@@ -1027,15 +1033,19 @@ pub async fn run(
             spec,
             source_origin,
             lenient_components.as_ref(),
-            route_table_for_disambiguation.as_ref(),
+            components_load_error,
+            Some(&route_table_for_disambiguation),
         )?;
-        let canonical_name = target.json_name();
-        if !seen_names.insert(canonical_name.clone()) {
+        let dedup_key = match &target {
+            AddTarget::Shadcn(shadcn_target) => shadcn_target.cli_dedup_key(),
+            AddTarget::Lpm(_) | AddTarget::Npm { .. } => target.json_name(),
+        };
+        if !seen_names.insert(dedup_key) {
             return Err(LpmError::Usage {
                 kind: lpm_common::UsageKind::InvalidValue,
                 message: format!(
                     "duplicate package '{}' in `lpm add` arguments; pass each package once",
-                    lpm_common::sanitize_terminal_inline(&canonical_name)
+                    lpm_common::sanitize_terminal_inline(&target.json_name())
                 ),
             });
         }
@@ -1051,6 +1061,22 @@ pub async fn run(
     }
 
     if has_shadcn {
+        // Run pre-network recovery, release-transaction, and engine guards
+        // BEFORE making any outbound registry requests or prompting for env trust.
+        let workspace_root = lpm_workspace::find_workspace_root(project_dir)
+            .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?;
+        let recovery_root = workspace_root.as_deref().unwrap_or(project_dir);
+        if dry_run {
+            if crate::install_recovery::pending(recovery_root)
+                || crate::install_recovery::pending(project_dir)
+            {
+                return Err(LpmError::SourcePackage("source preview requires completed recovery; run lpm add without --dry-run or lpm remove to recover first".into()));
+            }
+            crate::release_plan::ensure_no_pending_release_transaction(recovery_root)?;
+        } else {
+            crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
+        }
+
         // Strictly validate `components.json` when shadcn targets are present so
         // syntax or schema errors in `registries` fail clearly.
         let strict_components = slots::load_components_json(project_dir)?;
@@ -1069,8 +1095,10 @@ pub async fn run(
             })
             .collect();
 
-        // Typosquat-check any native targets before mutating disk.
+        // Typosquat-check any native targets before network/disk mutations, and
+        // re-check duplicates after typosquat review.
         let mut reviewed_native_specs = Vec::with_capacity(native_specs.len());
+        let mut reviewed_native_keys = HashSet::with_capacity(native_specs.len());
         if !native_specs.is_empty() {
             let mut req_parts = Vec::with_capacity(native_specs.len());
             let mut query_parts = Vec::with_capacity(native_specs.len());
@@ -1087,6 +1115,17 @@ pub async fn run(
                 json_output,
             )?;
             for (reviewed, query) in guarded.specs.into_iter().zip(query_parts) {
+                let (reviewed_target, _) = parse_add_target(&reviewed)?;
+                let canonical_name = reviewed_target.json_name();
+                if !reviewed_native_keys.insert(canonical_name.clone()) {
+                    return Err(LpmError::Usage {
+                        kind: lpm_common::UsageKind::InvalidValue,
+                        message: format!(
+                            "duplicate package '{}' in `lpm add` arguments after typosquat review; pass each package once",
+                            lpm_common::sanitize_terminal_inline(&canonical_name)
+                        ),
+                    });
+                }
                 reviewed_native_specs.push(match query {
                     Some(q) => format!("{reviewed}?{q}"),
                     None => reviewed,
@@ -1095,11 +1134,11 @@ pub async fn run(
         }
 
         let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-        let allowed_lpm_hosts = shadcn::configured_lpm_hosts(client.base_url());
+        let allowed_lpm_origins = shadcn::configured_lpm_origins(client.base_url());
         let mut trust = shadcn::RegistryEnvTrust::load(
             project_dir,
             &parsed_allow_env,
-            allowed_lpm_hosts,
+            allowed_lpm_origins,
             yes,
             json_output,
             is_tty,
@@ -1108,55 +1147,54 @@ pub async fn run(
         let graph =
             shadcn::resolve_shadcn_graph(&shadcn_targets, strict_components.as_ref(), &mut trust)
                 .await?;
+
+        // Reject mixed npm/lpm + shadcn batches where an npm/lpm target shares
+        // a state key with any direct or transitive shadcn item in the graph.
+        for item in &graph.items {
+            if reviewed_native_keys.contains(&item.key) {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidValue,
+                    message: format!(
+                        "package '{}' appears as both an npm/LPM target and a shadcn registry item in the same `lpm add` command",
+                        lpm_common::sanitize_terminal_inline(&item.key)
+                    ),
+                });
+            }
+        }
+
         let total_units = graph.items.len() + reviewed_native_specs.len();
         let emit_multi = total_units > 1;
 
         if dry_run {
-            let workspace_root =
-                lpm_workspace::find_workspace_root(project_dir).map_err(|error| {
-                    LpmError::Workspace(format!("workspace discovery failed: {error}"))
-                })?;
-            let root = workspace_root.as_deref().unwrap_or(project_dir);
-            if crate::install_recovery::pending(root)
-                || crate::install_recovery::pending(project_dir)
-            {
-                return Err(LpmError::SourcePackage("source preview requires completed recovery; run lpm add without --dry-run or lpm remove to recover first".into()));
-            }
-            crate::release_plan::ensure_no_pending_release_transaction(root)?;
-
             let project_ctx = ProjectAddContext::load(project_dir, skills)?;
-            let route_table = RouteTable::from_env_and_filesystem(project_dir)
-                .map_err(|e| LpmError::Config(e.to_string()))?;
+            let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
             let firewall_bypass_report =
                 std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
             let mut previews = Vec::with_capacity(total_units);
             let mut command_warnings = Vec::new();
-            for item in &graph.items {
-                let outcome = shadcn::deliver_resolved_shadcn_item(
-                    client,
-                    &route_table,
-                    project_dir,
-                    &project_ctx,
-                    item,
-                    target_path,
-                    alias_override,
-                    yes,
-                    json_output,
-                    force,
-                    true,
-                    no_install_deps,
-                    skills,
-                    no_engine_strict,
-                    false,
-                    false,
-                    &firewall_bypass_report,
-                )
-                .await?;
-                command_warnings.extend(outcome.warnings);
-                if let Some(preview) = outcome.dry_run_preview {
-                    previews.push(preview);
-                }
-            }
+            let outcome = shadcn::deliver_resolved_shadcn_graph(
+                client,
+                &route_table,
+                project_dir,
+                &project_ctx,
+                &graph,
+                target_path,
+                alias_override,
+                yes,
+                json_output,
+                force,
+                true,
+                no_install_deps,
+                skills,
+                no_engine_strict,
+                false,
+                false,
+                &firewall_bypass_report,
+            )
+            .await?;
+            command_warnings.extend(outcome.warnings);
+            previews.extend(outcome.dry_run_previews);
+
             let mut swift_traversal = SwiftTraversal::default();
             for spec in &reviewed_native_specs {
                 swift_traversal.begin_root_target();
@@ -1179,6 +1217,7 @@ pub async fn run(
                     JsonOutputMode::Suppress,
                     false,
                     true,
+                    show_shadcn_hint,
                 )
                 .await?;
                 if let Some(preview) = outcome.dry_run_preview {
@@ -1217,8 +1256,62 @@ pub async fn run(
                 async {
                     crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
                     let project_ctx = ProjectAddContext::load(project_dir, skills)?;
-                    let route_table = RouteTable::from_env_and_filesystem(project_dir)
-                        .map_err(|e| LpmError::Config(e.to_string()))?;
+                    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
+                    if !json_output {
+                        for w in route_table.npmrc_warnings() {
+                            output::warn(&lpm_common::sanitize_terminal_inline(w));
+                        }
+                    }
+                    if let Some(tagged) = route_table.tls_overrides().strict_ssl.as_ref()
+                        && !tagged.value
+                        && crate::commands::registry_reads::first_npmrc_security_warning(
+                            &crate::commands::registry_reads::strict_ssl_warning_key(
+                                &tagged.source,
+                                tagged.line,
+                            ),
+                        )
+                    {
+                        output::warn(&format!(
+                            "strict-ssl=false in {}:{} — TLS certificate verification is \
+                             DISABLED for this `lpm add` across ALL registries. This is a \
+                             security risk.",
+                            lpm_common::sanitize_terminal_inline(&tagged.source),
+                            tagged.line
+                        ));
+                    }
+                    for w in route_table.npmrc_security_warnings() {
+                        if crate::commands::registry_reads::first_npmrc_security_warning(w) {
+                            output::warn(&lpm_common::sanitize_terminal_inline(w));
+                        }
+                    }
+                    let all_shadcn_dep_names: Vec<String> = graph
+                        .items
+                        .iter()
+                        .flat_map(|item| {
+                            item.item
+                                .dependencies
+                                .iter()
+                                .chain(item.item.dev_dependencies.iter())
+                        })
+                        .filter_map(|raw| {
+                            crate::save_spec::parse_save_intent(raw.trim())
+                                .ok()
+                                .map(|(name, _)| name)
+                        })
+                        .collect();
+                    let eager_origins = route_table.effective_registry_origins(
+                        &all_shadcn_dep_names,
+                        client.base_url(),
+                        client.npm_registry_url(),
+                    );
+                    let owned_client = client
+                        .clone_with_config()
+                        .with_tls_overrides_for(route_table.tls_overrides(), &eager_origins)?;
+                    if !json_output && let Some(line) = owned_client.render_effective_tls_summary()
+                    {
+                        output::info(&lpm_common::sanitize_terminal_inline(&line));
+                    }
+
                     let firewall_bypass_report = std::sync::Arc::new(
                         crate::commands::install::FirewallBypassReport::default(),
                     );
@@ -1227,52 +1320,36 @@ pub async fn run(
                     let mut command_warnings = Vec::new();
                     let mut any_needs_skill_reconciliation = false;
 
-                    for (idx, item) in graph.items.iter().enumerate() {
-                        let outcome = match shadcn::deliver_resolved_shadcn_item(
-                            client,
-                            &route_table,
-                            project_dir,
-                            &project_ctx,
-                            item,
-                            target_path,
-                            alias_override,
-                            yes,
-                            json_output,
-                            force,
-                            false,
-                            no_install_deps,
-                            skills,
-                            no_engine_strict,
-                            json_output,
-                            !emit_multi,
-                            &firewall_bypass_report,
-                        )
-                        .await
-                        {
-                            Ok(outcome) => outcome,
-                            Err(error) => {
-                                if idx > 0 && !json_output {
-                                    output::warn("Rolled back earlier targets from this batch.");
-                                }
-                                return Err(error);
-                            }
-                        };
-                        completion.merge(outcome.completion);
-                        any_needs_skill_reconciliation |= outcome.ran_dependency_install;
-                        command_warnings.extend(outcome.warnings);
-                        if let Some(item_value) = outcome.item_json {
-                            items.push(item_value);
-                        }
-                        if !completion.is_confirmed() {
-                            break;
-                        }
-                    }
+                    let shadcn_outcome = shadcn::deliver_resolved_shadcn_graph(
+                        &owned_client,
+                        &route_table,
+                        project_dir,
+                        &project_ctx,
+                        &graph,
+                        target_path,
+                        alias_override,
+                        yes,
+                        json_output,
+                        force,
+                        false,
+                        no_install_deps,
+                        skills,
+                        no_engine_strict,
+                        json_output,
+                        reviewed_native_specs.is_empty(),
+                        &firewall_bypass_report,
+                    )
+                    .await?;
+                    completion.merge(shadcn_outcome.completion);
+                    any_needs_skill_reconciliation |= shadcn_outcome.ran_dependency_install;
+                    command_warnings.extend(shadcn_outcome.warnings);
+                    items.extend(shadcn_outcome.item_jsons);
 
                     if completion.is_confirmed() && !reviewed_native_specs.is_empty() {
                         let mut swift_traversal = SwiftTraversal::default();
                         for spec in &reviewed_native_specs {
                             swift_traversal.begin_root_target();
-                            let outcome = run_locked(
+                            let outcome = match run_locked(
                                 client,
                                 project_dir,
                                 &project_ctx,
@@ -1291,8 +1368,20 @@ pub async fn run(
                                 item_json_mode,
                                 false,
                                 true,
+                                show_shadcn_hint,
                             )
-                            .await?;
+                            .await
+                            {
+                                Ok(outcome) => outcome,
+                                Err(error) => {
+                                    if !json_output {
+                                        output::warn(
+                                            "Rolled back earlier targets from this batch.",
+                                        );
+                                    }
+                                    return Err(error);
+                                }
+                            };
                             completion.merge(outcome.completion);
                             any_needs_skill_reconciliation |= outcome.needs_skill_reconciliation;
                             if let Some(item_value) = outcome.item_json {
@@ -1338,6 +1427,24 @@ pub async fn run(
         if json_output {
             if !emit_multi && items.len() == 1 {
                 let mut single = items.pop().expect("checked len == 1");
+                if let Some(reconciled) = dependency_skills
+                    .as_ref()
+                    .filter(|r| !r.is_quiet() || r.unchanged > 0)
+                {
+                    single["dependency_skills"] = crate::dependency_skills::report_json(reconciled);
+                }
+                if !command_warnings.is_empty()
+                    && let Some(existing_warnings) = single
+                        .get_mut("warnings")
+                        .and_then(serde_json::Value::as_array_mut)
+                {
+                    for warning in &command_warnings {
+                        let val = serde_json::Value::String(warning.clone());
+                        if !existing_warnings.contains(&val) {
+                            existing_warnings.push(val);
+                        }
+                    }
+                }
                 crate::commands::install::attach_lockfile_libc_report(&mut single);
                 crate::oidc::attach_spent_by_the_firewall_warning(&mut single);
                 write_json_stdout(&single)?;
@@ -1478,6 +1585,7 @@ pub async fn run(
                 JsonOutputMode::Suppress,
                 true,
                 false,
+                show_shadcn_hint,
             )
             .await?;
             return outcome
@@ -1508,6 +1616,7 @@ pub async fn run(
                 JsonOutputMode::Suppress,
                 false,
                 true,
+                show_shadcn_hint,
             )
             .await?;
             if let Some(preview) = outcome.dry_run_preview {
@@ -1563,6 +1672,7 @@ pub async fn run(
                         json_mode,
                         true,
                         false,
+                        show_shadcn_hint,
                     )
                     .await
                 },
@@ -1632,6 +1742,7 @@ pub async fn run(
                         item_json_mode,
                         false,
                         true,
+                        show_shadcn_hint,
                     )
                     .await
                     {
@@ -1748,6 +1859,7 @@ async fn run_locked(
     json_mode: JsonOutputMode,
     emit_output: bool,
     skip_typosquat_review: bool,
+    show_shadcn_hint: bool,
 ) -> Result<RunLockedOutcome, LpmError> {
     let add_started = std::time::Instant::now();
     let no_skills = project_ctx.no_skills;
@@ -1857,7 +1969,8 @@ async fn run_locked(
             match client.get_npm_metadata_routed(spec, route).await {
                 Ok(meta) => meta,
                 Err(error)
-                    if error.is_not_found()
+                    if show_shadcn_hint
+                        && error.is_not_found()
                         && project_ctx.components_json.is_some()
                         && !spec.contains('/') =>
                 {

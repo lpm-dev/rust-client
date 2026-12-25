@@ -11,19 +11,20 @@ expression: body
     "source": {
       "kind": "shadcn",
       "url": "<SHADCN_URL>/r/button.json",
-      "itemDigest": "sha256-<DIGEST>"
+      "item_digest": "sha256-<DIGEST>"
     }
   },
-  "target": "src/components",
+  "install_path": "src/components",
   "files_copied": 1,
   "files_skipped": 0,
   "files": [
     {
-      "source": "registry/new-york-v4/ui/button.tsx",
-      "destination": "src/components/ui/button.tsx",
+      "src": "registry/new-york-v4/ui/button.tsx",
+      "dest": "src/components/ui/button.tsx",
       "action": "create"
     }
   ],
   "dependencies_installed": 0,
-  "warnings": []
+  "warnings": [],
+  "errors": []
 }

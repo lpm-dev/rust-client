@@ -194,7 +194,7 @@ pub(super) fn stale_dependency_candidates(
         .collect()
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct RemovedDependency {
     pub name: String,
     pub section: String,

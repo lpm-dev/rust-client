@@ -14,21 +14,22 @@ expression: body
         "source": {
           "kind": "shadcn",
           "url": "<SHADCN_URL>/official/button.json",
-          "itemDigest": "sha256-<DIGEST>"
+          "item_digest": "sha256-<DIGEST>"
         }
       },
-      "target": "src/components",
+      "install_path": "src/components",
       "files_copied": 1,
       "files_skipped": 0,
       "files": [
         {
-          "source": "ui/button.tsx",
-          "destination": "src/components/ui/button.tsx",
+          "src": "ui/button.tsx",
+          "dest": "src/components/ui/button.tsx",
           "action": "create"
         }
       ],
       "dependencies_installed": 1,
-      "warnings": []
+      "warnings": [],
+      "errors": []
     },
     {
       "success": true,
@@ -39,23 +40,24 @@ expression: body
         "source": {
           "kind": "shadcn",
           "url": "<SHADCN_URL>/magicui/marquee.json",
-          "itemDigest": "sha256-<DIGEST>"
+          "item_digest": "sha256-<DIGEST>"
         }
       },
-      "target": "src/components",
+      "install_path": "src/components",
       "files_copied": 1,
       "files_skipped": 0,
       "files": [
         {
-          "source": "registry/magicui/marquee.tsx",
-          "destination": "src/components/ui/marquee.tsx",
+          "src": "registry/magicui/marquee.tsx",
+          "dest": "src/components/ui/marquee.tsx",
           "action": "create"
         }
       ],
       "dependencies_installed": 0,
       "warnings": [
         "shadcn item 'marquee' declares CSS/Tailwind updates that require manual setup in your global CSS or Tailwind config:\n@theme inline {\n  --animate-marquee: marquee var(--duration) infinite linear;\n}\n\n@keyframes marquee {\n  from {\n    transform: translateX(0);\n  }\n  to {\n    transform: translateX(-100%);\n  }\n}"
-      ]
+      ],
+      "errors": []
     }
   ],
   "total_files_copied": 2,

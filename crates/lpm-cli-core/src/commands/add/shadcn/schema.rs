@@ -149,13 +149,14 @@ impl RegistryItem {
                 "invalid shadcn registry item JSON from '{source_label}': {error}"
             ))
         })?;
-        let item: Self = serde_json::from_value(value.clone()).map_err(|error| {
+        // Compute digest before moving `value` into serde deserialization to avoid cloning large JSON trees.
+        let digest = canonical_json_sha256(&value);
+        let item: Self = serde_json::from_value(value).map_err(|error| {
             LpmError::SourcePackage(format!(
                 "shadcn registry item from '{source_label}' does not match registry-item schema: {error}"
             ))
         })?;
         item.validate(source_label)?;
-        let digest = canonical_json_sha256(&value);
         Ok((item, digest))
     }
 
@@ -208,6 +209,13 @@ impl RegistryItem {
                     lpm_common::sanitize_terminal_inline(&self.name)
                 ))
             })?;
+            if is_forbidden_item_env_var(key) {
+                return Err(LpmError::SourcePackage(format!(
+                    "shadcn item '{}' refuses to declare sensitive runtime environment variable '{}'",
+                    lpm_common::sanitize_terminal_inline(&self.name),
+                    lpm_common::sanitize_terminal_inline(key)
+                )));
+            }
             if value.contains('\n') || value.contains('\r') || value.contains('\0') {
                 return Err(LpmError::SourcePackage(format!(
                     "shadcn item '{}' envVars entry '{key}' contains a forbidden control character",
@@ -337,6 +345,37 @@ fn render_css_map(map: &BTreeMap<String, serde_json::Value>, indent: usize, out:
             }
         }
     }
+}
+
+/// Returns true for runtime-injection, loader, proxy, CA, and LPM credential
+/// variables that a remote registry item must never be allowed to inject into
+/// `.env.local`.
+pub fn is_forbidden_item_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("LPM_") || upper.starts_with("DYLD_") || upper.starts_with("LD_") {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "NODE_OPTIONS"
+            | "NODE_EXTRA_CA_CERTS"
+            | "NODE_TLS_REJECT_UNAUTHORIZED"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "PATH"
+            | "BASH_ENV"
+            | "ENV"
+            | "ZDOTDIR"
+            | "IFS"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+    )
 }
 
 /// Validates a POSIX-style environment variable identifier (`^[A-Za-z_][A-Za-z0-9_]*$`).

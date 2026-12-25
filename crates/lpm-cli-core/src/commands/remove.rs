@@ -17,17 +17,45 @@ use std::time::Instant;
 
 use crate::directory_transaction::directory_identity;
 
-fn manifest_lookup_keys(package: &str) -> Vec<String> {
-    let mut keys = vec![package.to_string()];
-    if let Ok(name) = lpm_common::PackageName::parse(package) {
-        let scoped = name.scoped();
-        if scoped != package {
-            keys.push(scoped);
+fn starts_with_http_scheme_ci(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn display_remove_package(package: &str) -> String {
+    if let Some(rest) = package.strip_prefix("shadcn:") {
+        let trimmed = rest.trim();
+        if starts_with_http_scheme_ci(trimmed)
+            && let Ok(url) = reqwest::Url::parse(trimmed)
+        {
+            return format!(
+                "shadcn:{}",
+                crate::commands::add::shadcn::redact_url_for_storage(&url)
+            );
+        }
+    } else if starts_with_http_scheme_ci(package)
+        && let Ok(url) = reqwest::Url::parse(package)
+    {
+        return crate::commands::add::shadcn::redact_url_for_storage(&url);
+    }
+    package.to_string()
+}
+
+fn manifest_lookup_keys(package: &str) -> (Vec<String>, bool) {
+    let require_shadcn_origin = package.starts_with("shadcn:");
+    let mut keys = Vec::new();
+    if !require_shadcn_origin {
+        keys.push(package.to_string());
+        if let Ok(name) = lpm_common::PackageName::parse(package) {
+            let scoped = name.scoped();
+            if scoped != package {
+                keys.push(scoped);
+            }
         }
     }
     if let Some(rest) = package.strip_prefix("shadcn:") {
         let trimmed = rest.trim();
-        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        if starts_with_http_scheme_ci(trimmed) {
             if let Ok(url) = reqwest::Url::parse(trimmed) {
                 keys.push(crate::commands::add::shadcn::redact_url_for_storage(&url));
             }
@@ -36,7 +64,7 @@ fn manifest_lookup_keys(package: &str) -> Vec<String> {
         } else if !trimmed.is_empty() {
             keys.push(format!("@shadcn/{trimmed}"));
         }
-    } else if (package.starts_with("https://") || package.starts_with("http://"))
+    } else if starts_with_http_scheme_ci(package)
         && let Ok(url) = reqwest::Url::parse(package)
     {
         let redacted = crate::commands::add::shadcn::redact_url_for_storage(&url);
@@ -44,7 +72,7 @@ fn manifest_lookup_keys(package: &str) -> Vec<String> {
             keys.push(redacted);
         }
     }
-    keys
+    (keys, require_shadcn_origin)
 }
 
 enum FileRemoval {
@@ -3033,15 +3061,16 @@ pub async fn run(project_dir: &Path, package: &str, json_output: bool) -> Result
     #[cfg(windows)]
     let project_dir = canonical_project.as_path();
     let start = Instant::now();
+    let display_package = display_remove_package(package);
     if !json_output {
         install_ui::phase_line(crate::install_ui::terminal_line!(
             "Removing tracked source files for {}",
-            install_ui::yellow(package)
+            install_ui::yellow(&lpm_common::sanitize_terminal_inline(&display_package))
         ));
     }
     let result = crate::commands::install::workspace_lockfile::scope_member_project_mutation(
         project_dir,
-        run_locked_with_orphans(project_dir, package),
+        run_locked(project_dir, package),
     )
     .await?;
     let dependency_skills = result.removed_package_skills.then(|| {
@@ -3054,7 +3083,7 @@ pub async fn run(project_dir: &Path, package: &str, json_output: bool) -> Result
     });
     render_result(
         start,
-        package,
+        &display_package,
         json_output,
         result,
         dependency_skills.as_ref(),
@@ -3071,57 +3100,50 @@ fn guarded_file_error(kind: std::io::ErrorKind, message: String) -> LpmError {
     }
 }
 
-async fn run_locked_with_orphans(
-    project_dir: &Path,
-    package: &str,
-) -> Result<LockedRemoveResult, LpmError> {
-    let (mut aggregate, mut queue) = run_locked(project_dir, package).await?;
-    let mut visited: HashSet<String> = HashSet::new();
-    visited.insert(package.to_string());
-    while let Some(orphan_key) = queue.pop_front() {
-        if !visited.insert(orphan_key.clone()) {
-            continue;
-        }
-        let (part, more) = run_locked(project_dir, &orphan_key).await?;
-        aggregate.removed.extend(part.removed);
-        aggregate.preserved.extend(part.preserved);
-        aggregate
-            .originals_elsewhere
-            .extend(part.originals_elsewhere);
-        aggregate
-            .dependencies_removed
-            .extend(part.dependencies_removed);
-        aggregate.cleaned_directories += part.cleaned_directories;
-        aggregate.removed_package_skills |= part.removed_package_skills;
-        if aggregate.kept_skills.is_none() {
-            aggregate.kept_skills = part.kept_skills;
-        }
-        queue.extend(more);
-    }
-    Ok(aggregate)
-}
-
-async fn run_locked(
-    project_dir: &Path,
-    package: &str,
-) -> Result<(LockedRemoveResult, std::collections::VecDeque<String>), LpmError> {
+async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveResult, LpmError> {
     crate::install_recovery::enable_source_recovery();
     let (mut state, state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
-    let package_key = manifest_lookup_keys(package)
-        .into_iter()
-        .find(|key| state.package(key).is_some());
-    let Some(package_key) = package_key else {
-        return Ok((
-            LockedRemoveResult::empty(),
-            std::collections::VecDeque::new(),
-        ));
+    let (lookup_keys, require_shadcn_origin) = manifest_lookup_keys(package);
+    let package_key = lookup_keys.into_iter().find(|key| {
+        state.package(key).is_some_and(|record| {
+            !require_shadcn_origin
+                || record
+                    .source
+                    .as_ref()
+                    .is_some_and(|origin| origin.kind == "shadcn")
+        })
+    });
+    let Some(root_package_key) = package_key else {
+        return Ok(LockedRemoveResult::empty());
     };
     if !state_snapshot.exists() {
         return Err(LpmError::ProjectFile(format!(
-            "the source package record disappeared while locating '{package_key}'"
+            "the source package record disappeared while locating '{root_package_key}'"
         )));
     }
+
+    // Refuse removing an item while other tracked items still depend on it.
+    if let Some(root_record) = state.package(&root_package_key) {
+        let active_dependents: Vec<String> = root_record
+            .required_by
+            .iter()
+            .filter(|dep| state.package(dep).is_some())
+            .cloned()
+            .collect();
+        if !active_dependents.is_empty() {
+            return Err(LpmError::SourcePackage(format!(
+                "cannot remove '{}' because it is still required by: {}; remove those first",
+                lpm_common::sanitize_terminal_inline(&root_package_key),
+                active_dependents
+                    .iter()
+                    .map(|d| lpm_common::sanitize_terminal_inline(d).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+
     let mut manifest_transaction =
         crate::manifest_tx::ManifestTransaction::snapshot_install_state(&[], &[], &[]).map_err(
             |error| {
@@ -3164,44 +3186,116 @@ async fn run_locked(
         })?;
     }
 
-    let record = state
-        .take_package(&package_key)
-        .expect("manifest key was found above");
     let canonical_project = project_dir.canonicalize().map_err(LpmError::Io)?;
-    let FileRemovalPlan {
-        removals: file_removals,
-        backup_mutations,
-        mut retained,
-        preserved,
-        originals_elsewhere,
-    } = plan_file_removals(
-        project_dir,
-        &canonical_project,
-        &package_key,
-        &mut state,
-        &record,
-    )?;
-    let dependency_plan = plan_dependency_update(project_dir, &mut state, &record)?;
-    let kept_skill_package = record
-        .skill_package_short
-        .as_deref()
-        .map(|short| still_a_dependency(project_dir, dependency_plan.as_ref(), short))
-        .transpose()?
-        .unwrap_or(false);
-    let kept_skills = record
-        .skill_package_short
-        .as_deref()
-        .filter(|short| kept_skill_package && project_dir.join(".lpm/skills").join(short).is_dir())
-        .map(|short| format!(".lpm/skills/{short}/"));
-    let skill_plan = plan_skill_removal(
-        project_dir,
-        &canonical_project,
-        &package_key,
-        record
-            .skill_package_short
-            .as_deref()
-            .filter(|_| !kept_skill_package),
-    )?;
+
+    // Plan the root package and all cascading orphaned transitive packages
+    // inside ONE atomic transaction so any failure rolls back the entire cascade.
+    let mut queue = std::collections::VecDeque::from([root_package_key]);
+    let mut processed: HashSet<String> = HashSet::new();
+    let mut all_file_removals: Vec<PlannedFileRemoval> = Vec::new();
+    let mut all_backup_mutations: Vec<PlannedBackupMutation> = Vec::new();
+    let mut all_preserved: Vec<String> = Vec::new();
+    let mut all_originals_elsewhere: Vec<String> = Vec::new();
+    let mut all_removable_files: HashSet<PathBuf> = HashSet::new();
+    let mut combined_removed_record = AddedSourceRecord::default();
+    let mut skill_candidates: Vec<(String, String)> = Vec::new();
+
+    while let Some(current_key) = queue.pop_front() {
+        if !processed.insert(current_key.clone()) {
+            continue;
+        }
+        let Some(record) = state.take_package(&current_key) else {
+            continue;
+        };
+        let FileRemovalPlan {
+            removals: file_removals,
+            backup_mutations,
+            mut retained,
+            preserved,
+            originals_elsewhere,
+        } = plan_file_removals(
+            project_dir,
+            &canonical_project,
+            &current_key,
+            &mut state,
+            &record,
+        )?;
+        for planned in &file_removals {
+            all_removable_files.insert(planned.manifest_path.clone());
+        }
+        all_file_removals.extend(file_removals);
+        all_backup_mutations.extend(backup_mutations);
+        all_preserved.extend(preserved);
+        all_originals_elsewhere.extend(originals_elsewhere);
+
+        for (dep_name, dep) in &record.dependencies {
+            combined_removed_record
+                .dependencies
+                .entry(dep_name.clone())
+                .and_modify(|existing| {
+                    if dep.inserted {
+                        existing.inserted = true;
+                        existing.spec.clone_from(&dep.spec);
+                        existing.section.clone_from(&dep.section);
+                    }
+                })
+                .or_insert_with(|| dep.clone());
+        }
+        combined_removed_record
+            .files
+            .extend(record.files.iter().map(|(k, v)| (k.clone(), v.clone())));
+        combined_removed_record
+            .created_directories
+            .extend(record.created_directories.iter().cloned());
+        if let Some(short) = &record.skill_package_short {
+            skill_candidates.push((current_key.clone(), short.clone()));
+        }
+
+        if !retained.files.is_empty() {
+            let retained_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
+                retained.files.keys().map(PathBuf::as_path),
+            );
+            retained.created_directories = record
+                .created_directories
+                .iter()
+                .filter(|directory| retained_ancestors.contains(*directory))
+                .cloned()
+                .collect();
+            retained.dependencies.clear();
+            retained.skill_package_short = None;
+            retained.source = record.source.clone();
+            retained.required_by = record.required_by.clone();
+            retained.transitive = record.transitive;
+            state.packages.insert(current_key, retained);
+        } else {
+            for (other_key, other_record) in &mut state.packages {
+                if other_record.required_by.remove(&current_key)
+                    && other_record.transitive
+                    && other_record.required_by.is_empty()
+                {
+                    queue.push_back(other_key.clone());
+                }
+            }
+        }
+    }
+
+    let dependency_plan =
+        plan_dependency_update(project_dir, &mut state, &combined_removed_record)?;
+    let mut kept_skills: Option<String> = None;
+    let mut skill_plans: Vec<SkillRemovalPlan> = Vec::new();
+    for (pkg_key, short) in skill_candidates {
+        let kept_skill_package = still_a_dependency(project_dir, dependency_plan.as_ref(), &short)?;
+        if kept_skill_package {
+            if kept_skills.is_none() && project_dir.join(".lpm/skills").join(&short).is_dir() {
+                kept_skills = Some(format!(".lpm/skills/{short}/"));
+            }
+        } else if let Some(plan) =
+            plan_skill_removal(project_dir, &canonical_project, &pkg_key, Some(&short))?
+        {
+            skill_plans.push(plan);
+        }
+    }
+
     let manifest_path = project_dir.join("package.json");
     let install_hash = project_dir.join(".lpm/install-hash");
     let (manifest_body, manifest_original, dependencies_removed) =
@@ -3227,46 +3321,19 @@ async fn run_locked(
         } else {
             (None, None, Vec::new())
         };
-    let removable_files: HashSet<PathBuf> = file_removals
-        .iter()
-        .map(|planned| planned.manifest_path.clone())
-        .collect();
-    let mut orphaned_transitive = std::collections::VecDeque::new();
-    if !retained.files.is_empty() {
-        let retained_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
-            retained.files.keys().map(PathBuf::as_path),
-        );
-        retained.created_directories = record
-            .created_directories
-            .iter()
-            .filter(|directory| retained_ancestors.contains(*directory))
-            .cloned()
-            .collect();
-        retained.dependencies.clear();
-        retained.skill_package_short = None;
-        state.packages.insert(package_key.clone(), retained);
-    } else {
-        for (other_key, other_record) in &mut state.packages {
-            if other_record.required_by.remove(&package_key)
-                && other_record.transitive
-                && other_record.required_by.is_empty()
-            {
-                orphaned_transitive.push_back(other_key.clone());
-            }
-        }
-    }
-    let owned_directory_cleanup =
-        plan_owned_directory_cleanup(&canonical_project, &record, &mut state, &removable_files)?;
+    let owned_directory_cleanup = plan_owned_directory_cleanup(
+        &canonical_project,
+        &combined_removed_record,
+        &mut state,
+        &all_removable_files,
+    )?;
 
     let mut removal_transaction = RemovalTransaction::new(project_dir)?;
-    let editor_link_count = skill_plan
-        .as_ref()
-        .map_or(0, |plan| plan.editor_links.len());
-    let mut removed = Vec::with_capacity(
-        file_removals.len() + usize::from(skill_plan.is_some()) + editor_link_count,
-    );
+    let editor_link_count: usize = skill_plans.iter().map(|plan| plan.editor_links.len()).sum();
+    let mut removed =
+        Vec::with_capacity(all_file_removals.len() + skill_plans.len() + editor_link_count);
 
-    for mutation in backup_mutations {
+    for mutation in all_backup_mutations {
         match mutation {
             PlannedBackupMutation::Delete { path, expected } => {
                 if !expected.matches_path(&path)? {
@@ -3310,7 +3377,7 @@ async fn run_locked(
         }
     }
 
-    for planned in file_removals {
+    for planned in all_file_removals {
         removed.push(apply_planned_file_removal(
             &mut removal_transaction,
             &canonical_project,
@@ -3318,8 +3385,8 @@ async fn run_locked(
         )?);
     }
 
-    let removed_package_skills = skill_plan.is_some();
-    if let Some(skill_plan) = skill_plan {
+    let removed_package_skills = !skill_plans.is_empty();
+    for skill_plan in skill_plans {
         if let Some(directory) = skill_plan.directory {
             verify_skill_directory(&directory)?;
             removal_transaction.quarantine_path(&directory.path)?;
@@ -3369,9 +3436,6 @@ async fn run_locked(
     }
     let primary_state_bytes = crate::added_sources_state::serialize_primary_state(&state)?;
     let state_paths = crate::added_sources_state::state_paths(project_dir);
-    // Verify legacy state first, then verify primary state IMMEDIATELY before
-    // writing/removing `lpm-sources.json` so hashing a large legacy file does
-    // not widen the window before primary publication.
     manifest_transaction
         .verify_guarded_path(&state_paths[1])
         .map_err(|error| {
@@ -3441,18 +3505,15 @@ async fn run_locked(
     manifest_transaction.commit();
     removal_transaction.commit();
     directory_cleanup.commit();
-    Ok((
-        LockedRemoveResult {
-            removed,
-            preserved,
-            originals_elsewhere,
-            dependencies_removed,
-            cleaned_directories,
-            kept_skills,
-            removed_package_skills,
-        },
-        orphaned_transitive,
-    ))
+    Ok(LockedRemoveResult {
+        removed,
+        preserved: all_preserved,
+        originals_elsewhere: all_originals_elsewhere,
+        dependencies_removed,
+        cleaned_directories,
+        kept_skills,
+        removed_package_skills,
+    })
 }
 
 fn render_result(

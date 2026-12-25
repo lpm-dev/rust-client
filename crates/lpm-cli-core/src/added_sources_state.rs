@@ -261,16 +261,16 @@ impl AddedSourcesState {
         origin: AddedSourceOrigin,
         required_by: impl IntoIterator<Item = String>,
         direct: bool,
+        previously_direct: bool,
     ) {
         if let Some(entry) = self.packages.get_mut(package) {
-            let was_direct = entry.source.is_some() && !entry.transitive;
             entry.source = Some(origin);
             for parent in required_by {
                 if parent != package {
                     entry.required_by.insert(parent);
                 }
             }
-            if direct || was_direct {
+            if direct || previously_direct {
                 entry.transitive = false;
             } else {
                 entry.transitive = !entry.required_by.is_empty();

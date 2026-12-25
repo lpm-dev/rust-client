@@ -4,7 +4,7 @@
 use lpm_cli_config::project_config::AddPathsProjectConfig;
 use lpm_common::LpmError;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -81,6 +81,11 @@ pub struct ComponentsJson {
     pub aliases: ComponentsAliases,
     #[serde(default)]
     pub registries: BTreeMap<String, ComponentsRegistryEntry>,
+    /// All registry namespace keys present in `components.json > registries`,
+    /// including malformed entries, so `Auto` disambiguation fails closed
+    /// instead of silently falling through to public npm.
+    #[serde(skip)]
+    pub raw_registry_keys: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -301,19 +306,46 @@ pub(crate) fn load_components_json_for_paths(
             None
         }
     };
-    let registries = obj
-        .get("registries")
-        .and_then(|v| {
-            serde_json::from_value::<BTreeMap<String, ComponentsRegistryEntry>>(v.clone()).ok()
-        })
-        .unwrap_or_default();
+    let style = match obj.get("style") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            warnings.push("ignoring non-string components.json style".into());
+            None
+        }
+    };
+    let mut registries = BTreeMap::new();
+    let mut raw_registry_keys = BTreeSet::new();
+    match obj.get("registries") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(reg_obj)) => {
+            for (ns, val) in reg_obj {
+                raw_registry_keys.insert(ns.clone());
+                match serde_json::from_value::<ComponentsRegistryEntry>(val.clone()) {
+                    Ok(entry) => {
+                        registries.insert(ns.clone(), entry);
+                    }
+                    Err(_) => {
+                        warnings.push(format!(
+                            "ignoring malformed components.json registries.{ns} entry"
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            warnings.push("ignoring malformed components.json registries (expected object)".into());
+        }
+    }
 
     let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     (
         Some(ComponentsJson {
+            style,
             tailwind,
             aliases,
             registries,
+            raw_registry_keys,
             ..Default::default()
         }),
         warning,
