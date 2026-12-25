@@ -530,9 +530,9 @@ jobs:
           # Only Xcode 27 and later can delay the frameworks this build uses.
           # When GitHub has no arm64 Mac free, RELEASE_MACOS_ARM64_RUNNER moves
           # a stable build to a self-hosted runner's label. The label must be
-          # one of its own: a runner registered as xcode-27 gets no jobs. Unset
-          # it once the build starts, or the next stable build waits for that
-          # runner instead of GitHub's.
+          # one of its own: a runner registered as xcode-27 gets no jobs. Keep
+          # it set until the whole run passes: rerunning failed jobs reads it
+          # again, and a changed runner builds this leg a second time.
           - target: aarch64-apple-darwin
             os: ${{ needs.release-metadata.outputs.channel == 'stable' && vars.RELEASE_MACOS_ARM64_RUNNER || 'xcode-27' }}
             binary: lpm-darwin-arm64
