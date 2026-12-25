@@ -1585,14 +1585,20 @@ pub(crate) fn write_tree_snapshot_unpublished(
     )
 }
 
+/// Without `record_guard`, the next reuse walks the package: a guard can't see
+/// edits below its root, and one already past the racily clean window when it
+/// is recorded, as for a copy made early in a long install, is trusted at once.
 pub(crate) fn write_link_tree_snapshot_unpublished_with_fine_ctime(
     dir: &Path,
     package_dir: &Path,
     integrities: &TreeIntegrities,
+    record_guard: bool,
     populated_after_nanos: Option<i128>,
     adopted_direct_rename: bool,
 ) -> Result<(), LpmError> {
-    let shallow_guard = read_shallow_package_guard(package_dir);
+    let shallow_guard = record_guard
+        .then(|| read_shallow_package_guard(package_dir))
+        .flatten();
     let effective_after_nanos = match (populated_after_nanos, shallow_guard) {
         (Some(after), Some(guard)) if adopted_direct_rename => {
             guard.package_json_ctime_nanos.map(|jc| jc.min(after))

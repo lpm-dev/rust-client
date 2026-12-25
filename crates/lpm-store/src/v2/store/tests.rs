@@ -1670,6 +1670,54 @@ fn a_link_entry_that_takes_a_copy_made_at_publish_reports_it_and_keeps_its_own_i
     store.finish_link_preclones();
 }
 
+/// A guard says nothing about files below the package root, and one recorded
+/// for a copy made two seconds before linking would be trusted at once.
+#[cfg(unix)]
+#[test]
+fn a_store_distrusting_clone_guards_records_no_guard_for_an_entry_that_takes_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, object_dir, sri) = precopied_store(dir.path(), "scripted");
+    let store = store.distrusting_clone_guards();
+
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: arc_key("scripted", "1.0.0"),
+            source_sri: sri,
+            object_dir,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    assert!(entry.timings.adopted_preclone);
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    assert_eq!(snapshot.metadata_basis, MetadataBasis::Strict);
+    assert!(snapshot.shallow_guard().is_none());
+    store.finish_link_preclones();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_store_trusting_clone_guards_records_a_guard_for_an_entry_that_takes_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, object_dir, sri) = precopied_store(dir.path(), "unscripted");
+
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: arc_key("unscripted", "1.0.0"),
+            source_sri: sri,
+            object_dir,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    assert!(entry.timings.adopted_preclone);
+    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    assert!(snapshot.shallow_guard().is_some());
+    store.finish_link_preclones();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_scoped_package_entry_takes_its_copy_and_is_reused_afterwards() {

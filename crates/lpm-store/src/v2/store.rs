@@ -5759,6 +5759,7 @@ impl Store {
                 // package in place, possibly from a process that never sees
                 // the links again, so its replacement is walked on reuse.
                 records_clone_guard: self.trusts_clone_guards() && !stale_entry,
+                records_strict_guard: self.clone_trust().non_racy_guard && !stale_entry,
                 #[cfg(unix)]
                 taken_copy,
                 direct_rename_record: rename_guard.as_ref().map(|g| &g.original_record),
@@ -7463,6 +7464,7 @@ struct PopulateObject<'a> {
     local_source: bool,
     records_clone_change_times: bool,
     records_clone_guard: bool,
+    records_strict_guard: bool,
     #[cfg(unix)]
     taken_copy: Option<super::link_preclone::TakenCopy>,
     direct_rename_record: Option<&'a ObjectRecord>,
@@ -7694,6 +7696,7 @@ fn populate_into(
                     stats: ObjectTreeStats::default(),
                     content_schema: TreeContentSchema::SequentialV1,
                 },
+                object.records_strict_guard,
                 populated_after_nanos,
                 did_direct_rename,
             )?;
