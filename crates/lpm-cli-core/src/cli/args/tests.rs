@@ -2916,6 +2916,31 @@ fn add_package_manager_flag_accepts_only_known_package_managers() {
 }
 
 #[test]
+fn add_accepts_multiple_package_targets_in_order() {
+    let cli = Cli::try_parse_from([
+        "lpm",
+        "add",
+        "@lpm.dev/acme.button",
+        "@lpm.dev/acme.card",
+        "react",
+    ])
+    .unwrap();
+    match cli.command.expect("test parse missing subcommand") {
+        Commands::Add(args) => {
+            assert_eq!(
+                args.packages,
+                vec![
+                    "@lpm.dev/acme.button".to_string(),
+                    "@lpm.dev/acme.card".to_string(),
+                    "react".to_string(),
+                ]
+            );
+        }
+        _ => panic!("expected Add command"),
+    }
+}
+
+#[test]
 fn licenses_policy_flags_parse() {
     let cli = Cli::try_parse_from([
         "lpm",

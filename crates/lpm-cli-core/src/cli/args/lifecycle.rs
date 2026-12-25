@@ -685,8 +685,9 @@ pub(crate) struct UninstallArgs {
 
 #[derive(Args)]
 pub(crate) struct AddArgs {
-    /// Package to add (e.g. `@lpm.dev/owner.package`, `react`).
-    pub(crate) package: String,
+    /// Package(s) to add (e.g. `@lpm.dev/owner.package`, `react`).
+    #[arg(value_name = "PACKAGE", required = true, num_args = 1..)]
+    pub(crate) packages: Vec<String>,
 
     /// Target directory for extracted files.
     #[arg(long)]

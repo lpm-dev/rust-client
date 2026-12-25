@@ -7,6 +7,301 @@ use std::path::{Path, PathBuf};
 
 use crate::directory_transaction::{DirectoryIdentity, directory_identity};
 
+const SENSITIVE_ROOT_EXACT_FILES: &[&str] = &[
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "bunfig.toml",
+    "lpm.toml",
+    "lpm.json",
+    ".lpmrc",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".pnpmfile.cjs",
+    ".pnpmfile.mjs",
+    ".pnp.cjs",
+    ".pnp.loader.mjs",
+    ".env",
+    ".envrc",
+    ".gitlab-ci.yml",
+    ".gitmodules",
+    ".mcp.json",
+    ".pre-commit-config.yaml",
+    ".eslintrc",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+    ".eslintrc.mjs",
+    ".eslintrc.json",
+    ".eslintrc.yml",
+    ".eslintrc.yaml",
+    ".prettierrc",
+    "tsconfig.json",
+    "jsconfig.json",
+    "components.json",
+];
+
+const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
+    ".env.",
+    "lefthook.",
+    ".lefthook.",
+    "lefthook-local.",
+    ".lefthook-local.",
+    ".prettierrc.",
+    "prettier.config.",
+    "next.config.",
+    "vite.config.",
+    "astro.config.",
+    "remix.config.",
+    "react-router.config.",
+    "nuxt.config.",
+    "svelte.config.",
+    "tailwind.config.",
+    "webpack.config.",
+    "rollup.config.",
+    "postcss.config.",
+    "eslint.config.",
+    "vitest.config.",
+    "jest.config.",
+    "babel.config.",
+    "tsup.config.",
+    "tsdown.config.",
+];
+
+const ALLOWED_ROOT_ENV_TEMPLATES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
+
+const SENSITIVE_ROOT_DIRS: &[&str] = &[
+    ".husky",
+    ".yarn",
+    ".circleci",
+    ".vscode",
+    ".devcontainer",
+    ".claude",
+    ".cursor",
+];
+
+const SENSITIVE_GITHUB_SUBDIRS: &[&str] = &["workflows", "actions"];
+
+fn matches_folded_name(folded: &str, candidates: &[&str]) -> bool {
+    candidates
+        .iter()
+        .any(|candidate| folded.eq_ignore_ascii_case(candidate))
+}
+
+fn matches_sensitive_prefix(folded: &str) -> bool {
+    if matches_folded_name(folded, ALLOWED_ROOT_ENV_TEMPLATES) {
+        return false;
+    }
+    SENSITIVE_ROOT_PREFIXES.iter().any(|prefix| {
+        folded
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// Returns a human-readable reason when `destination` targets a sensitive
+/// root-level project file, CI workflow, editor/agent config, or git hook
+/// directory that source delivery must not overwrite silently.
+pub(super) fn sensitive_root_target_reason(
+    project_root_canonical: &Path,
+    destination: &Path,
+) -> Option<&'static str> {
+    let relative = destination.strip_prefix(project_root_canonical).ok()?;
+    let mut components = relative.components();
+    let first_os = match components.next()? {
+        std::path::Component::Normal(name) => name,
+        _ => return None,
+    };
+    let second_os = match components.next() {
+        Some(std::path::Component::Normal(name)) => Some(name),
+        _ => None,
+    };
+
+    let is_github_dir = first_os
+        .to_str()
+        .is_some_and(|s| lpm_common::names::fold_name(s).eq_ignore_ascii_case(".github"))
+        || lpm_common::project_state::is_short_name_of(
+            project_root_canonical,
+            first_os,
+            std::iter::once(".github"),
+        );
+
+    if is_github_dir && let Some(second_os) = second_os {
+        if second_os.to_str().is_some_and(|second| {
+            matches_folded_name(
+                lpm_common::names::fold_name(second).as_ref(),
+                SENSITIVE_GITHUB_SUBDIRS,
+            )
+        }) {
+            return Some("a GitHub CI workflow or action under `.github/`");
+        }
+        let github_dir = project_root_canonical.join(".github");
+        let resolved_first_dir = project_root_canonical.join(first_os);
+        if lpm_common::project_state::is_short_name_of(
+            &github_dir,
+            second_os,
+            SENSITIVE_GITHUB_SUBDIRS.iter().copied(),
+        ) || lpm_common::project_state::is_short_name_of(
+            &resolved_first_dir,
+            second_os,
+            SENSITIVE_GITHUB_SUBDIRS.iter().copied(),
+        ) {
+            return Some("a GitHub CI workflow or action under `.github/`");
+        }
+    }
+
+    if let Some(first) = first_os.to_str() {
+        let folded = lpm_common::names::fold_name(first);
+        let folded_str = folded.as_ref();
+
+        if matches_folded_name(folded_str, SENSITIVE_ROOT_DIRS) {
+            return Some("a sensitive project-root configuration or hook directory");
+        }
+        if matches_folded_name(folded_str, SENSITIVE_ROOT_EXACT_FILES) {
+            return Some("a sensitive project-root manifest or configuration file");
+        }
+        if matches_sensitive_prefix(folded_str) {
+            return Some("a sensitive project-root environment or tool config file");
+        }
+    }
+
+    // NTFS/FAT 8.3 short names (e.g. `PACKAG~1.JSO`, `GITHUB~1/WORKFL~1/...`)
+    // resolve to the underlying long name on Windows and WSL/SMB mounts.
+    if lpm_common::project_state::is_short_name_of(
+        project_root_canonical,
+        first_os,
+        SENSITIVE_ROOT_DIRS.iter().copied(),
+    ) {
+        return Some("a sensitive project-root configuration or hook directory");
+    }
+    if lpm_common::project_state::is_short_name_of(
+        project_root_canonical,
+        first_os,
+        SENSITIVE_ROOT_EXACT_FILES.iter().copied(),
+    ) {
+        return Some("a sensitive project-root manifest or configuration file");
+    }
+    if first_os.to_str().is_some_and(|s| s.contains('~'))
+        && let Ok(entries) = std::fs::read_dir(project_root_canonical)
+    {
+        let prefix_matches: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| matches_sensitive_prefix(lpm_common::names::fold_name(name).as_ref()))
+            .collect();
+        if !prefix_matches.is_empty()
+            && lpm_common::project_state::is_short_name_of(
+                project_root_canonical,
+                first_os,
+                prefix_matches.iter().map(String::as_str),
+            )
+        {
+            return Some("a sensitive project-root environment or tool config file");
+        }
+    }
+
+    None
+}
+
+/// Returns a human-readable reason when `destination` targets a sensitive file
+/// under `project_root_canonical` or any workspace member directory strictly
+/// below `project_root_canonical` matching `workspace_matcher` (verified via a
+/// single `lstat` on `dir/package.json` only when a sensitive filename matches,
+/// without reading sibling member manifests).
+pub(super) fn sensitive_root_target_reason_with_workspace(
+    project_root_canonical: &Path,
+    workspace_matcher: Option<&lpm_workspace::WorkspaceMemberMatcher>,
+    destination: &Path,
+) -> Option<&'static str> {
+    if let Some(reason) = sensitive_root_target_reason(project_root_canonical, destination) {
+        return Some(reason);
+    }
+    if let Some(matcher) = workspace_matcher
+        && destination.starts_with(project_root_canonical)
+    {
+        let mut cursor = destination.parent();
+        while let Some(dir) = cursor {
+            if dir == project_root_canonical || !dir.starts_with(project_root_canonical) {
+                break;
+            }
+            if matcher.matches_lexical_path(dir)
+                && let Some(reason) = sensitive_root_target_reason(dir, destination)
+            {
+                let is_existing_member = !matches!(
+                    dir.join("package.json").symlink_metadata(),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        )
+                );
+                let creates_member_manifest = destination.parent() == Some(dir)
+                    && destination.file_name().is_some_and(|name| {
+                        name.to_str().is_some_and(|s| {
+                            lpm_common::names::fold_name(s).eq_ignore_ascii_case("package.json")
+                        }) || lpm_common::project_state::is_short_name_of(
+                            dir,
+                            name,
+                            std::iter::once("package.json"),
+                        )
+                    });
+                if is_existing_member || creates_member_manifest {
+                    return Some(reason);
+                }
+            }
+            cursor = dir.parent();
+        }
+    }
+    None
+}
+
+/// Refuses writing to a sensitive root-level file unless `force` is set.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "helper for single-root callers and unit tests")
+)]
+pub(super) fn check_sensitive_root_write(
+    project_root_canonical: &Path,
+    destination: &Path,
+    force: bool,
+) -> Result<(), LpmError> {
+    check_sensitive_root_action(project_root_canonical, None, destination, "write", force)
+}
+
+/// Refuses writing, removing, or restoring a sensitive root-level file under
+/// `project_root_canonical` or any workspace member directory below it
+/// unless `force` is set.
+pub(super) fn check_sensitive_root_action(
+    project_root_canonical: &Path,
+    workspace_matcher: Option<&lpm_workspace::WorkspaceMemberMatcher>,
+    destination: &Path,
+    verb: &str,
+    force: bool,
+) -> Result<(), LpmError> {
+    if force {
+        return Ok(());
+    }
+    if let Some(reason) = sensitive_root_target_reason_with_workspace(
+        project_root_canonical,
+        workspace_matcher,
+        destination,
+    ) {
+        let display = destination
+            .strip_prefix(project_root_canonical)
+            .unwrap_or(destination)
+            .display();
+        return Err(LpmError::SourcePackage(format!(
+            "refusing to {verb} `{display}` because it targets {reason}; re-run with `--force` if you intentionally want to allow this change"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_source_delivery_namespace(
     project_root_canonical: &Path,
     destination: &Path,
@@ -1920,5 +2215,216 @@ mod tests {
         // A package's own copy, delivered below the project's root.
         validate_source_delivery_namespace(project, &project.join("vendor/lpm-sources.json"))
             .unwrap();
+    }
+
+    #[test]
+    fn sensitive_root_guard_blocks_root_manifests_env_hooks_and_ci_without_force() {
+        let project = Path::new("/project");
+        for sensitive in [
+            "package.json",
+            "PACKAGE.JSON",
+            "lpm.toml",
+            "lpm.json",
+            ".npmrc",
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env\u{200B}.local",
+            ".envrc",
+            "pnpm-workspace.yaml",
+            "bunfig.toml",
+            "tsconfig.json",
+            "components.json",
+            "next.config.ts",
+            "next.config\u{00AD}.mjs",
+            "vite.config.mjs",
+            "vite.con\u{FB01}g.ts",
+            "\u{017F}velte.config.js",
+            "a\u{017F}tro.config.mjs",
+            "eslint.config.mjs",
+            "vitest.config.ts",
+            ".github/workflows/ci.yml",
+            ".GITHUB/WORKFLOWS/deploy.yml",
+            ".github/actions/setup/action.yml",
+            ".husky/pre-commit",
+            ".vscode/settings.json",
+            ".cursor/rules.mdc",
+            ".claude/settings.json",
+            ".mcp.json",
+            "react-router.config.ts",
+            "lefthook.yml",
+            "lefthook.toml",
+            "lefthook.json",
+            ".lefthook.json",
+            "lefthook-local.yml",
+            ".prettierrc",
+            ".prettierrc.js",
+            "prettier.config.mjs",
+            ".pre-commit-config.yaml",
+            ".eslintrc.js",
+        ] {
+            let dest = project.join(sensitive);
+            assert!(
+                check_sensitive_root_write(project, &dest, false).is_err(),
+                "expected `{sensitive}` to be refused without --force"
+            );
+            assert!(
+                check_sensitive_root_write(project, &dest, true).is_ok(),
+                "expected `{sensitive}` to be allowed with --force"
+            );
+        }
+
+        for safe in [
+            "middleware.ts",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "src/components/button.tsx",
+            "components/ui/card.tsx",
+            "src/lib/package.json",
+            "examples/next.config.ts",
+            ".github/ISSUE_TEMPLATE/bug.md",
+        ] {
+            let dest = project.join(safe);
+            assert!(
+                check_sensitive_root_write(project, &dest, false).is_ok(),
+                "expected `{safe}` to be allowed without --force"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sensitive_root_guard_blocks_short_name_github_with_literal_subdir_and_workspace_member_roots()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".github")).unwrap();
+        std::os::unix::fs::symlink(root.join(".github"), root.join("GITHUB~1")).unwrap();
+
+        for dest in [
+            root.join("GITHUB~1/workflows/ci.yml"),
+            root.join("GITHUB~1/actions/pwn/action.yml"),
+        ] {
+            assert!(
+                check_sensitive_root_write(&root, &dest, false).is_err(),
+                "expected `{}` to be refused without --force",
+                dest.display()
+            );
+        }
+
+        // Workspace member roots reached from workspace root OR from an outer member,
+        // while non-member subdirectories under `packages/**` remain allowed.
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/**"]}"#,
+        )
+        .unwrap();
+        let outer = root.join("packages/app");
+        let nested = root.join("packages/app/plugins/foo");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(outer.join("package.json"), r#"{"name":"@ws/app"}"#).unwrap();
+        std::fs::write(nested.join("package.json"), r#"{"name":"@ws/plugin-foo"}"#).unwrap();
+        let matcher = lpm_workspace::WorkspaceMemberMatcher::from_root(&root)
+            .unwrap()
+            .expect("workspace matcher loaded");
+        assert!(
+            check_sensitive_root_action(
+                &root,
+                Some(&matcher),
+                &outer.join(".env.local"),
+                "write",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            check_sensitive_root_action(
+                &outer,
+                Some(&matcher),
+                &nested.join("vite.config.ts"),
+                "write",
+                false
+            )
+            .is_err()
+        );
+        // Non-member template directory under `packages/**` has no `package.json`: allowed.
+        assert!(
+            check_sensitive_root_action(
+                &outer,
+                Some(&matcher),
+                &outer.join("src/templates/starter/tsconfig.json"),
+                "write",
+                false
+            )
+            .is_ok()
+        );
+        // Case-folded / Unicode-folded `package.json` creating a new member under `packages/**` is refused.
+        for variant in [
+            "package.json",
+            "Package.json",
+            "PACKAGE.JSON",
+            "package\u{200b}.json",
+        ] {
+            assert!(
+                check_sensitive_root_action(
+                    &outer,
+                    Some(&matcher),
+                    &outer.join("src/templates/starter").join(variant),
+                    "write",
+                    false
+                )
+                .is_err(),
+                "expected member manifest creation variant {variant:?} to be refused"
+            );
+        }
+        // Workspace nested beneath an ancestor named `node_modules` still guards real members,
+        // while `node_modules` inside the workspace is not treated as a member.
+        let nm_parent = tempfile::tempdir().unwrap();
+        let nm_ws = nm_parent.path().join("node_modules/ws");
+        let nm_member = nm_ws.join("packages/app");
+        let nm_inside = nm_member.join("node_modules/dep");
+        std::fs::create_dir_all(&nm_inside).unwrap();
+        std::fs::write(
+            nm_ws.join("package.json"),
+            r#"{"name":"ws-nm","private":true,"workspaces":["packages/**"]}"#,
+        )
+        .unwrap();
+        std::fs::write(nm_member.join("package.json"), r#"{"name":"@ws/app"}"#).unwrap();
+        std::fs::write(nm_inside.join("package.json"), r#"{"name":"dep"}"#).unwrap();
+        let nm_ws_canon = nm_ws.canonicalize().unwrap();
+        let nm_matcher = lpm_workspace::WorkspaceMemberMatcher::from_root(&nm_ws_canon)
+            .unwrap()
+            .expect("workspace matcher loaded");
+        assert!(
+            check_sensitive_root_action(
+                &nm_ws_canon,
+                Some(&nm_matcher),
+                &nm_ws_canon.join("packages/app/vite.config.ts"),
+                "write",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            check_sensitive_root_action(
+                &nm_ws_canon,
+                Some(&nm_matcher),
+                &nm_ws_canon.join("packages/app/node_modules/dep/vite.config.ts"),
+                "write",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            check_sensitive_root_action(
+                &outer,
+                Some(&matcher),
+                &nested.join("src/Button.tsx"),
+                "write",
+                false
+            )
+            .is_ok()
+        );
     }
 }

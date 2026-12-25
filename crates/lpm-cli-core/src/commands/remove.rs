@@ -3067,16 +3067,6 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             "the source package record disappeared while locating '{package_key}'"
         )));
     }
-    let state_originals: Vec<(PathBuf, Option<RemovalFileFingerprint>)> = state_snapshot
-        .files
-        .iter()
-        .map(|(path, bytes)| {
-            (
-                path.clone(),
-                bytes.as_deref().map(RemovalFileFingerprint::from_bytes),
-            )
-        })
-        .collect();
     let mut manifest_transaction =
         crate::manifest_tx::ManifestTransaction::snapshot_install_state(&[], &[], &[]).map_err(
             |error| {
@@ -3086,10 +3076,27 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
                 ))
             },
         )?;
+    let [primary_state_path, legacy_state_path] =
+        crate::added_sources_state::state_paths(project_dir);
+    let mut had_primary_state = false;
+    let mut had_legacy_state = false;
     for (path, bytes) in state_snapshot.files {
+        if path == primary_state_path && bytes.is_some() {
+            had_primary_state = true;
+        }
+        if path == legacy_state_path && bytes.is_some() {
+            had_legacy_state = true;
+        }
         let snapshot = match bytes {
-            Some(bytes) => manifest_transaction.snapshot_path_with_bytes_if_unchanged(&path, bytes),
-            None => manifest_transaction.snapshot_optional_path_with_bytes(&path, None),
+            Some(bytes) => {
+                let guard_bytes = bytes.clone();
+                manifest_transaction
+                    .snapshot_path_with_bytes_if_unchanged(&path, bytes)
+                    .and_then(|()| {
+                        manifest_transaction.restore_only_if_unchanged(&path, &guard_bytes)
+                    })
+            }
+            None => manifest_transaction.snapshot_missing_path_if_unchanged(&path),
         };
         snapshot.map_err(|error| {
             guarded_file_error(
@@ -3295,32 +3302,69 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             Err(error) => return Err(LpmError::Io(error)),
         }
     }
-    for (path, original) in &state_originals {
-        let unchanged = match original {
-            Some(original) => original.matches_path(path)?,
-            None => RemovalFileFingerprint::from_path(path)?.is_none(),
-        };
-        if !unchanged {
-            return Err(LpmError::ProjectFile(
+    let primary_state_bytes = crate::added_sources_state::serialize_primary_state(&state)?;
+    let state_paths = crate::added_sources_state::state_paths(project_dir);
+    // Verify legacy state first, then verify primary state IMMEDIATELY before
+    // writing/removing `lpm-sources.json` so hashing a large legacy file does
+    // not widen the window before primary publication.
+    manifest_transaction
+        .verify_guarded_path(&state_paths[1])
+        .map_err(|error| {
+            guarded_file_error(
+                error.kind(),
                 "the source package record changed during source removal".to_string(),
-            ));
-        }
+            )
+        })?;
+    manifest_transaction
+        .verify_guarded_path(&state_paths[0])
+        .map_err(|error| {
+            guarded_file_error(
+                error.kind(),
+                "the source package record changed during source removal".to_string(),
+            )
+        })?;
+    if primary_state_bytes.is_some() || had_primary_state {
+        crate::added_sources_state::write_primary_state_bytes(
+            project_dir,
+            primary_state_bytes.as_deref(),
+        )?;
     }
-    crate::added_sources_state::write_state(project_dir, &state)?;
-    crate::install_recovery::test_pause("after-source-state");
-    for (path, _) in &state_originals {
+    match primary_state_bytes.as_deref() {
+        Some(bytes) => manifest_transaction.restore_only_if_unchanged(&state_paths[0], bytes),
+        None => manifest_transaction.restore_only_if_missing(&state_paths[0]),
+    }
+    .map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to guard source package record '{}': {error}",
+                state_paths[0].display()
+            ),
+        ))
+    })?;
+    if had_legacy_state {
         manifest_transaction
-            .restore_only_if_current(path)
+            .verify_guarded_path(&state_paths[1])
+            .map_err(|error| {
+                guarded_file_error(
+                    error.kind(),
+                    "the source package record changed during source removal".to_string(),
+                )
+            })?;
+        crate::added_sources_state::remove_legacy_state(project_dir)?;
+        manifest_transaction
+            .restore_only_if_missing(&state_paths[1])
             .map_err(|error| {
                 LpmError::Io(std::io::Error::new(
                     error.kind(),
                     format!(
                         "failed to guard source package record '{}': {error}",
-                        path.display()
+                        state_paths[1].display()
                     ),
                 ))
             })?;
     }
+    crate::install_recovery::test_pause("after-source-state");
     manifest_transaction
         .verify_guarded_paths()
         .map_err(|error| guarded_file_error(error.kind(), error.to_string()))?;

@@ -694,16 +694,6 @@ async fn run_selected_workspace_install(
             .iter()
             .map(|(_, path)| path.join(lpm_lockfile::LOCKFILE_NAME))
             .collect();
-        super::lockfile_libc::verify_lockfile_libc_before_install(
-            &workspace.root,
-            &member_lockfiles,
-            client,
-            None,
-            options.offline,
-            options.json_output,
-        )
-        .await;
-        let lockfile_coordinator_started = Instant::now();
         let has_any_lockfile = || workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file()
             || legacy_importers
                 .iter()
@@ -718,14 +708,38 @@ async fn run_selected_workspace_install(
         let enclosing_mutation_coordinator =
             workspace_lockfile::active_mutation_coordinator(&workspace.root);
         let commits_lockfile = enclosing_mutation_coordinator.is_none();
+        let dedupe_capture_only = options
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.output_mode == super::InstallOutputMode::CaptureOnly);
+        let initial_lockfile_fingerprint =
+            (commits_lockfile && !workspace_frozen && !dedupe_capture_only)
+                .then(|| {
+                    workspace_lockfile::capture_workspace_lockfile_fingerprint(
+                        &workspace.root,
+                        true,
+                    )
+                })
+                .transpose()?;
+        super::lockfile_libc::verify_lockfile_libc_before_install(
+            &workspace.root,
+            &member_lockfiles,
+            client,
+            None,
+            options.offline,
+            options.json_output,
+        )
+        .await;
+        let lockfile_coordinator_started = Instant::now();
         let workspace_lockfile_coordinator = match enclosing_mutation_coordinator {
             Some(coordinator) => coordinator,
             None => Arc::new(
-                workspace_lockfile::WorkspaceLockfileCoordinator::new_with_conflict_repair(
+                workspace_lockfile::WorkspaceLockfileCoordinator::new_with_conflict_repair_and_guard(
                     &workspace.root,
                     &legacy_importers,
                     !workspace_frozen,
                     options.json_output,
+                    initial_lockfile_fingerprint,
                 )?,
             ),
         };
@@ -818,10 +832,6 @@ async fn run_selected_workspace_install(
             .dedupe_options
             .as_ref()
             .is_some_and(|opts| opts.output_mode != super::InstallOutputMode::Full);
-        let dedupe_capture_only = options
-            .dedupe_options
-            .as_ref()
-            .is_some_and(|opts| opts.output_mode == super::InstallOutputMode::CaptureOnly);
         let lockfile_replay_ready = if dedupe_bypasses_lockfile || dedupe_skip_workspace_mutation {
             false
         } else {
@@ -1497,7 +1507,11 @@ async fn run_selected_workspace_install(
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
         workspace_project_state_coordinator.commit();
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
-            workspace_lockfile::remove_member_lockfiles(&legacy_importers);
+            workspace_lockfile::remove_member_lockfiles(
+                &workspace.root,
+                workspace_lockfile_coordinator.initial_root_symlink_target(),
+                &legacy_importers,
+            );
         }
         // Run deferred root lifecycle scripts (postinstall/prepare) after lockfile
         // and node_modules commit, matching single-project install so a failing

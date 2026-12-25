@@ -2459,8 +2459,11 @@ fn a_lockfile_that_cannot_be_read_keeps_the_io_kind_and_path_through_every_reade
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(LOCKFILE_NAME);
     std::fs::create_dir(&path).unwrap();
-    let read_failure = lpm_common::read_text_file_capped(&path, TOML_LOCKFILE_SIZE_CAP_BYTES)
-        .expect_err("a directory is not a readable lockfile");
+    let read_failure = lpm_common::read_text_regular_file_capped_with_metadata(
+        &path,
+        TOML_LOCKFILE_SIZE_CAP_BYTES,
+    )
+    .expect_err("a directory is not a readable lockfile");
     assert_ne!(read_failure.kind(), std::io::ErrorKind::Other);
 
     for (reader, result) in [
@@ -2490,6 +2493,27 @@ fn a_lockfile_that_cannot_be_read_keeps_the_io_kind_and_path_through_every_reade
             "{reader} keeps the message"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn lockfile_header_and_authoritative_readers_reject_fifo_without_blocking() {
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join(LOCKFILE_NAME);
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert_eq!(crate::read_lockfile_version_from_header(&fifo), None);
+    let err = Lockfile::read_shared(&fifo).expect_err("FIFO lockfile must be rejected");
+    assert!(
+        err.to_string().contains("not a regular file"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]

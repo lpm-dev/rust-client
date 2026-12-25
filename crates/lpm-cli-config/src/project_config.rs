@@ -21,10 +21,23 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "prefer-offline",
     "resolution-mode",
     "pm-on-fail",
+    "add",
     "workspace",
     "sandbox",
     "tidy",
     "policy",
+];
+
+const ADD_KEYS: &[&str] = &["paths"];
+
+const ADD_PATHS_KEYS: &[&str] = &[
+    "ui",
+    "components",
+    "hooks",
+    "lib",
+    "utils",
+    "styles",
+    "root",
 ];
 
 const WORKSPACE_KEYS: &[&str] = &[
@@ -71,6 +84,9 @@ pub struct ProjectConfig {
     /// Action when `packageManager` or `devEngines.packageManager` names another package manager.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pm_on_fail: Option<ProjectPmOnFailSetting>,
+    /// Destination directory overrides for `lpm add`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add: Option<AddProjectConfig>,
     /// Workspace execution and filtering defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceProjectConfig>,
@@ -254,6 +270,58 @@ impl JsonSchema for PositiveIntOrString {
 pub enum StringOrStrings {
     Single(String),
     Multiple(Vec<String>),
+}
+
+/// `[add]` table in `lpm.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AddProjectConfig {
+    /// Per-slot project-relative destination directories for `lpm add`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<AddPathsProjectConfig>,
+}
+
+/// `[add.paths]` table in `lpm.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AddPathsProjectConfig {
+    /// Destination directory for the `ui` slot (e.g. `"src/components/ui"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<String>,
+    /// Destination directory for the `components` slot (e.g. `"src/components"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub components: Option<String>,
+    /// Destination directory for the `hooks` slot (e.g. `"src/hooks"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<String>,
+    /// Destination directory for the `lib` slot (e.g. `"src/lib"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lib: Option<String>,
+    /// Destination directory for the `utils` slot (e.g. `"src/lib"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utils: Option<String>,
+    /// Destination directory for the `styles` slot (e.g. `"src/styles"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub styles: Option<String>,
+    /// Destination directory for the `root` slot (e.g. `"."`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+}
+
+impl AddPathsProjectConfig {
+    /// Returns the configured project-relative path for `slot`, if set.
+    pub fn get(&self, slot: &str) -> Option<&str> {
+        match slot {
+            "ui" => self.ui.as_deref(),
+            "components" => self.components.as_deref(),
+            "hooks" => self.hooks.as_deref(),
+            "lib" => self.lib.as_deref(),
+            "utils" => self.utils.as_deref(),
+            "styles" => self.styles.as_deref(),
+            "root" => self.root.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// `[workspace]` table in `lpm.toml`.
@@ -445,8 +513,9 @@ pub fn generate_schema() -> serde_json::Value {
         "description".to_string(),
         serde_json::Value::String(
             "Repository-level LPM CLI defaults and policy. Sits at the project or workspace \
-             root alongside package.json and configures save policy, workspace execution \
-             defaults, sandbox posture, tidy ignores, and typosquat allowlists."
+             root alongside package.json and configures save policy, `lpm add` destination \
+             paths, workspace execution defaults, sandbox posture, tidy ignores, and \
+             typosquat allowlists."
                 .to_string(),
         ),
     );
@@ -745,6 +814,19 @@ pub fn validate_project_toml_table(
                     )));
                 }
             }
+            "add" => {
+                let section = require_table(path, "add", value)?;
+                validate_section_keys(path, "add", section, ADD_KEYS)?;
+                if let Some(paths_value) = section.get("paths") {
+                    let paths_table = require_table(path, "add.paths", paths_value)?;
+                    validate_section_keys(path, "add.paths", paths_table, ADD_PATHS_KEYS)?;
+                    for slot in ADD_PATHS_KEYS {
+                        if let Some(slot_value) = paths_table.get(*slot) {
+                            validate_add_slot_path(path, &format!("add.paths.{slot}"), slot_value)?;
+                        }
+                    }
+                }
+            }
             "workspace" => {
                 let section = require_table(path, "workspace", value)?;
                 validate_section_keys(path, "workspace", section, WORKSPACE_KEYS)?;
@@ -984,6 +1066,86 @@ pub fn validate_project_toml_table(
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+fn validate_add_slot_path(path: &Path, field: &str, value: &toml::Value) -> Result<(), LpmError> {
+    let raw = value.as_str().ok_or_else(|| {
+        LpmError::Config(format!(
+            "{}: `{field}` must be a string, got {}",
+            path.display(),
+            value.type_str()
+        ))
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LpmError::Config(format!(
+            "{}: `{field}` cannot be empty",
+            path.display()
+        )));
+    }
+    if raw != trimmed {
+        return Err(LpmError::Config(format!(
+            "{}: `{field}` cannot have leading or trailing whitespace",
+            path.display()
+        )));
+    }
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err(LpmError::Config(format!(
+            "{}: `{field}` cannot contain control characters",
+            path.display()
+        )));
+    }
+    if raw.contains('\\') {
+        return Err(LpmError::Config(format!(
+            "{}: `{field}` must use `/` as path separator",
+            path.display()
+        )));
+    }
+    let parsed = Path::new(trimmed);
+    if parsed.is_absolute()
+        || parsed.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(LpmError::Config(format!(
+            "{}: `{field}` must be a project-relative path without `..`",
+            path.display()
+        )));
+    }
+    if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        return Err(LpmError::Config(format!(
+            "{}: `{field}` must be a project-relative path",
+            path.display()
+        )));
+    }
+    if parsed.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name) if lpm_common::project_state::is_project_state_name(name)
+            || name.to_str().is_some_and(lpm_common::names::is_git_dir_name))
+    }) {
+        return Err(LpmError::Config(format!(
+            "{}: `{field}` cannot target reserved `.lpm` or `.git` directories",
+            path.display()
+        )));
+    }
+    if parsed.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name) if name
+            .to_str()
+            .is_some_and(|s| s.ends_with('.') || s.ends_with(' ')))
+    }) {
+        return Err(LpmError::Config(format!(
+            "{}: `{field}` path segments cannot end with a dot or space",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -1658,6 +1820,10 @@ similar-to = "axios"
         );
         let policy = resolve_schema_props(&schema, &top["policy"]);
         assert_keys_match(policy, POLICY_KEYS, "policy");
+        let add = resolve_schema_props(&schema, &top["add"]);
+        assert_keys_match(add, ADD_KEYS, "add");
+        let add_paths = resolve_schema_props(&schema, &add["paths"]);
+        assert_keys_match(add_paths, ADD_PATHS_KEYS, "add.paths");
         let typosquat = resolve_schema_props(&schema, &policy["typosquat"]);
         assert_keys_match(typosquat, POLICY_TYPOSQUAT_KEYS, "policy.typosquat");
         let allow_items = typosquat["allow"]
@@ -1751,6 +1917,41 @@ similar-to = "axios"
                 )
                 .is_err(),
                 "invalid singleton package name `{bad_pkg}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn add_paths_accepts_valid_slots_and_rejects_unsafe_or_unknown_entries() {
+        let p = Path::new("lpm.toml");
+        let config = parse_project_config_str(
+            "[add.paths]\nui = \"src/components/ui\"\ncomponents = \"src/components\"\nhooks = \"src/hooks\"\nlib = \"src/lib\"\nutils = \"src/lib\"\nstyles = \"src/styles\"\nroot = \".\"\n",
+            p,
+        )
+        .expect("valid [add.paths] should parse");
+        let paths = config.add.unwrap().paths.unwrap();
+        assert_eq!(paths.get("ui"), Some("src/components/ui"));
+        assert_eq!(paths.get("root"), Some("."));
+        assert_eq!(paths.get("unknown"), None);
+
+        for invalid in [
+            "[add.paths]\nunknown = \"src/other\"\n",
+            "[add.paths]\nui = \"\"\n",
+            "[add.paths]\nui = \"/etc/passwd\"\n",
+            "[add.paths]\nui = \"../outside\"\n",
+            "[add.paths]\nui = \"src\\\\ui\"\n",
+            "[add.paths]\nui = \"C:/src/ui\"\n",
+            "[add.paths]\nui = \"C:src/ui\"\n",
+            "[add.paths]\nui = \".lpm/ui\"\n",
+            "[add.paths]\nui = \".lpm\u{200C}/ui\"\n",
+            "[add.paths]\nui = \".git/hooks\"\n",
+            "[add.paths]\nui = \"src/ui.\"\n",
+            "[add.paths]\nui = \"src/ui \"\n",
+            "[add.paths]\nui = 42\n",
+        ] {
+            assert!(
+                parse_and_validate_project_toml_str(invalid, p).is_err(),
+                "expected invalid [add.paths] to fail: {invalid}"
             );
         }
     }

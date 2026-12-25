@@ -9,13 +9,12 @@ use crate::{
 fn read_authoritative_toml_with_metadata(
     path: &Path,
 ) -> Result<(String, std::fs::Metadata), LockfileError> {
-    lpm_common::read_text_file_capped_with_metadata(path, TOML_LOCKFILE_SIZE_CAP_BYTES).map_err(
-        |error| LockfileError::Read {
+    lpm_common::read_text_regular_file_capped_with_metadata(path, TOML_LOCKFILE_SIZE_CAP_BYTES)
+        .map_err(|error| LockfileError::Read {
             path: error.path().to_path_buf(),
             kind: error.kind(),
             message: error.to_string(),
-        },
-    )
+        })
 }
 
 fn read_authoritative_toml(path: &Path) -> Result<String, LockfileError> {
@@ -581,7 +580,11 @@ impl Lockfile {
 
     /// Write the lockfile and remove an obsolete `lpm.lockb` beside it.
     pub fn write_all(&self, toml_path: &Path) -> Result<(), LockfileError> {
+        let symlink_targets_binary = symlink_targets_obsolete_binary(toml_path);
         self.write_to_file(toml_path)?;
+        if symlink_targets_binary {
+            return Ok(());
+        }
         remove_obsolete_binary_lockfile(toml_path)
     }
 
@@ -631,7 +634,7 @@ pub fn read_lockfile_version_from_header(path: &Path) -> Option<u32> {
     use std::io::Read as _;
 
     let mut head = [0u8; 4096];
-    let mut file = std::fs::File::open(path).ok()?;
+    let (mut file, _) = lpm_common::open_regular_file_nonblocking(path).ok()?;
     let mut filled = 0;
     while filled < head.len() {
         match file.read(&mut head[filled..]) {
@@ -649,10 +652,27 @@ pub fn read_lockfile_version_from_header(path: &Path) -> Option<u32> {
     lockfile_version_from_header(std::str::from_utf8(complete_lines).ok()?)
 }
 
+fn symlink_targets_obsolete_binary(toml_path: &Path) -> bool {
+    let binary_path = toml_path.with_file_name(crate::OBSOLETE_BINARY_LOCKFILE_NAME);
+    std::fs::symlink_metadata(toml_path)
+        .ok()
+        .is_some_and(|meta| lpm_common::is_symlink_or_junction(&meta))
+        && matches!(
+            (
+                std::fs::canonicalize(toml_path),
+                std::fs::canonicalize(&binary_path),
+            ),
+            (Ok(toml_canon), Ok(binary_canon)) if toml_canon == binary_canon
+        )
+}
+
 /// Remove the `lpm.lockb` that earlier LPM CLI versions wrote beside
 /// `toml_path`. Nothing reads it any more. A symlink is removed, not followed,
 /// and a failure other than a missing file is reported.
 pub fn remove_obsolete_binary_lockfile(toml_path: &Path) -> Result<(), LockfileError> {
+    if symlink_targets_obsolete_binary(toml_path) {
+        return Ok(());
+    }
     let binary_path = toml_path.with_file_name(crate::OBSOLETE_BINARY_LOCKFILE_NAME);
     match std::fs::remove_file(&binary_path) {
         Ok(()) => {

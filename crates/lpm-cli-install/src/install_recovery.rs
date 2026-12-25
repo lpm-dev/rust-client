@@ -268,7 +268,7 @@ impl Recovery {
             if record.schema_version != 1
                 || name != OsStr::new(&record.name())
                 || record.written.is_empty()
-                || record.written.len() > 32
+                || record.written.len() > 256
                 || record.original.len() as u64 > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
             {
                 return Err(invalid("invalid install recovery record"));
@@ -424,7 +424,7 @@ impl Recovery {
             .ok_or_else(|| invalid("missing install recovery record"))?;
         let fingerprint = digest(contents);
         if !record.written.contains(&fingerprint) {
-            if record.written.len() >= 32 {
+            if record.written.len() >= 256 {
                 return Err(invalid("too many staged manifest revisions"));
             }
             record.written.push(fingerprint);

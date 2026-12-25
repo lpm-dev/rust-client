@@ -12,11 +12,12 @@ pub(super) fn ensure_contained_directory(
         std::fs::create_dir_all(anchor)?;
     }
     let canonical_anchor = anchor.canonicalize().map_err(LpmError::Io)?;
+    let mut canonical_directory = canonical_anchor.clone();
     let mut current = anchor.to_path_buf();
     for component in relative.components() {
         current.push(component.as_os_str());
         match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if lpm_common::is_symlink_or_junction(&metadata) => {
                 return Err(LpmError::Skills(format!(
                     "refusing to write {label} through symlinked directory: {}",
                     current.display()
@@ -39,21 +40,21 @@ pub(super) fn ensure_contained_directory(
             Err(error) => return Err(LpmError::Io(error)),
         }
         let metadata = std::fs::symlink_metadata(&current)?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() {
             return Err(LpmError::Skills(format!(
                 "refusing to write {label} through non-directory or symlinked path: {}",
                 current.display()
             )));
         }
-        let canonical = current.canonicalize().map_err(LpmError::Io)?;
-        if !canonical.starts_with(&canonical_anchor) {
+        canonical_directory = current.canonicalize().map_err(LpmError::Io)?;
+        if !canonical_directory.starts_with(&canonical_anchor) {
             return Err(LpmError::Skills(format!(
                 "refusing {label} path outside its intended root: {}",
                 current.display()
             )));
         }
     }
-    directory.canonicalize().map_err(LpmError::Io)
+    Ok(canonical_directory)
 }
 
 pub(super) fn canonicalize_contained_directory(
@@ -76,7 +77,7 @@ pub(super) fn canonicalize_contained_directory(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(LpmError::Io(error)),
         };
-        if metadata.file_type().is_symlink() {
+        if lpm_common::is_symlink_or_junction(&metadata) {
             return Err(LpmError::Skills(format!(
                 "refusing {label} through symlinked directory: {}",
                 current.display()
