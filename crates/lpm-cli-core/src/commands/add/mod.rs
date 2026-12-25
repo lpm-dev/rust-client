@@ -2992,20 +2992,35 @@ async fn run_locked(
             .as_ref()
             .and_then(|record| record.files.get(&manifest_path))
             .cloned();
-        let current_digest = (dest_existed && previous_file.is_some())
+        let other_active_owner_exists = added_sources_state.packages.values().any(|rec| {
+            rec.files
+                .get(&manifest_path)
+                .is_some_and(|f| f.action.is_some())
+        });
+        let current_digest = (dest_existed
+            && (previous_file.is_some() || other_active_owner_exists))
             .then(|| crate::added_sources_state::digest_file(dest_path))
             .transpose()?;
         let previous_is_current =
             plan::managed_file_matches(previous_file.as_ref(), current_digest.as_deref());
-
-        if previous_is_current {
-            let incoming_digest = if let Some(text) = final_content {
+        let incoming_digest_for_check = if previous_is_current
+            || (previous_file.is_none() && dest_existed && force && other_active_owner_exists)
+        {
+            Some(if let Some(text) = final_content {
                 crate::added_sources_state::digest_bytes(text.as_bytes())
             } else {
                 crate::added_sources_state::digest_file(&src_path)?
-            };
+            })
+        } else {
+            None
+        };
+
+        if previous_is_current {
+            let incoming_digest = incoming_digest_for_check
+                .as_deref()
+                .expect("computed above when previous_is_current");
             let previous = previous_file.as_ref().expect("checked above");
-            if previous.installed_digest.as_deref() == Some(incoming_digest.as_str()) {
+            if previous.installed_digest.as_deref() == Some(incoming_digest) {
                 validate_previous_file_provenance(
                     project_dir,
                     &package_state_key,
@@ -3020,6 +3035,34 @@ async fn run_locked(
                 file_actions.push((src_rel.as_str(), dest_rel.as_str(), "skip"));
                 continue;
             }
+        }
+
+        if previous_file.is_none()
+            && dest_existed
+            && force
+            && let Some(incoming_digest) = incoming_digest_for_check.as_deref()
+            && current_digest.as_deref() == Some(incoming_digest)
+            && added_sources_state.packages.values().any(|rec| {
+                rec.files.get(&manifest_path).is_some_and(|f| {
+                    f.action.is_some() && f.installed_digest.as_deref() == Some(incoming_digest)
+                })
+            })
+        {
+            tracked_files.push((
+                manifest_path,
+                crate::added_sources_state::AddedSourceFile {
+                    source: Some(PathBuf::from(src_rel)),
+                    installed_digest: Some(incoming_digest.to_string()),
+                    action: Some(crate::added_sources_state::AddedSourceFileAction::Create),
+                    backup_path: None,
+                    backup_digest: None,
+                    backup_mode: None,
+                },
+            ));
+            collected_external_imports.extend(file_imports);
+            skipped += 1;
+            file_actions.push((src_rel.as_str(), dest_rel.as_str(), "skip"));
+            continue;
         }
 
         // Defense-in-depth TOCTOU check: an unchanged-only sensitive-root
@@ -3071,7 +3114,37 @@ async fn run_locked(
                         &manifest_path,
                         previous,
                     )?;
-                (action, backup_path, backup_digest, backup_mode, None)
+                if previous_is_current
+                    && action == crate::added_sources_state::AddedSourceFileAction::Overwrite
+                    && previous.installed_digest != previous.backup_digest
+                    && let Some(incoming_digest) = incoming_digest_for_check.as_deref()
+                    && backup_digest.as_deref() == Some(incoming_digest)
+                    && added_sources_state.packages.values().any(|rec| {
+                        rec.files.get(&manifest_path).is_some_and(|f| {
+                            f.action.is_some()
+                                && f.installed_digest.as_deref() == Some(incoming_digest)
+                        })
+                    })
+                {
+                    if let Some(bp) = backup_path {
+                        let abs_bp = project_root_canonical.join(bp);
+                        if abs_bp.symlink_metadata().is_ok() {
+                            tx.snapshot_optional_path(&abs_bp).map_err(LpmError::Io)?;
+                            crate::install_recovery::remove_source(&abs_bp)
+                                .map_err(LpmError::Io)?;
+                            tx.restore_only_if_current(&abs_bp).map_err(LpmError::Io)?;
+                        }
+                    }
+                    (
+                        crate::added_sources_state::AddedSourceFileAction::Create,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                } else {
+                    (action, backup_path, backup_digest, backup_mode, None)
+                }
             } else if dest_existed {
                 let backup_path = crate::added_sources_state::backup_path_for_file(
                     &package_state_key,

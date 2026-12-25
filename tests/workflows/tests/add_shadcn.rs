@@ -10122,3 +10122,850 @@ async fn shadcn_in_graph_and_orphan_handoffs_respect_external_peers_order_edited
         );
     }
 }
+
+#[tokio::test]
+async fn batch_drop_of_co_owned_user_overwrite_preserves_original_file() {
+    let shadcn_server = MockServer::start().await;
+    let state = std::sync::Arc::new(std::sync::Mutex::new(1u8));
+    let state_a = state.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/a.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let phase = *state_a.lock().unwrap();
+            let files = if phase == 1 {
+                json!([{ "path": "ui/button.tsx", "type": "registry:ui", "content": "// user-original\n" }])
+            } else {
+                json!([{ "path": "ui/a-only.tsx", "type": "registry:ui", "content": "export const A = 1;\n" }])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "a",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+    let state_b = state.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/b.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let phase = *state_b.lock().unwrap();
+            let files = if phase == 1 {
+                json!([{ "path": "ui/button.tsx", "type": "registry:ui", "content": "// user-original\n" }])
+            } else {
+                json!([{ "path": "ui/b-only.tsx", "type": "registry:ui", "content": "export const B = 1;\n" }])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "b",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    project.write_file("src/components/ui/button.tsx", "// user-original\n");
+
+    lpm(&project)
+        .args([
+            "add",
+            "@t/a",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args(["add", "@t/b", "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+
+    *state.lock().unwrap() = 2;
+
+    // Dry-run must not report "remove" on the user's original file.
+    let dry = lpm(&project)
+        .args([
+            "add",
+            "@t/a",
+            "@t/b",
+            "--dry-run",
+            "--json",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .expect("dry-run batch drop");
+    assert!(dry.status.success());
+    let dry_str = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        !dry_str.contains("\"action\": \"remove\"") && !dry_str.contains("\"action\":\"remove\""),
+        "dry-run must not plan removing user original: {dry_str}"
+    );
+
+    lpm(&project)
+        .args([
+            "add",
+            "@t/a",
+            "@t/b",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    assert!(
+        project.file_exists("src/components/ui/button.tsx"),
+        "user original button.tsx must survive batch drop"
+    );
+    assert_eq!(
+        project.read_file("src/components/ui/button.tsx"),
+        "// user-original\n"
+    );
+}
+
+#[tokio::test]
+async fn batch_drop_of_stacked_create_and_overwrite_removes_file_in_either_arg_order() {
+    let shadcn_server = MockServer::start().await;
+    let phase = std::sync::Arc::new(std::sync::Mutex::new(1u8));
+    let p_a = phase.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/a.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if *p_a.lock().unwrap() == 1 {
+                json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// X\n" }])
+            } else {
+                json!([{ "path": "ui/a-new.tsx", "type": "registry:ui", "content": "// A\n" }])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "a",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+    let p_b = phase.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/b.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if *p_b.lock().unwrap() == 1 {
+                json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// Y\n" }])
+            } else {
+                json!([{ "path": "ui/b-new.tsx", "type": "registry:ui", "content": "// B\n" }])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "b",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    for args in [["@t/a", "@t/b"], ["@t/b", "@t/a"]] {
+        *phase.lock().unwrap() = 1;
+        let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &project,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        lpm(&project)
+            .args(["add", "@t/a", "--yes", "--no-install-deps", "--no-skills"])
+            .assert()
+            .success();
+        lpm(&project)
+            .args([
+                "add",
+                "@t/b",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+
+        *phase.lock().unwrap() = 2;
+        lpm(&project)
+            .args([
+                "add",
+                args[0],
+                args[1],
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+
+        assert!(
+            !project.file_exists("src/components/ui/shared.tsx"),
+            "shared.tsx must be deleted for order {args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pre_pass2_handoff_preserves_promoted_user_backup_when_create_co_owner_also_drops() {
+    let shadcn_server = MockServer::start().await;
+    let phase = std::sync::Arc::new(std::sync::Mutex::new(1u8));
+    let p_x = phase.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/x.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if *p_x.lock().unwrap() == 1 {
+                json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// D1\n" }])
+            } else {
+                json!([{ "path": "ui/x-only.tsx", "type": "registry:ui", "content": "// X\n" }])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "x",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+    let p_c = phase.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/c.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if *p_c.lock().unwrap() == 1 {
+                json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// D1\n" }])
+            } else {
+                json!([{ "path": "ui/c-only.tsx", "type": "registry:ui", "content": "// C\n" }])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "c",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/s.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "s",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// D2\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    project.write_file("src/components/ui/shared.tsx", "// D1\n");
+
+    lpm(&project)
+        .args([
+            "add",
+            "@t/x",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args(["add", "@t/c", "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "add",
+            "@t/s",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    *phase.lock().unwrap() = 2;
+    lpm(&project)
+        .args([
+            "add",
+            "@t/x",
+            "@t/c",
+            "@t/s",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    lpm(&project).args(["remove", "@t/s"]).assert().success();
+
+    assert!(
+        project.file_exists("src/components/ui/shared.tsx"),
+        "removing @t/s must restore user original D1, not delete it"
+    );
+    assert_eq!(project.read_file("src/components/ui/shared.tsx"), "// D1\n");
+}
+
+#[tokio::test]
+async fn pre_pass2_handoff_handles_out_of_graph_overwrite_successor_and_elsewhere_backup() {
+    let shadcn_server = MockServer::start().await;
+    let phase = std::sync::Arc::new(std::sync::Mutex::new(1u8));
+    let p_a = phase.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/a.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if *p_a.lock().unwrap() == 1 {
+                json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// X\n" }])
+            } else {
+                json!([{ "path": "ui/a-only.tsx", "type": "registry:ui", "content": "// A\n" }])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "a",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/b.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "b",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// Y\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/c.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "c",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// Z\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/co.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "co",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// X\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // Part A: out-of-graph Overwrite successor B must be downgraded when A drops.
+    let p1 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p1,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&p1)
+        .args(["add", "@t/a", "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/b",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/c",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    *phase.lock().unwrap() = 2;
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/a",
+            "@t/c",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    for pkg in ["@t/a", "@t/c", "@t/b"] {
+        lpm(&p1).args(["remove", pkg]).assert().success();
+    }
+    assert!(
+        !p1.file_exists("src/components/ui/shared.tsx"),
+        "shared.tsx must not be resurrected after removing all packages"
+    );
+
+    // Part B: teammate checkout missing `.lpm/added-source-backups/` must not fail `add`.
+    *phase.lock().unwrap() = 1;
+    let p2 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p2,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    p2.write_file("src/components/ui/shared.tsx", "// user-orig\n");
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/a",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p2)
+        .args(["add", "@t/co", "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    std::fs::remove_dir_all(p2.path().join(".lpm/added-source-backups")).unwrap();
+
+    *phase.lock().unwrap() = 2;
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/a",
+            "@t/co",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+}
+
+#[tokio::test]
+async fn overwrite_convergence_self_heal_and_forced_update_never_deadlock_remove() {
+    let shadcn_server = MockServer::start().await;
+    let a_content = std::sync::Arc::new(std::sync::Mutex::new("// X\n".to_string()));
+    let b_content = std::sync::Arc::new(std::sync::Mutex::new("// Y\n".to_string()));
+    let ac = a_content.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/a.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "a",
+                "type": "registry:ui",
+                "files": [{ "path": "ui/button.tsx", "type": "registry:ui", "content": *ac.lock().unwrap() }]
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+    let bc = b_content.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/b.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "b",
+                "type": "registry:ui",
+                "files": [{ "path": "ui/button.tsx", "type": "registry:ui", "content": *bc.lock().unwrap() }]
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    // 1. Converging Overwrite back to Create owner allows clean deletion in both orders.
+    for remove_order in [["@t/a", "@t/b"], ["@t/b", "@t/a"]] {
+        *a_content.lock().unwrap() = "// X\n".to_string();
+        *b_content.lock().unwrap() = "// Y\n".to_string();
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        lpm(&p)
+            .args(["add", "@t/a", "--yes", "--no-install-deps", "--no-skills"])
+            .assert()
+            .success();
+        lpm(&p)
+            .args([
+                "add",
+                "@t/b",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        *b_content.lock().unwrap() = "// X\n".to_string();
+        lpm(&p)
+            .args(["add", "@t/b", "--yes", "--no-install-deps", "--no-skills"])
+            .assert()
+            .success();
+        for pkg in remove_order {
+            lpm(&p).args(["remove", pkg]).assert().success();
+        }
+        assert!(
+            !p.file_exists("src/components/ui/button.tsx"),
+            "converged overwrite must delete button.tsx for order {remove_order:?}"
+        );
+        assert!(!p.file_exists("lpm-sources.json"));
+    }
+
+    // 2. Equal-backup-digest self-heal must not create a deadlocked dual-Overwrite pair.
+    *a_content.lock().unwrap() = "// X\n".to_string();
+    *b_content.lock().unwrap() = "// Z\n".to_string();
+    let p2 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p2,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    p2.write_file("src/components/ui/button.tsx", "// U\n");
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/a",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    p2.write_file("src/components/ui/button.tsx", "// U\n");
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/b",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    *a_content.lock().unwrap() = "// Z\n".to_string();
+    lpm(&p2)
+        .args(["add", "@t/a", "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    lpm(&p2).args(["remove", "@t/a"]).assert().success();
+    lpm(&p2).args(["remove", "@t/b"]).assert().success();
+    assert_eq!(p2.read_file("src/components/ui/button.tsx"), "// U\n");
+    assert!(!p2.file_exists("lpm-sources.json"));
+
+    // 3. Forced update onto successor's identical bytes must not deadlock remove.
+    *a_content.lock().unwrap() = "// X\n".to_string();
+    *b_content.lock().unwrap() = "// Z\n".to_string();
+    let p3 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p3,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    p3.write_file("src/components/ui/button.tsx", "// U\n");
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/a",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/b",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    *a_content.lock().unwrap() = "// Z\n".to_string();
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/a",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p3).args(["remove", "@t/a"]).assert().success();
+    lpm(&p3).args(["remove", "@t/b"]).assert().success();
+    assert_eq!(p3.read_file("src/components/ui/button.tsx"), "// U\n");
+    assert!(!p3.file_exists("lpm-sources.json"));
+}
+
+#[tokio::test]
+async fn cross_item_transfer_skips_shadowed_owner_and_breaks_repeated_digest_cycles() {
+    let shadcn_server = MockServer::start().await;
+    let phase = std::sync::Arc::new(std::sync::Mutex::new(1u8));
+    let p_a = phase.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/a.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if *p_a.lock().unwrap() == 1 {
+                json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// X\n" }])
+            } else {
+                json!([{ "path": "ui/a-only.tsx", "type": "registry:ui", "content": "// A\n" }])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "a",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+    let p_b = phase.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/b.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if *p_b.lock().unwrap() == 1 {
+                json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// Y\n" }])
+            } else {
+                json!([{ "path": "ui/b-only.tsx", "type": "registry:ui", "content": "// B\n" }])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "b",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+    let p_c = phase.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/c.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if *p_c.lock().unwrap() == 1 {
+                json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// X\n" }])
+            } else {
+                json!([{ "path": "ui/c-only.tsx", "type": "registry:ui", "content": "// C\n" }])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "c",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/new-y.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "new-y",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// Y\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/new-z.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "new-z",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// Z\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // Part A: A(Create, X) shadowed by out-of-graph B(Overwrite, Y, bak=X);
+    // adding A (dropping) + new-y (delivering Y) must co-own with B, not steal A's Create(X).
+    let p1 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p1,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&p1)
+        .args(["add", "@t/a", "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/b",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    *phase.lock().unwrap() = 2;
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/a",
+            "@t/new-y",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    for pkg in ["@t/a", "@t/b", "@t/new-y"] {
+        lpm(&p1).args(["remove", pkg]).assert().success();
+    }
+    assert!(
+        !p1.file_exists("src/components/ui/shared.tsx"),
+        "removing all owners must delete shared.tsx cleanly"
+    );
+
+    // Part B: Repeated digest cycle U -> A(X) -> B(Y) -> C(X) handed off to new-z
+    // in either CLI argument order must preserve U without stranding backups.
+    for order in [
+        ["@t/a", "@t/b", "@t/c", "@t/new-z"],
+        ["@t/c", "@t/b", "@t/a", "@t/new-z"],
+    ] {
+        *phase.lock().unwrap() = 1;
+        let p2 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p2,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p2.write_file("src/components/ui/shared.tsx", "// U\n");
+        for pkg in ["@t/a", "@t/b", "@t/c"] {
+            lpm(&p2)
+                .args([
+                    "add",
+                    pkg,
+                    "--force",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .assert()
+                .success();
+        }
+        *phase.lock().unwrap() = 2;
+        lpm(&p2)
+            .args([
+                "add",
+                order[0],
+                order[1],
+                order[2],
+                order[3],
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        for pkg in ["@t/a", "@t/b", "@t/c", "@t/new-z"] {
+            lpm(&p2).args(["remove", pkg]).assert().success();
+        }
+        assert_eq!(
+            p2.read_file("src/components/ui/shared.tsx"),
+            "// U\n",
+            "user original U must be restored for order {order:?}"
+        );
+        assert!(!p2.file_exists("lpm-sources.json"));
+    }
+}
+
+#[tokio::test]
+async fn remove_promotes_backup_into_intermediate_self_same_digest_layer_without_deadlock() {
+    use sha2::{Digest as _, Sha256};
+
+    let sha_digest = |bytes: &[u8]| format!("sha256-{}", hex::encode(Sha256::digest(bytes)));
+    let backup_rel = |pkg: &str, path: &str| {
+        let mut hasher = Sha256::new();
+        hasher.update(pkg.as_bytes());
+        hasher.update([0]);
+        hasher.update(path.as_bytes());
+        format!(
+            ".lpm/added-source-backups/{}.bak",
+            hex::encode(hasher.finalize())
+        )
+    };
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    project.write_file("src/components/ui/button.tsx", "// Z\n");
+
+    let u_digest = sha_digest(b"// U\n");
+    let x_digest = sha_digest(b"// X\n");
+    let z_digest = sha_digest(b"// Z\n");
+
+    let bak_a = backup_rel("@t/a", "src/components/ui/button.tsx");
+    let bak_b = backup_rel("@t/b", "src/components/ui/button.tsx");
+    let bak_c = backup_rel("@t/c", "src/components/ui/button.tsx");
+    project.write_file(&bak_a, "// U\n");
+    project.write_file(&bak_b, "// X\n");
+    project.write_file(&bak_c, "// X\n");
+
+    project.write_file(
+        "lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 2,
+            "packages": {
+                "@t/a": {
+                    "version": "1",
+                    "files": {
+                        "src/components/ui/button.tsx": {
+                            "source": "ui/button.tsx",
+                            "digest": x_digest,
+                            "action": "overwrite",
+                            "originalDigest": u_digest
+                        }
+                    }
+                },
+                "@t/b": {
+                    "version": "1",
+                    "files": {
+                        "src/components/ui/button.tsx": {
+                            "source": "ui/button.tsx",
+                            "digest": x_digest,
+                            "action": "overwrite",
+                            "originalDigest": x_digest
+                        }
+                    }
+                },
+                "@t/c": {
+                    "version": "1",
+                    "files": {
+                        "src/components/ui/button.tsx": {
+                            "source": "ui/button.tsx",
+                            "digest": z_digest,
+                            "action": "overwrite",
+                            "originalDigest": x_digest
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+
+    lpm(&project).args(["remove", "@t/a"]).assert().success();
+    lpm(&project).args(["remove", "@t/c"]).assert().success();
+    lpm(&project).args(["remove", "@t/b"]).assert().success();
+
+    assert_eq!(project.read_file("src/components/ui/button.tsx"), "// U\n");
+    assert!(!project.file_exists("lpm-sources.json"));
+}
