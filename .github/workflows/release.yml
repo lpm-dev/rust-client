@@ -528,8 +528,11 @@ jobs:
             bundle_platform: darwin-x64
             timeout_minutes: 240
           # Only Xcode 27 and later can delay the frameworks this build uses.
+          # RELEASE_MACOS_ARM64_RUNNER names another runner to build on when
+          # GitHub has no arm64 Mac free. It can't be a label GitHub's own
+          # runners use: GitHub never sends those jobs to a self-hosted one.
           - target: aarch64-apple-darwin
-            os: xcode-27
+            os: ${{ vars.RELEASE_MACOS_ARM64_RUNNER || 'xcode-27' }}
             binary: lpm-darwin-arm64
             bundle_platform: darwin-arm64
             timeout_minutes: 300

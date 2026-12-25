@@ -756,7 +756,10 @@ test("the Apple silicon release links with Xcode 27 and opens its delayed framew
   const jobs = new Map(jobsOf(read(".github/workflows/release.yml")));
   const smoke = "bash scripts/ci/smoke-macos-frameworks.sh ";
   // Only the release build finds out that an older linker can't delay them.
-  assert.match(jobs.get("build"), /- target: aarch64-apple-darwin\n {12}os: xcode-27\n/);
+  assert.match(
+    jobs.get("build"),
+    /- target: aarch64-apple-darwin\n {12}os: \$\{\{ vars\.RELEASE_MACOS_ARM64_RUNNER \|\| 'xcode-27' \}\}\n/,
+  );
   const build = stepsOf(jobs.get("build")).find((source) => source.includes(smoke));
   assert.match(build ?? "", /LINKER=\$PWD\/scripts\/release\/macos-order-linker\.mjs"\n +"LPM_MACOS_RAW_ORDER_FILE=/);
   // A stable release must not lose the faster start without anyone noticing.
