@@ -760,14 +760,15 @@ pub(super) fn scrub_url_string_with_host(display: &str, url: &Url, secrets: &[St
         sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
 
         if let Some(host) = url.host_str() {
-            let mut scrubbed_host = host.to_ascii_lowercase();
+            let host_lower = host.to_ascii_lowercase();
+            let mut scrubbed_host = host_lower.clone();
             for secret in &sorted {
                 let lower = secret.to_ascii_lowercase();
                 if scrubbed_host.contains(&lower) {
                     scrubbed_host = scrubbed_host.replace(&lower, "[REDACTED]");
                 }
             }
-            if scrubbed_host != host
+            if scrubbed_host != host_lower
                 && let Some(scheme_end) = result.find("://")
             {
                 let auth_start = scheme_end + 3;
@@ -779,26 +780,28 @@ pub(super) fn scrub_url_string_with_host(display: &str, url: &Url, secrets: &[St
                 let host_slice = &result[host_base..auth_end];
                 let host_slice_lower = host_slice.to_ascii_lowercase();
                 if host_slice.is_ascii()
-                    && let Some(host_rel) = host_slice_lower.find(host)
+                    && let Some(host_rel) = host_slice_lower.find(&host_lower)
                 {
                     let abs_start = host_base + host_rel;
-                    result.replace_range(abs_start..abs_start + host.len(), &scrubbed_host);
+                    result.replace_range(abs_start..abs_start + host_lower.len(), &scrubbed_host);
                 }
             }
         }
 
         let scheme = url.scheme();
         if !matches!(scheme, "http" | "https")
-            && let Some(scheme_end) = result.find("://")
+            && let Some(scheme_end) = result.find(':')
+            && result[..scheme_end].eq_ignore_ascii_case(scheme)
         {
-            let mut scrubbed_scheme = scheme.to_ascii_lowercase();
+            let scheme_lower = scheme.to_ascii_lowercase();
+            let mut scrubbed_scheme = scheme_lower.clone();
             for secret in &sorted {
                 let lower = secret.to_ascii_lowercase();
                 if scrubbed_scheme.contains(&lower) {
                     scrubbed_scheme = scrubbed_scheme.replace(&lower, "[REDACTED]");
                 }
             }
-            if scrubbed_scheme != scheme {
+            if scrubbed_scheme != scheme_lower {
                 result.replace_range(0..scheme_end, &scrubbed_scheme);
             }
         }
@@ -818,25 +821,25 @@ pub(super) fn scrub_lpm_error_for_url(error: LpmError, url: &Url, secrets: &[Str
     }
     let raw_redacted = redact_url_for_storage(url);
     let scrubbed_display = scrub_url_for_display(url, secrets);
-    let error = if raw_redacted != scrubbed_display {
-        match error {
-            LpmError::SourcePackage(msg) => {
-                LpmError::SourcePackage(msg.replace(&raw_redacted, &scrubbed_display))
-            }
-            LpmError::Network(msg) => {
-                LpmError::Network(msg.replace(&raw_redacted, &scrubbed_display))
-            }
-            LpmError::ProjectFile(msg) => {
-                LpmError::ProjectFile(msg.replace(&raw_redacted, &scrubbed_display))
-            }
-            LpmError::Usage { kind, message } => LpmError::Usage {
-                kind,
-                message: message.replace(&raw_redacted, &scrubbed_display),
-            },
-            other => other,
+    let custom_scheme_echo = custom_scheme_echoes_secret_ci(url, secrets).then(|| url.scheme());
+    let scrub_msg = |mut msg: String| {
+        if raw_redacted != scrubbed_display {
+            msg = msg.replace(&raw_redacted, &scrubbed_display);
         }
-    } else {
-        error
+        if let Some(scheme) = custom_scheme_echo {
+            msg = msg.replace(&format!("'{scheme}'"), "'[REDACTED]'");
+        }
+        msg
+    };
+    let error = match error {
+        LpmError::SourcePackage(msg) => LpmError::SourcePackage(scrub_msg(msg)),
+        LpmError::Network(msg) => LpmError::Network(scrub_msg(msg)),
+        LpmError::ProjectFile(msg) => LpmError::ProjectFile(scrub_msg(msg)),
+        LpmError::Usage { kind, message } => LpmError::Usage {
+            kind,
+            message: scrub_msg(message),
+        },
+        other => other,
     };
     scrub_lpm_error(error, secrets)
 }
@@ -1206,6 +1209,20 @@ mod tests {
                 &["MYSECRETTOKEN999".to_string()]
             ),
             "https://[REDACTED].example/r/${TOK}.json"
+        );
+    }
+
+    #[test]
+    fn scrub_url_for_display_scrubs_opaque_custom_scheme_and_non_special_mixed_case_host() {
+        let opaque = Url::parse("topsecrettoken999:pwned").unwrap();
+        assert_eq!(
+            scrub_url_for_display(&opaque, &["TopSecretToken999".to_string()]),
+            "[REDACTED]:pwned"
+        );
+        let non_special = Url::parse("evil://MySecretToken999.example/x.json").unwrap();
+        assert_eq!(
+            scrub_url_for_display(&non_special, &["MYSECRETTOKEN999".to_string()]),
+            "evil://[REDACTED].example/x.json"
         );
     }
 }

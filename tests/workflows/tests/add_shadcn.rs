@@ -9501,3 +9501,624 @@ async fn shadcn_direct_url_beats_transitive_namespace_and_extensionless_utils_an
         "redirect scheme secret leaked in output: {combined}"
     );
 }
+
+#[tokio::test]
+async fn shadcn_user_file_converging_back_to_original_bytes_and_multi_force_layers_restore_cleanly()
+{
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let shadcn_server = MockServer::start().await;
+    let a_mode = Arc::new(AtomicUsize::new(1));
+    let a_mode_clone = Arc::clone(&a_mode);
+    let b_drop = Arc::new(AtomicUsize::new(0));
+    let b_drop_clone = Arc::clone(&b_drop);
+
+    Mock::given(method("GET"))
+        .and(path("/r/conv-a.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let content = match a_mode_clone.load(Ordering::SeqCst) {
+                1 => "export const Val = 'X';\n",
+                2 => "// USER ORIG CONV\n",
+                _ => "export const Val = 'E';\n",
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "conv-a",
+                "type": "registry:ui",
+                "files": [{
+                    "path": "ui/button.tsx",
+                    "type": "registry:ui",
+                    "content": content
+                }]
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/conv-b.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if b_drop_clone.load(Ordering::SeqCst) > 0 {
+                json!([{
+                    "path": "ui/b-only.tsx",
+                    "type": "registry:ui",
+                    "content": "export const BOnly = 1;\n"
+                }])
+            } else {
+                json!([{
+                    "path": "ui/button.tsx",
+                    "type": "registry:ui",
+                    "content": "export const Val = 'X';\n"
+                }])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "conv-b",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    for name in ["same-u-1", "same-u-2", "same-u-3"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/r/{name}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": name,
+                "type": "registry:ui",
+                "files": [{
+                    "path": "ui/button.tsx",
+                    "type": "registry:ui",
+                    "content": "// USER ORIG CONV\n"
+                }]
+            })))
+            .mount(&shadcn_server)
+            .await;
+    }
+
+    // 1. Pre-existing user file `U`, `A --force (X)`, `B (co-owns X)`, then
+    //    `A` updates back to `U`. BOTH removal orders MUST preserve `U`!
+    for remove_order in [["@t/conv-a", "@t/conv-b"], ["@t/conv-b", "@t/conv-a"]] {
+        a_mode.store(1, Ordering::SeqCst);
+        b_drop.store(0, Ordering::SeqCst);
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p.write_file("src/components/ui/button.tsx", "// USER ORIG CONV\n");
+        lpm(&p)
+            .args([
+                "add",
+                "@t/conv-a",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p)
+            .args([
+                "add",
+                "@t/conv-b",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        // `A` updates back to the exact bytes of `USER ORIG CONV`.
+        a_mode.store(2, Ordering::SeqCst);
+        lpm(&p)
+            .args([
+                "add",
+                "@t/conv-a",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p).args(["remove", remove_order[0]]).assert().success();
+        lpm(&p).args(["remove", remove_order[1]]).assert().success();
+        assert_eq!(
+            p.read_file("src/components/ui/button.tsx"),
+            "// USER ORIG CONV\n",
+            "order {remove_order:?} must preserve user original file when A converged back to U"
+        );
+        assert!(!p.file_exists("lpm-sources.json"));
+    }
+
+    // 2. Three `--force` installs with identical bytes over an identical user
+    //    file must unwind cleanly in any order without "ambiguous overwrite chain".
+    let p2 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p2,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    p2.write_file("src/components/ui/button.tsx", "// USER ORIG CONV\n");
+    for pkg in ["@t/same-u-1", "@t/same-u-2", "@t/same-u-3"] {
+        lpm(&p2)
+            .args([
+                "add",
+                pkg,
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+    }
+    for pkg in ["@t/same-u-1", "@t/same-u-2", "@t/same-u-3"] {
+        lpm(&p2).args(["remove", pkg]).assert().success();
+    }
+    assert_eq!(
+        p2.read_file("src/components/ui/button.tsx"),
+        "// USER ORIG CONV\n"
+    );
+    assert!(!p2.file_exists("lpm-sources.json"));
+
+    // 3. `A(Create, X)` -> `B --force (X)` -> `A` updates to `E` -> removing
+    //    both cleanly deletes `button.tsx` with empty state.
+    a_mode.store(1, Ordering::SeqCst);
+    b_drop.store(0, Ordering::SeqCst);
+    let p3 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p3,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/conv-a",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/conv-b",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    a_mode.store(3, Ordering::SeqCst);
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/conv-a",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p3).args(["remove", "@t/conv-b"]).assert().success();
+    lpm(&p3).args(["remove", "@t/conv-a"]).assert().success();
+    assert!(!p3.file_exists("src/components/ui/button.tsx"));
+    assert!(!p3.file_exists("lpm-sources.json"));
+
+    // 4. `A(Create, X)` -> `B --force (X)` -> `B` drops file in batch update
+    //    `add A B` -> removing both deletes `button.tsx` cleanly.
+    a_mode.store(1, Ordering::SeqCst);
+    b_drop.store(0, Ordering::SeqCst);
+    let p4 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p4,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&p4)
+        .args([
+            "add",
+            "@t/conv-a",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p4)
+        .args([
+            "add",
+            "@t/conv-b",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    b_drop.store(1, Ordering::SeqCst);
+    lpm(&p4)
+        .args([
+            "add",
+            "@t/conv-a",
+            "@t/conv-b",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p4).args(["remove", "@t/conv-b"]).assert().success();
+    lpm(&p4).args(["remove", "@t/conv-a"]).assert().success();
+    assert!(!p4.file_exists("src/components/ui/button.tsx"));
+    assert!(!p4.file_exists("lpm-sources.json"));
+}
+
+#[tokio::test]
+async fn shadcn_in_graph_and_orphan_handoffs_respect_external_peers_order_edited_deps_and_elsewhere_backups()
+ {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let npm_mock = MockRegistry::start().await;
+    let dep_tarball_10 = crate::support::mock_registry::make_tarball("edit-helper", "1.0.0");
+    npm_mock
+        .with_package("edit-helper", "1.0.0", &dep_tarball_10)
+        .await;
+
+    let shadcn_server = MockServer::start().await;
+    let drop_a = Arc::new(AtomicUsize::new(0));
+    let drop_a_clone = Arc::clone(&drop_a);
+    let drop_b = Arc::new(AtomicUsize::new(0));
+    let drop_b_clone = Arc::clone(&drop_b);
+    let dep_ver_spec = Arc::new(AtomicUsize::new(1));
+    let dep_ver_spec_clone = Arc::clone(&dep_ver_spec);
+
+    Mock::given(method("GET"))
+        .and(path("/r/layer-a.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if drop_a_clone.load(Ordering::SeqCst) > 0 {
+                json!([{ "path": "ui/la.tsx", "type": "registry:ui", "content": "export const LA = 2;\n" }])
+            } else {
+                json!([
+                    { "path": "ui/la.tsx", "type": "registry:ui", "content": "export const LA = 1;\n" },
+                    { "path": "ui/shared.tsx", "type": "registry:ui", "content": "export const S = 'X';\n" }
+                ])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "layer-a",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/layer-b.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if drop_b_clone.load(Ordering::SeqCst) > 0 {
+                json!([{ "path": "ui/lb.tsx", "type": "registry:ui", "content": "export const LB = 2;\n" }])
+            } else {
+                json!([
+                    { "path": "ui/lb.tsx", "type": "registry:ui", "content": "export const LB = 1;\n" },
+                    { "path": "ui/shared.tsx", "type": "registry:ui", "content": "export const S = 'Y';\n" }
+                ])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "layer-b",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/layer-c.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "layer-c",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "export const S = 'Z';\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/ext-peer.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "ext-peer",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "export const S = 'X';\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/dep-edit.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let spec = if dep_ver_spec_clone.load(Ordering::SeqCst) == 1 {
+                "edit-helper@^1.0.0"
+            } else {
+                "edit-helper@>=1.0.0"
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "dep-edit",
+                "type": "registry:ui",
+                "dependencies": [spec],
+                "files": [{ "path": "ui/dep-edit.tsx", "type": "registry:ui", "content": "export const DE = 1;\n" }]
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    let dep_edit_url = format!("{}/r/dep-edit.json", shadcn_server.uri());
+    Mock::given(method("GET"))
+        .and(path("/r/par-edit.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "par-edit",
+            "type": "registry:ui",
+            "registryDependencies": [dep_edit_url],
+            "files": [{ "path": "ui/par-edit.tsx", "type": "registry:ui", "content": "export const PE = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    for (name, loc) in [
+        ("opaque-redir", "TopSecretToken999:pwned"),
+        ("nonspecial-redir", "evil://MySecretToken999.example/x.json"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/r/{name}.json")))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", loc))
+            .mount(&shadcn_server)
+            .await;
+    }
+
+    // 1. Out-of-graph peer `ext-peer` (`Create, X`) + in-graph `layer-a`
+    //    (`Create, X`) + in-graph `layer-b` (`Overwrite, Y, bak=X`): updating
+    //    `layer-a` (drops) + `layer-b` (keeps) must NOT downgrade `layer-b`!
+    drop_a.store(0, Ordering::SeqCst);
+    drop_b.store(0, Ordering::SeqCst);
+    let p1 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p1,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/ext-peer",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/layer-a",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/layer-b",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    drop_a.store(1, Ordering::SeqCst);
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/layer-a",
+            "@t/layer-b",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p1).args(["remove", "@t/layer-b"]).assert().success();
+    assert_eq!(
+        p1.read_file("src/components/ui/shared.tsx"),
+        "export const S = 'X';\n",
+        "removing layer-b must still restore X for surviving out-of-graph ext-peer"
+    );
+    lpm(&p1).args(["remove", "@t/ext-peer"]).assert().success();
+    assert!(!p1.file_exists("src/components/ui/shared.tsx"));
+
+    // 2. Multi-layer in-graph drops `A(Create, X) -> B(Overwrite, Y, bak=X) ->
+    //    C(Overwrite, Z, bak=Y)` with `A` & `B` dropping in `A B C` order
+    //    must downgrade `C` cleanly so removing all deletes `shared.tsx`.
+    drop_a.store(0, Ordering::SeqCst);
+    drop_b.store(0, Ordering::SeqCst);
+    let p2 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p2,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/layer-a",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/layer-b",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/layer-c",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    drop_a.store(1, Ordering::SeqCst);
+    drop_b.store(1, Ordering::SeqCst);
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/layer-a",
+            "@t/layer-b",
+            "@t/layer-c",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p2).args(["remove", "@t/layer-a"]).assert().success();
+    lpm(&p2).args(["remove", "@t/layer-b"]).assert().success();
+    lpm(&p2).args(["remove", "@t/layer-c"]).assert().success();
+    assert!(
+        !p2.file_exists("src/components/ui/shared.tsx"),
+        "removing all after A B C drop must delete shared.tsx cleanly"
+    );
+
+    // 3. Orphan cleanup must NOT reclaim a user-edited npm dependency spec.
+    dep_ver_spec.store(1, Ordering::SeqCst);
+    let p3 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p3,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm_with_registry(&p3, &npm_mock.url())
+        .args(["add", "@t/par-edit", "--yes", "--no-skills"])
+        .assert()
+        .success();
+    // User manually edits package.json to >=1.0.0, and upstream moves to >=1.0.0.
+    let mut pkg_val: serde_json::Value =
+        serde_json::from_str(&p3.read_file("package.json")).unwrap();
+    pkg_val["dependencies"]["edit-helper"] = json!(">=1.0.0");
+    p3.write_file(
+        "package.json",
+        &serde_json::to_string_pretty(&pkg_val).unwrap(),
+    );
+    dep_ver_spec.store(2, Ordering::SeqCst);
+    lpm_with_registry(&p3, &npm_mock.url())
+        .args(["add", "@t/par-edit", "@t/dep-edit", "--yes", "--no-skills"])
+        .assert()
+        .success();
+    lpm(&p3).args(["remove", "@t/par-edit"]).assert().success();
+    lpm(&p3).args(["remove", "@t/dep-edit"]).assert().success();
+    let pkg_after: serde_json::Value = serde_json::from_str(&p3.read_file("package.json")).unwrap();
+    assert_eq!(
+        pkg_after["dependencies"]["edit-helper"],
+        json!(">=1.0.0"),
+        "orphan cleanup must not reclaim user-edited dependency spec: {pkg_after}"
+    );
+
+    // 4. Teammate checkout without local `.lpm/added-source-backups/` updating
+    //    parent to re-key transitive Overwrite orphan must succeed cleanly.
+    dep_ver_spec.store(1, Ordering::SeqCst);
+    let p4 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p4,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    p4.write_file("src/components/ui/dep-edit.tsx", "// USER ORIGINAL 4\n");
+    lpm(&p4)
+        .args([
+            "add",
+            "@t/par-edit",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    // Simulate another machine checkout by deleting local `.lpm/added-source-backups/`.
+    let _ = std::fs::remove_dir_all(p4.path().join(".lpm/added-source-backups"));
+    lpm(&p4)
+        .args([
+            "add",
+            "@t/par-edit",
+            "@t/dep-edit",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    // 5. Opaque custom-scheme and non-special mixed-case host redirects must
+    //    be rejected without leaking the secret.
+    let p5 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p5,
+        json!({
+            "@priv": {
+                "url": format!("{}/r/{{name}}.json", shadcn_server.uri()),
+                "headers": { "Authorization": "Bearer ${REDIR_TOK}" }
+            }
+        }),
+    );
+    let host_port = shadcn_server
+        .uri()
+        .strip_prefix("http://")
+        .unwrap()
+        .to_string();
+    for (item, secret, needle) in [
+        (
+            "@priv/opaque-redir",
+            "TopSecretToken999",
+            "topsecrettoken999",
+        ),
+        (
+            "@priv/nonspecial-redir",
+            "MYSECRETTOKEN999",
+            "mysecrettoken999",
+        ),
+    ] {
+        let out = lpm(&p5)
+            .env("REDIR_TOK", secret)
+            .args([
+                "add",
+                item,
+                "--allow-registry-env",
+                &format!("{host_port}:REDIR_TOK"),
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .output()
+            .expect("run redirect probe");
+        assert!(!out.status.success(), "{item} must fail");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.to_ascii_lowercase().contains(needle),
+            "{item} leaked secret in output: {combined}"
+        );
+    }
+}

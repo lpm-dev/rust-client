@@ -1127,6 +1127,7 @@ fn plan_file_removals(
     let mut shared_paths = HashSet::with_capacity(record.files.len());
     let mut managed_digests = HashSet::with_capacity(record.files.len());
     let mut active_same_digest_peers = HashSet::with_capacity(record.files.len());
+    let mut non_successor_same_digest_peers = HashSet::with_capacity(record.files.len());
     let mut same_digest_create_peers: HashMap<(&Path, &str), Vec<String>> =
         HashMap::with_capacity(record.files.len());
     let mut successors: HashMap<(&Path, &str), Vec<String>> =
@@ -1139,11 +1140,14 @@ fn plan_file_removals(
             shared_paths.insert(path.as_path());
             if let Some(digest) = file.installed_digest.as_deref() {
                 managed_digests.insert((path.as_path(), digest));
-                let is_self_same_digest_overwrite = file.action
-                    == Some(AddedSourceFileAction::Overwrite)
-                    && file.backup_digest.as_deref() == Some(digest);
-                if file.action.is_some() && !is_self_same_digest_overwrite {
+                if file.action.is_some() {
                     active_same_digest_peers.insert((path.as_path(), digest));
+                    let is_self_same_digest_overwrite = file.action
+                        == Some(AddedSourceFileAction::Overwrite)
+                        && file.backup_digest.as_deref() == Some(digest);
+                    if !is_self_same_digest_overwrite {
+                        non_successor_same_digest_peers.insert((path.as_path(), digest));
+                    }
                     if file.action == Some(AddedSourceFileAction::Create) {
                         same_digest_create_peers
                             .entry((path.as_path(), digest))
@@ -1208,100 +1212,106 @@ fn plan_file_removals(
             })
         };
 
-        // If another remaining package still actively owns this exact
-        // `(manifest_path, installed_digest)` as a peer (not as an overwrite
-        // successor), never touch an overwrite successor's backup or restore
-        // underneath the remaining peer.
-        // - Removing a `Create` peer simply preserves the file.
-        // - Removing a same-bytes `Overwrite` layer whose backup holds the
-        //   remaining peer's own bytes (`backup_digest == installed_digest`)
-        //   deletes that redundant backup and preserves the file.
-        // - Removing a true `Overwrite` peer transfers its backup provenance
-        //   onto a surviving `Create` peer so removing the last owner restores
-        //   the original file cleanly.
-        if active_same_digest_peers.contains(&(manifest_path.as_path(), installed_digest)) {
-            match action {
-                AddedSourceFileAction::Create => {
-                    if exists {
-                        preserved.push(crate::added_sources_state::display_manifest_path(
-                            manifest_path,
-                        ));
-                    }
-                    continue;
-                }
-                AddedSourceFileAction::Overwrite
-                    if file.backup_digest.as_deref() == Some(installed_digest) =>
-                {
-                    if let Some(source) = backup.here() {
-                        let expected = fingerprint(&source, pending_backup_sources)?;
-                        pending_backup_sources.insert(source.clone(), None);
-                        backup_mutations.push(PlannedBackupMutation::Delete {
-                            path: source,
-                            expected,
-                        });
-                    }
-                    if exists {
-                        preserved.push(crate::added_sources_state::display_manifest_path(
-                            manifest_path,
-                        ));
-                    }
-                    continue;
-                }
-                AddedSourceFileAction::Overwrite => {
-                    if let Some(peer_package) = same_digest_create_peers
-                        .get(&(manifest_path.as_path(), installed_digest))
-                        .and_then(|peers| peers.first())
-                    {
-                        let new_backup_rel = crate::added_sources_state::backup_path_for_file(
-                            peer_package,
-                            manifest_path,
-                        );
-                        if let Some(source) = backup.here() {
-                            let expected_source = fingerprint(&source, pending_backup_sources)?;
-                            let dest = project_dir.join(&new_backup_rel);
-                            let actual_disk = pending_backup_sources
-                                .remove(&source)
-                                .flatten()
-                                .unwrap_or_else(|| source.clone());
-                            pending_backup_sources.insert(dest.clone(), Some(actual_disk));
-                            backup_mutations.push(PlannedBackupMutation::Move {
-                                source,
-                                expected_source,
-                                destination: dest,
-                            });
-                        }
-                        peer_upgrades.push((
-                            peer_package.clone(),
-                            manifest_path.clone(),
-                            new_backup_rel,
-                            file.backup_digest
-                                .clone()
-                                .expect("validated overwrite backup digest"),
-                            file.backup_mode,
-                        ));
-                    } else {
-                        retained.files.insert(manifest_path.clone(), file.clone());
-                    }
-                    if exists {
-                        preserved.push(crate::added_sources_state::display_manifest_path(
-                            manifest_path,
-                        ));
-                    }
-                    continue;
-                }
+        // Protect active same-digest co-owners before touching any overwrite
+        // successor:
+        // - Removing a `Create` peer while ANY active same-digest owner remains
+        //   (including an `Overwrite` whose content converged back to its own
+        //   backup digest) preserves the file and never downgrades that owner.
+        // - Removing an `Overwrite` owner while a `Create` peer remains transfers
+        //   the `Overwrite` backup provenance onto that `Create` peer so removing
+        //   the last owner restores the original file cleanly.
+        // - When no `Create` peer remains and another non-successor `Overwrite`
+        //   peer owns the same digest, retain this record unless its backup
+        //   matches `installed_digest` (so normal overwrite restoration unwinds
+        //   legacy same-bytes layers cleanly).
+        if action == AddedSourceFileAction::Create
+            && active_same_digest_peers.contains(&(manifest_path.as_path(), installed_digest))
+        {
+            if exists {
+                preserved.push(crate::added_sources_state::display_manifest_path(
+                    manifest_path,
+                ));
             }
+            continue;
+        }
+        if action == AddedSourceFileAction::Overwrite
+            && let Some(peer_package) = same_digest_create_peers
+                .get(&(manifest_path.as_path(), installed_digest))
+                .and_then(|peers| peers.first())
+        {
+            let new_backup_rel =
+                crate::added_sources_state::backup_path_for_file(peer_package, manifest_path);
+            if let Some(source) = backup.here() {
+                let expected_source = fingerprint(&source, pending_backup_sources)?;
+                let dest = project_dir.join(&new_backup_rel);
+                let actual_disk = pending_backup_sources
+                    .remove(&source)
+                    .flatten()
+                    .unwrap_or_else(|| source.clone());
+                pending_backup_sources.insert(dest.clone(), Some(actual_disk));
+                backup_mutations.push(PlannedBackupMutation::Move {
+                    source,
+                    expected_source,
+                    destination: dest,
+                });
+            }
+            peer_upgrades.push((
+                peer_package.clone(),
+                manifest_path.clone(),
+                new_backup_rel,
+                file.backup_digest
+                    .clone()
+                    .expect("validated overwrite backup digest"),
+                file.backup_mode,
+            ));
+            if exists {
+                preserved.push(crate::added_sources_state::display_manifest_path(
+                    manifest_path,
+                ));
+            }
+            continue;
+        }
+        if action == AddedSourceFileAction::Overwrite
+            && non_successor_same_digest_peers
+                .contains(&(manifest_path.as_path(), installed_digest))
+            && file.backup_digest.as_deref() != Some(installed_digest)
+        {
+            retained.files.insert(manifest_path.clone(), file.clone());
+            if exists {
+                preserved.push(crate::added_sources_state::display_manifest_path(
+                    manifest_path,
+                ));
+            }
+            continue;
         }
 
         if let Some(candidate_packages) =
             successors.get(&(manifest_path.as_path(), installed_digest))
         {
-            if candidate_packages.len() != 1 {
-                return Err(LpmError::SourcePackage(format!(
-                    "source state has an ambiguous overwrite chain for '{}'",
-                    manifest_path.display()
-                )));
-            }
-            let candidate_package = &candidate_packages[0];
+            let candidate_package = if candidate_packages.len() == 1 {
+                &candidate_packages[0]
+            } else {
+                let real_successors: Vec<&String> = candidate_packages
+                    .iter()
+                    .filter(|pkg| {
+                        remaining_state
+                            .packages
+                            .get(*pkg)
+                            .and_then(|rec| rec.files.get(manifest_path))
+                            .is_some_and(|f| f.installed_digest != f.backup_digest)
+                    })
+                    .collect();
+                if real_successors.len() == 1 {
+                    real_successors[0]
+                } else if real_successors.is_empty() {
+                    &candidate_packages[0]
+                } else {
+                    return Err(LpmError::SourcePackage(format!(
+                        "source state has an ambiguous overwrite chain for '{}'",
+                        manifest_path.display()
+                    )));
+                }
+            };
             let candidate_file = &remaining_state
                 .packages
                 .get(candidate_package)
@@ -1467,6 +1477,7 @@ fn plan_file_removals(
 
     drop(successors);
     drop(same_digest_create_peers);
+    drop(non_successor_same_digest_peers);
     drop(active_same_digest_peers);
     drop(managed_digests);
     drop(shared_paths);
@@ -3678,12 +3689,15 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         .iter()
         .map(|path| crate::added_sources_state::display_manifest_path(path))
         .collect();
-    let mut seen_preserved = HashSet::new();
-    all_preserved
-        .retain(|path| !removed_display.contains(path) && seen_preserved.insert(path.clone()));
     let mut seen_elsewhere = HashSet::new();
     all_originals_elsewhere
         .retain(|path| !removed_display.contains(path) && seen_elsewhere.insert(path.clone()));
+    let mut seen_preserved = HashSet::new();
+    all_preserved.retain(|path| {
+        !removed_display.contains(path)
+            && !seen_elsewhere.contains(path)
+            && seen_preserved.insert(path.clone())
+    });
 
     let dependency_plan =
         plan_dependency_update(project_dir, &mut state, &combined_removed_record)?;
