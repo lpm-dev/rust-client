@@ -37,7 +37,9 @@ test("PR CI rejects release-profile warnings on every supported operating system
   // A warning that only the release image's SDK raises must fail here, not
   // in release construction.
   const release = job(workflow("release.yml"), "build", "notarize-macos");
-  const image = release.match(/^ {10}- target: aarch64-apple-darwin\n {12}os: (\S+)$/m)?.[1];
+  const image = release.match(
+    /^ {10}- target: aarch64-apple-darwin\n {12}os: \$\{\{ needs\.release-metadata\.outputs\.channel == 'stable' && vars\.RELEASE_MACOS_ARM64_RUNNER \|\| '(\S+)' \}\}$/m,
+  )?.[1];
   assert.ok(image, "release.yml no longer builds aarch64-apple-darwin");
   assert.equal(macos.match(/^ {4}runs-on: (\S+)$/m)?.[1], image);
 });

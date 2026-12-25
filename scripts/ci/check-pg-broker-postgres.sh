@@ -11,7 +11,7 @@ if [ "${#IMAGES[@]}" -eq 0 ]; then
     "postgres:16-alpine"
     "postgres:17-alpine"
     "postgres:18-alpine"
-    "public.ecr.aws/supabase/postgres:17.6.1.143"
+    "supabase/postgres:17.6.1.143"
   )
 fi
 
