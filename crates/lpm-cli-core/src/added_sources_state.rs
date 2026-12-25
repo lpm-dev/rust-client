@@ -137,6 +137,8 @@ pub struct AddedSourceFile {
     pub backup_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<u64>,
 }
 
 pub struct WrittenSourceBackup {
@@ -1012,6 +1014,7 @@ fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError>
                                 backup_path: None,
                                 backup_digest: None,
                                 backup_mode: None,
+                                layer: None,
                             },
                         )
                     })
@@ -1043,6 +1046,17 @@ fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError>
     let mut state: AddedSourcesState = serde_json::from_slice(bytes).map_err(|error| {
         LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
     })?;
+    for (package, record) in &state.packages {
+        for (manifest, file) in &record.files {
+            if file.layer == Some(0) {
+                return Err(LpmError::SourcePackage(format!(
+                    "failed to parse {}: package '{package}' file '{}' has invalid layer 0",
+                    path.display(),
+                    manifest.display()
+                )));
+            }
+        }
+    }
     if header.schema_version < 3 {
         for record in state.packages.values_mut() {
             record.created_directories.clear();
@@ -1217,6 +1231,8 @@ struct SourcesRecordFile {
     original_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     original_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layer: Option<u64>,
 }
 
 fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
@@ -1232,6 +1248,7 @@ fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
                     action: file.action,
                     original_digest: file.backup_digest.clone(),
                     original_mode: file.backup_mode,
+                    layer: file.layer,
                 },
             );
         }
@@ -1265,7 +1282,10 @@ fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
         );
     }
     let schema_version = if packages.values().any(|package| {
-        package.source.is_some() || !package.required_by.is_empty() || package.transitive
+        package.source.is_some()
+            || !package.required_by.is_empty()
+            || package.transitive
+            || package.files.values().any(|file| file.layer.is_some())
     }) {
         RECORD_SCHEMA_VERSION_WITH_SOURCE_ORIGIN
     } else if packages
@@ -1313,6 +1333,9 @@ fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError
     for (package, entry) in record.packages {
         let mut files = BTreeMap::new();
         for (manifest, file) in entry.files {
+            if file.layer == Some(0) {
+                return Err(invalid(format!("file '{manifest}' has invalid layer 0")));
+            }
             let manifest_path = native_path(&manifest).map_err(invalid)?;
             let backup_path = (file.action == Some(AddedSourceFileAction::Overwrite))
                 .then(|| backup_path_for_file(&package, &manifest_path));
@@ -1330,6 +1353,7 @@ fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError
                     backup_path,
                     backup_digest: file.original_digest,
                     backup_mode: file.original_mode,
+                    layer: file.layer,
                 },
             );
         }
@@ -1528,6 +1552,7 @@ mod tests {
             backup_path: None,
             backup_digest: None,
             backup_mode: None,
+            layer: None,
         }
     }
 
@@ -1601,6 +1626,7 @@ mod tests {
                     )),
                     backup_digest: Some("sha256-original".into()),
                     backup_mode: Some(0o644),
+                    layer: None,
                 },
             )],
             [PathBuf::from("src").join("components")],
@@ -1898,6 +1924,7 @@ mod tests {
                     backup_path: Some(recorded.clone()),
                     backup_digest: Some(digest_bytes(b"original")),
                     backup_mode: None,
+                    layer: None,
                 },
             )],
             [],
@@ -1954,6 +1981,7 @@ mod tests {
                     backup_path: Some(recorded.to_path_buf()),
                     backup_digest: Some(digest_bytes(b"original")),
                     backup_mode: None,
+                    layer: None,
                 },
             )],
             [],
@@ -2101,6 +2129,7 @@ mod tests {
                     backup_path: Some(earlier("@lpm.dev/acme.widget", manifest_path)),
                     backup_digest: Some(digest_bytes(b"original")),
                     backup_mode: None,
+                    layer: None,
                 },
             )],
             [],
@@ -2364,5 +2393,85 @@ mod tests {
             & 0o777;
         assert_eq!(written.original_mode, Some(0o751));
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn layer_field_round_trips_in_v4_rejects_zero_and_keeps_unlayered_records_v1() {
+        let dir = tempdir().unwrap();
+
+        // Unlayered native record stays schema v1 without serializing `layer`.
+        let mut unlayered = AddedSourcesState::default();
+        unlayered.record_package_delivery(
+            "@lpm.dev/owner.ui",
+            "1.0.0",
+            [(
+                PathBuf::from("src/Button.tsx"),
+                created_file("Button.tsx", "sha256-a"),
+            )],
+            [],
+            None,
+            None,
+            Default::default(),
+        );
+        write_state(dir.path(), &unlayered).unwrap();
+        let raw_v1: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(FILENAME)).unwrap()).unwrap();
+        assert_eq!(raw_v1["schemaVersion"], 1);
+        assert!(
+            raw_v1["packages"]["@lpm.dev/owner.ui"]["files"]["src/Button.tsx"]
+                .get("layer")
+                .is_none()
+        );
+
+        // Layered file upgrades to schema v4 and round-trips `layer`.
+        let mut layered = AddedSourcesState::default();
+        let mut f = created_file("Button.tsx", "sha256-a");
+        f.layer = Some(2);
+        layered.record_package_delivery(
+            "@t/button",
+            "sha256-item",
+            [(PathBuf::from("src/Button.tsx"), f)],
+            [],
+            None,
+            None,
+            Default::default(),
+        );
+        write_state(dir.path(), &layered).unwrap();
+        let raw_v4: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(FILENAME)).unwrap()).unwrap();
+        assert_eq!(raw_v4["schemaVersion"], 4);
+        assert_eq!(
+            raw_v4["packages"]["@t/button"]["files"]["src/Button.tsx"]["layer"],
+            2
+        );
+        let reloaded = load_state_with_snapshot(dir.path()).unwrap().0;
+        assert_eq!(
+            reloaded.package("@t/button").unwrap().files[Path::new("src/Button.tsx")].layer,
+            Some(2)
+        );
+
+        // Layer 0 is rejected on load.
+        std::fs::write(
+            dir.path().join(FILENAME),
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "@t/button": {
+                        "version": "1",
+                        "files": {
+                            "src/Button.tsx": {
+                                "digest": "sha256-a",
+                                "action": "create",
+                                "layer": 0
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = load_state_with_snapshot(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("invalid layer 0"), "{err}");
     }
 }

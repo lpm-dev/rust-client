@@ -305,6 +305,7 @@ pub(super) fn plan_package(
                         backup_path,
                         backup_digest: current.clone(),
                         backup_mode: None,
+                        layer: None,
                     }
                 };
             preview.set(destination, Some(incoming));

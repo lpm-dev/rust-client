@@ -3160,6 +3160,30 @@ async fn run_locked(
             .map_err(LpmError::Io)?;
         collected_external_imports.extend(file_imports);
         copied += 1;
+        let other_max_layer = added_sources_state
+            .packages
+            .values()
+            .flat_map(|record| record.files.iter())
+            .filter_map(|(other_path, other_file)| {
+                let l = other_file.layer?;
+                (other_file.action.is_some()
+                    && shadcn::adapter::same_physical_manifest_file(
+                        &project_root_canonical,
+                        other_path,
+                        &manifest_path,
+                    )
+                    .unwrap_or(false))
+                .then_some(l)
+            })
+            .max();
+        let file_layer = match (previous_file.and_then(|f| f.layer), other_max_layer) {
+            (Some(prev_l), Some(other_max)) if other_max > prev_l => {
+                Some(other_max.saturating_add(1))
+            }
+            (Some(prev_l), _) => Some(prev_l),
+            (None, Some(other_max)) => Some(other_max.saturating_add(1)),
+            (None, None) => None,
+        };
         tracked_files.push((
             manifest_path,
             crate::added_sources_state::AddedSourceFile {
@@ -3169,6 +3193,7 @@ async fn run_locked(
                 backup_path,
                 backup_digest,
                 backup_mode,
+                layer: file_layer,
             },
         ));
         file_actions.push((
