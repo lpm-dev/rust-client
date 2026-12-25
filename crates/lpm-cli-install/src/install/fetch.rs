@@ -1199,6 +1199,7 @@ pub(super) async fn run_online_fetch_phase(
     if !force
         && let (Some(coordinator), Some(store_v2)) =
             (workspace_coordinator.as_ref(), store_v2_handle.as_ref())
+        && !store_v2.warm_link_index_file_exists()
     {
         coordinator.start_union_object_validation(Arc::clone(store_v2));
     }
@@ -1620,41 +1621,89 @@ pub(super) async fn run_online_fetch_phase(
         if !probe_targets.is_empty() {
             let store_v2_bg = std::sync::Arc::clone(store_v2);
             let plan_bg = std::sync::Arc::clone(plan);
+            let probe_one = |plan_ref: &lpm_linker::v2::LinkPlanV2,
+                             store_ref: &lpm_store::v2::Store,
+                             target: &Arc<lpm_linker::v2::V2Target>|
+             -> Result<
+                Option<(lpm_common::PackageInstanceId, V2LinkTaskResult)>,
+                LpmError,
+            > {
+                match lpm_linker::v2::link_v2_try_warm_hit(plan_ref, target, store_ref)? {
+                    Some((materialized, timings)) => Ok(Some((
+                        target.instance_id,
+                        V2LinkTaskResult {
+                            materialized,
+                            freshly_populated: false,
+                            ms: timings.total_ms,
+                            timings,
+                            waits: LinkTaskWaits::default(),
+                            joined: false,
+                        },
+                    ))),
+                    None => Ok(None),
+                }
+            };
+            // Avoid waking the global Rayon thread pool on warm installs:
+            // fan out large probe batches across Tokio's existing blocking pool.
+            let worker_count = if probe_targets.len() >= 128 {
+                let cpus = std::thread::available_parallelism().map_or(2, usize::from);
+                let wanted = if cpus <= 4 {
+                    cpus.clamp(1, 4)
+                } else {
+                    cpus.clamp(1, 8)
+                };
+                lpm_common::resources::blocking_pool_batch_workers(wanted)
+            } else {
+                1
+            };
             let probed: Vec<(lpm_common::PackageInstanceId, V2LinkTaskResult)> =
-                tokio::task::spawn_blocking(move || -> Result<Vec<_>, LpmError> {
-                    if !store_v2_bg.warm_link_index_has_entries() {
-                        return Ok(Vec::new());
-                    }
-                    use rayon::prelude::*;
-                    let probe_one = |target: &Arc<lpm_linker::v2::V2Target>| -> Result<
-                        Option<(lpm_common::PackageInstanceId, V2LinkTaskResult)>,
-                        LpmError,
-                    > {
-                        match lpm_linker::v2::link_v2_try_warm_hit(&plan_bg, target, &store_v2_bg)?
-                        {
-                            Some((materialized, timings)) => Ok(Some((
-                                target.instance_id,
-                                V2LinkTaskResult {
-                                    materialized,
-                                    freshly_populated: false,
-                                    ms: timings.total_ms,
-                                    timings,
-                                    waits: LinkTaskWaits::default(),
-                                    joined: false,
-                                },
-                            ))),
-                            None => Ok(None),
+                if worker_count <= 1 {
+                    tokio::task::spawn_blocking(move || -> Result<Vec<_>, LpmError> {
+                        if !store_v2_bg.warm_link_index_has_entries() {
+                            return Ok(Vec::new());
                         }
-                    };
-                    let results: Result<Vec<_>, LpmError> = if probe_targets.len() >= 64 {
-                        probe_targets.par_iter().map(probe_one).collect()
-                    } else {
-                        probe_targets.iter().map(probe_one).collect()
-                    };
-                    Ok(results?.into_iter().flatten().collect())
-                })
-                .await
-                .map_err(|e| LpmError::Store(format!("warm link probe task failed: {e}")))??;
+                        let mut hits = Vec::with_capacity(probe_targets.len());
+                        for target in &probe_targets {
+                            if let Some(hit) = probe_one(&plan_bg, &store_v2_bg, target)? {
+                                hits.push(hit);
+                            }
+                        }
+                        Ok(hits)
+                    })
+                    .await
+                    .map_err(|e| LpmError::Store(format!("warm link probe task failed: {e}")))??
+                } else {
+                    let probe_targets = Arc::new(probe_targets);
+                    let total = probe_targets.len();
+                    let chunk_size = total.div_ceil(worker_count);
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for start_idx in (0..total).step_by(chunk_size) {
+                        let end_idx = (start_idx + chunk_size).min(total);
+                        let targets_chunk = Arc::clone(&probe_targets);
+                        let plan_chunk = Arc::clone(&plan_bg);
+                        let store_chunk = Arc::clone(&store_v2_bg);
+                        join_set.spawn_blocking(move || -> Result<Vec<_>, LpmError> {
+                            if !store_chunk.warm_link_index_has_entries() {
+                                return Ok(Vec::new());
+                            }
+                            let mut hits = Vec::with_capacity(end_idx - start_idx);
+                            for target in &targets_chunk[start_idx..end_idx] {
+                                if let Some(hit) = probe_one(&plan_chunk, &store_chunk, target)? {
+                                    hits.push(hit);
+                                }
+                            }
+                            Ok(hits)
+                        });
+                    }
+                    let mut all_hits = Vec::with_capacity(total);
+                    while let Some(joined) = join_set.join_next().await {
+                        let chunk_hits = joined.map_err(|e| {
+                            LpmError::Store(format!("warm link probe task failed: {e}"))
+                        })??;
+                        all_hits.extend(chunk_hits);
+                    }
+                    all_hits
+                };
             for (id, result) in probed {
                 warm_link_hits.insert(id, result);
             }
@@ -1693,6 +1742,11 @@ pub(super) async fn run_online_fetch_phase(
     let v2_reusable_prevalidation = if !force && v2_mode && !prevalidate_slice.is_empty() {
         match store_v2_handle.as_ref() {
             Some(store_v2) => {
+                if warm_link_hits.is_empty()
+                    && let Some(coordinator) = workspace_coordinator.as_ref()
+                {
+                    coordinator.start_union_object_validation(Arc::clone(store_v2));
+                }
                 prevalidate_v2_reusable_objects_with_fresh(
                     prevalidate_slice,
                     &checked_pins,
@@ -5788,13 +5842,16 @@ pub(super) async fn speculative_download_and_store(
         let (stage, integrity_ms) = run_blocking_extract(extract_permit, move || {
             let _key_guard = key_guard;
             match downloaded {
-                lpm_registry::AdaptiveDownloadedTarball::InMemory(buffered) => v2_clone
-                    .extract_object_from_bytes_with_fresh_integrity_timed(
-                        &buffered.bytes,
-                        &buffered.sha512_sri,
-                        expected_integrity.as_deref(),
-                    )
-                    .map(|(_, _, stage, integrity_ms)| (stage, integrity_ms)),
+                lpm_registry::AdaptiveDownloadedTarball::InMemory(mut buffered) => {
+                    let bytes = std::mem::take(&mut buffered.bytes);
+                    v2_clone
+                        .extract_object_from_owned_bytes_with_fresh_integrity_timed(
+                            bytes,
+                            &buffered.sha512_sri,
+                            expected_integrity.as_deref(),
+                        )
+                        .map(|(_, _, stage, integrity_ms)| (stage, integrity_ms))
+                }
                 lpm_registry::AdaptiveDownloadedTarball::File(downloaded) => {
                     if stream_file {
                         let file = downloaded.file.reopen()?;
@@ -6272,12 +6329,14 @@ async fn store_downloaded_registry_tarball(
         run_blocking_extract(extract_permit, move || {
             if let Some(store_v2) = store_v2 {
                 let (object, sri, timings, integrity_ms) = match downloaded {
-                    lpm_registry::AdaptiveDownloadedTarball::InMemory(buffered) => store_v2
-                        .extract_object_from_bytes_with_fresh_integrity_timed(
-                            &buffered.bytes,
+                    lpm_registry::AdaptiveDownloadedTarball::InMemory(mut buffered) => {
+                        let bytes = std::mem::take(&mut buffered.bytes);
+                        store_v2.extract_object_from_owned_bytes_with_fresh_integrity_timed(
+                            bytes,
                             &buffered.sha512_sri,
                             integrity.as_deref(),
-                        )?,
+                        )?
+                    }
                     lpm_registry::AdaptiveDownloadedTarball::File(downloaded) => store_v2
                         .extract_object_from_file_with_fresh_integrity_timed(
                             downloaded.file.path(),

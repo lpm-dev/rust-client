@@ -115,8 +115,9 @@ impl FirewallClientSlot {
 ///
 /// One HTTP/2 connection moves at most its flow-control window and the
 /// kernel's TCP receive buffer per round trip, and every metadata response
-/// queues behind tarball data sharing it. Spreading requests over several
-/// connections lifts that ceiling for the whole install.
+/// queues behind tarball data sharing it. Spreading requests over 8 lanes
+/// keeps WAN throughput saturated even on 3–4 vCPU runners, while the trimmed
+/// per-connection H2 window (8 MiB) bounds peak RSS.
 const REQUEST_LANES: usize = 8;
 
 /// HTTP/1.1 pools already open a connection per concurrent request.

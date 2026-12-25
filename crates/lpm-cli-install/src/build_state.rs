@@ -767,6 +767,7 @@ pub fn compute_blocked_packages_with_metadata(
             execution_exclusions: None,
             registry_packages: None,
             scriptless_pkg_dirs: None,
+            scriptless_store: None,
         },
     )
     .expect("valid test package manifests")
@@ -809,6 +810,9 @@ pub struct BlockedSetCaptureOptions<'a> {
     /// Materialized package directories verified during this install's store
     /// warm-index pass to have neither install-phase scripts nor `binding.gyp`.
     pub scriptless_pkg_dirs: Option<&'a HashSet<PathBuf>>,
+    /// Borrowed v2 store handle queried directly for verified scriptless
+    /// package dirs without cloning the store-wide `HashSet<PathBuf>`.
+    pub scriptless_store: Option<&'a lpm_store::v2::Store>,
 }
 
 fn compute_blocked_packages_with_metadata_and_baseline(
@@ -846,8 +850,12 @@ fn compute_blocked_packages_with_metadata_and_baseline(
         {
             return Ok(None);
         }
-        if let Some(set) = extras.scriptless_pkg_dirs
-            && set.contains(pkg_dir)
+        if extras
+            .scriptless_pkg_dirs
+            .is_some_and(|set| set.contains(pkg_dir))
+            || extras
+                .scriptless_store
+                .is_some_and(|store| store.is_verified_scriptless_pkg_dir(pkg_dir))
         {
             return Ok(None);
         }
@@ -988,16 +996,22 @@ fn compute_blocked_packages_with_metadata_and_baseline(
     // Skip parallel Rayon dispatch when few unverified manifests remain to read.
     const PARALLEL_BLOCKED_SCAN_THRESHOLD: usize = 512;
     let use_parallel = installed.len() >= PARALLEL_BLOCKED_SCAN_THRESHOLD
-        && match extras.scriptless_pkg_dirs {
-            Some(verified) => {
-                installed
-                    .iter()
-                    .filter(|pkg| !verified.contains(&pkg.package_dir))
-                    .take(PARALLEL_BLOCKED_SCAN_THRESHOLD)
-                    .count()
-                    >= PARALLEL_BLOCKED_SCAN_THRESHOLD
-            }
-            None => true,
+        && if extras.scriptless_pkg_dirs.is_some() || extras.scriptless_store.is_some() {
+            installed
+                .iter()
+                .filter(|pkg| {
+                    !extras
+                        .scriptless_pkg_dirs
+                        .is_some_and(|set| set.contains(&pkg.package_dir))
+                        && !extras.scriptless_store.is_some_and(|store| {
+                            store.is_verified_scriptless_pkg_dir(&pkg.package_dir)
+                        })
+                })
+                .take(PARALLEL_BLOCKED_SCAN_THRESHOLD)
+                .count()
+                >= PARALLEL_BLOCKED_SCAN_THRESHOLD
+        } else {
+            true
         };
     let rows: Result<Vec<_>, LpmError> = if use_parallel {
         installed.par_iter().map(per_pkg).collect()
@@ -1216,6 +1230,7 @@ pub fn capture_blocked_set_after_install_with_metadata_and_exclusions(
             execution_exclusions,
             registry_packages: None,
             scriptless_pkg_dirs: None,
+            scriptless_store: None,
         },
     )
 }
@@ -2215,6 +2230,7 @@ mod tests {
                     execution_exclusions: exclusions,
                     registry_packages: None,
                     scriptless_pkg_dirs: None,
+                    scriptless_store: None,
                 },
             )
             .unwrap()

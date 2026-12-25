@@ -532,7 +532,7 @@ pub fn lockfile_has_dependency_node_engines(content: &str) -> bool {
     })
 }
 
-fn lockfile_version(content: &str) -> Option<u32> {
+pub(crate) fn lockfile_version(content: &str) -> Option<u32> {
     content.lines().find_map(|line| {
         line.trim()
             .strip_prefix("lockfile-version = ")?

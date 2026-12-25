@@ -288,11 +288,29 @@ pub fn compute_install_hash_v8(
     object_integrity_policy: ObjectIntegrityPolicy,
     platform: &PlatformTuple,
 ) -> String {
+    compute_install_hash_v8_streamed(
+        pkg_content,
+        |hasher| hasher.update(lock_content.as_bytes()),
+        file_link_manifests,
+        linker_mode,
+        object_integrity_policy,
+        platform,
+    )
+}
+
+pub fn compute_install_hash_v8_streamed(
+    pkg_content: &str,
+    feed_lock: impl FnOnce(&mut Sha256),
+    file_link_manifests: &[u8],
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    platform: &PlatformTuple,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(INSTALL_HASH_SCHEMA_TAG);
     hasher.update(manifest_for_install_hash(pkg_content.as_bytes()));
     hasher.update(b"\x00"); // domain separator prevents "ab"+"cd" == "abc"+"d"
-    hasher.update(lock_content.as_bytes());
+    feed_lock(&mut hasher);
     hasher.update(b"\x00");
     hasher.update(file_link_manifests);
     hasher.update(b"\x00");
@@ -313,9 +331,29 @@ pub fn compute_install_hash_v9(
     platform: &PlatformTuple,
     dependency_engine_key: &str,
 ) -> String {
-    let base = compute_install_hash_v8(
+    compute_install_hash_v9_streamed(
         pkg_content,
-        lock_content,
+        |hasher| hasher.update(lock_content.as_bytes()),
+        file_link_manifests,
+        linker_mode,
+        object_integrity_policy,
+        platform,
+        dependency_engine_key,
+    )
+}
+
+pub fn compute_install_hash_v9_streamed(
+    pkg_content: &str,
+    feed_lock: impl FnOnce(&mut Sha256),
+    file_link_manifests: &[u8],
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    platform: &PlatformTuple,
+    dependency_engine_key: &str,
+) -> String {
+    let base = compute_install_hash_v8_streamed(
+        pkg_content,
+        feed_lock,
         file_link_manifests,
         linker_mode,
         object_integrity_policy,
@@ -358,9 +396,29 @@ pub fn compute_install_hash_v10(
     platform: &PlatformTuple,
     context: InstallHashContext<'_>,
 ) -> String {
-    let base = compute_install_hash_v9(
+    compute_install_hash_v10_streamed(
         pkg_content,
-        lock_content,
+        |hasher| hasher.update(lock_content.as_bytes()),
+        file_link_manifests,
+        linker_mode,
+        object_integrity_policy,
+        platform,
+        context,
+    )
+}
+
+pub fn compute_install_hash_v10_streamed(
+    pkg_content: &str,
+    feed_lock: impl FnOnce(&mut Sha256),
+    file_link_manifests: &[u8],
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    platform: &PlatformTuple,
+    context: InstallHashContext<'_>,
+) -> String {
+    let base = compute_install_hash_v9_streamed(
+        pkg_content,
+        feed_lock,
         file_link_manifests,
         linker_mode,
         object_integrity_policy,

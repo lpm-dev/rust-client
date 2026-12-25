@@ -325,7 +325,8 @@ fn link_packages_v2_with_plan(
         materialized_results.into_iter().collect::<Result<_, _>>()?;
     let linked_count = linked_count_atomic.into_inner();
 
-    let finalize = link_v2_finalize_inner(project_dir, &plan, store, self_package_name, false)?;
+    let finalize =
+        link_v2_finalize_inner(project_dir, &plan, store, self_package_name, false, true)?;
 
     Ok(LinkResult {
         linked: linked_count,
@@ -390,7 +391,8 @@ fn finalize_existing_link_entries_with_plan(
 ) -> Result<LinkResult, LpmError> {
     let materialized = existing_link_entry_packages(&plan, store)?;
     let skipped = plan.augmented_targets.len();
-    let finalize = link_v2_finalize_inner(project_dir, &plan, store, self_package_name, true)?;
+    let finalize =
+        link_v2_finalize_inner(project_dir, &plan, store, self_package_name, true, true)?;
 
     Ok(LinkResult {
         linked: 0,
@@ -794,7 +796,27 @@ pub fn link_v2_finalize(
     store: &Store,
     self_package_name: Option<&str>,
 ) -> Result<LinkV2FinalizeResult, LpmError> {
-    link_v2_finalize_inner(project_dir, plan, store, self_package_name, false)
+    link_v2_finalize_inner(project_dir, plan, store, self_package_name, false, true)
+}
+
+/// Variant of [`link_v2_finalize`] that lets recursive workspace installs
+/// defer [`Store::flush_warm_link_index`] to a single flush once all members
+/// complete instead of flushing concurrently on every member.
+pub fn link_v2_finalize_with_flush(
+    project_dir: &Path,
+    plan: &LinkPlanV2,
+    store: &Store,
+    self_package_name: Option<&str>,
+    flush_warm_index: bool,
+) -> Result<LinkV2FinalizeResult, LpmError> {
+    link_v2_finalize_inner(
+        project_dir,
+        plan,
+        store,
+        self_package_name,
+        false,
+        flush_warm_index,
+    )
 }
 
 /// Refresh project copies and executables after patches mutate existing link entries.
@@ -929,6 +951,7 @@ fn link_v2_finalize_inner(
     store: &Store,
     self_package_name: Option<&str>,
     refresh_compatibility_copies: bool,
+    flush_warm_index: bool,
 ) -> Result<LinkV2FinalizeResult, LpmError> {
     // Finalize-stage span. Nested sub-stages below split root /
     // bin / self-ref so the Tracy breakdown shows which phase
@@ -990,7 +1013,9 @@ fn link_v2_finalize_inner(
         )?
     };
     let bin_shims_ms = stage_timer.elapsed().as_millis();
-    store.flush_warm_link_index();
+    if flush_warm_index {
+        store.flush_warm_link_index();
+    }
     let self_referenced = if let Some(self_name) = self_package_name {
         let claimed = augmented_slice.iter().any(|v2t| {
             reconcile::root_link_names(&v2t.target)

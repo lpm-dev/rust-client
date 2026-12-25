@@ -1193,8 +1193,17 @@ pub(super) async fn run_online_link_phase(
             // runtimes) instead of `spawn_blocking`: if a sibling workspace member
             // fails and calls `in_flight.abort_all()`, `spawn_blocking` would keep
             // mutating `node_modules` concurrently with workspace rollback.
-            let run_finalize =
-                || lpm_linker::v2::link_v2_finalize(project_dir, &plan, &store_v2, package_name);
+            let flush_warm_index = super::workspace_materialization::current()
+                .is_none_or(|coordinator| !coordinator.owns_shared_v2_store(&store_v2));
+            let run_finalize = || {
+                lpm_linker::v2::link_v2_finalize_with_flush(
+                    project_dir,
+                    &plan,
+                    &store_v2,
+                    package_name,
+                    flush_warm_index,
+                )
+            };
             let finalize = match tokio::runtime::Handle::try_current() {
                 Ok(handle)
                     if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
@@ -1626,6 +1635,7 @@ pub(super) async fn run_link_and_finish(
             execution_exclusions: None,
             registry_packages: Some(&registry_packages),
             scriptless_pkg_dirs: verified_scriptless_pkg_dirs.as_ref(),
+            scriptless_store: None,
         },
     )?;
 
@@ -1687,6 +1697,7 @@ pub(super) async fn run_link_and_finish(
                 execution_exclusions: Some(&execution_exclusions),
                 registry_packages: Some(&registry_packages),
                 scriptless_pkg_dirs: None,
+                scriptless_store: None,
             },
         )?;
 

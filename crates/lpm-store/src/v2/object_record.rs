@@ -298,10 +298,97 @@ pub(crate) fn read_object_record(object_dir: &Path) -> Option<ObjectRecord> {
     }
 }
 
+/// On-disk file identity for an object record, used to verify via a single
+/// `lstat` that an exclusively created or recently replaced record file has
+/// not been removed or replaced (even across inode reuse on ext4).
+/// Intentionally excludes `ctime` because hard-linking/unlinking updates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    size: u64,
+    #[cfg(unix)]
+    mtime_secs: i64,
+    #[cfg(unix)]
+    mtime_nanos: i64,
+}
+
+impl RecordFileIdentity {
+    #[cfg(unix)]
+    fn from_std_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_secs: meta.mtime(),
+            mtime_nanos: meta.mtime_nsec(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn from_cap_metadata(meta: &cap_std::fs::Metadata) -> Self {
+        use cap_std::fs::MetadataExt as _;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_secs: meta.mtime(),
+            mtime_nanos: meta.mtime_nsec(),
+        }
+    }
+
+    pub(crate) fn matches_object_dir(&self, object_dir: &Path) -> bool {
+        object_record_path(object_dir).is_ok_and(|path| self.matches_path(&path))
+    }
+
+    pub(crate) fn matches_path(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            parent_is_real_dir(path)
+                && std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                    meta.file_type().is_file() && Self::from_std_metadata(&meta) == *self
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
+    }
+}
+
 /// Pre-serialized object record created before publish so settlement avoids re-encoding JSON.
 pub(crate) struct PreparedObjectRecord {
     path: PathBuf,
     bytes: Vec<u8>,
+    created_identity: Option<RecordFileIdentity>,
+}
+
+impl PreparedObjectRecord {
+    /// Returns the file identity when this publish exclusively created the
+    /// record file before renaming `tmp_dir` into `object_dir`.
+    pub(crate) fn created_identity(&self) -> Option<RecordFileIdentity> {
+        self.created_identity
+    }
+
+    /// Returns `true` when this publish exclusively created the record file
+    /// before renaming `tmp_dir` into `object_dir`, so settlement can verify
+    /// the exact file identity with a single `lstat` instead of holding the
+    /// adopt lock and re-reading the JSON payload.
+    pub(crate) fn has_exclusive_identity(&self) -> bool {
+        self.created_identity.is_some()
+    }
+
+    /// Fast `lstat`-only check that our exclusively created record is still
+    /// the exact same file at `self.path` inside a real parent directory.
+    pub(crate) fn exclusively_created_record_intact(&self) -> bool {
+        self.created_identity
+            .is_some_and(|identity| identity.matches_path(&self.path))
+    }
 }
 
 /// Write the record for an object about to be renamed into `object_dir`,
@@ -321,12 +408,20 @@ pub(crate) fn write_object_record_before_publish(
     let bytes = record.to_bytes()?;
     ensure_record_dir(&path)?;
     match create_record(&path, &bytes) {
-        Ok(()) => Ok(PreparedObjectRecord { path, bytes }),
+        Ok(created_identity) => Ok(PreparedObjectRecord {
+            path,
+            bytes,
+            created_identity,
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             if record_is_torn(&path) {
                 replace_record_bytes(&path, &bytes)?;
             }
-            Ok(PreparedObjectRecord { path, bytes })
+            Ok(PreparedObjectRecord {
+                path,
+                bytes,
+                created_identity: None,
+            })
         }
         Err(error) => Err(LpmError::Store(format!(
             "failed to write virtual-store object record at {}: {error}",
@@ -344,7 +439,11 @@ pub(crate) fn settle_object_record_after_publish(
 ) -> Result<(), LpmError> {
     let path = object_record_path(object_dir)?;
     let bytes = record.to_bytes()?;
-    let prepared = PreparedObjectRecord { path, bytes };
+    let prepared = PreparedObjectRecord {
+        path,
+        bytes,
+        created_identity: None,
+    };
     settle_object_record_after_publish_prepared(object_dir, record, &prepared)
 }
 
@@ -390,6 +489,20 @@ pub(crate) fn replace_object_record(
     let bytes = record.to_bytes()?;
     ensure_record_dir(&path)?;
     replace_record_bytes(&path, &bytes)
+}
+
+/// Replace the record for `object_dir` atomically and return its on-disk file
+/// identity (on Unix) captured from the temporary file before rename so callers
+/// holding the adopt lock can verify post-publish presence via one `lstat`
+/// without any post-rename TOCTOU window.
+pub(crate) fn replace_object_record_with_identity(
+    object_dir: &Path,
+    record: &ObjectRecord,
+) -> Result<Option<RecordFileIdentity>, LpmError> {
+    let path = object_record_path(object_dir)?;
+    let bytes = record.to_bytes()?;
+    ensure_record_dir(&path)?;
+    replace_record_bytes_with_identity(&path, &bytes)
 }
 
 pub(crate) fn remove_object_record_best_effort(object_dir: &Path) {
@@ -580,7 +693,7 @@ fn ensure_record_dir(record_path: &Path) -> Result<(), LpmError> {
 /// entry there (`AlreadyExists`): it appears complete or not at all, so a
 /// crash leaves no empty record, and a failed write never removes a record
 /// another publisher put in its place.
-fn create_record(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn create_record(path: &Path, bytes: &[u8]) -> std::io::Result<Option<RecordFileIdentity>> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -591,13 +704,33 @@ fn create_record(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         ));
     };
     let dir = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
+    #[cfg(unix)]
+    let mut created_identity: Option<RecordFileIdentity> = None;
+    #[cfg(not(unix))]
+    let created_identity: Option<RecordFileIdentity> = None;
     match lpm_common::atomic_write::create_file_atomic_in_dir_with_options(
         &dir,
         name,
         lpm_common::atomic_write::AtomicWriteOptions::new(),
-        |file| file.write_all(bytes),
+        |file| {
+            file.write_all(bytes)?;
+            #[cfg(unix)]
+            if let Ok(meta) = file.metadata() {
+                created_identity = Some(RecordFileIdentity::from_cap_metadata(&meta));
+            }
+            Ok::<(), std::io::Error>(())
+        },
     )? {
-        Some(()) => Ok(()),
+        Some(()) => {
+            // On Unix filesystems where `create_file_atomic_in_dir_with_options`
+            // falls back to `copy_into_new_file`, the destination receives a new
+            // inode; clear `created_identity` if it does not match `path` so
+            // callers safely fall back to full settlement rather than pinning a
+            // stale temp inode.
+            #[cfg(unix)]
+            let created_identity = created_identity.filter(|id| id.matches_path(path));
+            Ok(created_identity)
+        }
         None => Err(std::io::ErrorKind::AlreadyExists.into()),
     }
 }
@@ -617,6 +750,35 @@ fn replace_record_bytes(path: &Path, bytes: &[u8]) -> Result<(), LpmError> {
             path.display()
         ))
     })
+}
+
+fn replace_record_bytes_with_identity(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Option<RecordFileIdentity>, LpmError> {
+    #[cfg(unix)]
+    let mut replaced_identity: Option<RecordFileIdentity> = None;
+    #[cfg(not(unix))]
+    let replaced_identity: Option<RecordFileIdentity> = None;
+    lpm_common::atomic_write::write_file_atomic_with(
+        path,
+        lpm_common::atomic_write::AtomicWriteOptions::new(),
+        |file| {
+            file.write_all(bytes)?;
+            #[cfg(unix)]
+            if let Ok(meta) = file.metadata() {
+                replaced_identity = Some(RecordFileIdentity::from_std_metadata(&meta));
+            }
+            Ok::<(), std::io::Error>(())
+        },
+    )
+    .map_err(|error| {
+        LpmError::Store(format!(
+            "failed to replace virtual-store object record at {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(replaced_identity)
 }
 
 #[cfg(test)]

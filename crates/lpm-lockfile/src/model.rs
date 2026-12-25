@@ -3234,6 +3234,15 @@ impl ValidatedLockfile {
     /// Serialize one validated importer projection directly to canonical TOML
     /// without cloning package rows or re-running load-boundary validation.
     pub fn project_importer_to_toml(&self, importer: &str) -> Result<String, LockfileError> {
+        // When write-time libc normalization would modify any row in the union,
+        // normalize and serialize only the selected importer so unrelated
+        // importers never downgrade or alter each other's projections.
+        if matches!(
+            crate::libc_verification::lockfile_for_write(&self.0)?,
+            std::borrow::Cow::Owned(_)
+        ) {
+            return self.project_importer(importer)?.to_toml();
+        }
         if self.0.metadata.lockfile_version < LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
             || self.0.workspace_packages.is_empty() && self.0.importers.keys().all(|key| key == ".")
         {
@@ -3267,6 +3276,61 @@ impl ValidatedLockfile {
             &packages,
             &self.0.runtimes,
         ))
+    }
+
+    /// Stream one validated importer projection directly to `sink` in small
+    /// chunks without allocating a full TOML string. Output is byte-for-byte
+    /// identical to [`Self::project_importer_to_toml`].
+    pub fn stream_projected_importer_toml<F: FnMut(&[u8])>(
+        &self,
+        importer: &str,
+        mut sink: F,
+    ) -> Result<(), LockfileError> {
+        if matches!(
+            crate::libc_verification::lockfile_for_write(&self.0)?,
+            std::borrow::Cow::Owned(_)
+        ) {
+            let toml = self.project_importer(importer)?.to_toml()?;
+            sink(toml.as_bytes());
+            return Ok(());
+        }
+        if self.0.metadata.lockfile_version < LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
+            || self.0.workspace_packages.is_empty() && self.0.importers.keys().all(|key| key == ".")
+        {
+            if importer == "." {
+                let toml = crate::toml_writer::serialize_lockfile_to_toml(&self.0);
+                sink(toml.as_bytes());
+                return Ok(());
+            }
+            return Err(LockfileError::Deserialize(format!(
+                "lockfile has no workspace importer {importer:?}"
+            )));
+        }
+
+        validate_importer_path(importer)?;
+        let snapshot = self.0.importers.get(importer).ok_or_else(|| {
+            LockfileError::Deserialize(format!("lockfile has no workspace importer {importer:?}"))
+        })?;
+        let packages = self.0.validated_importer_packages(importer)?;
+        let metadata = LockfileMetadata {
+            lockfile_version: self.0.metadata.lockfile_version,
+            resolved_with: Some(
+                self.0
+                    .metadata
+                    .resolved_with
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_RESOLVED_WITH.to_string()),
+            ),
+            auto_isolated_peer_conflicts: snapshot.auto_isolated_peer_conflicts,
+        };
+        crate::toml_writer::serialize_projected_importer_to_sink(
+            &metadata,
+            snapshot,
+            &packages,
+            &self.0.runtimes,
+            sink,
+        );
+        Ok(())
     }
 
     /// [`Self::update_workspace_importers`] at the newest version the result's

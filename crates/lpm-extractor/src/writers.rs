@@ -8,10 +8,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::thread::JoinHandle;
 
 pub(super) const MAX_ENTRY_BYTES: usize = 512 * 1024;
-pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const MAX_PENDING_ENTRIES: usize = 64;
 pub(crate) const DEFAULT_WRITER_ACTIVATION_MIN_FILES: usize = 256;
-const JOB_BATCH_MAX_FILES: usize = 8;
+const JOB_BATCH_MAX_FILES: usize = 16;
 const JOB_BATCH_MAX_BYTES: usize = 128 * 1024;
 const MAX_WRITER_POOLS: usize = 4;
 static ACTIVE_WRITER_POOLS: AtomicUsize = AtomicUsize::new(0);

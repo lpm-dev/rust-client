@@ -65,10 +65,10 @@ use super::local_source::{
     write_local_source_fingerprint,
 };
 use super::object_record::{
-    ObjectRecord, object_record_path, read_object_record, remove_object_record_best_effort,
-    replace_object_record, resolve_adopted_link_pkg_dir,
-    settle_object_record_after_publish_prepared, strip_object_metadata_names,
-    write_object_record_before_publish,
+    ObjectRecord, RecordFileIdentity, object_record_path, read_object_record,
+    remove_object_record_best_effort, replace_object_record, replace_object_record_with_identity,
+    resolve_adopted_link_pkg_dir, settle_object_record_after_publish_prepared,
+    strip_object_metadata_names, write_object_record_before_publish,
 };
 use super::tree_hash::{
     ClonePreservedDigests, ObjectTreeStats, StreamedTreeBuilder, TreeContentSchema,
@@ -145,6 +145,7 @@ fn file_takes_pipelined_decoder(reader: &std::io::BufReader<std::fs::File>) -> b
 
 enum TarballInput<'a> {
     Bytes(&'a [u8]),
+    OwnedBytes(Vec<u8>),
     File(std::io::BufReader<std::fs::File>),
     LocalFile {
         reader: &'a mut (dyn StreamingIntegrityReader + Send),
@@ -747,6 +748,10 @@ fn is_windows_sharing_or_access_denied(#[allow(unused_variables)] error: &std::i
     }
 }
 
+#[cfg(windows)]
+static WINDOWS_RENAME_RETRY_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Rename `src` to `dst`, retrying transient Windows Defender / Explorer
 /// `ERROR_ACCESS_DENIED` or `ERROR_SHARING_VIOLATION` errors only while `dst`
 /// does not already exist (so publish collisions fall through immediately).
@@ -767,6 +772,15 @@ fn rename_entry_with_retry(
                     let Some(ms) = delays.next() else {
                         return Err(error);
                     };
+                    let retries = WINDOWS_RENAME_RETRY_COUNT
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    tracing::debug!(
+                        target = %dst.display(),
+                        delay_ms = ms,
+                        total_retries = retries,
+                        "virtual store: retrying Windows rename after sharing/access error: {error}"
+                    );
                     std::thread::sleep(std::time::Duration::from_millis(ms));
                 }
                 result => return result,
@@ -890,6 +904,11 @@ pub struct ExtractedObject {
     path: PathBuf,
     source_sri: String,
     object_integrity: FreshObjectIntegrity,
+    /// Present when this process won the object publish rename and knows the
+    /// exact freshly written `ObjectRecord` and its on-disk identity, letting
+    /// direct-rename adoption verify via one `lstat` instead of re-reading JSON.
+    published_record: Option<Arc<ObjectRecord>>,
+    published_record_identity: Option<RecordFileIdentity>,
 }
 
 impl ExtractedObject {
@@ -986,11 +1005,26 @@ fn nanos_between(start: std::time::Instant, end: std::time::Instant) -> u64 {
     u64::try_from(end.duration_since(start).as_nanos()).unwrap_or(u64::MAX)
 }
 
+#[derive(Clone)]
+struct AdoptedPrecheck {
+    source_sri: String,
+    record_path: PathBuf,
+    record_stamp: super::warm_index::FileStamp,
+    snapshot_stamp: super::warm_index::FileStamp,
+    snapshot: super::integrity::TreeSnapshot,
+}
+
 struct WarmIndexCell {
     index: std::sync::OnceLock<std::sync::RwLock<super::warm_index::WarmLinkIndex>>,
     flush_lock: std::sync::Mutex<()>,
     pending_tombstones: std::sync::Mutex<Vec<[u8; 32]>>,
     scriptless_pkg_dirs: std::sync::RwLock<std::collections::HashSet<PathBuf>>,
+    /// One-install cache populated when `verify_adopted_object_reusable`
+    /// succeeds via its O(1) shallow-guard fast path, avoiding 2nd/3rd
+    /// redundant reads of `.lpm-tree-snapshot.json`, shallow guard `lstat`s,
+    /// `object.json`, and `resolve_adopted_link_details` in `link_entry_is_reusable`
+    /// and `record_warm_link_entry` during `first-warm` installs.
+    adopted_prechecks: std::sync::RwLock<std::collections::HashMap<PathBuf, AdoptedPrecheck>>,
 }
 
 impl WarmIndexCell {
@@ -1000,6 +1034,7 @@ impl WarmIndexCell {
             flush_lock: std::sync::Mutex::new(()),
             pending_tombstones: std::sync::Mutex::new(Vec::new()),
             scriptless_pkg_dirs: std::sync::RwLock::new(std::collections::HashSet::new()),
+            adopted_prechecks: std::sync::RwLock::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -1085,6 +1120,10 @@ pub struct Store {
     volume_is_apfs: Arc<std::sync::OnceLock<bool>>,
     #[cfg(target_os = "macos")]
     store_root_is_apfs: Arc<std::sync::OnceLock<bool>>,
+    /// Cached once both `objects/` and `links/` exist on Linux/macOS so
+    /// `uses_direct_link_rename` avoids two `lstat`s per package.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    objects_links_same_device: Arc<std::sync::OnceLock<bool>>,
     #[cfg(test)]
     object_publish_barriers: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
     #[cfg(test)]
@@ -1354,6 +1393,8 @@ impl Store {
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "macos")]
             store_root_is_apfs: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            objects_links_same_device: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
@@ -1421,6 +1462,8 @@ impl Store {
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "macos")]
             store_root_is_apfs: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            objects_links_same_device: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
@@ -1484,6 +1527,8 @@ impl Store {
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "macos")]
             store_root_is_apfs: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            objects_links_same_device: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
@@ -1540,6 +1585,8 @@ impl Store {
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "macos")]
             store_root_is_apfs: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            objects_links_same_device: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
@@ -1865,7 +1912,7 @@ impl Store {
         {
             let live_dir = super::warm_index::FileStamp::from_dir_path(&final_dir)?;
             if live_dir.dev != initial_final_dir_stamp.dev
-                || live_dir.ino != initial_final_dir_stamp.ino
+                || live_dir.ino_u128() != initial_final_dir_stamp.ino_u128()
             {
                 return None;
             }
@@ -1881,7 +1928,7 @@ impl Store {
             && let Some(new_stamp) = super::warm_index::FileStamp::from_file_path(&sidecar_path)
         {
             if new_stamp.dev != record.sidecar_stamp.dev
-                || new_stamp.ino != record.sidecar_stamp.ino
+                || new_stamp.ino_u128() != record.sidecar_stamp.ino_u128()
                 || new_stamp.size != record.sidecar_stamp.size
             {
                 return None;
@@ -1902,6 +1949,7 @@ impl Store {
         Some((final_dir, pkg_dir))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_warm_link_entry(
         &self,
         key: &GraphKey,
@@ -1909,6 +1957,8 @@ impl Store {
         source_sri: &str,
         deps: &[DepLink],
         freshly_populated: bool,
+        known_scriptless: bool,
+        adopted_precheck: Option<&AdoptedPrecheck>,
     ) {
         if key.is_unshared() || !self.warm_link_index_enabled() {
             return;
@@ -1917,15 +1967,22 @@ impl Store {
         if !freshly_populated && pkg_dir.join(LINK_BUILD_MARKER).symlink_metadata().is_ok() {
             return;
         }
-        let already_known_scriptless = self
-            .warm_index
-            .scriptless_pkg_dirs
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&pkg_dir);
+        let already_known_scriptless = known_scriptless
+            || self
+                .warm_index
+                .scriptless_pkg_dirs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&pkg_dir);
 
         if freshly_populated {
-            if !already_known_scriptless
+            if known_scriptless {
+                self.warm_index
+                    .scriptless_pkg_dirs
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(pkg_dir);
+            } else if !already_known_scriptless
                 && let Some((true, _)) =
                     super::warm_index::inspect_package_manifest_is_scriptless(&pkg_dir)
             {
@@ -2006,7 +2063,17 @@ impl Store {
             return;
         };
 
-        let (flags, object_record_stamp) = if let Ok(object_dir) = self.paths.object_dir(source_sri)
+        let (flags, object_record_stamp) = if let Some(precheck) = adopted_precheck
+            && precheck.source_sri == source_sri
+            && let Ok(object_dir) = self.paths.object_dir(source_sri)
+            && !super::integrity::is_real_directory(&object_dir)
+            && super::integrity::parent_is_real_dir(&precheck.record_path)
+            && let Some(rec_stamp) =
+                super::warm_index::FileStamp::from_file_path(&precheck.record_path)
+            && rec_stamp == precheck.record_stamp
+        {
+            (super::warm_index::FLAG_SELF_ADOPTED, rec_stamp)
+        } else if let Ok(object_dir) = self.paths.object_dir(source_sri)
             && !super::integrity::is_real_directory(&object_dir)
             && let Some(obj_rec) = super::object_record::read_object_record(&object_dir)
             && obj_rec.source_sri == source_sri
@@ -2057,7 +2124,13 @@ impl Store {
     }
 
     pub fn invalidate_warm_link_entry(&self, key: &GraphKey) {
-        let pkg_dir = link_entry_package_dir(&self.paths.link_dir(key), key);
+        let link_dir = self.paths.link_dir(key);
+        let pkg_dir = link_entry_package_dir(&link_dir, key);
+        self.warm_index
+            .adopted_prechecks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&link_dir);
         self.warm_index
             .scriptless_pkg_dirs
             .write()
@@ -2136,6 +2209,47 @@ impl Store {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Cheap lock-read check for whether `pkg_dir` was already verified
+    /// scriptless in this `Store`, avoiding cloning the full `HashSet<PathBuf>`
+    /// across workspace members.
+    pub fn is_verified_scriptless_pkg_dir(&self, pkg_dir: &Path) -> bool {
+        self.warm_index
+            .scriptless_pkg_dirs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(pkg_dir)
+    }
+
+    /// Fast `lstat`-only check for whether the warm-link index file exists on
+    /// disk without synchronously loading and decoding the index on an async
+    /// worker thread.
+    pub fn warm_link_index_file_exists(&self) -> bool {
+        if !self.warm_index_allowed() || super::warm_index::warm_index_disabled_by_env() {
+            return false;
+        }
+        if let Some(lock) = self.warm_index.index.get() {
+            return !lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty();
+        }
+        let path = self
+            .paths
+            .root()
+            .join(super::warm_index::WARM_INDEX_FILENAME);
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+    }
+
+    fn adopted_precheck_for(&self, link_dir: &Path, source_sri: &str) -> Option<AdoptedPrecheck> {
+        self.warm_index
+            .adopted_prechecks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(link_dir)
+            .filter(|entry| entry.source_sri == source_sri)
+            .cloned()
     }
 
     /// Lets tests exercise copying link entries early on whatever volume the
@@ -2235,6 +2349,28 @@ impl Store {
                     && current_guard
                         .matches_clone_capture(&recorded_guard, snapshot.cloned_after_nanos)))
         {
+            if let Ok(record_path) = super::object_record::object_record_path(object_dir)
+                && let Some(record_stamp) =
+                    super::warm_index::FileStamp::from_file_path(&record_path)
+                && let Some(snapshot_stamp) = super::warm_index::FileStamp::from_file_path(
+                    &link_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME),
+                )
+            {
+                self.warm_index
+                    .adopted_prechecks
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        link_dir.to_path_buf(),
+                        AdoptedPrecheck {
+                            source_sri: record.source_sri.clone(),
+                            record_path,
+                            record_stamp,
+                            snapshot_stamp,
+                            snapshot,
+                        },
+                    );
+            }
             return true;
         }
         let Ok(actual) = compute_tree_metadata_integrities(adopted) else {
@@ -2405,7 +2541,7 @@ impl Store {
             }
             // Reject distinct subvolumes/datasets (e.g. separate Btrfs
             // subvolumes or ZFS datasets for `objects/` and `links/`).
-            same_unix_device_if_both_present(&self.paths.objects_root(), &self.paths.links_root())
+            self.objects_and_links_same_unix_device()
         }
         #[cfg(target_os = "macos")]
         {
@@ -2429,7 +2565,7 @@ impl Store {
             if !fs_ok {
                 return false;
             }
-            same_unix_device_if_both_present(&self.paths.objects_root(), &self.paths.links_root())
+            self.objects_and_links_same_unix_device()
         }
         #[cfg(windows)]
         {
@@ -2461,6 +2597,25 @@ impl Store {
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             false
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn objects_and_links_same_unix_device(&self) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Some(&same) = self.objects_links_same_device.get() {
+            return same;
+        }
+        match (
+            std::fs::symlink_metadata(self.paths.objects_root()),
+            std::fs::symlink_metadata(self.paths.links_root()),
+        ) {
+            (Ok(ma), Ok(mb)) => {
+                let same = ma.dev() == mb.dev();
+                let _ = self.objects_links_same_device.set(same);
+                same
+            }
+            _ => true,
         }
     }
 
@@ -3230,6 +3385,11 @@ impl Store {
         }
         match rename_entry_with_retry(&promote_tmp, object_dir, &[5, 15, 50, 150]) {
             Ok(()) => {
+                self.warm_index
+                    .adopted_prechecks
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|_, precheck| precheck.source_sri != sri);
                 let mut restored = record.clone();
                 restored.adopted_link_pkg_dir = None;
                 restored.adopted_link_graph_key_digest = None;
@@ -3665,6 +3825,37 @@ impl Store {
         Ok((object, canonical_sri.to_string(), timings, verification_ms))
     }
 
+    /// Owned-buffer variant of [`Self::extract_object_from_bytes_with_fresh_integrity_timed`]
+    /// that drops the compressed `Vec<u8>` immediately after `libdeflate`
+    /// finishes, before the tar file-write walk begins.
+    pub fn extract_object_from_owned_bytes_with_fresh_integrity_timed(
+        &self,
+        tarball_bytes: Vec<u8>,
+        canonical_sri: &str,
+        expected_integrity: Option<&str>,
+    ) -> Result<(ExtractedObject, String, StageTimings, u128), LpmError> {
+        if Integrity::parse(canonical_sri)?.algorithm != HashAlgorithm::Sha512 {
+            return Err(LpmError::InvalidIntegrity(
+                "virtual-store object identity must use sha512".to_string(),
+            ));
+        }
+        let expected = expected_integrity
+            .filter(|expected| *expected != canonical_sri)
+            .map(Integrity::parse)
+            .transpose()?;
+        let verification_start = std::time::Instant::now();
+        if let Some(expected) = &expected {
+            expected.verify(&tarball_bytes)?;
+        }
+        let verification_ms = verification_start.elapsed().as_millis();
+        let (object, timings) = self.extract_object_from_input_with_policy(
+            canonical_sri,
+            TarballInput::OwnedBytes(tarball_bytes),
+            self.object_integrity_policy,
+        )?;
+        Ok((object, canonical_sri.to_string(), timings, verification_ms))
+    }
+
     fn extract_object_with_timings_and_policy(
         &self,
         sri: &str,
@@ -3750,6 +3941,8 @@ impl Store {
             path: object_dir.to_path_buf(),
             source_sri: sri.to_string(),
             object_integrity: FreshObjectIntegrity::new(object_integrity),
+            published_record: None,
+            published_record_identity: None,
         }))
     }
 
@@ -4035,6 +4228,14 @@ impl Store {
                         compute_entry_digests,
                     )
                 }
+                TarballInput::OwnedBytes(bytes) => {
+                    let owned = std::mem::take(bytes);
+                    lpm_extractor::extract_tarball_owned_private_staging_with_digest_mode(
+                        owned,
+                        tmp_dir,
+                        compute_entry_digests,
+                    )
+                }
                 TarballInput::File(reader) if pipeline_file => {
                     lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_with_digest_mode(
                         reader,
@@ -4093,6 +4294,16 @@ impl Store {
                 TarballInput::Bytes(bytes) => {
                     lpm_extractor::extract_tarball_private_staging_with_in_memory_inspector_and_digest_mode(
                         bytes,
+                        tmp_dir,
+                        compute_entry_digests,
+                        buffer_predicate,
+                        inspect_entry,
+                    )
+                }
+                TarballInput::OwnedBytes(bytes) => {
+                    let owned = std::mem::take(bytes);
+                    lpm_extractor::extract_tarball_owned_private_staging_with_in_memory_inspector_and_digest_mode(
+                        owned,
                         tmp_dir,
                         compute_entry_digests,
                         buffer_predicate,
@@ -4214,7 +4425,7 @@ impl Store {
                 Self::verify_streamed_integrity(*expected_integrity, &**reader)?;
                 Some(sha512)
             }
-            TarballInput::Bytes(_) | TarballInput::File(_) => None,
+            TarballInput::Bytes(_) | TarballInput::OwnedBytes(_) | TarballInput::File(_) => None,
         };
         strip_object_metadata_names(tmp_dir, &mut extracted)?;
         timings.extract_ms = extract_start.elapsed().as_millis();
@@ -4457,28 +4668,87 @@ impl Store {
             resume.wait();
         }
         // Hold the shared per-SRI adopt lock across publish rename + record
-        // settlement on Linux so a concurrent adopter cannot move `objects/<sri>`
-        // and write its adopted `ObjectRecord` before our settle step runs.
-        let _publish_adopt_read_lock = if record.is_some() {
+        // settlement when a pre-existing record was already present (rare
+        // collision path). When `write_object_record_before_publish`
+        // exclusively created `<sri>.json`, settlement checks `(dev, ino)`
+        // via a single `lstat` and only takes the adopt lock on the rare
+        // fallback path where the record disappeared or changed inode.
+        let needs_eager_adopt_lock = record
+            .as_ref()
+            .is_some_and(|(_, prepared)| !prepared.has_exclusive_identity());
+        let mut publish_adopt_read_lock = if needs_eager_adopt_lock {
             self.acquire_object_adopt_read_lock_or_readonly(sri)
                 .ok()
                 .flatten()
+        } else if record.is_some() {
+            // Peterson-style barrier against concurrent adopters: zero file
+            // creation / zero flock on uncontended cold installs (ENOENT),
+            // while strictly blocking our rename if an adopter already holds
+            // `adopt-<sri>.lock`.
+            self.wait_for_existing_object_adopt_lock(sri).ok().flatten()
         } else {
             None
         };
+        if publish_adopt_read_lock.is_some()
+            && let Some((record, prepared_record)) = &record
+            && !prepared_record.exclusively_created_record_intact()
+            && !super::object_record::has_object_record(&object_dir)
+        {
+            write_object_record_before_publish(&object_dir, record)?;
+        }
         tracing::event!(name: "rename_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let rename_start = std::time::Instant::now();
-        let rename_result = rename_entry_with_retry(tmp_dir, &object_dir, &[5, 15, 50, 150]);
+        let mut rename_result = rename_entry_with_retry(tmp_dir, &object_dir, &[5, 15, 50, 150]);
+        // If an unlocked publish lost the rename race, synchronize on the
+        // shared adopt lock and retry once before collision recovery so a
+        // concurrent adopter cannot move `objects/<sri>` mid-recovery.
+        if rename_result.is_err() && record.is_some() && publish_adopt_read_lock.is_none() {
+            publish_adopt_read_lock = self
+                .acquire_object_adopt_read_lock_or_readonly(sri)
+                .ok()
+                .flatten();
+            rename_result = rename_entry_with_retry(tmp_dir, &object_dir, &[5, 15, 50, 150]);
+        }
         timings.finalize_rename_ms = rename_start.elapsed().as_millis();
         tracing::event!(name: "rename_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = rename_result.is_ok());
         let result = match rename_result {
             Ok(()) => {
+                let mut published_record_identity = None;
                 if let Some((record, prepared_record)) = &record {
-                    settle_object_record_after_publish_prepared(
-                        &object_dir,
-                        record,
-                        prepared_record,
-                    )?;
+                    if prepared_record.has_exclusive_identity() {
+                        if prepared_record.exclusively_created_record_intact() {
+                            published_record_identity = prepared_record.created_identity();
+                        } else {
+                            if publish_adopt_read_lock.is_none() {
+                                publish_adopt_read_lock = self
+                                    .acquire_object_adopt_read_lock_or_readonly(sri)
+                                    .ok()
+                                    .flatten();
+                            }
+                            if super::integrity::is_real_directory(&object_dir) {
+                                settle_object_record_after_publish_prepared(
+                                    &object_dir,
+                                    record,
+                                    prepared_record,
+                                )?;
+                            } else if !read_object_record(&object_dir).is_some_and(|kept| {
+                                kept.source_sri == sri
+                                    && resolve_adopted_link_pkg_dir(self.paths.root(), &kept)
+                                        .is_some()
+                            }) {
+                                return Err(LpmError::Store(format!(
+                                    "virtual-store object directory disappeared during publish settlement at {}",
+                                    object_dir.display()
+                                )));
+                            }
+                        }
+                    } else {
+                        settle_object_record_after_publish_prepared(
+                            &object_dir,
+                            record,
+                            prepared_record,
+                        )?;
+                    }
                 }
                 #[cfg(unix)]
                 {
@@ -4514,6 +4784,8 @@ impl Store {
                     path: object_dir,
                     source_sri: sri.to_string(),
                     object_integrity,
+                    published_record: record.map(|(record, _)| Arc::new(record)),
+                    published_record_identity,
                 })
             }
             Err(error) => {
@@ -4559,9 +4831,12 @@ impl Store {
                     path: object_dir,
                     source_sri: sri.to_string(),
                     object_integrity: FreshObjectIntegrity::new(object_integrity),
+                    published_record: None,
+                    published_record_identity: None,
                 })
             }
         };
+        drop(publish_adopt_read_lock);
         timings.finalize_ms =
             early_finalize_ms.saturating_add(finalize_start.elapsed().as_millis());
         result.map(|object| (object, timings))
@@ -4805,6 +5080,7 @@ impl Store {
             request,
             None,
             None,
+            None,
             self.object_integrity_policy,
             None,
             false,
@@ -4829,6 +5105,7 @@ impl Store {
             request,
             None,
             None,
+            None,
             self.object_integrity_policy,
             Some(&mut post_stage),
             false,
@@ -4844,6 +5121,7 @@ impl Store {
         self.populate_link_entry_with_stage_hook(
             request,
             Some(verified_object_integrity),
+            None,
             None,
             self.object_integrity_policy,
             None,
@@ -4866,6 +5144,7 @@ impl Store {
             request,
             Some(verified_object_integrity),
             None,
+            None,
             self.object_integrity_policy,
             Some(&mut post_stage),
             false,
@@ -4884,6 +5163,7 @@ impl Store {
     {
         self.populate_link_entry_with_stage_hook(
             request,
+            None,
             None,
             None,
             self.object_integrity_policy,
@@ -4953,6 +5233,10 @@ impl Store {
             request,
             Some(fresh_object.object_integrity.as_verified()),
             Some(&fresh_object.object_integrity),
+            fresh_object
+                .published_record
+                .as_deref()
+                .zip(fresh_object.published_record_identity),
             self.object_integrity_policy,
             post_stage,
             false,
@@ -5096,17 +5380,20 @@ impl Store {
             request,
             verified_object_digest,
             fresh_object_digest,
+            None,
             policy,
             None,
             false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn populate_link_entry_with_stage_hook(
         &self,
         request: LinkEntryRequest,
         verified_object_digest: Option<&VerifiedObjectIntegrity>,
         fresh_object_digest: Option<&FreshObjectIntegrity>,
+        fresh_object_record: Option<(&ObjectRecord, RecordFileIdentity)>,
         policy: ObjectIntegrityPolicy,
         post_stage: Option<PostStageHook<'_>>,
         force_restage: bool,
@@ -5148,6 +5435,10 @@ impl Store {
                 existing_read_lock,
                 ExistingBuildEntryReadLock::ReadOnlyFilesystem
             );
+            let adopted_precheck = self.adopted_precheck_for(&final_dir, &source_sri);
+            let not_local_source = verified_object_digest
+                .and_then(VerifiedObjectIntegrity::uses_source_integrity)
+                .unwrap_or_else(|| !has_local_source_sentinel(&object_dir));
             let check_result = link_entry_is_reusable(
                 &final_dir,
                 &graph_key,
@@ -5161,6 +5452,7 @@ impl Store {
                 self.clone_trust(),
                 keeps_tool_output,
                 require_layout_snapshot,
+                adopted_precheck.as_ref(),
             );
             match check_result {
                 Ok(Some(hit))
@@ -5174,7 +5466,7 @@ impl Store {
                     if !require_layout_snapshot
                         && hit.warm_index_eligible
                         && policy == ObjectIntegrityPolicy::Source
-                        && !has_local_source_sentinel(&object_dir)
+                        && not_local_source
                     {
                         self.record_warm_link_entry(
                             &graph_key,
@@ -5182,6 +5474,8 @@ impl Store {
                             &source_sri,
                             &deps,
                             false,
+                            false,
+                            adopted_precheck.as_ref(),
                         );
                     }
                     return Ok(entry);
@@ -5223,7 +5517,7 @@ impl Store {
                                 if !require_layout_snapshot
                                     && hit.warm_index_eligible
                                     && policy == ObjectIntegrityPolicy::Source
-                                    && !has_local_source_sentinel(&object_dir)
+                                    && not_local_source
                                 {
                                     self.record_warm_link_entry(
                                         &graph_key,
@@ -5231,6 +5525,8 @@ impl Store {
                                         &source_sri,
                                         &deps,
                                         false,
+                                        false,
+                                        None,
                                     );
                                 }
                                 return Ok(entry);
@@ -5250,6 +5546,7 @@ impl Store {
                                 self.clone_trust(),
                                 keeps_tool_output,
                                 require_layout_snapshot,
+                                None,
                             )?
                         {
                             timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
@@ -5262,7 +5559,7 @@ impl Store {
                             if !require_layout_snapshot
                                 && reverified.warm_index_eligible
                                 && policy == ObjectIntegrityPolicy::Source
-                                && !has_local_source_sentinel(&object_dir)
+                                && not_local_source
                             {
                                 self.record_warm_link_entry(
                                     &graph_key,
@@ -5270,6 +5567,8 @@ impl Store {
                                     &source_sri,
                                     &deps,
                                     false,
+                                    false,
+                                    None,
                                 );
                             }
                             return Ok(entry);
@@ -5300,6 +5599,7 @@ impl Store {
                             self.clone_trust(),
                             keeps_tool_output,
                             require_layout_snapshot,
+                            None,
                         )?
                     {
                         timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
@@ -5348,6 +5648,7 @@ impl Store {
                     self.clone_trust(),
                     keeps_tool_output,
                     require_layout_snapshot,
+                    None,
                 )? {
                     let sidecar_mtime = hit.sidecar_mtime;
                     timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
@@ -5409,6 +5710,7 @@ impl Store {
                 .is_err()
             && super::warm_index::inspect_package_manifest_is_scriptless(&object_dir)
                 .is_some_and(|(scriptless, _)| scriptless);
+        let known_scriptless = can_try_direct_rename;
         // Acquire object-move and adopted-source build-entry read locks BEFORE
         // taking `_volume_populate_permit` so the lock order is strictly
         // `build_entry_lock(own) -> object_move_lock -> build_entry_read_lock(adopted) -> volume_populate_permit`,
@@ -5427,12 +5729,22 @@ impl Store {
             None
         };
         let original_adopt_record = if move_write_guard.is_some() && adopt_process_lock.is_some() {
-            read_object_record(&object_dir).filter(|record| {
-                record.adopted_link_pkg_dir.is_none()
-                    && record.source_sri == source_sri
-                    && record.object_integrity == source_object_integrity(&source_sri)
-                    && super::integrity::is_real_directory(&object_dir)
-            })
+            if let Some((fresh_rec, fresh_id)) = fresh_object_record
+                && fresh_rec.adopted_link_pkg_dir.is_none()
+                && fresh_rec.source_sri == source_sri
+                && fresh_rec.object_integrity == source_object_integrity(&source_sri)
+                && super::integrity::is_real_directory(&object_dir)
+                && fresh_id.matches_object_dir(&object_dir)
+            {
+                Some(fresh_rec.clone())
+            } else {
+                read_object_record(&object_dir).filter(|record| {
+                    record.adopted_link_pkg_dir.is_none()
+                        && record.source_sri == source_sri
+                        && record.object_integrity == source_object_integrity(&source_sri)
+                        && super::integrity::is_real_directory(&object_dir)
+                })
+            }
         } else {
             None
         };
@@ -5582,11 +5894,11 @@ impl Store {
             )));
         }
         #[cfg(target_os = "macos")]
-        let _volume_populate_permit = {
+        let _volume_populate_permit = move_write_guard.is_none().then(|| {
             let (permit, wait_ns) = timed_volume_populate_permit();
             timings.populate_gate_wait_ns = wait_ns;
             permit
-        };
+        });
         #[cfg(target_os = "linux")]
         let _volume_populate_permit =
             (move_write_guard.is_none() && self.needs_linux_populate_cap()).then(|| {
@@ -5665,6 +5977,7 @@ impl Store {
             staged_pkg_dir: PathBuf,
             original_record: ObjectRecord,
             adopted_record: ObjectRecord,
+            adopted_record_identity: Option<RecordFileIdentity>,
             moved: bool,
             armed: bool,
         }
@@ -5721,12 +6034,15 @@ impl Store {
                 graph_key.name()
             ));
             adopted_record.adopted_link_graph_key_digest = Some(graph_key.digest_hex());
-            if replace_object_record(&object_dir, &adopted_record).is_ok() {
+            if let Ok(adopted_record_identity) =
+                replace_object_record_with_identity(&object_dir, &adopted_record)
+            {
                 Some(DirectRenameGuard {
                     object_dir: &object_dir,
                     staged_pkg_dir: staged_pkg_dir.clone(),
                     original_record,
                     adopted_record,
+                    adopted_record_identity,
                     moved: false,
                     armed: true,
                 })
@@ -5830,13 +6146,12 @@ impl Store {
             }
         }
 
-        // Only strip any stray `.lpm-security.json` right before final atomic
-        // publish (after all fallible staging steps succeeded) so a rollback
-        // preserves `objects/<sri>` intact and we skip 3 absent-marker unlinks.
+        // Strip any `.lpm-security.json` that a concurrent security-enabled
+        // process may have backfilled between `can_try_direct_rename` and
+        // taking `move_write_guard`, right before final atomic publish.
         if did_direct_rename {
             let _ = std::fs::remove_file(staged_pkg_dir.join(".lpm-security.json"));
         }
-
         let rename_start = std::time::Instant::now();
         let replacing = stale_entry && final_dir.symlink_metadata().is_ok();
         // If we are replacing the link entry that currently holds the adopted
@@ -5890,13 +6205,19 @@ impl Store {
                 if let Some(guard) = rename_guard.as_mut() {
                     guard.disarm();
                     // Post-publish verification under the exclusive per-SRI
-                    // adopt lock: ensure `object.json` still matches our
-                    // adopted record (and wasn't removed or clobbered).
-                    if did_direct_rename
-                        && !super::integrity::is_real_directory(&object_dir)
-                        && read_object_record(&object_dir).as_ref() != Some(&guard.adopted_record)
-                    {
-                        let _ = replace_object_record(&object_dir, &guard.adopted_record);
+                    // adopt lock: verify via one `lstat` that our adopted
+                    // record is still intact (restoring it if a racing
+                    // prevalidator removed it during the move window).
+                    if did_direct_rename && !super::integrity::is_real_directory(&object_dir) {
+                        let record_intact = guard
+                            .adopted_record_identity
+                            .is_some_and(|id| id.matches_object_dir(&object_dir))
+                            || (guard.adopted_record_identity.is_none()
+                                && read_object_record(&object_dir).as_ref()
+                                    == Some(&guard.adopted_record));
+                        if !record_intact {
+                            let _ = replace_object_record(&object_dir, &guard.adopted_record);
+                        }
                     }
                 } else if replacing
                     && let (Some(mut self_record), Some(new_meta)) =
@@ -5918,7 +6239,15 @@ impl Store {
                     && !require_layout_snapshot
                     && policy == ObjectIntegrityPolicy::Source
                 {
-                    self.record_warm_link_entry(&graph_key, &final_dir, &source_sri, &deps, true);
+                    self.record_warm_link_entry(
+                        &graph_key,
+                        &final_dir,
+                        &source_sri,
+                        &deps,
+                        true,
+                        known_scriptless,
+                        None,
+                    );
                 }
                 Ok(LinkEntry {
                     link_dir: final_dir,
@@ -5959,6 +6288,7 @@ impl Store {
                         self.clone_trust(),
                         keeps_tool_output,
                         require_layout_snapshot,
+                        None,
                     )?
                 {
                     let sidecar_mtime = hit.sidecar_mtime;
@@ -7625,13 +7955,30 @@ fn populate_into(
 
     // Sibling-dep symlinks. Each lives next to the package (siblings
     // under the wrapper-level node_modules) — same shape as the
-    // existing isolated linker contract.
+    // existing isolated linker contract. Track created `@scope` dirs once
+    // per entry and, on Unix, use dirfd-relative `mkdirat`/`symlinkat`
+    // inside the private unpublished `node_modules` directory.
     let symlink_start = std::time::Instant::now();
     let mut package_tree_changed = false;
+    let mut ensured_scopes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    #[cfg(unix)]
+    let open_node_modules_fd = if !deps.is_empty() {
+        open_dir_nofollow_cloexec(&node_modules).ok()
+    } else {
+        None
+    };
     for dep in deps {
-        package_tree_changed |= dep.local == graph_key.name();
-        create_sibling_symlink(&node_modules, dep, graph_key)?;
+        let is_self_dep = dep.local == graph_key.name();
+        package_tree_changed |= is_self_dep;
+        #[cfg(unix)]
+        if !is_self_dep && let Some(ref dir_fd) = open_node_modules_fd {
+            create_sibling_symlink_at(dir_fd, &node_modules, dep, graph_key, &mut ensured_scopes)?;
+            continue;
+        }
+        create_sibling_symlink(&node_modules, dep, graph_key, &mut ensured_scopes)?;
     }
+    #[cfg(unix)]
+    drop(open_node_modules_fd);
     timings.symlink_ms = symlink_start.elapsed().as_millis();
 
     let snapshot_start = std::time::Instant::now();
@@ -7895,10 +8242,118 @@ fn clone_preserved_for_link<'a>(
     }
 }
 
-fn create_sibling_symlink(
+#[cfg(unix)]
+struct OwnedDirFd(std::os::fd::OwnedFd);
+
+#[cfg(unix)]
+fn open_dir_nofollow_cloexec(path: &Path) -> std::io::Result<OwnedDirFd> {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: `c_path` is NUL-terminated and valid for the duration of the syscall.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly opened owned file descriptor.
+    Ok(OwnedDirFd(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+}
+
+#[cfg(unix)]
+fn create_sibling_symlink_at<'a>(
+    dir_fd: &OwnedDirFd,
     node_modules: &Path,
-    dep: &DepLink,
+    dep: &'a DepLink,
     self_key: &GraphKey,
+    ensured_scopes: &mut std::collections::HashSet<&'a str>,
+) -> Result<(), LpmError> {
+    use std::os::fd::AsRawFd as _;
+    if let Err(why) = validate_name_for_path_join(&dep.local) {
+        return Err(LpmError::Store(format!(
+            "unsafe dependency local name {:?} in virtual-store link entry for {}: {why}",
+            dep.local,
+            self_key.dir_name()
+        )));
+    }
+    let raw_fd = dir_fd.0.as_raw_fd();
+    if let Some((scope, _)) = dep.local.split_once('/')
+        && ensured_scopes.insert(scope)
+    {
+        let c_scope = std::ffi::CString::new(scope.as_bytes()).map_err(|_| {
+            LpmError::Store(format!(
+                "unsafe dependency scope {:?} in virtual-store link entry for {}",
+                scope,
+                self_key.dir_name()
+            ))
+        })?;
+        // SAFETY: `raw_fd` is an open directory FD for private `tmp_dir/node_modules`,
+        // and `c_scope` is a valid NUL-terminated single path component.
+        let rc = unsafe { libc::mkdirat(raw_fd, c_scope.as_ptr(), 0o755) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(LpmError::Store(format!(
+                    "failed to create virtual-store sibling scope directory at {}: {err}",
+                    node_modules.join(scope).display()
+                )));
+            }
+            ensure_real_dir_or_create(&node_modules.join(scope), "sibling")?;
+        }
+    }
+    let ascents = depth_of_local(&dep.local) + 2;
+    let target_dir_name = dep.target.dir_name();
+    let target_name = dep.target.name();
+    let mut target = String::with_capacity(
+        ascents * 3 + target_dir_name.len() + LINK_NODE_MODULES.len() + target_name.len() + 3,
+    );
+    for _ in 0..ascents {
+        target.push_str("../");
+    }
+    target.push_str(target_dir_name);
+    target.push('/');
+    target.push_str(LINK_NODE_MODULES);
+    target.push('/');
+    target.push_str(target_name);
+
+    let c_target = std::ffi::CString::new(target.as_bytes()).map_err(|_| {
+        LpmError::Store(format!(
+            "unsafe symlink target {:?} in virtual-store link entry for {}",
+            target,
+            self_key.dir_name()
+        ))
+    })?;
+    let c_link = std::ffi::CString::new(dep.local.as_bytes()).map_err(|_| {
+        LpmError::Store(format!(
+            "unsafe dependency local name {:?} in virtual-store link entry for {}",
+            dep.local,
+            self_key.dir_name()
+        ))
+    })?;
+    // SAFETY: `raw_fd` is open and both `c_target` and `c_link` are valid NUL-terminated strings.
+    let rc = unsafe { libc::symlinkat(c_target.as_ptr(), raw_fd, c_link.as_ptr()) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(LpmError::Store(format!(
+            "failed to create virtual-store sibling symlink {} → {} (self={}): {e}",
+            node_modules.join(&dep.local).display(),
+            target,
+            self_key.dir_name()
+        )));
+    }
+    Ok(())
+}
+
+fn create_sibling_symlink<'a>(
+    node_modules: &Path,
+    dep: &'a DepLink,
+    self_key: &GraphKey,
+    ensured_scopes: &mut std::collections::HashSet<&'a str>,
 ) -> Result<(), LpmError> {
     let (link_path, target) = sibling_link_paths(node_modules, dep, self_key)?;
     if dep.local == self_key.name() {
@@ -7906,6 +8361,10 @@ fn create_sibling_symlink(
         nested.push(LINK_NODE_MODULES);
         ensure_real_dir_or_create(&nested, "same-name dependency node_modules")?;
         ensure_sibling_parent_dir(&nested, &link_path, "same-name sibling")?;
+    } else if let Some((scope, _)) = dep.local.split_once('/') {
+        if ensured_scopes.insert(scope) {
+            ensure_sibling_parent_dir(node_modules, &link_path, "sibling")?;
+        }
     } else {
         ensure_sibling_parent_dir(node_modules, &link_path, "sibling")?;
     }
@@ -8283,6 +8742,7 @@ fn link_entry_is_reusable(
     clone_trust: CloneTrust,
     keeps_tool_output: bool,
     require_layout_snapshot: bool,
+    adopted_precheck: Option<&AdoptedPrecheck>,
 ) -> Result<Option<LinkEntryReuseHit>, LpmError> {
     harden_tier_of(dir, "links")?;
     let Some((sidecar, sidecar_mtime)) = LinkMeta::read_from_with_mtime_if_present(dir)? else {
@@ -8328,6 +8788,31 @@ fn link_entry_is_reusable(
     pkg_probe.pop();
     pkg_probe.push(LINK_BUILD_MARKER);
     let source_shallow_eligible = source_policy && pkg_probe.symlink_metadata().is_err();
+    // Fast path for `first-warm` self-adopted entries: verify that the
+    // on-disk snapshot file stamp is unchanged since prevalidation and re-check
+    // the live shallow guard (reusing `prechecked_pkg_json_meta` — 1 `lstat`),
+    // avoiding re-reading and re-parsing `.lpm-tree-snapshot.json`.
+    if source_shallow_eligible
+        && !require_layout_snapshot
+        && let Some(precheck) = adopted_precheck
+        && precheck.snapshot.content_integrity == expected.as_ref()
+        && precheck.snapshot.layout_content_integrity.is_none()
+        && precheck.snapshot.metadata_basis == MetadataBasis::Strict
+        && super::warm_index::FileStamp::from_file_path(
+            &dir.join(super::integrity::TREE_SNAPSHOT_FILENAME),
+        ) == Some(precheck.snapshot_stamp)
+        && let Some(recorded) = precheck.snapshot.shallow_guard()
+        && let Some(live_guard) = read_shallow_package_guard_with_pkg_json_meta(
+            &package_dir,
+            prechecked_pkg_json_meta.as_ref(),
+        )
+        && ((clone_trust.non_racy_guard && live_guard.matches_non_racy(&recorded))
+            || (clone_trust.guard
+                && live_guard
+                    .matches_clone_capture(&recorded, precheck.snapshot.cloned_after_nanos)))
+    {
+        return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+    }
     // Local-source objects enforce Tree integrity even under default Source
     // policy, so restored-store ctime relaxation only applies when this entry's
     // effective policy is Source.
@@ -9547,15 +10032,6 @@ fn windows_volume_serial(path: &Path) -> Option<u32> {
 fn same_windows_volume_if_both_present(a: &Path, b: &Path) -> bool {
     match (windows_volume_serial(a), windows_volume_serial(b)) {
         (Some(sa), Some(sb)) => sa == sb,
-        _ => true,
-    }
-}
-
-#[cfg(unix)]
-fn same_unix_device_if_both_present(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
-        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
         _ => true,
     }
 }

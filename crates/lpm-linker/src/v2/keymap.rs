@@ -303,110 +303,245 @@ fn linked_digests_with_sources(
                 .rposition(|&member| member == index)
                 .expect("a target stays open until its cycle completes");
             let members = open.split_off(start);
-            let closure = closure_digest(
-                targets,
-                &by_instance,
-                &members,
-                &completed,
-                own_digests,
-                encoded_sources,
-                &digests,
-                &mut edges_scratch,
-            );
-            for member in members {
-                completed[member] = true;
-                digests[member] = GraphKey::linked_digest(&own_digests[member], &closure);
+            if let [member] = members.as_slice() {
+                let closure = singleton_closure_digest(
+                    targets,
+                    &by_instance,
+                    *member,
+                    &completed,
+                    encoded_sources,
+                    &digests,
+                    &mut edges_scratch,
+                );
+                completed[*member] = true;
+                digests[*member] = GraphKey::linked_digest(&own_digests[*member], &closure);
+            } else {
+                write_scc_digests(
+                    targets,
+                    &by_instance,
+                    &members,
+                    &completed,
+                    own_digests,
+                    encoded_sources,
+                    &mut digests,
+                    &mut edges_scratch,
+                );
+                for member in members {
+                    completed[member] = true;
+                }
             }
         }
     }
     digests
 }
 
-/// The closure digest of the targets in `members`: one target on no cycle,
-/// or every target of one cycle. The members are not completed yet, which
-/// tells the targets they link to outside the cycle from each other.
+/// The closure digest of one target on no cycle.
 #[allow(clippy::too_many_arguments)]
-fn closure_digest<'a>(
+fn singleton_closure_digest<'a>(
     targets: &'a [Arc<V2Target>],
     by_instance: &HashMap<PackageInstanceId, usize>,
-    members: &[usize],
+    member: usize,
     completed: &[bool],
-    own_digests: &[[u8; 32]],
     encoded_sources: &[EncodedSource],
     digests: &[[u8; 32]],
     edges: &mut Vec<(u8, &'a str, [u8; 32])>,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"lpm-link-closure-v2\0");
-    if let [member] = members {
-        hasher.update([0]);
-        let target = &targets[*member];
-        encoded_sources[*member].hash_into(&mut hasher);
-        edges.clear();
-        edges.reserve(target.dependency_targets.len() + target.peer_targets.len());
+    hasher.update([0]);
+    let target = &targets[member];
+    encoded_sources[member].hash_into(&mut hasher);
+    edges.clear();
+    edges.reserve(target.dependency_targets.len() + target.peer_targets.len());
+    for (edge_kind, map) in [
+        (0u8, &target.dependency_targets),
+        (1u8, &target.peer_targets),
+    ] {
+        for (slot, instance_id) in map {
+            match by_instance.get(instance_id).copied() {
+                Some(other) if other == member => {
+                    edges.push((edge_kind + 2, slot.as_str(), [0u8; 32]));
+                }
+                Some(other) if completed[other] => {
+                    edges.push((edge_kind, slot.as_str(), digests[other]));
+                }
+                _ => {
+                    edges.push((edge_kind + 4, slot.as_str(), *instance_id.as_bytes()));
+                }
+            }
+        }
+    }
+    edges.sort_unstable();
+    for &(kind, slot, target_digest) in edges.iter() {
+        hasher.update([kind]);
+        hasher.update((slot.len() as u64).to_le_bytes());
+        hasher.update(slot.as_bytes());
+        hasher.update(target_digest);
+    }
+    hasher.finalize().into()
+}
+
+/// Compute canonical, instance-ID-independent digests for every target in a
+/// multi-member strongly connected component.
+///
+/// Each outgoing edge from a package is uniquely identified by `(edge_kind, slot)`,
+/// so a deterministic BFS rooted at `member` following sorted `(edge_kind, slot)`
+/// intra-SCC edges visits all `m` members in an exact canonical order that depends
+/// only on the labeled cycle structure and external closure digests — never on
+/// BFS-path-dependent `PackageInstanceId`s. Two workspace members resolving the
+/// same cycle therefore share identical `GraphKey`s, while asymmetric instances
+/// of the same package inside one cycle remain distinct.
+#[allow(clippy::too_many_arguments)]
+fn write_scc_digests<'a>(
+    targets: &'a [Arc<V2Target>],
+    by_instance: &HashMap<PackageInstanceId, usize>,
+    members: &[usize],
+    completed: &[bool],
+    own_digests: &[[u8; 32]],
+    encoded_sources: &[EncodedSource],
+    digests: &mut [[u8; 32]],
+    external_edges: &mut Vec<(u8, &'a str, [u8; 32])>,
+) {
+    let m = members.len();
+    let local_index: HashMap<usize, usize> = members
+        .iter()
+        .enumerate()
+        .map(|(local, &member)| (member, local))
+        .collect();
+    let mut local_sigs: Vec<[u8; 32]> = Vec::with_capacity(m);
+    let mut intra_edges: Vec<Vec<(u8, &'a str, usize)>> = Vec::with_capacity(m);
+
+    for &member in members {
+        let target = &targets[member];
+        external_edges.clear();
+        let mut intra: Vec<(u8, &'a str, usize)> = Vec::new();
         for (edge_kind, map) in [
             (0u8, &target.dependency_targets),
             (1u8, &target.peer_targets),
         ] {
             for (slot, instance_id) in map {
                 match by_instance.get(instance_id).copied() {
-                    Some(other) if other == *member => {
-                        edges.push((edge_kind + 2, slot.as_str(), [0u8; 32]));
-                    }
                     Some(other) if completed[other] => {
-                        edges.push((edge_kind, slot.as_str(), digests[other]));
+                        external_edges.push((edge_kind, slot.as_str(), digests[other]));
                     }
-                    _ => {
-                        edges.push((edge_kind + 4, slot.as_str(), *instance_id.as_bytes()));
+                    Some(other) => {
+                        if let Some(&local_other) = local_index.get(&other) {
+                            intra.push((edge_kind, slot.as_str(), local_other));
+                        } else {
+                            external_edges.push((
+                                edge_kind + 4,
+                                slot.as_str(),
+                                *instance_id.as_bytes(),
+                            ));
+                        }
+                    }
+                    None => {
+                        external_edges.push((
+                            edge_kind + 4,
+                            slot.as_str(),
+                            *instance_id.as_bytes(),
+                        ));
                     }
                 }
             }
         }
-        edges.sort_unstable();
-        for &(kind, slot, target_digest) in edges.iter() {
-            hasher.update([kind]);
-            hasher.update((slot.len() as u64).to_le_bytes());
-            hasher.update(slot.as_bytes());
-            hasher.update(target_digest);
+        external_edges.sort_unstable();
+        intra.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+
+        let mut node_hasher = Sha256::new();
+        node_hasher.update(b"lpm-link-scc-node-v1\0");
+        node_hasher.update(own_digests[member]);
+        encoded_sources[member].hash_into(&mut node_hasher);
+        node_hasher.update((external_edges.len() as u64).to_le_bytes());
+        for &(kind, slot, target_digest) in external_edges.iter() {
+            node_hasher.update([kind]);
+            node_hasher.update((slot.len() as u64).to_le_bytes());
+            node_hasher.update(slot.as_bytes());
+            node_hasher.update(target_digest);
+        }
+        local_sigs.push(node_hasher.finalize().into());
+        intra_edges.push(intra);
+    }
+
+    let mut assigned = vec![usize::MAX; m];
+    let mut order = Vec::with_capacity(m);
+
+    // Fast path (`O(V log V + E)`): when any local signature in the SCC is
+    // unique (virtually all real npm cycles, even when the global minimum
+    // ties), pick the lexicographically smallest *unique* signature as the
+    // canonical root, run a single BFS from that root, and derive each
+    // member's closure digest from `(component_digest, canonical_bfs_index)`.
+    // Fall back to per-member rooted BFS (`O(V (V + E))`) only when every
+    // signature in the SCC is duplicated.
+    let mut ranked: Vec<([u8; 32], usize)> = local_sigs
+        .iter()
+        .enumerate()
+        .map(|(idx, &sig)| (sig, idx))
+        .collect();
+    ranked.sort_unstable_by_key(|a| a.0);
+    let mut unique_root: Option<usize> = None;
+    let mut i = 0usize;
+    while i < ranked.len() {
+        let sig = ranked[i].0;
+        let mut j = i + 1;
+        while j < ranked.len() && ranked[j].0 == sig {
+            j += 1;
+        }
+        if j - i == 1 {
+            unique_root = Some(ranked[i].1);
+            break;
+        }
+        i = j;
+    }
+
+    let hash_rooted_bfs =
+        |start_local: usize, assigned: &mut [usize], order: &mut Vec<usize>, tag: u8| -> [u8; 32] {
+            assigned.fill(usize::MAX);
+            order.clear();
+            assigned[start_local] = 0;
+            order.push(start_local);
+
+            let mut hasher = Sha256::new();
+            hasher.update(b"lpm-link-closure-v3\0");
+            hasher.update([tag]);
+            hasher.update((m as u64).to_le_bytes());
+
+            let mut q = 0usize;
+            while q < order.len() {
+                let u = order[q];
+                q += 1;
+                hasher.update(local_sigs[u]);
+                hasher.update((intra_edges[u].len() as u64).to_le_bytes());
+                for &(kind, slot, v) in &intra_edges[u] {
+                    if assigned[v] == usize::MAX {
+                        assigned[v] = order.len();
+                        order.push(v);
+                    }
+                    hasher.update([kind]);
+                    hasher.update((slot.len() as u64).to_le_bytes());
+                    hasher.update(slot.as_bytes());
+                    hasher.update((assigned[v] as u64).to_le_bytes());
+                }
+            }
+            hasher.finalize().into()
+        };
+
+    if let Some(root) = unique_root {
+        let component_digest = hash_rooted_bfs(root, &mut assigned, &mut order, 2);
+        for (local, &member) in members.iter().enumerate() {
+            let mut member_hasher = Sha256::new();
+            member_hasher.update(b"lpm-link-closure-v3-member\0");
+            member_hasher.update(component_digest);
+            member_hasher.update((assigned[local] as u64).to_le_bytes());
+            let closure: [u8; 32] = member_hasher.finalize().into();
+            digests[member] = GraphKey::linked_digest(&own_digests[member], &closure);
         }
     } else {
-        let mut sorted = members.to_vec();
-        sorted.sort_unstable_by_key(|&member| targets[member].instance_id);
-        hasher.update([1]);
-        hasher.update((sorted.len() as u64).to_le_bytes());
-        for &member in &sorted {
-            let target = &targets[member];
-            hasher.update(target.instance_id.as_bytes());
-            hasher.update(own_digests[member]);
-            encoded_sources[member].hash_into(&mut hasher);
-            edges.clear();
-            edges.reserve(target.dependency_targets.len() + target.peer_targets.len());
-            for (edge_kind, map) in [
-                (0u8, &target.dependency_targets),
-                (1u8, &target.peer_targets),
-            ] {
-                for (slot, instance_id) in map {
-                    match by_instance.get(instance_id).copied() {
-                        Some(other) if completed[other] => {
-                            edges.push((edge_kind, slot.as_str(), digests[other]));
-                        }
-                        _ => {
-                            edges.push((edge_kind + 2, slot.as_str(), *instance_id.as_bytes()));
-                        }
-                    }
-                }
-            }
-            edges.sort_unstable();
-            hasher.update((edges.len() as u64).to_le_bytes());
-            for &(kind, slot, target_digest) in edges.iter() {
-                hasher.update([kind]);
-                hasher.update((slot.len() as u64).to_le_bytes());
-                hasher.update(slot.as_bytes());
-                hasher.update(target_digest);
-            }
+        for (start_local, &start_member) in members.iter().enumerate() {
+            let closure = hash_rooted_bfs(start_local, &mut assigned, &mut order, 1);
+            digests[start_member] = GraphKey::linked_digest(&own_digests[start_member], &closure);
         }
     }
-    hasher.finalize().into()
 }
 
 impl KeyMap {
@@ -1055,5 +1190,72 @@ mod tests {
         for node in &original {
             assert_eq!(before.get_for(node), restored.get_for(node));
         }
+    }
+
+    #[test]
+    fn isomorphic_cycles_with_different_instance_ids_share_graph_keys() {
+        let build_member_graph = |tag: &str| {
+            let mut root = graph_node("consumer");
+            root.instance_id = PackageInstanceId::derive("consumer", "1.0.0", "registry+npm", tag);
+            let mut a = graph_node("readable-stream");
+            a.instance_id =
+                PackageInstanceId::derive("readable-stream", "1.0.0", "registry+npm", tag);
+            let mut b = graph_node("string-decoder");
+            b.instance_id =
+                PackageInstanceId::derive("string-decoder", "1.0.0", "registry+npm", tag);
+            root.dependency_targets
+                .insert("readable-stream".to_owned(), a.instance_id);
+            a.dependency_targets
+                .insert("string-decoder".to_owned(), b.instance_id);
+            b.dependency_targets
+                .insert("readable-stream".to_owned(), a.instance_id);
+            [Arc::new(root), Arc::new(a), Arc::new(b)]
+        };
+
+        let member_one = build_member_graph("apps/nextjs");
+        let member_two = build_member_graph("apps/expo");
+        let keys_one = keys_of(&member_one, None);
+        let keys_two = keys_of(&member_two, None);
+
+        for i in 0..3 {
+            assert_eq!(
+                keys_one.get_for(&member_one[i]),
+                keys_two.get_for(&member_two[i]),
+                "member {i} of isomorphic cycle must share the same GraphKey across workspace members"
+            );
+        }
+    }
+
+    #[test]
+    fn asymmetric_same_package_nodes_in_one_cycle_keep_distinct_keys() {
+        let mut a1 = graph_node("shared");
+        a1.instance_id = PackageInstanceId::derive("shared", "1.0.0", "registry+npm", "slot-1");
+        let mut a2 = graph_node("shared");
+        a2.instance_id = PackageInstanceId::derive("shared", "1.0.0", "registry+npm", "slot-2");
+        let mut b = graph_node("helper");
+        b.instance_id = PackageInstanceId::derive("helper", "1.0.0", "registry+npm", "b");
+        b.source_sri = "sha512-helper-b".to_owned();
+        let mut c = graph_node("helper");
+        c.instance_id = PackageInstanceId::derive("helper", "1.0.0", "registry+npm", "c");
+        c.source_sri = "sha512-helper-c".to_owned();
+
+        // Cycle: a1 -> b -> a2 -> c -> a1
+        // a1 and a2 have identical own_digest and encoded_source, but link to different helpers.
+        a1.dependency_targets
+            .insert("helper".to_owned(), b.instance_id);
+        b.dependency_targets
+            .insert("shared".to_owned(), a2.instance_id);
+        a2.dependency_targets
+            .insert("helper".to_owned(), c.instance_id);
+        c.dependency_targets
+            .insert("shared".to_owned(), a1.instance_id);
+
+        let graph = [Arc::new(a1), Arc::new(a2), Arc::new(b), Arc::new(c)];
+        let map = keys_of(&graph, None);
+        assert_ne!(
+            map.get_for(&graph[0]),
+            map.get_for(&graph[1]),
+            "asymmetric duplicate-coordinate nodes inside one SCC must not collide"
+        );
     }
 }

@@ -322,7 +322,7 @@ impl GraphKey {
     /// changes — older wrappers will produce different keys and naturally
     /// GC. An install records it as what the project was last linked with,
     /// since an entry written under another schema is not found again.
-    pub const SCHEMA_VERSION: &'static str = "6";
+    pub const SCHEMA_VERSION: &'static str = "7";
 
     /// Length of the directory-name suffix in hex chars (16 = 64 bits
     /// of the BLAKE3 digest, ~10⁻¹⁹ collision probability for 10⁹ keys).

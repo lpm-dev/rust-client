@@ -306,7 +306,8 @@ pub(super) struct OnlineLifecyclePrepareInput<'a> {
     pub(super) materialized: &'a [lpm_linker::MaterializedPackage],
     pub(super) package: &'a lpm_workspace::PackageJson,
     pub(super) store: &'a lpm_store::PackageStore,
-    pub(super) baseline_index: Option<&'a lpm_store::V2BaselineIndex>,
+    pub(super) uses_virtual_store: bool,
+    pub(super) baseline_index: &'a (dyn Fn() -> Option<&'a lpm_store::V2BaselineIndex> + Sync),
     pub(super) used_lockfile: bool,
     pub(super) script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
     pub(super) advisor_override: Option<&'a str>,
@@ -314,7 +315,7 @@ pub(super) struct OnlineLifecyclePrepareInput<'a> {
     pub(super) auto_build: bool,
     pub(super) json_output: bool,
     pub(super) lpm_root: &'a lpm_common::LpmRoot,
-    pub(super) scriptless_pkg_dirs: Option<&'a HashSet<PathBuf>>,
+    pub(super) scriptless_store: Option<&'a lpm_store::v2::Store>,
     pub(super) blocked_set_prefetch: Option<&'a BlockedSetMetadataPrefetch>,
 }
 
@@ -344,6 +345,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
         materialized,
         package,
         store,
+        uses_virtual_store,
         baseline_index,
         used_lockfile,
         script_policy_override,
@@ -352,7 +354,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
         auto_build,
         json_output,
         lpm_root,
-        scriptless_pkg_dirs,
+        scriptless_store,
         blocked_set_prefetch,
     } = input;
 
@@ -365,7 +367,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
         store,
         packages,
         materialized,
-        baseline_index.is_some(),
+        uses_virtual_store,
     )?;
     let blocked_metadata_start = std::time::Instant::now();
     let mut blocked_metadata_ms = 0u128;
@@ -473,7 +475,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
             &requested_capabilities,
             &user_bound,
             advisor_session.as_ref().map(|s| s.approvals()),
-            baseline_index,
+            baseline_index(),
             Some(&registry_packages),
         )
     };
@@ -500,7 +502,8 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
             ),
             execution_exclusions: None,
             registry_packages: Some(&registry_packages),
-            scriptless_pkg_dirs,
+            scriptless_pkg_dirs: None,
+            scriptless_store,
         },
     )?;
     tracing::debug!(
@@ -666,6 +669,7 @@ pub(super) async fn run_online_auto_build_phase(
                 execution_exclusions: Some(&execution_exclusions),
                 registry_packages: Some(&registry_packages(packages)),
                 scriptless_pkg_dirs: None,
+                scriptless_store: None,
             },
         )?;
     }

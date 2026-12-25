@@ -410,8 +410,8 @@ impl RegistryClient {
             // wide static windows plus 64 KiB frames cut DATA-frame overhead 4x
             // and let multi-MiB transfers stream at full rate immediately.
             b = b
-                .http2_initial_stream_window_size(2 * 1024 * 1024)
-                .http2_initial_connection_window_size(16 * 1024 * 1024)
+                .http2_initial_stream_window_size(1024 * 1024)
+                .http2_initial_connection_window_size(8 * 1024 * 1024)
                 .http2_max_frame_size(Some(64 * 1024));
         }
         if !use_preconfigured_tls {

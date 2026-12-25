@@ -29,6 +29,35 @@ pub(super) fn write_post_install_hash_with_proof(
         workspace_lockfile::release_active_projection_content();
         return;
     }
+    if let Some(projection) = workspace_lockfile::active_workspace_projection_for_hash() {
+        let dependency_engine_key = dependency_engine_policy.freshness_key_from_flags(
+            projection.version_ok,
+            projection.version_ok
+                && (projection.has_dep_node_engines
+                    || workspace_has_member_node_engines(project_dir)),
+        );
+        let node_runtime_fingerprint = match dependency_engine_key.as_str() {
+            "none" | "legacy" => None,
+            _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
+        };
+        if let Err(e) = write_post_install_hash_for_workspace_projection(
+            project_dir,
+            linker_mode,
+            object_integrity_policy,
+            security_analysis_policy,
+            &dependency_engine_key,
+            node_runtime_fingerprint,
+            release_age_policy_key,
+            projection,
+        ) {
+            tracing::warn!(
+                "failed to write `.lpm/install-hash` after install ({e}) — \
+                 the next freshness check will fall through to the slow path"
+            );
+        }
+        workspace_lockfile::release_active_projection_content();
+        return;
+    }
     let lock = workspace_lockfile::active_lockfile_snapshot(project_dir);
     let dependency_engine_key = dependency_engine_policy.freshness_key_with_extra_constraints(
         &lock.content,
@@ -56,6 +85,71 @@ pub(super) fn write_post_install_hash_with_proof(
     }
     drop(lock);
     workspace_lockfile::release_active_projection_content();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_post_install_hash_for_workspace_projection(
+    project_dir: &Path,
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
+    security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
+    dependency_engine_key: &str,
+    node_runtime_fingerprint: Option<&str>,
+    release_age_policy_key: Option<&str>,
+    projection: workspace_lockfile::ActiveWorkspaceProjectionHash,
+) -> std::io::Result<()> {
+    let pkg = crate::install_state::read_text_regular_file_capped_with_stamp(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .map(|(pkg, _)| pkg)
+    .unwrap_or_default();
+    let file_link_bytes = crate::install_state::collect_installed_file_link_manifest_bytes(
+        project_dir,
+        &pkg,
+        lpm_store::StoreVersion::from_env(),
+    );
+    let platform = lpm_store::v2::PlatformTuple::current();
+    let mut stream_err: Option<lpm_lockfile::LockfileError> = None;
+    let hash = crate::install_state::compute_install_hash_v10_streamed(
+        &pkg,
+        |hasher| {
+            if let Err(err) = (projection.stream_projection)(hasher) {
+                stream_err = Some(err);
+            }
+        },
+        file_link_bytes.as_ref(),
+        linker_mode,
+        object_integrity_policy,
+        &platform,
+        crate::install_state::InstallHashContext {
+            dependency_engine_key,
+            security_analysis_policy,
+        },
+    );
+    if let Some(err) = stream_err {
+        return Err(std::io::Error::other(format!(
+            "failed to stream projected lockfile for install-hash: {err}"
+        )));
+    }
+    let libc_answers_key = libc_answers_key_for(&projection.path);
+    crate::install_state::write_install_hash_with_known_runtime_state_and_mtime_policy(
+        project_dir,
+        &hash,
+        linker_mode,
+        object_integrity_policy,
+        &platform,
+        dependency_engine_key,
+        crate::install_state::KnownInstallHashRuntimeState {
+            lockfile_path: &projection.path,
+            node_runtime_fingerprint,
+            security_analysis_policy,
+            sync_noop_proof: None,
+            release_age_policy_key,
+            libc_answers_key: libc_answers_key.as_deref(),
+        },
+        crate::install_state::InstallHashMtimePolicy::Disable,
+    )
 }
 
 #[cfg(test)]
