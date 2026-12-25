@@ -1127,7 +1127,9 @@ enum PendingDiskFileState {
         restored_digest: String,
         backup_path: PathBuf,
     },
-    Deleted,
+    Deleted {
+        removal_index: usize,
+    },
 }
 
 #[expect(
@@ -1226,7 +1228,7 @@ fn plan_file_removals(
         let (exists, current_digest) = match prior_pending_pos
             .and_then(|idx| pending_disk_files.get(&manifest_id).map(|b| &b[idx].1))
         {
-            Some(PendingDiskFileState::Deleted) => (false, None),
+            Some(PendingDiskFileState::Deleted { .. }) => (false, None),
             Some(PendingDiskFileState::Restored {
                 restored_digest, ..
             }) => (true, Some(restored_digest.clone())),
@@ -1283,10 +1285,14 @@ fn plan_file_removals(
                             removal_index,
                             backup_path: old_backup,
                             ..
-                        } = std::mem::replace(state, PendingDiskFileState::Deleted)
+                        } = std::mem::replace(
+                            state,
+                            PendingDiskFileState::Deleted { removal_index: 0 },
+                        )
                         else {
                             unreachable!()
                         };
+                        *state = PendingDiskFileState::Deleted { removal_index };
                         let expected = fingerprint(&old_backup, pending_backup_sources)?;
                         pending_backup_sources.insert(old_backup.clone(), None);
                         backup_mutations.push(PlannedBackupMutation::Delete {
@@ -1334,24 +1340,21 @@ fn plan_file_removals(
                             original_mode,
                         };
                     }
-                    (Some(PendingDiskFileState::Deleted), FileRemoval::Delete) => {}
+                    (Some(PendingDiskFileState::Deleted { .. }), FileRemoval::Delete) => {}
                     (
-                        Some(state @ PendingDiskFileState::Deleted),
+                        Some(state @ PendingDiskFileState::Deleted { .. }),
                         FileRemoval::Restore {
                             backup: new_backup,
                             original_mode,
                         },
                     ) => {
-                        let removal_index = all_file_removals.len();
-                        all_file_removals.push(PlannedFileRemoval {
-                            manifest_path: manifest_path.clone(),
-                            destination: destination.clone(),
-                            expected_destination: destination_state,
-                            operation: FileRemoval::Restore {
-                                backup: new_backup.clone(),
-                                original_mode,
-                            },
-                        });
+                        let PendingDiskFileState::Deleted { removal_index } = *state else {
+                            unreachable!()
+                        };
+                        all_file_removals[removal_index].operation = FileRemoval::Restore {
+                            backup: new_backup.clone(),
+                            original_mode,
+                        };
                         *state = PendingDiskFileState::Restored {
                             removal_index,
                             restored_digest: restored_digest_for_pending.unwrap_or_default(),
@@ -1359,6 +1362,7 @@ fn plan_file_removals(
                         };
                     }
                     (None, FileRemoval::Delete) => {
+                        let removal_index = all_file_removals.len();
                         all_file_removals.push(PlannedFileRemoval {
                             manifest_path: manifest_path.clone(),
                             destination: destination.clone(),
@@ -1368,7 +1372,10 @@ fn plan_file_removals(
                         pending_disk_files
                             .entry(manifest_id.clone())
                             .or_default()
-                            .push((manifest_path.clone(), PendingDiskFileState::Deleted));
+                            .push((
+                                manifest_path.clone(),
+                                PendingDiskFileState::Deleted { removal_index },
+                            ));
                     }
                     (
                         None,
@@ -1619,7 +1626,9 @@ fn plan_file_removals(
                                         destination,
                                     });
                                 }
-                                (None, Some(stale)) => {
+                                (None, Some(stale))
+                                    if succ_file.backup_digest != file.backup_digest =>
+                                {
                                     let expected = fingerprint(&stale, pending_backup_sources)?;
                                     pending_backup_sources.insert(stale.clone(), None);
                                     backup_mutations.push(PlannedBackupMutation::Delete {
@@ -1627,7 +1636,7 @@ fn plan_file_removals(
                                         expected,
                                     });
                                 }
-                                (None, None) => {}
+                                (None, Some(_) | None) => {}
                             }
                             transfers.push((
                                 succ_pkg.clone(),
@@ -1714,31 +1723,46 @@ fn plan_file_removals(
             // peers, no higher layers).
             if exists && !current_matches {
                 // If disk ALREADY equals this Overwrite's backed-up original
-                // (e.g. user manually reverted or an upper same-backup layer
-                // already restored it), retire this record cleanly without
-                // touching disk (moving our local backup to any lower
-                // same-backup owner that lacks a local copy, or deleting it).
+                // (e.g. user manually reverted to the original or to the
+                // immediate lower layer's content, or an upper same-backup
+                // layer already restored it), retire this record cleanly
+                // without touching disk.
+                let all_same_backup = active_others.iter().all(|(_, _, f)| {
+                    f.action == Some(AddedSourceFileAction::Overwrite)
+                        && f.backup_digest == file.backup_digest
+                });
+                let immediate_lower_matches = !all_same_backup && {
+                    let prev_layer = active_others
+                        .iter()
+                        .filter_map(|(_, _, f)| f.layer.filter(|&l| l < my_l))
+                        .max();
+                    prev_layer.is_some_and(|pl| {
+                        active_others
+                            .iter()
+                            .filter(|(_, _, f)| f.layer == Some(pl))
+                            .all(|(_, _, f)| f.installed_digest == current_digest)
+                    })
+                };
                 if action == AddedSourceFileAction::Overwrite
                     && current_digest.is_some()
                     && current_digest == file.backup_digest
-                    && active_others.iter().all(|(_, _, f)| {
-                        f.action == Some(AddedSourceFileAction::Overwrite)
-                            && f.backup_digest == file.backup_digest
-                    })
+                    && (all_same_backup || immediate_lower_matches)
                 {
                     if let Some(source) = backup.here() {
                         let mut peer_needing_copy = None;
-                        for (peer_pkg, peer_path, peer_file) in &active_others {
-                            let peer_bak = validate_file_record(
-                                project_dir,
-                                peer_pkg,
-                                peer_path,
-                                peer_file,
-                                pending_backup_sources,
-                            )?;
-                            if peer_bak.here().is_none() {
-                                peer_needing_copy = Some((peer_pkg.clone(), peer_path.clone()));
-                                break;
+                        if all_same_backup {
+                            for (peer_pkg, peer_path, peer_file) in &active_others {
+                                let peer_bak = validate_file_record(
+                                    project_dir,
+                                    peer_pkg,
+                                    peer_path,
+                                    peer_file,
+                                    pending_backup_sources,
+                                )?;
+                                if peer_bak.here().is_none() {
+                                    peer_needing_copy = Some((peer_pkg.clone(), peer_path.clone()));
+                                    break;
+                                }
                             }
                         }
                         if let Some((peer_pkg, peer_path)) = peer_needing_copy {
@@ -2066,7 +2090,9 @@ fn plan_file_removals(
                                 destination,
                             });
                         }
-                        (None, Some(stale)) => {
+                        (None, Some(stale))
+                            if candidate_file.backup_digest != file.backup_digest =>
+                        {
                             let expected = fingerprint(&stale, pending_backup_sources)?;
                             pending_backup_sources.insert(stale.clone(), None);
                             backup_mutations.push(PlannedBackupMutation::Delete {
@@ -2074,7 +2100,7 @@ fn plan_file_removals(
                                 expected,
                             });
                         }
-                        (Some(_) | None, None) => {}
+                        (Some(_) | None, Some(_) | None) => {}
                     }
                     transfers.push((
                         candidate_package.clone(),
@@ -4482,21 +4508,56 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     }
 
     // Deduplicate `preserved` / `originals_elsewhere` across cascaded packages
-    // and drop paths that a later package in the same cascade actually deleted
-    // or restored.
-    let removed_display: HashSet<String> = all_removable_files
+    // using physical-file equivalence. Only a final `Delete` supersedes an
+    // `originals_elsewhere` notice (an upper-layer `Restore` into a lower-layer
+    // `Elsewhere` backup still leaves the lower layer's original missing).
+    let deleted_paths: Vec<PathBuf> = all_file_removals
         .iter()
-        .map(|path| crate::added_sources_state::display_manifest_path(path))
+        .filter(|r| matches!(r.operation, FileRemoval::Delete))
+        .map(|r| r.manifest_path.clone())
         .collect();
-    let mut seen_elsewhere = HashSet::new();
-    all_originals_elsewhere
-        .retain(|path| !removed_display.contains(path) && seen_elsewhere.insert(path.clone()));
-    let mut seen_preserved = HashSet::new();
-    all_preserved.retain(|path| {
-        !removed_display.contains(path)
-            && !seen_elsewhere.contains(path)
-            && seen_preserved.insert(path.clone())
-    });
+    let mutated_paths: Vec<PathBuf> = all_file_removals
+        .iter()
+        .map(|r| r.manifest_path.clone())
+        .collect();
+    let matches_any_physical = |candidate: &str, paths: &[PathBuf]| -> Result<bool, LpmError> {
+        let cand_path = Path::new(candidate);
+        for p in paths {
+            if crate::commands::add::shadcn::adapter::same_physical_manifest_file(
+                &canonical_project,
+                p,
+                cand_path,
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut kept_elsewhere_paths: Vec<PathBuf> = Vec::new();
+    let mut deduped_elsewhere: Vec<String> = Vec::new();
+    for path in all_originals_elsewhere {
+        if matches_any_physical(&path, &deleted_paths)?
+            || matches_any_physical(&path, &kept_elsewhere_paths)?
+        {
+            continue;
+        }
+        kept_elsewhere_paths.push(PathBuf::from(&path));
+        deduped_elsewhere.push(path);
+    }
+    let all_originals_elsewhere = deduped_elsewhere;
+    let mut kept_preserved_paths: Vec<PathBuf> = Vec::new();
+    let mut deduped_preserved: Vec<String> = Vec::new();
+    for path in all_preserved {
+        if matches_any_physical(&path, &mutated_paths)?
+            || matches_any_physical(&path, &kept_elsewhere_paths)?
+            || matches_any_physical(&path, &kept_preserved_paths)?
+        {
+            continue;
+        }
+        kept_preserved_paths.push(PathBuf::from(&path));
+        deduped_preserved.push(path);
+    }
+    let all_preserved = deduped_preserved;
 
     let dependency_plan =
         plan_dependency_update(project_dir, &mut state, &combined_removed_record)?;
@@ -4653,6 +4714,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             Err(error) => return Err(LpmError::Io(error)),
         }
     }
+    crate::commands::add::shadcn::adapter::strip_unneeded_native_layers(&mut state);
     let primary_state_bytes = crate::added_sources_state::serialize_primary_state(&state)?;
     let state_paths = crate::added_sources_state::state_paths(project_dir);
     manifest_transaction

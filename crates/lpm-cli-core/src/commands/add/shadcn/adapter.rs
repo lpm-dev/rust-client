@@ -490,6 +490,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         let mut preview_written_paths: HashSet<PathBuf> = HashSet::new();
         let mut preview_co_owned_paths: HashSet<PathBuf> = HashSet::new();
         let mut preview_transferred_from: HashSet<(String, PathBuf)> = HashSet::new();
+        let mut preview_surviving_tracked: Vec<Vec<(PathBuf, AddedSourceFile)>> =
+            vec![Vec::new(); planned_items.len()];
         for (item_idx, planned) in planned_items.iter().enumerate() {
             let resolved = &graph.items[planned.resolved_idx];
             let previous_record = preview_previous_records[item_idx].as_ref();
@@ -664,6 +666,24 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     preview_written_paths.insert(manifest_path.clone());
                 } else if co_owned_unchanged || same_origin_managed {
                     preview_co_owned_paths.insert(manifest_path.clone());
+                    preview_surviving_tracked[item_idx].push((
+                        manifest_path.clone(),
+                        AddedSourceFile {
+                            source: Some(PathBuf::from(&file.source_path)),
+                            installed_digest: Some(incoming_digest),
+                            action: Some(AddedSourceFileAction::Create),
+                            backup_path: None,
+                            backup_digest: None,
+                            backup_mode: None,
+                            layer: Some(max_layer),
+                        },
+                    ));
+                } else if let Some(prev_f) = previous_file
+                    && prev_f.action.is_some()
+                {
+                    let mut kept = prev_f.clone();
+                    kept.layer = Some(prev_f.layer.unwrap_or_else(|| max_layer.max(1)));
+                    preview_surviving_tracked[item_idx].push((manifest_path.clone(), kept));
                 }
                 preview_files.push(FileAction {
                     path: file.display_rel.clone(),
@@ -717,23 +737,51 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         preview_declared_paths.extend(preview_matched_old_paths);
         preview_declared_paths.extend(preview_alias_of_declared.keys().cloned());
 
-        let shared_by_others: HashSet<PathBuf> = preview_state
-            .packages
-            .values()
-            .flat_map(|r| r.files.keys().cloned())
-            .collect();
+        let is_shared_by_others_preview = |path: &Path| -> Result<bool, LpmError> {
+            let id = portable_manifest_identity(path);
+            let Some(cands) = preview_other_owners_by_id.get(&id) else {
+                return Ok(false);
+            };
+            for (_, out_path) in cands {
+                if same_physical_manifest_file(&project_root_canonical, out_path, path)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let preview_has_local_backup =
+            |owner_key: &str, path: &Path, file: &AddedSourceFile| -> Result<bool, LpmError> {
+                if file.action != Some(AddedSourceFileAction::Overwrite) {
+                    return Ok(false);
+                }
+                let Some(bp) = file.backup_path.as_deref() else {
+                    return Ok(false);
+                };
+                let rel =
+                    crate::added_sources_state::validate_recorded_backup_path(owner_key, path, bp)?;
+                let Some(digest) = file.backup_digest.as_deref() else {
+                    return Ok(false);
+                };
+                Ok(crate::added_sources_state::local_backup(
+                    &project_root_canonical,
+                    &rel,
+                    Some(digest),
+                )?
+                .is_some())
+            };
 
-        // Detect a solo top-layer dropped Overwrite on a declared path whose
-        // surviving lower layer skipped writing in Pass 1 (so real delivery
-        // restores its backup in Pass 2).
-        let mut preview_top_layer_dropped_for_pass2: HashSet<(usize, PathBuf)> = HashSet::new();
+        // Mirror Pre-Pass-2 ascending-layer reduction on `preview_declared_paths`
+        // so dry-run predicts exact restores/removes/preserves for multi-layer
+        // drops, co-owned top-layer drops, out-of-graph lower owners, and
+        // `Elsewhere` backups.
+        let mut preview_dropped_entries: Vec<(usize, PathBuf, AddedSourceFile, bool)> = Vec::new();
         for (item_idx, prev) in preview_previous_records.iter().enumerate() {
             let Some(rec) = prev.as_ref() else {
                 continue;
             };
             let owner_key = &graph.items[planned_items[item_idx].resolved_idx].key;
             for (old_path, old_file) in &rec.files {
-                if old_file.action != Some(AddedSourceFileAction::Overwrite)
+                if old_file.action.is_none()
                     || !preview_declared_paths.contains(old_path)
                     || preview_migrated_old_by_item[item_idx].contains(old_path)
                     || preview_transferred_from.contains(&(owner_key.clone(), old_path.clone()))
@@ -741,11 +789,6 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     continue;
                 }
                 let canonical_decl = preview_alias_of_declared.get(old_path).unwrap_or(old_path);
-                if preview_written_paths.contains(canonical_decl)
-                    || preview_co_owned_paths.contains(canonical_decl)
-                {
-                    continue;
-                }
                 let item_still_declares = planned_items[item_idx].files.iter().any(|f| {
                     let mp = crate::added_sources_state::manifest_path_for_file(
                         &project_root_canonical,
@@ -756,39 +799,266 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 if item_still_declares {
                     continue;
                 }
-                let my_l = old_file.layer.unwrap_or(0);
-                let old_id = portable_manifest_identity(old_path);
-                let empty_transferred = HashSet::new();
-                let max_other = max_other_owner_layer(
-                    &project_root_canonical,
-                    old_path,
-                    None,
-                    &old_id,
-                    Some(item_idx),
-                    &planned_items,
-                    &graph.items,
-                    &preview_other_owners_by_id,
-                    &preview_state.packages,
-                    &preview_previous_records,
-                    &preview_prev_record_by_id,
-                    &empty_transferred,
-                )?;
-                if my_l > max_other {
-                    preview_top_layer_dropped_for_pass2.insert((item_idx, old_path.clone()));
+                let has_local = preview_has_local_backup(owner_key, old_path, old_file)?;
+                preview_dropped_entries.push((
+                    item_idx,
+                    old_path.clone(),
+                    old_file.clone(),
+                    has_local,
+                ));
+            }
+        }
+        preview_dropped_entries.sort_by(|(ia, pa, fa, _), (ib, pb, fb, _)| {
+            let la = fa.layer.unwrap_or(0);
+            let lb = fb.layer.unwrap_or(0);
+            let ow_a = u8::from(fa.action == Some(AddedSourceFileAction::Overwrite));
+            let ow_b = u8::from(fb.action == Some(AddedSourceFileAction::Overwrite));
+            let ka = &graph.items[planned_items[*ia].resolved_idx].key;
+            let kb = &graph.items[planned_items[*ib].resolved_idx].key;
+            (la, ow_a, ka, pa).cmp(&(lb, ow_b, kb, pb))
+        });
+
+        let mut preview_surviving_by_id: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for (other_idx, files) in preview_surviving_tracked.iter().enumerate() {
+            for (file_idx, (p, _)) in files.iter().enumerate() {
+                preview_surviving_by_id
+                    .entry(portable_manifest_identity(p))
+                    .or_default()
+                    .push((other_idx, file_idx));
+            }
+        }
+        let mut preview_dropped_by_id: HashMap<String, Vec<usize>> = HashMap::new();
+        for (drop_idx, (_, p, _, _)) in preview_dropped_entries.iter().enumerate() {
+            preview_dropped_by_id
+                .entry(portable_manifest_identity(p))
+                .or_default()
+                .push(drop_idx);
+        }
+
+        enum PreviewPrePass2Target {
+            Surviving,
+            PendingDrop { drop_idx: usize },
+            OutOfGraph,
+        }
+        let mut preview_dropped_resolved = vec![false; preview_dropped_entries.len()];
+        let mut preview_top_layer_dropped_for_pass2: HashMap<
+            (usize, PathBuf),
+            (AddedSourceFile, bool),
+        > = HashMap::new();
+        for drop_idx in 0..preview_dropped_entries.len() {
+            let (item_idx, old_path, old_file, old_has_local) =
+                preview_dropped_entries[drop_idx].clone();
+            let Some(old_action) = old_file.action else {
+                preview_dropped_resolved[drop_idx] = true;
+                continue;
+            };
+            let my_l = old_file.layer.unwrap_or(0);
+            let canonical_decl = preview_alias_of_declared
+                .get(&old_path)
+                .unwrap_or(&old_path);
+            let old_id = portable_manifest_identity(&old_path);
+
+            let mut other_targets: Vec<(
+                PreviewPrePass2Target,
+                String,
+                u64,
+                AddedSourceFileAction,
+                Option<String>,
+            )> = Vec::new();
+            if let Some(cands) = preview_surviving_by_id.get(&old_id) {
+                for &(other_idx, file_idx) in cands {
+                    if other_idx == item_idx {
+                        continue;
+                    }
+                    let (p, f) = &preview_surviving_tracked[other_idx][file_idx];
+                    let Some(act) = f.action else {
+                        continue;
+                    };
+                    if p == &old_path
+                        || p == canonical_decl
+                        || same_physical_manifest_file(&project_root_canonical, p, &old_path)?
+                    {
+                        let other_key = &graph.items[planned_items[other_idx].resolved_idx].key;
+                        other_targets.push((
+                            PreviewPrePass2Target::Surviving,
+                            other_key.clone(),
+                            f.layer.unwrap_or(0),
+                            act,
+                            f.backup_digest.clone(),
+                        ));
+                    }
                 }
+            }
+            if let Some(cands) = preview_dropped_by_id.get(&old_id) {
+                for &other_drop_idx in cands {
+                    if other_drop_idx == drop_idx || preview_dropped_resolved[other_drop_idx] {
+                        continue;
+                    }
+                    let (other_item_idx, other_path, other_file, _) =
+                        &preview_dropped_entries[other_drop_idx];
+                    let Some(act) = other_file.action else {
+                        continue;
+                    };
+                    let other_canonical = preview_alias_of_declared
+                        .get(other_path)
+                        .unwrap_or(other_path);
+                    if other_path == &old_path
+                        || other_canonical == canonical_decl
+                        || same_physical_manifest_file(
+                            &project_root_canonical,
+                            other_path,
+                            &old_path,
+                        )?
+                    {
+                        let other_key =
+                            &graph.items[planned_items[*other_item_idx].resolved_idx].key;
+                        other_targets.push((
+                            PreviewPrePass2Target::PendingDrop {
+                                drop_idx: other_drop_idx,
+                            },
+                            other_key.clone(),
+                            other_file.layer.unwrap_or(0),
+                            act,
+                            other_file.backup_digest.clone(),
+                        ));
+                    }
+                }
+            }
+            if let Some(cands) = preview_other_owners_by_id.get(&old_id) {
+                for (k, out_path) in cands {
+                    let Some(f) = preview_state
+                        .packages
+                        .get(k)
+                        .and_then(|rec| rec.files.get(out_path))
+                    else {
+                        continue;
+                    };
+                    let Some(act) = f.action else {
+                        continue;
+                    };
+                    if out_path == &old_path
+                        || out_path == canonical_decl
+                        || same_physical_manifest_file(
+                            &project_root_canonical,
+                            out_path,
+                            &old_path,
+                        )?
+                    {
+                        other_targets.push((
+                            PreviewPrePass2Target::OutOfGraph,
+                            k.clone(),
+                            f.layer.unwrap_or(0),
+                            act,
+                            f.backup_digest.clone(),
+                        ));
+                    }
+                }
+            }
+
+            let mut same_layer_peers: Vec<usize> = other_targets
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, l, _, _))| *l == my_l)
+                .map(|(i, _)| i)
+                .collect();
+            same_layer_peers.sort_by(|&a, &b| other_targets[a].1.cmp(&other_targets[b].1));
+
+            if !same_layer_peers.is_empty() {
+                match old_action {
+                    AddedSourceFileAction::Create => {
+                        preview_dropped_resolved[drop_idx] = true;
+                    }
+                    AddedSourceFileAction::Overwrite => {
+                        if let Some(&peer_i) = same_layer_peers
+                            .iter()
+                            .find(|&&i| other_targets[i].3 == AddedSourceFileAction::Create)
+                        {
+                            if let PreviewPrePass2Target::PendingDrop {
+                                drop_idx: dst_drop_idx,
+                            } = other_targets[peer_i].0
+                            {
+                                let (_, _, dst_file, dst_has_local) =
+                                    &mut preview_dropped_entries[dst_drop_idx];
+                                let same_digest = dst_file.backup_digest == old_file.backup_digest;
+                                dst_file.action = old_file.action;
+                                dst_file.backup_digest = old_file.backup_digest.clone();
+                                dst_file.backup_mode = old_file.backup_mode;
+                                *dst_has_local = old_has_local || (*dst_has_local && same_digest);
+                            }
+                            preview_dropped_resolved[drop_idx] = true;
+                        }
+                    }
+                }
+            } else if let Some(next_l) = other_targets
+                .iter()
+                .filter(|(_, _, l, _, _)| *l > my_l)
+                .map(|(_, _, l, _, _)| *l)
+                .min()
+            {
+                let next_overwrites: Vec<usize> = other_targets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, _, l, act, _))| {
+                        *l == next_l && *act == AddedSourceFileAction::Overwrite
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if next_overwrites.len() == 1 {
+                    let succ_i = next_overwrites[0];
+                    if other_targets[succ_i].4 == old_file.installed_digest {
+                        match old_action {
+                            AddedSourceFileAction::Create => {
+                                if let PreviewPrePass2Target::PendingDrop {
+                                    drop_idx: dst_drop_idx,
+                                } = other_targets[succ_i].0
+                                {
+                                    let (_, _, dst_file, dst_has_local) =
+                                        &mut preview_dropped_entries[dst_drop_idx];
+                                    dst_file.action = Some(AddedSourceFileAction::Create);
+                                    dst_file.backup_path = None;
+                                    dst_file.backup_digest = None;
+                                    dst_file.backup_mode = None;
+                                    *dst_has_local = false;
+                                }
+                                preview_dropped_resolved[drop_idx] = true;
+                            }
+                            AddedSourceFileAction::Overwrite => {
+                                if let PreviewPrePass2Target::PendingDrop {
+                                    drop_idx: dst_drop_idx,
+                                } = other_targets[succ_i].0
+                                {
+                                    let (_, _, dst_file, dst_has_local) =
+                                        &mut preview_dropped_entries[dst_drop_idx];
+                                    let same_digest =
+                                        dst_file.backup_digest == old_file.backup_digest;
+                                    dst_file.action = old_file.action;
+                                    dst_file.backup_digest = old_file.backup_digest.clone();
+                                    dst_file.backup_mode = old_file.backup_mode;
+                                    *dst_has_local =
+                                        old_has_local || (*dst_has_local && same_digest);
+                                }
+                                preview_dropped_resolved[drop_idx] = true;
+                            }
+                        }
+                    }
+                }
+            } else if !preview_written_paths.contains(canonical_decl) {
+                preview_top_layer_dropped_for_pass2
+                    .insert((item_idx, old_path.clone()), (old_file, old_has_local));
+                preview_dropped_resolved[drop_idx] = true;
             }
         }
 
         // Mirror Pass 2 multi-item stale drop reduction in dry-run preview using
-        // the exact same layer-ordered reducer as real delivery.
+        // physical-file equivalence classes and the exact same layer-ordered
+        // reducer as real delivery.
         let mut preview_batch_dropped: HashSet<(usize, PathBuf)> = HashSet::new();
-        let mut preview_batch_updated: HashMap<(usize, PathBuf), AddedSourceFile> = HashMap::new();
-        let mut preview_batch_shared: HashSet<PathBuf> = HashSet::new();
+        let mut preview_batch_updated: HashMap<(usize, PathBuf), (AddedSourceFile, bool)> =
+            HashMap::new();
+        let mut preview_batch_shared: HashSet<(usize, PathBuf)> = HashSet::new();
         {
-            let mut by_path: std::collections::BTreeMap<
-                PathBuf,
-                Vec<(usize, String, AddedSourceFile)>,
-            > = std::collections::BTreeMap::new();
+            let mut by_id: std::collections::BTreeMap<String, Vec<BatchDropEntry>> =
+                std::collections::BTreeMap::new();
             for (item_idx, prev) in preview_previous_records.iter().enumerate() {
                 let Some(rec) = prev.as_ref() else {
                     continue;
@@ -798,45 +1068,90 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     .clone();
                 for (manifest_path, file) in &rec.files {
                     if !preview_declared_paths.contains(manifest_path)
-                        && !shared_by_others.contains(manifest_path)
+                        && !is_shared_by_others_preview(manifest_path)?
                     {
-                        by_path.entry(manifest_path.clone()).or_default().push((
-                            item_idx,
-                            owner_key.clone(),
-                            file.clone(),
-                        ));
+                        let has_local_backup =
+                            preview_has_local_backup(&owner_key, manifest_path, file)?;
+                        by_id
+                            .entry(portable_manifest_identity(manifest_path))
+                            .or_default()
+                            .push(BatchDropEntry {
+                                item_idx,
+                                owner_key: owner_key.clone(),
+                                manifest_path: manifest_path.clone(),
+                                file: file.clone(),
+                                has_local_backup,
+                            });
                     }
                 }
             }
-            for (manifest_path, mut entries) in by_path {
-                if entries.len() < 2 {
-                    continue;
-                }
-                let dropped = reduce_batch_dropped_layers(&mut entries, |action| match action {
-                    BatchReduceAction::Transfer {
-                        src_file, dst_file, ..
-                    } => {
-                        dst_file.action = src_file.action;
-                        dst_file.backup_digest = src_file.backup_digest.clone();
-                        dst_file.backup_mode = src_file.backup_mode;
-                        Ok(())
+            for (_id, bucket) in by_id {
+                let mut groups: Vec<Vec<BatchDropEntry>> = Vec::new();
+                for entry in bucket {
+                    let mut placed = false;
+                    for group in &mut groups {
+                        if same_physical_manifest_file(
+                            &project_root_canonical,
+                            &group[0].manifest_path,
+                            &entry.manifest_path,
+                        )? {
+                            group.push(entry.clone());
+                            placed = true;
+                            break;
+                        }
                     }
-                    BatchReduceAction::Downgrade { dst_file, .. } => {
-                        dst_file.action = Some(AddedSourceFileAction::Create);
-                        dst_file.backup_path = None;
-                        dst_file.backup_digest = None;
-                        dst_file.backup_mode = None;
-                        Ok(())
+                    if !placed {
+                        groups.push(vec![entry]);
                     }
-                })?;
-                for dropped_idx in dropped {
-                    preview_batch_dropped.insert((dropped_idx, manifest_path.clone()));
                 }
-                if entries.len() > 1 {
-                    preview_batch_shared.insert(manifest_path.clone());
-                }
-                for (idx, _, file) in entries {
-                    preview_batch_updated.insert((idx, manifest_path.clone()), file);
+                for mut entries in groups {
+                    if entries.len() < 2 {
+                        continue;
+                    }
+                    let dropped =
+                        reduce_batch_dropped_layers(&mut entries, |action| match action {
+                            BatchReduceAction::Transfer {
+                                src_file,
+                                src_has_local_backup,
+                                dst_file,
+                                dst_has_local_backup,
+                                ..
+                            } => {
+                                let same_digest = dst_file.backup_digest == src_file.backup_digest;
+                                dst_file.action = src_file.action;
+                                dst_file.backup_digest = src_file.backup_digest.clone();
+                                dst_file.backup_mode = src_file.backup_mode;
+                                *dst_has_local_backup =
+                                    src_has_local_backup || (*dst_has_local_backup && same_digest);
+                                Ok(())
+                            }
+                            BatchReduceAction::Downgrade {
+                                dst_file,
+                                dst_has_local_backup,
+                                ..
+                            } => {
+                                dst_file.action = Some(AddedSourceFileAction::Create);
+                                dst_file.backup_path = None;
+                                dst_file.backup_digest = None;
+                                dst_file.backup_mode = None;
+                                *dst_has_local_backup = false;
+                                Ok(())
+                            }
+                        })?;
+                    for (dropped_idx, dropped_path) in dropped {
+                        preview_batch_dropped.insert((dropped_idx, dropped_path));
+                    }
+                    let is_shared = entries.len() > 1;
+                    for entry in entries {
+                        if is_shared {
+                            preview_batch_shared
+                                .insert((entry.item_idx, entry.manifest_path.clone()));
+                        }
+                        preview_batch_updated.insert(
+                            (entry.item_idx, entry.manifest_path),
+                            (entry.file, entry.has_local_backup),
+                        );
+                    }
                 }
             }
         }
@@ -853,19 +1168,25 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             let mut stale_files = Vec::new();
             if let Some(prev) = previous_record {
                 for (manifest_path, orig_file) in &prev.files {
-                    let is_top_drop = preview_top_layer_dropped_for_pass2
-                        .contains(&(item_idx, manifest_path.clone()));
+                    let top_drop =
+                        preview_top_layer_dropped_for_pass2.get(&(item_idx, manifest_path.clone()));
+                    let is_top_drop = top_drop.is_some();
                     if (!is_top_drop && preview_declared_paths.contains(manifest_path))
                         || preview_batch_dropped.contains(&(item_idx, manifest_path.clone()))
                     {
                         continue;
                     }
-                    let file = preview_batch_updated
-                        .get(&(item_idx, manifest_path.clone()))
-                        .unwrap_or(orig_file);
+                    let batch_entry = preview_batch_updated.get(&(item_idx, manifest_path.clone()));
+                    let (file, known_has_local) = if let Some((f, has_local)) = top_drop {
+                        (f, Some(*has_local))
+                    } else if let Some((f, has_local)) = batch_entry {
+                        (f, Some(*has_local))
+                    } else {
+                        (orig_file, None)
+                    };
                     let shared = !is_top_drop
-                        && (shared_by_others.contains(manifest_path)
-                            || preview_batch_shared.contains(manifest_path));
+                        && (is_shared_by_others_preview(manifest_path)?
+                            || preview_batch_shared.contains(&(item_idx, manifest_path.clone())));
                     let dest = crate::added_sources_state::resolve_tracked_manifest_path_from_root(
                         &project_root_canonical,
                         manifest_path,
@@ -884,7 +1205,16 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                         Err(e) => return Err(LpmError::Io(e)),
                     };
-                    let action = plan::stale_file_action(shared, file, current.as_deref());
+                    let mut action = plan::stale_file_action(shared, file, current.as_deref());
+                    if action == plan::StaleFileAction::Restore {
+                        let has_local = match known_has_local {
+                            Some(v) => v,
+                            None => preview_has_local_backup(&resolved.key, manifest_path, file)?,
+                        };
+                        if !has_local {
+                            action = plan::StaleFileAction::Preserve;
+                        }
+                    }
                     stale_files.push(FileAction {
                         path: manifest_path.to_string_lossy().replace('\\', "/"),
                         action: action.as_str(),
@@ -1389,13 +1719,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                 .insert(manifest_path.clone(), old_manifest_path.clone());
                         }
                         transfer_file_provenance(
-                            project_dir,
                             &project_root_canonical,
                             old_owner,
                             &resolved.key,
                             old_manifest_path,
                             &manifest_path,
-                            &file.source_path,
+                            Some(Path::new(&file.source_path)),
                             old_file,
                             &mut tx,
                             &mut obsolete_transferred_backups,
@@ -1404,13 +1733,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         migrated_from_by_item[item_idx]
                             .insert(manifest_path.clone(), old_rel.clone());
                         transfer_file_provenance(
-                            project_dir,
                             &project_root_canonical,
                             &resolved.key,
                             &resolved.key,
                             old_rel,
                             &manifest_path,
-                            &file.source_path,
+                            Some(Path::new(&file.source_path)),
                             previous,
                             &mut tx,
                             &mut obsolete_transferred_backups,
@@ -1535,13 +1863,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                     }
                                 }
                                 let adopted = transfer_file_provenance(
-                                    project_dir,
                                     &project_root_canonical,
                                     &resolved.key,
                                     &resolved.key,
                                     old_rel,
                                     &kept_path,
-                                    &file.source_path,
+                                    Some(Path::new(&file.source_path)),
                                     &prev,
                                     &mut tx,
                                     &mut obsolete_transferred_backups,
@@ -1563,13 +1890,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                     .insert(kept_path.clone(), old_manifest_path.clone());
                             }
                             let adopted = transfer_file_provenance(
-                                project_dir,
                                 &project_root_canonical,
                                 old_owner,
                                 &resolved.key,
                                 old_manifest_path,
                                 &kept_path,
-                                &file.source_path,
+                                Some(Path::new(&file.source_path)),
                                 old_file,
                                 &mut tx,
                                 &mut obsolete_transferred_backups,
@@ -1679,26 +2005,45 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
             // When a forced/interactive update overwrites disk from a buried
             // lower layer (`my_l < max_layer`) or from a non-current layer that
-            // still has co-owners at `my_l`, unwind `prev` cleanly out of `my_l`
-            // (transferring to a same-layer `Create` peer or splicing into the
-            // immediate next higher layer `min(layer > my_l)`) across BOTH
-            // out-of-graph `added_sources_state` and other in-graph
+            // still has co-owners at `my_l` (or recreates a deleted file when
+            // co-owned/shadowed), unwind `prev` cleanly out of `my_l` across
+            // BOTH out-of-graph `added_sources_state` and other in-graph
             // `previous_records`, then place `resolved.key` at the top of the
             // stack (`max_layer` as `Create` if bytes match `max_layer`, or
-            // `max_layer + 1` as `Overwrite`).
+            // `max_layer + 1`).
             enum RelinkPeer {
                 OutOfGraph { pkg_key: String, path: PathBuf },
                 InGraphPrev { other_idx: usize, path: PathBuf },
             }
             let mut relinked_to_top = false;
-            let mut join_top_layer_as_create = false;
-            if dest_existed
-                && let Some(prev) = direct_previous_file.as_ref().filter(|p| p.action.is_some())
+            let mut join_top_layer_peer_path: Option<PathBuf> = None;
+            let relink_source: Option<(&str, PathBuf, AddedSourceFile, bool)> = if let Some(prev) =
+                direct_previous_file.as_ref().filter(|p| p.action.is_some())
+            {
+                let prev_old_path = migrated_old_manifest_path
+                    .clone()
+                    .unwrap_or_else(|| manifest_path.clone());
+                Some((resolved.key.as_str(), prev_old_path, prev.clone(), false))
+            } else if let Some((old_manifest_path, old_owner, old_file, _)) = transferred_previous
+                .as_ref()
+                .filter(|(_, _, f, _)| f.action.is_some())
+            {
+                Some((
+                    old_owner.as_str(),
+                    old_manifest_path.clone(),
+                    old_file.clone(),
+                    true,
+                ))
+            } else {
+                None
+            };
+            if let Some((prev_owner_key, prev_old_path, prev, is_transferred)) = relink_source
                 && let Some(my_l) = prev.layer
             {
                 type RelinkOwnerEntry = (
                     RelinkPeer,
                     String,
+                    PathBuf,
                     u64,
                     AddedSourceFileAction,
                     Option<String>,
@@ -1731,6 +2076,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                     path: other_path.clone(),
                                 },
                                 other_key.clone(),
+                                other_path.clone(),
                                 f.layer.unwrap_or(0),
                                 act,
                                 f.installed_digest.clone(),
@@ -1753,6 +2099,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     for other_path in paths {
                         if transferred_from_in_pass1
                             .contains(&(other_owner_key.clone(), other_path.clone()))
+                            || (is_transferred
+                                && other_owner_key.as_str() == prev_owner_key
+                                && other_path == &prev_old_path)
                         {
                             continue;
                         }
@@ -1776,6 +2125,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                     path: other_path.clone(),
                                 },
                                 other_owner_key.clone(),
+                                other_path.clone(),
                                 f.layer.unwrap_or(0),
                                 act,
                                 f.installed_digest.clone(),
@@ -1787,14 +2137,18 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
                 let has_other_at_my_layer = other_owners_on_file
                     .iter()
-                    .any(|(_, _, l, _, _, _)| *l == my_l);
+                    .any(|(_, _, _, l, _, _, _)| *l == my_l);
                 let needs_relink =
                     shadowed_by_other_overwrite || (!previous_is_current && has_other_at_my_layer);
                 if needs_relink {
-                    let prev_old_path = migrated_old_manifest_path
-                        .as_deref()
-                        .unwrap_or(&manifest_path);
-                    if let Some(old_rel) = &migrated_old_manifest_path {
+                    if is_transferred {
+                        transferred_from_in_pass1
+                            .insert((prev_owner_key.to_string(), prev_old_path.clone()));
+                        if prev_old_path != manifest_path {
+                            migrated_from_by_item[item_idx]
+                                .insert(manifest_path.clone(), prev_old_path.clone());
+                        }
+                    } else if let Some(old_rel) = &migrated_old_manifest_path {
                         migrated_from_by_item[item_idx]
                             .insert(manifest_path.clone(), old_rel.clone());
                     }
@@ -1803,21 +2157,18 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     let mut same_layer_peers: Vec<usize> = other_owners_on_file
                         .iter()
                         .enumerate()
-                        .filter(|(_, (_, _, l, _, _, _))| *l == my_l)
+                        .filter(|(_, (_, _, _, l, _, _, _))| *l == my_l)
                         .map(|(i, _)| i)
                         .collect();
                     same_layer_peers.sort_by(|&a, &b| {
                         other_owners_on_file[a].1.cmp(&other_owners_on_file[b].1)
                     });
-                    let mut unwound = false;
                     if !same_layer_peers.is_empty() {
                         match prev.action.expect("checked above") {
-                            AddedSourceFileAction::Create => {
-                                unwound = true;
-                            }
+                            AddedSourceFileAction::Create => {}
                             AddedSourceFileAction::Overwrite => {
                                 if let Some(&peer_i) = same_layer_peers.iter().find(|&&i| {
-                                    other_owners_on_file[i].3 == AddedSourceFileAction::Create
+                                    other_owners_on_file[i].4 == AddedSourceFileAction::Create
                                 }) {
                                     match &other_owners_on_file[peer_i].0 {
                                         RelinkPeer::OutOfGraph { pkg_key, path } => {
@@ -1825,18 +2176,15 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                                 .packages
                                                 .get(pkg_key)
                                                 .and_then(|r| r.files.get(path))
-                                                .and_then(|f| f.source.as_deref())
-                                                .map(|p| p.to_string_lossy().into_owned())
-                                                .unwrap_or_default();
+                                                .and_then(|f| f.source.clone());
                                             let adopted = transfer_file_provenance(
-                                                project_dir,
                                                 &project_root_canonical,
-                                                &resolved.key,
+                                                prev_owner_key,
                                                 pkg_key,
-                                                prev_old_path,
+                                                &prev_old_path,
                                                 path,
-                                                &peer_src,
-                                                prev,
+                                                peer_src.as_deref(),
+                                                &prev,
                                                 &mut tx,
                                                 &mut obsolete_transferred_backups,
                                             )?;
@@ -1858,18 +2206,15 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                             let peer_src = previous_records[*other_idx]
                                                 .as_ref()
                                                 .and_then(|r| r.files.get(path))
-                                                .and_then(|f| f.source.as_deref())
-                                                .map(|p| p.to_string_lossy().into_owned())
-                                                .unwrap_or_default();
+                                                .and_then(|f| f.source.clone());
                                             let adopted = transfer_file_provenance(
-                                                project_dir,
                                                 &project_root_canonical,
-                                                &resolved.key,
+                                                prev_owner_key,
                                                 peer_key,
-                                                prev_old_path,
+                                                &prev_old_path,
                                                 path,
-                                                &peer_src,
-                                                prev,
+                                                peer_src.as_deref(),
+                                                &prev,
                                                 &mut tx,
                                                 &mut obsolete_transferred_backups,
                                             )?;
@@ -1884,14 +2229,66 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                             }
                                         }
                                     }
-                                    unwound = true;
+                                } else if let Some(&peer_i) = same_layer_peers.iter().find(|&&i| {
+                                    other_owners_on_file[i].4 == AddedSourceFileAction::Overwrite
+                                        && other_owners_on_file[i].6 == prev.backup_digest
+                                }) {
+                                    // Another Overwrite at `my_l` already protects
+                                    // the exact same original backup; hand our local
+                                    // copy to it (preserving its local copy if it
+                                    // already has one) or retire ours.
+                                    match &other_owners_on_file[peer_i].0 {
+                                        RelinkPeer::OutOfGraph { pkg_key, path } => {
+                                            let peer_src = added_sources_state
+                                                .packages
+                                                .get(pkg_key)
+                                                .and_then(|r| r.files.get(path))
+                                                .and_then(|f| f.source.clone());
+                                            let _ = transfer_file_provenance(
+                                                &project_root_canonical,
+                                                prev_owner_key,
+                                                pkg_key,
+                                                &prev_old_path,
+                                                path,
+                                                peer_src.as_deref(),
+                                                &prev,
+                                                &mut tx,
+                                                &mut obsolete_transferred_backups,
+                                            )?;
+                                        }
+                                        RelinkPeer::InGraphPrev { other_idx, path } => {
+                                            let peer_key = &graph.items
+                                                [planned_items[*other_idx].resolved_idx]
+                                                .key;
+                                            let peer_src = previous_records[*other_idx]
+                                                .as_ref()
+                                                .and_then(|r| r.files.get(path))
+                                                .and_then(|f| f.source.clone());
+                                            let _ = transfer_file_provenance(
+                                                &project_root_canonical,
+                                                prev_owner_key,
+                                                peer_key,
+                                                &prev_old_path,
+                                                path,
+                                                peer_src.as_deref(),
+                                                &prev,
+                                                &mut tx,
+                                                &mut obsolete_transferred_backups,
+                                            )?;
+                                        }
+                                    }
+                                } else {
+                                    return Err(LpmError::SourcePackage(format!(
+                                        "source state has conflicting overwrite backups at the same layer for '{}'",
+                                        manifest_path.display()
+                                    )));
                                 }
                             }
                         }
                     } else if let Some(next_l) = other_owners_on_file
                         .iter()
-                        .filter(|(_, _, l, _, _, _)| *l > my_l)
-                        .map(|(_, _, l, _, _, _)| *l)
+                        .filter(|(_, _, _, l, _, _, _)| *l > my_l)
+                        .map(|(_, _, _, l, _, _, _)| *l)
                         .min()
                     {
                         // Case B: splice into the unique Overwrite at `next_l`
@@ -1899,14 +2296,20 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         let next_overwrites: Vec<usize> = other_owners_on_file
                             .iter()
                             .enumerate()
-                            .filter(|(_, (_, _, l, act, _, _))| {
+                            .filter(|(_, (_, _, _, l, act, _, _))| {
                                 *l == next_l && *act == AddedSourceFileAction::Overwrite
                             })
                             .map(|(i, _)| i)
                             .collect();
+                        if next_overwrites.len() > 1 {
+                            return Err(LpmError::SourcePackage(format!(
+                                "source state has an ambiguous overwrite chain for '{}'",
+                                manifest_path.display()
+                            )));
+                        }
                         if next_overwrites.len() == 1 {
                             let succ_i = next_overwrites[0];
-                            if other_owners_on_file[succ_i].5 == prev.installed_digest {
+                            if other_owners_on_file[succ_i].6 == prev.installed_digest {
                                 match prev.action.expect("checked above") {
                                     AddedSourceFileAction::Overwrite => {
                                         match &other_owners_on_file[succ_i].0 {
@@ -1915,18 +2318,15 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                                     .packages
                                                     .get(pkg_key)
                                                     .and_then(|r| r.files.get(path))
-                                                    .and_then(|f| f.source.as_deref())
-                                                    .map(|p| p.to_string_lossy().into_owned())
-                                                    .unwrap_or_default();
+                                                    .and_then(|f| f.source.clone());
                                                 let adopted = transfer_file_provenance(
-                                                    project_dir,
                                                     &project_root_canonical,
-                                                    &resolved.key,
+                                                    prev_owner_key,
                                                     pkg_key,
-                                                    prev_old_path,
+                                                    &prev_old_path,
                                                     path,
-                                                    &succ_src,
-                                                    prev,
+                                                    succ_src.as_deref(),
+                                                    &prev,
                                                     &mut tx,
                                                     &mut obsolete_transferred_backups,
                                                 )?;
@@ -1948,18 +2348,15 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                                 let succ_src = previous_records[*other_idx]
                                                     .as_ref()
                                                     .and_then(|r| r.files.get(path))
-                                                    .and_then(|f| f.source.as_deref())
-                                                    .map(|p| p.to_string_lossy().into_owned())
-                                                    .unwrap_or_default();
+                                                    .and_then(|f| f.source.clone());
                                                 let adopted = transfer_file_provenance(
-                                                    project_dir,
                                                     &project_root_canonical,
-                                                    &resolved.key,
+                                                    prev_owner_key,
                                                     succ_key,
-                                                    prev_old_path,
+                                                    &prev_old_path,
                                                     path,
-                                                    &succ_src,
-                                                    prev,
+                                                    succ_src.as_deref(),
+                                                    &prev,
                                                     &mut tx,
                                                     &mut obsolete_transferred_backups,
                                                 )?;
@@ -1974,7 +2371,6 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                                 }
                                             }
                                         }
-                                        unwound = true;
                                     }
                                     AddedSourceFileAction::Create => {
                                         match &other_owners_on_file[succ_i].0 {
@@ -2011,37 +2407,53 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                                 }
                                             }
                                         }
-                                        unwound = true;
                                     }
                                 }
-                            } else {
+                            } else if prev.action == Some(AddedSourceFileAction::Overwrite) {
                                 // A manual user edit sits between `my_l` and
                                 // `next_l`, so `next_l` already protects the
-                                // user's newer edit. Leave `next_l` untouched
-                                // and retire `prev`'s superseded backup before
-                                // pushing `prev` on top.
-                                if prev.action == Some(AddedSourceFileAction::Overwrite) {
-                                    let mut retired = prev.clone();
-                                    retire_validated_backup(
-                                        &project_root_canonical,
-                                        &resolved.key,
-                                        prev_old_path,
-                                        &mut retired,
-                                        &mut obsolete_transferred_backups,
-                                    )?;
-                                }
-                                unwound = true;
+                                // user's newer edit. Retire `prev`'s superseded
+                                // backup before pushing `prev` on top.
+                                let mut retired = prev.clone();
+                                retire_validated_backup(
+                                    &project_root_canonical,
+                                    prev_owner_key,
+                                    &prev_old_path,
+                                    &mut retired,
+                                    &mut obsolete_transferred_backups,
+                                )?;
                             }
+                        } else if prev.action == Some(AddedSourceFileAction::Overwrite) {
+                            // `next_l` is a pure `Create` layer (e.g. user
+                            // deleted the file and another package recreated
+                            // it): retire `prev`'s superseded backup before
+                            // backing up the live file at `max_layer + 1`.
+                            let mut retired = prev.clone();
+                            retire_validated_backup(
+                                &project_root_canonical,
+                                prev_owner_key,
+                                &prev_old_path,
+                                &mut retired,
+                                &mut obsolete_transferred_backups,
+                            )?;
                         }
                     }
 
-                    if unwound {
-                        relinked_to_top = true;
-                        if current_digest.as_deref() == Some(incoming_digest.as_str()) {
-                            join_top_layer_as_create =
-                                other_owners_on_file.iter().any(|(_, _, l, _, d, _)| {
-                                    *l == max_layer && d.as_deref() == current_digest.as_deref()
-                                });
+                    relinked_to_top = true;
+                    if dest_existed && current_digest.as_deref() == Some(incoming_digest.as_str()) {
+                        join_top_layer_peer_path = other_owners_on_file
+                            .iter()
+                            .filter(|(_, _, _, l, _, d, _)| {
+                                *l == max_layer && d.as_deref() == current_digest.as_deref()
+                            })
+                            .min_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)))
+                            .map(|(_, _, p, _, _, _, _)| p.clone());
+                        if let Some(peer_path) = &join_top_layer_peer_path
+                            && peer_path != &prev_old_path
+                        {
+                            migrated_from_by_item[item_idx]
+                                .insert(peer_path.clone(), prev_old_path.clone());
+                            matched_old_manifest_paths.insert(prev_old_path.clone());
                         }
                     }
                 }
@@ -2054,7 +2466,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 backup_mode,
                 file_layer,
                 destination_snapshot,
-            ) = if join_top_layer_as_create {
+            ) = if join_top_layer_peer_path.is_some() {
                 (
                     AddedSourceFileAction::Create,
                     None,
@@ -2070,13 +2482,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 if let Some(old_rel) = &migrated_old_manifest_path {
                     migrated_from_by_item[item_idx].insert(manifest_path.clone(), old_rel.clone());
                     let adopted = transfer_file_provenance(
-                        project_dir,
                         &project_root_canonical,
                         &resolved.key,
                         &resolved.key,
                         old_rel,
                         &manifest_path,
-                        &file.source_path,
+                        Some(Path::new(&file.source_path)),
                         prev,
                         &mut tx,
                         &mut obsolete_transferred_backups,
@@ -2110,13 +2521,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         .insert(manifest_path.clone(), old_manifest_path.clone());
                 }
                 let adopted = transfer_file_provenance(
-                    project_dir,
                     &project_root_canonical,
                     old_owner,
                     &resolved.key,
                     old_manifest_path,
                     &manifest_path,
-                    &file.source_path,
+                    Some(Path::new(&file.source_path)),
                     old_file,
                     &mut tx,
                     &mut obsolete_transferred_backups,
@@ -2148,8 +2558,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                             ),
                         ))
                     })?;
-                let written_backup =
-                    crate::added_sources_state::write_backup(project_dir, &backup_path, dest_path)?;
+                let written_backup = crate::added_sources_state::write_backup(
+                    &project_root_canonical,
+                    &backup_path,
+                    dest_path,
+                )?;
                 tx.restore_only_if_current(&absolute_backup)
                     .map_err(LpmError::Io)?;
                 let snapshot_file = std::fs::File::open(&absolute_backup).map_err(LpmError::Io)?;
@@ -2158,13 +2571,17 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     Some(backup_path),
                     Some(written_backup.digest),
                     written_backup.original_mode,
-                    Some(max_layer.saturating_add(1)),
+                    Some(checked_next_layer(max_layer)?),
                     Some(snapshot_file),
                 )
             } else {
-                if direct_previous_file.as_ref().is_some_and(|p| {
-                    p.backup_path.is_some() || p.backup_digest.is_some() || p.backup_mode.is_some()
-                }) {
+                if !relinked_to_top
+                    && direct_previous_file.as_ref().is_some_and(|p| {
+                        p.backup_path.is_some()
+                            || p.backup_digest.is_some()
+                            || p.backup_mode.is_some()
+                    })
+                {
                     return Err(LpmError::SourcePackage(format!(
                         "source state for '{}' has backup metadata without overwrite ownership",
                         manifest_path.display()
@@ -2175,15 +2592,22 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     None,
                     None,
                     None,
-                    Some(1),
+                    Some(checked_next_layer(max_layer)?),
                     None,
                 )
             };
 
-            let write_target = case_only_rename_from.as_ref().map_or_else(
-                || dest_path.clone(),
-                |old_rel| project_root_canonical.join(old_rel),
-            );
+            let tracked_manifest_path = join_top_layer_peer_path
+                .clone()
+                .unwrap_or_else(|| manifest_path.clone());
+            let write_target = if let Some(peer_path) = &join_top_layer_peer_path {
+                project_root_canonical.join(peer_path)
+            } else {
+                case_only_rename_from.as_ref().map_or_else(
+                    || dest_path.clone(),
+                    |old_rel| project_root_canonical.join(old_rel),
+                )
+            };
             let snap = if let Some(snapshot_file) = destination_snapshot {
                 tx.snapshot_optional_path_from_file(&write_target, snapshot_file)
             } else {
@@ -2206,7 +2630,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             tx.restore_only_if_unchanged(&write_target, file.content.as_bytes())
                 .map_err(LpmError::Io)?;
 
-            if case_only_rename_from.is_some() {
+            if join_top_layer_peer_path.is_none() && case_only_rename_from.is_some() {
                 rename_case_only_with_rollback(
                     &write_target,
                     dest_path,
@@ -2237,9 +2661,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 }
             }
 
-            pass1_written_paths.insert(manifest_path.clone());
+            pass1_written_paths.insert(manifest_path);
             tracked_files.push((
-                manifest_path,
+                tracked_manifest_path,
                 AddedSourceFile {
                     source: Some(PathBuf::from(&file.source_path)),
                     installed_digest: Some(incoming_digest),
@@ -2287,19 +2711,14 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             && let Some(mut other_file) = other_rec.files.remove(&old_path)
         {
             if new_path != old_path && other_file.action == Some(AddedSourceFileAction::Overwrite) {
-                let source_str = other_file
-                    .source
-                    .as_deref()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let source_opt = other_file.source.clone();
                 other_file = transfer_file_provenance(
-                    project_dir,
                     &project_root_canonical,
                     &other_key,
                     &other_key,
                     &old_path,
                     &new_path,
-                    &source_str,
+                    source_opt.as_deref(),
                     &other_file,
                     &mut tx,
                     &mut obsolete_transferred_backups,
@@ -2381,13 +2800,40 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         (la, ow_a, ka, pa).cmp(&(lb, ow_b, kb, pb))
     });
 
+    let mut in_graph_tracked_by_id: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for (other_idx, stats) in per_item_stats.iter().enumerate() {
+        for (file_idx, (p, _)) in stats.tracked_files.iter().enumerate() {
+            in_graph_tracked_by_id
+                .entry(portable_manifest_identity(p))
+                .or_default()
+                .push((other_idx, file_idx));
+        }
+    }
+    let mut dropped_by_id: HashMap<String, Vec<usize>> = HashMap::new();
+    for (drop_idx, (_, p, _)) in dropped_entries.iter().enumerate() {
+        dropped_by_id
+            .entry(portable_manifest_identity(p))
+            .or_default()
+            .push(drop_idx);
+    }
+    let mut out_of_graph_by_id: HashMap<String, Vec<(String, PathBuf)>> = HashMap::new();
+    for (k, rec) in &added_sources_state.packages {
+        for out_path in rec.files.keys() {
+            out_of_graph_by_id
+                .entry(portable_manifest_identity(out_path))
+                .or_default()
+                .push((k.clone(), out_path.clone()));
+        }
+    }
+
     enum PrePass2Target {
         InGraphTracked { item_idx: usize, file_idx: usize },
         PendingDrop { drop_idx: usize },
         OutOfGraph { pkg_key: String, path: PathBuf },
     }
     let mut dropped_resolved: Vec<bool> = vec![false; dropped_entries.len()];
-    let mut top_layer_dropped_for_pass2: HashSet<(usize, PathBuf)> = HashSet::new();
+    let mut top_layer_dropped_for_pass2: HashMap<(usize, PathBuf), AddedSourceFile> =
+        HashMap::new();
 
     for drop_idx in 0..dropped_entries.len() {
         let (item_idx, old_path, old_file) = dropped_entries[drop_idx].clone();
@@ -2398,6 +2844,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         let my_l = old_file.layer.unwrap_or(0);
         let old_owner_key = &graph.items[planned_items[item_idx].resolved_idx].key;
         let canonical_decl = alias_of_declared.get(&old_path).unwrap_or(&old_path);
+        let old_id = portable_manifest_identity(&old_path);
 
         let mut other_targets: Vec<(
             PrePass2Target,
@@ -2406,12 +2853,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             AddedSourceFileAction,
             Option<String>,
         )> = Vec::new();
-        for (other_idx, stats) in per_item_stats.iter().enumerate() {
-            if other_idx == item_idx {
-                continue;
-            }
-            let other_key = &graph.items[planned_items[other_idx].resolved_idx].key;
-            for (file_idx, (p, f)) in stats.tracked_files.iter().enumerate() {
+        if let Some(cands) = in_graph_tracked_by_id.get(&old_id) {
+            for &(other_idx, file_idx) in cands {
+                if other_idx == item_idx {
+                    continue;
+                }
+                let (p, f) = &per_item_stats[other_idx].tracked_files[file_idx];
                 let Some(act) = f.action else {
                     continue;
                 };
@@ -2420,6 +2867,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     || migrated_from_by_item[other_idx].get(p) == Some(&old_path)
                     || same_physical_manifest_file(&project_root_canonical, p, &old_path)?;
                 if same_file {
+                    let other_key = &graph.items[planned_items[other_idx].resolved_idx].key;
                     other_targets.push((
                         PrePass2Target::InGraphTracked {
                             item_idx: other_idx,
@@ -2433,34 +2881,42 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 }
             }
         }
-        for (other_drop_idx, (other_item_idx, other_path, other_file)) in
-            dropped_entries.iter().enumerate()
-        {
-            if other_drop_idx == drop_idx || dropped_resolved[other_drop_idx] {
-                continue;
-            }
-            let Some(act) = other_file.action else {
-                continue;
-            };
-            let other_key = &graph.items[planned_items[*other_item_idx].resolved_idx].key;
-            let other_canonical = alias_of_declared.get(other_path).unwrap_or(other_path);
-            let same_file = other_path == &old_path
-                || other_canonical == canonical_decl
-                || same_physical_manifest_file(&project_root_canonical, other_path, &old_path)?;
-            if same_file {
-                other_targets.push((
-                    PrePass2Target::PendingDrop {
-                        drop_idx: other_drop_idx,
-                    },
-                    other_key.clone(),
-                    other_file.layer.unwrap_or(0),
-                    act,
-                    other_file.backup_digest.clone(),
-                ));
+        if let Some(cands) = dropped_by_id.get(&old_id) {
+            for &other_drop_idx in cands {
+                if other_drop_idx == drop_idx || dropped_resolved[other_drop_idx] {
+                    continue;
+                }
+                let (other_item_idx, other_path, other_file) = &dropped_entries[other_drop_idx];
+                let Some(act) = other_file.action else {
+                    continue;
+                };
+                let other_key = &graph.items[planned_items[*other_item_idx].resolved_idx].key;
+                let other_canonical = alias_of_declared.get(other_path).unwrap_or(other_path);
+                let same_file = other_path == &old_path
+                    || other_canonical == canonical_decl
+                    || same_physical_manifest_file(&project_root_canonical, other_path, &old_path)?;
+                if same_file {
+                    other_targets.push((
+                        PrePass2Target::PendingDrop {
+                            drop_idx: other_drop_idx,
+                        },
+                        other_key.clone(),
+                        other_file.layer.unwrap_or(0),
+                        act,
+                        other_file.backup_digest.clone(),
+                    ));
+                }
             }
         }
-        for (k, rec) in &added_sources_state.packages {
-            for (out_path, f) in &rec.files {
+        if let Some(cands) = out_of_graph_by_id.get(&old_id) {
+            for (k, out_path) in cands {
+                let Some(f) = added_sources_state
+                    .packages
+                    .get(k)
+                    .and_then(|rec| rec.files.get(out_path))
+                else {
+                    continue;
+                };
                 let Some(act) = f.action else {
                     continue;
                 };
@@ -2500,19 +2956,14 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     let dst_key = &graph.items[planned_items[*dst_idx].resolved_idx].key;
                     let (dst_path, dst_file) =
                         &mut per_item_stats[*dst_idx].tracked_files[*file_idx];
-                    let dst_src = dst_file
-                        .source
-                        .as_deref()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default();
+                    let dst_src = dst_file.source.clone();
                     let adopted = transfer_file_provenance(
-                        project_dir,
                         &project_root_canonical,
                         old_owner_key,
                         dst_key,
                         &old_path,
                         dst_path,
-                        &dst_src,
+                        dst_src.as_deref(),
                         &old_file,
                         &mut tx,
                         &mut obsolete_transferred_backups,
@@ -2527,19 +2978,14 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 } => {
                     let (dst_item_idx, dst_path, dst_file) = &mut dropped_entries[*dst_drop_idx];
                     let dst_key = &graph.items[planned_items[*dst_item_idx].resolved_idx].key;
-                    let dst_src = dst_file
-                        .source
-                        .as_deref()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default();
+                    let dst_src = dst_file.source.clone();
                     let adopted = transfer_file_provenance(
-                        project_dir,
                         &project_root_canonical,
                         old_owner_key,
                         dst_key,
                         &old_path,
                         dst_path,
-                        &dst_src,
+                        dst_src.as_deref(),
                         &old_file,
                         &mut tx,
                         &mut obsolete_transferred_backups,
@@ -2554,17 +3000,14 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         .packages
                         .get(pkg_key)
                         .and_then(|r| r.files.get(path))
-                        .and_then(|f| f.source.as_deref())
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default();
+                        .and_then(|f| f.source.clone());
                     let adopted = transfer_file_provenance(
-                        project_dir,
                         &project_root_canonical,
                         old_owner_key,
                         pkg_key,
                         &old_path,
                         path,
-                        &dst_src,
+                        dst_src.as_deref(),
                         &old_file,
                         &mut tx,
                         &mut obsolete_transferred_backups,
@@ -2677,13 +3120,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     }
                 }
             }
-        } else if old_action == AddedSourceFileAction::Overwrite
-            && !pass1_written_paths.contains(canonical_decl)
-        {
-            // Case C: solo top-layer dropped Overwrite whose surviving lower
-            // layer skipped writing in Pass 1 — let Pass 2 restore its backup
-            // cleanly onto disk.
-            top_layer_dropped_for_pass2.insert((item_idx, old_path.clone()));
+        } else if !pass1_written_paths.contains(canonical_decl) {
+            // Case C: solo top-layer dropped file (Overwrite or downgraded
+            // Create) whose surviving lower layer skipped writing in Pass 1 —
+            // hand its mutated record to Pass 2 so stale reconciliation
+            // restores/deletes/preserves cleanly.
+            top_layer_dropped_for_pass2.insert((item_idx, old_path.clone()), old_file);
             dropped_resolved[drop_idx] = true;
         }
     }
@@ -2697,24 +3139,29 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     }
 
     // Reconcile multi-item stale drops for paths NOT in `all_declared_paths`
-    // (when multiple in-graph items all drop the same previously shared file
-    // and no out-of-graph package owns it), using the exact same layer-ordered
-    // reducer as dry-run preview.
+    // (when multiple in-graph items all drop the same previously shared
+    // physical file and no out-of-graph package owns it), using physical-file
+    // equivalence classes and the exact same layer-ordered reducer as dry-run.
     let mut batch_dropped_stale: HashSet<(usize, PathBuf)> = HashSet::new();
     let mut batch_updated_stale: HashMap<(usize, PathBuf), AddedSourceFile> = HashMap::new();
-    let mut batch_shared_stale: HashSet<PathBuf> = HashSet::new();
+    let mut batch_shared_stale: HashSet<(usize, PathBuf)> = HashSet::new();
     let mut inherited_created_dirs_by_item: Vec<BTreeSet<PathBuf>> =
         vec![BTreeSet::new(); planned_items.len()];
     {
-        let out_of_graph_paths: HashSet<PathBuf> = added_sources_state
-            .packages
-            .values()
-            .flat_map(|r| r.files.keys().cloned())
-            .collect();
-        let mut stale_by_path: std::collections::BTreeMap<
-            PathBuf,
-            Vec<(usize, String, AddedSourceFile)>,
-        > = std::collections::BTreeMap::new();
+        let is_owned_out_of_graph = |path: &Path| -> Result<bool, LpmError> {
+            let id = portable_manifest_identity(path);
+            let Some(cands) = out_of_graph_by_id.get(&id) else {
+                return Ok(false);
+            };
+            for (_, out_path) in cands {
+                if same_physical_manifest_file(&project_root_canonical, out_path, path)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let mut stale_by_id: std::collections::BTreeMap<String, Vec<BatchDropEntry>> =
+            std::collections::BTreeMap::new();
         for (item_idx, previous_record) in previous_records.iter().enumerate() {
             let Some(prev) = previous_record.as_ref() else {
                 continue;
@@ -2722,7 +3169,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             let owner_key = &graph.items[planned_items[item_idx].resolved_idx].key;
             for (old_path, old_file) in &prev.files {
                 if all_declared_paths.contains(old_path)
-                    || out_of_graph_paths.contains(old_path)
+                    || is_owned_out_of_graph(old_path)?
                     || transferred_from_in_pass1.contains(&(owner_key.clone(), old_path.clone()))
                     || per_item_stats[item_idx].tracked_files.iter().any(|(p, _)| {
                         p == old_path || migrated_from_by_item[item_idx].get(p) == Some(old_path)
@@ -2730,78 +3177,109 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 {
                     continue;
                 }
-                stale_by_path.entry(old_path.clone()).or_default().push((
-                    item_idx,
-                    owner_key.clone(),
-                    old_file.clone(),
-                ));
+                stale_by_id
+                    .entry(portable_manifest_identity(old_path))
+                    .or_default()
+                    .push(BatchDropEntry {
+                        item_idx,
+                        owner_key: owner_key.clone(),
+                        manifest_path: old_path.clone(),
+                        file: old_file.clone(),
+                        has_local_backup: false,
+                    });
             }
         }
-        for (old_path, mut entries) in stale_by_path {
-            if entries.len() < 2 {
-                continue;
-            }
-            let dropped_for_path =
-                reduce_batch_dropped_layers(&mut entries, |action| match action {
-                    BatchReduceAction::Transfer {
-                        src_key,
-                        src_file,
-                        dst_key,
-                        dst_file,
-                    } => {
-                        let dst_src = dst_file
-                            .source
-                            .as_deref()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let adopted = transfer_file_provenance(
-                            project_dir,
-                            &project_root_canonical,
-                            src_key,
-                            dst_key,
-                            &old_path,
-                            &old_path,
-                            &dst_src,
-                            src_file,
-                            &mut tx,
-                            &mut obsolete_transferred_backups,
-                        )?;
-                        dst_file.action = adopted.action;
-                        dst_file.backup_path = adopted.backup_path;
-                        dst_file.backup_digest = adopted.backup_digest;
-                        dst_file.backup_mode = adopted.backup_mode;
-                        Ok(())
-                    }
-                    BatchReduceAction::Downgrade { dst_key, dst_file } => retire_validated_backup(
+        for (_id, bucket) in stale_by_id {
+            let mut groups: Vec<Vec<BatchDropEntry>> = Vec::new();
+            for entry in bucket {
+                let mut placed = false;
+                for group in &mut groups {
+                    if same_physical_manifest_file(
                         &project_root_canonical,
-                        dst_key,
-                        &old_path,
-                        dst_file,
-                        &mut obsolete_transferred_backups,
-                    ),
-                })?;
-            for dropped_idx in &dropped_for_path {
-                batch_dropped_stale.insert((*dropped_idx, old_path.clone()));
+                        &group[0].manifest_path,
+                        &entry.manifest_path,
+                    )? {
+                        group.push(entry.clone());
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    groups.push(vec![entry]);
+                }
             }
-            if entries.len() > 1 {
-                batch_shared_stale.insert(old_path.clone());
-            } else if entries.len() == 1 {
-                let winner_idx = entries[0].0;
-                let path_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
-                    std::iter::once(old_path.as_path()),
-                );
-                for dropped_idx in dropped_for_path {
-                    if let Some(prev) = previous_records[dropped_idx].as_ref() {
-                        for dir in &prev.created_directories {
-                            if path_ancestors.contains(dir) {
-                                inherited_created_dirs_by_item[winner_idx].insert(dir.clone());
+            for mut entries in groups {
+                if entries.len() < 2 {
+                    continue;
+                }
+                let dropped_for_group =
+                    reduce_batch_dropped_layers(&mut entries, |action| match action {
+                        BatchReduceAction::Transfer {
+                            src_key,
+                            src_path,
+                            src_file,
+                            dst_key,
+                            dst_path,
+                            dst_file,
+                            ..
+                        } => {
+                            let dst_src = dst_file.source.clone();
+                            let adopted = transfer_file_provenance(
+                                &project_root_canonical,
+                                src_key,
+                                dst_key,
+                                src_path,
+                                dst_path,
+                                dst_src.as_deref(),
+                                src_file,
+                                &mut tx,
+                                &mut obsolete_transferred_backups,
+                            )?;
+                            dst_file.action = adopted.action;
+                            dst_file.backup_path = adopted.backup_path;
+                            dst_file.backup_digest = adopted.backup_digest;
+                            dst_file.backup_mode = adopted.backup_mode;
+                            Ok(())
+                        }
+                        BatchReduceAction::Downgrade {
+                            dst_key,
+                            dst_path,
+                            dst_file,
+                            ..
+                        } => retire_validated_backup(
+                            &project_root_canonical,
+                            dst_key,
+                            dst_path,
+                            dst_file,
+                            &mut obsolete_transferred_backups,
+                        ),
+                    })?;
+                for (dropped_idx, dropped_path) in &dropped_for_group {
+                    batch_dropped_stale.insert((*dropped_idx, dropped_path.clone()));
+                }
+                if entries.len() > 1 {
+                    for entry in &entries {
+                        batch_shared_stale.insert((entry.item_idx, entry.manifest_path.clone()));
+                    }
+                } else if entries.len() == 1 {
+                    let winner_idx = entries[0].item_idx;
+                    for (dropped_idx, dropped_path) in dropped_for_group {
+                        let path_ancestors =
+                            crate::added_sources_state::tracked_file_ancestor_directories(
+                                std::iter::once(dropped_path.as_path()),
+                            );
+                        if let Some(prev) = previous_records[dropped_idx].as_ref() {
+                            for dir in &prev.created_directories {
+                                if path_ancestors.contains(dir) {
+                                    inherited_created_dirs_by_item[winner_idx].insert(dir.clone());
+                                }
                             }
                         }
                     }
                 }
-            }
-            for (idx, _, file) in entries {
-                batch_updated_stale.insert((idx, old_path.clone()), file);
+                for entry in entries {
+                    batch_updated_stale.insert((entry.item_idx, entry.manifest_path), entry.file);
+                }
             }
         }
     }
@@ -2813,18 +3291,23 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
         let mut adjusted_previous = previous_record.cloned();
         let mut item_declared = all_declared_paths.clone();
+        let mut item_force_unshared: HashSet<PathBuf> = HashSet::new();
         let mut preserved_batch_shared: Vec<crate::commands::add::StaleChange> = Vec::new();
         if let Some(adj) = adjusted_previous.as_mut() {
             let paths: Vec<PathBuf> = adj.files.keys().cloned().collect();
             for p in paths {
-                if top_layer_dropped_for_pass2.contains(&(item_idx, p.clone())) {
+                if let Some(mutated_top_file) =
+                    top_layer_dropped_for_pass2.remove(&(item_idx, p.clone()))
+                {
+                    adj.files.insert(p.clone(), mutated_top_file);
                     item_declared.remove(&p);
+                    item_force_unshared.insert(p);
                 } else if batch_dropped_stale.contains(&(item_idx, p.clone())) {
                     adj.files.remove(&p);
                 } else if let Some(updated_file) =
                     batch_updated_stale.remove(&(item_idx, p.clone()))
                 {
-                    if batch_shared_stale.contains(&p) {
+                    if batch_shared_stale.contains(&(item_idx, p.clone())) {
                         stats.tracked_files.push((p.clone(), updated_file));
                         preserved_batch_shared.push(crate::commands::add::StaleChange {
                             path: p.clone(),
@@ -2847,6 +3330,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             &added_sources_state,
             adjusted_previous.as_ref(),
             &item_declared,
+            &item_force_unshared,
             force,
             &mut tx,
             &mut stats.tracked_files,
@@ -3220,6 +3704,21 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 target_path: PathBuf,
             },
         }
+        let mut orphan_others_by_id: HashMap<String, Vec<(String, PathBuf)>> = HashMap::new();
+        for (k, rec) in &added_sources_state.packages {
+            if k.as_str() == orphan_key.as_str() {
+                continue;
+            }
+            for other_path in rec.files.keys() {
+                let id = portable_manifest_identity(other_path);
+                if orphan_ids.contains(&id) {
+                    orphan_others_by_id
+                        .entry(id)
+                        .or_default()
+                        .push((k.clone(), other_path.clone()));
+                }
+            }
+        }
         let mut file_plans: Vec<(PathBuf, OrphanFileHandoff)> =
             Vec::with_capacity(orphan_record.files.len());
         let mut can_drop = true;
@@ -3228,11 +3727,15 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             let my_l = old_file.layer.unwrap_or(0);
             let mut others: Vec<(String, PathBuf, u64, AddedSourceFileAction, Option<String>)> =
                 Vec::new();
-            for (k, rec) in &added_sources_state.packages {
-                if k.as_str() == orphan_key.as_str() {
-                    continue;
-                }
-                for (other_path, f) in &rec.files {
+            if let Some(cands) = orphan_others_by_id.get(&portable_manifest_identity(path)) {
+                for (k, other_path) in cands {
+                    let Some(f) = added_sources_state
+                        .packages
+                        .get(k)
+                        .and_then(|rec| rec.files.get(other_path))
+                    else {
+                        continue;
+                    };
                     let Some(act) = f.action else {
                         continue;
                     };
@@ -3459,17 +3962,14 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         .packages
                         .get(&target_key)
                         .and_then(|rec| rec.files.get(&target_path))
-                        .and_then(|f| f.source.as_deref())
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default();
+                        .and_then(|f| f.source.clone());
                     let adopted = transfer_file_provenance(
-                        project_dir,
                         &project_root_canonical,
                         &orphan_key,
                         &target_key,
                         &path,
                         &target_path,
-                        &new_source,
+                        new_source.as_deref(),
                         old_file,
                         &mut tx,
                         &mut obsolete_transferred_backups,
@@ -3506,6 +4006,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             for co_rec in added_sources_state.packages.values_mut() {
                 let mut shares_file = false;
                 'outer: for p in co_rec.files.keys() {
+                    if !orphan_ids.contains(&portable_manifest_identity(p)) {
+                        continue;
+                    }
                     for op in &orphan_paths {
                         if same_physical_manifest_file(&project_root_canonical, p, op)? {
                             shares_file = true;
@@ -3541,41 +4044,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         }
     }
 
-    // Remove obsolete overwrite backups belonging to old owners whose files
-    // were transferred in Pass 1, pre-Pass-2, or orphan-transitive cleanup,
-    // verifying `.lpm` and `.lpm/added-source-backups` are real non-symlink
-    // directories, skipping any backup still referenced by a live record, and
-    // confining deletions strictly to regular files inside that directory.
-    if !obsolete_transferred_backups.is_empty()
-        && let Some(backup_dir_abs) = ensure_real_backup_directory(&project_root_canonical)?
-    {
-        let live_backup_paths: HashSet<PathBuf> = added_sources_state
-            .packages
-            .values()
-            .flat_map(|rec| rec.files.values())
-            .filter_map(|f| f.backup_path.as_deref())
-            .map(|bp| project_root_canonical.join(bp))
-            .collect();
-        let mut removed_obsolete_backups: HashSet<PathBuf> = HashSet::new();
-        for old_backup in obsolete_transferred_backups {
-            if old_backup.parent() != Some(backup_dir_abs.as_path())
-                || live_backup_paths.contains(&old_backup)
-                || !removed_obsolete_backups.insert(old_backup.clone())
-            {
-                continue;
-            }
-            if let Ok(meta) = old_backup.symlink_metadata()
-                && !lpm_common::is_symlink_or_junction(&meta)
-                && meta.is_file()
-            {
-                tx.snapshot_optional_path(&old_backup)
-                    .map_err(LpmError::Io)?;
-                crate::install_recovery::remove_source(&old_backup).map_err(LpmError::Io)?;
-                tx.restore_only_if_current(&old_backup)
-                    .map_err(LpmError::Io)?;
-            }
-        }
-    }
+    delete_obsolete_backups(
+        &project_root_canonical,
+        &added_sources_state,
+        obsolete_transferred_backups,
+        &mut tx,
+    )?;
 
     write_and_guard_source_state(
         project_dir,
@@ -6154,6 +6628,296 @@ struct PreviousGraphFileIndexes {
     out_of_graph_layers_by_id: HashMap<String, Vec<(PathBuf, u64)>>,
 }
 
+pub(crate) fn checked_next_layer(current_max: u64) -> Result<u64, LpmError> {
+    current_max
+        .checked_add(1)
+        .ok_or_else(|| LpmError::SourcePackage("source file layer counter overflow".to_string()))
+}
+
+/// Removes obsolete overwrite backups inside `.lpm/added-source-backups`,
+/// verifying `.lpm` and `.lpm/added-source-backups` are real non-symlink
+/// directories, skipping any backup still referenced by a live record, and
+/// confining deletions strictly to regular files inside that directory.
+pub(crate) fn delete_obsolete_backups(
+    project_root_canonical: &Path,
+    state: &crate::added_sources_state::AddedSourcesState,
+    obsolete_backups: Vec<PathBuf>,
+    tx: &mut crate::manifest_tx::ManifestTransaction,
+) -> Result<(), LpmError> {
+    if obsolete_backups.is_empty() {
+        return Ok(());
+    }
+    let Some(backup_dir_abs) = ensure_real_backup_directory(project_root_canonical)? else {
+        return Ok(());
+    };
+    let live_backup_paths: HashSet<PathBuf> = state
+        .packages
+        .values()
+        .flat_map(|rec| rec.files.values())
+        .filter_map(|f| f.backup_path.as_deref())
+        .map(|bp| project_root_canonical.join(bp))
+        .collect();
+    let mut removed_obsolete_backups: HashSet<PathBuf> = HashSet::new();
+    for old_backup in obsolete_backups {
+        if old_backup.parent() != Some(backup_dir_abs.as_path())
+            || live_backup_paths.contains(&old_backup)
+            || !removed_obsolete_backups.insert(old_backup.clone())
+        {
+            continue;
+        }
+        if let Ok(meta) = old_backup.symlink_metadata()
+            && !lpm_common::is_symlink_or_junction(&meta)
+            && meta.is_file()
+        {
+            tx.snapshot_optional_path(&old_backup)
+                .map_err(LpmError::Io)?;
+            crate::install_recovery::remove_source(&old_backup).map_err(LpmError::Io)?;
+            tx.restore_only_if_current(&old_backup)
+                .map_err(LpmError::Io)?;
+        }
+    }
+    Ok(())
+}
+
+/// Clears redundant `layer` tags on solo native files once no shadcn packages
+/// remain in `state`, allowing native-only projects to return to pre-v4 schema
+/// versions without losing total-order metadata on stacked native files.
+pub(crate) fn strip_unneeded_native_layers(
+    state: &mut crate::added_sources_state::AddedSourcesState,
+) {
+    let all_native = state
+        .packages
+        .values()
+        .all(|r| r.source.is_none() && r.required_by.is_empty() && !r.transitive);
+    if !all_native {
+        return;
+    }
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    for rec in state.packages.values() {
+        for path in rec.files.keys() {
+            *id_counts
+                .entry(portable_manifest_identity(path))
+                .or_insert(0) += 1;
+        }
+    }
+    for rec in state.packages.values_mut() {
+        for (path, file) in &mut rec.files {
+            if file.layer.is_some()
+                && id_counts
+                    .get(&portable_manifest_identity(path))
+                    .copied()
+                    .unwrap_or(0)
+                    <= 1
+            {
+                file.layer = None;
+            }
+        }
+    }
+}
+
+/// Unwinds a single layered owner leaving `prev.layer` when a native `lpm add`
+/// overwrites a shadowed or co-owned file on top of an existing layer stack.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "layer unwinding coordinates owner metadata, physical peers, state, and transaction handles"
+)]
+pub(crate) fn unwind_single_owner_layer_in_state(
+    project_root_canonical: &Path,
+    owner_key: &str,
+    manifest_path: &Path,
+    prev: &AddedSourceFile,
+    physical_others: &[(String, PathBuf)],
+    other_packages: &mut std::collections::BTreeMap<String, AddedSourceRecord>,
+    tx: &mut crate::manifest_tx::ManifestTransaction,
+    obsolete_backups: &mut Vec<PathBuf>,
+) -> Result<(), LpmError> {
+    let Some(my_l) = prev.layer else {
+        return Ok(());
+    };
+    let Some(prev_action) = prev.action else {
+        return Ok(());
+    };
+    let mut others: Vec<(String, PathBuf, u64, AddedSourceFileAction, Option<String>)> = Vec::new();
+    for (other_pkg, other_path) in physical_others {
+        let Some(f) = other_packages
+            .get(other_pkg)
+            .and_then(|rec| rec.files.get(other_path))
+        else {
+            continue;
+        };
+        let Some(act) = f.action else {
+            continue;
+        };
+        others.push((
+            other_pkg.clone(),
+            other_path.clone(),
+            f.layer.unwrap_or(0),
+            act,
+            f.backup_digest.clone(),
+        ));
+    }
+    others.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+
+    let same_layer_peers: Vec<usize> = others
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, l, _, _))| *l == my_l)
+        .map(|(i, _)| i)
+        .collect();
+    if !same_layer_peers.is_empty() {
+        match prev_action {
+            AddedSourceFileAction::Create => {}
+            AddedSourceFileAction::Overwrite => {
+                if let Some(&peer_i) = same_layer_peers
+                    .iter()
+                    .find(|&&i| others[i].3 == AddedSourceFileAction::Create)
+                {
+                    let (peer_pkg, peer_path) = (&others[peer_i].0, &others[peer_i].1);
+                    let peer_src = other_packages
+                        .get(peer_pkg)
+                        .and_then(|r| r.files.get(peer_path))
+                        .and_then(|f| f.source.clone());
+                    let adopted = transfer_file_provenance(
+                        project_root_canonical,
+                        owner_key,
+                        peer_pkg,
+                        manifest_path,
+                        peer_path,
+                        peer_src.as_deref(),
+                        prev,
+                        tx,
+                        obsolete_backups,
+                    )?;
+                    if let Some(pf) = other_packages
+                        .get_mut(peer_pkg)
+                        .and_then(|r| r.files.get_mut(peer_path))
+                    {
+                        pf.action = adopted.action;
+                        pf.backup_path = adopted.backup_path;
+                        pf.backup_digest = adopted.backup_digest;
+                        pf.backup_mode = adopted.backup_mode;
+                    }
+                } else if let Some(&peer_i) = same_layer_peers.iter().find(|&&i| {
+                    others[i].3 == AddedSourceFileAction::Overwrite
+                        && others[i].4 == prev.backup_digest
+                }) {
+                    let (peer_pkg, peer_path) = (&others[peer_i].0, &others[peer_i].1);
+                    let peer_src = other_packages
+                        .get(peer_pkg)
+                        .and_then(|r| r.files.get(peer_path))
+                        .and_then(|f| f.source.clone());
+                    let _ = transfer_file_provenance(
+                        project_root_canonical,
+                        owner_key,
+                        peer_pkg,
+                        manifest_path,
+                        peer_path,
+                        peer_src.as_deref(),
+                        prev,
+                        tx,
+                        obsolete_backups,
+                    )?;
+                } else {
+                    return Err(LpmError::SourcePackage(format!(
+                        "source state has conflicting overwrite backups at the same layer for '{}'",
+                        manifest_path.display()
+                    )));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(next_l) = others
+        .iter()
+        .filter(|(_, _, l, _, _)| *l > my_l)
+        .map(|(_, _, l, _, _)| *l)
+        .min()
+    {
+        let next_overwrites: Vec<usize> = others
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, l, act, _))| {
+                *l == next_l && *act == AddedSourceFileAction::Overwrite
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if next_overwrites.len() > 1 {
+            return Err(LpmError::SourcePackage(format!(
+                "source state has an ambiguous overwrite chain for '{}'",
+                manifest_path.display()
+            )));
+        }
+        if next_overwrites.len() == 1 {
+            let succ_i = next_overwrites[0];
+            let (succ_pkg, succ_path) = (&others[succ_i].0, &others[succ_i].1);
+            if others[succ_i].4 == prev.installed_digest {
+                match prev_action {
+                    AddedSourceFileAction::Overwrite => {
+                        let succ_src = other_packages
+                            .get(succ_pkg)
+                            .and_then(|r| r.files.get(succ_path))
+                            .and_then(|f| f.source.clone());
+                        let adopted = transfer_file_provenance(
+                            project_root_canonical,
+                            owner_key,
+                            succ_pkg,
+                            manifest_path,
+                            succ_path,
+                            succ_src.as_deref(),
+                            prev,
+                            tx,
+                            obsolete_backups,
+                        )?;
+                        if let Some(sf) = other_packages
+                            .get_mut(succ_pkg)
+                            .and_then(|r| r.files.get_mut(succ_path))
+                        {
+                            sf.action = adopted.action;
+                            sf.backup_path = adopted.backup_path;
+                            sf.backup_digest = adopted.backup_digest;
+                            sf.backup_mode = adopted.backup_mode;
+                        }
+                    }
+                    AddedSourceFileAction::Create => {
+                        if let Some(sf) = other_packages
+                            .get_mut(succ_pkg)
+                            .and_then(|r| r.files.get_mut(succ_path))
+                        {
+                            retire_validated_backup(
+                                project_root_canonical,
+                                succ_pkg,
+                                succ_path,
+                                sf,
+                                obsolete_backups,
+                            )?;
+                        }
+                    }
+                }
+            } else if prev_action == AddedSourceFileAction::Overwrite {
+                let mut retired = prev.clone();
+                retire_validated_backup(
+                    project_root_canonical,
+                    owner_key,
+                    manifest_path,
+                    &mut retired,
+                    obsolete_backups,
+                )?;
+            }
+        } else if prev_action == AddedSourceFileAction::Overwrite {
+            let mut retired = prev.clone();
+            retire_validated_backup(
+                project_root_canonical,
+                owner_key,
+                manifest_path,
+                &mut retired,
+                obsolete_backups,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Validates that `.lpm` and `.lpm/added-source-backups` are real non-symlink
 /// directories when present, failing closed on symlinks/junctions or
 /// non-directories.
@@ -6314,129 +7078,266 @@ fn backfill_layers_for_touched_files(
                 continue;
             }
             group.sort_by_key(sort_key);
-            let mut next_layer = group
-                .iter()
-                .filter_map(|r| get_file(r, other_packages, previous_records).layer)
-                .max()
-                .unwrap_or(0);
-            let mut unlayered: Vec<EntryRef> = group
-                .into_iter()
-                .filter(|r| {
-                    get_file(r, other_packages, previous_records)
-                        .layer
-                        .is_none()
-                })
-                .collect();
 
-            let mut assigned: Vec<(EntryRef, u64)> = Vec::with_capacity(unlayered.len());
-            let mut prev_layer_digest: Option<String> = None;
-
-            while !unlayered.is_empty() {
-                let unlayered_installed: HashSet<String> = unlayered
-                    .iter()
-                    .filter_map(|r| {
-                        get_file(r, other_packages, previous_records)
-                            .installed_digest
-                            .clone()
-                    })
-                    .collect();
-                let picked_indices: Vec<usize> = if let Some(ref prev_d) = prev_layer_digest {
-                    // Prefer an Overwrite whose backup matches the previous layer.
-                    if let Some(ow_idx) = unlayered.iter().position(|r| {
-                        let f = get_file(r, other_packages, previous_records);
-                        f.action == Some(AddedSourceFileAction::Overwrite)
-                            && f.backup_digest.as_deref() == Some(prev_d.as_str())
-                    }) {
-                        let d = get_file(&unlayered[ow_idx], other_packages, previous_records)
-                            .installed_digest
-                            .clone();
-                        let mut idxs = vec![ow_idx];
-                        for (i, r) in unlayered.iter().enumerate() {
-                            if i != ow_idx {
-                                let f = get_file(r, other_packages, previous_records);
-                                if f.action == Some(AddedSourceFileAction::Create)
-                                    && f.installed_digest == d
-                                {
-                                    idxs.push(i);
-                                }
-                            }
+            let disk_digest: Option<String> = {
+                let rep_path = get_path(&group[0]);
+                match crate::added_sources_state::resolve_tracked_manifest_path_from_root(
+                    project_root_canonical,
+                    rep_path,
+                ) {
+                    Ok(abs) => match std::fs::symlink_metadata(&abs) {
+                        Ok(meta)
+                            if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() =>
+                        {
+                            crate::added_sources_state::digest_file(&abs).ok()
                         }
-                        idxs
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
-
-                let chosen_indices = if !picked_indices.is_empty() {
-                    picked_indices
-                } else if let Some(bottom_idx) = unlayered.iter().position(|r| {
-                    let f = get_file(r, other_packages, previous_records);
-                    match f.action {
-                        Some(AddedSourceFileAction::Create) => true,
-                        Some(AddedSourceFileAction::Overwrite) => f
-                            .backup_digest
-                            .as_deref()
-                            .is_none_or(|bd| !unlayered_installed.contains(bd)),
-                        None => false,
-                    }
-                }) {
-                    let bottom_f =
-                        get_file(&unlayered[bottom_idx], other_packages, previous_records);
-                    let d = bottom_f.installed_digest.clone();
-                    let mut idxs = vec![bottom_idx];
-                    for (i, r) in unlayered.iter().enumerate() {
-                        if i != bottom_idx {
-                            let f = get_file(r, other_packages, previous_records);
-                            if f.action == Some(AddedSourceFileAction::Create)
-                                && f.installed_digest == d
-                            {
-                                idxs.push(i);
-                            }
-                        }
-                    }
-                    idxs
-                } else {
-                    vec![0]
-                };
-
-                next_layer = next_layer.saturating_add(1);
-                prev_layer_digest = get_file(
-                    &unlayered[chosen_indices[0]],
-                    other_packages,
-                    previous_records,
-                )
-                .installed_digest
-                .clone();
-                let chosen_set: HashSet<usize> = chosen_indices.into_iter().collect();
-                let mut remaining = Vec::with_capacity(unlayered.len() - chosen_set.len());
-                for (i, r) in unlayered.into_iter().enumerate() {
-                    if chosen_set.contains(&i) {
-                        assigned.push((r, next_layer));
-                    } else {
-                        remaining.push(r);
-                    }
+                        _ => None,
+                    },
+                    Err(_) => None,
                 }
-                unlayered = remaining;
+            };
+
+            struct LayerUnit {
+                existing_layer: Option<u64>,
+                entries: Vec<EntryRef>,
+                installed_digest: Option<String>,
+                backup_digest: Option<String>,
+                sort_key: (u8, String, PathBuf),
             }
 
-            for (r, layer) in assigned {
-                match r {
-                    EntryRef::Out(pkg, p) => {
-                        if let Some(f) = other_packages
-                            .get_mut(&pkg)
-                            .and_then(|rec| rec.files.get_mut(&p))
-                        {
-                            f.layer = Some(layer);
-                        }
+            let mut layered_by_num: std::collections::BTreeMap<u64, Vec<EntryRef>> =
+                std::collections::BTreeMap::new();
+            let mut unlayered_overwrites: Vec<EntryRef> = Vec::new();
+            let mut unlayered_creates: Vec<EntryRef> = Vec::new();
+            for r in group {
+                let f = get_file(&r, other_packages, previous_records);
+                if let Some(l) = f.layer {
+                    layered_by_num.entry(l).or_default().push(r);
+                } else if f.action == Some(AddedSourceFileAction::Overwrite) {
+                    unlayered_overwrites.push(r);
+                } else {
+                    unlayered_creates.push(r);
+                }
+            }
+
+            let mut units: Vec<LayerUnit> = Vec::new();
+            for (l, entries) in layered_by_num {
+                let ow = entries.iter().find(|r| {
+                    get_file(r, other_packages, previous_records).action
+                        == Some(AddedSourceFileAction::Overwrite)
+                });
+                let rep = ow.unwrap_or(&entries[0]);
+                let rep_f = get_file(rep, other_packages, previous_records);
+                let min_key = entries.iter().map(sort_key).min().expect("non-empty unit");
+                units.push(LayerUnit {
+                    existing_layer: Some(l),
+                    installed_digest: rep_f.installed_digest.clone(),
+                    backup_digest: ow.and_then(|r| {
+                        get_file(r, other_packages, previous_records)
+                            .backup_digest
+                            .clone()
+                    }),
+                    sort_key: min_key,
+                    entries,
+                });
+            }
+            for r in unlayered_overwrites {
+                let f = get_file(&r, other_packages, previous_records);
+                let sk = sort_key(&r);
+                units.push(LayerUnit {
+                    existing_layer: None,
+                    installed_digest: f.installed_digest.clone(),
+                    backup_digest: f.backup_digest.clone(),
+                    sort_key: sk,
+                    entries: vec![r],
+                });
+            }
+            // Attach every unlayered `Create(d)` to a matching `Overwrite(d)`
+            // or layered unit at digest `d` (never splitting pre-v4 same-layer
+            // co-owners across layers), or group same-digest `Create`s together.
+            for r in unlayered_creates {
+                let f = get_file(&r, other_packages, previous_records);
+                let d = f.installed_digest.clone();
+                let sk = sort_key(&r);
+                let target_idx = units
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, u)| u.installed_digest == d)
+                    .max_by_key(|(_, u)| {
+                        (
+                            u8::from(u.backup_digest.is_some()),
+                            u.existing_layer.unwrap_or(0),
+                        )
+                    })
+                    .map(|(i, _)| i);
+                if let Some(idx) = target_idx {
+                    if sk < units[idx].sort_key {
+                        units[idx].sort_key = sk;
                     }
-                    EntryRef::Prev(idx, p) => {
-                        if let Some(f) = previous_records[idx]
-                            .as_mut()
-                            .and_then(|rec| rec.files.get_mut(&p))
-                        {
-                            f.layer = Some(layer);
+                    units[idx].entries.push(r);
+                } else {
+                    units.push(LayerUnit {
+                        existing_layer: None,
+                        installed_digest: d,
+                        backup_digest: None,
+                        sort_key: sk,
+                        entries: vec![r],
+                    });
+                }
+            }
+
+            let chain_ends_at_disk = |start: usize, rem: &[LayerUnit], disk_d: Option<&str>| {
+                let Some(disk_d) = disk_d else {
+                    return false;
+                };
+                let mut cur = start;
+                let mut visited = vec![false; rem.len()];
+                visited[cur] = true;
+                for _ in 0..rem.len() {
+                    let Some(cur_d) = rem[cur].installed_digest.as_deref() else {
+                        break;
+                    };
+                    let next = rem
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, u)| {
+                            !visited[*j]
+                                && u.backup_digest.as_deref() == Some(cur_d)
+                                && rem[cur]
+                                    .existing_layer
+                                    .zip(u.existing_layer)
+                                    .is_none_or(|(a, b)| a < b)
+                        })
+                        .min_by(|(_, a), (_, b)| {
+                            (a.existing_layer.unwrap_or(u64::MAX), &a.sort_key)
+                                .cmp(&(b.existing_layer.unwrap_or(u64::MAX), &b.sort_key))
+                        })
+                        .map(|(j, _)| j);
+                    if let Some(j) = next {
+                        visited[j] = true;
+                        cur = j;
+                    } else {
+                        break;
+                    }
+                }
+                rem[cur].installed_digest.as_deref() == Some(disk_d)
+            };
+
+            let mut ordered: Vec<LayerUnit> = Vec::with_capacity(units.len());
+            let mut prev_layer_digest: Option<String> = None;
+            while !units.is_empty() {
+                let min_existing = units.iter().filter_map(|u| u.existing_layer).min();
+                let respects_existing =
+                    |u: &LayerUnit| u.existing_layer.is_none_or(|l| Some(l) == min_existing);
+
+                let picked_idx = if let Some(ref prev_d) = prev_layer_digest {
+                    units
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, u)| {
+                            respects_existing(u)
+                                && u.backup_digest.as_deref() == Some(prev_d.as_str())
+                        })
+                        .min_by(|(_, a), (_, b)| {
+                            (a.existing_layer.unwrap_or(u64::MAX), &a.sort_key)
+                                .cmp(&(b.existing_layer.unwrap_or(u64::MAX), &b.sort_key))
+                        })
+                        .map(|(i, _)| i)
+                } else {
+                    None
+                };
+
+                let chosen_idx = if let Some(i) = picked_idx {
+                    i
+                } else {
+                    let roots: Vec<usize> = (0..units.len())
+                        .filter(|&i| {
+                            if !respects_existing(&units[i]) {
+                                return false;
+                            }
+                            let other_provides_backup =
+                                units[i].backup_digest.as_deref().is_some_and(|bd| {
+                                    units.iter().enumerate().any(|(j, u)| {
+                                        j != i && u.installed_digest.as_deref() == Some(bd)
+                                    })
+                                });
+                            !other_provides_backup
+                        })
+                        .collect();
+                    let candidates: Vec<usize> = if !roots.is_empty() {
+                        roots
+                    } else {
+                        (0..units.len())
+                            .filter(|&i| respects_existing(&units[i]))
+                            .collect()
+                    };
+                    candidates
+                        .into_iter()
+                        .min_by(|&a, &b| {
+                            let a_disk =
+                                u8::from(chain_ends_at_disk(a, &units, disk_digest.as_deref()));
+                            let b_disk =
+                                u8::from(chain_ends_at_disk(b, &units, disk_digest.as_deref()));
+                            (
+                                a_disk,
+                                units[a].existing_layer.unwrap_or(u64::MAX),
+                                &units[a].sort_key,
+                            )
+                                .cmp(&(
+                                    b_disk,
+                                    units[b].existing_layer.unwrap_or(u64::MAX),
+                                    &units[b].sort_key,
+                                ))
+                        })
+                        .unwrap_or(0)
+                };
+
+                let unit = units.remove(chosen_idx);
+                prev_layer_digest = unit.installed_digest.clone();
+                ordered.push(unit);
+            }
+
+            // Preserve existing layer numbers when every already-layered unit
+            // forms a prefix below all newly layered units; renumber cleanly
+            // from 1 only when an unlayered unit inserted below an existing
+            // layered unit.
+            let mut seen_unlayered = false;
+            let mut layered_after_unlayered = false;
+            for u in &ordered {
+                if u.existing_layer.is_none() {
+                    seen_unlayered = true;
+                } else if seen_unlayered {
+                    layered_after_unlayered = true;
+                    break;
+                }
+            }
+            let mut next_layer = 0u64;
+            for u in ordered {
+                let assigned_layer =
+                    if !layered_after_unlayered && let Some(existing) = u.existing_layer {
+                        next_layer = next_layer.max(existing);
+                        existing
+                    } else {
+                        next_layer = checked_next_layer(next_layer)?;
+                        next_layer
+                    };
+                for r in u.entries {
+                    match r {
+                        EntryRef::Out(pkg, p) => {
+                            if let Some(f) = other_packages
+                                .get_mut(&pkg)
+                                .and_then(|rec| rec.files.get_mut(&p))
+                            {
+                                f.layer = Some(assigned_layer);
+                            }
+                        }
+                        EntryRef::Prev(idx, p) => {
+                            if let Some(f) = previous_records[idx]
+                                .as_mut()
+                                .and_then(|rec| rec.files.get_mut(&p))
+                            {
+                                f.layer = Some(assigned_layer);
+                            }
                         }
                     }
                 }
@@ -6520,61 +7421,81 @@ fn max_other_owner_layer(
     Ok(max_layer)
 }
 
+#[derive(Clone)]
+struct BatchDropEntry {
+    item_idx: usize,
+    owner_key: String,
+    manifest_path: PathBuf,
+    file: AddedSourceFile,
+    has_local_backup: bool,
+}
+
 enum BatchReduceAction<'a> {
     Transfer {
         src_key: &'a str,
+        src_path: &'a Path,
         src_file: &'a AddedSourceFile,
+        src_has_local_backup: bool,
         dst_key: &'a str,
+        dst_path: &'a Path,
         dst_file: &'a mut AddedSourceFile,
+        dst_has_local_backup: &'a mut bool,
     },
     Downgrade {
         dst_key: &'a str,
+        dst_path: &'a Path,
         dst_file: &'a mut AddedSourceFile,
+        dst_has_local_backup: &'a mut bool,
     },
 }
 
 /// Shared layer-ordered reduction for multiple in-graph items dropping the same
-/// stale file (used identically by dry-run preview and real delivery).
+/// physical stale file (used identically by dry-run preview and real delivery).
 fn reduce_batch_dropped_layers<F>(
-    entries: &mut Vec<(usize, String, AddedSourceFile)>,
+    entries: &mut Vec<BatchDropEntry>,
     mut on_action: F,
-) -> Result<Vec<usize>, LpmError>
+) -> Result<Vec<(usize, PathBuf)>, LpmError>
 where
     F: FnMut(BatchReduceAction<'_>) -> Result<(), LpmError>,
 {
-    let mut dropped: Vec<usize> = Vec::new();
+    let mut dropped: Vec<(usize, PathBuf)> = Vec::new();
     while entries.len() > 1 {
         let mut order: Vec<usize> = (0..entries.len()).collect();
         order.sort_by(|&a, &b| {
-            let (_, ka, fa) = &entries[a];
-            let (_, kb, fb) = &entries[b];
-            let la = fa.layer.unwrap_or(0);
-            let lb = fb.layer.unwrap_or(0);
-            let ow_a = u8::from(fa.action == Some(AddedSourceFileAction::Overwrite));
-            let ow_b = u8::from(fb.action == Some(AddedSourceFileAction::Overwrite));
-            (la, ow_a, ka).cmp(&(lb, ow_b, kb))
+            let ea = &entries[a];
+            let eb = &entries[b];
+            let la = ea.file.layer.unwrap_or(0);
+            let lb = eb.file.layer.unwrap_or(0);
+            let ow_a = u8::from(ea.file.action == Some(AddedSourceFileAction::Overwrite));
+            let ow_b = u8::from(eb.file.action == Some(AddedSourceFileAction::Overwrite));
+            (la, ow_a, &ea.owner_key, &ea.manifest_path).cmp(&(
+                lb,
+                ow_b,
+                &eb.owner_key,
+                &eb.manifest_path,
+            ))
         });
 
         let mut progressed = false;
         for pos in order {
-            let Some(action) = entries[pos].2.action else {
+            let Some(action) = entries[pos].file.action else {
                 continue;
             };
-            let my_layer = entries[pos].2.layer.unwrap_or(0);
+            let my_layer = entries[pos].file.layer.unwrap_or(0);
 
             // Case A: another entry remains at the exact same layer.
             let same_layer_peers: Vec<usize> = (0..entries.len())
                 .filter(|&i| {
                     i != pos
-                        && entries[i].2.action.is_some()
-                        && entries[i].2.layer.unwrap_or(0) == my_layer
+                        && entries[i].file.action.is_some()
+                        && entries[i].file.layer.unwrap_or(0) == my_layer
                 })
                 .collect();
             if !same_layer_peers.is_empty() {
                 match action {
                     AddedSourceFileAction::Create => {
-                        let (dropped_idx, _, _) = entries.remove(pos);
-                        dropped.push(dropped_idx);
+                        let removed = entries.remove(pos);
+                        dropped.push((removed.item_idx, removed.manifest_path));
                         progressed = true;
                         break;
                     }
@@ -6582,19 +7503,30 @@ where
                         let create_peer = same_layer_peers
                             .iter()
                             .copied()
-                            .filter(|&i| entries[i].2.action == Some(AddedSourceFileAction::Create))
-                            .min_by(|&a, &b| entries[a].1.cmp(&entries[b].1));
+                            .filter(|&i| {
+                                entries[i].file.action == Some(AddedSourceFileAction::Create)
+                            })
+                            .min_by(|&a, &b| {
+                                (&entries[a].owner_key, &entries[a].manifest_path)
+                                    .cmp(&(&entries[b].owner_key, &entries[b].manifest_path))
+                            });
                         if let Some(peer_pos) = create_peer {
-                            let (src_idx, src_key, src_file) = entries[pos].clone();
-                            let dst_key = entries[peer_pos].1.clone();
+                            let src = entries[pos].clone();
+                            let dst_key = entries[peer_pos].owner_key.clone();
+                            let dst_path = entries[peer_pos].manifest_path.clone();
+                            let dst_entry = &mut entries[peer_pos];
                             on_action(BatchReduceAction::Transfer {
-                                src_key: &src_key,
-                                src_file: &src_file,
+                                src_key: &src.owner_key,
+                                src_path: &src.manifest_path,
+                                src_file: &src.file,
+                                src_has_local_backup: src.has_local_backup,
                                 dst_key: &dst_key,
-                                dst_file: &mut entries[peer_pos].2,
+                                dst_path: &dst_path,
+                                dst_file: &mut dst_entry.file,
+                                dst_has_local_backup: &mut dst_entry.has_local_backup,
                             })?;
                             entries.remove(pos);
-                            dropped.push(src_idx);
+                            dropped.push((src.item_idx, src.manifest_path));
                             progressed = true;
                             break;
                         }
@@ -6608,10 +7540,10 @@ where
             let next_layer = (0..entries.len())
                 .filter(|&i| {
                     i != pos
-                        && entries[i].2.action.is_some()
-                        && entries[i].2.layer.unwrap_or(0) > my_layer
+                        && entries[i].file.action.is_some()
+                        && entries[i].file.layer.unwrap_or(0) > my_layer
                 })
-                .map(|i| entries[i].2.layer.unwrap_or(0))
+                .map(|i| entries[i].file.layer.unwrap_or(0))
                 .min();
             let Some(next_l) = next_layer else {
                 continue;
@@ -6619,40 +7551,50 @@ where
             let next_overwrites: Vec<usize> = (0..entries.len())
                 .filter(|&i| {
                     i != pos
-                        && entries[i].2.action == Some(AddedSourceFileAction::Overwrite)
-                        && entries[i].2.layer.unwrap_or(0) == next_l
+                        && entries[i].file.action == Some(AddedSourceFileAction::Overwrite)
+                        && entries[i].file.layer.unwrap_or(0) == next_l
                 })
                 .collect();
             if next_overwrites.len() != 1 {
                 continue;
             }
             let succ_pos = next_overwrites[0];
-            if entries[succ_pos].2.backup_digest != entries[pos].2.installed_digest {
+            if entries[succ_pos].file.backup_digest != entries[pos].file.installed_digest {
                 continue;
             }
             match action {
                 AddedSourceFileAction::Create => {
-                    let dst_key = entries[succ_pos].1.clone();
+                    let dst_key = entries[succ_pos].owner_key.clone();
+                    let dst_path = entries[succ_pos].manifest_path.clone();
+                    let dst_entry = &mut entries[succ_pos];
                     on_action(BatchReduceAction::Downgrade {
                         dst_key: &dst_key,
-                        dst_file: &mut entries[succ_pos].2,
+                        dst_path: &dst_path,
+                        dst_file: &mut dst_entry.file,
+                        dst_has_local_backup: &mut dst_entry.has_local_backup,
                     })?;
-                    let (dropped_idx, _, _) = entries.remove(pos);
-                    dropped.push(dropped_idx);
+                    let removed = entries.remove(pos);
+                    dropped.push((removed.item_idx, removed.manifest_path));
                     progressed = true;
                     break;
                 }
                 AddedSourceFileAction::Overwrite => {
-                    let (src_idx, src_key, src_file) = entries[pos].clone();
-                    let dst_key = entries[succ_pos].1.clone();
+                    let src = entries[pos].clone();
+                    let dst_key = entries[succ_pos].owner_key.clone();
+                    let dst_path = entries[succ_pos].manifest_path.clone();
+                    let dst_entry = &mut entries[succ_pos];
                     on_action(BatchReduceAction::Transfer {
-                        src_key: &src_key,
-                        src_file: &src_file,
+                        src_key: &src.owner_key,
+                        src_path: &src.manifest_path,
+                        src_file: &src.file,
+                        src_has_local_backup: src.has_local_backup,
                         dst_key: &dst_key,
-                        dst_file: &mut entries[succ_pos].2,
+                        dst_path: &dst_path,
+                        dst_file: &mut dst_entry.file,
+                        dst_has_local_backup: &mut dst_entry.has_local_backup,
                     })?;
                     entries.remove(pos);
-                    dropped.push(src_idx);
+                    dropped.push((src.item_idx, src.manifest_path));
                     progressed = true;
                     break;
                 }
@@ -6712,16 +7654,15 @@ fn build_previous_graph_file_indexes(
 /// file from one item in the shadcn graph (`old_owner`) to another (`new_owner`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "provenance transfer requires project paths, old/new owner keys, file metadata, and transaction handles"
+    reason = "provenance transfer requires project root, old/new owner keys, file metadata, and transaction handles"
 )]
 fn transfer_file_provenance(
-    project_dir: &Path,
     project_root_canonical: &Path,
     old_owner: &str,
     new_owner: &str,
     old_manifest_path: &Path,
     new_manifest_path: &Path,
-    new_source_path: &str,
+    new_source_path: Option<&Path>,
     old_file: &AddedSourceFile,
     tx: &mut crate::manifest_tx::ManifestTransaction,
     obsolete_backups: &mut Vec<PathBuf>,
@@ -6775,7 +7716,7 @@ fn transfer_file_provenance(
             let new_abs = project_root_canonical.join(&new_rel);
             if new_abs != old_abs {
                 let old_local = crate::added_sources_state::local_backup(
-                    project_dir,
+                    project_root_canonical,
                     &old_rel,
                     Some(backup_digest.as_str()),
                 )?;
@@ -6786,15 +7727,20 @@ fn transfer_file_provenance(
                         tx.remove_dirs_on_rollback(backup_dirs);
                     }
                     tx.snapshot_optional_path(&new_abs).map_err(LpmError::Io)?;
-                    crate::added_sources_state::write_backup(project_dir, &new_rel, &old_abs_here)?;
+                    crate::added_sources_state::write_backup(
+                        project_root_canonical,
+                        &new_rel,
+                        &old_abs_here,
+                    )?;
                     tx.restore_only_if_current(&new_abs).map_err(LpmError::Io)?;
-                    obsolete_backups.push(old_abs_here);
+                    obsolete_backups.push(old_abs);
                 } else if let Some(backup_dir_abs) =
                     ensure_real_backup_directory(project_root_canonical)?
                     && new_abs.parent() == Some(backup_dir_abs.as_path())
                     && let Ok(meta) = new_abs.symlink_metadata()
                     && !lpm_common::is_symlink_or_junction(&meta)
                     && meta.is_file()
+                    && crate::added_sources_state::digest_file(&new_abs)? != backup_digest
                 {
                     tx.snapshot_optional_path(&new_abs).map_err(LpmError::Io)?;
                     crate::install_recovery::remove_source(&new_abs).map_err(LpmError::Io)?;
@@ -6805,7 +7751,7 @@ fn transfer_file_provenance(
         }
     };
     Ok(AddedSourceFile {
-        source: Some(PathBuf::from(new_source_path)),
+        source: new_source_path.map(Path::to_path_buf),
         installed_digest: old_file.installed_digest.clone(),
         action: Some(action),
         backup_path: new_backup_path,

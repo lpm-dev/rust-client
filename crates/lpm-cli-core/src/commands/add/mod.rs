@@ -420,6 +420,12 @@ fn validate_previous_file_provenance(
             Ok((action, None, None, None))
         }
         crate::added_sources_state::AddedSourceFileAction::Overwrite => {
+            if previous.backup_mode.is_some_and(|mode| mode & !0o7777 != 0) {
+                return Err(LpmError::SourcePackage(format!(
+                    "source state for '{}' has an invalid backup mode",
+                    manifest_path.display()
+                )));
+            }
             let recorded_backup = previous.backup_path.as_deref().ok_or_else(|| {
                 LpmError::SourcePackage(format!(
                     "source state for '{}' is missing its overwrite backup",
@@ -431,15 +437,21 @@ fn validate_previous_file_provenance(
                 manifest_path,
                 recorded_backup,
             )?;
-            crate::added_sources_state::validate_existing_backup(
+            let backup_digest = previous.backup_digest.as_deref().ok_or_else(|| {
+                LpmError::SourcePackage(format!(
+                    "source overwrite backup '{}' has no recorded backup integrity",
+                    backup_path.display()
+                ))
+            })?;
+            let _ = crate::added_sources_state::local_backup(
                 project_dir,
                 &backup_path,
-                previous.backup_digest.as_deref(),
+                Some(backup_digest),
             )?;
             Ok((
                 action,
                 Some(backup_path),
-                previous.backup_digest.clone(),
+                Some(backup_digest.to_string()),
                 previous.backup_mode,
             ))
         }
@@ -467,6 +479,7 @@ fn reconcile_stale_source_files(
     state: &crate::added_sources_state::AddedSourcesState,
     previous: Option<&crate::added_sources_state::AddedSourceRecord>,
     declared: &HashSet<PathBuf>,
+    force_unshared_paths: &HashSet<PathBuf>,
     force: bool,
     transaction: &mut crate::manifest_tx::ManifestTransaction,
     tracked_files: &mut Vec<(PathBuf, crate::added_sources_state::AddedSourceFile)>,
@@ -474,12 +487,15 @@ fn reconcile_stale_source_files(
     let Some(previous) = previous else {
         return Ok(Vec::new());
     };
-    let owned_by_other = state
-        .packages
-        .values()
-        .flat_map(|record| record.files.keys())
-        .filter(|path| previous.files.contains_key(*path))
-        .collect::<HashSet<_>>();
+    let mut other_by_id: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+    for record in state.packages.values() {
+        for path in record.files.keys() {
+            other_by_id
+                .entry(shadcn::adapter::portable_manifest_identity(path))
+                .or_default()
+                .push(path);
+        }
+    }
 
     let mut reconciled = Vec::new();
     let kept = |path: &Path, changed_in_project: bool| StaleChange {
@@ -491,7 +507,23 @@ fn reconcile_stale_source_files(
         if declared.contains(manifest_path) {
             continue;
         }
-        if owned_by_other.contains(manifest_path) {
+        let mut owned_by_other = false;
+        if !force_unshared_paths.contains(manifest_path)
+            && let Some(cands) =
+                other_by_id.get(&shadcn::adapter::portable_manifest_identity(manifest_path))
+        {
+            for other_path in cands {
+                if shadcn::adapter::same_physical_manifest_file(
+                    project_root_canonical,
+                    other_path,
+                    manifest_path,
+                )? {
+                    owned_by_other = true;
+                    break;
+                }
+            }
+        }
+        if owned_by_other {
             tracked_files.push((manifest_path.clone(), file.clone()));
             reconciled.push(kept(manifest_path, false));
             continue;
@@ -547,13 +579,6 @@ fn reconcile_stale_source_files(
                 });
             }
             plan::StaleFileAction::Restore => {
-                paths::check_sensitive_root_action(
-                    project_root_canonical,
-                    workspace_matcher,
-                    &destination,
-                    "restore",
-                    force,
-                )?;
                 let recorded_backup = file.backup_path.as_deref().ok_or_else(|| {
                     LpmError::SourcePackage(format!(
                         "source state for '{}' is missing its overwrite backup",
@@ -565,10 +590,28 @@ fn reconcile_stale_source_files(
                     manifest_path,
                     recorded_backup,
                 )?;
-                let backup = crate::added_sources_state::validate_existing_backup(
-                    project_dir,
+                let expected_digest = file.backup_digest.as_deref().ok_or_else(|| {
+                    LpmError::SourcePackage(format!(
+                        "source overwrite backup '{}' has no recorded backup integrity",
+                        relative_backup.display()
+                    ))
+                })?;
+                let Some(backup) = crate::added_sources_state::local_backup(
+                    project_root_canonical,
                     &relative_backup,
-                    file.backup_digest.as_deref(),
+                    Some(expected_digest),
+                )?
+                else {
+                    tracked_files.push((manifest_path.clone(), file.clone()));
+                    reconciled.push(kept(manifest_path, false));
+                    continue;
+                };
+                paths::check_sensitive_root_action(
+                    project_root_canonical,
+                    workspace_matcher,
+                    &destination,
+                    "restore",
+                    force,
                 )?;
                 transaction
                     .snapshot_optional_path(&destination)
@@ -2667,10 +2710,22 @@ async fn run_locked(
                 {
                     continue;
                 }
-                let owned_elsewhere = added_sources_state
-                    .packages
-                    .iter()
-                    .any(|(pkg, rec)| pkg != &this_package && rec.files.contains_key(stale_rel));
+                let mut owned_elsewhere = false;
+                'other_pkgs: for (pkg, rec) in &added_sources_state.packages {
+                    if pkg == &this_package {
+                        continue;
+                    }
+                    for other_path in rec.files.keys() {
+                        if shadcn::adapter::same_physical_manifest_file(
+                            &project_root_canonical,
+                            other_path,
+                            stale_rel,
+                        )? {
+                            owned_elsewhere = true;
+                            break 'other_pkgs;
+                        }
+                    }
+                }
                 if owned_elsewhere || previous_file.installed_digest.is_none() {
                     continue;
                 }
@@ -2697,13 +2752,32 @@ async fn run_locked(
                         )?;
                     }
                     plan::StaleFileAction::Restore => {
-                        paths::check_sensitive_root_action(
-                            &project_root_canonical,
-                            project_ctx.workspace_matcher.as_ref(),
-                            &stale_abs,
-                            "restore",
-                            force,
-                        )?;
+                        let has_local_backup = if let Some(bp) =
+                            previous_file.backup_path.as_deref()
+                            && let Ok(rel) =
+                                crate::added_sources_state::validate_recorded_backup_path(
+                                    &this_package,
+                                    stale_rel,
+                                    bp,
+                                ) {
+                            crate::added_sources_state::local_backup(
+                                &project_root_canonical,
+                                &rel,
+                                previous_file.backup_digest.as_deref(),
+                            )?
+                            .is_some()
+                        } else {
+                            true
+                        };
+                        if has_local_backup {
+                            paths::check_sensitive_root_action(
+                                &project_root_canonical,
+                                project_ctx.workspace_matcher.as_ref(),
+                                &stale_abs,
+                                "restore",
+                                force,
+                            )?;
+                        }
                     }
                     plan::StaleFileAction::Preserve | plan::StaleFileAction::Forget => {}
                 }
@@ -2974,6 +3048,17 @@ async fn run_locked(
         .map(|path| crate::added_sources_state::manifest_path_for_file(project_dir, path))
         .collect();
 
+    let mut other_owners_by_id: HashMap<String, Vec<(String, PathBuf)>> = HashMap::new();
+    for (other_pkg, other_rec) in &added_sources_state.packages {
+        for other_path in other_rec.files.keys() {
+            other_owners_by_id
+                .entry(shadcn::adapter::portable_manifest_identity(other_path))
+                .or_default()
+                .push((other_pkg.clone(), other_path.clone()));
+        }
+    }
+    let mut obsolete_transferred_backups: Vec<PathBuf> = Vec::new();
+
     // Writes use the prepared canonical paths. Re-resolving authored paths
     // here would reintroduce package-controlled link traversal.
     for ((src_rel, dest_rel), dest_path) in files.iter().zip(final_dest_paths.iter()) {
@@ -2992,11 +3077,55 @@ async fn run_locked(
             .as_ref()
             .and_then(|record| record.files.get(&manifest_path))
             .cloned();
-        let current_digest = (dest_existed && previous_file.is_some())
-            .then(|| crate::added_sources_state::digest_file(dest_path))
-            .transpose()?;
-        let previous_is_current =
-            plan::managed_file_matches(previous_file.as_ref(), current_digest.as_deref());
+        let manifest_id = shadcn::adapter::portable_manifest_identity(&manifest_path);
+        let mut other_max_layer: Option<u64> = None;
+        let mut physical_others: Vec<(String, PathBuf)> = Vec::new();
+        if let Some(cands) = other_owners_by_id.get(&manifest_id) {
+            for (other_pkg, other_path) in cands {
+                let Some(other_file) = added_sources_state
+                    .packages
+                    .get(other_pkg)
+                    .and_then(|rec| rec.files.get(other_path))
+                else {
+                    continue;
+                };
+                if other_file.action.is_none() {
+                    continue;
+                }
+                if shadcn::adapter::same_physical_manifest_file(
+                    &project_root_canonical,
+                    other_path,
+                    &manifest_path,
+                )? {
+                    if let Some(l) = other_file.layer {
+                        other_max_layer = Some(other_max_layer.map_or(l, |cur| cur.max(l)));
+                    }
+                    physical_others.push((other_pkg.clone(), other_path.clone()));
+                }
+            }
+        }
+        let prev_layer = previous_file
+            .as_ref()
+            .filter(|p| p.action.is_some())
+            .and_then(|p| p.layer);
+        let shadowed_by_higher_layer = prev_layer
+            .zip(other_max_layer)
+            .is_some_and(|(pl, other_max)| other_max > pl);
+        let has_other_at_prev_layer = prev_layer.is_some_and(|pl| {
+            physical_others.iter().any(|(other_pkg, other_path)| {
+                added_sources_state
+                    .packages
+                    .get(other_pkg)
+                    .and_then(|rec| rec.files.get(other_path))
+                    .is_some_and(|f| f.layer == Some(pl))
+            })
+        });
+        let current_digest = (dest_existed
+            && (previous_file.is_some() || !physical_others.is_empty()))
+        .then(|| crate::added_sources_state::digest_file(dest_path))
+        .transpose()?;
+        let previous_is_current = !shadowed_by_higher_layer
+            && plan::managed_file_matches(previous_file.as_ref(), current_digest.as_deref());
 
         if previous_is_current {
             let incoming_digest = if let Some(text) = final_content {
@@ -3059,10 +3188,30 @@ async fn run_locked(
             }
         }
 
+        let mut relinked_to_top = false;
+        if let Some(previous) = previous_file.as_ref().filter(|p| p.action.is_some())
+            && prev_layer.is_some()
+            && (shadowed_by_higher_layer || (!previous_is_current && has_other_at_prev_layer))
+        {
+            shadcn::adapter::unwind_single_owner_layer_in_state(
+                &project_root_canonical,
+                &package_state_key,
+                &manifest_path,
+                previous,
+                &physical_others,
+                &mut added_sources_state.packages,
+                &mut tx,
+                &mut obsolete_transferred_backups,
+            )?;
+            relinked_to_top = true;
+        }
+
+        let max_layer = other_max_layer.unwrap_or(0).max(prev_layer.unwrap_or(0));
         let (source_action, backup_path, backup_digest, backup_mode, destination_snapshot) =
-            if let Some(previous) = previous_file
-                .as_ref()
-                .filter(|previous| previous.action.is_some())
+            if !relinked_to_top
+                && let Some(previous) = previous_file
+                    .as_ref()
+                    .filter(|previous| previous.action.is_some())
             {
                 let (action, backup_path, backup_digest, backup_mode) =
                     validate_previous_file_provenance(
@@ -3108,11 +3257,13 @@ async fn run_locked(
                     Some(destination_snapshot),
                 )
             } else {
-                if previous_file.as_ref().is_some_and(|previous| {
-                    previous.backup_path.is_some()
-                        || previous.backup_digest.is_some()
-                        || previous.backup_mode.is_some()
-                }) {
+                if !relinked_to_top
+                    && previous_file.as_ref().is_some_and(|previous| {
+                        previous.backup_path.is_some()
+                            || previous.backup_digest.is_some()
+                            || previous.backup_mode.is_some()
+                    })
+                {
                     return Err(LpmError::SourcePackage(format!(
                         "source state for '{}' has backup metadata without overwrite ownership",
                         manifest_path.display()
@@ -3160,29 +3311,30 @@ async fn run_locked(
             .map_err(LpmError::Io)?;
         collected_external_imports.extend(file_imports);
         copied += 1;
-        let other_max_layer = added_sources_state
-            .packages
-            .values()
-            .flat_map(|record| record.files.iter())
-            .filter_map(|(other_path, other_file)| {
-                let l = other_file.layer?;
-                (other_file.action.is_some()
-                    && shadcn::adapter::same_physical_manifest_file(
-                        &project_root_canonical,
-                        other_path,
-                        &manifest_path,
-                    )
-                    .unwrap_or(false))
-                .then_some(l)
-            })
-            .max();
-        let file_layer = match (previous_file.and_then(|f| f.layer), other_max_layer) {
-            (Some(prev_l), Some(other_max)) if other_max > prev_l => {
-                Some(other_max.saturating_add(1))
+        if previous_is_current
+            && !relinked_to_top
+            && let Some(pl) = prev_layer
+        {
+            for (other_pkg, other_path) in &physical_others {
+                if let Some(other_file) = added_sources_state
+                    .packages
+                    .get_mut(other_pkg)
+                    .and_then(|rec| rec.files.get_mut(other_path))
+                    && other_file.layer == Some(pl)
+                    && other_file.installed_digest == current_digest
+                {
+                    other_file.installed_digest = Some(installed_digest.clone());
+                }
             }
-            (Some(prev_l), _) => Some(prev_l),
-            (None, Some(other_max)) => Some(other_max.saturating_add(1)),
-            (None, None) => None,
+        }
+        let file_layer = if relinked_to_top {
+            Some(shadcn::adapter::checked_next_layer(max_layer)?)
+        } else if let Some(pl) = prev_layer {
+            Some(pl)
+        } else if let Some(other_max) = other_max_layer {
+            Some(shadcn::adapter::checked_next_layer(other_max)?)
+        } else {
+            None
         };
         tracked_files.push((
             manifest_path,
@@ -3203,6 +3355,7 @@ async fn run_locked(
         ));
     }
 
+    let empty_force_unshared = HashSet::new();
     let stale_changes = reconcile_stale_source_files(
         project_dir,
         &project_root_canonical,
@@ -3211,6 +3364,7 @@ async fn run_locked(
         &added_sources_state,
         previous_package_record.as_ref(),
         &declared_manifest_paths,
+        &empty_force_unshared,
         force,
         &mut tx,
         &mut tracked_files,
@@ -3528,6 +3682,13 @@ async fn run_locked(
         recorded_install_path,
         std::collections::BTreeMap::new(),
     );
+    shadcn::adapter::delete_obsolete_backups(
+        &project_root_canonical,
+        &added_sources_state,
+        obsolete_transferred_backups,
+        &mut tx,
+    )?;
+    shadcn::adapter::strip_unneeded_native_layers(&mut added_sources_state);
     for path in &added_sources_state_paths {
         tx.verify_guarded_path(path).map_err(|error| {
             LpmError::ProjectFile(format!(

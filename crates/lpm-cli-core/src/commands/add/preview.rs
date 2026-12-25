@@ -316,11 +316,17 @@ pub(super) fn plan_package(
             action,
         });
     }
-    let shared = state
-        .packages
-        .values()
-        .flat_map(|record| record.files.keys())
-        .collect::<HashSet<_>>();
+    let canonical_project = project.canonicalize().map_err(LpmError::Io)?;
+    let mut shared_by_id: std::collections::HashMap<String, Vec<PathBuf>> =
+        std::collections::HashMap::new();
+    for record in state.packages.values() {
+        for path in record.files.keys() {
+            shared_by_id
+                .entry(super::shadcn::adapter::portable_manifest_identity(path))
+                .or_default()
+                .push(path.clone());
+        }
+    }
     let mut stale_files = Vec::new();
     let mut reconciled = Vec::new();
     if let Some(previous) = &previous {
@@ -328,7 +334,22 @@ pub(super) fn plan_package(
             if declared.contains(path) {
                 continue;
             }
-            if shared.contains(path) {
+            let mut is_shared = false;
+            if let Some(cands) =
+                shared_by_id.get(&super::shadcn::adapter::portable_manifest_identity(path))
+            {
+                for other_path in cands {
+                    if super::shadcn::adapter::same_physical_manifest_file(
+                        &canonical_project,
+                        other_path,
+                        path,
+                    )? {
+                        is_shared = true;
+                        break;
+                    }
+                }
+            }
+            if is_shared {
                 tracked_files.push((path.clone(), file.clone()));
                 stale_files.push(FileAction {
                     path: path.to_string_lossy().replace('\\', "/"),
@@ -336,7 +357,10 @@ pub(super) fn plan_package(
                 });
                 continue;
             }
-            let destination = added_sources_state::resolve_tracked_manifest_path(project, path)?;
+            let destination = added_sources_state::resolve_tracked_manifest_path_from_root(
+                &canonical_project,
+                path,
+            )?;
             if file.installed_digest.is_none() {
                 tracked_files.push((path.clone(), file.clone()));
                 stale_files.push(FileAction {
@@ -346,7 +370,7 @@ pub(super) fn plan_package(
                 continue;
             }
             let current = preview.current(&destination)?;
-            let action = plan::stale_file_action(shared.contains(path), file, current.as_deref());
+            let mut action = plan::stale_file_action(false, file, current.as_deref());
             match action {
                 StaleFileAction::Preserve => tracked_files.push((path.clone(), file.clone())),
                 StaleFileAction::Remove | StaleFileAction::Forget => {
@@ -354,15 +378,26 @@ pub(super) fn plan_package(
                     preview.set(&destination, None)
                 }
                 StaleFileAction::Restore => {
-                    reconciled.push(path.clone());
                     let (_, backup, digest, _) =
                         super::validate_previous_file_provenance(project, &key, path, file)?;
-                    if let Some(backup) = backup {
-                        let backup = project.join(backup);
-                        preview.current(&backup)?;
-                        preview.set(&backup, None);
+                    let local = if let Some(backup_rel) = backup.as_deref() {
+                        added_sources_state::local_backup(
+                            &canonical_project,
+                            backup_rel,
+                            digest.as_deref(),
+                        )?
+                    } else {
+                        None
+                    };
+                    if let Some(backup_abs) = local {
+                        reconciled.push(path.clone());
+                        preview.current(&backup_abs)?;
+                        preview.set(&backup_abs, None);
+                        preview.set(&destination, digest);
+                    } else {
+                        action = StaleFileAction::Preserve;
+                        tracked_files.push((path.clone(), file.clone()));
                     }
-                    preview.set(&destination, digest);
                 }
             }
             stale_files.push(FileAction {
