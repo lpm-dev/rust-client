@@ -717,10 +717,6 @@ pub(crate) struct AddArgs {
     #[arg(long, conflicts_with = "skills")]
     pub(crate) no_skills: bool,
 
-    /// Package manager for dependency installation (lpm, npm, pnpm, yarn, bun, auto).
-    #[arg(long, value_enum, default_value_t = commands::add::PackageManagerChoice::Lpm)]
-    pub(crate) pm: commands::add::PackageManagerChoice,
-
     /// Import alias prefix (e.g., @/components). Overrides auto-detection.
     #[arg(long)]
     pub(crate) alias: Option<String>,

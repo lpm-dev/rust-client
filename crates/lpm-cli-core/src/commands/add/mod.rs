@@ -11,7 +11,6 @@ mod source;
 mod swift;
 mod target;
 
-pub use project::PackageManagerChoice;
 pub use security::{print_install_security_warnings, print_security_warnings};
 
 use crate::commands::install::{
@@ -24,7 +23,7 @@ use crate::{install_ui, output};
 use conflict::{ConflictAction, handle_file_conflict};
 use dependencies::{
     DependencyOutcome, DependencyOwnership, collect_source_pkg_deps, handle_dependencies,
-    pm_lockfile_paths, preflight_no_manifest_with_deps, refresh_dependency_install,
+    preflight_no_manifest_with_deps, refresh_dependency_install,
 };
 use display::{files_word, print_add_file, print_add_project_structure};
 use lpm_common::LpmError;
@@ -34,7 +33,7 @@ use paths::{
     validate_extracted_paths, validate_source_delivery_namespace,
 };
 use project::{
-    PackageManager, RELATIVE_IMPORTS_ANSWER, alias_from_prompt, detect_buyer_alias_with_tsconfig,
+    RELATIVE_IMPORTS_ANSWER, alias_from_prompt, detect_buyer_alias_with_tsconfig,
     detect_default_install_dir, detect_framework, planned_target_root, resolve_target_dir,
     validate_target_dir,
 };
@@ -683,23 +682,19 @@ fn write_and_guard_source_state(
 
 fn snapshot_lockfiles_for_install(
     project_dir: &Path,
-    effective_pm: PackageManager,
     transaction: &mut crate::manifest_tx::ManifestTransaction,
 ) -> Result<Vec<PathBuf>, LpmError> {
     let mut paths = Vec::new();
     // Workspace runs delegate `lpm.lock` / `lpm.lockb` ownership to
     // `WorkspaceLockfileCoordinator`, which verifies the shared lockfile
     // fingerprint and writes it atomically at batch commit.
-    if effective_pm == PackageManager::Lpm
-        && crate::commands::install::workspace_lockfile::active_workspace_root().is_none()
-    {
+    if crate::commands::install::workspace_lockfile::active_workspace_root().is_none() {
         let lpm_lock_path =
             crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
         let lpm_lock_bin_path = lpm_lock_path.with_extension("lockb");
         paths.push(lpm_lock_path);
         paths.push(lpm_lock_bin_path);
     }
-    paths.extend(pm_lockfile_paths(effective_pm, project_dir));
 
     for path in &paths {
         transaction.snapshot_optional_path(path).map_err(|error| {
@@ -985,7 +980,6 @@ pub async fn run(
     no_install_deps: bool,
     skills: crate::lpm_skills_config::LpmSkillsPreference,
     no_engine_strict: bool,
-    pm: &PackageManagerChoice,
     alias_override: Option<&str>,
     swift_target: Option<&str>,
 ) -> Result<(), LpmError> {
@@ -1088,7 +1082,6 @@ pub async fn run(
                 no_install_deps,
                 skills,
                 no_engine_strict,
-                *pm,
                 alias_override,
                 swift_target,
                 &mut swift_traversal,
@@ -1119,7 +1112,6 @@ pub async fn run(
                 no_install_deps,
                 skills,
                 no_engine_strict,
-                *pm,
                 alias_override,
                 swift_target,
                 &mut swift_traversal,
@@ -1175,7 +1167,6 @@ pub async fn run(
                         no_install_deps,
                         skills,
                         no_engine_strict,
-                        *pm,
                         alias_override,
                         swift_target,
                         &mut swift_traversal,
@@ -1245,7 +1236,6 @@ pub async fn run(
                         no_install_deps,
                         skills,
                         no_engine_strict,
-                        *pm,
                         alias_override,
                         swift_target,
                         &mut swift_traversal,
@@ -1362,7 +1352,6 @@ async fn run_locked(
     no_install_deps: bool,
     skills: crate::lpm_skills_config::LpmSkillsPreference,
     no_engine_strict: bool,
-    pm: PackageManagerChoice,
     alias_override: Option<&str>,
     swift_target: Option<&str>,
     swift_traversal: &mut SwiftTraversal,
@@ -2188,7 +2177,6 @@ async fn run_locked(
                 no_install_deps,
                 skills,
                 no_engine_strict,
-                pm,
                 swift_traversal,
             )
             .await?
@@ -2253,7 +2241,6 @@ async fn run_locked(
 
     let added_sources_state_paths = crate::added_sources_state::state_paths(project_dir);
     let install_hash_path = project_dir.join(".lpm").join("install-hash");
-    let effective_pm = PackageManager::resolve(pm, project_dir);
 
     // `package.json` and lockfiles are snapshotted lazily right before
     // dependency reconciliation/install runs so dependency-free or early-failing
@@ -2709,7 +2696,6 @@ async fn run_locked(
             json_output,
             no_engine_strict,
             skills,
-            effective_pm,
             &mut tx,
             &firewall_bypass_report,
         )
@@ -2752,11 +2738,11 @@ async fn run_locked(
             }
         }
     }
-    let installed_with_lpm = effective_pm == PackageManager::Lpm
-        && (!removed_stale_dependencies.is_empty() || dependency_outcome.ran_install);
+    let installed_with_lpm =
+        !removed_stale_dependencies.is_empty() || dependency_outcome.ran_install;
     let mut completion = dependency_outcome.completion;
     if !removed_stale_dependencies.is_empty() && !dependency_outcome.ran_install {
-        let lockfile_paths = snapshot_lockfiles_for_install(project_dir, effective_pm, &mut tx)?;
+        let lockfile_paths = snapshot_lockfiles_for_install(project_dir, &mut tx)?;
         completion.merge(
             refresh_dependency_install(
                 client,
@@ -2764,7 +2750,6 @@ async fn run_locked(
                 json_output,
                 no_engine_strict,
                 skills,
-                effective_pm,
                 &firewall_bypass_report,
             )
             .await?,
@@ -3063,7 +3048,6 @@ async fn run_locked(
             no_install_deps,
             skills,
             no_engine_strict,
-            pm,
             swift_traversal,
         )
         .await?;

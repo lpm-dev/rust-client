@@ -201,16 +201,7 @@ fn explicit_install_targets(command: Option<&Commands>) -> usize {
         Some(Commands::Deploy(args)) => !args.dry_run,
         Some(Commands::Migrate(args)) => !args.no_install && !args.dry_run && !args.rollback,
         Some(Commands::Upgrade(args)) => !args.dry_run,
-        // npm, pnpm, Yarn or Bun install the dependencies themselves.
-        Some(Commands::Add(args)) => {
-            !args.dry_run
-                && !args.no_install_deps
-                && matches!(
-                    args.pm,
-                    crate::commands::add::PackageManagerChoice::Lpm
-                        | crate::commands::add::PackageManagerChoice::Auto
-                )
-        }
+        Some(Commands::Add(args)) => !args.dry_run && !args.no_install_deps,
         Some(Commands::Tidy(args)) => args.fix,
         Some(Commands::Audit(args)) => match &args.action {
             Some(crate::commands::audit::AuditCmd::Fix { dry_run, .. }) => !dry_run,
@@ -861,7 +852,6 @@ mod tests {
             &["lpm", "upgrade"],
             &["lpm", "tidy", "--fix"],
             &["lpm", "add", "some-package"],
-            &["lpm", "add", "some-package", "--pm", "auto"],
             &["lpm", "audit", "--fix"],
             &["lpm", "doctor", "--fix"],
             &["lpm", "doctor", "--yes"],
@@ -901,10 +891,6 @@ mod tests {
             &["lpm", "migrate", "--no-install"],
             &["lpm", "migrate", "--dry-run"],
             &["lpm", "migrate", "--rollback"],
-            &["lpm", "add", "some-package", "--pm", "npm"],
-            &["lpm", "add", "some-package", "--pm", "pnpm"],
-            &["lpm", "add", "some-package", "--pm", "yarn"],
-            &["lpm", "add", "some-package", "--pm", "bun"],
             &["lpm", "upgrade", "--dry-run"],
             &["lpm", "tidy"],
             &["lpm", "add", "some-package", "--dry-run"],

@@ -1515,21 +1515,47 @@ async fn killed_add_retry_tracks_copies_and_restores_overwrite_backups_on_remove
         std::fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    let bin = project.home().join("fake-bin");
-    std::fs::create_dir(&bin).unwrap();
-    let npm = bin.join("npm");
-    std::fs::write(&npm, "#!/bin/sh\n: > \"$LPM_FAKE_PM_STARTED\"\nwhile [ ! -f \"$LPM_FAKE_PM_RELEASE\" ]; do sleep 0.02; done\nexit 1\n").unwrap();
-    std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let started = project.home().join("started");
-    let release = project.home().join("release");
-    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    )))
-    .unwrap();
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    struct BlockingFailResponder {
+        started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl wiremock::Respond for BlockingFailResponder {
+        fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let (lock, cvar) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !*released {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    break;
+                };
+                let (guard, timeout) = cvar.wait_timeout(released, remaining).unwrap();
+                released = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            ResponseTemplate::new(404)
+        }
+    }
+
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    Mock::given(method("GET"))
+        .and(path("/source-leaf"))
+        .respond_with(BlockingFailResponder {
+            started: std::sync::Arc::clone(&started),
+            release: std::sync::Arc::clone(&release),
+        })
+        .mount(mock.server())
+        .await;
+
     let mut child = lpm_spawnable_with_registry(&project, &mock.url())
-        .env("PATH", path)
-        .env("LPM_FAKE_PM_STARTED", &started)
-        .env("LPM_FAKE_PM_RELEASE", &release)
         .args([
             "add",
             package,
@@ -1537,8 +1563,6 @@ async fn killed_add_retry_tracks_copies_and_restores_overwrite_backups_on_remove
             ".",
             "--force",
             "--yes",
-            "--pm",
-            "npm",
             "--no-skills",
         ])
         .stdout(std::process::Stdio::null())
@@ -1546,13 +1570,21 @@ async fn killed_add_retry_tracks_copies_and_restores_overwrite_backups_on_remove
         .spawn()
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !started.exists() && std::time::Instant::now() < deadline {
+    while !started.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline
+    {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     child.kill().unwrap();
     child.wait().unwrap();
-    std::fs::write(release, b"release").unwrap();
-    assert!(started.exists(), "dependency installer did not start");
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    assert!(
+        started.load(std::sync::atomic::Ordering::SeqCst),
+        "dependency installer did not start"
+    );
     assert_eq!(project.read_file("new.txt"), "new source");
     lpm_with_registry(&project, &mock.url())
         .args([
@@ -6797,10 +6829,36 @@ async fn add_rechecks_engine_constraints_after_waiting_for_the_project_lock() {
     assert!(!project.file_exists("lpm-sources.json"));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn add_rollback_preserves_a_manifest_edit_made_during_dependency_install() {
-    use std::os::unix::fs::PermissionsExt as _;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    struct BlockingNotFoundResponder {
+        started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl wiremock::Respond for BlockingNotFoundResponder {
+        fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let (lock, cvar) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !*released {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    break;
+                };
+                let (guard, timeout) = cvar.wait_timeout(released, remaining).unwrap();
+                released = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            ResponseTemplate::new(404)
+        }
+    }
 
     let mock = MockRegistry::start().await;
     let package = "concurrent-manifest-rollback-source";
@@ -6817,40 +6875,40 @@ async fn add_rollback_preserves_a_manifest_edit_made_during_dependency_install()
         &[("Source.ts", b"export const source = true;\n")],
     );
     mock.with_package(package, "1.0.0", &tarball).await;
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    Mock::given(method("GET"))
+        .and(path(format!("/{dependency}")))
+        .respond_with(BlockingNotFoundResponder {
+            started: std::sync::Arc::clone(&started),
+            release: std::sync::Arc::clone(&release),
+        })
+        .mount(mock.server())
+        .await;
+
     let project = TempProject::empty(r#"{"name":"host","version":"1.0.0","dependencies":{}}"#);
-    let bin_dir = project.home().join("fake-package-manager-bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    let npm = bin_dir.join("npm");
-    std::fs::write(
-        &npm,
-        "#!/bin/sh\n: > \"$LPM_FAKE_PM_STARTED\"\nwhile [ ! -e \"$LPM_FAKE_PM_RELEASE\" ]; do sleep 0.02; done\nexit 23\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let started = project.home().join("fake-pm-started");
-    let release = project.home().join("fake-pm-release");
-    let existing_path = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(bin_dir).chain(std::env::split_paths(&existing_path)))
-            .unwrap();
     let mut command = lpm_spawnable_with_registry(&project, &mock.url());
-    command
-        .env("PATH", path)
-        .env("LPM_FAKE_PM_STARTED", &started)
-        .env("LPM_FAKE_PM_RELEASE", &release)
-        .args(["add", package, "--yes", "--pm", "npm", "--no-skills"]);
+    command.args(["add", package, "--yes", "--no-skills"]);
     let child = command
         .spawn()
-        .expect("spawn add with failing package manager");
+        .expect("spawn add with failing dependency install");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !started.exists() && std::time::Instant::now() < deadline {
+    while !started.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline
+    {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(started.exists(), "fake package manager was not invoked");
+    assert!(
+        started.load(std::sync::atomic::Ordering::SeqCst),
+        "dependency install was not invoked"
+    );
     let external_edit =
         r#"{"name":"host","version":"1.0.0","description":"concurrent editor change"}"#;
     project.write_file("package.json", external_edit);
-    std::fs::write(&release, b"release").unwrap();
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
     let output = child.wait_with_output().expect("finish failed add");
 
     assert!(!output.status.success());
@@ -7282,7 +7340,7 @@ async fn add_dry_run_reports_identical_and_stale_source_files_without_mutation()
 }
 
 #[tokio::test]
-async fn add_rejects_unknown_package_managers_before_project_mutation() {
+async fn add_rejects_removed_pm_flag_before_project_mutation() {
     let mock = MockRegistry::start().await;
     let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
     let manifest = project.read_file("package.json");
@@ -7294,7 +7352,7 @@ async fn add_rejects_unknown_package_managers_before_project_mutation() {
             "--yes",
             "--no-install-deps",
             "--pm",
-            "unknown-manager",
+            "npm",
         ]);
         if dry_run {
             command.arg("--dry-run");
@@ -7302,7 +7360,9 @@ async fn add_rejects_unknown_package_managers_before_project_mutation() {
         let output = command.output().unwrap();
         assert!(!output.status.success());
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("invalid value 'unknown-manager'")
+            String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--pm'"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(project.read_file("package.json"), manifest);
         assert!(!project.file_exists("lpm-sources.json"));
@@ -9863,16 +9923,10 @@ async fn add_under_globstar_workspace_allows_non_member_template_configs_while_g
     assert!(!project.file_exists("packages/app/src/templates/starter/Package.json"));
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn add_failed_external_pm_install_rolls_back_mutated_and_newly_created_lockfile() {
-    use std::os::unix::fs::PermissionsExt as _;
-
+async fn add_failed_dependency_install_rolls_back_manifest_and_preserves_lpm_lockfile() {
     let mock = MockRegistry::start().await;
-    let dep_tarball = crate::support::mock_registry::make_tarball("ext-pm-dep", "1.0.0");
-    mock.with_package("ext-pm-dep", "1.0.0", &dep_tarball).await;
-
-    let source_pkg = "ext-pm-source";
+    let source_pkg = "failed-dep-install-source";
     let source_tarball = make_source_pkg_tarball(
         source_pkg,
         "1.0.0",
@@ -9880,7 +9934,7 @@ async fn add_failed_external_pm_install_rolls_back_mutated_and_newly_created_loc
             "files": [{
                 "src": "Widget.ts",
                 "include": "always",
-                "dependencies": ["ext-pm-dep@^1.0.0"]
+                "dependencies": ["missing-dep-for-rollback@1.0.0"]
             }]
         }),
         &[("Widget.ts", b"export const widget = 1;\n")],
@@ -9888,57 +9942,35 @@ async fn add_failed_external_pm_install_rolls_back_mutated_and_newly_created_loc
     mock.with_package(source_pkg, "1.0.0", &source_tarball)
         .await;
 
-    let fake_bin = tempfile::tempdir().unwrap();
-    let fake_pnpm = fake_bin.path().join("pnpm");
-    std::fs::write(
-        &fake_pnpm,
-        "#!/bin/sh\necho invoked > pnpm-invoked.marker\necho 'partial-failed-lockfile' > pnpm-lock.yaml\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_pnpm, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path_env = format!(
-        "{}:{}",
-        fake_bin.path().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-
-    // Case 1: Existing `pnpm-lock.yaml` is restored to its original contents.
-    let project_existing = TempProject::empty(r#"{"name":"ext-pm-existing","version":"1.0.0"}"#);
-    project_existing.write_file("pnpm-lock.yaml", "# original lockfile\n");
+    // Case 1: Existing `lpm.lock` is preserved when dependency install fails.
+    let project_existing = TempProject::empty(r#"{"name":"lpm-dep-existing","version":"1.0.0"}"#);
+    lpm_lockfile::Lockfile::new()
+        .write_all(&project_existing.path().join("lpm.lock"))
+        .unwrap();
+    let original_lock = project_existing.read_file("lpm.lock");
     lpm_with_registry(&project_existing, &mock.url())
-        .env("PATH", &path_env)
-        .args(["add", source_pkg, "--pm", "pnpm", "--yes", "--no-skills"])
+        .args(["add", source_pkg, "--yes", "--no-skills"])
         .assert()
         .failure();
-    assert!(
-        project_existing.file_exists("pnpm-invoked.marker"),
-        "fake pnpm must actually have run"
-    );
-    assert_eq!(
-        project_existing.read_file("pnpm-lock.yaml"),
-        "# original lockfile\n"
-    );
+    assert_eq!(project_existing.read_file("lpm.lock"), original_lock);
     assert!(
         !project_existing
             .read_file("package.json")
-            .contains("ext-pm-dep")
+            .contains("missing-dep-for-rollback")
     );
+    assert!(!project_existing.file_exists("components/Widget.ts"));
 
-    // Case 2: Newly created `pnpm-lock.yaml` is removed on rollback.
-    let project_missing = TempProject::empty(r#"{"name":"ext-pm-missing","version":"1.0.0"}"#);
+    // Case 2: Absent `lpm.lock` stays absent on rollback.
+    let project_missing = TempProject::empty(r#"{"name":"lpm-dep-missing","version":"1.0.0"}"#);
     lpm_with_registry(&project_missing, &mock.url())
-        .env("PATH", &path_env)
-        .args(["add", source_pkg, "--pm", "pnpm", "--yes", "--no-skills"])
+        .args(["add", source_pkg, "--yes", "--no-skills"])
         .assert()
         .failure();
-    assert!(
-        project_missing.file_exists("pnpm-invoked.marker"),
-        "fake pnpm must actually have run"
-    );
-    assert!(!project_missing.file_exists("pnpm-lock.yaml"));
+    assert!(!project_missing.file_exists("lpm.lock"));
     assert!(
         !project_missing
             .read_file("package.json")
-            .contains("ext-pm-dep")
+            .contains("missing-dep-for-rollback")
     );
+    assert!(!project_missing.file_exists("components/Widget.ts"));
 }
