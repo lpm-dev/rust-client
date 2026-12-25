@@ -411,8 +411,8 @@ impl<'a> GraphResolver<'a> {
                 .min_by(|a, b| {
                     fn rank(it: &ResolvedShadcnItem) -> (u8, u8, u8, &str) {
                         (
-                            u8::from(!it.key.starts_with('@')),
                             u8::from(!it.direct),
+                            u8::from(!it.key.starts_with('@')),
                             u8::from(it.key.contains('#')),
                             it.key.as_str(),
                         )

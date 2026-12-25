@@ -8645,3 +8645,859 @@ async fn shadcn_dual_slot_cross_slot_move_and_wildcard_scoped_barrels_and_utils_
         "external @/registry/acme/ui under @ui/* must emit @ui/index: {c4}"
     );
 }
+
+#[tokio::test]
+async fn shadcn_same_bytes_force_overwrites_and_unchanged_heal_preserve_overwrite_chains() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let shadcn_server = MockServer::start().await;
+    let a_ver = Arc::new(AtomicUsize::new(1));
+    let a_ver_clone = Arc::clone(&a_ver);
+
+    Mock::given(method("GET"))
+        .and(path("/r/same-a.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let v = a_ver_clone.load(Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "same-a",
+                "type": "registry:ui",
+                "files": [{
+                    "path": "ui/card.tsx",
+                    "type": "registry:ui",
+                    "content": format!("export const Card = {v};\n")
+                }]
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/same-b.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "same-b",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/card.tsx",
+                "type": "registry:ui",
+                "content": "export const Card = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/diff-b.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "diff-b",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/card.tsx",
+                "type": "registry:ui",
+                "content": "export const Card = 2;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/variant.json"))
+        .respond_with(|req: &wiremock::Request| {
+            let v = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "v")
+                .map_or_else(|| "1".to_string(), |(_, val)| val.into_owned());
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "variant",
+                "type": "registry:ui",
+                "files": [{
+                    "path": "ui/variant.tsx",
+                    "type": "registry:ui",
+                    "content": format!("export const Variant = {v};\n")
+                }]
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    // 1. Overwrite + identical-bytes `--force` Overwrite: both removal orders
+    //    must cleanly restore USER ORIGINAL with empty state.
+    for remove_order in [["@t/same-a", "@t/same-b"], ["@t/same-b", "@t/same-a"]] {
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p.write_file("src/components/ui/card.tsx", "// USER ORIGINAL\n");
+        lpm(&p)
+            .args([
+                "add",
+                "@t/same-a",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p)
+            .args([
+                "add",
+                "@t/same-b",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p).args(["remove", remove_order[0]]).assert().success();
+        lpm(&p).args(["remove", remove_order[1]]).assert().success();
+        assert_eq!(
+            p.read_file("src/components/ui/card.tsx"),
+            "// USER ORIGINAL\n",
+            "order {remove_order:?} must restore USER ORIGINAL"
+        );
+        assert!(
+            !p.file_exists("lpm-sources.json"),
+            "order {remove_order:?} must leave empty state"
+        );
+    }
+
+    // 2. Create + identical-bytes `--force` Overwrite: both removal orders
+    //    must delete card.tsx cleanly without leaving an untracked copy.
+    for remove_order in [["@t/same-a", "@t/same-b"], ["@t/same-b", "@t/same-a"]] {
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        lpm(&p)
+            .args([
+                "add",
+                "@t/same-a",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p)
+            .args([
+                "add",
+                "@t/same-b",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p).args(["remove", remove_order[0]]).assert().success();
+        lpm(&p).args(["remove", remove_order[1]]).assert().success();
+        assert!(
+            !p.file_exists("src/components/ui/card.tsx"),
+            "order {remove_order:?} must delete card.tsx"
+        );
+        assert!(!p.file_exists("lpm-sources.json"));
+    }
+
+    // 3. `Unchanged` self-heal must NOT sever an overwrite chain when `a`
+    //    updates to match successor `b`'s bytes (`Create -> Overwrite` and
+    //    `Overwrite -> Overwrite`).
+    for with_user_orig in [false, true] {
+        a_ver.store(1, Ordering::SeqCst);
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        if with_user_orig {
+            p.write_file("src/components/ui/card.tsx", "// USER ORIG HEAL\n");
+            lpm(&p)
+                .args([
+                    "add",
+                    "@t/same-a",
+                    "--force",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .assert()
+                .success();
+        } else {
+            lpm(&p)
+                .args([
+                    "add",
+                    "@t/same-a",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .assert()
+                .success();
+        }
+        lpm(&p)
+            .args([
+                "add",
+                "@t/diff-b",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        // Upstream `same-a` now emits Card = 2 (matching `diff-b` on disk).
+        a_ver.store(2, Ordering::SeqCst);
+        lpm(&p)
+            .args([
+                "add",
+                "@t/same-a",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p).args(["remove", "@t/same-a"]).assert().success();
+        lpm(&p).args(["remove", "@t/diff-b"]).assert().success();
+        if with_user_orig {
+            assert_eq!(
+                p.read_file("src/components/ui/card.tsx"),
+                "// USER ORIG HEAL\n"
+            );
+        } else {
+            assert!(!p.file_exists("src/components/ui/card.tsx"));
+        }
+        assert!(!p.file_exists("lpm-sources.json"));
+    }
+
+    // 4. Distinct namespaces `@one/variant` (`?v=1`) and `@two/variant` (`?v=2`)
+    //    must NOT silently overwrite each other without `--force`.
+    let p4 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p4,
+        json!({
+            "@one": format!("{}/r/{{name}}.json?v=1", shadcn_server.uri()),
+            "@two": format!("{}/r/{{name}}.json?v=2", shadcn_server.uri())
+        }),
+    );
+    lpm(&p4)
+        .args([
+            "add",
+            "@one/variant",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p4)
+        .args([
+            "add",
+            "@two/variant",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        p4.read_file("src/components/ui/variant.tsx"),
+        "export const Variant = 1;\n",
+        "distinct namespace @two/variant must not silently overwrite @one/variant without --force"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_orphan_cleanup_and_in_graph_handoff_preserve_backups_dependencies_and_case_renames()
+{
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let npm_mock = MockRegistry::start().await;
+    let dep_tarball = crate::support::mock_registry::make_tarball("orphan-helper", "1.0.0");
+    npm_mock
+        .with_package("orphan-helper", "1.0.0", &dep_tarball)
+        .await;
+
+    let shadcn_server = MockServer::start().await;
+    let drop_dep = Arc::new(AtomicUsize::new(0));
+    let drop_dep_clone = Arc::clone(&drop_dep);
+    let drop_a_graph = Arc::new(AtomicUsize::new(0));
+    let drop_a_graph_clone = Arc::clone(&drop_a_graph);
+    let b_case_ver = Arc::new(AtomicUsize::new(1));
+    let b_case_ver_clone = Arc::clone(&b_case_ver);
+    let drift_ver = Arc::new(AtomicUsize::new(1));
+    let drift_ver_clone = Arc::clone(&drift_ver);
+
+    Mock::given(method("GET"))
+        .and(path("/r/dep-btn.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dep-btn",
+            "type": "registry:ui",
+            "dependencies": ["orphan-helper@^1.0.0"],
+            "files": [{
+                "path": "ui/button.tsx",
+                "type": "registry:ui",
+                "content": "export const Button = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let dep_btn_url = format!("{}/r/dep-btn.json", shadcn_server.uri());
+    Mock::given(method("GET"))
+        .and(path("/r/par.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let deps = if drop_dep_clone.load(Ordering::SeqCst) > 0 {
+                json!([])
+            } else {
+                json!([dep_btn_url])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "par",
+                "type": "registry:ui",
+                "registryDependencies": deps,
+                "files": [{
+                    "path": "ui/par.tsx",
+                    "type": "registry:ui",
+                    "content": "export const Par = 1;\n"
+                }]
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/other-btn.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "other-btn",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/button.tsx",
+                "type": "registry:ui",
+                "content": "export const Button = 2;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/graph-a.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let files = if drop_a_graph_clone.load(Ordering::SeqCst) > 0 {
+                json!([{
+                    "path": "ui/ga.tsx",
+                    "type": "registry:ui",
+                    "content": "export const GA = 2;\n"
+                }])
+            } else {
+                json!([
+                    {
+                        "path": "ui/ga.tsx",
+                        "type": "registry:ui",
+                        "content": "export const GA = 1;\n"
+                    },
+                    {
+                        "path": "ui/button.tsx",
+                        "type": "registry:ui",
+                        "content": "export const Button = 1;\n"
+                    }
+                ])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "graph-a",
+                "type": "registry:ui",
+                "files": files
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/graph-b.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let file_path = if b_case_ver_clone.load(Ordering::SeqCst) > 1 {
+                "ui/Button.tsx"
+            } else {
+                "ui/button.tsx"
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "graph-b",
+                "type": "registry:ui",
+                "files": [{
+                    "path": file_path,
+                    "type": "registry:ui",
+                    "content": "export const Button = 1;\n"
+                }]
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/drift-btn.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let v = drift_ver_clone.load(Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "drift-btn",
+                "type": "registry:ui",
+                "files": [{
+                    "path": "ui/drift.tsx",
+                    "type": "registry:ui",
+                    "content": format!("export const Drift = {v};\n")
+                }]
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    // 1. Orphan cleanup with `Overwrite -> Overwrite` successor must promote
+    //    USER ORIGINAL onto `other-btn` instead of stranding the backup.
+    let p1 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p1,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    p1.write_file("src/components/ui/button.tsx", "// USER ORIG ORPHAN\n");
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/par",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/other-btn",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    drop_dep.store(1, Ordering::SeqCst);
+    lpm(&p1)
+        .args(["add", "@t/par", "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    lpm(&p1).args(["remove", "@t/other-btn"]).assert().success();
+    lpm(&p1).args(["remove", "@t/par"]).assert().success();
+    assert_eq!(
+        p1.read_file("src/components/ui/button.tsx"),
+        "// USER ORIG ORPHAN\n",
+        "orphan cleanup must promote USER ORIGINAL onto Overwrite successor"
+    );
+    assert!(!p1.file_exists("lpm-sources.json"));
+
+    // 2. Orphan cleanup transfers `inserted: true` npm dependency ownership on
+    //    batch re-key (`add @t/par` -> `add @t/par @t/dep-btn` -> remove both).
+    drop_dep.store(0, Ordering::SeqCst);
+    let p2 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p2,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm_with_registry(&p2, &npm_mock.url())
+        .args(["add", "@t/par", "--yes", "--no-skills"])
+        .assert()
+        .success();
+    lpm_with_registry(&p2, &npm_mock.url())
+        .args(["add", "@t/par", "@t/dep-btn", "--yes", "--no-skills"])
+        .assert()
+        .success();
+    lpm(&p2).args(["remove", "@t/par"]).assert().success();
+    lpm(&p2).args(["remove", "@t/dep-btn"]).assert().success();
+    let pkg_json: serde_json::Value = serde_json::from_str(&p2.read_file("package.json")).unwrap();
+    assert!(
+        pkg_json
+            .get("dependencies")
+            .and_then(|d| d.get("orphan-helper"))
+            .is_none(),
+        "orphan-helper must be removed from package.json after removing both packages: {pkg_json}"
+    );
+
+    // 3. In-graph update where `graph-a` (`Overwrite`) drops `button.tsx` while
+    //    `other-btn` (`Overwrite` successor) keeps it must promote USER ORIGINAL.
+    drop_a_graph.store(0, Ordering::SeqCst);
+    let p3 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p3,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    p3.write_file("src/components/ui/button.tsx", "// USER ORIG GRAPH\n");
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/graph-a",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/other-btn",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    drop_a_graph.store(1, Ordering::SeqCst);
+    lpm(&p3)
+        .args([
+            "add",
+            "@t/graph-a",
+            "@t/other-btn",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p3).args(["remove", "@t/graph-a"]).assert().success();
+    lpm(&p3).args(["remove", "@t/other-btn"]).assert().success();
+    assert_eq!(
+        p3.read_file("src/components/ui/button.tsx"),
+        "// USER ORIG GRAPH\n"
+    );
+
+    // 4. Case-insensitive FS checks:
+    //    (a) in-graph backup handoff when surviving `Create` co-owner renames `button.tsx -> Button.tsx`
+    //    (b) local case-only rename (`SameFileAlreadyRenamed`) syncs peer's manifest path key.
+    let probe = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    probe.write_file("probe-case.txt", "x");
+    let case_insensitive = probe.file_exists("PROBE-CASE.TXT");
+    if case_insensitive {
+        drop_a_graph.store(0, Ordering::SeqCst);
+        b_case_ver.store(1, Ordering::SeqCst);
+        let p4 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p4,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p4.write_file("src/components/ui/button.tsx", "// USER ORIG CASE\n");
+        lpm(&p4)
+            .args([
+                "add",
+                "@t/graph-a",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p4)
+            .args([
+                "add",
+                "@t/graph-b",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        drop_a_graph.store(1, Ordering::SeqCst);
+        b_case_ver.store(2, Ordering::SeqCst);
+        lpm(&p4)
+            .args([
+                "add",
+                "@t/graph-a",
+                "@t/graph-b",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p4).args(["remove", "@t/graph-a"]).assert().success();
+        lpm(&p4).args(["remove", "@t/graph-b"]).assert().success();
+        assert_eq!(
+            p4.read_file("src/components/ui/Button.tsx"),
+            "// USER ORIG CASE\n",
+            "case-only rename on surviving co-owner must still restore USER ORIGINAL"
+        );
+
+        // Local rename `button.tsx -> Button.tsx` then update `@t/graph-b` to `Button.tsx`
+        drop_a_graph.store(0, Ordering::SeqCst);
+        b_case_ver.store(1, Ordering::SeqCst);
+        let p5 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p5,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        lpm(&p5)
+            .args([
+                "add",
+                "@t/graph-a",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p5)
+            .args([
+                "add",
+                "@t/graph-b",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        std::fs::rename(
+            p5.path().join("src/components/ui/button.tsx"),
+            p5.path().join("src/components/ui/Button.tsx"),
+        )
+        .unwrap();
+        b_case_ver.store(2, Ordering::SeqCst);
+        lpm(&p5)
+            .args([
+                "add",
+                "@t/graph-b",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        lpm(&p5).args(["remove", "@t/graph-b"]).assert().success();
+        assert!(
+            p5.file_exists("src/components/ui/Button.tsx"),
+            "removing @t/graph-b after local rename must preserve file for @t/graph-a"
+        );
+        lpm(&p5).args(["remove", "@t/graph-a"]).assert().success();
+        assert!(!p5.file_exists("src/components/ui/Button.tsx"));
+    }
+
+    // 5. `--dry-run --json` must report `"overwrite"` for same-origin version drift.
+    let p6 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p6,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&p6)
+        .args([
+            "add",
+            "@t/drift-btn",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    drift_ver.store(2, Ordering::SeqCst);
+    let drift_url = format!("{}/r/drift-btn.json", shadcn_server.uri());
+    let dry_out = lpm(&p6)
+        .args([
+            "add",
+            &drift_url,
+            "--dry-run",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .expect("run dry-run");
+    assert!(dry_out.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(
+        dry_json["files"][0]["action"],
+        json!("overwrite"),
+        "dry-run must match real run overwrite for same-origin version drift: {dry_json}"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_direct_url_beats_transitive_namespace_and_extensionless_utils_and_parent_paths_behave()
+ {
+    let shadcn_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/direct-a.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "direct-a",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/direct-a.tsx",
+                "type": "registry:ui",
+                "content": "export const DirectA = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/parent-ns.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "parent-ns",
+            "type": "registry:ui",
+            "registryDependencies": ["@t/direct-a"],
+            "files": [{
+                "path": "ui/parent-ns.tsx",
+                "type": "registry:ui",
+                "content": "export const ParentNs = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/utils-mts.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "utils-mts",
+            "type": "registry:block",
+            "files": [
+                { "path": "lib/utils.ts", "type": "registry:lib", "content": "export const TsU = 1;\n" },
+                { "path": "lib/utils.mts", "type": "registry:lib", "content": "export const MtsU = 1;\n" },
+                {
+                    "path": "components/caller.tsx",
+                    "type": "registry:component",
+                    "content": "import { TsU } from \"@/lib/utils.js\";\nimport { MtsU } from \"@/lib/utils.mjs\";\nimport { Btn } from \"@/components/ui\";\nexport const C = [TsU, MtsU, Btn];\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/r/scheme-redir.json"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "topsecrettoken999://h.example/x.json"),
+        )
+        .mount(&shadcn_server)
+        .await;
+
+    // 1. Direct `/r/direct-a.json?name=direct-a` alongside parent requiring
+    //    transitive `@t/direct-a` must remain removable by the direct URL.
+    let p1 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p1,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    let direct_url = format!("{}/r/direct-a.json?name=direct-a", shadcn_server.uri());
+    lpm(&p1)
+        .args([
+            "add",
+            "@t/parent-ns",
+            &direct_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&p1).args(["remove", "@t/parent-ns"]).assert().success();
+    assert!(p1.file_exists("src/components/ui/direct-a.tsx"));
+    lpm(&p1).args(["remove", &direct_url]).assert().success();
+    assert!(
+        !p1.file_exists("src/components/ui/direct-a.tsx"),
+        "removing explicitly requested direct URL must remove direct-a.tsx"
+    );
+
+    // 2. Extensionless exact `@utils -> ./src/lib/utils` must NOT collapse
+    //    `lib/utils.mts` into `@utils`, and `"@acme/ui/*": ["../packages/ui/*"]`
+    //    under `"@acme/*": ["./packages/*"]` must emit `"@acme/ui/index"`.
+    let p2 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    p2.write_file(
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "paths": { "~/*": ["./src/*"], "@utils": ["./src/lib/utils"], "@acme/*": ["./packages/*"], "@acme/ui/*": ["../packages/ui/*"] } } }"#,
+    );
+    p2.write_file(
+        "components.json",
+        &serde_json::to_string_pretty(&json!({
+            "style": "new-york",
+            "aliases": {
+                "components": "~/components",
+                "ui": "@acme/ui",
+                "utils": "@utils",
+                "lib": "~/lib",
+                "hooks": "~/hooks"
+            },
+            "registries": { "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }
+        }))
+        .unwrap(),
+    );
+    lpm(&p2)
+        .args([
+            "add",
+            "@t/utils-mts",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let caller = p2.read_file("src/components/caller.tsx");
+    assert!(
+        caller.contains(r#"TsU } from "@utils""#),
+        "lib/utils.ts should map to @utils: {caller}"
+    );
+    assert!(
+        caller.contains(r#"MtsU } from "~/lib/utils.mjs""#),
+        "extensionless exact @utils must not capture lib/utils.mts: {caller}"
+    );
+    assert!(
+        caller.contains(r#"Btn } from "@acme/ui/index""#),
+        "parent-escaping ../packages/ui/* must not be treated as bare-importable via ./packages/*: {caller}"
+    );
+
+    // 3. Redirect echoing lowercased secret in custom scheme must be rejected
+    //    without leaking the secret.
+    let p3 = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &p3,
+        json!({
+            "@priv": {
+                "url": format!("{}/r/{{name}}.json", shadcn_server.uri()),
+                "headers": { "Authorization": "Bearer ${SCHEME_TOK}" }
+            }
+        }),
+    );
+    let host_port = shadcn_server
+        .uri()
+        .strip_prefix("http://")
+        .unwrap()
+        .to_string();
+    let out = lpm(&p3)
+        .env("SCHEME_TOK", "TopSecretToken999")
+        .args([
+            "add",
+            "@priv/scheme-redir",
+            "--allow-registry-env",
+            &format!("{host_port}:SCHEME_TOK"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run scheme redirect test");
+    assert!(!out.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !combined.to_ascii_lowercase().contains("topsecrettoken999"),
+        "redirect scheme secret leaked in output: {combined}"
+    );
+}

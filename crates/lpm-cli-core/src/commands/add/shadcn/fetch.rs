@@ -725,6 +725,17 @@ fn host_echoes_secret_ci(url: &Url, secrets: &[String]) -> bool {
         .any(|secret| !secret.is_empty() && host_lower.contains(&secret.to_ascii_lowercase()))
 }
 
+fn custom_scheme_echoes_secret_ci(url: &Url, secrets: &[String]) -> bool {
+    let scheme = url.scheme();
+    if matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let scheme_lower = scheme.to_ascii_lowercase();
+    secrets
+        .iter()
+        .any(|secret| !secret.is_empty() && scheme_lower.contains(&secret.to_ascii_lowercase()))
+}
+
 pub(super) fn find_echoed_host_secret_var<'a>(
     url: &Url,
     secret_entries: &'a [(String, String)],
@@ -739,33 +750,56 @@ pub(super) fn find_echoed_host_secret_var<'a>(
 }
 
 /// Scrubs `secrets` from a URL display string, including case-insensitive
-/// matches inside the authority hostname (WHATWG `Url` lowercases hosts,
-/// which would otherwise miss mixed-case secrets echoed in a hostname).
+/// matches inside the authority hostname and any non-HTTP(S) custom scheme
+/// (WHATWG `Url` lowercases schemes and hosts, which would otherwise miss
+/// mixed-case secrets).
 pub(super) fn scrub_url_string_with_host(display: &str, url: &Url, secrets: &[String]) -> String {
     let mut result = display.to_string();
-    if !secrets.is_empty()
-        && let Some(host) = url.host_str()
-    {
-        let mut scrubbed_host = host.to_ascii_lowercase();
+    if !secrets.is_empty() {
         let mut sorted: Vec<&String> = secrets.iter().filter(|s| !s.is_empty()).collect();
         sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        for secret in sorted {
-            let lower = secret.to_ascii_lowercase();
-            if scrubbed_host.contains(&lower) {
-                scrubbed_host = scrubbed_host.replace(&lower, "[REDACTED]");
+
+        if let Some(host) = url.host_str() {
+            let mut scrubbed_host = host.to_ascii_lowercase();
+            for secret in &sorted {
+                let lower = secret.to_ascii_lowercase();
+                if scrubbed_host.contains(&lower) {
+                    scrubbed_host = scrubbed_host.replace(&lower, "[REDACTED]");
+                }
+            }
+            if scrubbed_host != host
+                && let Some(scheme_end) = result.find("://")
+            {
+                let auth_start = scheme_end + 3;
+                let auth_end = result[auth_start..]
+                    .find(['/', '?', '#'])
+                    .map_or(result.len(), |off| auth_start + off);
+                let auth = &result[auth_start..auth_end];
+                let host_base = auth.rfind('@').map_or(auth_start, |at| auth_start + at + 1);
+                let host_slice = &result[host_base..auth_end];
+                let host_slice_lower = host_slice.to_ascii_lowercase();
+                if host_slice.is_ascii()
+                    && let Some(host_rel) = host_slice_lower.find(host)
+                {
+                    let abs_start = host_base + host_rel;
+                    result.replace_range(abs_start..abs_start + host.len(), &scrubbed_host);
+                }
             }
         }
-        if scrubbed_host != host
+
+        let scheme = url.scheme();
+        if !matches!(scheme, "http" | "https")
             && let Some(scheme_end) = result.find("://")
         {
-            let auth_start = scheme_end + 3;
-            let auth_end = result[auth_start..]
-                .find(['/', '?', '#'])
-                .map_or(result.len(), |off| auth_start + off);
-            let auth = &result[auth_start..auth_end];
-            if let Some(host_rel) = auth.find(host) {
-                let abs_start = auth_start + host_rel;
-                result.replace_range(abs_start..abs_start + host.len(), &scrubbed_host);
+            let mut scrubbed_scheme = scheme.to_ascii_lowercase();
+            for secret in &sorted {
+                let lower = secret.to_ascii_lowercase();
+                if scrubbed_scheme.contains(&lower) {
+                    scrubbed_scheme = scrubbed_scheme.replace(&lower, "[REDACTED]");
+                }
+            }
+            if scrubbed_scheme != scheme {
+                result.replace_range(0..scheme_end, &scrubbed_scheme);
             }
         }
     }
@@ -914,7 +948,8 @@ async fn fetch_json_bytes(
                 && UrlOrigin::from_url(&next_url) != UrlOrigin::from_url(&current_url)
                 && (scrub_secrets(location, secrets_to_scrub) != location
                     || scrub_secrets(next_url.as_str(), secrets_to_scrub) != next_url.as_str()
-                    || host_echoes_secret_ci(&next_url, secrets_to_scrub))
+                    || host_echoes_secret_ci(&next_url, secrets_to_scrub)
+                    || custom_scheme_echoes_secret_ci(&next_url, secrets_to_scrub))
             {
                 return Err(LpmError::SourcePackage(format!(
                     "refusing cross-origin shadcn registry redirect from '{current_display}' to '{next_display}' that echoes a resolved environment secret"
@@ -1153,5 +1188,24 @@ mod tests {
         let url = Url::parse("https://https/r/x.json").unwrap();
         let scrubbed = scrub_url_for_display(&url, &["HTTPS".to_string()]);
         assert_eq!(scrubbed, "https://[REDACTED]/r/x.json");
+    }
+
+    #[test]
+    fn scrub_url_for_display_scrubs_custom_scheme_and_mixed_case_authority_host() {
+        let custom = Url::parse("topsecrettoken999://h.example/x.json").unwrap();
+        assert_eq!(
+            scrub_url_for_display(&custom, &["TopSecretToken999".to_string()]),
+            "[REDACTED]://h.example/x.json"
+        );
+        let parsed = Url::parse("https://mysecrettoken999.example/r/tok.json").unwrap();
+        let template_display = "https://MySecretToken999.example/r/${TOK}.json";
+        assert_eq!(
+            scrub_url_string_with_host(
+                template_display,
+                &parsed,
+                &["MYSECRETTOKEN999".to_string()]
+            ),
+            "https://[REDACTED].example/r/${TOK}.json"
+        );
     }
 }
