@@ -1480,8 +1480,11 @@ pub(crate) fn write_link_tree_snapshot_best_effort(
     dir: &Path,
     package_dir: &Path,
     integrities: &TreeIntegrities,
+    record_guard: bool,
 ) {
-    let shallow_guard = read_shallow_package_guard(package_dir);
+    let shallow_guard = record_guard
+        .then(|| read_shallow_package_guard(package_dir))
+        .flatten();
     if let Err(error) = write_tree_snapshot_fields(
         dir,
         integrities.content_schema,
