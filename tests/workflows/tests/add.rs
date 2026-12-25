@@ -9569,8 +9569,18 @@ async fn add_multi_target_partial_failure_in_standalone_project_rolls_back_files
         ok_pkg,
         "1.0.0",
         json!({
+            "configSchema": {
+                "withDeps": {
+                    "type": "boolean",
+                    "default": true
+                }
+            },
             "files": [{"src": "Ok.tsx", "include": "always"}],
-            "dependencies": { "standalone-dep-a": "^1.0.0" }
+            "dependencies": {
+                "withDeps": {
+                    "true": ["standalone-dep-a@^1.0.0"]
+                }
+            }
         }),
         &[("Ok.tsx", b"export const Ok = 1;\n")],
     );
@@ -9592,11 +9602,14 @@ async fn add_multi_target_partial_failure_in_standalone_project_rolls_back_files
 
     assert!(!out.status.success());
     let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let error_text = envelope["error"].as_str().unwrap_or("");
+    // Must reach the second target (404), proving target 1 actually installed and rolled back.
     assert!(
-        !envelope["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("already applied"),
+        error_text.contains("standalone-partial-missing"),
+        "expected failure from missing second target, got: {envelope}"
+    );
+    assert!(
+        !error_text.contains("already applied"),
         "atomic rollback must not falsely claim earlier targets remained applied: {envelope}"
     );
     // Atomic rollback restores source files, lpm-sources.json, package.json, and lpm.lock.
@@ -9607,7 +9620,8 @@ async fn add_multi_target_partial_failure_in_standalone_project_rolls_back_files
 }
 
 #[tokio::test]
-async fn add_refuses_removing_owned_sensitive_root_file_on_upgrade_without_force() {
+async fn add_refuses_removing_owned_sensitive_root_file_on_upgrade_without_force_but_allows_preserved_edits()
+ {
     let mock = MockRegistry::start().await;
     let package = "owned-components-json-pkg";
     let v1 = make_source_pkg_tarball(
@@ -9656,16 +9670,33 @@ async fn add_refuses_removing_owned_sensitive_root_file_on_upgrade_without_force
         .success();
     assert!(project.file_exists("components.json"));
 
-    // Upgrading to v2 (which drops `components.json`) must be refused without `--force`.
+    // Unmodified owned sensitive file: upgrade that would remove it is refused without `--force`.
+    let refused = lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
+        .output()
+        .expect("spawn stale removal refusal");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("refusing to remove"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(project.file_exists("components.json"));
+
+    // User-modified sensitive file: reconcile preserves it without touching it, so upgrade succeeds without `--force`.
+    let edited = r#"{"aliases":{"components":"@/user-custom"}}"#;
+    project.write_file("components.json", edited);
     lpm_with_registry(&project, &mock.url())
         .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
         .assert()
-        .failure();
-    assert!(project.file_exists("components.json"));
+        .success();
+    assert_eq!(project.read_file("components.json"), edited);
+    assert_eq!(project.read_file("Box.tsx"), "export const Box = 2;\n");
 }
 
 #[tokio::test]
-async fn add_in_nested_project_ignores_broken_sibling_workspace_member_manifest() {
+async fn add_in_nested_project_ignores_broken_sibling_workspace_member_manifest_in_real_and_dry_run()
+ {
     let mock = MockRegistry::start().await;
     let package = "nested-project-pkg";
     let tarball = make_source_pkg_tarball(
@@ -9687,8 +9718,54 @@ async fn add_in_nested_project_ignores_broken_sibling_workspace_member_manifest(
 
     lpm_with_registry(&project, &mock.url())
         .current_dir(project.path().join("tools/standalone"))
+        .args(["add", package, "--dry-run", "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert!(!project.file_exists("tools/standalone/components/Tool.ts"));
+
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("tools/standalone"))
         .args(["add", package, "--yes", "--no-skills"])
         .assert()
         .success();
     assert!(project.file_exists("tools/standalone/components/Tool.ts"));
+}
+
+#[tokio::test]
+async fn add_refuses_sensitive_file_in_nested_workspace_member_when_invoked_from_outer_member() {
+    let mock = MockRegistry::start().await;
+    let package = "nested-member-vite-pkg";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "vite.config.ts", "include": "always"}]}),
+        &[("vite.config.ts", b"export default {};\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(
+        r#"{"name":"ws-nested-root","private":true,"workspaces":["packages/*","packages/app/plugins/*"]}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/app/plugins/foo/package.json",
+        r#"{"name":"@ws/plugin-foo","version":"1.0.0"}"#,
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "add",
+            package,
+            "--path",
+            "plugins/foo",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(!project.file_exists("packages/app/plugins/foo/vite.config.ts"));
 }

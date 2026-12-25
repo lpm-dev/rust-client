@@ -617,20 +617,6 @@ impl ManifestTransaction {
         Ok(())
     }
 
-    /// Guards an untouched snapshotted path against its original snapshot
-    /// fingerprint when no explicit guard was set, preventing LIFO rollback
-    /// from overwriting concurrent external edits made after this transaction.
-    pub fn guard_unchanged_path(&mut self, path: &Path) -> std::io::Result<()> {
-        let Some(&idx) = self.snapshot_indices.get(path) else {
-            return Ok(());
-        };
-        if self.snapshots[idx].restore_guard.is_none() {
-            let fingerprint = self.snapshots[idx].original_fingerprint()?;
-            self.snapshots[idx].restore_guard = Some(fingerprint);
-        }
-        Ok(())
-    }
-
     pub fn verify_guarded_paths(&self) -> std::io::Result<()> {
         self.verify_guarded_paths_against_next(&[])
     }
@@ -1319,27 +1305,6 @@ mod tests {
         );
         tx2.commit();
         tx1.commit();
-    }
-
-    #[test]
-    fn guard_unchanged_path_preserves_concurrent_edit_during_lifo_rollback() {
-        let dir = tempfile::tempdir().unwrap();
-        let pkg = dir.path().join("package.json");
-        write(&pkg, b"v0");
-
-        let mut tx1 = ManifestTransaction::snapshot_install_state(&[], &[&pkg], &[]).unwrap();
-        write(&pkg, b"v1");
-        tx1.restore_only_if_current(&pkg).unwrap();
-
-        let mut tx2 = ManifestTransaction::snapshot_install_state(&[], &[&pkg], &[]).unwrap();
-        tx2.guard_unchanged_path(&pkg).unwrap();
-
-        // External process edits package.json before LIFO rollback.
-        write(&pkg, b"external-user-edit");
-        drop(tx2);
-        drop(tx1);
-
-        assert_eq!(read(&pkg), b"external-user-edit");
     }
 
     #[test]

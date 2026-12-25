@@ -246,12 +246,12 @@ pub(super) fn destination_for_display(destination: &str) -> String {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "destination validation keeps project, sensitive roots, preview, and ownership explicit"
+    reason = "destination validation keeps project, workspace root, preview, and ownership explicit"
 )]
 fn validate_destination_plan(
     project_dir: &Path,
     project_root_canonical: &Path,
-    sensitive_roots: &[PathBuf],
+    workspace_matcher: Option<&lpm_workspace::WorkspaceMemberMatcher>,
     target_root_canonical: &Path,
     target_dir: &Path,
     files: &[(String, String)],
@@ -296,17 +296,23 @@ fn validate_destination_plan(
             };
         validate_source_delivery_namespace(project_root_canonical, &resolved)?;
         if !force
-            && paths::sensitive_root_target_reason_in_roots(sensitive_roots, &resolved).is_some()
+            && paths::sensitive_root_target_reason_with_workspace(
+                project_root_canonical,
+                workspace_matcher,
+                &resolved,
+            )
+            .is_some()
         {
             let manifest_path =
                 crate::added_sources_state::manifest_path_for_file(project_dir, &resolved);
             let owned_by_package = previous_package_record
                 .is_some_and(|record| record.files.contains_key(&manifest_path));
             if !owned_by_package {
-                paths::check_sensitive_root_write_in_roots(
-                    sensitive_roots,
+                paths::check_sensitive_root_action(
                     project_root_canonical,
+                    workspace_matcher,
                     &resolved,
+                    "write",
                     force,
                 )?;
             }
@@ -589,6 +595,9 @@ fn reconcile_stale_dependencies(
         })?;
     let removed = plan::remove_unchanged_dependencies(&mut manifest, &stale)?;
     if !removed.is_empty() {
+        transaction
+            .snapshot_optional_path_with_bytes(&manifest_path, Some(content.as_bytes().to_vec()))
+            .map_err(LpmError::Io)?;
         let mut body = serde_json::to_vec_pretty(&manifest).map_err(|error| {
             LpmError::PackageJson(format!("failed to serialize package.json: {error}"))
         })?;
@@ -600,6 +609,41 @@ fn reconcile_stale_dependencies(
             .map_err(LpmError::Io)?;
     }
     Ok(removed)
+}
+
+fn snapshot_lockfiles_for_install(
+    project_dir: &Path,
+    effective_pm: PackageManager,
+    transaction: &mut crate::manifest_tx::ManifestTransaction,
+) -> Result<(), LpmError> {
+    let lpm_lock_path =
+        crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
+    let lpm_lock_bin_path = lpm_lock_path.with_extension("lockb");
+    transaction
+        .snapshot_optional_path(&lpm_lock_path)
+        .map_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to snapshot lockfile: {error}"),
+            ))
+        })?;
+    transaction
+        .snapshot_optional_path(&lpm_lock_bin_path)
+        .map_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to snapshot binary lockfile: {error}"),
+            ))
+        })?;
+    for path in pm_lockfile_paths(effective_pm, project_dir) {
+        transaction.snapshot_optional_path(&path).map_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to snapshot lockfile '{}': {error}", path.display()),
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn exclusively_owned_dependencies(
@@ -716,7 +760,7 @@ struct ProjectAddContext {
     pub tsconfig: Option<slots::ResolvedTsconfigPaths>,
     pub framework: String,
     pub default_js_install_dir: PathBuf,
-    pub sensitive_roots: Vec<PathBuf>,
+    pub workspace_matcher: Option<lpm_workspace::WorkspaceMemberMatcher>,
     pub no_skills: bool,
 }
 
@@ -728,27 +772,14 @@ impl ProjectAddContext {
         let no_skills = !skills.resolve(&crate::commands::config::GlobalConfig::load_checked()?)?;
         let workspace_root = lpm_workspace::find_workspace_root(project_dir)
             .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?;
-        let project_root_canonical = project_dir.canonicalize().map_err(LpmError::Io)?;
-        let mut sensitive_roots = vec![project_root_canonical.clone()];
-        // Only enumerate workspace members when invoked at the workspace root
-        // itself, since member directories can only live under `project_dir`
-        // there and avoiding `discover_workspace` elsewhere prevents broken
-        // sibling manifests from blocking unrelated nested projects.
-        if let Some(root) = &workspace_root
-            && lpm_workspace::is_same_directory(root, project_dir)
-            && let Some(ws) = lpm_workspace::discover_workspace(project_dir).map_err(|error| {
-                LpmError::Workspace(format!("workspace discovery failed: {error}"))
-            })?
-        {
-            for member in &ws.members {
-                if let Ok(member_canonical) = member.path.canonicalize()
-                    && member_canonical != project_root_canonical
-                    && member_canonical.starts_with(&project_root_canonical)
-                {
-                    sensitive_roots.push(member_canonical);
-                }
-            }
-        }
+        let workspace_matcher = workspace_root
+            .as_deref()
+            .and_then(|root| root.canonicalize().ok())
+            .and_then(|canonical_root| {
+                lpm_workspace::WorkspaceMemberMatcher::from_root(&canonical_root)
+                    .ok()
+                    .flatten()
+            });
         let add_paths = load_add_paths_config(project_dir, workspace_root.as_deref())?;
         let (components_json, components_json_warning) =
             slots::load_components_json_for_paths(project_dir);
@@ -773,51 +804,9 @@ impl ProjectAddContext {
             tsconfig,
             framework,
             default_js_install_dir,
-            sensitive_roots,
+            workspace_matcher,
             no_skills,
         })
-    }
-}
-
-fn snapshot_package_skill_dir(dir: &Path) -> Option<Vec<(std::ffi::OsString, Vec<u8>)>> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Ok(meta) = std::fs::symlink_metadata(&path)
-            && !lpm_common::is_symlink_or_junction(&meta)
-            && meta.is_file()
-            && let Ok(bytes) = std::fs::read(&path)
-        {
-            files.push((entry.file_name(), bytes));
-        }
-    }
-    Some(files)
-}
-
-fn restore_package_skill_dir(dir: &Path, previous: Option<Vec<(std::ffi::OsString, Vec<u8>)>>) {
-    let Some(files) = previous else {
-        let _ = std::fs::remove_dir_all(dir);
-        return;
-    };
-    let Some(parent) = dir.parent() else {
-        return;
-    };
-    let Ok(staging) = tempfile::Builder::new()
-        .prefix(".package-skills-rollback-")
-        .tempdir_in(parent)
-    else {
-        return;
-    };
-    for (name, bytes) in files {
-        if std::fs::write(staging.path().join(name), bytes).is_err() {
-            return;
-        }
-    }
-    let _ = std::fs::remove_dir_all(dir);
-    let staging_path = staging.keep();
-    if std::fs::rename(&staging_path, dir).is_err() {
-        let _ = std::fs::remove_dir_all(&staging_path);
     }
 }
 
@@ -984,11 +973,9 @@ pub async fn run(
     }
 
     if dry_run {
-        let workspace = lpm_workspace::discover_workspace(project_dir)
+        let workspace_root = lpm_workspace::find_workspace_root(project_dir)
             .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?;
-        let root = workspace
-            .as_ref()
-            .map_or(project_dir, |workspace| workspace.root.as_path());
+        let root = workspace_root.as_deref().unwrap_or(project_dir);
         if crate::install_recovery::pending(root) || crate::install_recovery::pending(project_dir) {
             return Err(LpmError::SourcePackage("source preview requires completed recovery; run lpm add without --dry-run or lpm remove to recover first".into()));
         }
@@ -1164,9 +1151,9 @@ pub async fn run(
                     Vec::with_capacity(reviewed_multi_specs.len());
                 let mut any_needs_skill_reconciliation = false;
 
-                for spec in &reviewed_multi_specs {
+                for (idx, spec) in reviewed_multi_specs.iter().enumerate() {
                     swift_traversal.begin_root_target();
-                    let outcome = run_locked(
+                    let outcome = match run_locked(
                         client,
                         project_dir,
                         &project_ctx,
@@ -1187,11 +1174,23 @@ pub async fn run(
                         false,
                         true,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            if idx > 0 && !json_output {
+                                output::warn("Rolled back earlier targets from this batch.");
+                            }
+                            return Err(error);
+                        }
+                    };
                     completion.merge(outcome.completion);
                     any_needs_skill_reconciliation |= outcome.needs_skill_reconciliation;
                     if let Some(item_value) = outcome.item_json {
                         items.push(item_value);
+                    }
+                    if !completion.is_confirmed() {
+                        break;
                     }
                 }
                 Ok::<_, LpmError>((
@@ -1865,7 +1864,7 @@ async fn run_locked(
     let planned_destinations = validate_destination_plan(
         project_dir,
         &project_root_canonical,
-        &project_ctx.sensitive_roots,
+        project_ctx.workspace_matcher.as_ref(),
         &target_root_planned,
         &target_dir,
         &files,
@@ -1963,8 +1962,12 @@ async fn run_locked(
     let mut owned_unchanged_sensitive: HashSet<PathBuf> = HashSet::new();
     if !force {
         for ((src_rel, dest_rel), dest_path) in files.iter().zip(planned_destinations.iter()) {
-            if paths::sensitive_root_target_reason_in_roots(&project_ctx.sensitive_roots, dest_path)
-                .is_none()
+            if paths::sensitive_root_target_reason_with_workspace(
+                &project_root_canonical,
+                project_ctx.workspace_matcher.as_ref(),
+                dest_path,
+            )
+            .is_none()
             {
                 continue;
             }
@@ -2002,42 +2005,74 @@ async fn run_locked(
             if is_unchanged {
                 owned_unchanged_sensitive.insert(manifest_path);
             } else {
-                paths::check_sensitive_root_write_in_roots(
-                    &project_ctx.sensitive_roots,
+                paths::check_sensitive_root_action(
                     &project_root_canonical,
+                    project_ctx.workspace_matcher.as_ref(),
                     dest_path,
+                    "write",
                     force,
                 )?;
             }
         }
-        // Refuse removing a previously owned sensitive root file on upgrade without `--force`.
+        // Refuse removing or restoring a previously owned sensitive root file
+        // on upgrade without `--force`, while allowing `Preserve` (user-edited)
+        // and `Forget` (already deleted) since neither mutates the file.
         if let Some(previous) = existing_package_record {
             let planned_manifest_paths: HashSet<PathBuf> = planned_destinations
                 .iter()
                 .map(|path| crate::added_sources_state::manifest_path_for_file(project_dir, path))
                 .collect();
             let this_package = target.json_name();
-            for stale_rel in previous.files.keys() {
+            for (stale_rel, previous_file) in &previous.files {
                 if planned_manifest_paths.contains(stale_rel) {
                     continue;
                 }
                 let stale_abs = project_root_canonical.join(stale_rel);
-                if paths::sensitive_root_target_reason_in_roots(
-                    &project_ctx.sensitive_roots,
+                if paths::sensitive_root_target_reason_with_workspace(
+                    &project_root_canonical,
+                    project_ctx.workspace_matcher.as_ref(),
                     &stale_abs,
                 )
-                .is_some()
-                    && !added_sources_state
-                        .packages
-                        .iter()
-                        .any(|(pkg, rec)| pkg != &this_package && rec.files.contains_key(stale_rel))
+                .is_none()
                 {
-                    paths::check_sensitive_root_write_in_roots(
-                        &project_ctx.sensitive_roots,
-                        &project_root_canonical,
-                        &stale_abs,
-                        force,
-                    )?;
+                    continue;
+                }
+                let owned_elsewhere = added_sources_state
+                    .packages
+                    .iter()
+                    .any(|(pkg, rec)| pkg != &this_package && rec.files.contains_key(stale_rel));
+                let current_digest = match std::fs::symlink_metadata(&stale_abs) {
+                    Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() => {
+                        Some(crate::added_sources_state::digest_file(&stale_abs)?)
+                    }
+                    Ok(_) => Some(String::new()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(LpmError::Io(error)),
+                };
+                match plan::stale_file_action(
+                    owned_elsewhere,
+                    previous_file,
+                    current_digest.as_deref(),
+                ) {
+                    plan::StaleFileAction::Remove => {
+                        paths::check_sensitive_root_action(
+                            &project_root_canonical,
+                            project_ctx.workspace_matcher.as_ref(),
+                            &stale_abs,
+                            "remove",
+                            force,
+                        )?;
+                    }
+                    plan::StaleFileAction::Restore => {
+                        paths::check_sensitive_root_action(
+                            &project_root_canonical,
+                            project_ctx.workspace_matcher.as_ref(),
+                            &stale_abs,
+                            "restore",
+                            force,
+                        )?;
+                    }
+                    plan::StaleFileAction::Preserve | plan::StaleFileAction::Forget => {}
                 }
             }
         }
@@ -2134,28 +2169,16 @@ async fn run_locked(
     let mut collected_external_imports = HashSet::new();
     let mut created_directories_this_run = BTreeSet::new();
 
-    let pkg_json_path = project_dir.join("package.json");
-    let lpm_lock_path =
-        crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
-    let lpm_lock_bin_path = lpm_lock_path.with_extension("lockb");
     let added_sources_state_paths = crate::added_sources_state::state_paths(project_dir);
     let install_hash_path = project_dir.join(".lpm").join("install-hash");
     let effective_pm = PackageManager::resolve(pm, project_dir);
-    let pm_lockfiles = pm_lockfile_paths(effective_pm, project_dir);
 
-    // The package manifest is optional because dependency-free source can be
-    // delivered before project initialization.
-    let mut optional_snapshot: Vec<&Path> = vec![
-        pkg_json_path.as_path(),
-        lpm_lock_path.as_path(),
-        lpm_lock_bin_path.as_path(),
-    ];
-    for p in &pm_lockfiles {
-        optional_snapshot.push(p.as_path());
-    }
+    // `package.json` and lockfiles are snapshotted lazily right before
+    // dependency reconciliation/install runs so dependency-free or early-failing
+    // targets never overwrite unrelated manifest or lockfile edits on rollback.
     let mut tx = crate::manifest_tx::ManifestTransaction::snapshot_install_state(
         &[],
-        &optional_snapshot,
+        &[],
         &[install_hash_path.as_path()],
     )
     .map_err(|e| {
@@ -2223,7 +2246,7 @@ async fn run_locked(
             validate_destination_plan(
                 project_dir,
                 &project_root_canonical,
-                &project_ctx.sensitive_roots,
+                project_ctx.workspace_matcher.as_ref(),
                 &target_root_canonical,
                 &target_dir,
                 &files,
@@ -2284,10 +2307,11 @@ async fn run_locked(
             let manifest_path =
                 crate::added_sources_state::manifest_path_for_file(project_dir, destination);
             if !owned_unchanged_sensitive.contains(&manifest_path) {
-                paths::check_sensitive_root_write_in_roots(
-                    &project_ctx.sensitive_roots,
+                paths::check_sensitive_root_action(
                     &project_root_canonical,
+                    project_ctx.workspace_matcher.as_ref(),
                     destination,
+                    "write",
                     force,
                 )?;
             }
@@ -2364,10 +2388,11 @@ async fn run_locked(
         // Defense-in-depth TOCTOU check: an unchanged-only sensitive-root
         // allowlist entry must never reach a write or interactive overwrite.
         if !force && owned_unchanged_sensitive.contains(&manifest_path) {
-            paths::check_sensitive_root_write_in_roots(
-                &project_ctx.sensitive_roots,
+            paths::check_sensitive_root_action(
                 &project_root_canonical,
+                project_ctx.workspace_matcher.as_ref(),
                 dest_path,
+                "write",
                 force,
             )?;
         }
@@ -2638,6 +2663,7 @@ async fn run_locked(
         && (!removed_stale_dependencies.is_empty() || !dependency_outcome.requirements.is_empty());
     let mut completion = dependency_outcome.completion;
     if !removed_stale_dependencies.is_empty() && dependency_outcome.requirements.is_empty() {
+        snapshot_lockfiles_for_install(project_dir, effective_pm, &mut tx)?;
         completion.merge(
             refresh_dependency_install(
                 client,
@@ -2844,8 +2870,6 @@ async fn run_locked(
     let mut materialized_package_skills = false;
     if !no_skills && let AddTarget::Lpm(pkg) = &target {
         let short_name = pkg.short();
-        let skill_dir = project_dir.join(".lpm").join("skills").join(&short_name);
-        let previous_skill_dir = snapshot_package_skill_dir(&skill_dir);
         let skills_result = async {
             let response = client.get_skills(&short_name, Some(&version)).await?;
             crate::commands::skills::package::answers_for(&response, &short_name, Some(&version))?;
@@ -2857,12 +2881,14 @@ async fn run_locked(
                 &response.skills,
                 &response.skill_directories,
             )?;
-            Ok::<_, LpmError>(result.installed)
+            Ok::<_, LpmError>(result)
         }
         .await;
         match skills_result {
-            Ok(installed) => {
-                tx.on_rollback(move || restore_package_skill_dir(&skill_dir, previous_skill_dir));
+            Ok(result) => {
+                let installed = result.installed;
+                let rollback = result.rollback;
+                tx.on_rollback(move || rollback.restore());
                 materialized_package_skills = true;
                 added_sources_state
                     .record_package_skill_materialization(&package_state_key, &short_name);
@@ -2906,14 +2932,6 @@ async fn run_locked(
         stale_owned_directories,
     )?;
     stale_directory_cleanup.stage_in(&mut tx);
-
-    // Guard an untouched `package.json` snapshot against its original
-    // fingerprint so chained verification stays intact and LIFO rollback
-    // cannot clobber a concurrent external edit made after this transaction.
-    if written_dependencies.is_empty() && removed_stale_dependencies.is_empty() {
-        tx.guard_unchanged_path(&pkg_json_path)
-            .map_err(LpmError::Io)?;
-    }
 
     // Source recovery remains active across recursive Swift delivery.
     crate::commands::install::workspace_lockfile::commit_manifest_transaction_checked(tx)?;

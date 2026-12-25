@@ -468,16 +468,16 @@ fn load_tsconfig_raw(
             parents.reverse();
 
             for parent_spec in parents {
+                if depth + 1 >= MAX_TSCONFIG_EXTENDS_DEPTH {
+                    hit_cycle_or_cap = true;
+                    break;
+                }
                 if *remaining_edges == 0 {
                     hit_cycle_or_cap = true;
                     break;
                 }
                 *remaining_edges -= 1;
 
-                if depth + 1 >= MAX_TSCONFIG_EXTENDS_DEPTH {
-                    hit_cycle_or_cap = true;
-                    continue;
-                }
                 if let Some(parent_path) = resolve_extends_path(&config_dir, boundary, parent_spec)
                 {
                     if visiting.contains(&parent_path)

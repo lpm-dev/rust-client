@@ -804,6 +804,14 @@ pub(super) async fn handle_dependencies(
         }
 
         if doc_mutated {
+            transaction
+                .snapshot_optional_path_with_bytes(
+                    &pkg_json_path,
+                    Some(content.as_bytes().to_vec()),
+                )
+                .map_err(|error| {
+                    LpmError::PackageJson(format!("failed to snapshot package.json: {error}"))
+                })?;
             let updated = serde_json::to_string_pretty(&doc).map_err(|e| {
                 LpmError::PackageJson(format!("failed to serialize package.json: {e}"))
             })?;
@@ -822,6 +830,10 @@ pub(super) async fn handle_dependencies(
                 })?;
         }
     }
+
+    // Snapshot lockfiles right before invoking the package manager so
+    // dependency-free or early-failing targets never disturb unrelated lockfiles.
+    super::snapshot_lockfiles_for_install(project_dir, effective_pm, transaction)?;
 
     // Dispatch to the selected package manager. EVERY failure path
     // returns `Err`, which drops the caller's tx and rolls back the

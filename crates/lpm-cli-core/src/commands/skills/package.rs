@@ -66,6 +66,98 @@ pub(super) enum PackageManifestStatus {
 pub(crate) struct PackageSkillsResult {
     pub installed: usize,
     pub directory: PathBuf,
+    pub rollback: MaterializedSkillsRollback,
+}
+
+struct PreviousMaterializedSkills {
+    manifest_bytes: Vec<u8>,
+    skills: Vec<(String, String)>,
+}
+
+/// Restores a package skill directory to its exact pre-`materialize` state
+/// when an enclosing batch transaction rolls back, preserving concurrent
+/// edits or additions made after `materialize` finished.
+pub(crate) struct MaterializedSkillsRollback {
+    project_dir: PathBuf,
+    package: String,
+    previous: Option<PreviousMaterializedSkills>,
+    written_manifest_bytes: Vec<u8>,
+}
+
+impl MaterializedSkillsRollback {
+    pub(crate) fn restore(self) {
+        let Ok(_lock) = acquire_mutation_lock(&self.project_dir) else {
+            return;
+        };
+        let root = self.project_dir.join(".lpm").join("skills");
+        if super::path_security::ensure_contained_directory(
+            &self.project_dir,
+            &root,
+            "package skill storage",
+        )
+        .is_err()
+        {
+            return;
+        }
+        let target = root.join(&self.package);
+        self.restore_locked(&root, &target);
+    }
+
+    fn restore_locked(&self, root: &Path, target: &Path) {
+        // Verify the directory is still intact and matches the exact manifest
+        // we materialized so concurrent user edits (e.g. local.md) or a
+        // concurrent `lpm skills add` are never destroyed.
+        let Ok(current_manifest_bytes) =
+            lpm_common::read_file_capped(&target.join(MANIFEST_FILE), MAX_MANIFEST_SIZE)
+        else {
+            return;
+        };
+        if current_manifest_bytes != self.written_manifest_bytes {
+            return;
+        }
+        if read_intact_set(target, &self.package, false).is_none() {
+            return;
+        }
+
+        let Some(prev) = &self.previous else {
+            let _ = std::fs::remove_dir_all(target);
+            return;
+        };
+        let Ok(staging) = tempfile::Builder::new()
+            .prefix(".package-skills-rollback-")
+            .tempdir_in(root)
+        else {
+            return;
+        };
+        for (name, content) in &prev.skills {
+            if std::fs::write(
+                staging.path().join(format!("{name}.md")),
+                content.as_bytes(),
+            )
+            .is_err()
+            {
+                return;
+            }
+        }
+        if std::fs::write(staging.path().join(MANIFEST_FILE), &prev.manifest_bytes).is_err() {
+            return;
+        }
+        let Ok(backup_root) = tempfile::Builder::new()
+            .prefix(".package-skills-rollback-backup-")
+            .tempdir_in(root)
+        else {
+            return;
+        };
+        let backup = backup_root.path().join("current");
+        if std::fs::rename(target, &backup).is_err() {
+            return;
+        }
+        let staging_path = staging.keep();
+        if std::fs::rename(&staging_path, target).is_err() {
+            let _ = std::fs::rename(&backup, target);
+            let _ = std::fs::remove_dir_all(&staging_path);
+        }
+    }
 }
 
 pub(crate) fn materialize(
@@ -97,15 +189,31 @@ pub(crate) fn materialize(
         Err(error) => return Err(LpmError::Io(error)),
     };
 
-    let previous = had_previous
-        .then(|| materialized_directory_manifest(&target, &package))
+    let previous_intact = had_previous
+        .then(|| {
+            let (manifest, skills) = read_intact_set(&target, &package, true)?;
+            let manifest_bytes =
+                lpm_common::read_file_capped(&target.join(MANIFEST_FILE), MAX_MANIFEST_SIZE)
+                    .ok()?;
+            Some((manifest, manifest_bytes, skills))
+        })
         .flatten();
-    if had_previous && previous.is_none() {
+    if had_previous && previous_intact.is_none() {
         return Err(LpmError::Skills(format!(
             "package skills contain local changes or an invalid manifest: {}. Back up and move this directory before retrying",
             target.display()
         )));
     }
+    let (previous_origin, previous_snapshot) = match previous_intact {
+        Some((manifest, manifest_bytes, skills)) => (
+            manifest.origin,
+            Some(PreviousMaterializedSkills {
+                manifest_bytes,
+                skills,
+            }),
+        ),
+        None => (SetOrigin::default(), None),
+    };
 
     let staging = tempfile::Builder::new()
         .prefix(".package-skills-stage-")
@@ -125,7 +233,7 @@ pub(crate) fn materialize(
         version: version.map(str::to_string),
         skills: manifest_skills,
         directories,
-        origin: previous.map_or_else(SetOrigin::default, |previous| previous.origin),
+        origin: previous_origin,
     };
     let record = version.map(|version| {
         let approvals = super::reviews::Approvals {
@@ -151,7 +259,7 @@ pub(crate) fn materialize(
         )))
     })?;
     manifest_content.push(b'\n');
-    std::fs::write(staging.path().join(MANIFEST_FILE), manifest_content)?;
+    std::fs::write(staging.path().join(MANIFEST_FILE), &manifest_content)?;
 
     let backup_root = tempfile::Builder::new()
         .prefix(".package-skills-backup-")
@@ -177,13 +285,23 @@ pub(crate) fn materialize(
         let _ = std::fs::remove_dir_all(&staging_path);
         return Err(LpmError::Io(error));
     }
-    if let Some((package, version, approvals)) = record {
-        super::reviews::write(&package, &version, approvals)?;
+    let rollback = MaterializedSkillsRollback {
+        project_dir: project_dir.to_path_buf(),
+        package: manifest.package,
+        previous: previous_snapshot,
+        written_manifest_bytes: manifest_content,
+    };
+    if let Some((package, version, approvals)) = record
+        && let Err(error) = super::reviews::write(&package, &version, approvals)
+    {
+        rollback.restore_locked(&root, &target);
+        return Err(error);
     }
 
     Ok(PackageSkillsResult {
         installed: entries.len() + directory_count,
         directory: target,
+        rollback,
     })
 }
 
@@ -1114,5 +1232,70 @@ mod tests {
 
         assert!(removed > 0);
         assert!(!project.path().join(".lpm/skills/owner.package").exists());
+    }
+
+    #[test]
+    fn materialized_skills_rollback_restores_previous_version_and_preserves_concurrent_user_files()
+    {
+        let _lpm_home = isolated_lpm_home();
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join(".lpm/skills/owner.package");
+
+        // Fresh materialization rolls back by removing the new skill dir.
+        let r1 = materialize(
+            project.path(),
+            "owner.package",
+            Some("1.0.0"),
+            &[skill("guide", "v1 content")],
+            &[],
+        )
+        .unwrap();
+        r1.rollback.restore();
+        assert!(!dir.exists());
+
+        // Upgrade materialization (v1 -> v2) rolls back cleanly to v1.
+        materialize(
+            project.path(),
+            "owner.package",
+            Some("1.0.0"),
+            &[skill("guide", "v1 content")],
+            &[],
+        )
+        .unwrap();
+        let r2 = materialize(
+            project.path(),
+            "owner.package",
+            Some("2.0.0"),
+            &[skill("guide", "v2 content")],
+            &[],
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(dir.join("guide.md"))
+                .unwrap()
+                .contains("v2 content")
+        );
+        r2.rollback.restore();
+        assert!(
+            std::fs::read_to_string(dir.join("guide.md"))
+                .unwrap()
+                .contains("v1 content")
+        );
+
+        // Concurrent user file added after materialize is preserved on rollback.
+        let r3 = materialize(
+            project.path(),
+            "owner.package",
+            Some("2.0.0"),
+            &[skill("guide", "v2 content")],
+            &[],
+        )
+        .unwrap();
+        std::fs::write(dir.join("local.md"), "user notes").unwrap();
+        r3.rollback.restore();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("local.md")).unwrap(),
+            "user notes"
+        );
     }
 }

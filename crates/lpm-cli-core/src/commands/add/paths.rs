@@ -40,6 +40,7 @@ const SENSITIVE_ROOT_EXACT_FILES: &[&str] = &[
     ".eslintrc.json",
     ".eslintrc.yml",
     ".eslintrc.yaml",
+    ".prettierrc",
     "tsconfig.json",
     "jsconfig.json",
     "components.json",
@@ -52,6 +53,7 @@ const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
     "lefthook-local.",
     ".lefthook-local.",
     ".prettierrc.",
+    "prettier.config.",
     "next.config.",
     "vite.config.",
     "astro.config.",
@@ -207,15 +209,31 @@ pub(super) fn sensitive_root_target_reason(
 }
 
 /// Returns a human-readable reason when `destination` targets a sensitive file
-/// under any of the supplied canonical roots (the project root and, when
-/// invoked from a workspace root, any workspace member root containing it).
-pub(super) fn sensitive_root_target_reason_in_roots<'a>(
-    sensitive_roots: &'a [PathBuf],
+/// under `project_root_canonical` or any workspace member directory strictly
+/// below `project_root_canonical` matching `workspace_matcher` (checked in
+/// memory against workspace globs without parsing sibling member manifests).
+pub(super) fn sensitive_root_target_reason_with_workspace(
+    project_root_canonical: &Path,
+    workspace_matcher: Option<&lpm_workspace::WorkspaceMemberMatcher>,
     destination: &Path,
-) -> Option<(&'a Path, &'static str)> {
-    for root in sensitive_roots {
-        if let Some(reason) = sensitive_root_target_reason(root, destination) {
-            return Some((root.as_path(), reason));
+) -> Option<&'static str> {
+    if let Some(reason) = sensitive_root_target_reason(project_root_canonical, destination) {
+        return Some(reason);
+    }
+    if let Some(matcher) = workspace_matcher
+        && destination.starts_with(project_root_canonical)
+    {
+        let mut cursor = destination.parent();
+        while let Some(dir) = cursor {
+            if dir == project_root_canonical || !dir.starts_with(project_root_canonical) {
+                break;
+            }
+            if matcher.matches_lexical_path(dir)
+                && let Some(reason) = sensitive_root_target_reason(dir, destination)
+            {
+                return Some(reason);
+            }
+            cursor = dir.parent();
         }
     }
     None
@@ -231,32 +249,33 @@ pub(super) fn check_sensitive_root_write(
     destination: &Path,
     force: bool,
 ) -> Result<(), LpmError> {
-    check_sensitive_root_write_in_roots(
-        &[project_root_canonical.to_path_buf()],
-        project_root_canonical,
-        destination,
-        force,
-    )
+    check_sensitive_root_action(project_root_canonical, None, destination, "write", force)
 }
 
-/// Refuses writing to a sensitive root-level file under any root in
-/// `sensitive_roots` unless `force` is set.
-pub(super) fn check_sensitive_root_write_in_roots(
-    sensitive_roots: &[PathBuf],
-    display_root: &Path,
+/// Refuses writing, removing, or restoring a sensitive root-level file under
+/// `project_root_canonical` or any workspace member directory below it
+/// unless `force` is set.
+pub(super) fn check_sensitive_root_action(
+    project_root_canonical: &Path,
+    workspace_matcher: Option<&lpm_workspace::WorkspaceMemberMatcher>,
     destination: &Path,
+    verb: &str,
     force: bool,
 ) -> Result<(), LpmError> {
     if force {
         return Ok(());
     }
-    if let Some((_, reason)) = sensitive_root_target_reason_in_roots(sensitive_roots, destination) {
+    if let Some(reason) = sensitive_root_target_reason_with_workspace(
+        project_root_canonical,
+        workspace_matcher,
+        destination,
+    ) {
         let display = destination
-            .strip_prefix(display_root)
+            .strip_prefix(project_root_canonical)
             .unwrap_or(destination)
             .display();
         return Err(LpmError::SourcePackage(format!(
-            "refusing to write `{display}` because it targets {reason}; re-run with `--force` if you intentionally want to allow this write"
+            "refusing to {verb} `{display}` because it targets {reason}; re-run with `--force` if you intentionally want to allow this change"
         )));
     }
     Ok(())
@@ -2217,7 +2236,9 @@ mod tests {
             "lefthook.json",
             ".lefthook.json",
             "lefthook-local.yml",
+            ".prettierrc",
             ".prettierrc.js",
+            "prettier.config.mjs",
             ".pre-commit-config.yaml",
             ".eslintrc.js",
         ] {
@@ -2271,28 +2292,44 @@ mod tests {
             );
         }
 
-        // Workspace member root reached via `--path packages/web` from workspace root.
-        let member = root.join("packages/web");
-        std::fs::create_dir_all(&member).unwrap();
-        let roots = vec![root.clone(), member.clone()];
+        // Workspace member roots reached from workspace root OR from an outer member.
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*","packages/app/plugins/*"]}"#,
+        )
+        .unwrap();
+        let outer = root.join("packages/app");
+        let nested = root.join("packages/app/plugins/foo");
+        std::fs::create_dir_all(&nested).unwrap();
+        let matcher = lpm_workspace::WorkspaceMemberMatcher::from_root(&root)
+            .unwrap()
+            .expect("workspace matcher loaded");
         assert!(
-            check_sensitive_root_write_in_roots(&roots, &root, &member.join(".env.local"), false)
-                .is_err()
-        );
-        assert!(
-            check_sensitive_root_write_in_roots(
-                &roots,
+            check_sensitive_root_action(
                 &root,
-                &member.join("vite.config.ts"),
+                Some(&matcher),
+                &outer.join(".env.local"),
+                "write",
                 false
             )
             .is_err()
         );
         assert!(
-            check_sensitive_root_write_in_roots(
-                &roots,
-                &root,
-                &member.join("src/Button.tsx"),
+            check_sensitive_root_action(
+                &outer,
+                Some(&matcher),
+                &nested.join("vite.config.ts"),
+                "write",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            check_sensitive_root_action(
+                &outer,
+                Some(&matcher),
+                &nested.join("src/Button.tsx"),
+                "write",
                 false
             )
             .is_ok()
