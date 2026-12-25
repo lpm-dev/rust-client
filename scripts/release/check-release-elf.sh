@@ -30,7 +30,7 @@ sections="$(readelf -SW "$bin")" || fail "couldn't read the section headers of $
 if ! printf '%s\n' "$phdrs" | awk '$1 == "GNU_RELRO" { found = 1 } END { exit(found ? 0 : 1) }'; then
 	fail "missing GNU_RELRO program header: $bin"
 fi
-if ! printf '%s\n' "$dynamic" | awk '/\(BIND_NOW\)/ || /\(FLAGS\).*BIND_NOW/ || /\(FLAGS_1\).*\<NOW\>/ { found = 1 } END { exit(found ? 0 : 1) }'; then
+if ! printf '%s\n' "$dynamic" | awk '/\(BIND_NOW\)/ || /\(FLAGS\).*BIND_NOW/ || /\(FLAGS_1\).*[[:space:]]NOW([[:space:]]|$)/ { found = 1 } END { exit(found ? 0 : 1) }'; then
 	fail "missing BIND_NOW dynamic flag: $bin"
 fi
 if ! printf '%s\n' "$phdrs" | awk '$1 == "GNU_STACK" && index($0, "RWE") == 0 && index($0, " E ") == 0 { found = 1 } END { exit(found ? 0 : 1) }'; then
@@ -44,7 +44,7 @@ if printf '%s\n' "$sections" | awk '/[[:space:]]\.symtab[[:space:]]/ { found = 1
 fi
 if [[ "$static_mode" == true ]]; then
 	ehdr="$(readelf -hW "$bin")" || fail "couldn't read the ELF header of $bin"
-	if ! printf '%s\n' "$ehdr" | awk '/^[[:space:]]*Type:[[:space:]]+DYN\b/ { found = 1 } END { exit(found ? 0 : 1) }'; then
+	if ! printf '%s\n' "$ehdr" | awk '$1 == "Type:" && $2 == "DYN" { found = 1 } END { exit(found ? 0 : 1) }'; then
 		fail "static binary is not PIE (expected Type: DYN): $bin"
 	fi
 	if printf '%s\n' "$phdrs" | awk '$1 == "INTERP" { found = 1 } END { exit(found ? 0 : 1) }'; then
