@@ -3255,7 +3255,7 @@ mod tests {
 
     fn assert_integrity_passes_on_virtual_link_entry(store_version: &str, source_sri: &str) {
         use lpm_common::Timestamp;
-        use lpm_store::v2::{LINK_META_SCHEMA_VERSION, LinkMeta, LinkMetaPlatform};
+        use lpm_store::v2::{LINK_META_SCHEMA_VERSION, LinkMeta};
 
         let home = tempfile::tempdir().unwrap();
         let virtual_store =
@@ -3274,26 +3274,21 @@ mod tests {
         std::fs::create_dir_all(&object_dir).unwrap();
         std::fs::write(object_dir.join("package.json"), r#"{"name":"lodash"}"#).unwrap();
 
-        let sidecar = LinkMeta {
-            schema: LINK_META_SCHEMA_VERSION,
-            graph_key: "lodash@4.17.21+abcdef0123456789".to_string(),
-            graph_key_digest_hex: "abcdef0123456789".repeat(4),
-            name: "lodash".to_string(),
-            version: "4.17.21".to_string(),
-            source_sri: source_sri.to_string(),
-            object_path: "objects/sha512-zzz".to_string(),
-            tree_digest: None,
-            linked_directory: false,
-            unshared: false,
-            deps: Vec::new(),
-            platform: std::sync::Arc::new(LinkMetaPlatform {
-                os: "test".into(),
-                cpu: "test".into(),
-                libc: None,
-            }),
-            created_at: Timestamp::now(),
-            last_referenced_at: Timestamp::now(),
-        };
+        let now = Timestamp::now();
+        let sidecar: LinkMeta = serde_json::from_value(serde_json::json!({
+            "schema": LINK_META_SCHEMA_VERSION,
+            "graph_key": "lodash@4.17.21+abcdef0123456789",
+            "graph_key_digest_hex": "abcdef0123456789".repeat(4),
+            "name": "lodash",
+            "version": "4.17.21",
+            "source_sri": source_sri,
+            "object_path": "objects/sha512-zzz",
+            "deps": [],
+            "platform": { "os": "test", "cpu": "test", "libc": null },
+            "created_at": now,
+            "last_referenced_at": now,
+        }))
+        .unwrap();
         sidecar.write_to(&link_dir).unwrap();
 
         let store = fixture_store(&home);

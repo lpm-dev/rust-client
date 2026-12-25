@@ -854,8 +854,12 @@ async fn a_failed_builds_in_place_edit_is_undone_by_the_next_install() {
         .map(|entry| entry.path())
         .find(|link| link.join("node_modules").join(PACKAGE).is_dir())
         .unwrap();
+    let has_embedded_snapshot = std::fs::read_to_string(link.join(".lpm-link-meta.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|meta| meta.get("tree_snapshot").is_some_and(|v| !v.is_null()));
     assert!(
-        !link.join(".lpm-tree-snapshot.json").exists(),
+        !link.join(".lpm-tree-snapshot.json").exists() && !has_embedded_snapshot,
         "the build removes the link's snapshot before its script writes"
     );
 
@@ -957,8 +961,16 @@ fn dependency_link_snapshot(project: &TempProject, package: &str) -> serde_json:
                 .is_some_and(|name| name.starts_with(&format!("{package}@")))
         })
         .unwrap();
-    serde_json::from_str(&std::fs::read_to_string(link.join(".lpm-tree-snapshot.json")).unwrap())
-        .unwrap()
+    let standalone = link.join(".lpm-tree-snapshot.json");
+    if standalone.exists() {
+        serde_json::from_str(&std::fs::read_to_string(standalone).unwrap()).unwrap()
+    } else {
+        let meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(link.join(".lpm-link-meta.json")).unwrap(),
+        )
+        .unwrap();
+        meta["tree_snapshot"].clone()
+    }
 }
 
 /// A dependency's build that runs without the sandbox can edit another

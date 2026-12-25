@@ -35,7 +35,16 @@ const WARM_INDEX_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 /// (`objects/<sri>` was moved into `links/<key>/node_modules/<pkg>`) and
 /// `object_record_stamp` pins `objects/.lpm-object-meta/<sri>.json`.
 pub(crate) const FLAG_SELF_ADOPTED: u8 = 1 << 0;
-const KNOWN_FLAGS_MASK: u8 = FLAG_SELF_ADOPTED;
+/// Flag bit indicating `TreeSnapshot` is embedded inside `.lpm-link-meta.json`
+/// (no separate `.lpm-tree-snapshot.json` file exists, so `sidecar_stamp` pins
+/// both sidecar and snapshot and `snapshot_stamp` is `FileStamp::ZERO`).
+pub(crate) const FLAG_EMBEDDED_SNAPSHOT: u8 = 1 << 1;
+/// Flag bit indicating this record was captured at the end of a cold install on
+/// a fine-grained unforgeable `ctime` volume (Linux 6.13+ `FS_MGTIME` or macOS
+/// APFS) where every recorded `ctime` was strictly `< captured_at`. Only
+/// accepted on lookup when the active volume still trusts fine `ctime` guards.
+pub(crate) const FLAG_FINE_CTIME_CAPTURED: u8 = 1 << 2;
+const KNOWN_FLAGS_MASK: u8 = FLAG_SELF_ADOPTED | FLAG_EMBEDDED_SNAPSHOT | FLAG_FINE_CTIME_CAPTURED;
 
 const _: () = assert!(WARM_INDEX_MAX_BYTES <= 16 * 1024 * 1024);
 
@@ -249,12 +258,15 @@ impl FileStamp {
     }
 
     #[inline]
+    pub(crate) fn ctime_nanos_i128(&self) -> i128 {
+        i128::from(self.ctime_secs) * 1_000_000_000 + i128::from(self.ctime_nanos)
+    }
+
+    #[inline]
     pub(crate) fn latest_change_nanos(&self) -> i128 {
         let mtime_ns = i128::from(self.mtime_secs) * 1_000_000_000 + i128::from(self.mtime_nanos);
         if self.ctime_secs != 0 || self.ctime_nanos != 0 {
-            let ctime_ns =
-                i128::from(self.ctime_secs) * 1_000_000_000 + i128::from(self.ctime_nanos);
-            mtime_ns.max(ctime_ns)
+            mtime_ns.max(self.ctime_nanos_i128())
         } else {
             mtime_ns
         }
@@ -336,6 +348,16 @@ impl WarmLinkRecord {
     }
 
     #[inline]
+    pub(crate) fn is_embedded_snapshot(&self) -> bool {
+        (self.flags & FLAG_EMBEDDED_SNAPSHOT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_fine_ctime_captured(&self) -> bool {
+        (self.flags & FLAG_FINE_CTIME_CAPTURED) != 0
+    }
+
+    #[inline]
     pub(crate) fn captured_at_unix_nanos(&self) -> i128 {
         i128::from(self.captured_at_secs) * 1_000_000_000 + i128::from(self.captured_at_nanos)
     }
@@ -353,14 +375,37 @@ impl WarmLinkRecord {
         }
     }
 
-    /// True iff no unknown flag bits are set and the record was captured
-    /// strictly after the racily-clean window following its own recorded
-    /// stamps and not in the future relative to `now_nanos`.
+    /// Maximum kernel-managed `ctime` across the content-identifying stamps
+    /// (`pkg_json`, `pkg_dir`, and `object_record` when self-adopted). Excludes
+    /// `sidecar_stamp` and `snapshot_stamp` because `touch_on_disk` refreshes
+    /// `sidecar_stamp` in place after the touch cooldown.
+    #[inline]
+    pub(crate) fn max_recorded_ctime_nanos(&self) -> i128 {
+        let base = self
+            .pkg_json_stamp
+            .ctime_nanos_i128()
+            .max(self.pkg_dir_stamp.ctime_nanos_i128());
+        if self.is_self_adopted() {
+            base.max(self.object_record_stamp.ctime_nanos_i128())
+        } else {
+            base
+        }
+    }
+
+    /// True iff no unknown flag bits are set, `captured <= now_nanos`, and
+    /// either:
+    /// - standard record: captured at least `RACILY_CLEAN_WINDOW_NANOS` after
+    ///   its own recorded stamps and observed dep-dir timestamps, or
+    /// - `FLAG_FINE_CTIME_CAPTURED`: `fine_ctime_trusted` is true (active
+    ///   volume has fine-grained unforgeable `ctime` and clone guards are not
+    ///   distrusted) and every recorded/observed `ctime` is strictly `< captured`.
     #[inline]
     pub(crate) fn is_non_racy_at_lookup(
         &self,
         observed_dep_dirs_max_change: i128,
+        observed_dep_dirs_max_ctime: i128,
         now_nanos: i128,
+        fine_ctime_trusted: bool,
     ) -> bool {
         if (self.flags & !KNOWN_FLAGS_MASK) != 0 {
             return false;
@@ -368,6 +413,15 @@ impl WarmLinkRecord {
         let captured = self.captured_at_unix_nanos();
         if captured > now_nanos {
             return false;
+        }
+        if self.is_fine_ctime_captured() {
+            if !fine_ctime_trusted {
+                return false;
+            }
+            let max_ctime = self
+                .max_recorded_ctime_nanos()
+                .max(observed_dep_dirs_max_ctime);
+            return max_ctime > 0 && max_ctime < captured;
         }
         let latest = self
             .max_recorded_change_nanos()
@@ -381,7 +435,7 @@ impl WarmLinkRecord {
             && self.pkg_json_stamp == other.pkg_json_stamp
             && self.snapshot_stamp == other.snapshot_stamp
             && self.object_record_stamp == other.object_record_stamp
-            && self.flags == other.flags
+            && (self.flags & !FLAG_FINE_CTIME_CAPTURED) == (other.flags & !FLAG_FINE_CTIME_CAPTURED)
     }
 
     pub(crate) fn sidecar_mtime(&self) -> Option<SystemTime> {
@@ -524,6 +578,10 @@ impl WarmLinkIndex {
         for key in keys {
             self.remove(key);
         }
+    }
+
+    pub(crate) fn has_pending_removal(&self, key: &[u8; 32]) -> bool {
+        self.pending_removals.contains(key)
     }
 
     pub(crate) fn take_flush_snapshot(&mut self) -> Option<WarmLinkFlushSnapshot> {
@@ -830,6 +888,24 @@ pub(crate) fn open_real_dir_fd(path: &Path) -> Option<std::os::fd::OwnedFd> {
 }
 
 #[cfg(unix)]
+pub(crate) fn fstatat_rel_exists(dir_fd: std::os::fd::RawFd, rel: &str) -> bool {
+    let Ok(c_rel) = std::ffi::CString::new(rel) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is a valid open directory fd, `c_rel` is NUL-terminated,
+    // and `st` is writable.
+    unsafe {
+        libc::fstatat(
+            dir_fd,
+            c_rel.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) == 0
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn fstatat_rel_file_stamp(dir_fd: std::os::fd::RawFd, rel: &str) -> Option<FileStamp> {
     let c_rel = std::ffi::CString::new(rel).ok()?;
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -877,13 +953,13 @@ pub(crate) fn fstatat_rel_dir_stamp(dir_fd: std::os::fd::RawFd, rel: &str) -> Op
 /// of every directory holding dependency symlinks for `final_dir`:
 /// `links/<key>/node_modules`, any `@scope` subdirectory holding a scoped dep,
 /// and `pkg_dir/node_modules` (plus `@scope` if scoped) when a self-named dep
-/// exists. Also returns the maximum observed `(mtime, ctime)` timestamp across
-/// those directories for capture-time racily-clean validation.
+/// exists. Also returns `(max_change_nanos, max_ctime_nanos)` across those
+/// directories for racily-clean and fine-ctime validation.
 pub(crate) fn compute_dep_dirs_fingerprint(
     final_dir: &Path,
     key: &GraphKey,
     deps: &[DepLink],
-) -> Option<([u8; 16], i128)> {
+) -> Option<([u8; 16], i128, i128)> {
     #[cfg(unix)]
     if let Some(dir_fd) = open_real_dir_fd(final_dir) {
         use std::os::fd::AsRawFd as _;
@@ -897,13 +973,14 @@ pub(crate) fn compute_dep_dirs_fingerprint_with_fd(
     final_dir_fd: std::os::fd::RawFd,
     key: &GraphKey,
     deps: &[DepLink],
-) -> Option<([u8; 16], i128)> {
+) -> Option<([u8; 16], i128, i128)> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"lpm-warm-dep-dirs-v1\0");
 
     let nm_stamp = fstatat_rel_dir_stamp(final_dir_fd, LINK_NODE_MODULES)?;
     hash_dir_stamp(&mut hasher, b"", &nm_stamp);
     let mut max_change = nm_stamp.latest_change_nanos();
+    let mut max_ctime = nm_stamp.ctime_nanos_i128();
 
     let mut extra_scopes: Vec<&str> = Vec::new();
     if let Some((own_scope, _)) = key.name().split_once('/')
@@ -940,6 +1017,7 @@ pub(crate) fn compute_dep_dirs_fingerprint_with_fd(
             let stamp = fstatat_rel_dir_stamp(final_dir_fd, &rel_buf)?;
             hash_dir_stamp(&mut hasher, scope.as_bytes(), &stamp);
             max_change = max_change.max(stamp.latest_change_nanos());
+            max_ctime = max_ctime.max(stamp.ctime_nanos_i128());
         }
     }
     if has_self_named {
@@ -952,26 +1030,28 @@ pub(crate) fn compute_dep_dirs_fingerprint_with_fd(
         let stamp = fstatat_rel_dir_stamp(final_dir_fd, &rel_buf)?;
         hash_dir_stamp(&mut hasher, b"self:nm", &stamp);
         max_change = max_change.max(stamp.latest_change_nanos());
+        max_ctime = max_ctime.max(stamp.ctime_nanos_i128());
         if let Some(scope) = self_named_scope {
             rel_buf.push('/');
             rel_buf.push_str(scope);
             let stamp = fstatat_rel_dir_stamp(final_dir_fd, &rel_buf)?;
             hash_dir_stamp(&mut hasher, scope.as_bytes(), &stamp);
             max_change = max_change.max(stamp.latest_change_nanos());
+            max_ctime = max_ctime.max(stamp.ctime_nanos_i128());
         }
     }
 
     let digest = hasher.finalize();
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest.as_bytes()[..16]);
-    Some((out, max_change))
+    Some((out, max_change, max_ctime))
 }
 
 fn compute_dep_dirs_fingerprint_by_path(
     final_dir: &Path,
     key: &GraphKey,
     deps: &[DepLink],
-) -> Option<([u8; 16], i128)> {
+) -> Option<([u8; 16], i128, i128)> {
     let nm_dir = final_dir.join(LINK_NODE_MODULES);
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"lpm-warm-dep-dirs-v1\0");
@@ -979,6 +1059,7 @@ fn compute_dep_dirs_fingerprint_by_path(
     let nm_stamp = FileStamp::from_dir_path(&nm_dir)?;
     hash_dir_stamp(&mut hasher, b"", &nm_stamp);
     let mut max_change = nm_stamp.latest_change_nanos();
+    let mut max_ctime = nm_stamp.ctime_nanos_i128();
 
     let mut extra_scopes: Vec<&str> = Vec::new();
     if let Some((own_scope, _)) = key.name().split_once('/')
@@ -1011,6 +1092,7 @@ fn compute_dep_dirs_fingerprint_by_path(
             let stamp = FileStamp::from_dir_path(&scope_dir)?;
             hash_dir_stamp(&mut hasher, scope.as_bytes(), &stamp);
             max_change = max_change.max(stamp.latest_change_nanos());
+            max_ctime = max_ctime.max(stamp.ctime_nanos_i128());
         }
     }
     if has_self_named {
@@ -1018,11 +1100,13 @@ fn compute_dep_dirs_fingerprint_by_path(
         let stamp = FileStamp::from_dir_path(&inner_nm)?;
         hash_dir_stamp(&mut hasher, b"self:nm", &stamp);
         max_change = max_change.max(stamp.latest_change_nanos());
+        max_ctime = max_ctime.max(stamp.ctime_nanos_i128());
         if let Some(scope) = self_named_scope {
             let inner_scope = inner_nm.join(scope);
             let stamp = FileStamp::from_dir_path(&inner_scope)?;
             hash_dir_stamp(&mut hasher, scope.as_bytes(), &stamp);
             max_change = max_change.max(stamp.latest_change_nanos());
+            max_ctime = max_ctime.max(stamp.ctime_nanos_i128());
         }
     }
 
@@ -1047,13 +1131,14 @@ fn compute_dep_dirs_fingerprint_by_path(
                 .and_then(FileStamp::from_windows_stamp)?;
             hash_dir_stamp(&mut hasher, dep.local.as_bytes(), &stamp);
             max_change = max_change.max(stamp.latest_change_nanos());
+            max_ctime = max_ctime.max(stamp.ctime_nanos_i128());
         }
     }
 
     let digest = hasher.finalize();
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest.as_bytes()[..16]);
-    Some((out, max_change))
+    Some((out, max_change, max_ctime))
 }
 
 #[inline]
@@ -1272,41 +1357,74 @@ mod tests {
         let encoded = encode_warm_index(&map);
         let decoded = decode_warm_index(&encoded).expect("valid index must decode");
         assert_eq!(decoded.get(&key), Some(&rec));
-        assert!(
-            rec.is_non_racy_at_lookup(1_700_000_000 * 1_000_000_000, 1_700_000_010 * 1_000_000_000)
-        );
-        // Self-adopted flag bit is valid; unknown flag bits must be rejected.
+        assert!(rec.is_non_racy_at_lookup(
+            1_700_000_000 * 1_000_000_000,
+            1_700_000_000 * 1_000_000_000,
+            1_700_000_010 * 1_000_000_000,
+            false,
+        ));
+        // Self-adopted and embedded-snapshot flags are valid; unknown flag bits must be rejected.
         let self_adopted = WarmLinkRecord {
-            flags: FLAG_SELF_ADOPTED,
+            flags: FLAG_SELF_ADOPTED | FLAG_EMBEDDED_SNAPSHOT,
+            snapshot_stamp: FileStamp::ZERO,
             object_record_stamp: sample_stamp(240, 1_700_000_000, 10003),
             ..rec
         };
         assert!(self_adopted.is_self_adopted());
+        assert!(self_adopted.is_embedded_snapshot());
+        assert!(self_adopted.is_non_racy_at_lookup(
+            1_700_000_000 * 1_000_000_000,
+            1_700_000_000 * 1_000_000_000,
+            1_700_000_010 * 1_000_000_000,
+            false,
+        ));
         assert!(
-            self_adopted.is_non_racy_at_lookup(
+            !WarmLinkRecord { flags: 0x80, ..rec }.is_non_racy_at_lookup(
                 1_700_000_000 * 1_000_000_000,
-                1_700_000_010 * 1_000_000_000
-            )
-        );
-        assert!(
-            !WarmLinkRecord { flags: 0x02, ..rec }.is_non_racy_at_lookup(
                 1_700_000_000 * 1_000_000_000,
-                1_700_000_010 * 1_000_000_000
+                1_700_000_010 * 1_000_000_000,
+                true,
             )
         );
 
-        // A record captured inside the 2s window stays racy even far in the future.
+        // A record captured inside the 2s window stays racy even far in the future...
         let racy = WarmLinkRecord {
             captured_at_secs: 1_700_000_000,
             captured_at_nanos: 200_000_000,
             ..rec
         };
-        assert!(
-            !racy.is_non_racy_at_lookup(
-                1_700_000_000 * 1_000_000_000,
-                1_700_001_000 * 1_000_000_000
-            )
-        );
+        assert!(!racy.is_non_racy_at_lookup(
+            1_700_000_000 * 1_000_000_000,
+            1_700_000_000 * 1_000_000_000,
+            1_700_001_000 * 1_000_000_000,
+            true,
+        ));
+        // ...unless captured under `FLAG_FINE_CTIME_CAPTURED` with every ctime < captured
+        // AND the active volume still trusts fine ctime guards.
+        let fine_ctime = WarmLinkRecord {
+            flags: FLAG_FINE_CTIME_CAPTURED | FLAG_EMBEDDED_SNAPSHOT,
+            snapshot_stamp: FileStamp::ZERO,
+            ..racy
+        };
+        assert!(fine_ctime.is_non_racy_at_lookup(
+            1_700_000_000 * 1_000_000_000,
+            1_700_000_000 * 1_000_000_000,
+            1_700_000_001 * 1_000_000_000,
+            true,
+        ));
+        assert!(!fine_ctime.is_non_racy_at_lookup(
+            1_700_000_000 * 1_000_000_000,
+            1_700_000_000 * 1_000_000_000,
+            1_700_000_001 * 1_000_000_000,
+            false,
+        ));
+        // Same-tick dep-dir ctime (>= captured) must fail fine-ctime validation.
+        assert!(!fine_ctime.is_non_racy_at_lookup(
+            1_700_000_000 * 1_000_000_000 + 200_000_000,
+            1_700_000_000 * 1_000_000_000 + 200_000_000,
+            1_700_000_001 * 1_000_000_000,
+            true,
+        ));
 
         assert!(decode_warm_index(b"").is_none());
         assert!(decode_warm_index(b"BADMAGIC\x00\x00\x00\x00\x00\x00\x00\x00").is_none());

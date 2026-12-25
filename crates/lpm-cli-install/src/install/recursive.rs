@@ -1101,6 +1101,8 @@ async fn run_selected_workspace_install(
                     lockfile_replay_ready,
                     effective_selection.is_focused(),
                     &targets,
+                    &workspace,
+                    &workspace_freshness_cache,
                     &workspace_root,
                     &lpm_root,
                     client,
@@ -2069,13 +2071,17 @@ fn maybe_spawn_workspace_replay_prefetch(
     lockfile_replay_ready: bool,
     is_focused: bool,
     targets: &[WorkspaceInstallTarget],
+    workspace: &Arc<lpm_workspace::Workspace>,
+    workspace_freshness_cache: &Arc<crate::workspace_discovery_cache::WorkspaceFreshnessCache>,
     workspace_root: &Path,
     lpm_root: &lpm_common::LpmRoot,
     client: &RegistryClient,
     options: &RecursiveInstallOptions,
     locked_integrities: Option<&super::LockedIntegrities>,
-    workspace_lockfile_coordinator: &workspace_lockfile::WorkspaceLockfileCoordinator,
-    materialization_coordinator: &workspace_materialization::WorkspaceMaterializationCoordinator,
+    workspace_lockfile_coordinator: &Arc<workspace_lockfile::WorkspaceLockfileCoordinator>,
+    materialization_coordinator: &Arc<
+        workspace_materialization::WorkspaceMaterializationCoordinator,
+    >,
 ) -> Option<super::fetch_overlap::FetchOverlapJoin> {
     if !lockfile_replay_ready
         || targets.len() <= 1
@@ -2128,6 +2134,12 @@ fn maybe_spawn_workspace_replay_prefetch(
     {
         return None;
     }
+    super::workspace::distrust_clone_guards_if_links_may_be_edited(
+        [workspace_root, workspace_root],
+        Some(workspace.as_ref()),
+        options.no_sandbox,
+        &setup.global_config,
+    );
     let security_analysis_policy =
         if crate::source_analysis_config::resolve_install_time_source_analysis(
             &setup.global_config,
@@ -2199,23 +2211,81 @@ fn maybe_spawn_workspace_replay_prefetch(
         return None;
     }
     let streaming_fetch = std::env::var("LPM_STREAM_FETCH").map_or(true, |v| v != "0");
-    Some(super::fetch_overlap::spawn_fetch_overlap_for_packages(
-        prefetch_packages,
-        Arc::new(client.clone_with_config()),
-        route_table,
-        store,
-        Some(store_v2),
-        materialization_coordinator.fetch_semaphore(),
-        materialization_coordinator.fetch_coordinator(),
-        workspace_root.to_path_buf(),
-        gate_stats,
-        materialization_coordinator.fetch_extract_limiter(true),
-        lpm_registry::ManagedInstallAccounting,
-        streaming_fetch,
-        super::ArtifactSelection::LockfileReplay,
-        Some(materialization_coordinator.v2_streaming_lane()),
-        None,
-    ))
+    let fused_specs = if !options.force
+        && std::env::var("LPM_SERIAL_LINK").as_deref() != Ok("1")
+        && store_v2.fused_cold_extract_supported()
+    {
+        // Order importers heaviest-first so large members' primary GraphKeys
+        // win first-adoption and pre-warm `graph_key_cache`, and compute the
+        // specs on a blocking worker so prefetch spawns without stalling
+        // workspace discovery.
+        let mut importer_targets: Vec<(String, PathBuf, usize)> = targets
+            .iter()
+            .map(|target| {
+                let weight = workspace_lockfile_coordinator
+                    .importer_replay_weight(&target.importer)
+                    .unwrap_or(target.dependency_count);
+                (target.importer.clone(), target.path.clone(), weight)
+            })
+            .collect();
+        importer_targets.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+        let ordered_importers: Vec<(String, PathBuf)> = importer_targets
+            .into_iter()
+            .map(|(imp, path, _)| (imp, path))
+            .collect();
+        let coord = Arc::clone(workspace_lockfile_coordinator);
+        let client_for_specs = client.clone_with_config();
+        let route_table_for_specs = route_table.clone();
+        let store_for_specs = store.clone();
+        let gate_stats_for_specs = Arc::clone(&gate_stats);
+        let engine_policy_for_specs = dependency_engine_policy;
+        let store_v2_for_specs = Arc::clone(&store_v2);
+        let linker_mode = setup.linker_mode;
+        let materialization_for_specs = Arc::clone(materialization_coordinator);
+        let workspace_for_specs = Arc::clone(workspace);
+        let freshness_for_specs = Arc::clone(workspace_freshness_cache);
+        Some(tokio::task::spawn_blocking(move || {
+            crate::workspace_discovery_cache::with_discovery(
+                workspace_for_specs,
+                freshness_for_specs,
+                || {
+                    coord.fused_link_specs_for_prefetch(
+                        &client_for_specs,
+                        &route_table_for_specs,
+                        &store_for_specs,
+                        &gate_stats_for_specs,
+                        &engine_policy_for_specs,
+                        &store_v2_for_specs,
+                        linker_mode,
+                        materialization_for_specs.graph_key_cache(),
+                        &ordered_importers,
+                    )
+                },
+            )
+        }))
+    } else {
+        None
+    };
+    Some(
+        super::fetch_overlap::spawn_fetch_overlap_for_packages_with_fused_specs(
+            prefetch_packages,
+            Arc::new(client.clone_with_config()),
+            route_table,
+            store,
+            Some(store_v2),
+            materialization_coordinator.fetch_semaphore(),
+            materialization_coordinator.fetch_coordinator(),
+            workspace_root.to_path_buf(),
+            gate_stats,
+            materialization_coordinator.fetch_extract_limiter(true),
+            lpm_registry::ManagedInstallAccounting,
+            streaming_fetch,
+            super::ArtifactSelection::LockfileReplay,
+            Some(materialization_coordinator.v2_streaming_lane()),
+            None,
+            fused_specs,
+        ),
+    )
 }
 
 fn resolve_workspace_install_concurrency(

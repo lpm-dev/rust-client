@@ -29,7 +29,6 @@
 use crate::support;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use support::{TempProject, lpm_with_registry};
 
 // ─── Helpers ────────────────────────────────────────────────────────────
@@ -135,35 +134,34 @@ fn seed_v2_link_entry(
         .unwrap();
     }
 
-    LinkMeta {
-        schema: LINK_META_SCHEMA_VERSION,
-        graph_key: link_name.to_string(),
-        graph_key_digest_hex: link_name
+    let sidecar: LinkMeta = serde_json::from_value(serde_json::json!({
+        "schema": LINK_META_SCHEMA_VERSION,
+        "graph_key": link_name,
+        "graph_key_digest_hex": link_name
             .rsplit_once('+')
             .map(|(_, suffix)| suffix.repeat(4))
             .unwrap(),
-        name: package_name.to_string(),
-        version: version.to_string(),
-        source_sri: integrity.to_string(),
-        object_path: object_dir
+        "name": package_name,
+        "version": version,
+        "source_sri": integrity,
+        "object_path": object_dir
             .strip_prefix(store.paths().root())
             .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-        tree_digest: None,
-        linked_directory: false,
-        unshared: false,
-        deps: Vec::new(),
-        platform: Arc::new(LinkMetaPlatform {
+            .to_string_lossy(),
+        "tree_digest": null,
+        "linked_directory": false,
+        "unshared": false,
+        "deps": [],
+        "platform": LinkMetaPlatform {
             os: "test".into(),
             cpu: "test".into(),
             libc: None,
-        }),
-        created_at: Timestamp::now(),
-        last_referenced_at: Timestamp::now(),
-    }
-    .write_to(&link_dir)
+        },
+        "created_at": Timestamp::now(),
+        "last_referenced_at": Timestamp::now(),
+    }))
     .unwrap();
+    sidecar.write_to(&link_dir).unwrap();
 }
 
 // ─── `lpm patch <key>` extracts staging dir ────────────────────────────

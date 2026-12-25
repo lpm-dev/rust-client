@@ -1056,7 +1056,7 @@ impl V2LinkWrites {
             ) else {
                 return false;
             };
-            crate::v2::integrity::read_tree_snapshot(&entry.link_dir).is_some_and(|snapshot| {
+            crate::v2::integrity::read_link_tree_snapshot(&entry.link_dir).is_some_and(|snapshot| {
                 snapshot.content_integrity == expected_source
                     && snapshot.layout_content_integrity.is_some()
             })
@@ -1183,7 +1183,7 @@ pub fn drop_v2_link_guard(package_dir: &Path, lpm_root: &lpm_common::LpmRoot) {
     else {
         return;
     };
-    if let Some(snapshot) = crate::v2::integrity::read_tree_snapshot(&entry.link_dir)
+    if let Some(snapshot) = crate::v2::integrity::read_link_tree_snapshot(&entry.link_dir)
         && snapshot.shallow_guard().is_some()
         && let Err(error) =
             crate::v2::integrity::drop_link_snapshot_guard(&entry.link_dir, &snapshot)
@@ -1191,6 +1191,17 @@ pub fn drop_v2_link_guard(package_dir: &Path, lpm_root: &lpm_common::LpmRoot) {
         tracing::debug!(
             target = %entry.link_dir.display(),
             "virtual store: failed to drop a link guard before an unsandboxed build: {error}"
+        );
+    }
+    // Always tombstone any warm-link-index record for this entry even when its
+    // shallow guard was already absent, so a racing unlocked recorder cannot
+    // leave a stale warm entry bypassing verification.
+    if let Ok(bytes) = hex::decode(&entry.meta.graph_key_digest_hex)
+        && let Ok(digest) = <[u8; 32]>::try_from(bytes.as_slice())
+    {
+        crate::v2::warm_index::WarmLinkIndex::flush_removals_if_exists(
+            entry.store.paths().root(),
+            &[digest],
         );
     }
 }
@@ -1374,11 +1385,12 @@ mod tests {
     fn preparing_writes_removes_the_link_entrys_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let (lpm_root, link_dir, package_dir) = populated_lodash_link(dir.path());
-        assert!(link_dir.join(".lpm-tree-snapshot.json").is_file());
+        assert!(crate::v2::integrity::read_link_tree_snapshot(&link_dir).is_some());
 
         let writes = begin_v2_link_writes([package_dir.as_path()], &lpm_root).unwrap();
 
         assert_eq!(writes.lock_count(), 1);
+        assert!(crate::v2::integrity::read_link_tree_snapshot(&link_dir).is_none());
         assert!(!link_dir.join(".lpm-tree-snapshot.json").exists());
     }
 
@@ -1423,7 +1435,7 @@ mod tests {
             .unwrap();
         assert!(initial.freshly_populated);
         let package_dir = initial.link_dir.join("node_modules/lodash");
-        let snapshot = crate::v2::integrity::read_tree_snapshot(&initial.link_dir).unwrap();
+        let snapshot = crate::v2::integrity::read_link_tree_snapshot(&initial.link_dir).unwrap();
         assert!(snapshot.layout_content_integrity.is_some());
         assert!(snapshot.shallow_guard().is_none());
 
@@ -1564,7 +1576,7 @@ mod tests {
         .unwrap();
         writes.record_patched_layout_snapshots(policy).unwrap();
         assert!(writes.has_matching_layout_snapshots(policy));
-        let snapshot = crate::v2::integrity::read_tree_snapshot(&link_dir).unwrap();
+        let snapshot = crate::v2::integrity::read_link_tree_snapshot(&link_dir).unwrap();
         assert!(snapshot.layout_content_integrity.is_some());
         assert!(snapshot.shallow_guard().is_none());
     }
@@ -1859,6 +1871,7 @@ mod tests {
                 }),
                 created_at: Timestamp::now(),
                 last_referenced_at: Timestamp::now(),
+                tree_snapshot: None,
             };
             meta.write_to(link_dir).unwrap();
         }
@@ -1966,6 +1979,7 @@ mod tests {
                 }),
                 created_at: Timestamp::now(),
                 last_referenced_at: Timestamp::now(),
+                tree_snapshot: None,
             }
             .write_to(&link_dir)
             .unwrap();
@@ -2072,6 +2086,7 @@ mod tests {
             }),
             created_at: Timestamp::now(),
             last_referenced_at: Timestamp::now(),
+            tree_snapshot: None,
         };
         meta.write_to(&entry).unwrap();
 
@@ -2167,6 +2182,7 @@ mod tests {
             }),
             created_at: Timestamp::now(),
             last_referenced_at: Timestamp::now(),
+            tree_snapshot: None,
         };
         tslib_meta.write_to(&tslib_entry).unwrap();
 
@@ -2220,6 +2236,7 @@ mod tests {
             }),
             created_at: Timestamp::now(),
             last_referenced_at: Timestamp::now(),
+            tree_snapshot: None,
         };
         consumer_meta.write_to(&consumer_entry).unwrap();
 
@@ -2311,6 +2328,7 @@ mod tests {
             }),
             created_at: Timestamp::now(),
             last_referenced_at: Timestamp::now(),
+            tree_snapshot: None,
         };
         meta.write_to(&entry).unwrap();
 
@@ -2601,6 +2619,7 @@ mod tests {
             }),
             created_at: lpm_common::Timestamp::now(),
             last_referenced_at: lpm_common::Timestamp::now(),
+            tree_snapshot: None,
         }
         .write_to(&entry)
         .unwrap();

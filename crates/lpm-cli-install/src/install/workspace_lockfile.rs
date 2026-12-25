@@ -968,6 +968,232 @@ impl WorkspaceLockfileCoordinator {
         result
     }
 
+    /// Precompute one primary [`lpm_store::v2::FusedLinkSpec`] per unique
+    /// `source_sri` across locked workspace importers so the workspace replay
+    /// prefetch can extract scriptless Source-policy tarballs straight into
+    /// `links/<graph-key>/` and pre-warm `graph_key_cache` for every member.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fused_link_specs_for_prefetch(
+        &self,
+        client: &lpm_registry::RegistryClient,
+        route_table: &lpm_registry::route::RouteTable,
+        store: &lpm_store::PackageStore,
+        gate_stats: &super::GateStats,
+        dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
+        store_v2: &lpm_store::v2::Store,
+        linker_mode: lpm_linker::LinkerMode,
+        graph_key_cache: &lpm_linker::v2::GraphKeyCache,
+        importers: &[(String, PathBuf)],
+    ) -> std::collections::HashMap<String, lpm_store::v2::FusedLinkSpec> {
+        let mut specs = std::collections::HashMap::new();
+        if !store_v2.uses_direct_link_rename()
+            || store_v2.uses_file_cas()
+            || store_v2.object_integrity_policy() != lpm_store::v2::ObjectIntegrityPolicy::Source
+            || store_v2.security_analysis_policy().is_enabled()
+        {
+            return specs;
+        }
+        let Some(existing) = self.existing.as_ref() else {
+            return specs;
+        };
+        let lockfile = existing.as_lockfile();
+        if lockfile.metadata.lockfile_version
+            < super::MIN_LOCKFILE_VERSION_WITH_AUTHORITATIVE_PEER_STATE
+            || !lockfile.patches.is_empty()
+        {
+            return specs;
+        }
+        for (importer, target_path) in importers {
+            let Ok(plan_result) = self.with_projection_packages(importer, |metadata, rows| {
+                if !metadata.patches.is_empty() || rows.is_empty() {
+                    return None;
+                }
+                let mut root_link_map: std::collections::HashMap<
+                    lpm_common::PackageInstanceId,
+                    Vec<String>,
+                > = std::collections::HashMap::new();
+                let mut direct_deps: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::with_capacity(metadata.root_resolutions.len());
+                for (local, selected) in &metadata.root_resolutions {
+                    if !metadata.ambient_peer_installs.contains(local) {
+                        direct_deps.insert(local.clone(), String::new());
+                    }
+                    if let Some(instance_id) = selected.instance_id {
+                        root_link_map
+                            .entry(instance_id)
+                            .or_default()
+                            .push(local.clone());
+                    }
+                }
+                for locals in root_link_map.values_mut() {
+                    locals.sort();
+                    locals.dedup();
+                }
+                let mut packages = Vec::with_capacity(rows.len());
+                for lp in rows {
+                    let package = super::lockfile::locked_package_to_install_package(
+                        lp,
+                        metadata.metadata.lockfile_version,
+                        &root_link_map,
+                        &direct_deps,
+                        &metadata.ambient_peer_installs,
+                        super::lockfile::RegistrySourceContext::new(route_table, client),
+                        gate_stats,
+                    );
+                    package.instance_id?;
+                    packages.push(package);
+                }
+                super::lockfile::filter_platform_packages_for_install(
+                    &mut packages,
+                    &metadata.ambient_peer_installs,
+                )
+                .ok()?;
+                super::lockfile::filter_dependency_engine_packages_silent(
+                    &mut packages,
+                    dependency_engine_policy,
+                    &metadata.ambient_peer_installs,
+                )
+                .ok()?;
+                if packages.is_empty() {
+                    return None;
+                }
+                let source_index = super::linking::source_dependency_index(&packages);
+                let linked_member_dirs =
+                    super::workspace::linked_member_dirs_for_packages(target_path, &packages);
+                let scopes = super::linking::ProjectScopes::new(target_path, &packages);
+                let mut v2_targets = Vec::with_capacity(packages.len());
+                let mut unclaimed_unshared: std::collections::HashSet<
+                    lpm_common::PackageInstanceId,
+                > = std::collections::HashSet::new();
+                for p in &packages {
+                    let instance_id = p.instance_id?;
+                    let linked_member_dir =
+                        p.linked_member_dir(target_path, &linked_member_dirs);
+                    let materialization =
+                        p.link_materialization(linked_member_dir.is_some(), true);
+                    let store_path = if matches!(
+                        materialization,
+                        lpm_linker::Materialization::CasBacked
+                    ) && matches!(
+                        p.source_kind(),
+                        Ok(lpm_lockfile::Source::Registry { .. })
+                    ) {
+                        PathBuf::new()
+                    } else {
+                        p.store_path_or_err(store, target_path, None).ok()?
+                    };
+                    let dependencies =
+                        super::linking::link_dependencies_for_package(p, &source_index).ok()?;
+                    let target = Arc::new(lpm_linker::LinkTarget {
+                        name: p.name.clone(),
+                        version: p.version.clone(),
+                        store_path,
+                        dependencies,
+                        aliases: p.aliases.clone(),
+                        is_direct: p.is_direct,
+                        root_link_names: p.root_link_names.clone(),
+                        wrapper_id: p.wrapper_id_for_source(),
+                        materialization,
+                        peers: p.peers.clone(),
+                        patch_fingerprint: None,
+                    });
+                    let source_sri = match materialization {
+                        lpm_linker::Materialization::CasBacked => {
+                            let sri = p.integrity.as_deref()?;
+                            if !super::linking::names_stored_object(sri) {
+                                return None;
+                            }
+                            sri.to_string()
+                        }
+                        lpm_linker::Materialization::DirectorySource
+                        | lpm_linker::Materialization::LinkedDirectory => {
+                            super::linking::local_source_sri_for_target(&target)
+                        }
+                    };
+                    let project_scope = match scopes.scope_if_claimed(&instance_id, &target) {
+                        Some(scope) => scope,
+                        None => {
+                            unclaimed_unshared.insert(instance_id);
+                            Some(Arc::from("__prefetch_unclaimed_unshared__"))
+                        }
+                    };
+                    v2_targets.push(lpm_linker::v2::V2Target {
+                        instance_id,
+                        target,
+                        dependency_targets: p.dependency_targets.clone(),
+                        peer_targets: p.peer_targets.clone(),
+                        source_sri,
+                        project_scope,
+                        verified_object_integrity: None,
+                        fresh_object: None,
+                    });
+                }
+                let tainted = if unclaimed_unshared.is_empty() {
+                    std::collections::HashSet::new()
+                } else {
+                    let mut reverse: std::collections::HashMap<
+                        lpm_common::PackageInstanceId,
+                        Vec<lpm_common::PackageInstanceId>,
+                    > = std::collections::HashMap::new();
+                    for t in &v2_targets {
+                        for &dep_id in t
+                            .dependency_targets
+                            .values()
+                            .chain(t.peer_targets.values())
+                        {
+                            reverse.entry(dep_id).or_default().push(t.instance_id);
+                        }
+                    }
+                    let mut visited = unclaimed_unshared.clone();
+                    let mut queue: std::collections::VecDeque<lpm_common::PackageInstanceId> =
+                        unclaimed_unshared.into_iter().collect();
+                    while let Some(id) = queue.pop_front() {
+                        if let Some(parents) = reverse.get(&id) {
+                            for &parent in parents {
+                                if visited.insert(parent) {
+                                    queue.push_back(parent);
+                                }
+                            }
+                        }
+                    }
+                    visited
+                };
+                let local_cache;
+                let active_cache = if tainted.is_empty() {
+                    graph_key_cache
+                } else {
+                    local_cache = lpm_linker::v2::GraphKeyCache::default();
+                    &local_cache
+                };
+                let plan = lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names_and_graph_key_cache(
+                    target_path,
+                    v2_targets,
+                    store_v2,
+                    linker_mode,
+                    &[],
+                    active_cache,
+                )
+                .ok()?;
+                Some((plan, tainted))
+            }) else {
+                continue;
+            };
+            if let Some((plan, tainted)) = plan_result {
+                for target in &plan.augmented_targets {
+                    if specs.contains_key(&target.source_sri)
+                        || tainted.contains(&target.instance_id)
+                    {
+                        continue;
+                    }
+                    if let Ok(Some(spec)) = plan.fused_link_spec_for(target, store_v2) {
+                        specs.insert(target.source_sri.clone(), spec);
+                    }
+                }
+            }
+        }
+        specs
+    }
+
     pub(super) fn projection_metadata_shared(
         &self,
         importer: &str,
@@ -4417,5 +4643,100 @@ mod tests {
 
         std::fs::create_dir_all(store_paths.object_dir(&sri_extra).unwrap()).unwrap();
         assert!(coordinator.probe_top_replay_candidates_present_in_store_v2(&store_paths));
+    }
+
+    #[test]
+    fn fused_link_specs_for_prefetch_prunes_incompatible_optional_and_skips_unshared() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_dir = tempfile::tempdir().unwrap();
+        let member_dir = dir.path().join("packages/app");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(lpm_dir.path());
+        let store = lpm_store::PackageStore::from_root(&lpm_root);
+        let store_v2 = lpm_store::v2::Store::from_lpm_root_with_policies(
+            &lpm_root,
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            lpm_store::SecurityAnalysisPolicy::Disabled,
+        );
+        if !store_v2.uses_direct_link_rename() {
+            return;
+        }
+        let sri = |tag: &[u8]| {
+            lpm_common::integrity::Integrity::from_bytes(
+                lpm_common::integrity::HashAlgorithm::Sha512,
+                tag,
+            )
+            .to_string()
+        };
+        let sri_parent = sri(b"esbuild-parent");
+        let sri_incompat = sri(b"esbuild-win32-only");
+        let sri_prisma = sri(b"prisma-client-unshared");
+
+        let mut incompat = exact_package("esbuild-other-os", "1.0.0", "esbuild-other-os@1");
+        incompat.integrity = Some(sri_incompat.clone());
+        incompat.optional = true;
+        incompat.os = vec!["nonexistent-os-xyz".to_string()];
+        let incompat_id = incompat.instance_id.unwrap();
+
+        let mut parent = exact_package("esbuild-parent", "1.0.0", "esbuild-parent@1");
+        parent.integrity = Some(sri_parent.clone());
+        parent
+            .dependencies
+            .push("esbuild-other-os@1.0.0".to_string());
+        parent
+            .optional_dependencies
+            .push("esbuild-other-os".to_string());
+        parent
+            .dependency_targets
+            .insert("esbuild-other-os".to_string(), incompat_id);
+
+        let mut prisma = exact_package("@prisma/client", "5.0.0", "prisma-client@5");
+        prisma.integrity = Some(sri_prisma.clone());
+
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        add_exact_root(&mut lockfile, "esbuild-parent", "1.0.0", parent);
+        lockfile.add_package(incompat);
+        add_exact_root(&mut lockfile, "@prisma/client", "5.0.0", prisma);
+        lockfile
+            .write_all(&dir.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let coordinator = WorkspaceLockfileCoordinator::new(dir.path(), &[]).unwrap();
+        let client = lpm_registry::RegistryClient::new();
+        let route_table =
+            lpm_registry::route::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let gate_stats = crate::install::GateStats::default();
+        let engine_policy = crate::engine_check::DependencyEnginePolicy::for_test_recorded_node(
+            dir.path(),
+            "22.0.0",
+        );
+        let key_cache = lpm_linker::v2::GraphKeyCache::default();
+        let specs = coordinator.fused_link_specs_for_prefetch(
+            &client,
+            &route_table,
+            &store,
+            &gate_stats,
+            &engine_policy,
+            &store_v2,
+            lpm_linker::LinkerMode::Isolated,
+            &key_cache,
+            &[(".".to_string(), member_dir)],
+        );
+
+        let parent_spec = specs.get(&sri_parent).expect(
+            "parent whose incompatible optional child was pruned must still produce a fused spec",
+        );
+        assert!(
+            parent_spec.deps.is_empty(),
+            "pruned incompatible optional dep must not appear in fused spec deps"
+        );
+        assert!(
+            !specs.contains_key(&sri_incompat),
+            "incompatible optional package must not produce a fused spec"
+        );
+        assert!(
+            !specs.contains_key(&sri_prisma),
+            "unshared @prisma/client must not produce a fused spec"
+        );
     }
 }

@@ -1426,6 +1426,15 @@ pub(crate) fn object_tree_snapshot_matches_with_timings(
     }
 }
 
+pub(crate) fn read_link_tree_snapshot(dir: &Path) -> Option<TreeSnapshot> {
+    if let Ok(header) = super::link_meta::LinkMetaHeader::read_from(dir)
+        && let Some(snapshot) = header.tree_snapshot
+    {
+        return Some(snapshot);
+    }
+    read_tree_snapshot(dir)
+}
+
 pub(crate) fn read_tree_snapshot(dir: &Path) -> Option<TreeSnapshot> {
     let path = dir.join(TREE_SNAPSHOT_FILENAME);
     let text = match lpm_common::read_text_file_capped_nofollow(&path, TREE_SNAPSHOT_MAX_BYTES) {
@@ -1467,15 +1476,6 @@ pub(crate) fn valid_sha256_integrity(value: &str) -> bool {
     hex_part.len() == 64 && hex_part.as_bytes().iter().all(u8::is_ascii_hexdigit)
 }
 
-pub(crate) fn write_tree_snapshot_best_effort(dir: &Path, integrities: &TreeIntegrities) {
-    if let Err(error) = write_tree_snapshot(dir, integrities) {
-        tracing::debug!(
-            target = %dir.display(),
-            "virtual store: failed to refresh tree snapshot: {error}"
-        );
-    }
-}
-
 pub(crate) fn write_link_tree_snapshot_best_effort(
     dir: &Path,
     package_dir: &Path,
@@ -1485,16 +1485,18 @@ pub(crate) fn write_link_tree_snapshot_best_effort(
     let shallow_guard = record_guard
         .then(|| read_shallow_package_guard(package_dir))
         .flatten();
-    if let Err(error) = write_tree_snapshot_fields(
-        dir,
+    let snapshot = build_tree_snapshot_with_basis(
         integrities.content_schema,
         &integrities.content,
         None,
         &integrities.metadata,
         Some(&integrities.metadata_no_ctime),
         shallow_guard,
-        false,
-    ) {
+        shallow_guard.and_then(|guard| guard.captured_at_nanos),
+        MetadataBasis::Strict,
+        None,
+    );
+    if let Err(error) = write_link_snapshot_value(dir, &snapshot) {
         tracing::debug!(
             target = %dir.display(),
             "virtual store: failed to refresh link tree snapshot: {error}"
@@ -1539,16 +1541,18 @@ pub(crate) fn refresh_link_snapshot_shallow_guard_with_guard_best_effort(
         MetadataBasis::Strict => snapshot.metadata_integrity_no_ctime.as_deref(),
         MetadataBasis::ClonePreserved => None,
     };
-    if let Err(error) = write_tree_snapshot_fields(
-        dir,
+    let updated = build_tree_snapshot_with_basis(
         snapshot.content_schema(),
         &snapshot.content_integrity,
         snapshot.layout_content_integrity.as_deref(),
         actual_metadata_integrity,
         actual_metadata_no_ctime.or(kept_no_ctime),
         Some(shallow_guard),
-        false,
-    ) {
+        shallow_guard.captured_at_nanos,
+        MetadataBasis::Strict,
+        None,
+    );
+    if let Err(error) = write_link_snapshot_value(dir, &updated) {
         tracing::debug!(
             target = %dir.display(),
             "virtual store: failed to stamp shallow guard on link tree snapshot: {error}"
@@ -1588,17 +1592,15 @@ pub(crate) fn write_tree_snapshot_unpublished(
     )
 }
 
-/// Without `record_guard`, the next reuse walks the package: a guard can't see
-/// edits below its root, and one already past the racily clean window when it
-/// is recorded, as for a copy made early in a long install, is trusted at once.
-pub(crate) fn write_link_tree_snapshot_unpublished_with_fine_ctime(
-    dir: &Path,
+/// Build a link entry's [`TreeSnapshot`] in memory (for embedding inside
+/// `.lpm-link-meta.json`) without creating a separate file.
+pub(crate) fn build_link_tree_snapshot_with_fine_ctime(
     package_dir: &Path,
     integrities: &TreeIntegrities,
     record_guard: bool,
     populated_after_nanos: Option<i128>,
     adopted_direct_rename: bool,
-) -> Result<(), LpmError> {
+) -> TreeSnapshot {
     let shallow_guard = record_guard
         .then(|| read_shallow_package_guard(package_dir))
         .flatten();
@@ -1608,8 +1610,7 @@ pub(crate) fn write_link_tree_snapshot_unpublished_with_fine_ctime(
         }
         (after, _) => after,
     };
-    write_tree_snapshot_with_basis(
-        dir,
+    build_tree_snapshot_with_basis(
         integrities.content_schema,
         &integrities.content,
         None,
@@ -1617,9 +1618,25 @@ pub(crate) fn write_link_tree_snapshot_unpublished_with_fine_ctime(
         Some(&integrities.metadata_no_ctime),
         shallow_guard,
         shallow_guard.and_then(|guard| guard.captured_at_nanos),
-        true,
         MetadataBasis::Strict,
         effective_after_nanos,
+    )
+}
+
+pub(crate) fn build_tree_snapshot_with_layout_content(
+    source_content_integrity: &str,
+    layout_integrities: &TreeIntegrities,
+) -> TreeSnapshot {
+    build_tree_snapshot_with_basis(
+        layout_integrities.content_schema,
+        source_content_integrity,
+        Some(&layout_integrities.content),
+        &layout_integrities.metadata,
+        Some(&layout_integrities.metadata_no_ctime),
+        None,
+        None,
+        MetadataBasis::Strict,
+        None,
     )
 }
 
@@ -1628,33 +1645,9 @@ pub(crate) fn write_tree_snapshot_with_layout_content(
     source_content_integrity: &str,
     layout_integrities: &TreeIntegrities,
 ) -> Result<(), LpmError> {
-    write_tree_snapshot_fields(
-        dir,
-        layout_integrities.content_schema,
-        source_content_integrity,
-        Some(&layout_integrities.content),
-        &layout_integrities.metadata,
-        Some(&layout_integrities.metadata_no_ctime),
-        None,
-        false,
-    )
-}
-
-pub(crate) fn write_tree_snapshot_with_layout_content_unpublished(
-    dir: &Path,
-    source_content_integrity: &str,
-    layout_integrities: &TreeIntegrities,
-) -> Result<(), LpmError> {
-    write_tree_snapshot_fields(
-        dir,
-        layout_integrities.content_schema,
-        source_content_integrity,
-        Some(&layout_integrities.content),
-        &layout_integrities.metadata,
-        Some(&layout_integrities.metadata_no_ctime),
-        None,
-        true,
-    )
+    let snapshot =
+        build_tree_snapshot_with_layout_content(source_content_integrity, layout_integrities);
+    write_link_snapshot_value(dir, &snapshot)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1668,8 +1661,7 @@ fn write_tree_snapshot_fields(
     shallow_guard: Option<ShallowPackageGuard>,
     unpublished: bool,
 ) -> Result<(), LpmError> {
-    write_tree_snapshot_with_basis(
-        dir,
+    let snapshot = build_tree_snapshot_with_basis(
         content_schema,
         content_integrity,
         layout_content_integrity,
@@ -1677,41 +1669,33 @@ fn write_tree_snapshot_fields(
         metadata_integrity_no_ctime,
         shallow_guard,
         shallow_guard.and_then(|guard| guard.captured_at_nanos),
-        unpublished,
         MetadataBasis::Strict,
         None,
-    )
+    );
+    write_tree_snapshot_value(dir, &snapshot, unpublished)
 }
 
-/// Write the snapshot of a link cloned from an object whose
+/// Build the snapshot of a link cloned from an object whose
 /// [`ClonePreservedDigests`] are known, in place of walking the clone that
-/// started at `cloned_after_nanos`. `false` when the package has no shallow
-/// guard to take the end of the clone from; walk the clone then. Without
-/// `record_guard`, the snapshot keeps only the clone's window, so every
-/// reuse walks the clone until one finds it unchanged and heals it to a
-/// strict snapshot: an install whose project runs install scripts of its own
-/// may edit the clone before it ends.
-pub(crate) fn write_clone_preserved_link_snapshot_unpublished(
-    dir: &Path,
+/// started at `cloned_after_nanos`. Returns `None` when the package has no
+/// shallow guard or the clock stepped back; walk the clone then.
+pub(crate) fn build_clone_preserved_link_snapshot(
     package_dir: &Path,
     content_integrity: &str,
     preserved: &ClonePreservedDigests,
     cloned_after_nanos: i128,
     record_guard: bool,
-) -> Result<bool, LpmError> {
-    let Some(shallow_guard) = read_shallow_package_guard(package_dir) else {
-        return Ok(false);
-    };
+) -> Option<TreeSnapshot> {
+    let shallow_guard = read_shallow_package_guard(package_dir)?;
     // Reuse checks every change time against [cloned_after, captured_at); a
     // clock that stepped back between the two leaves no window to check.
     if shallow_guard
         .captured_at_nanos
         .is_none_or(|captured_at| captured_at <= cloned_after_nanos)
     {
-        return Ok(false);
+        return None;
     }
-    write_tree_snapshot_with_basis(
-        dir,
+    Some(build_tree_snapshot_with_basis(
         TreeContentSchema::SequentialV1,
         content_integrity,
         None,
@@ -1719,16 +1703,13 @@ pub(crate) fn write_clone_preserved_link_snapshot_unpublished(
         Some(&preserved.restored),
         record_guard.then_some(shallow_guard),
         shallow_guard.captured_at_nanos,
-        true,
         MetadataBasis::ClonePreserved,
         Some(cloned_after_nanos),
-    )?;
-    Ok(true)
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_tree_snapshot_with_basis(
-    dir: &Path,
+fn build_tree_snapshot_with_basis(
     content_schema: TreeContentSchema,
     content_integrity: &str,
     layout_content_integrity: Option<&str>,
@@ -1736,11 +1717,10 @@ fn write_tree_snapshot_with_basis(
     metadata_integrity_no_ctime: Option<&str>,
     shallow_guard: Option<ShallowPackageGuard>,
     captured_at_nanos: Option<i128>,
-    unpublished: bool,
     metadata_basis: MetadataBasis,
     cloned_after_nanos: Option<i128>,
-) -> Result<(), LpmError> {
-    let snapshot = TreeSnapshot {
+) -> TreeSnapshot {
+    TreeSnapshot {
         schema: content_schema.snapshot_schema(),
         content_integrity: content_integrity.to_owned(),
         layout_content_integrity: layout_content_integrity.map(str::to_owned),
@@ -1756,8 +1736,7 @@ fn write_tree_snapshot_with_basis(
         clone_preserved: None,
         cloned_after_nanos,
         metadata_basis,
-    };
-    write_tree_snapshot_value(dir, &snapshot, unpublished)
+    }
 }
 
 /// Rewrite the link snapshot at `dir` without its shallow guard, keeping the
@@ -1777,10 +1756,33 @@ pub(crate) fn drop_link_snapshot_guard(
     if unguarded.metadata_basis == MetadataBasis::Strict {
         unguarded.cloned_after_nanos = None;
     }
-    write_tree_snapshot_value(dir, &unguarded, false)
+    write_link_snapshot_value(dir, &unguarded)
 }
 
-fn write_tree_snapshot_value(
+/// Atomically persist `snapshot` for a published link entry by embedding it
+/// inside `.lpm-link-meta.json` (and cleaning up any legacy separate
+/// `.lpm-tree-snapshot.json` file), falling back to a standalone snapshot file
+/// only when `dir` has no `.lpm-link-meta.json` or when embedding would exceed
+/// `LINK_META_MAX_BYTES`.
+pub(crate) fn write_link_snapshot_value(
+    dir: &Path,
+    snapshot: &TreeSnapshot,
+) -> Result<(), LpmError> {
+    if let Some((mut sidecar, _)) =
+        super::link_meta::LinkMeta::read_from_with_mtime_if_present(dir)?
+    {
+        sidecar.schema = super::link_meta::LINK_META_SCHEMA_VERSION;
+        sidecar.set_tree_snapshot(Some(snapshot.clone()));
+        let embedded = sidecar.write_to_with_snapshot_fallback(dir, false)?;
+        if embedded {
+            let _ = remove_standalone_tree_snapshot_with_retry(dir)?;
+        }
+        return Ok(());
+    }
+    write_tree_snapshot_value(dir, snapshot, false)
+}
+
+pub(crate) fn write_tree_snapshot_value(
     dir: &Path,
     snapshot: &TreeSnapshot,
     unpublished: bool,
@@ -1792,19 +1794,7 @@ fn write_tree_snapshot_value(
     })?;
     let final_path = dir.join(TREE_SNAPSHOT_FILENAME);
     if unpublished {
-        use std::io::Write as _;
-
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&final_path)
-            .map_err(|error| {
-                LpmError::Store(format!(
-                    "failed to write virtual-store tree snapshot at {}: {error}",
-                    final_path.display()
-                ))
-            })?;
-        file.write_all(&bytes).map_err(|error| {
+        std::fs::write(&final_path, &bytes).map_err(|error| {
             LpmError::Store(format!(
                 "failed to write virtual-store tree snapshot at {}: {error}",
                 final_path.display()
@@ -1820,12 +1810,7 @@ fn write_tree_snapshot_value(
     }
 }
 
-/// Remove the link snapshot at `dir`, so the next reuse checks the package's
-/// content against its object instead of trusting a guard or a metadata
-/// digest. Callers do this before writing into the package in place: a write
-/// that stops partway can leave the package root, sizes and modification
-/// times as they were. Returns whether there was a snapshot to remove.
-pub(crate) fn forget_link_tree_snapshot(dir: &Path) -> Result<bool, LpmError> {
+fn remove_standalone_tree_snapshot_with_retry(dir: &Path) -> Result<bool, LpmError> {
     let path = dir.join(TREE_SNAPSHOT_FILENAME);
     // Windows refuses to delete a file another process, such as a virus
     // scanner, briefly holds open.
@@ -1841,12 +1826,30 @@ pub(crate) fn forget_link_tree_snapshot(dir: &Path) -> Result<bool, LpmError> {
             }
             Err(error) => {
                 return Err(LpmError::Store(format!(
-                    "failed to remove virtual-store tree snapshot at {} before writing into its package: {error}",
+                    "failed to remove virtual-store tree snapshot at {}: {error}",
                     path.display()
                 )));
             }
         }
     }
+}
+
+/// Remove the link snapshot at `dir`, so the next reuse checks the package's
+/// content against its object instead of trusting a guard or a metadata
+/// digest. Callers do this before writing into the package in place: a write
+/// that stops partway can leave the package root, sizes and modification
+/// times as they were. Returns whether there was a snapshot to remove.
+pub(crate) fn forget_link_tree_snapshot(dir: &Path) -> Result<bool, LpmError> {
+    let removed_file = remove_standalone_tree_snapshot_with_retry(dir)?;
+    let cleared_embedded = match super::link_meta::LinkMeta::read_from_with_mtime_if_present(dir)? {
+        Some((mut sidecar, _)) if sidecar.tree_snapshot.is_some() => {
+            sidecar.set_tree_snapshot(None);
+            sidecar.write_to(dir)?;
+            true
+        }
+        _ => false,
+    };
+    Ok(removed_file || cleared_embedded)
 }
 
 /// The object's policy identity: its `.lpm-object-integrity`, or, for an

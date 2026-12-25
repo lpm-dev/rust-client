@@ -724,8 +724,7 @@ mod tests {
     use lpm_security::behavioral::supply_chain::SupplyChainTags;
     use lpm_security::behavioral::{AnalysisMeta, PackageAnalysis};
     use lpm_store::V2BaselineIndex;
-    use lpm_store::v2::link_meta::{LinkMeta, LinkMetaPlatform};
-    use std::sync::Arc;
+    use lpm_store::v2::link_meta::LinkMeta;
 
     fn make_analysis(
         source: SourceTags,
@@ -1056,28 +1055,22 @@ mod tests {
             r#"{"name":"duplicate","version":"1.0.0"}"#,
         )
         .unwrap();
-        LinkMeta {
-            schema: 1,
-            graph_key: format!("duplicate@1.0.0+{suffix}"),
-            graph_key_digest_hex: suffix.repeat(4),
-            name: "duplicate".to_string(),
-            version: "1.0.0".to_string(),
-            source_sri: source_sri.to_string(),
-            object_path: store.paths().relative_object_path(source_sri).unwrap(),
-            tree_digest: None,
-            linked_directory: false,
-            unshared: false,
-            deps: Vec::new(),
-            platform: Arc::new(LinkMetaPlatform {
-                os: "darwin".to_string(),
-                cpu: "arm64".to_string(),
-                libc: None,
-            }),
-            created_at: Timestamp::now(),
-            last_referenced_at: Timestamp::now(),
-        }
-        .write_to(&link_dir)
+        let now = Timestamp::now();
+        let meta: LinkMeta = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "graph_key": format!("duplicate@1.0.0+{suffix}"),
+            "graph_key_digest_hex": suffix.repeat(4),
+            "name": "duplicate",
+            "version": "1.0.0",
+            "source_sri": source_sri,
+            "object_path": store.paths().relative_object_path(source_sri).unwrap(),
+            "deps": [],
+            "platform": { "os": "darwin", "cpu": "arm64", "libc": null },
+            "created_at": now,
+            "last_referenced_at": now,
+        }))
         .unwrap();
+        meta.write_to(&link_dir).unwrap();
     }
 
     #[test]

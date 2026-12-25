@@ -192,6 +192,37 @@ impl UnsharedPackages {
         Ok(Some(digest_of(parts.map(str::as_bytes)).into()))
     }
 
+    /// Like [`Self::scope`], but read-only: never claims a new owner id in
+    /// `copy-owners.json`. Returns `Some(None)` for shared packages,
+    /// `Some(Some(scope))` for unshared packages whose owner already has an id,
+    /// and `None` when an unshared package belongs to an unclaimed owner.
+    pub fn scope_if_claimed<'a>(
+        &self,
+        mut names: impl Iterator<Item = &'a str> + Clone,
+    ) -> Option<Option<Arc<str>>> {
+        let mut patches: Vec<&str> = names
+            .clone()
+            .filter_map(|name| self.patched.get(name))
+            .map(String::as_str)
+            .collect();
+        if patches.is_empty() && !names.any(|name| self.is_unshared(name)) {
+            return Some(None);
+        }
+        let id: Arc<str> = if let Some(id) = self.owner_id.get() {
+            Arc::clone(id)
+        } else {
+            let id = recorded_id(&self.owner)?;
+            Arc::clone(self.owner_id.get_or_init(|| Arc::from(id)))
+        };
+        if patches.is_empty() {
+            return Some(Some(id));
+        }
+        patches.sort_unstable();
+        patches.dedup();
+        let parts = std::iter::once(&*id).chain(patches);
+        Some(Some(digest_of(parts.map(str::as_bytes)).into()))
+    }
+
     fn is_unshared(&self, name: &str) -> bool {
         GENERATED_INTO.contains(&name)
             || self

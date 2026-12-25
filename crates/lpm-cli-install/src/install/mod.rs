@@ -3487,7 +3487,33 @@ async fn run_with_options_under_store_lock(
         report.record(stats);
     }
     let socket_verdicts = socket_check.settle().await.report(json_output)?;
+    // When a single-project lockfile replay can fuse cold tarball extraction
+    // straight into `links/<graph-key>/` inside `run_online_fetch_phase` (which
+    // starts immediately below with `v2_plan` built), skip the pre-plan
+    // `fetch_overlap` task when registry signature verification isn't running,
+    // so every package takes the zero-double-staging fused path.
+    let defer_to_fused_v2_fetch = !verify_registry_signatures
+        && !skip_node_modules_mutation
+        && !force
+        && used_lockfile
+        && lockfile_peer_context_authoritative
+        && !(used_lockfile && strict_peer_dependencies)
+        && current_patches.is_empty()
+        && std::env::var("LPM_SERIAL_LINK").as_deref() != Ok("1")
+        && packages.iter().all(|p| {
+            matches!(
+                p.source_kind(),
+                Ok(lpm_lockfile::Source::Directory { .. }) | Ok(lpm_lockfile::Source::Link { .. })
+            ) || p
+                .integrity
+                .as_deref()
+                .is_some_and(linking::names_stored_object)
+        })
+        && store_v2_handle
+            .as_deref()
+            .is_some_and(lpm_store::v2::Store::fused_cold_extract_supported);
     if post_firewall_fetch_overlap_allowed
+        && !defer_to_fused_v2_fetch
         && fetch_overlap_join.is_none()
         && !packages.is_empty()
         && !workspace_resolution::active()

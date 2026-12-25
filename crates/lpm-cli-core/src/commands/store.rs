@@ -1630,7 +1630,7 @@ mod tests {
         version: &str,
         create_object: bool,
     ) -> (String, String) {
-        use lpm_store::v2::link_meta::{LinkMeta, LinkMetaPlatform};
+        use lpm_store::v2::link_meta::LinkMeta;
 
         let store_v2 = lpm_store::v2::Store::from_lpm_root(lpm_root);
         let sri = lpm_store::compute_sri_hash(format!("{name}@{version}").as_bytes());
@@ -1653,27 +1653,22 @@ mod tests {
         .unwrap();
         std::fs::write(pkg_dir.join("index.js"), "// nothing").unwrap();
 
-        let meta = LinkMeta {
-            schema: 1,
-            graph_key: link_key,
-            graph_key_digest_hex:
-                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
-            name: name.to_string(),
-            version: version.to_string(),
-            source_sri: sri.clone(),
-            object_path: object_path.clone(),
-            tree_digest: None,
-            linked_directory: false,
-            unshared: false,
-            deps: vec![],
-            platform: std::sync::Arc::new(LinkMetaPlatform {
-                os: "darwin".to_string(),
-                cpu: "arm64".to_string(),
-                libc: None,
-            }),
-            created_at: lpm_common::Timestamp::now(),
-            last_referenced_at: lpm_common::Timestamp::now(),
-        };
+        let now = lpm_common::Timestamp::now();
+        let meta: LinkMeta = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "graph_key": link_key,
+            "graph_key_digest_hex":
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "name": name,
+            "version": version,
+            "source_sri": sri,
+            "object_path": object_path,
+            "deps": [],
+            "platform": { "os": "darwin", "cpu": "arm64", "libc": null },
+            "created_at": now,
+            "last_referenced_at": now,
+        }))
+        .unwrap();
         meta.write_to(&link_dir).unwrap();
 
         (sri, object_path)
