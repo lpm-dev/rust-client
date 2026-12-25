@@ -1130,6 +1130,18 @@ async fn an_unsandboxed_rebuilds_edit_to_another_dependency_is_undone_by_the_nex
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_linked_members_install_script_edit_to_another_members_dependency_is_undone_by_the_next_install()
  {
+    assert_linked_member_script_edit_is_undone(&[]).await;
+}
+
+/// The same edit, where the dependency's store entry is a clone of its object
+/// rather than the object itself, renamed into place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linked_members_install_script_edit_to_a_cloned_dependency_is_undone_by_the_next_install()
+{
+    assert_linked_member_script_edit_is_undone(&[("LPM_DISABLE_EXT4_DIRECT_RENAME", "1")]).await;
+}
+
+async fn assert_linked_member_script_edit_is_undone(envs: &[(&str, &str)]) {
     const SIBLING: &str = "lifecycle-sibling";
     let registry = support::mock_registry::MockRegistry::start().await;
     registry
@@ -1179,6 +1191,7 @@ async fn a_linked_members_install_script_edit_to_another_members_dependency_is_u
     let install = |dir: &std::path::Path| {
         let output = support::lpm_with_registry(&project, &registry.url())
             .current_dir(dir)
+            .envs(envs.iter().copied())
             .args(["install", "--policy", "deny", "--no-skills"])
             .output()
             .unwrap();
@@ -1190,8 +1203,9 @@ async fn a_linked_members_install_script_edit_to_another_members_dependency_is_u
     };
 
     // The dependency's store object, kept from another project's install
-    // without its links, so the member's first install clones the link from
-    // it instead of from a copy made while resolving.
+    // without its links, so the member's first install makes the link from it
+    // instead of from a copy made while resolving. An object renamed into its
+    // link goes with the links, and is fetched again.
     install(elsewhere.path());
     std::fs::remove_dir_all(elsewhere.path().join("node_modules")).unwrap();
     std::fs::remove_dir_all(project.store_dir().join("v2/links")).unwrap();
@@ -1199,7 +1213,7 @@ async fn a_linked_members_install_script_edit_to_another_members_dependency_is_u
     install(&app);
     assert!(sibling_in(&app).contains("//edited"));
     #[cfg(target_os = "macos")]
-    {
+    if !envs.is_empty() {
         let snapshot = dependency_link_snapshot(&project, SIBLING);
         assert_eq!(snapshot["metadata_basis"], "clone_preserved", "{snapshot}");
         assert!(

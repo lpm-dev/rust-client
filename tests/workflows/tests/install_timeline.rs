@@ -14,7 +14,7 @@ fn artifacts(directory: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn assert_link_materialization_timeline(records: &[serde_json::Value]) {
+fn assert_link_materialization_timeline(records: &[serde_json::Value]) -> &serde_json::Value {
     let task = records
         .iter()
         .find(|record| record["name"] == "v2_link_task")
@@ -47,16 +47,18 @@ fn assert_link_materialization_timeline(records: &[serde_json::Value]) {
             .iter()
             .any(|record| record["kind"] == "span_close" && record["id"] == materialize["id"])
     );
-    #[cfg(target_os = "macos")]
-    {
-        let clone = records
-            .iter()
-            .find(|record| record["name"] == "clonefile" && record["parent"] == materialize["id"])
-            .expect("macOS materialization must expose the clone attempt");
-        assert!(records.iter().any(|record| record["name"] == "clone_result"
-            && record["parent"] == clone["id"]
-            && record["fields"]["success"].as_u64().is_some()));
-    }
+    materialize
+}
+
+#[cfg(target_os = "macos")]
+fn assert_clone_attempt(records: &[serde_json::Value], materialize: &serde_json::Value) {
+    let clone = records
+        .iter()
+        .find(|record| record["name"] == "clonefile" && record["parent"] == materialize["id"])
+        .expect("macOS materialization must expose the clone attempt");
+    assert!(records.iter().any(|record| record["name"] == "clone_result"
+        && record["parent"] == clone["id"]
+        && record["fields"]["success"].as_u64().is_some()));
 }
 
 /// An entry that took a copy made when its object was published has no
@@ -104,12 +106,14 @@ fn adopted_copy_materialization<'a>(
         .expect("the copy exposes its materialization")
 }
 
-/// Objects are copied early only on APFS and native btrfs; the fixture's
-/// temporary directories are on APFS on macOS hosts.
+/// Objects are copied early only on APFS and native btrfs, and only when an
+/// entry can't take its object by renaming it; the fixture's temporary
+/// directories are on APFS on macOS hosts.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_link_entry_that_takes_a_copy_made_while_resolving_traces_it_to_its_publish() {
-    let FetchFixtureRun { stdout, records } = run_fetch_fixture("normal").await;
+    let FetchFixtureRun { stdout, records } = run_fetch_fixture("clone").await;
+    assert_clone_attempt(&records, assert_link_materialization_timeline(&records));
     let spans: std::collections::HashMap<u64, &serde_json::Value> = records
         .iter()
         .filter(|record| record["kind"] == "span_open")
@@ -145,7 +149,7 @@ async fn a_link_entry_that_takes_a_copy_made_while_resolving_traces_it_to_its_pu
     for adopt in &adopted {
         let link = spans[&adopt["parent"].as_u64().expect("adoption is under a span")];
         assert_eq!(link["name"], "link_one");
-        adopted_copy_materialization(&records, link);
+        assert_clone_attempt(&records, adopted_copy_materialization(&records, link));
     }
     assert!(
         records
@@ -585,6 +589,9 @@ async fn run_fetch_fixture(route: &str) -> FetchFixtureRun {
     }
     if route == "serial" {
         command.env("LPM_SERIAL_LINK", "1");
+    }
+    if route == "clone" {
+        command.env("LPM_DISABLE_MACOS_DIRECT_RENAME", "1");
     }
     if route == "policy-foreground" {
         command.env("LPM_FETCH_OVERLAP", "0");
