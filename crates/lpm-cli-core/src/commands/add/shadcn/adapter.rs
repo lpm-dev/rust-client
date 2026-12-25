@@ -160,13 +160,14 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 .iter()
                 .any(|parent| !graph_keys.contains(parent.as_str()))
         });
-        // Preserve recorded file locations when an item is already tracked and
-        // either:
+        // Preserve recorded `--path` / slot directories (and Next.js `app/`/`pages/`
+        // `src/` auto-prefixing) when an item is already tracked and either:
         // - it is pulled in transitively while already direct or still required
         //   by an external parent (so a second parent with `--path` never moves
-        //   files imported by existing parents), or
+        //   slot-routed files imported by existing parents), or
         // - it is promoted/updated directly without an explicit `--path` while
         //   an external parent still depends on it (e.g. after `[add.paths]` changed).
+        // Intentional upstream `target:` path changes are still honored.
         let preserve_existing_shared_location = (!resolved.direct
             && previous_record.is_some_and(|rec| !rec.transitive || has_external_dependent))
             || (explicit_target_path.is_none() && has_external_dependent);
@@ -1952,9 +1953,13 @@ fn plan_item_destinations(
                 let canonical_joined = if let (Some(parent), Some(file_name)) =
                     (joined.parent(), joined.file_name())
                 {
-                    planned_target_root(parent)
-                        .map(|p| p.join(file_name))
-                        .unwrap_or(joined)
+                    if parent == base_planned {
+                        joined
+                    } else {
+                        planned_target_root(parent)
+                            .map(|p| p.join(file_name))
+                            .unwrap_or(joined)
+                    }
                 } else {
                     joined
                 };
@@ -2036,7 +2041,12 @@ fn plan_item_destinations(
 
             // Pass 2b: suffix-matching (`ends_with(&default_rel_inside_slot)`),
             // ordered longest-suffix-first so nested `sub/widget.tsx` reserves its
-            // path before shorter `widget.tsx`.
+            // path before shorter `widget.tsx`. For explicit `target:` files:
+            //  - skip `DestinationSlot::Root` (root has no movable slot dir), and
+            //  - for non-root `@slot/...` targets, skip when `remembered_slot_paths`
+            //    already pinned `dp.slot` (checked in Pass 2a) and reject candidates
+            //    already inside the current slot base dir so upward moves like
+            //    `@ui/v1/card.tsx` -> `@ui/card.tsx` are never hijacked.
             let mut pass2b_order: Vec<usize> = (0..default_plans.len())
                 .filter(|&idx| chosen_prev_paths[idx].is_none() && default_manifests[idx].is_some())
                 .collect();
@@ -2053,12 +2063,49 @@ fn plan_item_destinations(
                 let Some(candidates) = candidates_by_source.get(&dp.normalized_source_path) else {
                     continue;
                 };
+                let explicit_target = dp
+                    .file
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if explicit_target.is_some() && dp.slot == DestinationSlot::Root {
+                    continue;
+                }
+                let default_slot_base_rel = explicit_target.and_then(|_| {
+                    let base_planned = planned_target_root(&dp.default_slot_base_dir)
+                        .unwrap_or_else(|_| dp.default_slot_base_dir.clone());
+                    base_planned
+                        .strip_prefix(project_root_canonical)
+                        .ok()
+                        .filter(|rel| !rel.as_os_str().is_empty() && *rel != Path::new("."))
+                        .map(Path::to_path_buf)
+                });
+                let remembered_slot_rel = explicit_target.and_then(|_| {
+                    remembered_slot_paths
+                        .and_then(|slots| slots.get(dp.slot.as_str()))
+                        .filter(|rel| !rel.as_os_str().is_empty() && *rel != Path::new("."))
+                });
                 let suffix_matches: Vec<(&PathBuf, &AddedSourceFile)> = candidates
                     .iter()
                     .copied()
                     .filter(|(p, _)| {
-                        !consumed_prev_paths.contains(*p)
-                            && p.ends_with(&dp.default_rel_inside_slot)
+                        if consumed_prev_paths.contains(*p)
+                            || !p.ends_with(&dp.default_rel_inside_slot)
+                        {
+                            return false;
+                        }
+                        if let Some(slot_rel) = &default_slot_base_rel
+                            && p.starts_with(slot_rel)
+                        {
+                            return false;
+                        }
+                        if let Some(rem_rel) = remembered_slot_rel
+                            && p.starts_with(rem_rel)
+                        {
+                            return false;
+                        }
+                        true
                     })
                     .collect();
                 if let Some(picked) = pick_best(&suffix_matches, dp.slot, &mut managed_cache)
@@ -2070,10 +2117,10 @@ fn plan_item_destinations(
             }
 
             // Pass 2c: remaining unconsumed fallback ONLY for implicit slot-routed
-            // files (or non-tilde `app/`/`pages/` Next.js `src/` auto-prefixing).
-            // Never apply basename-only fallback to explicit `target:` files so
-            // directory moves like `~/a/index.ts` -> `~/c/index.ts` or
-            // `@ui/v1/card.tsx` -> `@ui/v2/card.tsx` are never hijacked or swapped.
+            // files or the symmetric non-tilde Next.js `app/`/`pages/` `src/`
+            // auto-prefix toggle. Never apply basename-only fallback to explicit
+            // `target:` files so directory moves like `~/a/index.ts` -> `~/c/index.ts`
+            // or `@ui/v1/card.tsx` -> `@ui/card.tsx` are never hijacked or swapped.
             for (idx, dp) in default_plans.iter().enumerate() {
                 if chosen_prev_paths[idx].is_some() || default_manifests[idx].is_none() {
                     continue;
@@ -2097,10 +2144,16 @@ fn plan_item_destinations(
                         match explicit_target {
                             None => true,
                             Some(raw_target) => {
+                                let normalized_raw = raw_target.trim_start_matches("./");
+                                let is_nextjs_app_or_pages = normalized_raw.starts_with("app/")
+                                    || normalized_raw.starts_with("pages/");
                                 dp.slot == DestinationSlot::Root
                                     && !raw_target.starts_with("~/")
-                                    && dp.default_rel_inside_slot.strip_prefix("src").ok()
+                                    && is_nextjs_app_or_pages
+                                    && (dp.default_rel_inside_slot.strip_prefix("src").ok()
                                         == Some(p.as_path())
+                                        || p.strip_prefix("src").ok()
+                                            == Some(dp.default_rel_inside_slot.as_path()))
                             }
                         }
                     })
@@ -2573,6 +2626,64 @@ fn split_js_ts_extension(spec: &str) -> (&str, Option<&str>) {
     (spec, None)
 }
 
+/// Returns the explicit import extensions that resolve to a file with `ext`
+/// under JS/TS/NodeNext rules (e.g. `.ts` matches both `.ts` and `.js`,
+/// `.mts` matches `.mts` and `.mjs`, `.cjs` matches `.cjs` only).
+fn import_extension_aliases(ext: &str) -> &'static [&'static str] {
+    match ext {
+        ".ts" => &[".ts", ".js"],
+        ".tsx" => &[".tsx", ".js", ".jsx"],
+        ".mts" => &[".mts", ".mjs"],
+        ".cts" => &[".cts", ".cjs"],
+        ".js" => &[".js"],
+        ".jsx" => &[".jsx"],
+        ".mjs" => &[".mjs"],
+        ".cjs" => &[".cjs"],
+        _ => &[],
+    }
+}
+
+/// Reconciles an author's explicit import extension with `target_dest`'s actual
+/// extension so e.g. `lib/w.mjs` remapped to `@lib/w.js` emits `.js` rather
+/// than a broken `.mjs`, while `lib/foo.ts` imported as `.js` keeps `.js`.
+fn reconcile_preserved_extension<'a>(preserved_ext: &'a str, target_dest: &Path) -> &'a str {
+    let dest_str = target_dest.to_string_lossy();
+    let Some(dest_ext) = split_js_ts_extension(&dest_str).1 else {
+        return preserved_ext;
+    };
+    let is_ts_style = matches!(preserved_ext, ".ts" | ".tsx" | ".mts" | ".cts");
+    match dest_ext {
+        ".ts" => match preserved_ext {
+            ".js" | ".ts" => preserved_ext,
+            _ if is_ts_style => ".ts",
+            _ => ".js",
+        },
+        ".tsx" => match preserved_ext {
+            ".js" | ".jsx" | ".ts" | ".tsx" => preserved_ext,
+            _ if is_ts_style => ".tsx",
+            _ => ".js",
+        },
+        ".mts" => match preserved_ext {
+            ".mjs" | ".mts" => preserved_ext,
+            _ if is_ts_style => ".mts",
+            _ => ".mjs",
+        },
+        ".cts" => match preserved_ext {
+            ".cjs" | ".cts" => preserved_ext,
+            _ if is_ts_style => ".cts",
+            _ => ".cjs",
+        },
+        ".js" => ".js",
+        ".jsx" => match preserved_ext {
+            ".jsx" | ".js" => preserved_ext,
+            _ => ".jsx",
+        },
+        ".mjs" => ".mjs",
+        ".cjs" => ".cjs",
+        _ => preserved_ext,
+    }
+}
+
 fn strip_js_ts_extension_preserving_index(path_str: &str) -> String {
     let normalized = path_str.replace('\\', "/");
     split_js_ts_extension(&normalized).0.to_string()
@@ -2647,6 +2758,7 @@ fn lookup_relative_in_tables<'a>(
     dir_index_targets: &'a HashMap<String, Option<PathBuf>>,
     resolved_rel: &str,
     is_dir_only: bool,
+    has_explicit_ext: bool,
 ) -> TargetLookup<'a> {
     if is_dir_only {
         let hit = if resolved_rel.is_empty() {
@@ -2668,7 +2780,10 @@ fn lookup_relative_in_tables<'a>(
             None => TargetLookup::Ambiguous,
         };
     }
-    if !explicit_index && let Some(entry) = dir_index_targets.get(&spec_no_ext) {
+    if !explicit_index
+        && !has_explicit_ext
+        && let Some(entry) = dir_index_targets.get(&spec_no_ext)
+    {
         return match entry {
             Some(dest) => TargetLookup::Found(dest),
             None => TargetLookup::Ambiguous,
@@ -2677,12 +2792,26 @@ fn lookup_relative_in_tables<'a>(
     TargetLookup::Missing
 }
 
+fn lookup_exact_ext<'a>(
+    ext_targets: &'a HashMap<String, Option<PathBuf>>,
+    key: &str,
+) -> TargetLookup<'a> {
+    match ext_targets.get(key) {
+        Some(Some(dest)) => TargetLookup::Found(dest),
+        Some(None) => TargetLookup::Ambiguous,
+        None => TargetLookup::Missing,
+    }
+}
+
 struct PerItemImportTables {
     exact_file_targets: HashMap<String, Option<PathBuf>>,
+    exact_ext_file_targets: HashMap<String, Option<PathBuf>>,
     exact_dir_index_targets: HashMap<String, Option<PathBuf>>,
     source_file_targets: HashMap<String, Option<PathBuf>>,
+    source_ext_file_targets: HashMap<String, Option<PathBuf>>,
     source_dir_index_targets: HashMap<String, Option<PathBuf>>,
     dest_file_keys: HashSet<String>,
+    dest_ext_file_keys: HashSet<String>,
     dest_dir_index_keys: HashSet<String>,
 }
 
@@ -2692,8 +2821,10 @@ struct GraphImportContext {
     per_item: Vec<PerItemImportTables>,
     all_dest_file_keys: HashSet<String>,
     exact_file_targets: HashMap<String, Option<PathBuf>>,
+    exact_ext_file_targets: HashMap<String, Option<PathBuf>>,
     exact_dir_index_targets: HashMap<String, Option<PathBuf>>,
     source_file_targets: HashMap<String, Option<PathBuf>>,
+    source_ext_file_targets: HashMap<String, Option<PathBuf>>,
     source_dir_index_targets: HashMap<String, Option<PathBuf>>,
     slot_alias_dirs: Vec<(PathBuf, String)>,
     utils_file_alias: Option<(PathBuf, String)>,
@@ -2726,19 +2857,47 @@ impl GraphImportContext {
         let (key_no_ext, preserved_ext) = split_js_ts_extension(raw_key);
         let key = key_no_ext.replace('\\', "/");
         let explicit_index = key == "index" || key.ends_with("/index");
+        if let Some(ext) = preserved_ext {
+            // Prefer extension-qualified tables (item first, then graph) so
+            // same-stem `.mjs`/`.cjs` or `.mts`/`.cts` modules disambiguate
+            // cleanly, and never consult `*_dir_index_targets` because JS/TS
+            // explicit-extension imports never resolve to directory barrels.
+            let ext_key = format!("{key}{ext}");
+            if let Some(item_tables) = self.per_item.get(item_idx) {
+                match lookup_exact_ext(&item_tables.exact_ext_file_targets, &ext_key) {
+                    TargetLookup::Found(d) => return Some((d, explicit_index, Some(ext))),
+                    TargetLookup::Ambiguous => return None,
+                    TargetLookup::Missing => {}
+                }
+            }
+            match lookup_exact_ext(&self.exact_ext_file_targets, &ext_key) {
+                TargetLookup::Found(d) => return Some((d, explicit_index, Some(ext))),
+                TargetLookup::Ambiguous => return None,
+                TargetLookup::Missing => {}
+            }
+            if let Some(item_tables) = self.per_item.get(item_idx)
+                && let Some(entry) = item_tables.exact_file_targets.get(&key)
+            {
+                return entry.as_ref().map(|d| (d, explicit_index, Some(ext)));
+            }
+            if let Some(entry) = self.exact_file_targets.get(&key) {
+                return entry.as_ref().map(|d| (d, explicit_index, Some(ext)));
+            }
+            return None;
+        }
         if let Some(item_tables) = self.per_item.get(item_idx) {
             if let Some(entry) = item_tables.exact_file_targets.get(&key) {
-                return entry.as_ref().map(|d| (d, explicit_index, preserved_ext));
+                return entry.as_ref().map(|d| (d, explicit_index, None));
             }
             if !explicit_index && let Some(entry) = item_tables.exact_dir_index_targets.get(&key) {
-                return entry.as_ref().map(|d| (d, false, preserved_ext));
+                return entry.as_ref().map(|d| (d, false, None));
             }
         }
         if let Some(entry) = self.exact_file_targets.get(&key) {
-            return entry.as_ref().map(|d| (d, explicit_index, preserved_ext));
+            return entry.as_ref().map(|d| (d, explicit_index, None));
         }
         if !explicit_index && let Some(entry) = self.exact_dir_index_targets.get(&key) {
-            return entry.as_ref().map(|d| (d, false, preserved_ext));
+            return entry.as_ref().map(|d| (d, false, None));
         }
         None
     }
@@ -2770,47 +2929,106 @@ impl GraphImportContext {
                         !is_dir_only && (spec_no_ext == "index" || spec_no_ext.ends_with("/index"));
 
                     let item_tables = self.per_item.get(item_idx);
-                    let target_dest = match item_tables.map(|tables| {
-                        lookup_relative_in_tables(
-                            &tables.source_file_targets,
-                            &tables.source_dir_index_targets,
-                            &resolved_rel,
-                            is_dir_only,
-                        )
-                    }) {
-                        Some(TargetLookup::Found(dest)) => dest,
-                        Some(TargetLookup::Ambiguous) => return None,
-                        Some(TargetLookup::Missing) | None => {
-                            // Never hijack a relative import that already resolves to
-                            // one of the importing item's own planned destinations.
-                            if let Some(tables) = item_tables
-                                && let Some(from_dir) = from_dest_path.parent()
-                                && let Some(resolved_dest) =
-                                    normalize_lexical_join(from_dir, specifier)
-                            {
-                                let dest_key = strip_js_ts_extension_preserving_index(
-                                    &resolved_dest.to_string_lossy(),
-                                );
-                                let hits_own = if is_dir_only {
-                                    tables.dest_dir_index_keys.contains(&dest_key)
-                                } else if explicit_index {
-                                    tables.dest_file_keys.contains(&dest_key)
-                                } else {
-                                    tables.dest_file_keys.contains(&dest_key)
-                                        || tables.dest_dir_index_keys.contains(&dest_key)
-                                };
-                                if hits_own {
+                    let hits_own_dest = |check_ext: bool| -> bool {
+                        let Some(tables) = item_tables else {
+                            return false;
+                        };
+                        let Some(from_dir) = from_dest_path.parent() else {
+                            return false;
+                        };
+                        let Some(resolved_dest) = normalize_lexical_join(from_dir, specifier)
+                        else {
+                            return false;
+                        };
+                        let resolved_str = resolved_dest.to_string_lossy().replace('\\', "/");
+                        if check_ext && preserved_ext.is_some() {
+                            return tables.dest_ext_file_keys.contains(&resolved_str);
+                        }
+                        let dest_key = strip_js_ts_extension_preserving_index(&resolved_str);
+                        if is_dir_only {
+                            tables.dest_dir_index_keys.contains(&dest_key)
+                        } else if explicit_index || preserved_ext.is_some() {
+                            tables.dest_file_keys.contains(&dest_key)
+                        } else {
+                            tables.dest_file_keys.contains(&dest_key)
+                                || tables.dest_dir_index_keys.contains(&dest_key)
+                        }
+                    };
+
+                    let target_dest = if preserved_ext.is_some() {
+                        let ext_lookup = match item_tables.map(|tables| {
+                            lookup_exact_ext(&tables.source_ext_file_targets, &resolved_rel)
+                        }) {
+                            Some(TargetLookup::Found(dest)) => TargetLookup::Found(dest),
+                            Some(TargetLookup::Ambiguous) => TargetLookup::Ambiguous,
+                            Some(TargetLookup::Missing) | None => {
+                                if hits_own_dest(true) {
                                     return None;
                                 }
+                                lookup_exact_ext(&self.source_ext_file_targets, &resolved_rel)
                             }
-                            match lookup_relative_in_tables(
-                                &self.source_file_targets,
-                                &self.source_dir_index_targets,
+                        };
+                        match ext_lookup {
+                            TargetLookup::Found(dest) => dest,
+                            TargetLookup::Ambiguous => return None,
+                            TargetLookup::Missing => match item_tables.map(|tables| {
+                                lookup_relative_in_tables(
+                                    &tables.source_file_targets,
+                                    &tables.source_dir_index_targets,
+                                    &resolved_rel,
+                                    false,
+                                    true,
+                                )
+                            }) {
+                                Some(TargetLookup::Found(dest)) => dest,
+                                Some(TargetLookup::Ambiguous) => return None,
+                                Some(TargetLookup::Missing) | None => {
+                                    if hits_own_dest(false) {
+                                        return None;
+                                    }
+                                    match lookup_relative_in_tables(
+                                        &self.source_file_targets,
+                                        &self.source_dir_index_targets,
+                                        &resolved_rel,
+                                        false,
+                                        true,
+                                    ) {
+                                        TargetLookup::Found(dest) => dest,
+                                        TargetLookup::Ambiguous | TargetLookup::Missing => {
+                                            return None;
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    } else {
+                        match item_tables.map(|tables| {
+                            lookup_relative_in_tables(
+                                &tables.source_file_targets,
+                                &tables.source_dir_index_targets,
                                 &resolved_rel,
                                 is_dir_only,
-                            ) {
-                                TargetLookup::Found(dest) => dest,
-                                TargetLookup::Ambiguous | TargetLookup::Missing => return None,
+                                false,
+                            )
+                        }) {
+                            Some(TargetLookup::Found(dest)) => dest,
+                            Some(TargetLookup::Ambiguous) => return None,
+                            Some(TargetLookup::Missing) | None => {
+                                if hits_own_dest(false) {
+                                    return None;
+                                }
+                                match lookup_relative_in_tables(
+                                    &self.source_file_targets,
+                                    &self.source_dir_index_targets,
+                                    &resolved_rel,
+                                    is_dir_only,
+                                    false,
+                                ) {
+                                    TargetLookup::Found(dest) => dest,
+                                    TargetLookup::Ambiguous | TargetLookup::Missing => {
+                                        return None;
+                                    }
+                                }
                             }
                         }
                     };
@@ -2826,6 +3044,12 @@ impl GraphImportContext {
                             let dest_trimmed = dest_str.trim_end_matches('/');
                             if is_dir_only {
                                 target_no_ext == format!("{dest_trimmed}/index")
+                            } else if let Some(ext) = preserved_ext {
+                                // Explicit file extensions never resolve to directory barrels
+                                // and must still match the delivered file's extension class.
+                                strip_js_ts_extension_preserving_index(dest_trimmed)
+                                    == target_no_ext
+                                    && reconcile_preserved_extension(ext, target_dest) == ext
                             } else if explicit_index {
                                 strip_js_ts_extension_preserving_index(dest_trimmed)
                                     == target_no_ext
@@ -2833,7 +3057,8 @@ impl GraphImportContext {
                                 let dest_no_ext =
                                     strip_js_ts_extension_preserving_index(dest_trimmed);
                                 dest_no_ext == target_no_ext
-                                    || format!("{dest_no_ext}/index") == target_no_ext
+                                    || (format!("{dest_no_ext}/index") == target_no_ext
+                                        && !self.all_dest_file_keys.contains(&dest_no_ext))
                             }
                         });
                     if !still_resolves_to_same {
@@ -2879,7 +3104,9 @@ impl GraphImportContext {
                         ));
                     }
                     let format_fallback = |prefix: &str, sub: &str| {
-                        if let Some(dir_sub) = sub.strip_suffix('/') {
+                        if sub.is_empty() {
+                            format!("{prefix}/index")
+                        } else if let Some(dir_sub) = sub.strip_suffix('/') {
                             let clean = dir_sub.trim_end_matches('/');
                             if clean.is_empty() {
                                 format!("{prefix}/index")
@@ -2890,8 +3117,12 @@ impl GraphImportContext {
                             format!("{prefix}/{sub}")
                         }
                     };
-                    if rest == "lib/utils" {
-                        return Some(self.buyer_utils.clone());
+                    let (rest_no_ext, rest_ext) = split_js_ts_extension(rest);
+                    if rest_no_ext == "lib/utils" {
+                        return Some(match rest_ext {
+                            Some(ext) => format!("{}{ext}", self.buyer_utils),
+                            None => self.buyer_utils.clone(),
+                        });
                     }
                     if let Some(sub) = rest.strip_prefix("lib/utils/") {
                         return Some(format_fallback(&self.buyer_utils, sub));
@@ -2912,6 +3143,12 @@ impl GraphImportContext {
                         return Some(format_fallback(&self.buyer_lib, sub));
                     }
                 }
+                let (spec_no_ext, spec_ext) = split_js_ts_extension(specifier);
+                if let Some(ext) = spec_ext
+                    && matches!(spec_no_ext, "@/lib/utils" | "~/lib/utils" | "@utils")
+                {
+                    return Some(format!("{}{ext}", self.buyer_utils));
+                }
                 None
             })
     }
@@ -2925,10 +3162,16 @@ impl GraphImportContext {
     ) -> String {
         let target_full_no_ext =
             strip_js_ts_extension_preserving_index(&target_dest.to_string_lossy());
+        let target_is_index =
+            target_full_no_ext == "index" || target_full_no_ext.ends_with("/index");
         let shadowed_by_sibling_file = target_full_no_ext
             .strip_suffix("/index")
             .is_some_and(|parent_stem| self.all_dest_file_keys.contains(parent_stem));
-        let keep_index = preserve_index || shadowed_by_sibling_file;
+        // Always keep `/index` whenever reattaching an explicit extension so
+        // e.g. `foo.ts` -> `foo/index.ts` emits `.../foo/index.js`, never `.../foo.js`.
+        let keep_index = preserve_index || shadowed_by_sibling_file || preserved_ext.is_some();
+        let effective_ext =
+            preserved_ext.map(|ext| reconcile_preserved_extension(ext, target_dest));
         let strip_ext = |s: &str| {
             if keep_index {
                 strip_js_ts_extension_preserving_index(s)
@@ -2937,17 +3180,20 @@ impl GraphImportContext {
             }
         };
         let attach_ext = |mut spec: String| {
-            if let Some(ext) = preserved_ext
+            if let Some(ext) = effective_ext
                 && !spec.ends_with(ext)
             {
                 spec.push_str(ext);
             }
             spec
         };
-        if !keep_index && let Some((utils_path, alias)) = &self.utils_file_alias {
+        if let Some((utils_path, alias)) = &self.utils_file_alias {
             let target_no_ext = strip_js_ts_extension(&target_dest.to_string_lossy());
             let utils_no_ext = strip_js_ts_extension(&utils_path.to_string_lossy());
             if target_no_ext == utils_no_ext {
+                if target_is_index && keep_index && !alias.ends_with("/index") {
+                    return attach_ext(format!("{alias}/index"));
+                }
                 return attach_ext(alias.clone());
             }
         }
@@ -3170,19 +3416,36 @@ fn build_graph_import_context(
     let mut per_item: Vec<PerItemImportTables> = Vec::with_capacity(planned_items.len());
     let mut all_dest_file_keys: HashSet<String> = HashSet::new();
     let mut exact_file_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut exact_ext_file_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut exact_dir_index_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut source_file_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut source_ext_file_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut source_dir_index_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
     let register_slot_specifiers = |item_file_map: &mut HashMap<String, Option<PathBuf>>,
                                     graph_file_map: &mut HashMap<String, Option<PathBuf>>,
+                                    item_ext_map: &mut HashMap<String, Option<PathBuf>>,
+                                    graph_ext_map: &mut HashMap<String, Option<PathBuf>>,
                                     item_dir_map: &mut HashMap<String, Option<PathBuf>>,
                                     graph_dir_map: &mut HashMap<String, Option<PathBuf>>,
                                     rel_preserving_index: &str,
+                                    ext: Option<&str>,
                                     dest: &Path| {
+        let ext_aliases = ext.map_or(&[][..], import_extension_aliases);
         let register_into = |im: &mut HashMap<String, Option<PathBuf>>,
                              gm: &mut HashMap<String, Option<PathBuf>>,
+                             iem: Option<&mut HashMap<String, Option<PathBuf>>>,
+                             gem: Option<&mut HashMap<String, Option<PathBuf>>>,
                              rel: &str| {
+            let mut iem = iem;
+            let mut gem = gem;
             let mut insert_both = |key: String| {
+                if let (Some(ie), Some(ge)) = (iem.as_deref_mut(), gem.as_deref_mut()) {
+                    for alias_ext in ext_aliases {
+                        let ext_key = format!("{key}{alias_ext}");
+                        insert_unique_target(ie, ext_key.clone(), dest.to_path_buf());
+                        insert_unique_target(ge, ext_key, dest.to_path_buf());
+                    }
+                }
                 insert_unique_target(im, key.clone(), dest.to_path_buf());
                 insert_unique_target(gm, key, dest.to_path_buf());
             };
@@ -3202,43 +3465,60 @@ fn build_graph_import_context(
                 insert_both(format!("@lib/{after_lib}"));
             }
         };
-        register_into(item_file_map, graph_file_map, rel_preserving_index);
+        register_into(
+            item_file_map,
+            graph_file_map,
+            Some(item_ext_map),
+            Some(graph_ext_map),
+            rel_preserving_index,
+        );
         if let Some(dir_rel) = rel_preserving_index.strip_suffix("/index")
             && !dir_rel.is_empty()
         {
-            register_into(item_dir_map, graph_dir_map, dir_rel);
+            register_into(item_dir_map, graph_dir_map, None, None, dir_rel);
         }
     };
     for planned in planned_items {
         let mut item_exact: HashMap<String, Option<PathBuf>> = HashMap::new();
+        let mut item_exact_ext: HashMap<String, Option<PathBuf>> = HashMap::new();
         let mut item_exact_dir_index: HashMap<String, Option<PathBuf>> = HashMap::new();
         let mut item_source_files: HashMap<String, Option<PathBuf>> = HashMap::new();
+        let mut item_source_ext_files: HashMap<String, Option<PathBuf>> = HashMap::new();
         let mut item_source_dir_index: HashMap<String, Option<PathBuf>> = HashMap::new();
         let mut dest_file_keys: HashSet<String> = HashSet::new();
+        let mut dest_ext_file_keys: HashSet<String> = HashSet::new();
         let mut dest_dir_index_keys: HashSet<String> = HashSet::new();
         for file in &planned.files {
-            let dest_no_ext =
-                strip_js_ts_extension_preserving_index(&file.dest_path.to_string_lossy());
+            let dest_norm = file.dest_path.to_string_lossy().replace('\\', "/");
+            let (dest_no_ext, dest_ext) = split_js_ts_extension(&dest_norm);
             if let Some(dir_key) = dest_no_ext.strip_suffix("/index") {
                 dest_dir_index_keys.insert(dir_key.to_string());
             }
-            all_dest_file_keys.insert(dest_no_ext.clone());
-            dest_file_keys.insert(dest_no_ext);
+            if let Some(ext) = dest_ext {
+                for alias_ext in import_extension_aliases(ext) {
+                    dest_ext_file_keys.insert(format!("{dest_no_ext}{alias_ext}"));
+                }
+            }
+            all_dest_file_keys.insert(dest_no_ext.to_string());
+            dest_file_keys.insert(dest_no_ext.to_string());
 
             // Register normalized destination-slot specifiers so flat paths
             // (`child.tsx`, `registry/magicui/marquee.tsx`) and `src/`-prefixed
             // paths (`src/components/ui/child.tsx`) always match in O(1).
-            let slot_rel_preserving_index =
-                strip_js_ts_extension_preserving_index(&file.rel_inside_slot.to_string_lossy());
+            let slot_rel_norm = file.rel_inside_slot.to_string_lossy().replace('\\', "/");
+            let (slot_rel_preserving_index, slot_ext) = split_js_ts_extension(&slot_rel_norm);
             if !slot_rel_preserving_index.is_empty() {
                 match file.slot {
                     DestinationSlot::Ui => {
                         register_slot_specifiers(
                             &mut item_exact,
                             &mut exact_file_targets,
+                            &mut item_exact_ext,
+                            &mut exact_ext_file_targets,
                             &mut item_exact_dir_index,
                             &mut exact_dir_index_targets,
                             &format!("ui/{slot_rel_preserving_index}"),
+                            slot_ext,
                             &file.dest_path,
                         );
                     }
@@ -3246,9 +3526,12 @@ fn build_graph_import_context(
                         register_slot_specifiers(
                             &mut item_exact,
                             &mut exact_file_targets,
+                            &mut item_exact_ext,
+                            &mut exact_ext_file_targets,
                             &mut item_exact_dir_index,
                             &mut exact_dir_index_targets,
                             &format!("components/{slot_rel_preserving_index}"),
+                            slot_ext,
                             &file.dest_path,
                         );
                     }
@@ -3256,9 +3539,12 @@ fn build_graph_import_context(
                         register_slot_specifiers(
                             &mut item_exact,
                             &mut exact_file_targets,
+                            &mut item_exact_ext,
+                            &mut exact_ext_file_targets,
                             &mut item_exact_dir_index,
                             &mut exact_dir_index_targets,
                             &format!("hooks/{slot_rel_preserving_index}"),
+                            slot_ext,
                             &file.dest_path,
                         );
                     }
@@ -3266,9 +3552,12 @@ fn build_graph_import_context(
                         register_slot_specifiers(
                             &mut item_exact,
                             &mut exact_file_targets,
+                            &mut item_exact_ext,
+                            &mut exact_ext_file_targets,
                             &mut item_exact_dir_index,
                             &mut exact_dir_index_targets,
                             &format!("lib/{slot_rel_preserving_index}"),
+                            slot_ext,
                             &file.dest_path,
                         );
                     }
@@ -3284,26 +3573,57 @@ fn build_graph_import_context(
                                 key.to_string(),
                                 file.dest_path.clone(),
                             );
+                            if let Some(ext) = dest_ext {
+                                for alias_ext in import_extension_aliases(ext) {
+                                    let ext_key = format!("{key}{alias_ext}");
+                                    insert_unique_target(
+                                        &mut item_exact_ext,
+                                        ext_key.clone(),
+                                        file.dest_path.clone(),
+                                    );
+                                    insert_unique_target(
+                                        &mut exact_ext_file_targets,
+                                        ext_key,
+                                        file.dest_path.clone(),
+                                    );
+                                }
+                            }
                         }
                     }
                     DestinationSlot::Styles | DestinationSlot::Root => {}
                 }
             }
 
-            let source_preserving_index = strip_js_ts_extension_preserving_index(&file.source_path);
+            let source_norm = file.source_path.replace('\\', "/");
+            let (source_preserving_index, source_ext) = split_js_ts_extension(&source_norm);
             if source_preserving_index.is_empty() {
                 continue;
             }
             insert_unique_target(
                 &mut item_source_files,
-                source_preserving_index.clone(),
+                source_preserving_index.to_string(),
                 file.dest_path.clone(),
             );
             insert_unique_target(
                 &mut source_file_targets,
-                source_preserving_index.clone(),
+                source_preserving_index.to_string(),
                 file.dest_path.clone(),
             );
+            if let Some(ext) = source_ext {
+                for alias_ext in import_extension_aliases(ext) {
+                    let ext_key = format!("{source_preserving_index}{alias_ext}");
+                    insert_unique_target(
+                        &mut item_source_ext_files,
+                        ext_key.clone(),
+                        file.dest_path.clone(),
+                    );
+                    insert_unique_target(
+                        &mut source_ext_file_targets,
+                        ext_key,
+                        file.dest_path.clone(),
+                    );
+                }
+            }
             if let Some(dir_part) = source_preserving_index.strip_suffix("/index") {
                 insert_unique_target(
                     &mut item_source_dir_index,
@@ -3320,18 +3640,24 @@ fn build_graph_import_context(
             register_slot_specifiers(
                 &mut item_exact,
                 &mut exact_file_targets,
+                &mut item_exact_ext,
+                &mut exact_ext_file_targets,
                 &mut item_exact_dir_index,
                 &mut exact_dir_index_targets,
-                &source_preserving_index,
+                source_preserving_index,
+                source_ext,
                 &file.dest_path,
             );
             if let Some(after_src) = source_preserving_index.strip_prefix("src/") {
                 register_slot_specifiers(
                     &mut item_exact,
                     &mut exact_file_targets,
+                    &mut item_exact_ext,
+                    &mut exact_ext_file_targets,
                     &mut item_exact_dir_index,
                     &mut exact_dir_index_targets,
                     after_src,
+                    source_ext,
                     &file.dest_path,
                 );
             }
@@ -3341,9 +3667,12 @@ fn build_graph_import_context(
                         register_slot_specifiers(
                             &mut item_exact,
                             &mut exact_file_targets,
+                            &mut item_exact_ext,
+                            &mut exact_ext_file_targets,
                             &mut item_exact_dir_index,
                             &mut exact_dir_index_targets,
                             rest,
+                            source_ext,
                             &file.dest_path,
                         );
                         Some(rest)
@@ -3351,13 +3680,32 @@ fn build_graph_import_context(
                         None
                     }
                 } else {
-                    Some(source_preserving_index.as_str())
+                    Some(source_preserving_index)
                 };
             if let Some(suffix) = style_suffix {
                 for style in &standard_styles {
                     let key = format!("@/registry/{style}/{suffix}");
                     insert_unique_target(&mut item_exact, key.clone(), file.dest_path.clone());
-                    insert_unique_target(&mut exact_file_targets, key, file.dest_path.clone());
+                    insert_unique_target(
+                        &mut exact_file_targets,
+                        key.clone(),
+                        file.dest_path.clone(),
+                    );
+                    if let Some(ext) = source_ext {
+                        for alias_ext in import_extension_aliases(ext) {
+                            let ext_key = format!("{key}{alias_ext}");
+                            insert_unique_target(
+                                &mut item_exact_ext,
+                                ext_key.clone(),
+                                file.dest_path.clone(),
+                            );
+                            insert_unique_target(
+                                &mut exact_ext_file_targets,
+                                ext_key,
+                                file.dest_path.clone(),
+                            );
+                        }
+                    }
                     if let Some(dir_suffix) = suffix.strip_suffix("/index")
                         && !dir_suffix.is_empty()
                     {
@@ -3378,10 +3726,13 @@ fn build_graph_import_context(
         }
         per_item.push(PerItemImportTables {
             exact_file_targets: item_exact,
+            exact_ext_file_targets: item_exact_ext,
             exact_dir_index_targets: item_exact_dir_index,
             source_file_targets: item_source_files,
+            source_ext_file_targets: item_source_ext_files,
             source_dir_index_targets: item_source_dir_index,
             dest_file_keys,
+            dest_ext_file_keys,
             dest_dir_index_keys,
         });
     }
@@ -3392,8 +3743,10 @@ fn build_graph_import_context(
         per_item,
         all_dest_file_keys,
         exact_file_targets,
+        exact_ext_file_targets,
         exact_dir_index_targets,
         source_file_targets,
+        source_ext_file_targets,
         source_dir_index_targets,
         slot_alias_dirs,
         utils_file_alias,
@@ -3569,6 +3922,24 @@ fn case_or_nfc_only_equal(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
     normalize(a_str) == normalize(b_str)
 }
 
+/// Component-wise strict case/NFC equality across normalized relative paths so
+/// `MissingCaseAlias` never equates distinct filenames separated by invisible
+/// characters (e.g. `foo\u{200b}.ts` vs `foo.ts`) or `ß` vs `ss`.
+fn paths_case_or_nfc_only_equal(a: &Path, b: &Path) -> bool {
+    let comps_a: Vec<_> = a.components().collect();
+    let comps_b: Vec<_> = b.components().collect();
+    if comps_a.len() != comps_b.len() {
+        return false;
+    }
+    comps_a
+        .iter()
+        .zip(comps_b.iter())
+        .all(|(ca, cb)| match (ca, cb) {
+            (Component::Normal(oa), Component::Normal(ob)) => case_or_nfc_only_equal(oa, ob),
+            _ => ca == cb,
+        })
+}
+
 /// On case-sensitive filesystems (Linux), detects a file that was locally
 /// renamed in-place (`mv foo.tsx Foo.tsx`) before an upstream rename to `Foo.tsx`:
 /// `old_abs` is `NotFound`, both paths share the same parent directory, their
@@ -3736,7 +4107,9 @@ fn find_previous_file_for_dest<'a>(
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             for candidate in bucket {
-                if graph_declared_manifest_paths.contains(candidate) {
+                if graph_declared_manifest_paths.contains(candidate)
+                    || !paths_case_or_nfc_only_equal(candidate, manifest_path)
+                {
                     continue;
                 }
                 if matches!(
@@ -3824,7 +4197,10 @@ fn find_transferred_previous_file(
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             for (old_path, owner, file) in bucket {
-                if owner == current_owner || graph_declared_manifest_paths.contains(old_path) {
+                if owner == current_owner
+                    || graph_declared_manifest_paths.contains(old_path)
+                    || !paths_case_or_nfc_only_equal(old_path, manifest_path)
+                {
                     continue;
                 }
                 if matches!(

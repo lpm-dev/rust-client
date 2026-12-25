@@ -281,10 +281,20 @@ impl RegistryEnvTrust {
         Ok(rendered)
     }
 
-    /// Returns any secret values interpolated during this session so callers can
-    /// defensively scrub them from unexpected diagnostic text.
-    pub fn resolved_secrets(&self) -> &[String] {
-        &self.resolved_secrets
+    /// Minimum byte length for an interpolated environment value to be treated
+    /// as a high-entropy secret during substring scrubbing and echo rejection
+    /// (preventing short non-secret template params like `REG_VER=1` or
+    /// `REG_ENV=ui` from mangling URLs, loopback hosts, or error messages).
+    pub const MIN_SECRET_SCRUB_LEN: usize = 6;
+
+    /// Returns interpolated env values long enough to be treated as secrets for
+    /// substring scrubbing and echo rejection without corrupting short literals.
+    pub fn resolved_secrets_for_scrubbing(&self) -> Vec<String> {
+        self.resolved_secrets
+            .iter()
+            .filter(|s| s.len() >= Self::MIN_SECRET_SCRUB_LEN)
+            .cloned()
+            .collect()
     }
 
     fn resolve_env_var(
@@ -462,6 +472,23 @@ pub(super) fn parse_env_template(input: &str) -> Result<Vec<TemplateSegment<'_>>
         segments.push(TemplateSegment::Literal(rest));
     }
     Ok(segments)
+}
+
+/// Scrubs `secrets` from an `LpmError` without re-wrapping or duplicating the
+/// variant's display prefix (such as `"source package error: "`).
+pub fn scrub_lpm_error(err: LpmError, secrets: &[String]) -> LpmError {
+    if secrets.is_empty() {
+        return err;
+    }
+    match err {
+        LpmError::SourcePackage(msg) => LpmError::SourcePackage(scrub_secrets(&msg, secrets)),
+        LpmError::Network(msg) => LpmError::Network(scrub_secrets(&msg, secrets)),
+        LpmError::Usage { kind, message } => LpmError::Usage {
+            kind,
+            message: scrub_secrets(&message, secrets),
+        },
+        other => LpmError::SourcePackage(scrub_secrets(&other.to_string(), secrets)),
+    }
 }
 
 /// Scrubs any resolved secret strings (raw, slash-normalized, and arbitrarily

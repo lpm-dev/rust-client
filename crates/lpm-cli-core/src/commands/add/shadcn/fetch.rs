@@ -9,7 +9,7 @@
 //! every redirect hop, and bounds response body sizes during streaming.
 
 use super::schema::{RegistriesDirectory, RegistryItem};
-use super::trust::scrub_secrets;
+use super::trust::{scrub_lpm_error, scrub_secrets};
 use lpm_common::LpmError;
 use reqwest::Url;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
@@ -537,6 +537,14 @@ async fn ensure_host_globally_routable(host: &str, display_url: &str) -> Result<
     Ok(())
 }
 
+/// Returns the percent-decoded non-empty `#fragment` of `url`, treating an
+/// empty trailing `#` as absent so `add` and `remove` agree on URL identity.
+pub fn decoded_non_empty_fragment(url: &Url) -> Option<std::borrow::Cow<'_, str>> {
+    url.fragment()
+        .filter(|f| !f.is_empty())
+        .map(|f| urlencoding::decode(f).unwrap_or(std::borrow::Cow::Borrowed(f)))
+}
+
 /// Fetches a shadcn `registry-item.json` with SSRF protection, DNS validation,
 /// redirect auth/query stripping, secret scrubbing, and a 5 MiB streaming body cap.
 pub async fn fetch_registry_item(
@@ -547,8 +555,8 @@ pub async fn fetch_registry_item(
     allowed_loopback_origin: Option<&UrlOrigin>,
     allow_any_loopback_http: bool,
     secrets_to_scrub: &[String],
-) -> Result<(RegistryItem, String, String, usize), LpmError> {
-    let (bytes, final_display_url) = fetch_json_bytes(
+) -> Result<(RegistryItem, String, String, Option<UrlOrigin>, usize), LpmError> {
+    let (bytes, final_display_url, final_origin) = fetch_json_bytes(
         http,
         url,
         display_url,
@@ -560,14 +568,9 @@ pub async fn fetch_registry_item(
     )
     .await?;
     let raw_bytes = bytes.len();
-    let (item, digest) =
-        RegistryItem::parse_and_digest(&bytes, &final_display_url).map_err(|err| {
-            LpmError::SourcePackage(super::trust::scrub_secrets(
-                &err.to_string(),
-                secrets_to_scrub,
-            ))
-        })?;
-    Ok((item, digest, final_display_url, raw_bytes))
+    let (item, digest) = RegistryItem::parse_and_digest(&bytes, &final_display_url)
+        .map_err(|err| scrub_lpm_error(err, secrets_to_scrub))?;
+    Ok((item, digest, final_display_url, final_origin, raw_bytes))
 }
 
 /// Fetches the public shadcn registry directory (`registries.json`).
@@ -577,7 +580,7 @@ pub async fn fetch_registries_directory(
 ) -> Result<RegistriesDirectory, LpmError> {
     let index_origin = UrlOrigin::from_url(index_url).filter(UrlOrigin::is_loopback_http);
     let display_url = redact_url_for_storage(index_url);
-    let (bytes, redacted_url) = fetch_json_bytes(
+    let (bytes, redacted_url, _final_origin) = fetch_json_bytes(
         http,
         index_url,
         &display_url,
@@ -725,16 +728,16 @@ async fn fetch_json_bytes(
     allow_any_loopback_http: bool,
     max_bytes: usize,
     secrets_to_scrub: &[String],
-) -> Result<(Vec<u8>, String), LpmError> {
+) -> Result<(Vec<u8>, String, Option<UrlOrigin>), LpmError> {
     validate_url_syntax(
         initial_url,
         allowed_loopback_origin,
         allow_any_loopback_http,
     )
-    .map_err(|err| LpmError::SourcePackage(scrub_secrets(&err.to_string(), secrets_to_scrub)))?;
+    .map_err(|err| scrub_lpm_error(err, secrets_to_scrub))?;
 
     let mut current_url = initial_url.clone();
-    let mut current_display = initial_display_url.to_string();
+    let mut current_display = scrub_secrets(initial_display_url, secrets_to_scrub);
     let mut chain_used_https = current_url.scheme() == "https";
     let mut send_custom_headers = true;
 
@@ -819,9 +822,8 @@ async fn fetch_json_bytes(
                     "refusing HTTPS-to-HTTP redirect from '{current_display}' to '{next_display}'"
                 )));
             }
-            validate_url_syntax(&next_url, allowed_loopback_origin, false).map_err(|err| {
-                LpmError::SourcePackage(scrub_secrets(&err.to_string(), secrets_to_scrub))
-            })?;
+            validate_url_syntax(&next_url, allowed_loopback_origin, false)
+                .map_err(|err| scrub_lpm_error(err, secrets_to_scrub))?;
             let _ = next_url.set_username("");
             let _ = next_url.set_password(None);
             send_custom_headers = false;
@@ -866,7 +868,7 @@ async fn fetch_json_bytes(
             body.extend_from_slice(&chunk);
         }
 
-        return Ok((body, current_display));
+        return Ok((body, current_display, UrlOrigin::from_url(&current_url)));
     }
 
     unreachable!("redirect loop terminates on MAX_REDIRECTS")
@@ -1015,7 +1017,7 @@ mod tests {
         headers.insert("Authorization".to_string(), "Bearer top-secret".to_string());
 
         let display = redact_url_for_storage(&start);
-        let (item, _, _, _) = fetch_registry_item(
+        let (item, _, _, _, _) = fetch_registry_item(
             &http,
             &start,
             &display,

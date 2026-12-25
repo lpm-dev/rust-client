@@ -5739,3 +5739,579 @@ async fn shadcn_shared_explicit_target_moves_conflicting_fragment_query_and_pars
         .success();
     assert!(project.file_exists("src/components/ui/login-01.tsx"));
 }
+
+#[tokio::test]
+async fn shadcn_honors_upward_explicit_target_moves_and_does_not_migrate_deleted_zwsp_backups() {
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Shared item moving explicit targets UP a directory (`@ui/v1/card.tsx` -> `@ui/card.tsx`,
+    //    `~/a/b/index.ts` -> `~/b/index.ts`, `~/legacy/foo.ts` -> `~/foo.ts`,
+    //    `lib/move.ts` -> `src/lib/move.ts`, `app/page.tsx` -> `src/app/page.tsx`).
+    Mock::given(method("GET"))
+        .and(path("/r/up-shared.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "up-shared",
+            "type": "registry:ui",
+            "files": [
+                { "path": "card.tsx", "type": "registry:ui", "target": "@ui/v1/card.tsx", "content": "export const Card = 1;\n" },
+                { "path": "idx.ts", "type": "registry:file", "target": "~/a/b/index.ts", "content": "export const Idx = 1;\n" },
+                { "path": "foo.ts", "type": "registry:file", "target": "~/legacy/foo.ts", "content": "export const Foo = 1;\n" },
+                { "path": "move.ts", "type": "registry:file", "target": "lib/move.ts", "content": "export const Move = 1;\n" },
+                { "path": "page.tsx", "type": "registry:page", "target": "app/page.tsx", "content": "export default function Page() { return 1; }\n" }
+            ]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/up-shared.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "up-shared",
+            "type": "registry:ui",
+            "files": [
+                { "path": "card.tsx", "type": "registry:ui", "target": "@ui/card.tsx", "content": "export const Card = 2;\n" },
+                { "path": "idx.ts", "type": "registry:file", "target": "~/b/index.ts", "content": "export const Idx = 2;\n" },
+                { "path": "foo.ts", "type": "registry:file", "target": "~/foo.ts", "content": "export const Foo = 2;\n" },
+                { "path": "move.ts", "type": "registry:file", "target": "src/lib/move.ts", "content": "export const Move = 2;\n" },
+                { "path": "page.tsx", "type": "registry:page", "target": "src/app/page.tsx", "content": "export default function Page() { return 2; }\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/up-par.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "up-par",
+            "type": "registry:ui",
+            "registryDependencies": ["@t/up-shared"],
+            "files": [{ "path": "ui/par.tsx", "type": "registry:ui", "content": "export const Par = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Deleted overwrite-tracked `foo\u{200b}.ts` must NOT transfer its backup onto `foo.ts`.
+    Mock::given(method("GET"))
+        .and(path("/r/zwsp-item.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "zwsp-item",
+            "type": "registry:ui",
+            "files": [
+                { "path": "ui/foo\u{200b}.ts", "type": "registry:ui", "content": "export const ZwspV1 = 1;\n" }
+            ]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/zwsp-item.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "zwsp-item",
+            "type": "registry:ui",
+            "files": [
+                { "path": "ui/foo.ts", "type": "registry:ui", "content": "export const PlainV2 = 2;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+
+    lpm(&project)
+        .args([
+            "add",
+            "@t/up-par",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "add",
+            "@t/up-shared",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("src/components/ui/card.tsx"),
+        "export const Card = 2;\n"
+    );
+    assert!(!project.file_exists("src/components/ui/v1/card.tsx"));
+    assert_eq!(project.read_file("b/index.ts"), "export const Idx = 2;\n");
+    assert!(!project.file_exists("a/b/index.ts"));
+    assert_eq!(project.read_file("foo.ts"), "export const Foo = 2;\n");
+    assert!(!project.file_exists("legacy/foo.ts"));
+    assert_eq!(
+        project.read_file("src/lib/move.ts"),
+        "export const Move = 2;\n"
+    );
+    assert!(!project.file_exists("lib/move.ts"));
+    assert_eq!(
+        project.read_file("src/app/page.tsx"),
+        "export default function Page() { return 2; }\n"
+    );
+    assert!(!project.file_exists("app/page.tsx"));
+
+    let state: serde_json::Value =
+        serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
+    assert_eq!(
+        state["packages"]["@t/up-shared"]["slotPaths"]["ui"].as_str(),
+        Some("src/components/ui"),
+        "slotPaths.ui must not be poisoned by an old intra-slot subdir: {state}"
+    );
+
+    // 2. Deleted ZWSP overwrite backup must not migrate to plain `foo.ts`.
+    project.write_file(
+        "src/components/ui/foo\u{200b}.ts",
+        "export const UserOrigZwsp = true;\n",
+    );
+    lpm(&project)
+        .args([
+            "add",
+            "@t/zwsp-item",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    std::fs::remove_file(project.path().join("src/components/ui/foo\u{200b}.ts")).unwrap();
+    lpm(&project)
+        .args([
+            "add",
+            "@t/zwsp-item",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("src/components/ui/foo.ts"),
+        "export const PlainV2 = 2;\n"
+    );
+    let state2: serde_json::Value =
+        serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
+    assert_eq!(
+        state2["packages"]["@t/zwsp-item"]["files"]["src/components/ui/foo.ts"]["action"].as_str(),
+        Some("create"),
+        "foo.ts must be tracked as create, not overwrite inherited from deleted foo\\u200b.ts: {state2}"
+    );
+    lpm(&project)
+        .args(["remove", "@t/zwsp-item"])
+        .assert()
+        .success();
+    assert!(
+        !project.file_exists("src/components/ui/foo.ts"),
+        "removing zwsp-item must delete foo.ts rather than materializing foo\\u200b.ts's backup"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_rewrites_explicit_extensions_same_stem_modules_shadowed_relative_barrels_and_utils_aliases()
+ {
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Barrel moves + extension reconciliation + same-stem `.mjs`/`.cjs` + shadowed relative barrel + utils alias.
+    Mock::given(method("GET"))
+        .and(path("/r/ext-graph.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "ext-graph",
+            "type": "registry:block",
+            "registryDependencies": ["@t/both-file"],
+            "files": [
+                { "path": "lib/foo.ts", "type": "registry:lib", "target": "@lib/foo/index.ts", "content": "export const Foo = 1;\n" },
+                { "path": "lib/w.mjs", "type": "registry:lib", "target": "@lib/w.js", "content": "export const W = 1;\n" },
+                { "path": "lib/worker.mjs", "type": "registry:lib", "target": "@lib/esm/worker.mjs", "content": "export const Esm = 1;\n" },
+                { "path": "lib/worker.cjs", "type": "registry:lib", "target": "@lib/cjs/worker.cjs", "content": "module.exports = { Cjs: 1 };\n" },
+                { "path": "ui/onlydir/index.tsx", "type": "registry:ui", "target": "@ui/relocated/onlydir/index.tsx", "content": "export const OnlyDir = 1;\n" },
+                { "path": "ui/both/index.tsx", "type": "registry:ui", "content": "export const BothDir = 1;\n" },
+                { "path": "ui/barrel/index.tsx", "type": "registry:ui", "content": "export const BarrelDir = 1;\n" },
+                { "path": "ui/shadow.tsx", "type": "registry:ui", "target": "@ui/barrel.tsx", "content": "export const BarrelFile = 1;\n" },
+                {
+                    "path": "lib/use-lib.ts",
+                    "type": "registry:lib",
+                    "content": "import { Foo as A } from \"@/lib/foo.js\";\nimport { Foo as B } from \"./foo.js\";\nimport { W as W1 } from \"@/lib/w.mjs\";\nimport { W as W2 } from \"./w.mjs\";\nimport { Esm as E1 } from \"./worker.mjs\";\nimport { Esm as E2 } from \"@/lib/worker.mjs\";\nimport { Cjs as C1 } from \"./worker.cjs\";\nimport { Cjs as C2 } from \"@/lib/worker.cjs\";\nimport { cn as U1 } from \"@/lib/utils.js\";\nimport { cn as U2 } from \"@/registry/custom/lib/utils.js\";\nimport { idx as UiRoot } from \"@/registry/custom/ui/\";\nexport const UseLib = [A, B, W1, W2, E1, E2, C1, C2, U1, U2, UiRoot];\n"
+                },
+                {
+                    "path": "ui/use-ui.tsx",
+                    "type": "registry:ui",
+                    "content": "import { BarrelDir } from \"./barrel\";\nimport { ExtFile } from \"./onlydir.js\";\nimport { ExtAlias } from \"@/components/ui/onlydir.js\";\nimport { BothFile } from \"@/components/ui/both.js\";\nexport const UseUi = [BarrelDir, ExtFile, ExtAlias, BothFile];\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/both-file.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "both-file",
+            "type": "registry:ui",
+            "files": [
+                { "path": "ui/both.tsx", "type": "registry:ui", "target": "@ui/custom/both.tsx", "content": "export const BothFile = 1;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/utils-idx.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "utils-idx",
+            "type": "registry:block",
+            "files": [
+                { "path": "lib/utils.ts", "type": "registry:lib", "target": "@lib/utils/index.ts", "content": "export const cn = () => '';\n" },
+                { "path": "ui/btn.tsx", "type": "registry:ui", "content": "import { cn } from \"@/lib/utils.js\";\nexport const Btn = () => cn();\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    project.write_file(
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "paths": { "~/*": ["./src/*"] } } }"#,
+    );
+    project.write_file(
+        "components.json",
+        &serde_json::to_string_pretty(&json!({
+            "style": "new-york",
+            "aliases": {
+                "components": "~/components",
+                "ui": "~/components/ui",
+                "utils": "~/shared/cn",
+                "lib": "~/lib",
+                "hooks": "~/hooks"
+            },
+            "registries": {
+                "@t": format!("{}/r/{{name}}.json", shadcn_server.uri())
+            }
+        }))
+        .unwrap(),
+    );
+
+    lpm(&project)
+        .args([
+            "add",
+            "@t/ext-graph",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let use_lib = project.read_file("src/lib/use-lib.ts");
+    assert!(
+        use_lib.contains(r#"Foo as A } from "~/lib/foo/index.js""#),
+        "{use_lib}"
+    );
+    assert!(
+        use_lib.contains(r#"Foo as B } from "~/lib/foo/index.js""#),
+        "{use_lib}"
+    );
+    assert!(
+        use_lib.contains(r#"W as W1 } from "~/lib/w.js""#),
+        "{use_lib}"
+    );
+    assert!(
+        use_lib.contains(r#"W as W2 } from "~/lib/w.js""#),
+        "{use_lib}"
+    );
+    assert!(
+        use_lib.contains(r#"Esm as E1 } from "~/lib/esm/worker.mjs""#),
+        "{use_lib}"
+    );
+    assert!(
+        use_lib.contains(r#"Esm as E2 } from "~/lib/esm/worker.mjs""#),
+        "{use_lib}"
+    );
+    assert!(
+        use_lib.contains(r#"Cjs as C1 } from "~/lib/cjs/worker.cjs""#),
+        "{use_lib}"
+    );
+    assert!(
+        use_lib.contains(r#"Cjs as C2 } from "~/lib/cjs/worker.cjs""#),
+        "{use_lib}"
+    );
+    assert!(
+        use_lib.contains(r#"cn as U1 } from "~/shared/cn.js""#),
+        "{use_lib}"
+    );
+    assert!(
+        use_lib.contains(r#"cn as U2 } from "~/shared/cn.js""#),
+        "{use_lib}"
+    );
+    assert!(
+        use_lib.contains(r#"idx as UiRoot } from "~/components/ui/index""#),
+        "{use_lib}"
+    );
+
+    let use_ui = project.read_file("src/components/ui/use-ui.tsx");
+    assert!(
+        use_ui.contains(r#"BarrelDir } from "~/components/ui/barrel/index""#),
+        "shadowed relative barrel import must rewrite to explicit /index: {use_ui}"
+    );
+    assert!(
+        use_ui.contains(r#"ExtFile } from "./onlydir.js""#),
+        "explicit-extension relative import must not hit relocated dir barrel: {use_ui}"
+    );
+    assert!(
+        use_ui.contains(r#"ExtAlias } from "~/components/ui/onlydir.js""#),
+        "explicit-extension alias import must not hit relocated dir barrel: {use_ui}"
+    );
+    assert!(
+        use_ui.contains(r#"BothFile } from "~/components/ui/custom/both.js""#),
+        "explicit-extension alias import must resolve to dependency's file target rather than item's own dir barrel: {use_ui}"
+    );
+
+    // 2. `utils` remapped to `utils/index.ts` preserves `/index.js`.
+    let project_utils = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project_utils,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&project_utils)
+        .args([
+            "add",
+            "@t/utils-idx",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let btn = project_utils.read_file("src/components/ui/btn.tsx");
+    assert!(
+        btn.contains(r#"from "~/lib/utils/index.js""#),
+        "in-graph utils/index.ts must emit /index.js when imported with .js: {btn}"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_aligns_url_fragments_blocks_transitive_secret_echo_and_preserves_short_env_urls() {
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Queryless `#fragment` validation + `?v=1#button` round-trip + empty trailing `#`.
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("name", "card"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "card",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/card.tsx", "type": "registry:ui", "content": "export const Card = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "button",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/button.tsx", "type": "registry:ui", "content": "export const Btn = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/button.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "button",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/btn-frag.tsx", "type": "registry:ui", "content": "export const BtnFrag = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Transitive namespaced dependency echoing `${PRIV_TOK}` must be rejected.
+    Mock::given(method("GET"))
+        .and(path("/priv/top.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "top",
+            "type": "registry:ui",
+            "registryDependencies": ["@priv/super-secret-999"],
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/priv/super-secret-999.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "super-secret-999",
+            "type": "registry:ui",
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/priv/bad-json.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{not valid json"))
+        .mount(&shadcn_server)
+        .await;
+
+    // 3. Short `${REG_VER}=1` must NOT mangle transitive loopback URL keys (`127.0.0.1` / `v1`).
+    let dep_url = format!("{}/r/dep-v1.json", shadcn_server.uri());
+    Mock::given(method("GET"))
+        .and(path("/ver/top-v1.json"))
+        .and(query_param("v", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "top-v1",
+            "type": "registry:ui",
+            "registryDependencies": [dep_url],
+            "files": [{ "path": "ui/top-v1.tsx", "type": "registry:ui", "content": "export const TopV1 = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/dep-v1.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dep-v1",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/dep-v1.tsx", "type": "registry:ui", "content": "export const DepV1 = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({
+            "@priv": {
+                "url": format!("{}/priv/{{name}}.json", shadcn_server.uri()),
+                "headers": { "Authorization": "Bearer ${PRIV_TOK}" }
+            },
+            "@ver": format!("{}/ver/{{name}}.json?v=${{REG_VER}}", shadcn_server.uri())
+        }),
+    );
+
+    // 1a. Queryless `/api#card` returning `button` MUST fail (never install under bare `/api`).
+    let api_url = format!("{}/api", shadcn_server.uri());
+    lpm(&project)
+        .args([
+            "add",
+            &format!("{api_url}?name=card"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let mismatch_frag = lpm(&project)
+        .args([
+            "add",
+            &format!("{api_url}#card"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!mismatch_frag.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatch_frag.stderr).contains("#card"),
+        "{}",
+        String::from_utf8_lossy(&mismatch_frag.stderr)
+    );
+    assert!(!project.file_exists("src/components/ui/button.tsx"));
+
+    // 1b. Conflicting fragment + query in `remove` mentions fragment conflict cleanly.
+    let conflict_rm = lpm(&project)
+        .args(["remove", &format!("{api_url}?name=card#button")])
+        .output()
+        .unwrap();
+    assert!(!conflict_rm.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict_rm.stderr).contains("#fragment"),
+        "{}",
+        String::from_utf8_lossy(&conflict_rm.stderr)
+    );
+
+    // 1c. Empty trailing `#` in `remove` matches `?name=card` -> `/api#card`.
+    lpm(&project)
+        .args(["remove", &format!("{api_url}?name=card#")])
+        .assert()
+        .success();
+    assert!(!project.file_exists("src/components/ui/card.tsx"));
+
+    // 1d. `/r/button.json?v=1#button` round-trips cleanly on add + remove.
+    let btn_url = format!("{}/r/button.json?v=1#button", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &btn_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert!(project.file_exists("src/components/ui/btn-frag.tsx"));
+    lpm(&project).args(["remove", &btn_url]).assert().success();
+    assert!(!project.file_exists("src/components/ui/btn-frag.tsx"));
+
+    // 2a. Transitive namespaced dependency echoing `${PRIV_TOK}` is rejected without leak.
+    let port = shadcn_server.address().port();
+    let allow_priv = format!("127.0.0.1:{port}:PRIV_TOK");
+    let echo_out = lpm(&project)
+        .env("PRIV_TOK", "super-secret-999")
+        .args([
+            "add",
+            "@priv/top",
+            "--allow-registry-env",
+            &allow_priv,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!echo_out.status.success());
+    let echo_stderr = String::from_utf8_lossy(&echo_out.stderr);
+    assert!(!echo_stderr.contains("super-secret-999"), "{echo_stderr}");
+
+    // 2b. Parse error does NOT emit doubled `"source package error: source package error:"`.
+    let bad_json = lpm(&project)
+        .env("PRIV_TOK", "super-secret-999")
+        .args([
+            "add",
+            "@priv/bad-json",
+            "--allow-registry-env",
+            &allow_priv,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_json.status.success());
+    let bad_stdout = String::from_utf8_lossy(&bad_json.stdout);
+    assert!(
+        !bad_stdout.contains("source package error: source package error:"),
+        "parse error must not double source package error prefix: {bad_stdout}"
+    );
+
+    // 3. Short `${REG_VER}=1` does not mangle transitive loopback URL key `dep-v1.json`.
+    let allow_ver = format!("127.0.0.1:{port}:REG_VER");
+    lpm(&project)
+        .env("REG_VER", "1")
+        .args([
+            "add",
+            "@ver/top-v1",
+            "--allow-registry-env",
+            &allow_ver,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let state: serde_json::Value =
+        serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
+    let expected_dep_key = format!("{}/r/dep-v1.json", shadcn_server.uri());
+    assert!(
+        state["packages"].get(&expected_dep_key).is_some(),
+        "short REG_VER=1 must not mangle transitive loopback URL key: {state}"
+    );
+}

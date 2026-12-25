@@ -62,6 +62,13 @@ enum FragmentLookupMode {
     ListCandidatesOnly,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoveUrlConflict {
+    None,
+    MultipleQuerySelectors,
+    FragmentVsQuerySelector,
+}
+
 struct ManifestLookupSpec {
     keys: Vec<String>,
     require_shadcn_origin: bool,
@@ -69,8 +76,8 @@ struct ManifestLookupSpec {
     fragment_mode: FragmentLookupMode,
     /// Bare base URL paired with `UniqueAcrossBaseAndFragments`.
     fallback_base_key: Option<String>,
-    /// True when the URL carries multiple conflicting `name=` / `item=` query selectors.
-    conflicting_selectors: bool,
+    /// Set when the URL carries conflicting query/fragment selectors.
+    selector_conflict: RemoveUrlConflict,
 }
 
 fn push_url_lookup_keys(
@@ -79,7 +86,7 @@ fn push_url_lookup_keys(
     fragment_prefix: &mut Option<String>,
     fragment_mode: &mut FragmentLookupMode,
     fallback_base_key: &mut Option<String>,
-    conflicting_selectors: &mut bool,
+    selector_conflict: &mut RemoveUrlConflict,
 ) {
     let Ok(url) = reqwest::Url::parse(raw_url) else {
         return;
@@ -96,18 +103,19 @@ fn push_url_lookup_keys(
     if named_selectors.len() > 1 {
         // Conflicting `name=` / `item=` selectors must NEVER fall through to
         // `UniqueAcrossBaseAndFragments` and delete an unrelated item.
-        *conflicting_selectors = true;
+        *selector_conflict = RemoveUrlConflict::MultipleQuerySelectors;
         return;
     }
 
-    // Explicit `#fragment` targets ONLY that exact record — never fall back to
-    // the bare base URL or another fragment. Reject if a query selector disagrees.
-    if let Some(frag) = url.fragment() {
-        if !frag.is_empty() && named_selectors.len() == 1 && named_selectors[0] != frag {
-            *conflicting_selectors = true;
+    // Explicit non-empty `#fragment` targets ONLY that exact record — never
+    // fall back to the bare base URL or another fragment. Reject if a query
+    // selector disagrees. Empty trailing `#` is treated as absent, matching `add`.
+    if let Some(frag) = crate::commands::add::shadcn::decoded_non_empty_fragment(&url) {
+        if named_selectors.len() == 1 && named_selectors[0] != frag.as_ref() {
+            *selector_conflict = RemoveUrlConflict::FragmentVsQuerySelector;
             return;
         }
-        let with_frag = redact_url_keeping_fragment(&url);
+        let with_frag = format!("{redacted}#{frag}");
         if !keys.contains(&with_frag) {
             keys.push(with_frag);
         }
@@ -154,7 +162,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
     let mut fragment_prefix = None;
     let mut fragment_mode = FragmentLookupMode::None;
     let mut fallback_base_key = None;
-    let mut conflicting_selectors = false;
+    let mut selector_conflict = RemoveUrlConflict::None;
     if !require_shadcn_origin {
         keys.push(package.to_string());
         if let Ok(name) = lpm_common::PackageName::parse(package) {
@@ -173,7 +181,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
                 &mut fragment_prefix,
                 &mut fragment_mode,
                 &mut fallback_base_key,
-                &mut conflicting_selectors,
+                &mut selector_conflict,
             );
         } else if trimmed.starts_with('@') {
             keys.push(trimmed.to_string());
@@ -187,7 +195,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
             &mut fragment_prefix,
             &mut fragment_mode,
             &mut fallback_base_key,
-            &mut conflicting_selectors,
+            &mut selector_conflict,
         );
     }
     ManifestLookupSpec {
@@ -196,7 +204,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
         fragment_prefix,
         fragment_mode,
         fallback_base_key,
-        conflicting_selectors,
+        selector_conflict,
     }
 }
 
@@ -3230,11 +3238,20 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     let (mut state, state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
     let lookup = manifest_lookup_spec(package);
-    if lookup.conflicting_selectors {
-        return Err(LpmError::SourcePackage(format!(
-            "conflicting 'name=' / 'item=' query selectors in '{}'; specify a single item with #<name>",
-            lpm_common::sanitize_terminal_inline(&display_remove_package(package))
-        )));
+    match lookup.selector_conflict {
+        RemoveUrlConflict::MultipleQuerySelectors => {
+            return Err(LpmError::SourcePackage(format!(
+                "conflicting 'name=' / 'item=' query selectors in '{}'; specify a single item with #<name>",
+                lpm_common::sanitize_terminal_inline(&display_remove_package(package))
+            )));
+        }
+        RemoveUrlConflict::FragmentVsQuerySelector => {
+            return Err(LpmError::SourcePackage(format!(
+                "conflicting '#fragment' and 'name=' / 'item=' query selector in '{}'; specify a single item with #<name>",
+                lpm_common::sanitize_terminal_inline(&display_remove_package(package))
+            )));
+        }
+        RemoveUrlConflict::None => {}
     }
     let matches_origin = |record: &AddedSourceRecord| {
         !lookup.require_shadcn_origin
