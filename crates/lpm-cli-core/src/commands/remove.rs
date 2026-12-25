@@ -107,9 +107,11 @@ fn push_url_lookup_keys(
         return;
     }
 
-    // Explicit non-empty `#fragment` targets ONLY that exact record — never
-    // fall back to the bare base URL or another fragment. Reject if a query
-    // selector disagrees. Empty trailing `#` is treated as absent, matching `add`.
+    // Explicit non-empty `#fragment` targets `<redacted>#<frag>`. When no
+    // `name=`/`item=` query selector is present and the URL path stem already
+    // equals `<frag>` (e.g. `/r/button.json#button` or `/r/button.json?v=1#button`),
+    // `add` normalizes to bare `<redacted>`, so check `<redacted>` second.
+    // Non-matching stems (e.g. `/api#card`) NEVER fall back to bare `/api`.
     if let Some(frag) = crate::commands::add::shadcn::decoded_non_empty_fragment(&url) {
         if named_selectors.len() == 1 && named_selectors[0] != frag.as_ref() {
             *selector_conflict = RemoveUrlConflict::FragmentVsQuerySelector;
@@ -118,6 +120,16 @@ fn push_url_lookup_keys(
         let with_frag = format!("{redacted}#{frag}");
         if !keys.contains(&with_frag) {
             keys.push(with_frag);
+        }
+        let stem = url
+            .path_segments()
+            .and_then(|mut segs| segs.next_back())
+            .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
+        if named_selectors.is_empty()
+            && stem.eq_ignore_ascii_case(frag.as_ref())
+            && !keys.contains(&redacted)
+        {
+            keys.push(redacted);
         }
         return;
     }

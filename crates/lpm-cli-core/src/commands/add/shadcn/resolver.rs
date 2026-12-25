@@ -104,6 +104,10 @@ struct RequestPlan {
     /// Unique fetch identity (full URL including query for URL targets,
     /// `namespace/item` for named targets). Used for cycle detection & dedup.
     fetch_key: String,
+    /// Percent-decoded `#fragment` assertions requested for this URL, validated
+    /// against `item.name` (stripped from `fetch_key` so `/r/button.json` and
+    /// `/r/button.json#button` deduplicate to a single fetch).
+    requested_fragments: BTreeSet<String>,
     /// Base persisted key (`namespace/item` or redacted URL).
     base_key: String,
     /// Secret-free URL safe for diagnostics, JSON output, and `lpm-sources.json`.
@@ -126,14 +130,22 @@ struct GraphResolver<'a> {
     components_json: Option<&'a ComponentsJson>,
     trust: &'a mut RegistryEnvTrust,
     public_directory: Option<(RegistriesDirectory, Option<UrlOrigin>)>,
+    direct_requested_keys: std::collections::HashSet<String>,
     visiting: Vec<String>,
     resolved_indices: HashMap<String, usize>,
     prefetched: HashMap<String, PrefetchedItem>,
     items: Vec<ResolvedShadcnItem>,
     fetch_keys_by_item: Vec<String>,
+    requested_fragments_by_item: Vec<BTreeSet<String>>,
     total_files: usize,
     total_bytes: usize,
     total_raw_bytes: usize,
+}
+
+fn url_fetch_key_without_fragment(url: &Url) -> String {
+    let mut clean = url.clone();
+    clean.set_fragment(None);
+    clean.to_string()
 }
 
 /// Resolves one or more top-level shadcn targets and all transitive
@@ -149,11 +161,13 @@ pub async fn resolve_shadcn_graph(
         components_json,
         trust,
         public_directory: None,
+        direct_requested_keys: std::collections::HashSet::new(),
         visiting: Vec::new(),
         resolved_indices: HashMap::new(),
         prefetched: HashMap::new(),
         items: Vec::new(),
         fetch_keys_by_item: Vec::new(),
+        requested_fragments_by_item: Vec::new(),
         total_files: 0,
         total_bytes: 0,
         total_raw_bytes: 0,
@@ -170,6 +184,7 @@ pub async fn resolve_shadcn_graph(
                 }
         );
         let plan = resolver.plan_top_level(target).await?;
+        resolver.direct_requested_keys.insert(plan.base_key.clone());
         top_plans.push((plan, allow_public_index));
     }
 
@@ -202,11 +217,10 @@ impl<'a> GraphResolver<'a> {
     /// `<base>`, while `button.json?token=xyz` (stem `button` == `item.name`)
     /// keeps the same key as queryless `button.json`.
     fn finalize_persisted_keys(&mut self) -> Result<(), LpmError> {
+        let secret_entries = self.trust.resolved_secret_entries_for_scrubbing();
         let secrets = self.trust.resolved_secrets_for_scrubbing();
-        // Step 1: assign stable deterministic base keys for query-dispatched and
-        // explicitly fragment-targeted URLs. Only applies to URL keys (never
-        // namespaced `@scope/item` keys whose template URL happens to carry
-        // `?name={name}` / `?token=...`).
+        // Step 1: validate secret echoes, query selectors, and fragments, then
+        // assign stable deterministic base keys for query/fragment URLs.
         for (idx, item) in self.items.iter_mut().enumerate() {
             let item_name = item.item.name.trim();
             let requested_namespaced_item = item
@@ -217,33 +231,41 @@ impl<'a> GraphResolver<'a> {
             let matches_user_requested_name =
                 item.direct && requested_namespaced_item == Some(item_name);
             if !item_name.is_empty()
-                && !secrets.is_empty()
+                && !secret_entries.is_empty()
                 && !matches_user_requested_name
-                && super::trust::scrub_secrets(item_name, &secrets) != item_name
+                && let Some(var_name) =
+                    super::trust::find_echoed_secret_var(item_name, &secret_entries)
             {
-                return Err(LpmError::SourcePackage(
-                    "shadcn registry item name echoed a resolved environment secret and was rejected"
-                        .to_string(),
-                ));
+                return Err(LpmError::SourcePackage(format!(
+                    "shadcn registry item name echoed resolved environment variable '${{{var_name}}}' and was rejected"
+                )));
             }
-            if !item.direct
-                && !secrets.is_empty()
-                && (super::trust::scrub_secrets(&item.key, &secrets) != item.key
-                    || super::trust::scrub_secrets(&item.redacted_url, &secrets)
-                        != item.redacted_url)
-            {
-                return Err(LpmError::SourcePackage(
-                    "shadcn transitive registry dependency echoed a resolved environment secret and was rejected"
-                        .to_string(),
-                ));
+            if !item.direct && !secret_entries.is_empty() {
+                let fetch_key = &self.fetch_keys_by_item[idx];
+                if let Some(var_name) =
+                    super::trust::find_echoed_secret_var(&item.key, &secret_entries)
+                        .or_else(|| {
+                            super::trust::find_echoed_secret_var(
+                                &item.redacted_url,
+                                &secret_entries,
+                            )
+                        })
+                        .or_else(|| {
+                            super::trust::find_echoed_secret_var(fetch_key, &secret_entries)
+                        })
+                {
+                    return Err(LpmError::SourcePackage(format!(
+                        "shadcn transitive registry dependency echoed resolved environment variable '${{{var_name}}}' and was rejected"
+                    )));
+                }
             }
             let is_url_key = item.key.starts_with("https://") || item.key.starts_with("http://");
             if !is_url_key {
                 continue;
             }
             let fetch_key = &self.fetch_keys_by_item[idx];
+            let requested_fragments = &self.requested_fragments_by_item[idx];
             if let Ok(parsed) = Url::parse(fetch_key) {
-                let explicit_fragment = super::fetch::decoded_non_empty_fragment(&parsed);
                 let stem = parsed
                     .path_segments()
                     .and_then(|mut segs| segs.next_back())
@@ -253,15 +275,15 @@ impl<'a> GraphResolver<'a> {
                     for (k, v) in parsed.query_pairs() {
                         if (k == "name" || k == "item") && !v.is_empty() {
                             has_explicit_selector = true;
-                            if let Some(frag) = explicit_fragment.as_deref()
-                                && frag != v.as_ref()
-                            {
-                                let scrubbed_base =
-                                    super::trust::scrub_secrets(&item.key, &secrets);
-                                return Err(LpmError::SourcePackage(format!(
-                                    "shadcn item URL '{}' has conflicting fragment and '{k}=' query selector",
-                                    lpm_common::sanitize_terminal_inline(&scrubbed_base),
-                                )));
+                            for frag in requested_fragments {
+                                if frag != v.as_ref() {
+                                    let scrubbed_base =
+                                        super::trust::scrub_secrets(&item.key, &secrets);
+                                    return Err(LpmError::SourcePackage(format!(
+                                        "shadcn item URL '{}' has conflicting fragment and '{k}=' query selector",
+                                        lpm_common::sanitize_terminal_inline(&scrubbed_base),
+                                    )));
+                                }
                             }
                             if v.as_ref() != item_name {
                                 let scrubbed_base =
@@ -280,26 +302,30 @@ impl<'a> GraphResolver<'a> {
                         }
                     }
                 }
-                if let Some(frag) = explicit_fragment.as_deref()
-                    && !item_name.is_empty()
-                    && frag != item_name
-                {
-                    let scrubbed_base = super::trust::scrub_secrets(&item.key, &secrets);
-                    let scrubbed_frag = super::trust::scrub_secrets(frag, &secrets);
-                    let scrubbed_name = super::trust::scrub_secrets(item_name, &secrets);
-                    return Err(LpmError::SourcePackage(format!(
-                        "shadcn item URL '{}' requested '#{}' fragment, but the registry returned item '{}'",
-                        lpm_common::sanitize_terminal_inline(&scrubbed_base),
-                        lpm_common::sanitize_terminal_inline(&scrubbed_frag),
-                        lpm_common::sanitize_terminal_inline(&scrubbed_name),
-                    )));
+                for frag in requested_fragments {
+                    if !item_name.is_empty() && frag != item_name {
+                        let scrubbed_base = super::trust::scrub_secrets(&item.key, &secrets);
+                        let scrubbed_frag = super::trust::scrub_secrets(frag, &secrets);
+                        let scrubbed_name = super::trust::scrub_secrets(item_name, &secrets);
+                        return Err(LpmError::SourcePackage(format!(
+                            "shadcn item URL '{}' requested '#{}' fragment, but the registry returned item '{}'",
+                            lpm_common::sanitize_terminal_inline(&scrubbed_base),
+                            lpm_common::sanitize_terminal_inline(&scrubbed_frag),
+                            lpm_common::sanitize_terminal_inline(&scrubbed_name),
+                        )));
+                    }
                 }
+                // Persist `#<item_name>` only when an explicit `name=`/`item=`
+                // selector is present, or when a query/fragment URL's path stem
+                // differs from `item_name`. Queryless/fragment URLs whose stem
+                // matches `item_name` (e.g. `/r/button.json#button`) stay on the
+                // bare key so they never fork identity from `/r/button.json`.
                 if !item_name.is_empty()
-                    && (has_explicit_selector
-                        || explicit_fragment.is_some()
-                        || (parsed.query().is_some() && !stem.eq_ignore_ascii_case(item_name)))
                     && !item_name.contains('#')
                     && !item_name.contains('?')
+                    && (has_explicit_selector
+                        || ((parsed.query().is_some() || !requested_fragments.is_empty())
+                            && !stem.eq_ignore_ascii_case(item_name)))
                 {
                     item.key = format!("{}#{item_name}", item.key);
                 }
@@ -327,6 +353,59 @@ impl<'a> GraphResolver<'a> {
             rename_by_fetch_key.insert(fetch_key.clone(), item.key.clone());
         }
 
+        // Step 2b: when the same item is reached in one batch via both a
+        // namespaced `@ns/item` key and a non-fragment URL with the exact same
+        // `redacted_url` and `item_digest`, merge the URL node into the
+        // namespaced node so mixed blocks do not self-collide on destinations.
+        let mut ns_by_url_digest: HashMap<(String, String), usize> = HashMap::new();
+        for (idx, item) in self.items.iter().enumerate() {
+            if item.key.starts_with('@') && !item.redacted_url.contains("${") {
+                ns_by_url_digest
+                    .entry((item.redacted_url.clone(), item.item_digest.clone()))
+                    .or_insert(idx);
+            }
+        }
+        let mut merged_into: HashMap<usize, usize> = HashMap::new();
+        for (idx, item) in self.items.iter().enumerate() {
+            if !item.key.starts_with('@')
+                && !item.key.contains('#')
+                && let Some(&target_idx) =
+                    ns_by_url_digest.get(&(item.redacted_url.clone(), item.item_digest.clone()))
+            {
+                merged_into.insert(idx, target_idx);
+            }
+        }
+        if !merged_into.is_empty() {
+            for (&dup_idx, &target_idx) in &merged_into {
+                let dup_fetch_key = self.fetch_keys_by_item[dup_idx].clone();
+                let target_key = self.items[target_idx].key.clone();
+                rename_by_fetch_key.insert(dup_fetch_key, target_key);
+                let dup_direct = self.items[dup_idx].direct;
+                let dup_req = self.items[dup_idx].required_by.clone();
+                let dup_deps = self.items[dup_idx].resolved_dependencies.clone();
+                self.items[target_idx].direct |= dup_direct;
+                self.items[target_idx].required_by.extend(dup_req);
+                self.items[target_idx]
+                    .resolved_dependencies
+                    .extend(dup_deps);
+            }
+            let mut kept_items = Vec::with_capacity(self.items.len() - merged_into.len());
+            let mut kept_fetch_keys = Vec::with_capacity(self.items.len() - merged_into.len());
+            for (idx, (item, fk)) in self
+                .items
+                .drain(..)
+                .zip(self.fetch_keys_by_item.drain(..))
+                .enumerate()
+            {
+                if !merged_into.contains_key(&idx) {
+                    kept_items.push(item);
+                    kept_fetch_keys.push(fk);
+                }
+            }
+            self.items = kept_items;
+            self.fetch_keys_by_item = kept_fetch_keys;
+        }
+
         // Step 3: ALWAYS remap `item.key`, `required_by`, and `resolved_dependencies`
         // from raw `fetch_key` to redacted persisted keys — NEVER early-return.
         for (idx, item) in self.items.iter_mut().enumerate() {
@@ -346,6 +425,7 @@ impl<'a> GraphResolver<'a> {
                             super::trust::scrub_secrets(&redacted, &secrets)
                         })
                 })
+                .filter(|parent| parent != &item.key)
                 .collect();
             item.resolved_dependencies = item
                 .resolved_dependencies
@@ -359,6 +439,7 @@ impl<'a> GraphResolver<'a> {
                             super::trust::scrub_secrets(&redacted, &secrets)
                         })
                 })
+                .filter(|dep| dep != &item.key)
                 .collect();
         }
         Ok(())
@@ -452,10 +533,15 @@ impl<'a> GraphResolver<'a> {
         match target {
             ShadcnTarget::Url { raw_url, .. } => {
                 let url = validate_top_level_url(raw_url)?;
+                let mut requested_fragments = BTreeSet::new();
+                if let Some(frag) = super::fetch::decoded_non_empty_fragment(&url) {
+                    requested_fragments.insert(frag.into_owned());
+                }
                 let redacted = redact_url_for_storage(&url);
                 let origin = UrlOrigin::from_url(&url).filter(UrlOrigin::is_loopback_http);
                 Ok(RequestPlan {
-                    fetch_key: url.to_string(),
+                    fetch_key: url_fetch_key_without_fragment(&url),
+                    requested_fragments,
                     base_key: redacted.clone(),
                     display_url: redacted,
                     url,
@@ -487,6 +573,7 @@ impl<'a> GraphResolver<'a> {
         let key = format!("@shadcn/{item}");
         Ok(RequestPlan {
             fetch_key: key.clone(),
+            requested_fragments: BTreeSet::new(),
             base_key: key,
             display_url,
             url,
@@ -570,6 +657,7 @@ impl<'a> GraphResolver<'a> {
         let key = format!("{namespace}/{item}");
         Ok(RequestPlan {
             fetch_key: key.clone(),
+            requested_fragments: BTreeSet::new(),
             base_key: key,
             display_url,
             url,
@@ -728,6 +816,7 @@ impl<'a> GraphResolver<'a> {
         let key = format!("{namespace}/{item}");
         Ok(RequestPlan {
             fetch_key: key.clone(),
+            requested_fragments: BTreeSet::new(),
             base_key: key,
             display_url,
             url,
@@ -749,6 +838,7 @@ impl<'a> GraphResolver<'a> {
                 "shadcn registryDependencies contains an empty entry".to_string(),
             ));
         }
+        let secret_entries = self.trust.resolved_secret_entries_for_scrubbing();
         let secrets = self.trust.resolved_secrets_for_scrubbing();
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("https://") || lower.starts_with("http://") {
@@ -764,9 +854,26 @@ impl<'a> GraphResolver<'a> {
             // exact same loopback dev origin as the parent.
             validate_url_syntax(&parsed, parent_loopback_origin, false)
                 .map_err(|err| super::trust::scrub_lpm_error(err, &secrets))?;
-            let redacted = super::trust::scrub_secrets(&redact_url_for_storage(&parsed), &secrets);
+            let redacted_raw = redact_url_for_storage(&parsed);
+            if !secret_entries.is_empty()
+                && !self.direct_requested_keys.contains(&redacted_raw)
+                && let Some(var_name) =
+                    super::trust::find_echoed_secret_var(trimmed, &secret_entries).or_else(|| {
+                        super::trust::find_echoed_secret_var(parsed.as_str(), &secret_entries)
+                    })
+            {
+                return Err(LpmError::SourcePackage(format!(
+                    "shadcn transitive registryDependency URL echoed resolved environment variable '${{{var_name}}}' and was rejected"
+                )));
+            }
+            let mut requested_fragments = BTreeSet::new();
+            if let Some(frag) = super::fetch::decoded_non_empty_fragment(&parsed) {
+                requested_fragments.insert(frag.into_owned());
+            }
+            let redacted = super::trust::scrub_secrets(&redacted_raw, &secrets);
             return Ok(RequestPlan {
-                fetch_key: parsed.to_string(),
+                fetch_key: url_fetch_key_without_fragment(&parsed),
+                requested_fragments,
                 base_key: redacted.clone(),
                 display_url: redacted,
                 url: parsed.clone(),
@@ -780,14 +887,16 @@ impl<'a> GraphResolver<'a> {
         }
 
         if let Some((namespace, item)) = split_namespaced_dep(trimmed) {
-            if !secrets.is_empty()
-                && (super::trust::scrub_secrets(namespace, &secrets) != namespace
-                    || super::trust::scrub_secrets(item, &secrets) != item)
+            let candidate_key = format!("{namespace}/{item}");
+            if !secret_entries.is_empty()
+                && !self.direct_requested_keys.contains(&candidate_key)
+                && let Some(var_name) =
+                    super::trust::find_echoed_secret_var(namespace, &secret_entries)
+                        .or_else(|| super::trust::find_echoed_secret_var(item, &secret_entries))
             {
-                return Err(LpmError::SourcePackage(
-                    "shadcn transitive registryDependency echoed a resolved environment secret and was rejected"
-                        .to_string(),
-                ));
+                return Err(LpmError::SourcePackage(format!(
+                    "shadcn transitive registryDependency echoed resolved environment variable '${{{var_name}}}' and was rejected"
+                )));
             }
             return self
                 .plan_namespaced(
@@ -803,11 +912,14 @@ impl<'a> GraphResolver<'a> {
                 });
         }
 
-        if !secrets.is_empty() && super::trust::scrub_secrets(trimmed, &secrets) != trimmed {
-            return Err(LpmError::SourcePackage(
-                "shadcn transitive registryDependency echoed a resolved environment secret and was rejected"
-                    .to_string(),
-            ));
+        let official_key = format!("@shadcn/{trimmed}");
+        if !secret_entries.is_empty()
+            && !self.direct_requested_keys.contains(&official_key)
+            && let Some(var_name) = super::trust::find_echoed_secret_var(trimmed, &secret_entries)
+        {
+            return Err(LpmError::SourcePackage(format!(
+                "shadcn transitive registryDependency echoed resolved environment variable '${{{var_name}}}' and was rejected"
+            )));
         }
         validate_item_segment(trimmed, "registryDependency")
             .map_err(|err| super::trust::scrub_lpm_error(err, &secrets))?;
@@ -854,6 +966,7 @@ impl<'a> GraphResolver<'a> {
                 if let Some(parent) = parent_fetch_key {
                     existing.required_by.insert(parent);
                 }
+                self.requested_fragments_by_item[existing_idx].extend(plan.requested_fragments);
                 return Ok(());
             }
 
@@ -910,11 +1023,12 @@ impl<'a> GraphResolver<'a> {
                         .filter(|orig| *orig == &final_origin)
                         .cloned()
                 });
-            let mut dep_plans = Vec::with_capacity(deps.len().min(MAX_RESOLVED_ITEMS));
+            let mut dep_plans: Vec<RequestPlan> =
+                Vec::with_capacity(deps.len().min(MAX_RESOLVED_ITEMS));
             let mut seen_raw_deps: std::collections::HashSet<&str> =
                 std::collections::HashSet::with_capacity(deps.len().min(MAX_RESOLVED_ITEMS));
-            let mut seen_fetch_keys: std::collections::HashSet<String> =
-                std::collections::HashSet::with_capacity(deps.len().min(MAX_RESOLVED_ITEMS));
+            let mut seen_fetch_key_idx: HashMap<String, usize> =
+                HashMap::with_capacity(deps.len().min(MAX_RESOLVED_ITEMS));
             let mut new_unseen_plans: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             for dep in &deps {
@@ -925,9 +1039,13 @@ impl<'a> GraphResolver<'a> {
                 let dep_plan = self
                     .plan_dependency(dep, child_loopback_origin.as_ref(), allow_public_index)
                     .await?;
-                if !seen_fetch_keys.insert(dep_plan.fetch_key.clone()) {
+                if let Some(&existing_pos) = seen_fetch_key_idx.get(&dep_plan.fetch_key) {
+                    dep_plans[existing_pos]
+                        .requested_fragments
+                        .extend(dep_plan.requested_fragments);
                     continue;
                 }
+                seen_fetch_key_idx.insert(dep_plan.fetch_key.clone(), dep_plans.len());
                 if !self.resolved_indices.contains_key(&dep_plan.fetch_key)
                     && !self.prefetched.contains_key(&dep_plan.fetch_key)
                     && !self.visiting.contains(&dep_plan.fetch_key)
@@ -971,6 +1089,8 @@ impl<'a> GraphResolver<'a> {
             let idx = self.items.len();
             self.resolved_indices.insert(plan.fetch_key.clone(), idx);
             self.fetch_keys_by_item.push(plan.fetch_key);
+            self.requested_fragments_by_item
+                .push(plan.requested_fragments);
             self.items.push(ResolvedShadcnItem {
                 key: plan.base_key,
                 redacted_url: fetched.final_display_url,

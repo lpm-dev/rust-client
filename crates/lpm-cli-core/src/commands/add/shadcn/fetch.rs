@@ -817,6 +817,14 @@ async fn fetch_json_bytes(
                 ))
             })?;
             let next_display = scrub_secrets(&redact_url_for_storage(&next_url), secrets_to_scrub);
+            if !secrets_to_scrub.is_empty()
+                && UrlOrigin::from_url(&next_url) != UrlOrigin::from_url(&current_url)
+                && scrub_secrets(next_url.as_str(), secrets_to_scrub) != next_url.as_str()
+            {
+                return Err(LpmError::SourcePackage(format!(
+                    "refusing cross-origin shadcn registry redirect from '{current_display}' to '{next_display}' that echoes a resolved environment secret"
+                )));
+            }
             if chain_used_https && next_url.scheme() != "https" {
                 return Err(LpmError::SourcePackage(format!(
                     "refusing HTTPS-to-HTTP redirect from '{current_display}' to '{next_display}'"

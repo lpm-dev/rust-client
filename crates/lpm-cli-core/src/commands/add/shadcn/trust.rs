@@ -204,7 +204,7 @@ pub struct RegistryEnvTrust {
     allowed_lpm_origins: BTreeSet<UrlOrigin>,
     store: TrustedRegistryEnvStore,
     session_approved: BTreeSet<(String, String)>,
-    resolved_secrets: Vec<String>,
+    resolved_secrets: Vec<(String, String)>,
     yes: bool,
     json_output: bool,
     is_tty: bool,
@@ -292,7 +292,18 @@ impl RegistryEnvTrust {
     pub fn resolved_secrets_for_scrubbing(&self) -> Vec<String> {
         self.resolved_secrets
             .iter()
-            .filter(|s| s.len() >= Self::MIN_SECRET_SCRUB_LEN)
+            .filter(|(_, v)| v.len() >= Self::MIN_SECRET_SCRUB_LEN)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    /// Returns `(env_var_name, value)` pairs long enough to be treated as
+    /// secrets for echo rejection, enabling diagnostics that name the variable
+    /// without ever printing its value.
+    pub fn resolved_secret_entries_for_scrubbing(&self) -> Vec<(String, String)> {
+        self.resolved_secrets
+            .iter()
+            .filter(|(_, v)| v.len() >= Self::MIN_SECRET_SCRUB_LEN)
             .cloned()
             .collect()
     }
@@ -367,8 +378,13 @@ impl RegistryEnvTrust {
                 lpm_common::sanitize_terminal_inline(namespace)
             )));
         };
-        if !self.resolved_secrets.iter().any(|s| s == &value) {
-            self.resolved_secrets.push(value.clone());
+        if !self
+            .resolved_secrets
+            .iter()
+            .any(|(name, v)| name == var_name && v == &value)
+        {
+            self.resolved_secrets
+                .push((var_name.to_string(), value.clone()));
         }
         Ok(value)
     }
@@ -474,8 +490,20 @@ pub(super) fn parse_env_template(input: &str) -> Result<Vec<TemplateSegment<'_>>
     Ok(segments)
 }
 
-/// Scrubs `secrets` from an `LpmError` without re-wrapping or duplicating the
-/// variant's display prefix (such as `"source package error: "`).
+/// Returns the first env var name whose resolved secret value is echoed
+/// inside `text` (including raw, dot-collapsed, or percent-encoded forms).
+pub fn find_echoed_secret_var<'a>(text: &str, entries: &'a [(String, String)]) -> Option<&'a str> {
+    for (var_name, value) in entries {
+        if scrub_secrets(text, std::slice::from_ref(value)) != text {
+            return Some(var_name.as_str());
+        }
+    }
+    None
+}
+
+/// Scrubs `secrets` from message-bearing `LpmError` variants without
+/// re-wrapping or duplicating their display prefixes or altering control-flow
+/// variants like `LpmError::Cancelled`.
 pub fn scrub_lpm_error(err: LpmError, secrets: &[String]) -> LpmError {
     if secrets.is_empty() {
         return err;
@@ -483,11 +511,12 @@ pub fn scrub_lpm_error(err: LpmError, secrets: &[String]) -> LpmError {
     match err {
         LpmError::SourcePackage(msg) => LpmError::SourcePackage(scrub_secrets(&msg, secrets)),
         LpmError::Network(msg) => LpmError::Network(scrub_secrets(&msg, secrets)),
+        LpmError::ProjectFile(msg) => LpmError::ProjectFile(scrub_secrets(&msg, secrets)),
         LpmError::Usage { kind, message } => LpmError::Usage {
             kind,
             message: scrub_secrets(&message, secrets),
         },
-        other => LpmError::SourcePackage(scrub_secrets(&other.to_string(), secrets)),
+        other => other,
     }
 }
 
@@ -499,12 +528,14 @@ pub fn scrub_secrets(text: &str, secrets: &[String]) -> String {
         if secret.is_empty() {
             continue;
         }
+        let min_collapsed_len = secret.len().min(4);
         candidates.push(secret.clone());
         // Collapse lexical `/` dot-segments directly on raw bytes (without
         // `Url::parse` splitting on `?`/`#`, mutating `\`, or pre-encoding UTF-8)
         // so `replace_percent_encoded_occurrences` matches any hex case and encoding.
         if let Some(collapsed) = collapse_slash_dot_segments(secret)
             && collapsed != *secret
+            && collapsed.len() >= min_collapsed_len
         {
             candidates.push(collapsed);
         }
@@ -513,6 +544,7 @@ pub fn scrub_secrets(text: &str, secrets: &[String]) -> String {
             let slashed = secret.replace('\\', "/");
             if let Some(collapsed) = collapse_slash_dot_segments(&slashed)
                 && collapsed != slashed
+                && collapsed.len() >= min_collapsed_len
             {
                 candidates.push(collapsed);
             }

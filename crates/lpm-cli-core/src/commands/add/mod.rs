@@ -1152,7 +1152,7 @@ pub async fn run(
             is_tty,
             dry_run,
         )?;
-        let graph =
+        let mut graph =
             shadcn::resolve_shadcn_graph(&shadcn_targets, strict_components.as_ref(), &mut trust)
                 .await?;
 
@@ -1185,7 +1185,7 @@ pub async fn run(
                 &route_table,
                 project_dir,
                 &project_ctx,
-                &graph,
+                &mut graph,
                 target_path,
                 alias_override,
                 yes,
@@ -1333,7 +1333,7 @@ pub async fn run(
                         &route_table,
                         project_dir,
                         &project_ctx,
-                        &graph,
+                        &mut graph,
                         target_path,
                         alias_override,
                         yes,
