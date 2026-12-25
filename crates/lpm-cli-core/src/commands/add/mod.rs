@@ -467,6 +467,52 @@ struct StaleChange {
     changed_in_project: bool,
 }
 
+fn find_native_previous_file<'a>(
+    project_root_canonical: &Path,
+    record: &'a crate::added_sources_state::AddedSourceRecord,
+    declared: &HashSet<PathBuf>,
+    manifest_path: &Path,
+) -> Result<Option<(&'a PathBuf, &'a crate::added_sources_state::AddedSourceFile)>, LpmError> {
+    if let Some((k, v)) = record.files.get_key_value(manifest_path) {
+        return Ok(Some((k, v)));
+    }
+    let target_id = shadcn::adapter::portable_manifest_identity(manifest_path);
+    let mut best: Option<(&'a PathBuf, &'a crate::added_sources_state::AddedSourceFile)> = None;
+    for (old_path, old_file) in &record.files {
+        if declared.contains(old_path)
+            || shadcn::adapter::portable_manifest_identity(old_path) != target_id
+        {
+            continue;
+        }
+        if shadcn::adapter::same_physical_manifest_file(
+            project_root_canonical,
+            old_path,
+            manifest_path,
+        )? {
+            let better = match best {
+                None => true,
+                Some((bp, bf)) => {
+                    let cand_key = (
+                        u8::from(old_file.action.is_none()),
+                        std::cmp::Reverse(old_file.layer.unwrap_or(0)),
+                        old_path,
+                    );
+                    let best_key = (
+                        u8::from(bf.action.is_none()),
+                        std::cmp::Reverse(bf.layer.unwrap_or(0)),
+                        bp,
+                    );
+                    cand_key < best_key
+                }
+            };
+            if better {
+                best = Some((old_path, old_file));
+            }
+        }
+    }
+    Ok(best)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "stale file reconciliation keeps project, workspace matcher, force, and transaction explicit"
@@ -486,6 +532,13 @@ fn reconcile_stale_source_files(
     let Some(previous) = previous else {
         return Ok(Vec::new());
     };
+    let mut declared_by_id: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+    for path in declared {
+        declared_by_id
+            .entry(shadcn::adapter::portable_manifest_identity(path))
+            .or_default()
+            .push(path);
+    }
     let mut other_by_id: HashMap<String, Vec<&PathBuf>> = HashMap::new();
     for record in state.packages.values() {
         for path in record.files.keys() {
@@ -504,6 +557,24 @@ fn reconcile_stale_source_files(
     };
     for (manifest_path, file) in &previous.files {
         if declared.contains(manifest_path) {
+            continue;
+        }
+        let mut aliases_declared = false;
+        if let Some(cands) =
+            declared_by_id.get(&shadcn::adapter::portable_manifest_identity(manifest_path))
+        {
+            for decl_path in cands {
+                if shadcn::adapter::same_physical_manifest_file(
+                    project_root_canonical,
+                    decl_path,
+                    manifest_path,
+                )? {
+                    aliases_declared = true;
+                    break;
+                }
+            }
+        }
+        if aliases_declared {
             continue;
         }
         let mut owned_by_other = false;
@@ -2638,10 +2709,47 @@ async fn run_locked(
     };
     // Allow re-adding a package that already owns a sensitive root file without
     // `--force` only when the file on disk is unmodified and the incoming
-    // package delivers the exact same bytes (i.e. a no-op skip).
+    // package delivers the exact same bytes (i.e. a no-op skip). Backfill
+    // layers on a temporary copy of touched sensitive files so pre-v4 or mixed
+    // stacks compute `shadowed_by_higher_layer` identically to real delivery.
     let mut owned_unchanged_sensitive: HashSet<PathBuf> = HashSet::new();
     if !force {
         let this_package = target.json_name();
+        let planned_declared_paths: HashSet<PathBuf> = planned_destinations
+            .iter()
+            .map(|p| crate::added_sources_state::manifest_path_for_file(project_dir, p))
+            .collect();
+        let mut sensitive_ids: HashSet<String> = HashSet::new();
+        for dest_path in &planned_destinations {
+            if paths::sensitive_root_target_reason_with_workspace(
+                &project_root_canonical,
+                project_ctx.workspace_matcher.as_ref(),
+                dest_path,
+            )
+            .is_some()
+            {
+                let mp = crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
+                sensitive_ids.insert(shadcn::adapter::portable_manifest_identity(&mp));
+            }
+        }
+        let sensitive_check_packages = if sensitive_ids.is_empty() {
+            None
+        } else {
+            let mut tmp_packages = added_sources_state.packages.clone();
+            let mut empty_prevs: Vec<Option<crate::added_sources_state::AddedSourceRecord>> =
+                Vec::new();
+            shadcn::adapter::backfill_layers_for_touched_files(
+                &project_root_canonical,
+                &sensitive_ids,
+                &mut tmp_packages,
+                &mut empty_prevs,
+            )?;
+            Some(tmp_packages)
+        };
+        let check_packages = sensitive_check_packages
+            .as_ref()
+            .unwrap_or(&added_sources_state.packages);
+        let check_prev_record = check_packages.get(&this_package);
         for ((src_rel, dest_rel), dest_path) in files.iter().zip(planned_destinations.iter()) {
             if paths::sensitive_root_target_reason_with_workspace(
                 &project_root_canonical,
@@ -2654,14 +2762,24 @@ async fn run_locked(
             }
             let manifest_path =
                 crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
-            let previous_file =
-                existing_package_record.and_then(|record| record.files.get(&manifest_path));
+            let previous_file = check_prev_record
+                .map(|record| {
+                    find_native_previous_file(
+                        &project_root_canonical,
+                        record,
+                        &planned_declared_paths,
+                        &manifest_path,
+                    )
+                })
+                .transpose()?
+                .flatten()
+                .map(|(_, f)| f);
             let shadowed_by_higher_layer = if let Some(prev_l) = previous_file
                 .filter(|f| f.action.is_some())
                 .and_then(|f| f.layer)
             {
                 let mut shadowed = false;
-                'shadow_check: for (pkg, rec) in &added_sources_state.packages {
+                'shadow_check: for (pkg, rec) in check_packages {
                     if pkg == &this_package {
                         continue;
                     }
@@ -3104,7 +3222,17 @@ async fn run_locked(
             let mut has_unlayered = false;
             if let Some(prev_f) = previous_package_record
                 .as_ref()
-                .and_then(|rec| rec.files.get(mp))
+                .map(|rec| {
+                    find_native_previous_file(
+                        &project_root_canonical,
+                        rec,
+                        &declared_manifest_paths,
+                        mp,
+                    )
+                })
+                .transpose()?
+                .flatten()
+                .map(|(_, f)| f)
                 .filter(|f| f.action.is_some())
             {
                 if prev_f.layer.is_some() {
@@ -3166,10 +3294,23 @@ async fn run_locked(
         let dest_existed = dest_path.exists();
         let manifest_path =
             crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
-        let previous_file = previous_package_record
+        let matched_prev = previous_package_record
             .as_ref()
-            .and_then(|record| record.files.get(&manifest_path))
-            .cloned();
+            .map(|record| {
+                find_native_previous_file(
+                    &project_root_canonical,
+                    record,
+                    &declared_manifest_paths,
+                    &manifest_path,
+                )
+            })
+            .transpose()?
+            .flatten()
+            .map(|(p, f)| (p.clone(), f.clone()));
+        let prev_manifest_path = matched_prev
+            .as_ref()
+            .map_or_else(|| manifest_path.clone(), |(p, _)| p.clone());
+        let previous_file = matched_prev.map(|(_, f)| f);
         let manifest_id = shadcn::adapter::portable_manifest_identity(&manifest_path);
         let mut other_max_layer: Option<u64> = None;
         let mut physical_others: Vec<(String, PathBuf)> = Vec::new();
@@ -3228,14 +3369,29 @@ async fn run_locked(
             };
             let previous = previous_file.as_ref().expect("checked above");
             if previous.installed_digest.as_deref() == Some(incoming_digest.as_str()) {
-                validate_previous_file_provenance(
-                    project_dir,
-                    &package_state_key,
-                    &manifest_path,
-                    previous,
-                )?;
-                let mut tracked = previous.clone();
-                tracked.source = Some(PathBuf::from(src_rel));
+                let tracked = if prev_manifest_path != manifest_path {
+                    shadcn::adapter::transfer_file_provenance(
+                        &project_root_canonical,
+                        &package_state_key,
+                        &package_state_key,
+                        &prev_manifest_path,
+                        &manifest_path,
+                        Some(Path::new(src_rel)),
+                        previous,
+                        &mut tx,
+                        &mut obsolete_transferred_backups,
+                    )?
+                } else {
+                    validate_previous_file_provenance(
+                        project_dir,
+                        &package_state_key,
+                        &prev_manifest_path,
+                        previous,
+                    )?;
+                    let mut tracked = previous.clone();
+                    tracked.source = Some(PathBuf::from(src_rel));
+                    tracked
+                };
                 tracked_files.push((manifest_path, tracked));
                 collected_external_imports.extend(file_imports);
                 skipped += 1;
@@ -3266,11 +3422,8 @@ async fn run_locked(
                         collected_external_imports.extend(file_imports);
                     }
                     skipped += 1;
-                    if let Some(previous) = previous_package_record
-                        .as_ref()
-                        .and_then(|record| record.files.get(&manifest_path))
-                    {
-                        tracked_files.push((manifest_path, previous.clone()));
+                    if let Some(previous) = previous_file.as_ref() {
+                        tracked_files.push((prev_manifest_path, previous.clone()));
                     }
                     file_actions.push((src_rel.as_str(), dest_rel.as_str(), "skip"));
                     continue;
@@ -3289,7 +3442,7 @@ async fn run_locked(
             shadcn::adapter::unwind_single_owner_layer_in_state(
                 &project_root_canonical,
                 &package_state_key,
-                &manifest_path,
+                &prev_manifest_path,
                 previous,
                 &physical_others,
                 &mut added_sources_state.packages,
@@ -3306,14 +3459,37 @@ async fn run_locked(
                     .as_ref()
                     .filter(|previous| previous.action.is_some())
             {
-                let (action, backup_path, backup_digest, backup_mode) =
-                    validate_previous_file_provenance(
-                        project_dir,
+                if prev_manifest_path != manifest_path {
+                    let adopted = shadcn::adapter::transfer_file_provenance(
+                        &project_root_canonical,
                         &package_state_key,
+                        &package_state_key,
+                        &prev_manifest_path,
                         &manifest_path,
+                        Some(Path::new(src_rel)),
                         previous,
+                        &mut tx,
+                        &mut obsolete_transferred_backups,
                     )?;
-                (action, backup_path, backup_digest, backup_mode, None)
+                    (
+                        adopted
+                            .action
+                            .unwrap_or(crate::added_sources_state::AddedSourceFileAction::Create),
+                        adopted.backup_path,
+                        adopted.backup_digest,
+                        adopted.backup_mode,
+                        None,
+                    )
+                } else {
+                    let (action, backup_path, backup_digest, backup_mode) =
+                        validate_previous_file_provenance(
+                            project_dir,
+                            &package_state_key,
+                            &manifest_path,
+                            previous,
+                        )?;
+                    (action, backup_path, backup_digest, backup_mode, None)
+                }
             } else if dest_existed {
                 let backup_path = crate::added_sources_state::backup_path_for_file(
                     &package_state_key,

@@ -239,6 +239,10 @@ pub(super) fn plan_package(
                 .push((other_pkg.clone(), path.clone()));
         }
     }
+    let declared_all: HashSet<PathBuf> = destinations
+        .iter()
+        .map(|d| added_sources_state::manifest_path_for_file(project, d))
+        .collect();
     // Mirror `add/mod.rs`: backfill layers on any declared file that mixes
     // layered and unlayered owners so shadowing checks match real delivery.
     {
@@ -250,7 +254,12 @@ pub(super) fn plan_package(
             let mut has_unlayered = false;
             if let Some(prev_f) = previous
                 .as_ref()
-                .and_then(|rec| rec.files.get(&mp))
+                .map(|rec| {
+                    super::find_native_previous_file(&canonical_project, rec, &declared_all, &mp)
+                })
+                .transpose()?
+                .flatten()
+                .map(|(_, f)| f)
                 .filter(|f| f.action.is_some())
             {
                 if prev_f.layer.is_some() {
@@ -305,11 +314,23 @@ pub(super) fn plan_package(
         preview.prepare_destination(destination)?;
         let manifest_path = added_sources_state::manifest_path_for_file(project, destination);
         declared.insert(manifest_path.clone());
-        let previous_file = previous
+        let matched_prev = previous
             .as_ref()
-            .and_then(|record| record.files.get(&manifest_path));
+            .map(|record| {
+                super::find_native_previous_file(
+                    &canonical_project,
+                    record,
+                    &declared_all,
+                    &manifest_path,
+                )
+            })
+            .transpose()?
+            .flatten();
+        let prev_manifest_path = matched_prev.map_or(manifest_path.as_path(), |(p, _)| p.as_path());
+        let previous_file = matched_prev.map(|(_, f)| f);
         let manifest_id = super::shadcn::adapter::portable_manifest_identity(&manifest_path);
         let mut other_max_layer: Option<u64> = None;
+        let mut physical_others: Vec<(String, PathBuf)> = Vec::new();
         if let Some(cands) = shared_by_id.get(&manifest_id) {
             for (other_pkg, other_path) in cands {
                 let Some(other_f) = state
@@ -326,9 +347,11 @@ pub(super) fn plan_package(
                     &canonical_project,
                     other_path,
                     &manifest_path,
-                )? && let Some(l) = other_f.layer
-                {
-                    other_max_layer = Some(other_max_layer.map_or(l, |cur| cur.max(l)));
+                )? {
+                    if let Some(l) = other_f.layer {
+                        other_max_layer = Some(other_max_layer.map_or(l, |cur| cur.max(l)));
+                    }
+                    physical_others.push((other_pkg.clone(), other_path.clone()));
                 }
             }
         }
@@ -338,6 +361,15 @@ pub(super) fn plan_package(
         let shadowed_by_higher_layer = prev_layer
             .zip(other_max_layer)
             .is_some_and(|(pl, other_max)| other_max > pl);
+        let has_other_at_prev_layer = prev_layer.is_some_and(|pl| {
+            physical_others.iter().any(|(other_pkg, other_path)| {
+                state
+                    .packages
+                    .get(other_pkg)
+                    .and_then(|rec| rec.files.get(other_path))
+                    .is_some_and(|f| f.layer == Some(pl))
+            })
+        });
         let current = preview.current(destination)?;
         let prepared = content.prepare(
             &source,
@@ -366,15 +398,143 @@ pub(super) fn plan_package(
                     super::validate_previous_file_provenance(
                         project,
                         &key,
-                        &manifest_path,
+                        prev_manifest_path,
                         previous_file,
                     )?;
                 }
-                tracked_files.push((manifest_path, previous_file.clone()));
+                let kept_path = if managed {
+                    manifest_path
+                } else {
+                    prev_manifest_path.to_path_buf()
+                };
+                tracked_files.push((kept_path, previous_file.clone()));
             }
         } else {
+            let needs_relink = previous_file.is_some_and(|f| f.action.is_some())
+                && prev_layer.is_some()
+                && (shadowed_by_higher_layer || (!managed && has_other_at_prev_layer));
+            if needs_relink
+                && let Some(prev_f) = previous_file
+                && let Some(prev_act) = prev_f.action
+                && let Some(my_l) = prev_layer
+            {
+                super::validate_previous_file_provenance(
+                    project,
+                    &key,
+                    prev_manifest_path,
+                    prev_f,
+                )?;
+                let mut others: Vec<(
+                    String,
+                    PathBuf,
+                    u64,
+                    AddedSourceFileAction,
+                    Option<String>,
+                    AddedSourceFile,
+                )> = Vec::new();
+                for (other_pkg, other_path) in &physical_others {
+                    let Some(f) = state
+                        .packages
+                        .get(other_pkg)
+                        .and_then(|r| r.files.get(other_path))
+                    else {
+                        continue;
+                    };
+                    let Some(act) = f.action else {
+                        continue;
+                    };
+                    others.push((
+                        other_pkg.clone(),
+                        other_path.clone(),
+                        f.layer.unwrap_or(0),
+                        act,
+                        f.backup_digest.clone(),
+                        f.clone(),
+                    ));
+                }
+                let mut same_layer_peers: Vec<usize> = others
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, _, l, _, _, _))| *l == my_l)
+                    .map(|(i, _)| i)
+                    .collect();
+                same_layer_peers.sort_by(|&a, &b| others[a].0.cmp(&others[b].0));
+                if !same_layer_peers.is_empty() {
+                    if prev_act == AddedSourceFileAction::Overwrite {
+                        if same_layer_peers
+                            .iter()
+                            .any(|&i| others[i].3 == AddedSourceFileAction::Create)
+                        {
+                            // Valid Create peer accepts the backup.
+                        } else if let Some(&peer_i) = same_layer_peers.iter().find(|&&i| {
+                            others[i].3 == AddedSourceFileAction::Overwrite
+                                && others[i].4 == prev_f.backup_digest
+                        }) {
+                            super::validate_previous_file_provenance(
+                                project,
+                                &others[peer_i].0,
+                                &others[peer_i].1,
+                                &others[peer_i].5,
+                            )?;
+                        } else {
+                            return Err(LpmError::SourcePackage(format!(
+                                "source state has conflicting overwrite backups at the same layer for '{}'",
+                                prev_manifest_path.display()
+                            )));
+                        }
+                    }
+                } else if let Some(next_l) = others
+                    .iter()
+                    .filter(|(_, _, l, _, _, _)| *l > my_l)
+                    .map(|(_, _, l, _, _, _)| *l)
+                    .min()
+                {
+                    let next_overwrites: Vec<usize> = others
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, _, l, act, _, _))| {
+                            *l == next_l && *act == AddedSourceFileAction::Overwrite
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    if next_overwrites.len() > 1 {
+                        return Err(LpmError::SourcePackage(format!(
+                            "source state has an ambiguous overwrite chain for '{}'",
+                            prev_manifest_path.display()
+                        )));
+                    }
+                    if next_overwrites.len() == 1 {
+                        let succ_i = next_overwrites[0];
+                        if (others[succ_i].4 == prev_f.installed_digest
+                            && prev_act == AddedSourceFileAction::Create)
+                            || (prev_act == AddedSourceFileAction::Overwrite
+                                && others[succ_i].4 == prev_f.backup_digest)
+                        {
+                            super::validate_previous_file_provenance(
+                                project,
+                                &others[succ_i].0,
+                                &others[succ_i].1,
+                                &others[succ_i].5,
+                            )?;
+                        }
+                    }
+                }
+            } else if !needs_relink
+                && action == "create"
+                && previous_file.is_some_and(|p| {
+                    p.action.is_none()
+                        && (p.backup_path.is_some()
+                            || p.backup_digest.is_some()
+                            || p.backup_mode.is_some())
+                })
+            {
+                return Err(LpmError::SourcePackage(format!(
+                    "source state for '{}' has backup metadata without overwrite ownership",
+                    manifest_path.display()
+                )));
+            }
             let max_layer = other_max_layer.unwrap_or(0).max(prev_layer.unwrap_or(0));
-            let file_layer = if shadowed_by_higher_layer {
+            let file_layer = if needs_relink {
                 Some(super::shadcn::adapter::checked_next_layer(max_layer)?)
             } else if let Some(pl) = prev_layer {
                 Some(pl)
@@ -383,13 +543,13 @@ pub(super) fn plan_package(
             } else {
                 None
             };
-            let file = if !shadowed_by_higher_layer
+            let file = if !needs_relink
                 && let Some(previous_file) = previous_file.filter(|file| file.action.is_some())
             {
                 super::validate_previous_file_provenance(
                     project,
                     &key,
-                    &manifest_path,
+                    prev_manifest_path,
                     previous_file,
                 )?;
                 AddedSourceFile {
@@ -427,11 +587,37 @@ pub(super) fn plan_package(
             action,
         });
     }
+    let mut declared_by_id: std::collections::HashMap<String, Vec<&PathBuf>> =
+        std::collections::HashMap::new();
+    for path in &declared {
+        declared_by_id
+            .entry(super::shadcn::adapter::portable_manifest_identity(path))
+            .or_default()
+            .push(path);
+    }
     let mut stale_files = Vec::new();
     let mut reconciled = Vec::new();
     if let Some(previous) = &previous {
         for (path, file) in &previous.files {
             if declared.contains(path) {
+                continue;
+            }
+            let mut aliases_declared = false;
+            if let Some(cands) =
+                declared_by_id.get(&super::shadcn::adapter::portable_manifest_identity(path))
+            {
+                for decl_path in cands {
+                    if super::shadcn::adapter::same_physical_manifest_file(
+                        &canonical_project,
+                        decl_path,
+                        path,
+                    )? {
+                        aliases_declared = true;
+                        break;
+                    }
+                }
+            }
+            if aliases_declared {
                 continue;
             }
             let mut is_shared = false;
