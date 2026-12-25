@@ -46,19 +46,40 @@ fn display_remove_package(package: &str) -> String {
     package.to_string()
 }
 
-fn push_url_lookup_keys(keys: &mut Vec<String>, raw_url: &str) {
+struct ManifestLookupSpec {
+    keys: Vec<String>,
+    require_shadcn_origin: bool,
+    /// When set, allows matching a unique `<base>#<suffix>` record if none of
+    /// `keys` matched directly (never set when the caller specified an explicit
+    /// `#fragment` or a query-dispatched `name=`/`item=` selector).
+    unique_fragment_prefix: Option<String>,
+}
+
+fn push_url_lookup_keys(
+    keys: &mut Vec<String>,
+    raw_url: &str,
+    unique_fragment_prefix: &mut Option<String>,
+) {
     let Ok(url) = reqwest::Url::parse(raw_url) else {
         return;
     };
     let redacted = crate::commands::add::shadcn::redact_url_for_storage(&url);
+    // Explicit `#fragment` targets ONLY that exact record — never fall back to
+    // the bare base URL or another fragment.
     if url.fragment().is_some() {
         let with_frag = redact_url_keeping_fragment(&url);
         if !keys.contains(&with_frag) {
             keys.push(with_frag);
         }
+        return;
     }
-    // Support removing query-dispatched items (e.g. `lpm remove "https://.../api?name=card"`)
-    // that were persisted under `<redacted_url>#<name>`.
+
+    let last_seg = url
+        .path_segments()
+        .and_then(|mut segs| segs.next_back())
+        .unwrap_or("");
+    let is_json_path = last_seg.ends_with(".json");
+
     if let Some((_, name_val)) = url
         .query_pairs()
         .find(|(k, v)| (k == "name" || k == "item") && !v.is_empty())
@@ -67,15 +88,25 @@ fn push_url_lookup_keys(keys: &mut Vec<String>, raw_url: &str) {
         if !keys.contains(&named_key) {
             keys.push(named_key);
         }
+        // Only fall back to bare `<redacted>` for `.json` paths (which do not
+        // auto-append `#<name>`). For non-`.json` query-dispatched endpoints
+        // like `/api?name=card`, never delete an unrelated bare `/api` record.
+        if is_json_path && !keys.contains(&redacted) {
+            keys.push(redacted);
+        }
+        return;
     }
+
     if !keys.contains(&redacted) {
-        keys.push(redacted);
+        keys.push(redacted.clone());
     }
+    *unique_fragment_prefix = Some(format!("{redacted}#"));
 }
 
-fn manifest_lookup_keys(package: &str) -> (Vec<String>, bool) {
+fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
     let require_shadcn_origin = package.starts_with("shadcn:");
     let mut keys = Vec::new();
+    let mut unique_fragment_prefix = None;
     if !require_shadcn_origin {
         keys.push(package.to_string());
         if let Ok(name) = lpm_common::PackageName::parse(package) {
@@ -88,16 +119,20 @@ fn manifest_lookup_keys(package: &str) -> (Vec<String>, bool) {
     if let Some(rest) = package.strip_prefix("shadcn:") {
         let trimmed = rest.trim();
         if starts_with_http_scheme_ci(trimmed) {
-            push_url_lookup_keys(&mut keys, trimmed);
+            push_url_lookup_keys(&mut keys, trimmed, &mut unique_fragment_prefix);
         } else if trimmed.starts_with('@') {
             keys.push(trimmed.to_string());
         } else if !trimmed.is_empty() {
             keys.push(format!("@shadcn/{trimmed}"));
         }
     } else if starts_with_http_scheme_ci(package) {
-        push_url_lookup_keys(&mut keys, package);
+        push_url_lookup_keys(&mut keys, package, &mut unique_fragment_prefix);
     }
-    (keys, require_shadcn_origin)
+    ManifestLookupSpec {
+        keys,
+        require_shadcn_origin,
+        unique_fragment_prefix,
+    }
 }
 
 enum FileRemoval {
@@ -3129,16 +3164,44 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     crate::install_recovery::enable_source_recovery();
     let (mut state, state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
-    let (lookup_keys, require_shadcn_origin) = manifest_lookup_keys(package);
-    let package_key = lookup_keys.into_iter().find(|key| {
-        state.package(key).is_some_and(|record| {
-            !require_shadcn_origin
-                || record
-                    .source
-                    .as_ref()
-                    .is_some_and(|origin| origin.kind == "shadcn")
-        })
-    });
+    let lookup = manifest_lookup_spec(package);
+    let matches_origin = |record: &AddedSourceRecord| {
+        !lookup.require_shadcn_origin
+            || record
+                .source
+                .as_ref()
+                .is_some_and(|origin| origin.kind == "shadcn")
+    };
+    let mut package_key = lookup
+        .keys
+        .into_iter()
+        .find(|key| state.package(key).is_some_and(matches_origin));
+    if package_key.is_none()
+        && let Some(prefix) = &lookup.unique_fragment_prefix
+    {
+        let mut candidates: Vec<String> = state
+            .packages
+            .iter()
+            .filter(|(k, record)| k.starts_with(prefix) && matches_origin(record))
+            .map(|(k, _)| k.clone())
+            .collect();
+        candidates.sort();
+        match candidates.len() {
+            0 => {}
+            1 => package_key = candidates.into_iter().next(),
+            _ => {
+                return Err(LpmError::SourcePackage(format!(
+                    "multiple tracked shadcn items match '{}': {}; specify the exact item with #<name>",
+                    lpm_common::sanitize_terminal_inline(prefix.trim_end_matches('#')),
+                    candidates
+                        .iter()
+                        .map(|c| lpm_common::sanitize_terminal_inline(c).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        }
+    }
     let Some(root_package_key) = package_key else {
         return Ok(LockedRemoveResult::empty());
     };
@@ -3215,7 +3278,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
 
     // Plan the root package and all cascading orphaned transitive packages
     // inside ONE atomic transaction so any failure rolls back the entire cascade.
-    let mut queue = std::collections::VecDeque::from([root_package_key]);
+    let mut queue = std::collections::VecDeque::from([root_package_key.clone()]);
     let mut processed: HashSet<String> = HashSet::new();
     let mut all_file_removals: Vec<PlannedFileRemoval> = Vec::new();
     let mut all_backup_mutations: Vec<PlannedBackupMutation> = Vec::new();
@@ -3291,12 +3354,15 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             retained.source = record.source.clone();
             retained.required_by = record.required_by.clone();
             retained.transitive = record.transitive;
-            // Release this parent's `requiredBy` lock on other records so a
-            // locally edited parent never permanently deadlocks removing its
-            // dependencies, while leaving those dependencies intact on disk
-            // (no automatic cascade while retained files remain).
-            for other_record in state.packages.values_mut() {
-                other_record.required_by.remove(&current_key);
+            // When the user explicitly removed this retained root package,
+            // release its `requiredBy` lock on other records so it cannot
+            // permanently deadlock removing its dependencies manually. During
+            // transitive cascade, keep the retained item's `requiredBy` edges
+            // intact so shared dependencies it still imports are never deleted.
+            if current_key == root_package_key {
+                for other_record in state.packages.values_mut() {
+                    other_record.required_by.remove(&current_key);
+                }
             }
             state.packages.insert(current_key, retained);
         } else {

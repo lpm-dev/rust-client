@@ -505,6 +505,13 @@ fn reconcile_stale_source_files(
             continue;
         }
         let current_digest = match std::fs::symlink_metadata(&destination) {
+            Ok(meta) if lpm_common::is_symlink_or_junction(&meta) || !meta.is_file() => {
+                // Never follow symlinks or open special files during stale cleanup;
+                // preserve the entry so user-replaced symlinks/directories stay untouched.
+                tracked_files.push((manifest_path.clone(), file.clone()));
+                reconciled.push(kept(manifest_path, true));
+                continue;
+            }
             Ok(_) => Some(crate::added_sources_state::digest_file(&destination)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(LpmError::Io(error)),
@@ -1958,10 +1965,6 @@ async fn run_locked(
         output::info(&lpm_common::sanitize_terminal_inline(&line));
     }
 
-    // Routed metadata fetch.
-    // - AddTarget::Lpm → lpm.dev metadata API (LpmWorker route, forced
-    //   by `@lpm.dev/` prefix in `RouteTable::route_for_package`).
-    // - AddTarget::Npm → routed npm metadata via .npmrc / NpmDirect /
     if let Ok((existing_state, _)) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)
         && let Some(existing) = existing_state.package(&target.json_name())
@@ -1974,6 +1977,10 @@ async fn run_locked(
         )));
     }
 
+    // Routed metadata fetch.
+    // - AddTarget::Lpm → lpm.dev metadata API (LpmWorker route, forced
+    //   by `@lpm.dev/` prefix in `RouteTable::route_for_package`).
+    // - AddTarget::Npm → routed npm metadata via .npmrc / NpmDirect /
     //   LpmWorker per the route table.
     let mut metadata = match &target {
         AddTarget::Lpm(pkg) => client.get_package_metadata(pkg).await?,

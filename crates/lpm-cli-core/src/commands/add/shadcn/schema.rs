@@ -161,9 +161,25 @@ impl RegistryItem {
     }
 
     pub fn validate(&self, source_label: &str) -> Result<(), LpmError> {
-        if self.name.trim().is_empty() {
+        const MAX_ITEM_NAME_LEN: usize = 128;
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() {
             return Err(LpmError::SourcePackage(format!(
                 "shadcn registry item from '{source_label}' is missing a non-empty 'name'"
+            )));
+        }
+        if self.name != trimmed
+            || self.name.len() > MAX_ITEM_NAME_LEN
+            || self.name.contains("..")
+            || !self.name.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '@' | ':')
+            })
+        {
+            return Err(LpmError::SourcePackage(format!(
+                "shadcn registry item from '{source_label}' has an invalid 'name' '{}'",
+                lpm_common::sanitize_terminal_inline(
+                    &self.name.chars().take(64).collect::<String>()
+                )
             )));
         }
         if self.item_type.requires_shadcn_init() {

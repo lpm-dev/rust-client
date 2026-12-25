@@ -101,6 +101,7 @@ fn format_host_for_url(host: &str) -> String {
 pub struct ShadcnHttpClient {
     remote: reqwest::Client,
     loopback: reqwest::Client,
+    exempt_proxy_hosts: Arc<HashSet<String>>,
 }
 
 impl ShadcnHttpClient {
@@ -109,7 +110,9 @@ impl ShadcnHttpClient {
         let remote = lpm_http::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(FETCH_TIMEOUT)
-            .dns_resolver(Arc::new(GlobalIpOnlyResolver { exempt_proxy_hosts }))
+            .dns_resolver(Arc::new(GlobalIpOnlyResolver {
+                exempt_proxy_hosts: Arc::clone(&exempt_proxy_hosts),
+            }))
             .build()
             .map_err(|error| {
                 LpmError::Network(format!("failed to initialize shadcn HTTP client: {error}"))
@@ -125,7 +128,11 @@ impl ShadcnHttpClient {
                     "failed to initialize shadcn loopback HTTP client: {error}"
                 ))
             })?;
-        Ok(Self { remote, loopback })
+        Ok(Self {
+            remote,
+            loopback,
+            exempt_proxy_hosts,
+        })
     }
 
     fn client_for(&self, url: &Url) -> &reqwest::Client {
@@ -137,36 +144,47 @@ impl ShadcnHttpClient {
     }
 }
 
-/// Extracts normalized hostnames of user-configured HTTP/HTTPS proxies so
-/// `GlobalIpOnlyResolver` does not block corporate/local proxies whose own
-/// hostnames resolve to private or loopback addresses.
+/// Extracts normalized hostnames of active HTTPS proxies mirroring
+/// `lpm_http::client_builder()` proxy precedence so `GlobalIpOnlyResolver`
+/// allows dialing a configured proxy without exempting inactive env vars.
 fn configured_proxy_hosts() -> HashSet<String> {
     let mut hosts = HashSet::new();
-    for key in [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        lpm_http::LPM_SESSION_PROXY_ENV,
-    ] {
-        let Ok(raw) = std::env::var(key) else {
-            continue;
-        };
+    let parse_proxy_host = |raw: &str| -> Option<String> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed == lpm_http::LPM_SESSION_PROXY_DIRECT {
-            continue;
+        if trimmed.is_empty() {
+            return None;
         }
         let with_scheme = if trimmed.contains("://") {
             trimmed.to_string()
         } else {
             format!("http://{trimmed}")
         };
-        if let Ok(parsed) = Url::parse(&with_scheme)
-            && let Some(host) = parsed.host_str()
+        Url::parse(&with_scheme)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(super::trust::normalize_host))
+    };
+
+    // Match `lpm_http::apply_nested_session_proxy`: when `LPM_SESSION_PROXY` is
+    // set, it overrides all standard proxy environment variables.
+    if let Ok(raw) = std::env::var(lpm_http::LPM_SESSION_PROXY_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if trimmed != lpm_http::LPM_SESSION_PROXY_DIRECT
+                && let Some(host) = parse_proxy_host(trimmed)
+            {
+                hosts.insert(host);
+            }
+            return hosts;
+        }
+    }
+
+    // `ShadcnHttpClient::remote` only sends `https://` requests, so never
+    // exempt `HTTP_PROXY` / `http_proxy`.
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(raw) = std::env::var(key)
+            && let Some(host) = parse_proxy_host(&raw)
         {
-            hosts.insert(super::trust::normalize_host(host));
+            hosts.insert(host);
         }
     }
     hosts
@@ -343,6 +361,11 @@ pub fn validate_url_syntax(
 
     match url.scheme() {
         "https" => {
+            if is_explicit_loopback_hostname(&origin.host) || origin.host.ends_with(".localhost") {
+                return Err(LpmError::SourcePackage(format!(
+                    "refusing shadcn registry request to private or non-global address '{redacted}'"
+                )));
+            }
             if let Ok(ip) = parse_host_ip(host_str)
                 && !is_globally_routable_ip(ip)
             {
@@ -492,6 +515,19 @@ fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
     true
 }
 
+async fn ensure_host_globally_routable(host: &str, display_url: &str) -> Result<(), LpmError> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
+        .await
+        .map_err(|_| LpmError::SourcePackage(format!("{SSRF_BLOCKED_MARKER}: '{display_url}'")))?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|addr| !is_globally_routable_ip(addr.ip())) {
+        return Err(LpmError::SourcePackage(format!(
+            "{SSRF_BLOCKED_MARKER}: '{display_url}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Fetches a shadcn `registry-item.json` with SSRF protection, DNS validation,
 /// redirect auth/query stripping, secret scrubbing, and a 5 MiB streaming body cap.
 pub async fn fetch_registry_item(
@@ -502,7 +538,7 @@ pub async fn fetch_registry_item(
     allowed_loopback_origin: Option<&UrlOrigin>,
     allow_any_loopback_http: bool,
     secrets_to_scrub: &[String],
-) -> Result<(RegistryItem, String, String), LpmError> {
+) -> Result<(RegistryItem, String, String, usize), LpmError> {
     let (bytes, final_display_url) = fetch_json_bytes(
         http,
         url,
@@ -514,8 +550,9 @@ pub async fn fetch_registry_item(
         secrets_to_scrub,
     )
     .await?;
+    let raw_bytes = bytes.len();
     let (item, digest) = RegistryItem::parse_and_digest(&bytes, &final_display_url)?;
-    Ok((item, digest, final_display_url))
+    Ok((item, digest, final_display_url, raw_bytes))
 }
 
 /// Fetches the public shadcn registry directory (`registries.json`).
@@ -558,11 +595,16 @@ pub fn official_item_url(style: Option<&str>, item_name: &str) -> Result<Url, Lp
     if let Ok(override_url) = std::env::var("LPM_SHADCN_REGISTRY_URL") {
         let trimmed = override_url.trim();
         if !trimmed.is_empty() {
-            let mut rendered = trimmed.replace("{style}", &encoded_style);
-            rendered = if rendered.contains("{name}") {
-                rendered.replace("{name}", &encoded_name)
+            let with_style = trimmed.replace("{style}", &encoded_style);
+            let rendered = if with_style.contains("{name}") {
+                with_style.replace("{name}", &encoded_name)
+            } else if let Some((before_query, query)) = with_style.split_once('?') {
+                format!(
+                    "{}/{encoded_name}.json?{query}",
+                    before_query.trim_end_matches('/')
+                )
             } else {
-                format!("{}/{encoded_name}.json", rendered.trim_end_matches('/'))
+                format!("{}/{encoded_name}.json", with_style.trim_end_matches('/'))
             };
             return validate_top_level_url(&rendered);
         }
@@ -673,7 +715,8 @@ async fn fetch_json_bytes(
         initial_url,
         allowed_loopback_origin,
         allow_any_loopback_http,
-    )?;
+    )
+    .map_err(|err| LpmError::SourcePackage(scrub_secrets(&err.to_string(), secrets_to_scrub)))?;
 
     let mut current_url = initial_url.clone();
     let mut current_display = initial_display_url.to_string();
@@ -681,6 +724,16 @@ async fn fetch_json_bytes(
     let mut send_custom_headers = true;
 
     for hop in 0..=MAX_REDIRECTS {
+        // Prevent a target/redirect URL whose host matches an exempt proxy
+        // host from bypassing `GlobalIpOnlyResolver` (e.g. under `NO_PROXY`).
+        if current_url.scheme() == "https"
+            && let Some(host) = current_url.host_str()
+            && http
+                .exempt_proxy_hosts
+                .contains(&super::trust::normalize_host(host))
+        {
+            ensure_host_globally_routable(host, &current_display).await?;
+        }
         let client = http.client_for(&current_url);
 
         let mut header_map = HeaderMap::new();
@@ -751,7 +804,9 @@ async fn fetch_json_bytes(
                     "refusing HTTPS-to-HTTP redirect from '{current_display}' to '{next_display}'"
                 )));
             }
-            validate_url_syntax(&next_url, allowed_loopback_origin, false)?;
+            validate_url_syntax(&next_url, allowed_loopback_origin, false).map_err(|err| {
+                LpmError::SourcePackage(scrub_secrets(&err.to_string(), secrets_to_scrub))
+            })?;
             let _ = next_url.set_username("");
             let _ = next_url.set_password(None);
             send_custom_headers = false;
@@ -945,7 +1000,7 @@ mod tests {
         headers.insert("Authorization".to_string(), "Bearer top-secret".to_string());
 
         let display = redact_url_for_storage(&start);
-        let (item, _, _) = fetch_registry_item(
+        let (item, _, _, _) = fetch_registry_item(
             &http,
             &start,
             &display,

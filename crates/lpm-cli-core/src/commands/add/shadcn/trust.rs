@@ -430,12 +430,12 @@ pub fn configured_lpm_origins(client_base_url: &str) -> BTreeSet<UrlOrigin> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum TemplateSegment<'a> {
+pub(super) enum TemplateSegment<'a> {
     Literal(&'a str),
     EnvVar(&'a str),
 }
 
-fn parse_env_template(input: &str) -> Result<Vec<TemplateSegment<'_>>, LpmError> {
+pub(super) fn parse_env_template(input: &str) -> Result<Vec<TemplateSegment<'_>>, LpmError> {
     let mut segments = Vec::new();
     let mut rest = input;
     while let Some(start) = rest.find("${") {
@@ -464,24 +464,18 @@ fn parse_env_template(input: &str) -> Result<Vec<TemplateSegment<'_>>, LpmError>
     Ok(segments)
 }
 
-/// Scrubs any resolved secret strings (raw, URL-encoded, and path-encoded forms,
-/// longest-first) from `text`.
+/// Scrubs any resolved secret strings (raw, slash-normalized, and arbitrarily
+/// percent-encoded forms regardless of hex case, longest-first) from `text`.
 pub fn scrub_secrets(text: &str, secrets: &[String]) -> String {
-    let mut candidates: Vec<String> = Vec::with_capacity(secrets.len() * 3);
+    let mut candidates: Vec<String> = Vec::with_capacity(secrets.len() * 2);
     for secret in secrets {
         if secret.is_empty() {
             continue;
         }
         candidates.push(secret.clone());
-        let encoded = urlencoding::encode(secret).into_owned();
-        if encoded != *secret {
-            candidates.push(encoded);
-        }
-        // `reqwest::Url::parse` percent-encodes path characters (spaces, quotes,
-        // non-ASCII, etc.) while leaving characters like `+`, `=`, `@` literal.
-        let path_encoded = percent_encode_for_url_path(secret);
-        if path_encoded != *secret && !candidates.contains(&path_encoded) {
-            candidates.push(path_encoded);
+        // WHATWG URL parsing converts `\` in HTTP(S) paths to `/`.
+        if secret.contains('\\') {
+            candidates.push(secret.replace('\\', "/"));
         }
     }
     candidates.sort_by_key(|s| std::cmp::Reverse(s.len()));
@@ -489,31 +483,91 @@ pub fn scrub_secrets(text: &str, secrets: &[String]) -> String {
 
     let mut out = text.to_string();
     for needle in &candidates {
-        if !needle.is_empty() && out.contains(needle.as_str()) {
+        if needle.is_empty() {
+            continue;
+        }
+        if out.contains(needle.as_str()) {
             out = out.replace(needle.as_str(), "[REDACTED]");
         }
+        out = replace_percent_encoded_occurrences(&out, needle.as_bytes(), "[REDACTED]");
     }
     out
 }
 
-fn percent_encode_for_url_path(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        let needs_encode = *byte <= 0x20
-            || *byte >= 0x7f
-            || matches!(
-                *byte,
-                b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}' | b'\\'
-            );
-        if needs_encode {
-            out.push('%');
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Replaces every occurrence of `needle` inside `haystack` where bytes of
+/// `haystack` may be arbitrarily percent-encoded (`%XX`, case-insensitive).
+fn replace_percent_encoded_occurrences(haystack: &str, needle: &[u8], replacement: &str) -> String {
+    if needle.is_empty() || !haystack.as_bytes().contains(&b'%') {
+        return haystack.to_string();
+    }
+    let raw = haystack.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut orig_start: Vec<usize> = Vec::with_capacity(raw.len());
+    let mut orig_end: Vec<usize> = Vec::with_capacity(raw.len());
+
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let (Some(hi), Some(lo)) =
+                (decode_hex_nibble(raw[i + 1]), decode_hex_nibble(raw[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            orig_start.push(i);
+            orig_end.push(i + 3);
+            i += 3;
         } else {
-            out.push(*byte as char);
+            decoded.push(raw[i]);
+            orig_start.push(i);
+            orig_end.push(i + 1);
+            i += 1;
         }
     }
+
+    if decoded.len() < needle.len() {
+        return haystack.to_string();
+    }
+
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    while pos + needle.len() <= decoded.len() {
+        if &decoded[pos..pos + needle.len()] == needle {
+            let start = orig_start[pos];
+            let end = orig_end[pos + needle.len() - 1];
+            // Only replace on UTF-8 char boundaries in the original haystack.
+            if haystack.is_char_boundary(start) && haystack.is_char_boundary(end) {
+                spans.push((start, end));
+                pos += needle.len();
+                continue;
+            }
+        }
+        pos += 1;
+    }
+
+    if spans.is_empty() {
+        return haystack.to_string();
+    }
+
+    let mut out = String::with_capacity(haystack.len());
+    let mut copied = 0;
+    for (start, end) in spans {
+        if start < copied {
+            continue;
+        }
+        out.push_str(&haystack[copied..start]);
+        out.push_str(replacement);
+        copied = end;
+    }
+    out.push_str(&haystack[copied..]);
     out
 }
 
