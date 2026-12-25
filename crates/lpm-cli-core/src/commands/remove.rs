@@ -25,6 +25,25 @@ fn manifest_lookup_keys(package: &str) -> Vec<String> {
             keys.push(scoped);
         }
     }
+    if let Some(rest) = package.strip_prefix("shadcn:") {
+        let trimmed = rest.trim();
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            if let Ok(url) = reqwest::Url::parse(trimmed) {
+                keys.push(crate::commands::add::shadcn::redact_url_for_storage(&url));
+            }
+        } else if trimmed.starts_with('@') {
+            keys.push(trimmed.to_string());
+        } else if !trimmed.is_empty() {
+            keys.push(format!("@shadcn/{trimmed}"));
+        }
+    } else if (package.starts_with("https://") || package.starts_with("http://"))
+        && let Ok(url) = reqwest::Url::parse(package)
+    {
+        let redacted = crate::commands::add::shadcn::redact_url_for_storage(&url);
+        if redacted != package {
+            keys.push(redacted);
+        }
+    }
     keys
 }
 
@@ -3022,7 +3041,7 @@ pub async fn run(project_dir: &Path, package: &str, json_output: bool) -> Result
     }
     let result = crate::commands::install::workspace_lockfile::scope_member_project_mutation(
         project_dir,
-        run_locked(project_dir, package),
+        run_locked_with_orphans(project_dir, package),
     )
     .await?;
     let dependency_skills = result.removed_package_skills.then(|| {
@@ -3052,7 +3071,40 @@ fn guarded_file_error(kind: std::io::ErrorKind, message: String) -> LpmError {
     }
 }
 
-async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveResult, LpmError> {
+async fn run_locked_with_orphans(
+    project_dir: &Path,
+    package: &str,
+) -> Result<LockedRemoveResult, LpmError> {
+    let (mut aggregate, mut queue) = run_locked(project_dir, package).await?;
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(package.to_string());
+    while let Some(orphan_key) = queue.pop_front() {
+        if !visited.insert(orphan_key.clone()) {
+            continue;
+        }
+        let (part, more) = run_locked(project_dir, &orphan_key).await?;
+        aggregate.removed.extend(part.removed);
+        aggregate.preserved.extend(part.preserved);
+        aggregate
+            .originals_elsewhere
+            .extend(part.originals_elsewhere);
+        aggregate
+            .dependencies_removed
+            .extend(part.dependencies_removed);
+        aggregate.cleaned_directories += part.cleaned_directories;
+        aggregate.removed_package_skills |= part.removed_package_skills;
+        if aggregate.kept_skills.is_none() {
+            aggregate.kept_skills = part.kept_skills;
+        }
+        queue.extend(more);
+    }
+    Ok(aggregate)
+}
+
+async fn run_locked(
+    project_dir: &Path,
+    package: &str,
+) -> Result<(LockedRemoveResult, std::collections::VecDeque<String>), LpmError> {
     crate::install_recovery::enable_source_recovery();
     let (mut state, state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
@@ -3060,7 +3112,10 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         .into_iter()
         .find(|key| state.package(key).is_some());
     let Some(package_key) = package_key else {
-        return Ok(LockedRemoveResult::empty());
+        return Ok((
+            LockedRemoveResult::empty(),
+            std::collections::VecDeque::new(),
+        ));
     };
     if !state_snapshot.exists() {
         return Err(LpmError::ProjectFile(format!(
@@ -3176,6 +3231,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         .iter()
         .map(|planned| planned.manifest_path.clone())
         .collect();
+    let mut orphaned_transitive = std::collections::VecDeque::new();
     if !retained.files.is_empty() {
         let retained_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
             retained.files.keys().map(PathBuf::as_path),
@@ -3189,6 +3245,15 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         retained.dependencies.clear();
         retained.skill_package_short = None;
         state.packages.insert(package_key.clone(), retained);
+    } else {
+        for (other_key, other_record) in &mut state.packages {
+            if other_record.required_by.remove(&package_key)
+                && other_record.transitive
+                && other_record.required_by.is_empty()
+            {
+                orphaned_transitive.push_back(other_key.clone());
+            }
+        }
     }
     let owned_directory_cleanup =
         plan_owned_directory_cleanup(&canonical_project, &record, &mut state, &removable_files)?;
@@ -3376,15 +3441,18 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     manifest_transaction.commit();
     removal_transaction.commit();
     directory_cleanup.commit();
-    Ok(LockedRemoveResult {
-        removed,
-        preserved,
-        originals_elsewhere,
-        dependencies_removed,
-        cleaned_directories,
-        kept_skills,
-        removed_package_skills,
-    })
+    Ok((
+        LockedRemoveResult {
+            removed,
+            preserved,
+            originals_elsewhere,
+            dependencies_removed,
+            cleaned_directories,
+            kept_skills,
+            removed_package_skills,
+        },
+        orphaned_transitive,
+    ))
 }
 
 fn render_result(

@@ -2078,6 +2078,9 @@ async fn async_main(
                 no_install_deps,
                 skills,
                 no_skills,
+                shadcn,
+                from,
+                allow_registry_env,
                 alias,
                 target,
                 no_engine_strict,
@@ -2093,6 +2096,11 @@ async fn async_main(
             let path = path
                 .map(|path| project_relative_path(&invocation_dir, &cwd, std::path::Path::new(&path)));
             let skills = lpm_skills_config::LpmSkillsPreference::from_cli(skills, no_skills);
+            let source_origin = if shadcn {
+                commands::add::AddSourceOrigin::Shadcn
+            } else {
+                from
+            };
             commands::add::run(
                 &client,
                 &cwd,
@@ -2105,6 +2113,8 @@ async fn async_main(
                 no_install_deps,
                 skills,
                 no_engine_strict,
+                source_origin,
+                &allow_registry_env,
                 alias.as_deref(),
                 target.as_deref(),
             )

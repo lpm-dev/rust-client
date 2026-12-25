@@ -1,0 +1,29 @@
+---
+source: tests/workflows/tests/harnesses/../add_shadcn.rs
+expression: body
+---
+{
+  "success": true,
+  "package": {
+    "name": "<SHADCN_URL>/r/button.json",
+    "version": "sha256-<DIGEST>",
+    "ecosystem": "js",
+    "source": {
+      "kind": "shadcn",
+      "url": "<SHADCN_URL>/r/button.json",
+      "itemDigest": "sha256-<DIGEST>"
+    }
+  },
+  "target": "src/components",
+  "files_copied": 1,
+  "files_skipped": 0,
+  "files": [
+    {
+      "source": "registry/new-york-v4/ui/button.tsx",
+      "destination": "src/components/ui/button.tsx",
+      "action": "create"
+    }
+  ],
+  "dependencies_installed": 0,
+  "warnings": []
+}

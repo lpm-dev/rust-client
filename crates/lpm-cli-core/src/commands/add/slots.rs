@@ -18,18 +18,7 @@ const MAX_TSCONFIG_TOTAL_EDGES: usize = 256;
 pub enum DestinationSlot {
     Ui,
     Components,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "staged for shadcn registry and lpm.config.json slot delivery"
-        )
-    )]
     Hooks,
-    #[expect(
-        dead_code,
-        reason = "staged for shadcn registry and lpm.config.json slot delivery"
-    )]
     Lib,
     Utils,
     Styles,
@@ -73,7 +62,6 @@ impl DestinationSlot {
 #[serde(rename_all = "camelCase")]
 pub struct ComponentsJson {
     #[serde(default)]
-    #[expect(dead_code, reason = "staged for shadcn registry consumer")]
     pub style: Option<String>,
     #[serde(default)]
     #[expect(dead_code, reason = "staged for shadcn registry consumer")]
@@ -92,10 +80,6 @@ pub struct ComponentsJson {
     #[serde(default)]
     pub aliases: ComponentsAliases,
     #[serde(default)]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "staged for shadcn registry consumer")
-    )]
     pub registries: BTreeMap<String, ComponentsRegistryEntry>,
 }
 
@@ -202,10 +186,6 @@ impl ComponentsRegistryEntry {
 /// Reads and strictly parses `<project_dir>/components.json` if present.
 ///
 /// Returns `Ok(None)` when `components.json` does not exist.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for shadcn registry consumer")
-)]
 pub fn load_components_json(project_dir: &Path) -> Result<Option<ComponentsJson>, LpmError> {
     let path = project_dir.join("components.json");
     let (raw, _) = match lpm_common::read_text_regular_file_capped_with_metadata(

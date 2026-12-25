@@ -18,17 +18,20 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The in-memory state's version: that of the newest `.lpm/added-sources.json`.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 /// The committed record's name, at the project root.
 pub const FILENAME: &str = "lpm-sources.json";
 /// The committed record's format version while no package in it holds
-/// saved answers or non-default remembered paths, so older `lpm` keeps
-/// reading those projects.
+/// saved answers, non-default remembered paths, or source-origin metadata, so
+/// older `lpm` keeps reading those projects.
 const RECORD_SCHEMA_VERSION: u32 = 1;
 /// The format version of a record that holds saved answers without remembered paths.
 const RECORD_SCHEMA_VERSION_WITH_ANSWERS: u32 = 2;
 /// The format version of a record that holds non-default remembered install or slot paths.
 const RECORD_SCHEMA_VERSION_WITH_PATHS: u32 = 3;
+/// The format version of a record that holds external source origin metadata
+/// (such as shadcn registry URLs and item digests) or `requiredBy` edges.
+const RECORD_SCHEMA_VERSION_WITH_SOURCE_ORIGIN: u32 = 4;
 const LEGACY_FILENAME: &str = "added-sources.json";
 const BACKUP_DIRECTORY: &str = "added-source-backups";
 
@@ -88,6 +91,34 @@ pub struct AddedSourceRecord {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub slot_paths: BTreeMap<String, PathBuf>,
+    /// External source origin metadata (present for shadcn registry items).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<AddedSourceOrigin>,
+    /// Other tracked source records that depend on this record (for example,
+    /// via shadcn `registryDependencies`), so `lpm remove` keeps shared items
+    /// intact while dependents remain.
+    #[serde(
+        default,
+        rename = "requiredBy",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub required_by: BTreeSet<String>,
+    /// Whether this record was installed solely as a transitive dependency
+    /// rather than requested directly by the user.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transitive: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddedSourceOrigin {
+    pub kind: String,
+    pub url: String,
+    pub item_digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +252,29 @@ impl AddedSourcesState {
         if let Some(entry) = self.packages.get_mut(package) {
             entry.install_path = install_path;
             entry.slot_paths = slot_paths;
+        }
+    }
+
+    pub fn record_source_origin(
+        &mut self,
+        package: &str,
+        origin: AddedSourceOrigin,
+        required_by: impl IntoIterator<Item = String>,
+        direct: bool,
+    ) {
+        if let Some(entry) = self.packages.get_mut(package) {
+            let was_direct = entry.source.is_some() && !entry.transitive;
+            entry.source = Some(origin);
+            for parent in required_by {
+                if parent != package {
+                    entry.required_by.insert(parent);
+                }
+            }
+            if direct || was_direct {
+                entry.transitive = false;
+            } else {
+                entry.transitive = !entry.required_by.is_empty();
+            }
         }
     }
 }
@@ -971,6 +1025,9 @@ fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError>
                         config: lpm_source_config::Answers::new(),
                         install_path: None,
                         slot_paths: BTreeMap::new(),
+                        source: None,
+                        required_by: BTreeSet::new(),
+                        transitive: false,
                     },
                 )
             })
@@ -1135,6 +1192,12 @@ struct SourcesRecordPackage {
     install_path: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     slot_paths: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<AddedSourceOrigin>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    required_by: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    transitive: bool,
 }
 
 /// A delivered file. `originalDigest` and `originalMode` describe the file
@@ -1193,10 +1256,17 @@ fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
                     .iter()
                     .map(|(slot, path)| Ok((slot.clone(), portable_dir_path(path)?)))
                     .collect::<Result<BTreeMap<_, _>, LpmError>>()?,
+                source: record.source.clone(),
+                required_by: record.required_by.clone(),
+                transitive: record.transitive,
             },
         );
     }
-    let schema_version = if packages
+    let schema_version = if packages.values().any(|package| {
+        package.source.is_some() || !package.required_by.is_empty() || package.transitive
+    }) {
+        RECORD_SCHEMA_VERSION_WITH_SOURCE_ORIGIN
+    } else if packages
         .values()
         .any(|package| package.install_path.is_some() || !package.slot_paths.is_empty())
     {
@@ -1287,6 +1357,9 @@ fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError
                     .map(|(slot, path)| Ok((slot.clone(), native_dir_path(path)?)))
                     .collect::<Result<BTreeMap<_, _>, String>>()
                     .map_err(invalid)?,
+                source: entry.source,
+                required_by: entry.required_by,
+                transitive: entry.transitive,
             },
         );
     }
@@ -1325,6 +1398,12 @@ struct SourcesRecordPackageSkillVersion {
     _install_path: serde::de::IgnoredAny,
     #[serde(default, rename = "slotPaths")]
     _slot_paths: serde::de::IgnoredAny,
+    #[serde(default, rename = "source")]
+    _source: serde::de::IgnoredAny,
+    #[serde(default, rename = "requiredBy")]
+    _required_by: serde::de::IgnoredAny,
+    #[serde(default, rename = "transitive")]
+    _transitive: serde::de::IgnoredAny,
 }
 
 fn parse_record_skill_versions(
@@ -1347,12 +1426,13 @@ fn check_record_schema_version(path: &Path, version: u32) -> Result<(), LpmError
         RECORD_SCHEMA_VERSION
             | RECORD_SCHEMA_VERSION_WITH_ANSWERS
             | RECORD_SCHEMA_VERSION_WITH_PATHS
+            | RECORD_SCHEMA_VERSION_WITH_SOURCE_ORIGIN
     ) {
         return Ok(());
     }
     Err(LpmError::SourcePackage(format!(
         "{} uses schema version {version} but this lpm binary reads versions \
-         {RECORD_SCHEMA_VERSION} through {RECORD_SCHEMA_VERSION_WITH_PATHS}",
+         {RECORD_SCHEMA_VERSION} through {RECORD_SCHEMA_VERSION_WITH_SOURCE_ORIGIN}",
         path.display(),
     )))
 }
@@ -1603,7 +1683,7 @@ mod tests {
     fn skill_versions_reject_an_unknown_schema_or_field() {
         let dir = tempdir().unwrap();
         for record in [
-            r#"{"schemaVersion":4,"packages":{}}"#,
+            r#"{"schemaVersion":5,"packages":{}}"#,
             r#"{"schemaVersion":1,"packages":{"p":{"version":"1.0.0","skils":"o.p"}}}"#,
         ] {
             std::fs::write(dir.path().join(FILENAME), record).unwrap();

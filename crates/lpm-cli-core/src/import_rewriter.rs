@@ -320,13 +320,6 @@ pub fn collect_bare_specifiers(content: &str, author_alias: Option<&str>) -> Has
 ///
 /// Relative specifiers (`./`, `../`, `.`, `..`) and protocol-relative URLs
 /// (`//`) are left unchanged.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "multi-prefix rewriting helper consumed by shadcn registry and multi-slot delivery"
-    )
-)]
 pub fn rewrite_imports_with_prefix_map(
     content: &str,
     prefix_map: &[(String, String)],
