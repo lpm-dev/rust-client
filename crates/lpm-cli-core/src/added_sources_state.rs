@@ -1044,57 +1044,57 @@ fn parse_state_skill_versions(path: &Path, bytes: &[u8]) -> Result<PackageSkillV
 /// Writes the state to `lpm-sources.json`, or removes the record when no
 /// package remains, and removes the earlier `.lpm/added-sources.json`.
 pub fn write_state(project_dir: &Path, state: &AddedSourcesState) -> Result<(), LpmError> {
-    write_state_returning_bytes(project_dir, state).map(|_| ())
+    if ensure_state_directory(project_dir, false)?.is_some() {
+        let legacy = legacy_state_path(project_dir);
+        ensure_regular_or_missing(&legacy, "added-source state")?;
+    }
+    let _ = write_primary_state(project_dir, state)?;
+    remove_legacy_state(project_dir)
 }
 
-/// Like [`write_state`], returning the exact bytes written to `lpm-sources.json`
-/// (or `None` when the file was removed) so callers can arm transaction guards
-/// in memory without re-reading disk.
-pub fn write_state_returning_bytes(
+/// Writes or removes `lpm-sources.json` only (without touching the legacy
+/// `.lpm/added-sources.json`), returning the exact bytes written (or `None`
+/// when removed) so callers can update transaction guards before legacy cleanup.
+pub fn write_primary_state(
     project_dir: &Path,
     state: &AddedSourcesState,
 ) -> Result<Option<Vec<u8>>, LpmError> {
     let path = state_path(project_dir);
     ensure_regular_or_missing(&path, "source package record")?;
-    let legacy = if ensure_state_directory(project_dir, false)?.is_some() {
-        let legacy = legacy_state_path(project_dir);
-        ensure_regular_or_missing(&legacy, "added-source state")?;
-        Some(legacy)
-    } else {
-        None
-    };
-    let written_bytes = if state.packages.is_empty() {
+    if state.packages.is_empty() {
         match crate::install_recovery::remove_source(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(LpmError::Io(error)),
         }
-        None
-    } else {
-        let mut body = serde_json::to_vec_pretty(&to_record(state)?).map_err(|error| {
-            LpmError::Internal(format!("failed to serialize {FILENAME}: {error}"))
-        })?;
-        body.push(b'\n');
-        if body.len() as u64 > lpm_common::STATE_FILE_SIZE_CAP_BYTES {
-            return Err(LpmError::SourcePackage(format!(
-                "{FILENAME} exceeds the {} byte size limit",
-                lpm_common::STATE_FILE_SIZE_CAP_BYTES
-            )));
-        }
-        crate::install_recovery::write_source_with(&path, Some(0o644), |file| {
-            file.write_all(&body)
-        })
+        return Ok(None);
+    }
+    let mut body = serde_json::to_vec_pretty(&to_record(state)?)
+        .map_err(|error| LpmError::Internal(format!("failed to serialize {FILENAME}: {error}")))?;
+    body.push(b'\n');
+    if body.len() as u64 > lpm_common::STATE_FILE_SIZE_CAP_BYTES {
+        return Err(LpmError::SourcePackage(format!(
+            "{FILENAME} exceeds the {} byte size limit",
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES
+        )));
+    }
+    crate::install_recovery::write_source_with(&path, Some(0o644), |file| file.write_all(&body))
         .map_err(LpmError::Io)?;
-        Some(body)
-    };
-    if let Some(legacy) = legacy {
+    Ok(Some(body))
+}
+
+/// Validates and removes the legacy `.lpm/added-sources.json` file if present.
+pub fn remove_legacy_state(project_dir: &Path) -> Result<(), LpmError> {
+    if ensure_state_directory(project_dir, false)?.is_some() {
+        let legacy = legacy_state_path(project_dir);
+        ensure_regular_or_missing(&legacy, "added-source state")?;
         match crate::install_recovery::remove_source(&legacy) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(LpmError::Io(error)),
         }
     }
-    Ok(written_bytes)
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]

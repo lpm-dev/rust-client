@@ -635,20 +635,36 @@ fn reconcile_stale_dependencies(
     Ok(removed)
 }
 
-fn guard_written_source_state_paths(
+fn write_and_guard_source_state(
+    project_dir: &Path,
+    state: &crate::added_sources_state::AddedSourcesState,
     state_paths: &[PathBuf; 2],
-    written_state_bytes: Option<&[u8]>,
+    had_legacy_state: &mut bool,
     transaction: &mut crate::manifest_tx::ManifestTransaction,
 ) -> Result<(), LpmError> {
     let [current_path, legacy_path] = state_paths;
-    match written_state_bytes {
+    let written_state_bytes = crate::added_sources_state::write_primary_state(project_dir, state)?;
+    // Update `lpm-sources.json`'s guard immediately after writing it so that
+    // if legacy cleanup fails next, rollback still reverts our own write.
+    match written_state_bytes.as_deref() {
         Some(bytes) => transaction.restore_only_if_unchanged(current_path, bytes),
         None => transaction.restore_only_if_missing(current_path),
     }
     .map_err(LpmError::Io)?;
-    transaction
-        .restore_only_if_missing(legacy_path)
-        .map_err(LpmError::Io)?;
+    if *had_legacy_state {
+        transaction
+            .verify_guarded_path(legacy_path)
+            .map_err(|error| {
+                LpmError::ProjectFile(format!(
+                    "project files changed during the transaction: {error}"
+                ))
+            })?;
+        crate::added_sources_state::remove_legacy_state(project_dir)?;
+        transaction
+            .restore_only_if_missing(legacy_path)
+            .map_err(LpmError::Io)?;
+        *had_legacy_state = false;
+    }
     Ok(())
 }
 
@@ -2244,16 +2260,18 @@ async fn run_locked(
     // they were open stops the add instead of being overwritten, and arming
     // the guard immediately protects concurrent edits made during dependency
     // installation or skill fetches.
+    let mut had_legacy_state = false;
     for (path, bytes) in added_sources_state_snapshot.files {
+        if path == added_sources_state_paths[1] && bytes.is_some() {
+            had_legacy_state = true;
+        }
         match bytes {
             Some(bytes) => {
                 let guard_bytes = bytes.clone();
                 tx.snapshot_path_with_bytes_if_unchanged(&path, bytes)
                     .and_then(|()| tx.restore_only_if_unchanged(&path, &guard_bytes))
             }
-            None => tx
-                .snapshot_optional_path_with_bytes(&path, None)
-                .and_then(|()| tx.restore_only_if_missing(&path)),
+            None => tx.snapshot_missing_path_if_unchanged(&path),
         }
         .map_err(|error| {
             LpmError::Io(std::io::Error::new(
@@ -2932,11 +2950,11 @@ async fn run_locked(
             ))
         })?;
     }
-    let written_state_bytes =
-        crate::added_sources_state::write_state_returning_bytes(project_dir, &added_sources_state)?;
-    guard_written_source_state_paths(
+    write_and_guard_source_state(
+        project_dir,
+        &added_sources_state,
         &added_sources_state_paths,
-        written_state_bytes.as_deref(),
+        &mut had_legacy_state,
         &mut tx,
     )?;
 
@@ -2972,17 +2990,13 @@ async fn run_locked(
                         ))
                     })?;
                 }
-                let provenance_result = crate::added_sources_state::write_state_returning_bytes(
+                let provenance_result = write_and_guard_source_state(
                     project_dir,
                     &added_sources_state,
-                )
-                .and_then(|written_bytes| {
-                    guard_written_source_state_paths(
-                        &added_sources_state_paths,
-                        written_bytes.as_deref(),
-                        &mut tx,
-                    )
-                });
+                    &added_sources_state_paths,
+                    &mut had_legacy_state,
+                    &mut tx,
+                );
                 if let Err(error) = provenance_result {
                     let warning = format!(
                         "package skills for {short_name} were materialized, but their cleanup provenance could not be recorded: {error}"

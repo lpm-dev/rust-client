@@ -708,16 +708,16 @@ async fn run_selected_workspace_install(
         let enclosing_mutation_coordinator =
             workspace_lockfile::active_mutation_coordinator(&workspace.root);
         let commits_lockfile = enclosing_mutation_coordinator.is_none();
-        let dedupe_capture_only_early = options
+        let dedupe_capture_only = options
             .dedupe_options
             .as_ref()
             .is_some_and(|opts| opts.output_mode == super::InstallOutputMode::CaptureOnly);
         let initial_lockfile_fingerprint =
-            (commits_lockfile && !workspace_frozen && !dedupe_capture_only_early)
+            (commits_lockfile && !workspace_frozen && !dedupe_capture_only)
                 .then(|| {
                     workspace_lockfile::capture_workspace_lockfile_fingerprint(
                         &workspace.root,
-                        !workspace_frozen,
+                        true,
                     )
                 })
                 .transpose()?;
@@ -832,10 +832,6 @@ async fn run_selected_workspace_install(
             .dedupe_options
             .as_ref()
             .is_some_and(|opts| opts.output_mode != super::InstallOutputMode::Full);
-        let dedupe_capture_only = options
-            .dedupe_options
-            .as_ref()
-            .is_some_and(|opts| opts.output_mode == super::InstallOutputMode::CaptureOnly);
         let lockfile_replay_ready = if dedupe_bypasses_lockfile || dedupe_skip_workspace_mutation {
             false
         } else {
@@ -1511,7 +1507,7 @@ async fn run_selected_workspace_install(
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
         workspace_project_state_coordinator.commit();
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
-            workspace_lockfile::remove_member_lockfiles(&legacy_importers);
+            workspace_lockfile::remove_member_lockfiles(&workspace.root, &legacy_importers);
         }
         // Run deferred root lifecycle scripts (postinstall/prepare) after lockfile
         // and node_modules commit, matching single-project install so a failing

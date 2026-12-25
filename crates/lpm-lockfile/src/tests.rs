@@ -2459,8 +2459,11 @@ fn a_lockfile_that_cannot_be_read_keeps_the_io_kind_and_path_through_every_reade
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(LOCKFILE_NAME);
     std::fs::create_dir(&path).unwrap();
-    let read_failure = lpm_common::read_text_file_capped(&path, TOML_LOCKFILE_SIZE_CAP_BYTES)
-        .expect_err("a directory is not a readable lockfile");
+    let read_failure = lpm_common::read_text_regular_file_capped_with_metadata(
+        &path,
+        TOML_LOCKFILE_SIZE_CAP_BYTES,
+    )
+    .expect_err("a directory is not a readable lockfile");
     assert_ne!(read_failure.kind(), std::io::ErrorKind::Other);
 
     for (reader, result) in [

@@ -1659,7 +1659,7 @@ pub(super) fn capture_workspace_lockfile_fingerprint(
         lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES
     };
     crate::manifest_tx::PathFingerprint::from_path_following_capped(&path, cap).map_err(|error| {
-        LpmError::ProjectFile(format!(
+        LpmError::Lockfile(format!(
             "failed to fingerprint workspace lockfile {}: {error}",
             path.display()
         ))
@@ -2149,7 +2149,15 @@ pub async fn scope_member_install<F, T>(project_dir: &Path, future: F) -> Result
 where
     F: Future<Output = Result<T, LpmError>>,
 {
-    scope_member_install_with_options(project_dir, future, true, false, false, true).await
+    scope_member_install_with_options(
+        project_dir,
+        future,
+        true,
+        false,
+        false,
+        super::FrozenLockfileMode::Never,
+    )
+    .await
 }
 
 pub async fn scope_member_install_with_options<F, T>(
@@ -2158,7 +2166,7 @@ pub async fn scope_member_install_with_options<F, T>(
     require_projection: bool,
     allow_conflict_repair: bool,
     json_output: bool,
-    guard_lockfile: bool,
+    frozen_lockfile: super::FrozenLockfileMode,
 ) -> Result<T, LpmError>
 where
     F: Future<Output = Result<T, LpmError>>,
@@ -2169,7 +2177,7 @@ where
         require_projection,
         allow_conflict_repair,
         json_output,
-        guard_lockfile,
+        frozen_lockfile,
     )
     .await
 }
@@ -2181,8 +2189,15 @@ pub async fn scope_member_source_delivery<F, T>(
 where
     F: Future<Output = Result<T, LpmError>>,
 {
-    scope_member_install_with_projection_requirement(project_dir, future, false, true, false, true)
-        .await
+    scope_member_install_with_projection_requirement(
+        project_dir,
+        future,
+        false,
+        true,
+        false,
+        super::FrozenLockfileMode::Never,
+    )
+    .await
 }
 
 async fn scope_member_install_with_projection_requirement<F, T>(
@@ -2191,7 +2206,7 @@ async fn scope_member_install_with_projection_requirement<F, T>(
     require_projection: bool,
     allow_conflict_repair: bool,
     json_output: bool,
-    guard_lockfile: bool,
+    frozen_lockfile: super::FrozenLockfileMode,
 ) -> Result<T, LpmError>
 where
     F: Future<Output = Result<T, LpmError>>,
@@ -2271,7 +2286,17 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?;
         let legacy_lockfiles = legacy_lockfile_paths(&legacy_importers);
-        let initial_lockfile_fingerprint = guard_lockfile
+        let has_any_lockfile = || {
+            workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file()
+                || legacy_importers
+                    .iter()
+                    .any(|(_, path)| path.join(lpm_lockfile::LOCKFILE_NAME).is_file())
+        };
+        let member_frozen = frozen_lockfile == super::FrozenLockfileMode::Always
+            || (frozen_lockfile == super::FrozenLockfileMode::Auto
+                && super::install_running_in_ci()
+                && decide_auto_frozen(&workspace.root, has_any_lockfile()));
+        let initial_lockfile_fingerprint = (!member_frozen)
             .then(|| capture_workspace_lockfile_fingerprint(&workspace.root, allow_conflict_repair))
             .transpose()?;
         super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
@@ -2319,7 +2344,7 @@ where
             )
             .await?;
         if remove_legacy_importers {
-            remove_member_lockfiles(&legacy_importers);
+            remove_member_lockfiles(&workspace.root, &legacy_importers);
         }
         Ok(result)
     };
@@ -2466,7 +2491,7 @@ where
             )
             .await?;
         if remove_legacy_importers {
-            remove_member_lockfiles(&legacy_importers);
+            remove_member_lockfiles(&workspace.root, &legacy_importers);
         }
         Ok(result)
     };
@@ -2697,13 +2722,23 @@ pub(super) fn importer_key(root: &Path, target: &Path) -> Result<String, LpmErro
     Ok(importer)
 }
 
-pub(super) fn remove_member_lockfiles(importers: &[(String, PathBuf)]) {
+pub(super) fn remove_member_lockfiles(workspace_root: &Path, importers: &[(String, PathBuf)]) {
+    let root_lockfile = workspace_root.join(lpm_lockfile::LOCKFILE_NAME);
+    let root_symlink_target = std::fs::symlink_metadata(&root_lockfile)
+        .ok()
+        .filter(lpm_common::is_symlink_or_junction)
+        .and_then(|_| std::fs::canonicalize(&root_lockfile).ok());
     for (_, member_path) in importers {
         for name in [
             lpm_lockfile::LOCKFILE_NAME,
             lpm_lockfile::OBSOLETE_BINARY_LOCKFILE_NAME,
         ] {
             let path = member_path.join(name);
+            if let Some(target) = &root_symlink_target
+                && std::fs::canonicalize(&path).ok().as_ref() == Some(target)
+            {
+                continue;
+            }
             if let Err(error) = std::fs::remove_file(&path)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -4731,6 +4766,40 @@ mod tests {
             std::fs::read_to_string(&lockfile_path)
                 .unwrap()
                 .contains("# edited before parse")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_preserves_symlinked_root_lockfile_target_in_member_or_lockb() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        let member_lock = member.join(lpm_lockfile::LOCKFILE_NAME);
+        let root_lock = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        lpm_lockfile::Lockfile::new()
+            .write_all(&member_lock)
+            .unwrap();
+        std::os::unix::fs::symlink(&member_lock, &root_lock).unwrap();
+
+        remove_member_lockfiles(dir.path(), &[("packages/app".to_string(), member)]);
+        assert!(
+            member_lock.exists(),
+            "member lockfile targeted by root lpm.lock symlink must not be deleted"
+        );
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let lockb = dir2
+            .path()
+            .join(lpm_lockfile::OBSOLETE_BINARY_LOCKFILE_NAME);
+        let root_lock2 = dir2.path().join(lpm_lockfile::LOCKFILE_NAME);
+        lpm_lockfile::Lockfile::new().write_to_file(&lockb).unwrap();
+        std::os::unix::fs::symlink(&lockb, &root_lock2).unwrap();
+
+        lpm_lockfile::remove_obsolete_binary_lockfile(&root_lock2).unwrap();
+        assert!(
+            lockb.exists(),
+            "lpm.lockb targeted by root lpm.lock symlink must not be deleted"
         );
     }
 }

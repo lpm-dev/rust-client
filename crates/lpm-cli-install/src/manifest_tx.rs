@@ -154,11 +154,7 @@ impl PathFingerprint {
                     Err(error) => Err(error),
                 }
             }
-            Self::File(expected) => match (max_bytes, follow_symlinks) {
-                (Some(limit), true) => expected.matches_path_following_capped(path, limit),
-                (Some(limit), false) => expected.matches_path_capped(path, limit),
-                (None, _) => expected.matches_path(path),
-            },
+            Self::File(expected) => expected.matches_path_inner(path, max_bytes, follow_symlinks),
         }
     }
 }
@@ -179,10 +175,6 @@ impl FileFingerprint {
 
     fn from_path(path: &Path) -> std::io::Result<Option<Self>> {
         Self::from_path_inner(path, None, false)
-    }
-
-    fn from_path_capped(path: &Path, max_bytes: u64) -> std::io::Result<Option<Self>> {
-        Self::from_path_inner(path, Some(max_bytes), false)
     }
 
     fn from_path_following_capped(path: &Path, max_bytes: u64) -> std::io::Result<Option<Self>> {
@@ -278,19 +270,18 @@ impl FileFingerprint {
         }))
     }
 
+    fn matches_path_inner(
+        self,
+        path: &Path,
+        max_bytes: Option<u64>,
+        follow_symlinks: bool,
+    ) -> std::io::Result<bool> {
+        Ok(Self::from_path_inner(path, max_bytes, follow_symlinks)?
+            .is_some_and(|current| current.len == self.len && current.sha256 == self.sha256))
+    }
+
     fn matches_path(self, path: &Path) -> std::io::Result<bool> {
-        Ok(Self::from_path(path)?
-            .is_some_and(|current| current.len == self.len && current.sha256 == self.sha256))
-    }
-
-    fn matches_path_capped(self, path: &Path, max_bytes: u64) -> std::io::Result<bool> {
-        Ok(Self::from_path_capped(path, max_bytes)?
-            .is_some_and(|current| current.len == self.len && current.sha256 == self.sha256))
-    }
-
-    fn matches_path_following_capped(self, path: &Path, max_bytes: u64) -> std::io::Result<bool> {
-        Ok(Self::from_path_following_capped(path, max_bytes)?
-            .is_some_and(|current| current.len == self.len && current.sha256 == self.sha256))
+        self.matches_path_inner(path, None, false)
     }
 }
 
@@ -650,6 +641,39 @@ impl ManifestTransaction {
         self.snapshot_optional_path_with_bytes(path, Some(original_bytes))
     }
 
+    pub fn snapshot_missing_path_if_unchanged(&mut self, path: &Path) -> std::io::Result<()> {
+        if let Some(&idx) = self.snapshot_indices.get(path) {
+            let expected = match self.snapshots[idx].restore_guard {
+                Some(guard) => guard,
+                None => self.snapshots[idx].original_fingerprint()?,
+            };
+            if expected != PathFingerprint::Missing {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{} changed since it was last snapshotted", path.display()),
+                ));
+            }
+        }
+        if !PathFingerprint::Missing.matches_path(path)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} changed since it was read", path.display()),
+            ));
+        }
+        if let Some(&idx) = self.snapshot_indices.get(path) {
+            self.snapshots[idx].restore_guard = Some(PathFingerprint::Missing);
+            return Ok(());
+        }
+        let idx = self.snapshots.len();
+        self.snapshots.push(SnapshotEntry {
+            path: path.to_path_buf(),
+            original: None,
+            restore_guard: Some(PathFingerprint::Missing),
+        });
+        self.snapshot_indices.insert(path.to_path_buf(), idx);
+        Ok(())
+    }
+
     pub fn invalidate_path_on_rollback(&mut self, path: PathBuf) {
         if !self.invalidate.contains(&path) {
             self.invalidate.push(path);
@@ -699,12 +723,6 @@ impl ManifestTransaction {
     }
 
     pub fn restore_only_if_missing(&mut self, path: &Path) -> std::io::Result<()> {
-        if !PathFingerprint::Missing.matches_path(path)? {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{} changed since it was read", path.display()),
-            ));
-        }
         let idx = *self.snapshot_indices.get(path).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -1471,14 +1489,28 @@ mod tests {
         let state = dir.path().join("lpm-sources.json");
 
         let mut tx = ManifestTransaction::snapshot_install_state(&[], &[], &[]).unwrap();
-        tx.snapshot_optional_path_with_bytes(&state, None).unwrap();
-        tx.restore_only_if_missing(&state).unwrap();
+        tx.snapshot_missing_path_if_unchanged(&state).unwrap();
 
         write(&state, b"concurrent");
         assert!(tx.verify_guarded_path(&state).is_err());
 
         // Rollback preserves the concurrently created file instead of deleting it.
         drop(tx);
+        assert_eq!(read(&state), b"concurrent");
+    }
+
+    #[test]
+    fn snapshot_missing_path_if_unchanged_preserves_preexisting_concurrent_file_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("lpm-sources.json");
+        write(&state, b"concurrent");
+
+        {
+            let mut tx = ManifestTransaction::snapshot_install_state(&[], &[], &[]).unwrap();
+            assert!(tx.snapshot_missing_path_if_unchanged(&state).is_err());
+        }
+
+        // Dropping the failed transaction must NOT delete the concurrently created file.
         assert_eq!(read(&state), b"concurrent");
     }
 
