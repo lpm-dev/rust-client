@@ -516,8 +516,7 @@ pub(super) fn plan_package(
                     }
                     if next_overwrites.len() == 1 {
                         let succ_i = next_overwrites[0];
-                        if (others[succ_i].4 == prev_f.installed_digest
-                            && prev_act == AddedSourceFileAction::Create)
+                        if others[succ_i].4 == prev_f.installed_digest
                             || (prev_act == AddedSourceFileAction::Overwrite
                                 && others[succ_i].4 == prev_f.backup_digest)
                         {
@@ -531,7 +530,6 @@ pub(super) fn plan_package(
                     }
                 }
             } else if !needs_relink
-                && action == "create"
                 && previous_file.is_some_and(|p| {
                     p.action.is_none()
                         && (p.backup_path.is_some()

@@ -3592,47 +3592,13 @@ async fn run_locked(
                         )?;
                     (action, backup_path, backup_digest, backup_mode, None)
                 }
-            } else if dest_existed {
-                let backup_path = crate::added_sources_state::backup_path_for_file(
-                    &package_state_key,
-                    &manifest_path,
-                );
-                let absolute_backup = project_root_canonical.join(&backup_path);
-                let backup_directories = absolute_backup
-                    .parent()
-                    .map(|directory| directories_to_create(&project_root_canonical, directory))
-                    .unwrap_or_default();
-                crate::install_recovery::record_source_directories(&backup_directories)?;
-                tx.remove_dirs_on_rollback(backup_directories);
-                tx.snapshot_optional_path(&absolute_backup)
-                    .map_err(|error| {
-                        LpmError::Io(std::io::Error::new(
-                            error.kind(),
-                            format!(
-                                "failed to snapshot source backup '{}': {error}",
-                                absolute_backup.display()
-                            ),
-                        ))
-                    })?;
-                let written_backup =
-                    crate::added_sources_state::write_backup(project_dir, &backup_path, dest_path)?;
-                tx.restore_only_if_current(&absolute_backup)
-                    .map_err(LpmError::Io)?;
-                let destination_snapshot =
-                    std::fs::File::open(&absolute_backup).map_err(LpmError::Io)?;
-                (
-                    crate::added_sources_state::AddedSourceFileAction::Overwrite,
-                    Some(backup_path),
-                    Some(written_backup.digest),
-                    written_backup.original_mode,
-                    Some(destination_snapshot),
-                )
             } else {
                 if !relinked_to_top
                     && previous_file.as_ref().is_some_and(|previous| {
-                        previous.backup_path.is_some()
-                            || previous.backup_digest.is_some()
-                            || previous.backup_mode.is_some()
+                        previous.action.is_none()
+                            && (previous.backup_path.is_some()
+                                || previous.backup_digest.is_some()
+                                || previous.backup_mode.is_some())
                     })
                 {
                     return Err(LpmError::SourcePackage(format!(
@@ -3640,13 +3606,53 @@ async fn run_locked(
                         manifest_path.display()
                     )));
                 }
-                (
-                    crate::added_sources_state::AddedSourceFileAction::Create,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
+                if dest_existed {
+                    let backup_path = crate::added_sources_state::backup_path_for_file(
+                        &package_state_key,
+                        &manifest_path,
+                    );
+                    let absolute_backup = project_root_canonical.join(&backup_path);
+                    let backup_directories = absolute_backup
+                        .parent()
+                        .map(|directory| directories_to_create(&project_root_canonical, directory))
+                        .unwrap_or_default();
+                    crate::install_recovery::record_source_directories(&backup_directories)?;
+                    tx.remove_dirs_on_rollback(backup_directories);
+                    tx.snapshot_optional_path(&absolute_backup)
+                        .map_err(|error| {
+                            LpmError::Io(std::io::Error::new(
+                                error.kind(),
+                                format!(
+                                    "failed to snapshot source backup '{}': {error}",
+                                    absolute_backup.display()
+                                ),
+                            ))
+                        })?;
+                    let written_backup = crate::added_sources_state::write_backup(
+                        project_dir,
+                        &backup_path,
+                        dest_path,
+                    )?;
+                    tx.restore_only_if_current(&absolute_backup)
+                        .map_err(LpmError::Io)?;
+                    let destination_snapshot =
+                        std::fs::File::open(&absolute_backup).map_err(LpmError::Io)?;
+                    (
+                        crate::added_sources_state::AddedSourceFileAction::Overwrite,
+                        Some(backup_path),
+                        Some(written_backup.digest),
+                        written_backup.original_mode,
+                        Some(destination_snapshot),
+                    )
+                } else {
+                    (
+                        crate::added_sources_state::AddedSourceFileAction::Create,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                }
             };
         // Write (rewritten text or copy binary)
         let snapshot_result = if let Some(snapshot) = destination_snapshot {
