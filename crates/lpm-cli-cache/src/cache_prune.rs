@@ -590,9 +590,20 @@ fn apply_plan(
         if !summary.registry_missing && !summary.registry_corrupt {
             // Promote any adopted object back to `objects/<segment>` before
             // deleting an orphaned `links/<key1>` that still backs another
-            // retained link entry (`links/<key2>`).
+            // retained link entry (`links/<key2>`). If a modified adopted
+            // package cannot be verified for promotion, keep its owning link
+            // directory rather than aborting the entire prune.
             for segment in &summary.adopted_objects_to_promote {
-                v2_store.promote_adopted_object_segment_for_prune(segment)?;
+                if let Err(err) = v2_store.promote_adopted_object_segment_for_prune(segment) {
+                    tracing::warn!(
+                        "cache prune: skipping orphan removal for unverifiable adopted object {segment}: {err}"
+                    );
+                    if let Some(owning_link) = v2_store.adopted_link_dir_for_segment(segment) {
+                        summary
+                            .link_entries_orphaned
+                            .retain(|dir| dir != &owning_link);
+                    }
+                }
             }
             add_removed_bytes(
                 &mut summary.bytes_freed_or_eligible,
@@ -3609,7 +3620,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn cache_prune_promotes_adopted_object_when_owning_link_pruned_and_sibling_survives() {
         let dir = tempfile::tempdir().unwrap();
         let lpm_home = dir.path().join("lpm-home");

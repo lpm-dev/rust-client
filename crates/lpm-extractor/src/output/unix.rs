@@ -332,11 +332,12 @@ impl OutputTree {
                 }
             }
         }
-        let remaining_components = match start_ancestor {
+        let mut remaining_components = match start_ancestor {
             Some(ancestor) => parent.strip_prefix(ancestor).unwrap_or(parent).components(),
             None => parent.components(),
-        };
-        for component in remaining_components {
+        }
+        .peekable();
+        while let Some(component) = remaining_components.next() {
             prefix.push(component);
             let name = CString::new(component.as_os_str().as_bytes()).map_err(invalid_path)?;
             let base = current.as_deref().unwrap_or(&self.root).as_raw_fd();
@@ -412,7 +413,23 @@ impl OutputTree {
                     .insert(prefix.clone(), DirectoryRecord { identity, created });
                 self.directory_identities.insert(identity, prefix.clone());
             }
-            current = Some(Arc::new(next));
+            let next_arc = Arc::new(next);
+            // Cache intermediate directories as well so sibling subtrees
+            // (e.g. `dist/cjs/*` followed by `dist/esm/*`) start at `dist`
+            // instead of re-opening from the extraction root.
+            if remaining_components.peek().is_some() {
+                let intermediate_name = c_path(&prefix)?;
+                self.recent_parents
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(Parent {
+                        path: prefix.clone(),
+                        name: intermediate_name,
+                        file: Arc::clone(&next_arc),
+                        identity,
+                    });
+            }
+            current = Some(next_arc);
         }
         if let Some(file) = current {
             self.parent = Some(Parent {

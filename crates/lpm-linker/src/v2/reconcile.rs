@@ -12,8 +12,8 @@ use super::V2Target;
 use super::keymap::KeyMap;
 use crate::LinkTarget;
 use crate::validation::{
-    ensure_project_node_modules_dir, ensure_real_dir_with_prefix,
-    is_safe_node_modules_entry_name as is_safe_root_link_name,
+    ensure_project_node_modules_dir, ensure_project_node_modules_dir_with_status,
+    ensure_real_dir_with_prefix, is_safe_node_modules_entry_name as is_safe_root_link_name,
 };
 
 /// Wipe legacy project link state so the v2 install starts clean.
@@ -195,6 +195,7 @@ pub(super) fn create_root_symlinks(
     store: &Store,
     key_map: &KeyMap,
     compatibility_links: &super::compat_island::CompatibilityLinks,
+    fresh_node_modules: bool,
 ) -> Result<usize, LpmError> {
     let nm = ensure_node_modules_dir(project_dir)?;
 
@@ -262,12 +263,13 @@ pub(super) fn create_root_symlinks(
         1
     };
 
+    let fast_create_only = fresh_node_modules && !has_duplicates;
     if workers <= 1 {
         for (root_name, target_path) in &items {
             link_path.clear();
             link_path.push(&nm);
             link_path.push(root_name);
-            reconcile_one_root_symlink(&link_path, target_path)?;
+            reconcile_one_root_symlink(&link_path, target_path, fast_create_only)?;
         }
         return Ok(items.len());
     }
@@ -294,7 +296,9 @@ pub(super) fn create_root_symlinks(
                 local_link.clear();
                 local_link.push(nm_ref);
                 local_link.push(root_name);
-                if let Err(err) = reconcile_one_root_symlink(&local_link, target_path) {
+                if let Err(err) =
+                    reconcile_one_root_symlink(&local_link, target_path, fast_create_only)
+                {
                     failed.store(true, Ordering::Relaxed);
                     return Err(err);
                 }
@@ -331,7 +335,24 @@ pub(super) fn create_root_symlinks(
     Ok(items.len())
 }
 
-fn reconcile_one_root_symlink(link_path: &Path, target_path: &Path) -> Result<(), LpmError> {
+fn reconcile_one_root_symlink(
+    link_path: &Path,
+    target_path: &Path,
+    fast_create_only: bool,
+) -> Result<(), LpmError> {
+    if fast_create_only {
+        match create_dir_symlink_or_junction(target_path, link_path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(LpmError::Store(format!(
+                    "virtual-store linker: failed to create root symlink {} → {}: {e}",
+                    link_path.display(),
+                    target_path.display()
+                )));
+            }
+        }
+    }
     let mut exists_on_disk = true;
     match std::fs::read_link(link_path) {
         Ok(existing) if lpm_common::link_targets_equivalent(&existing, link_path, target_path) => {
@@ -475,6 +496,14 @@ pub(super) fn ensure_node_modules_dir(project_dir: &Path) -> Result<PathBuf, Lpm
     let nm = project_dir.join("node_modules");
     ensure_project_node_modules_dir(&nm)?;
     Ok(nm)
+}
+
+pub(super) fn ensure_node_modules_dir_with_status(
+    project_dir: &Path,
+) -> Result<(PathBuf, bool), LpmError> {
+    let nm = project_dir.join("node_modules");
+    let created_fresh = ensure_project_node_modules_dir_with_status(&nm)?;
+    Ok((nm, created_fresh))
 }
 
 pub(super) fn ensure_link_parent_dir(

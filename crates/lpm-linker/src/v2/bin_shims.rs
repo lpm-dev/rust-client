@@ -74,10 +74,10 @@ fn recorded_member_shims(bin_dir: &Path) -> HashSet<String> {
         .collect()
 }
 
-fn ensure_bin_dir(bin_dir: &Path) -> Result<(), LpmError> {
+fn ensure_bin_dir(bin_dir: &Path) -> Result<bool, LpmError> {
     match bin_dir.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata) => {
-            return Ok(());
+            return Ok(false);
         }
         Ok(_) => {
             remove_node_modules_entry(bin_dir, "stale bin directory")?;
@@ -91,13 +91,27 @@ fn ensure_bin_dir(bin_dir: &Path) -> Result<(), LpmError> {
         }
     }
 
-    std::fs::create_dir_all(bin_dir).map_err(|e| {
-        LpmError::Store(format!(
-            "virtual-store linker: failed to create .bin/ at {}: {e}",
+    match std::fs::create_dir(bin_dir) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure_real_dir(bin_dir, "project .bin directory")?;
+            Ok(false)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(bin_dir).map_err(|e| {
+                LpmError::Store(format!(
+                    "virtual-store linker: failed to create .bin/ at {}: {e}",
+                    bin_dir.display()
+                ))
+            })?;
+            ensure_real_dir(bin_dir, "project .bin directory")?;
+            Ok(false)
+        }
+        Err(error) => Err(LpmError::Store(format!(
+            "virtual-store linker: failed to create .bin/ at {}: {error}",
             bin_dir.display()
-        ))
-    })?;
-    ensure_real_dir(bin_dir, "project .bin directory")
+        ))),
+    }
 }
 
 fn reconcile_bin_dir(bin_dir: &Path, desired: &HashSet<String>) -> Result<(), LpmError> {
@@ -308,21 +322,23 @@ fn emit_bin_specs(
     project_node_modules: &Path,
     specs: Vec<BinLinkSpec>,
 ) -> Result<usize, LpmError> {
-    ensure_bin_dir(bin_dir)?;
-    let desired: HashSet<String> = specs
-        .iter()
-        .map(|spec| {
-            #[cfg(unix)]
-            {
-                spec.cmd_name.clone()
-            }
-            #[cfg(windows)]
-            {
-                format!("{}.cmd", spec.cmd_name)
-            }
-        })
-        .collect();
-    reconcile_bin_dir(bin_dir, &desired)?;
+    let bin_dir_fresh = ensure_bin_dir(bin_dir)?;
+    if !bin_dir_fresh {
+        let desired: HashSet<String> = specs
+            .iter()
+            .map(|spec| {
+                #[cfg(unix)]
+                {
+                    spec.cmd_name.clone()
+                }
+                #[cfg(windows)]
+                {
+                    format!("{}.cmd", spec.cmd_name)
+                }
+            })
+            .collect();
+        reconcile_bin_dir(bin_dir, &desired)?;
+    }
 
     let mut link_path = PathBuf::with_capacity(bin_dir.as_os_str().len() + 64);
     let mut count = 0usize;
@@ -343,13 +359,45 @@ fn emit_bin_specs(
                     &spec.target,
                     project_node_modules,
                     &spec.unix_invocation,
+                    bin_dir_fresh,
                 )?;
             } else {
                 let relative = pathdiff::diff_paths(&spec.target, bin_dir)
                     .unwrap_or_else(|| spec.target.clone());
-                if std::fs::read_link(&link_path).is_ok_and(|existing| existing == relative) {
-                    count += 1;
-                    continue;
+                let create_direct = if bin_dir_fresh {
+                    true
+                } else {
+                    match std::fs::read_link(&link_path) {
+                        Ok(existing) if existing == relative => {
+                            count += 1;
+                            continue;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                        _ => false,
+                    }
+                };
+                if create_direct {
+                    match std::os::unix::fs::symlink(&relative, &link_path) {
+                        Ok(()) => {
+                            count += 1;
+                            continue;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if std::fs::read_link(&link_path)
+                                .is_ok_and(|existing| existing == relative)
+                            {
+                                count += 1;
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            return Err(LpmError::Store(format!(
+                                "virtual-store linker: failed to create bin shim {} → {}: {e}",
+                                link_path.display(),
+                                relative.display()
+                            )));
+                        }
+                    }
                 }
                 if link_path.symlink_metadata().is_ok() {
                     remove_node_modules_entry(&link_path, "stale bin shim")?;
@@ -385,49 +433,62 @@ fn emit_bin_specs(
                     }
                 };
             let cmd_path = bin_dir.join(format!("{}.cmd", spec.cmd_name));
-            match lpm_common::read_file_capped(&cmd_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES) {
-                Ok(existing) if existing == cmd_content.as_bytes() => {
-                    count += 1;
-                    continue;
+            let cold_write = if bin_dir_fresh {
+                true
+            } else {
+                match lpm_common::read_file_capped(&cmd_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+                {
+                    Ok(existing) if existing == cmd_content.as_bytes() => {
+                        count += 1;
+                        continue;
+                    }
+                    Err(lpm_common::BoundedReadError::NotFound { .. }) => true,
+                    _ => false,
                 }
-                Err(lpm_common::BoundedReadError::NotFound { .. }) => {
-                    // Cold write: create exclusively (`create_new`) so a
-                    // dangling symlink at `cmd_path` cannot be followed into an
-                    // arbitrary target while avoiding an upfront `lstat`.
-                    use std::io::Write as _;
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&cmd_path)
-                    {
-                        Ok(mut file) => {
-                            file.write_all(cmd_content.as_bytes()).map_err(|e| {
-                                LpmError::Store(format!(
-                                    "virtual-store linker: failed to write .cmd shim at {}: {e}",
-                                    cmd_path.display()
-                                ))
-                            })?;
+            };
+            if cold_write {
+                // Cold write: create exclusively (`create_new`) so a
+                // dangling symlink at `cmd_path` cannot be followed into an
+                // arbitrary target while avoiding an upfront `lstat`.
+                use std::io::Write as _;
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&cmd_path)
+                {
+                    Ok(mut file) => {
+                        file.write_all(cmd_content.as_bytes()).map_err(|e| {
+                            LpmError::Store(format!(
+                                "virtual-store linker: failed to write .cmd shim at {}: {e}",
+                                cmd_path.display()
+                            ))
+                        })?;
+                        count += 1;
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if lpm_common::read_file_capped(
+                            &cmd_path,
+                            lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+                        )
+                        .is_ok_and(|existing| existing == cmd_content.as_bytes())
+                        {
                             count += 1;
                             continue;
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            if cmd_path.symlink_metadata().is_ok() {
-                                remove_node_modules_entry(&cmd_path, "stale .cmd shim")?;
-                            }
-                        }
-                        Err(e) => {
-                            return Err(LpmError::Store(format!(
-                                "virtual-store linker: failed to write .cmd shim at {}: {e}",
-                                cmd_path.display()
-                            )));
+                        if cmd_path.symlink_metadata().is_ok() {
+                            remove_node_modules_entry(&cmd_path, "stale .cmd shim")?;
                         }
                     }
-                }
-                _ => {
-                    if cmd_path.symlink_metadata().is_ok() {
-                        remove_node_modules_entry(&cmd_path, "stale .cmd shim")?;
+                    Err(e) => {
+                        return Err(LpmError::Store(format!(
+                            "virtual-store linker: failed to write .cmd shim at {}: {e}",
+                            cmd_path.display()
+                        )));
                     }
                 }
+            } else if cmd_path.symlink_metadata().is_ok() {
+                remove_node_modules_entry(&cmd_path, "stale .cmd shim")?;
             }
             std::fs::write(&cmd_path, cmd_content).map_err(|e| {
                 LpmError::Store(format!(
@@ -1385,8 +1446,16 @@ fn write_unix_bin_wrapper(
     target: &Path,
     project_node_modules: Option<&Path>,
     invocation: &UnixBinInvocation,
+    fresh_bin_dir: bool,
 ) -> Result<(), LpmError> {
     let content = unix_bin_wrapper_content(target, project_node_modules, invocation);
+    if fresh_bin_dir {
+        match create_unix_bin_wrapper_exclusive(link_path, content.as_bytes()) {
+            Ok(()) => return Ok(()),
+            Err(ExclusiveWrapperError::AlreadyExists) => {}
+            Err(ExclusiveWrapperError::Fatal(error)) => return Err(error),
+        }
+    }
     let metadata = match link_path.symlink_metadata() {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1402,18 +1471,84 @@ fn write_unix_bin_wrapper(
     }) && lpm_common::read_file_capped(link_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
         .is_ok_and(|existing| existing == content.as_bytes())
     {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata
+            .as_ref()
+            .is_some_and(|m| m.permissions().mode() & 0o7777 == 0o755)
+        {
+            return Ok(());
+        }
         return set_unix_bin_shim_executable(link_path);
     }
     if metadata.is_some() {
         remove_node_modules_entry(link_path, "stale bin shim")?;
     }
-    std::fs::write(link_path, content).map_err(|e| {
-        LpmError::Store(format!(
+    match create_unix_bin_wrapper_exclusive(link_path, content.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(ExclusiveWrapperError::AlreadyExists) => {
+            remove_node_modules_entry(link_path, "stale bin shim")?;
+            std::fs::write(link_path, content).map_err(|e| {
+                LpmError::Store(format!(
+                    "virtual-store linker: failed to write bin shim at {}: {e}",
+                    link_path.display()
+                ))
+            })?;
+            set_unix_bin_shim_executable(link_path)
+        }
+        Err(ExclusiveWrapperError::Fatal(error)) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+enum ExclusiveWrapperError {
+    AlreadyExists,
+    Fatal(LpmError),
+}
+
+#[cfg(unix)]
+fn create_unix_bin_wrapper_exclusive(
+    link_path: &Path,
+    content: &[u8],
+) -> Result<(), ExclusiveWrapperError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    // Create non-executable first (`0o644`) so the shim only becomes
+    // executable after its full content is written; unlink on any error.
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(link_path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(ExclusiveWrapperError::AlreadyExists);
+        }
+        Err(e) => {
+            return Err(ExclusiveWrapperError::Fatal(LpmError::Store(format!(
+                "virtual-store linker: failed to write bin shim at {}: {e}",
+                link_path.display()
+            ))));
+        }
+    };
+    if let Err(e) = file.write_all(content) {
+        drop(file);
+        let _ = std::fs::remove_file(link_path);
+        return Err(ExclusiveWrapperError::Fatal(LpmError::Store(format!(
             "virtual-store linker: failed to write bin shim at {}: {e}",
             link_path.display()
-        ))
-    })?;
-    set_unix_bin_shim_executable(link_path)
+        ))));
+    }
+    if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o755)) {
+        drop(file);
+        let _ = std::fs::remove_file(link_path);
+        return Err(ExclusiveWrapperError::Fatal(LpmError::Store(format!(
+            "virtual-store linker: failed to mark bin shim executable at {}: {e}",
+            link_path.display()
+        ))));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -59,8 +59,17 @@ pub fn ensure_project_node_modules(project_dir: &Path) -> Result<(), LpmError> {
 }
 
 pub(crate) fn ensure_project_node_modules_dir(path: &Path) -> Result<(), LpmError> {
+    ensure_project_node_modules_dir_with_status(path).map(|_| ())
+}
+
+/// Create `path` or verify it is a real directory, returning `Ok(true)` only
+/// when this call freshly created the directory.
+pub(crate) fn ensure_project_node_modules_dir_with_status(path: &Path) -> Result<bool, LpmError> {
     match path.symlink_metadata() {
-        Ok(metadata) => validate_project_node_modules_metadata(path, &metadata),
+        Ok(metadata) => {
+            validate_project_node_modules_metadata(path, &metadata)?;
+            Ok(false)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::create_dir(path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -89,14 +98,15 @@ pub(crate) fn ensure_project_node_modules_dir(path: &Path) -> Result<(), LpmErro
 fn validate_project_node_modules_creation(
     path: &Path,
     result: std::io::Result<()>,
-) -> Result<(), LpmError> {
+) -> Result<bool, LpmError> {
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             let metadata = path
                 .symlink_metadata()
                 .map_err(|error| node_modules_io_error("inspect", path, error))?;
-            validate_project_node_modules_metadata(path, &metadata)
+            validate_project_node_modules_metadata(path, &metadata)?;
+            Ok(false)
         }
         Err(error) => Err(node_modules_io_error("create", path, error)),
     }

@@ -8862,7 +8862,8 @@ fn clone_preserved_fixture(
 ) {
     let dir = tempfile::tempdir().unwrap();
     let store =
-        Store::at_with_policies(dir.path(), policy, crate::SecurityAnalysisPolicy::Disabled);
+        Store::at_with_policies(dir.path(), policy, crate::SecurityAnalysisPolicy::Disabled)
+            .without_direct_link_rename();
     let tarball = build_test_tarball(&[
         ("package.json", br#"{"name":"cloned","version":"1.0.0"}"#),
         ("lib/index.js", b"module.exports = 'original';\n"),
@@ -8944,7 +8945,8 @@ fn a_link_cloned_from_a_reused_object_records_the_digests_from_its_record() {
         dir.path(),
         ObjectIntegrityPolicy::Source,
         crate::SecurityAnalysisPolicy::Disabled,
-    );
+    )
+    .without_direct_link_rename();
     drop(store);
 
     let entry = repopulate(&fresh_process, &object, &sri, &other_key);
@@ -9885,7 +9887,8 @@ fn a_cloned_link_whose_package_directory_was_swapped_for_a_look_alike_is_repaire
         dir.path(),
         ObjectIntegrityPolicy::Source,
         crate::SecurityAnalysisPolicy::Disabled,
-    );
+    )
+    .without_direct_link_rename();
     let tarball = build_test_tarball(&[
         ("package.json", br#"{"name":"swapped","version":"1.0.0"}"#),
         ("lib/index.js", b"module.exports = 'original';\n"),
@@ -11756,7 +11759,7 @@ fn warm_link_index_excludes_layout_override_and_restored_store_ctime_free_matche
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn ext4_direct_link_rename_adopts_reuses_copies_and_rejects_tampering() {
     use std::os::unix::fs::MetadataExt as _;
@@ -11889,7 +11892,7 @@ fn ext4_direct_link_rename_adopts_reuses_copies_and_rejects_tampering() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn ext4_direct_link_rename_concurrent_multi_store_handles_never_race() {
     let dir = tempfile::tempdir().unwrap();
@@ -11989,7 +11992,7 @@ fn ext4_direct_link_rename_concurrent_multi_store_handles_never_race() {
     let _ = tarball;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn ext4_direct_link_rename_disabled_when_security_analysis_enabled() {
     let dir = tempfile::tempdir().unwrap();
@@ -12004,7 +12007,7 @@ fn ext4_direct_link_rename_disabled_when_security_analysis_enabled() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn ext4_direct_link_rename_rejects_symlink_escape_in_adopted_relpath() {
     use std::os::unix::fs::symlink;
@@ -12058,7 +12061,7 @@ fn ext4_direct_link_rename_rejects_symlink_escape_in_adopted_relpath() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn ext4_direct_link_rename_ctime_bump_falls_back_to_content_integrity_and_heals() {
     use std::os::unix::fs::PermissionsExt;
@@ -12130,7 +12133,7 @@ fn ext4_direct_link_rename_ctime_bump_falls_back_to_content_integrity_and_heals(
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn ext4_fine_ctime_strict_snapshot_reuses_immediately_and_detects_immediate_tamper() {
     let dir = tempfile::tempdir().unwrap();
@@ -12251,7 +12254,7 @@ fn source_policy_timings_path_rejects_symlinked_object_dir() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn ext4_direct_link_rename_restored_lazy_object_misses_cleanly_without_trust_and_reuses_with_trust()
 {
@@ -12320,7 +12323,7 @@ fn ext4_direct_link_rename_restored_lazy_object_misses_cleanly_without_trust_and
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn ext4_direct_link_rename_replacing_stale_adopted_link_updates_object_record() {
     let dir = tempfile::tempdir().unwrap();
@@ -12573,7 +12576,7 @@ fn strict_non_racy_shallow_guard_reuses_without_fine_ctime_volume_and_does_not_d
     );
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn object_adopt_lock_forces_concurrent_process_to_copy_instead_of_clobbering_object_record() {
     let dir = tempfile::tempdir().unwrap();
@@ -12637,7 +12640,7 @@ fn object_adopt_lock_forces_concurrent_process_to_copy_instead_of_clobbering_obj
     );
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn self_adopted_warm_link_index_hits_and_invalidates_on_object_record_tamper() {
     let dir = tempfile::tempdir().unwrap();
@@ -12718,7 +12721,7 @@ fn self_adopted_warm_link_index_hits_and_invalidates_on_object_record_tamper() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn self_adopted_link_entry_files_honors_trust_restored_store() {
     let dir = tempfile::tempdir().unwrap();
@@ -12959,4 +12962,89 @@ fn windows_dependency_links_match_treats_plain_directory_as_stale_instead_of_err
         repaired.freshly_populated,
         "plain directory in dependency slot must be detected as stale and repaired"
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn adopted_object_strips_os_junk_for_second_key_copy_and_prune_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"os-junk-pkg","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'clean';\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let key1 = arc_key("os-junk-pkg", "1.0.0");
+    let entry1 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key1),
+            source_sri: sri.clone(),
+            object_dir: object.path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(
+        !object.path.exists(),
+        "direct-rename must adopt objects/<sri> into links/<key1>"
+    );
+    let pkg1_dir = link_entry_package_dir(&entry1.link_dir, &key1);
+
+    // Drop a Finder `.DS_Store` file into the adopted package root.
+    std::fs::write(pkg1_dir.join(".DS_Store"), b"finder-junk").unwrap();
+
+    // 1. Second-key copy must tolerate `.DS_Store`, strip it, and succeed offline.
+    let key2 = Arc::new(GraphKey::derive(
+        &GraphKeyInputs::new(
+            "os-junk-pkg",
+            "1.0.0",
+            PlatformTuple::current(),
+            LinkerModeTag::Isolated,
+        )
+        .with_root_link_names(Some(vec!["os-junk-alias".to_string()])),
+    ));
+    let entry2 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key2),
+            source_sri: sri,
+            object_dir: object.path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(entry2.freshly_populated);
+    assert!(
+        !pkg1_dir.join(".DS_Store").exists(),
+        "second-key copy should strip root-level .DS_Store from adopted source"
+    );
+
+    // 2. Drop `.DS_Store` again and verify prune promotion succeeds cleanly.
+    std::fs::write(pkg1_dir.join(".DS_Store"), b"finder-junk-again").unwrap();
+    let segment = object
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let promoted = store
+        .promote_adopted_object_segment_for_prune(&segment)
+        .unwrap();
+    assert!(
+        promoted,
+        "prune promotion must succeed after stripping .DS_Store"
+    );
+    assert!(object.path.join("index.js").is_file());
+    assert!(!object.path.join(".DS_Store").exists());
 }

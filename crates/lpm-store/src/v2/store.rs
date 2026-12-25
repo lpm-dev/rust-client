@@ -1083,6 +1083,8 @@ pub struct Store {
     allow_direct_link_rename: bool,
     #[cfg(target_os = "macos")]
     volume_is_apfs: Arc<std::sync::OnceLock<bool>>,
+    #[cfg(target_os = "macos")]
+    store_root_is_apfs: Arc<std::sync::OnceLock<bool>>,
     #[cfg(test)]
     object_publish_barriers: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
     #[cfg(test)]
@@ -1350,6 +1352,8 @@ impl Store {
             allow_direct_link_rename: true,
             #[cfg(target_os = "macos")]
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            store_root_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
@@ -1415,6 +1419,8 @@ impl Store {
             allow_direct_link_rename: true,
             #[cfg(target_os = "macos")]
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            store_root_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
@@ -1476,6 +1482,8 @@ impl Store {
             allow_direct_link_rename: true,
             #[cfg(target_os = "macos")]
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            store_root_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
@@ -1530,6 +1538,8 @@ impl Store {
             allow_direct_link_rename: true,
             #[cfg(target_os = "macos")]
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            store_root_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             object_publish_barriers: None,
             #[cfg(test)]
@@ -2233,6 +2243,12 @@ impl Store {
         if actual.metadata == record.tree_snapshot.metadata_integrity {
             return true;
         }
+        if super::tree_hash::compute_tree_metadata_integrity_ignoring_os_junk(adopted)
+            .is_ok_and(|clean| clean == record.tree_snapshot.metadata_integrity)
+        {
+            strip_root_os_junk_files(adopted);
+            return true;
+        }
         if trust_restored_store_enabled(policy)
             && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
                 == Some(actual.metadata_no_ctime.as_str())
@@ -2341,9 +2357,9 @@ impl Store {
 
     /// Whether this store may move freshly extracted scriptless objects
     /// directly into their first `links/<graph-key>` entry via `rename()` on
-    /// local Linux filesystems (`ext4`, `xfs`, `btrfs`, `zfs`, `bcachefs`,
-    /// `f2fs`, `overlayfs`, `tmpfs`) when `objects/` and `links/` share a
-    /// rename domain.
+    /// supported local filesystems (Linux `ext4`/`xfs`/`btrfs`/`zfs`/`bcachefs`/
+    /// `f2fs`/`overlayfs`/`tmpfs`, macOS `APFS`, and Windows `NTFS`/`ReFS`)
+    /// when `objects/` and `links/` share a rename domain.
     pub fn uses_direct_link_rename(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -2389,7 +2405,31 @@ impl Store {
             }
             // Reject distinct subvolumes/datasets (e.g. separate Btrfs
             // subvolumes or ZFS datasets for `objects/` and `links/`).
-            same_linux_device_if_both_present(&self.paths.objects_root(), &self.paths.links_root())
+            same_unix_device_if_both_present(&self.paths.objects_root(), &self.paths.links_root())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            #[cfg(test)]
+            if self.distrusts_clone_guards {
+                return false;
+            }
+            if !self.allow_direct_link_rename
+                || self.file_cas.is_some()
+                || self.object_integrity_policy != ObjectIntegrityPolicy::Source
+                || self.security_analysis_policy.is_enabled()
+                || clone_guards_distrusted()
+                || std::env::var_os("LPM_DISABLE_MACOS_DIRECT_RENAME").is_some()
+                || std::env::var_os("LPM_DISABLE_EXT4_DIRECT_RENAME").is_some()
+            {
+                return false;
+            }
+            let fs_ok = *self
+                .store_root_is_apfs
+                .get_or_init(|| macos_volume_is_apfs(self.paths.root()));
+            if !fs_ok {
+                return false;
+            }
+            same_unix_device_if_both_present(&self.paths.objects_root(), &self.paths.links_root())
         }
         #[cfg(windows)]
         {
@@ -2418,7 +2458,7 @@ impl Store {
                 &self.paths.links_root(),
             )
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             false
         }
@@ -2473,33 +2513,40 @@ impl Store {
         // promoting it back into `objects/<segment>`.
         let actual_metadata = compute_tree_metadata_integrities(&pkg_dir)?;
         if actual_metadata.metadata != record.tree_snapshot.metadata_integrity {
-            let restored_trusted = trust_restored_store_enabled(self.object_integrity_policy)
-                && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
-                    == Some(actual_metadata.metadata_no_ctime.as_str());
-            if restored_trusted {
-                record.tree_snapshot.metadata_integrity = actual_metadata.metadata;
-                record.tree_snapshot.metadata_integrity_no_ctime =
-                    Some(actual_metadata.metadata_no_ctime);
+            let os_junk_only =
+                super::tree_hash::compute_tree_metadata_integrity_ignoring_os_junk(&pkg_dir)
+                    .is_ok_and(|clean| clean == record.tree_snapshot.metadata_integrity);
+            if os_junk_only {
+                strip_root_os_junk_files(&pkg_dir);
             } else {
-                let has_tree_content_baseline = record.tree_snapshot.content_integrity
-                    != source_object_integrity(&record.source_sri);
-                if !has_tree_content_baseline {
-                    return Err(LpmError::Store(format!(
-                        "cache prune: refusing to promote unverifiable adopted object at {}",
-                        pkg_dir.display()
-                    )));
+                let restored_trusted = trust_restored_store_enabled(self.object_integrity_policy)
+                    && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
+                        == Some(actual_metadata.metadata_no_ctime.as_str());
+                if restored_trusted {
+                    record.tree_snapshot.metadata_integrity = actual_metadata.metadata;
+                    record.tree_snapshot.metadata_integrity_no_ctime =
+                        Some(actual_metadata.metadata_no_ctime);
+                } else {
+                    let has_tree_content_baseline = record.tree_snapshot.content_integrity
+                        != source_object_integrity(&record.source_sri);
+                    if !has_tree_content_baseline {
+                        return Err(LpmError::Store(format!(
+                            "cache prune: refusing to promote unverifiable adopted object at {}",
+                            pkg_dir.display()
+                        )));
+                    }
+                    let schema = record.tree_snapshot.content_schema();
+                    let actual_tree = compute_object_tree_integrities_for_schema(&pkg_dir, schema)?;
+                    if actual_tree.content != record.tree_snapshot.content_integrity {
+                        return Err(LpmError::Store(format!(
+                            "cache prune: refusing to promote tampered adopted object at {}",
+                            pkg_dir.display()
+                        )));
+                    }
+                    record.tree_snapshot.metadata_integrity = actual_tree.metadata;
+                    record.tree_snapshot.metadata_integrity_no_ctime =
+                        Some(actual_tree.metadata_no_ctime);
                 }
-                let schema = record.tree_snapshot.content_schema();
-                let actual_tree = compute_object_tree_integrities_for_schema(&pkg_dir, schema)?;
-                if actual_tree.content != record.tree_snapshot.content_integrity {
-                    return Err(LpmError::Store(format!(
-                        "cache prune: refusing to promote tampered adopted object at {}",
-                        pkg_dir.display()
-                    )));
-                }
-                record.tree_snapshot.metadata_integrity = actual_tree.metadata;
-                record.tree_snapshot.metadata_integrity_no_ctime =
-                    Some(actual_tree.metadata_no_ctime);
             }
         }
         if let Some(parent) = canonical.parent() {
@@ -2567,7 +2614,7 @@ impl Store {
     }
 
     /// Opt this store handle into or out of direct `objects/<sri>` -> `links/<key>`
-    /// rename adoption on non-reflink Linux volumes.
+    /// rename adoption on supported local volumes (Linux, macOS APFS, Windows).
     pub fn with_direct_link_rename(mut self, enabled: bool) -> Self {
         self.allow_direct_link_rename = enabled;
         self
@@ -5472,40 +5519,49 @@ impl Store {
                 }
                 let actual_metadata = compute_tree_metadata_integrities(&adopted_dir)?;
                 if actual_metadata.metadata != record.tree_snapshot.metadata_integrity {
-                    // Support `actions/cache` / tar restores that bump `st_ctime`
-                    // without modifying file bytes: verify against `metadata_no_ctime`
-                    // (when trusted) or full cryptographic `content_integrity`
-                    // (when a tree content baseline exists).
-                    let restored_trusted = trust_restored_store_enabled(policy)
-                        && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
-                            == Some(actual_metadata.metadata_no_ctime.as_str());
-                    if !restored_trusted {
-                        let has_tree_content_baseline = record.tree_snapshot.content_integrity
-                            != source_object_integrity(&record.source_sri);
-                        if !has_tree_content_baseline {
-                            remove_object_record_best_effort(&object_dir);
-                            return Err(LpmError::Store(format!(
-                                "virtual-store adopted object metadata mismatch at {}",
-                                adopted_dir.display()
-                            )));
+                    let os_junk_only =
+                        super::tree_hash::compute_tree_metadata_integrity_ignoring_os_junk(
+                            &adopted_dir,
+                        )
+                        .is_ok_and(|clean| clean == record.tree_snapshot.metadata_integrity);
+                    if os_junk_only {
+                        strip_root_os_junk_files(&adopted_dir);
+                    } else {
+                        // Support `actions/cache` / tar restores that bump `st_ctime`
+                        // without modifying file bytes: verify against `metadata_no_ctime`
+                        // (when trusted) or full cryptographic `content_integrity`
+                        // (when a tree content baseline exists).
+                        let restored_trusted = trust_restored_store_enabled(policy)
+                            && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
+                                == Some(actual_metadata.metadata_no_ctime.as_str());
+                        if !restored_trusted {
+                            let has_tree_content_baseline = record.tree_snapshot.content_integrity
+                                != source_object_integrity(&record.source_sri);
+                            if !has_tree_content_baseline {
+                                remove_object_record_best_effort(&object_dir);
+                                return Err(LpmError::Store(format!(
+                                    "virtual-store adopted object metadata mismatch at {}",
+                                    adopted_dir.display()
+                                )));
+                            }
+                            let schema = record.tree_snapshot.content_schema();
+                            let actual_tree =
+                                compute_object_tree_integrities_for_schema(&adopted_dir, schema)?;
+                            if actual_tree.content != record.tree_snapshot.content_integrity {
+                                remove_object_record_best_effort(&object_dir);
+                                return Err(LpmError::Store(format!(
+                                    "virtual-store adopted object metadata mismatch at {}",
+                                    adopted_dir.display()
+                                )));
+                            }
+                            // Content matches bit-for-bit (pure ctime/metadata shift);
+                            // heal `record.tree_snapshot` metadata digest so future
+                            // copies hit the fast metadata check.
+                            record.tree_snapshot.metadata_integrity = actual_tree.metadata;
+                            record.tree_snapshot.metadata_integrity_no_ctime =
+                                Some(actual_tree.metadata_no_ctime);
+                            let _ = replace_object_record(&object_dir, &record);
                         }
-                        let schema = record.tree_snapshot.content_schema();
-                        let actual_tree =
-                            compute_object_tree_integrities_for_schema(&adopted_dir, schema)?;
-                        if actual_tree.content != record.tree_snapshot.content_integrity {
-                            remove_object_record_best_effort(&object_dir);
-                            return Err(LpmError::Store(format!(
-                                "virtual-store adopted object metadata mismatch at {}",
-                                adopted_dir.display()
-                            )));
-                        }
-                        // Content matches bit-for-bit (pure ctime/metadata shift);
-                        // heal `record.tree_snapshot` metadata digest so future
-                        // copies hit the fast metadata check.
-                        record.tree_snapshot.metadata_integrity = actual_tree.metadata;
-                        record.tree_snapshot.metadata_integrity_no_ctime =
-                            Some(actual_tree.metadata_no_ctime);
-                        let _ = replace_object_record(&object_dir, &record);
                     }
                 }
                 if adopted_key_digest == graph_key.digest_hex() {
@@ -9072,6 +9128,21 @@ fn timed_volume_populate_permit() -> (VolumePopulatePermit, u64) {
     (permit, nanos_between(start, std::time::Instant::now()))
 }
 
+/// Best-effort removal of root-level OS file-manager junk files (`.DS_Store`,
+/// `Thumbs.db`, `desktop.ini`) from a verified adopted package directory before
+/// copying or promoting it. Only removes regular non-symlink files.
+fn strip_root_os_junk_files(dir: &Path) {
+    for name in [".DS_Store", "Thumbs.db", "desktop.ini"] {
+        let candidate = dir.join(name);
+        if candidate
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_file())
+        {
+            let _ = std::fs::remove_file(&candidate);
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn acquire_volume_populate_permit() -> VolumePopulatePermit {
     const MAX_SERIALIZED_VOLUME_POPULATE_WRITERS: usize = 2;
@@ -9109,7 +9180,7 @@ impl Store {
         }
         #[cfg(target_os = "macos")]
         {
-            macos_volume_is_apfs(self.paths.root())
+            macos_volume_is_apfs(self.paths.root()) && !self.uses_direct_link_rename()
         }
         // Native btrfs only when direct-link-rename is inactive (e.g. Tree
         // integrity policy or source analysis enabled): through overlayfs a
@@ -9295,7 +9366,7 @@ fn object_dir_is_cold_aged(dir: &Path) -> bool {
         .is_some_and(|age| age >= WARM_REFLINK_MIN_AGE)
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn acquire_paths_object_adopt_read_lock_or_readonly(
     paths: &StoreV2Paths,
     sri: &str,
@@ -9351,7 +9422,7 @@ fn acquire_paths_object_adopt_read_lock_or_readonly(
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn acquire_paths_object_adopt_read_lock_or_readonly(
     paths: &StoreV2Paths,
     sri: &str,
@@ -9436,8 +9507,8 @@ fn same_windows_volume_if_both_present(a: &Path, b: &Path) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn same_linux_device_if_both_present(a: &Path, b: &Path) -> bool {
+#[cfg(unix)]
+fn same_unix_device_if_both_present(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
         (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),

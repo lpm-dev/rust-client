@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
+import http2 from 'node:http2';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -67,9 +68,9 @@ function parseArgs(argv) {
           [
             'Usage: node scripts/release/pgo-train.mjs --lpm-bin <path> [options]',
             '',
-            'Runs a hermetic, offline PGO training workload against a local 127.0.0.1',
-            'synthetic npm registry (single-package + workspace monorepo with catalogs across',
-            'cold, fresh-warm, ci-warm, ci-cold, up-to-date, why, run, and startup paths).',
+            'Runs a hermetic, offline PGO training workload against a local HTTPS + HTTP/2',
+            'synthetic npm registry on localhost (single-package + workspace monorepo with catalogs',
+            'across cold, fresh-warm, ci-warm, ci-cold, up-to-date, why, run, and startup paths).',
             '',
             'Options:',
             '  --lpm-bin PATH         Executable to train',
@@ -497,15 +498,251 @@ function buildSyntheticCorpus() {
   return { packages, tarballs };
 }
 
+function derLength(len) {
+  if (len < 0x80) {
+    return Buffer.from([len]);
+  }
+  const bytes = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derTag(tag, content) {
+  const buf = Buffer.isBuffer(content) ? content : Buffer.concat(content);
+  return Buffer.concat([Buffer.from([tag]), derLength(buf.length), buf]);
+}
+
+function derSequence(items) {
+  return derTag(0x30, items);
+}
+
+function derSet(items) {
+  return derTag(0x31, items);
+}
+
+function derInteger(value) {
+  let buf;
+  if (Buffer.isBuffer(value)) {
+    buf = value;
+  } else {
+    let hex = value.toString(16);
+    if (hex.length % 2 !== 0) {
+      hex = `0${hex}`;
+    }
+    buf = Buffer.from(hex, 'hex');
+  }
+  let start = 0;
+  while (start < buf.length - 1 && buf[start] === 0) {
+    start += 1;
+  }
+  buf = buf.subarray(start);
+  if (buf[0] & 0x80) {
+    buf = Buffer.concat([Buffer.from([0x00]), buf]);
+  }
+  return derTag(0x02, buf);
+}
+
+function derBitString(bytes, unusedBits = 0) {
+  return derTag(0x03, [Buffer.from([unusedBits]), bytes]);
+}
+
+function derOctetString(bytes) {
+  return derTag(0x04, bytes);
+}
+
+function derOid(oidStr) {
+  const parts = oidStr.split('.').map((p) => Number(p));
+  const out = [parts[0] * 40 + parts[1]];
+  for (let i = 2; i < parts.length; i += 1) {
+    let v = parts[i];
+    const enc = [v & 0x7f];
+    v >>>= 7;
+    while (v > 0) {
+      enc.unshift((v & 0x7f) | 0x80);
+      v >>>= 7;
+    }
+    out.push(...enc);
+  }
+  return derTag(0x06, Buffer.from(out));
+}
+
+function derUtf8String(text) {
+  return derTag(0x0c, Buffer.from(text, 'utf8'));
+}
+
+function derBoolean(val) {
+  return derTag(0x01, Buffer.from([val ? 0xff : 0x00]));
+}
+
+function derExplicit(tagNum, inner) {
+  return derTag(0xa0 | tagNum, inner);
+}
+
+function derX509Time(date) {
+  const yyyy = date.getUTCFullYear();
+  const pad = (n) => String(n).padStart(2, '0');
+  const tail = `${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
+  if (yyyy >= 1950 && yyyy <= 2049) {
+    return derTag(0x17, Buffer.from(`${pad(yyyy % 100)}${tail}`, 'ascii'));
+  }
+  return derTag(0x18, Buffer.from(`${String(yyyy).padStart(4, '0')}${tail}`, 'ascii'));
+}
+
+function derNameCn(commonName) {
+  return derSequence([derSet([derSequence([derOid('2.5.4.3'), derUtf8String(commonName)])])]);
+}
+
+function derExtension(oidStr, critical, valueDer) {
+  const items = [derOid(oidStr)];
+  if (critical) {
+    items.push(derBoolean(true));
+  }
+  items.push(derOctetString(valueDer));
+  return derSequence(items);
+}
+
+function spkiSubjectKeyId(publicKey) {
+  const spkiDer = publicKey.export({ type: 'spki', format: 'der' });
+  return crypto.createHash('sha256').update(spkiDer).digest().subarray(0, 20);
+}
+
+function toPem(label, der) {
+  const b64 = der.toString('base64');
+  const lines = [];
+  for (let i = 0; i < b64.length; i += 64) {
+    lines.push(b64.slice(i, i + 64));
+  }
+  return `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----\n`;
+}
+
+function signX509Cert({ serial, issuerCn, subjectCn, subjectPublicKey, issuerPrivateKey, notBefore, notAfter, extensions }) {
+  const sigAlg = derSequence([derOid('1.2.840.10045.4.3.2')]); // ecdsa-with-SHA256
+  const spkiDer = subjectPublicKey.export({ type: 'spki', format: 'der' });
+  const tbs = derSequence([
+    derExplicit(0, derInteger(2)), // v3
+    derInteger(serial),
+    sigAlg,
+    derNameCn(issuerCn),
+    derSequence([derX509Time(notBefore), derX509Time(notAfter)]),
+    derNameCn(subjectCn),
+    spkiDer,
+    derExplicit(3, derSequence(extensions)),
+  ]);
+  const signature = crypto.sign('sha256', tbs, {
+    key: issuerPrivateKey,
+    dsaEncoding: 'der',
+  });
+  return derSequence([tbs, sigAlg, derBitString(signature, 0)]);
+}
+
+function generateLocalhostTlsMaterial() {
+  const caKeys = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const serverKeys = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const now = Date.now();
+  const notBefore = new Date(now - 24 * 60 * 60 * 1000);
+  const notAfter = new Date(now + 10 * 365 * 24 * 60 * 60 * 1000);
+  const caSki = spkiSubjectKeyId(caKeys.publicKey);
+  const serverSki = spkiSubjectKeyId(serverKeys.publicKey);
+
+  const caCertDer = signX509Cert({
+    serial: 1,
+    issuerCn: 'lpm-pgo-train-ca',
+    subjectCn: 'lpm-pgo-train-ca',
+    subjectPublicKey: caKeys.publicKey,
+    issuerPrivateKey: caKeys.privateKey,
+    notBefore,
+    notAfter,
+    extensions: [
+      derExtension('2.5.29.19', true, derSequence([derBoolean(true)])), // BasicConstraints CA:TRUE
+      derExtension('2.5.29.15', true, derBitString(Buffer.from([0x06]), 1)), // KeyUsage keyCertSign | cRLSign
+      derExtension('2.5.29.14', false, derOctetString(caSki)), // SubjectKeyIdentifier
+    ],
+  });
+
+  const sanValue = derSequence([
+    derTag(0x82, Buffer.from('localhost', 'ascii')), // dNSName
+    derTag(0x87, Buffer.from([127, 0, 0, 1])), // iPAddress 127.0.0.1
+    derTag(0x87, Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])), // iPAddress ::1
+  ]);
+  const serverCertDer = signX509Cert({
+    serial: 2,
+    issuerCn: 'lpm-pgo-train-ca',
+    subjectCn: 'localhost',
+    subjectPublicKey: serverKeys.publicKey,
+    issuerPrivateKey: caKeys.privateKey,
+    notBefore,
+    notAfter,
+    extensions: [
+      derExtension('2.5.29.19', true, derSequence([])), // BasicConstraints CA:FALSE
+      derExtension('2.5.29.15', true, derBitString(Buffer.from([0x80]), 7)), // KeyUsage digitalSignature
+      derExtension('2.5.29.37', false, derSequence([derOid('1.3.6.1.5.5.7.3.1')])), // EKU serverAuth
+      derExtension('2.5.29.17', false, sanValue), // SAN
+      derExtension('2.5.29.14', false, derOctetString(serverSki)), // SKI
+      derExtension('2.5.29.35', false, derSequence([derTag(0x80, caSki)])), // AKI
+    ],
+  });
+
+  return {
+    caCertPem: toPem('CERTIFICATE', caCertDer),
+    serverCertPem: toPem('CERTIFICATE', serverCertDer),
+    serverKeyPem: serverKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  };
+}
+
+function parseAcceptedEncodings(headerValue) {
+  const accepted = new Set();
+  for (const rawPart of String(headerValue ?? '').split(',')) {
+    const [rawToken, ...params] = rawPart.split(';');
+    const token = rawToken.trim().toLowerCase();
+    if (!token) {
+      continue;
+    }
+    let rejected = false;
+    for (const param of params) {
+      const [k, v] = param.split('=').map((s) => s.trim().toLowerCase());
+      if (k === 'q' && v !== undefined) {
+        const q = Number(v);
+        if (!Number.isNaN(q) && q <= 0) {
+          rejected = true;
+        }
+      }
+    }
+    if (!rejected) {
+      accepted.add(token);
+    }
+  }
+  return accepted;
+}
+
+function stableEncodingSlot(name) {
+  const digest = crypto.createHash('sha1').update(name).digest();
+  return digest.readUInt32BE(0);
+}
+
 function startRegistryServer(corpus) {
+  const tls = generateLocalhostTlsMaterial();
   let baseUrl = '';
   const stats = {
+    http2Requests: 0,
+    http1Requests: 0,
     notModified304: 0,
     gzipMetadata: 0,
+    brotliMetadata: 0,
+    zstdMetadata: 0,
     largeTarballs: 0,
   };
-  const server = http.createServer((req, res) => {
-    const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+  const handleRequest = (req, res) => {
+    if (req.httpVersionMajor >= 2) {
+      stats.http2Requests += 1;
+    } else {
+      stats.http1Requests += 1;
+    }
+    const reqUrl = new URL(req.url ?? '/', 'https://localhost');
     const pathname = reqUrl.pathname;
     if (pathname.startsWith('/tarballs/')) {
       const tgz = corpus.tarballs.get(pathname);
@@ -569,18 +806,42 @@ function startRegistryServer(corpus) {
       res.end();
       return;
     }
-    const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
-    if (payload.length >= 16384 && acceptEncoding.includes('gzip')) {
-      stats.gzipMetadata += 1;
-      const gz = zlib.gzipSync(payload, { level: 1 });
-      res.writeHead(200, {
-        'content-type': 'application/json',
-        'content-encoding': 'gzip',
-        etag,
-        'content-length': String(gz.length),
-      });
-      res.end(gz);
-      return;
+    const acceptedEncodings = parseAcceptedEncodings(req.headers['accept-encoding']);
+    if (payload.length >= 4096) {
+      const supported = [];
+      if (acceptedEncodings.has('gzip')) {
+        supported.push('gzip');
+      }
+      if (acceptedEncodings.has('br')) {
+        supported.push('br');
+      }
+      if (acceptedEncodings.has('zstd') && typeof zlib.zstdCompressSync === 'function') {
+        supported.push('zstd');
+      }
+      if (supported.length > 0) {
+        const chosen = supported[stableEncodingSlot(entry.name) % supported.length];
+        let encoded;
+        if (chosen === 'gzip') {
+          stats.gzipMetadata += 1;
+          encoded = zlib.gzipSync(payload, { level: 1 });
+        } else if (chosen === 'br') {
+          stats.brotliMetadata += 1;
+          encoded = zlib.brotliCompressSync(payload, {
+            params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 1 },
+          });
+        } else {
+          stats.zstdMetadata += 1;
+          encoded = zlib.zstdCompressSync(payload);
+        }
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'content-encoding': chosen,
+          etag,
+          'content-length': String(encoded.length),
+        });
+        res.end(encoded);
+        return;
+      }
     }
     res.writeHead(200, {
       'content-type': 'application/json',
@@ -588,24 +849,92 @@ function startRegistryServer(corpus) {
       'content-length': String(payload.length),
     });
     res.end(payload);
-  });
+  };
 
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      if (!addr || typeof addr === 'string') {
-        reject(new Error('Failed to bind 127.0.0.1 registry server'));
-        return;
-      }
-      baseUrl = `http://127.0.0.1:${addr.port}`;
-      resolve({
-        baseUrl,
-        stats,
-        close: () => new Promise((done) => server.close(() => done())),
+  const serverOpts = {
+    key: tls.serverKeyPem,
+    cert: tls.serverCertPem,
+    allowHTTP1: true,
+  };
+  const servers = [];
+  const sessions = new Set();
+  const sockets = new Set();
+
+  const attachTracking = (srv) => {
+    srv.on('session', (session) => {
+      sessions.add(session);
+      session.once('close', () => sessions.delete(session));
+    });
+    srv.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+    });
+    servers.push(srv);
+  };
+
+  const bindAttempt = (attempt) =>
+    new Promise((resolve, reject) => {
+      const ipv4Server = http2.createSecureServer(serverOpts, handleRequest);
+      ipv4Server.once('error', reject);
+      ipv4Server.listen(0, '127.0.0.1', () => {
+        const addr = ipv4Server.address();
+        if (!addr || typeof addr === 'string') {
+          ipv4Server.close(() =>
+            reject(new Error('Failed to bind 127.0.0.1 HTTPS/HTTP2 registry server')),
+          );
+          return;
+        }
+        attachTracking(ipv4Server);
+        baseUrl = `https://localhost:${addr.port}`;
+
+        const finish = () => {
+          resolve({
+            baseUrl,
+            caCertPem: tls.caCertPem,
+            serverCertPem: tls.serverCertPem,
+            stats,
+            close: async () => {
+              for (const session of sessions) {
+                session.destroy();
+              }
+              for (const socket of sockets) {
+                socket.destroy();
+              }
+              await Promise.all(
+                servers.map((srv) => new Promise((done) => srv.close(() => done()))),
+              );
+            },
+          });
+        };
+
+        // Bind a matching ::1 listener on the exact same port so `localhost`
+        // never hits an unrelated process or falls back across IPv6/IPv4.
+        // Only ignore errors that mean IPv6 loopback is absent; retry on
+        // EADDRINUSE with a fresh port.
+        const ipv6Server = http2.createSecureServer(serverOpts, handleRequest);
+        ipv6Server.once('error', (err) => {
+          const code = err && typeof err === 'object' ? err.code : '';
+          if (code === 'EADDRNOTAVAIL' || code === 'EAFNOSUPPORT' || code === 'EACCES') {
+            finish();
+            return;
+          }
+          servers.pop();
+          ipv4Server.close(() => {
+            if (code === 'EADDRINUSE' && attempt < 5) {
+              bindAttempt(attempt + 1).then(resolve, reject);
+            } else {
+              reject(err);
+            }
+          });
+        });
+        ipv6Server.listen({ host: '::1', port: addr.port, ipv6Only: true }, () => {
+          attachTracking(ipv6Server);
+          finish();
+        });
       });
     });
-  });
+
+  return bindAttempt(1);
 }
 
 function writeJson(filePath, obj) {
@@ -865,23 +1194,79 @@ async function runSelfTest() {
 
   const server = await startRegistryServer(corpus);
   try {
-    const metaRes = await fetch(`${server.baseUrl}/@acme%2Fpkg-3`);
-    assert.equal(metaRes.status, 200);
-    const body = await metaRes.json();
-    const tgzUrl = body.versions['2.1.0'].dist.tarball;
-    assert.ok(tgzUrl.startsWith(server.baseUrl));
-    const tgzRes = await fetch(tgzUrl);
-    assert.equal(tgzRes.status, 200);
-    const bytes = Buffer.from(await tgzRes.arrayBuffer());
-    const digest = `sha512-${crypto.createHash('sha512').update(bytes).digest('base64')}`;
-    assert.equal(digest, body.versions['2.1.0'].dist.integrity);
+    const caCert = new crypto.X509Certificate(server.caCertPem);
+    const serverCert = new crypto.X509Certificate(server.serverCertPem);
+    assert.equal(caCert.ca, true, 'CA cert must have CA:TRUE');
+    assert.equal(serverCert.ca, false, 'server cert must be an end-entity cert');
+    assert.equal(serverCert.checkIssued(caCert), true, 'server cert must be issued by CA');
+    assert.equal(serverCert.verify(caCert.publicKey), true, 'server cert signature must verify');
+    assert.equal(serverCert.checkHost('localhost'), 'localhost', 'server cert must match localhost');
+    assert.equal(serverCert.checkIP('127.0.0.1'), '127.0.0.1', 'server cert must match 127.0.0.1');
+    assert.equal(serverCert.checkIP('::1'), '::1', 'server cert must match ::1');
+    const parsedEnc = parseAcceptedEncodings('gzip;q=0, br;q=0.8, deflate, zstd;q=1');
+    assert.equal(parsedEnc.has('gzip'), false, 'q=0 encoding must be rejected');
+    assert.equal(parsedEnc.has('br'), true, 'br with positive q must be accepted');
+    assert.equal(parsedEnc.has('zstd'), true, 'zstd must be accepted');
 
-    const badRes = await fetch(`${server.baseUrl}/%E0%A4%A`);
-    assert.equal(badRes.status, 400);
+    const h2Client = http2.connect(server.baseUrl, { ca: server.caCertPem });
+    try {
+      const h2Request = (reqPath, headers = {}) =>
+        new Promise((resolve, reject) => {
+          const stream = h2Client.request({ ':path': reqPath, ...headers });
+          let status = 0;
+          let respHeaders = {};
+          const chunks = [];
+          stream.on('response', (hdrs) => {
+            status = Number(hdrs[':status']);
+            respHeaders = hdrs;
+          });
+          stream.on('data', (chunk) => chunks.push(chunk));
+          stream.on('end', () => resolve({ status, headers: respHeaders, body: Buffer.concat(chunks) }));
+          stream.on('error', reject);
+          stream.end();
+        });
+
+      const metaRes = await h2Request('/@acme%2Fpkg-3', { 'accept-encoding': 'gzip, br' });
+      assert.equal(metaRes.status, 200);
+      const decodedMeta =
+        metaRes.headers['content-encoding'] === 'gzip'
+          ? zlib.gunzipSync(metaRes.body)
+          : metaRes.headers['content-encoding'] === 'br'
+            ? zlib.brotliDecompressSync(metaRes.body)
+            : metaRes.body;
+      const body = JSON.parse(decodedMeta.toString('utf8'));
+      const tgzUrl = new URL(body.versions['2.1.0'].dist.tarball);
+      assert.ok(tgzUrl.href.startsWith(server.baseUrl));
+
+      const tgzRes = await h2Request(tgzUrl.pathname);
+      assert.equal(tgzRes.status, 200);
+      const digest = `sha512-${crypto.createHash('sha512').update(tgzRes.body).digest('base64')}`;
+      assert.equal(digest, body.versions['2.1.0'].dist.integrity);
+
+      const badRes = await h2Request('/%E0%A4%A');
+      assert.equal(badRes.status, 400);
+      assert.ok(server.stats.http2Requests >= 3, 'self-test must exercise HTTP/2');
+    } finally {
+      h2Client.close();
+    }
+
+    // Also verify HTTP/1.1 fallback over TLS.
+    const h1Status = await new Promise((resolve, reject) => {
+      const req = https.get(
+        `${server.baseUrl}/leaf-0`,
+        { ca: server.caCertPem, ALPNProtocols: ['http/1.1'] },
+        (res) => {
+          res.resume();
+          res.once('end', () => resolve(res.statusCode));
+        },
+      );
+      req.once('error', reject);
+    });
+    assert.equal(h1Status, 200);
   } finally {
     await server.close();
   }
-  console.log(`pgo-train self-test passed (${corpus.packages.size} packages, ${corpus.tarballs.size} tarballs)`);
+  console.log(`pgo-train self-test passed (${corpus.packages.size} packages, ${corpus.tarballs.size} tarballs, HTTPS+HTTP/2)`);
 }
 
 async function main() {
@@ -922,6 +1307,11 @@ async function main() {
   const corpus = buildSyntheticCorpus();
   const server = await startRegistryServer(corpus);
   try {
+    const caPath = path.join(fakeHome, 'pgo-ca.pem');
+    fs.writeFileSync(caPath, server.caCertPem, 'utf8');
+    // Put cafile in the isolated fake user .npmrc so both single and workspace
+    // fixtures trust the local HTTPS/HTTP2 training CA without project-layer warnings.
+    fs.writeFileSync(path.join(fakeHome, '.npmrc'), `cafile=${caPath.replace(/\\/g, '/')}\n`, 'utf8');
     writeSingleProject(singleDir, server.baseUrl);
     writeWorkspaceProject(wsDir, server.baseUrl);
 
@@ -1028,6 +1418,10 @@ async function main() {
     }
 
     assert.ok(
+      server.stats.http2Requests > 0,
+      `expected HTTPS/HTTP2 requests > 0, got ${server.stats.http2Requests}`,
+    );
+    assert.ok(
       server.stats.notModified304 > 0,
       `expected 304 conditional metadata revalidation hits > 0, got ${server.stats.notModified304}`,
     );
@@ -1040,7 +1434,7 @@ async function main() {
       `expected >8 MiB tarball responses > 0, got ${server.stats.largeTarballs}`,
     );
     log(
-      `verified PGO paths: 304=${server.stats.notModified304} gzip=${server.stats.gzipMetadata} large_tgz=${server.stats.largeTarballs}`,
+      `verified PGO paths: h2=${server.stats.http2Requests} h1=${server.stats.http1Requests} 304=${server.stats.notModified304} gzip=${server.stats.gzipMetadata} br=${server.stats.brotliMetadata} zstd=${server.stats.zstdMetadata} large_tgz=${server.stats.largeTarballs}`,
     );
 
     if (opts.profrawDir) {

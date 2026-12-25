@@ -756,10 +756,6 @@ jobs:
 
           ORIG_RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=/work=/lpm --remap-path-prefix=/cargo=/c"
           PASS1_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-generate=/pgo/profraw"
-          if [[ "$MATRIX_TARGET" == aarch64-* ]]; then
-            # Instrumented pass-1 .text can exceed AArch64's 128 MiB BL range under GNU ld.bfd.
-            PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -C link-arg=-Wl,--stub-group-size=67108864"
-          fi
 
           RUSTFLAGS="$PASS1_RUSTFLAGS" docker run --rm \
             --user "$(id -u):$(id -g)" \
@@ -781,6 +777,11 @@ jobs:
             "${MATRIX_BUILD_IMAGE}" \
             bash -ceu '
               export PATH="/cargo/bin:$PATH"
+              CONTAINER_SYSROOT="$(rustc "+${RUST_TOOLCHAIN}" --print sysroot)"
+              CONTAINER_HOST="$(rustc "+${RUST_TOOLCHAIN}" -vV | awk "/^host:/ { print \$2 }")"
+              GCC_LD_DIR="${CONTAINER_SYSROOT}/lib/rustlib/${CONTAINER_HOST}/bin/gcc-ld"
+              test -x "${GCC_LD_DIR}/ld.lld"
+              export RUSTFLAGS="${RUSTFLAGS} -C link-arg=-B${GCC_LD_DIR} -C link-arg=-fuse-ld=lld"
               cargo "+${RUST_TOOLCHAIN}" rustc \
                 --locked \
                 --release \
@@ -823,6 +824,11 @@ jobs:
             "${MATRIX_BUILD_IMAGE}" \
             bash -ceu '
               export PATH="/cargo/bin:$PATH"
+              CONTAINER_SYSROOT="$(rustc "+${RUST_TOOLCHAIN}" --print sysroot)"
+              CONTAINER_HOST="$(rustc "+${RUST_TOOLCHAIN}" -vV | awk "/^host:/ { print \$2 }")"
+              GCC_LD_DIR="${CONTAINER_SYSROOT}/lib/rustlib/${CONTAINER_HOST}/bin/gcc-ld"
+              test -x "${GCC_LD_DIR}/ld.lld"
+              export RUSTFLAGS="${RUSTFLAGS} -C link-arg=-B${GCC_LD_DIR} -C link-arg=-fuse-ld=lld"
               cargo "+${RUST_TOOLCHAIN}" build \
                 --locked \
                 --release \
@@ -851,9 +857,11 @@ jobs:
           SYSROOT="$(rustc --print sysroot)"
           HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
+          GCC_LD_DIR="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/gcc-ld"
           test -x "$LLVM_PROFDATA"
+          test -x "$GCC_LD_DIR/ld.lld"
 
-          BASE_RUSTFLAGS="$RUSTFLAGS"
+          BASE_RUSTFLAGS="$RUSTFLAGS -C link-arg=-B$GCC_LD_DIR -C link-arg=-fuse-ld=lld"
           CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
           if [[ ! "$PWD" =~ [[:space:]] ]]; then
             BASE_RUSTFLAGS="$BASE_RUSTFLAGS --remap-path-prefix=$PWD=/lpm"
@@ -942,16 +950,7 @@ jobs:
         run: |
           set -euo pipefail
           file "${MATRIX_BINARY}"
-          if readelf -l "${MATRIX_BINARY}" | grep -q INTERP; then
-            echo "::error::${MATRIX_BINARY} requires a runtime ELF interpreter"
-            readelf -l "${MATRIX_BINARY}"
-            exit 1
-          fi
-          if readelf -d "${MATRIX_BINARY}" | grep -q '(NEEDED)'; then
-            echo "::error::${MATRIX_BINARY} has dynamic library dependencies"
-            readelf -d "${MATRIX_BINARY}"
-            exit 1
-          fi
+          bash scripts/release/check-release-elf.sh --static "${MATRIX_BINARY}"
           VERSION="${RELEASE_VERSION}"
           actual=$(docker run --rm \
             -v "$PWD:/work:ro" \

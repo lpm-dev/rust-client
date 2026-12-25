@@ -91,7 +91,7 @@ pub use self::keymap::{GraphKeyCache, KeyMap};
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;
 use self::reconcile::{
-    cleanup_v1_state, create_root_symlinks, create_self_ref, ensure_node_modules_dir,
+    cleanup_v1_state, create_root_symlinks, create_self_ref, ensure_node_modules_dir_with_status,
     ensure_real_dir, reconcile_project_node_modules,
 };
 
@@ -819,6 +819,7 @@ pub fn refresh_links_after_package_mutation(
         store,
         &plan.key_map,
         &compatibility_links,
+        false,
     )?;
     create_bin_links_v2(
         project_dir,
@@ -905,6 +906,7 @@ pub fn refresh_links_after_mutated_packages(
             store,
             &plan.key_map,
             &compatibility_links,
+            false,
         )?;
     }
     if compat_changed || any_direct_mutated {
@@ -938,9 +940,11 @@ fn link_v2_finalize_inner(
     .entered();
     let augmented_slice = &plan.augmented_targets[..];
     let stage_timer = std::time::Instant::now();
-    ensure_node_modules_dir(project_dir)?;
+    let (_nm, fresh_node_modules) = ensure_node_modules_dir_with_status(project_dir)?;
     cleanup_v1_state(project_dir)?;
-    reconcile_project_node_modules(project_dir, augmented_slice, self_package_name, true)?;
+    if !fresh_node_modules {
+        reconcile_project_node_modules(project_dir, augmented_slice, self_package_name, true)?;
+    }
     let reconcile_ms = stage_timer.elapsed().as_millis();
     let stage_timer = std::time::Instant::now();
     let compatibility_links = {
@@ -970,6 +974,7 @@ fn link_v2_finalize_inner(
             store,
             &plan.key_map,
             &compatibility_links,
+            fresh_node_modules,
         )?
     };
     let root_symlinks_ms = stage_timer.elapsed().as_millis();
