@@ -639,65 +639,45 @@ fn snapshot_lockfiles_for_install(
     project_dir: &Path,
     effective_pm: PackageManager,
     transaction: &mut crate::manifest_tx::ManifestTransaction,
-) -> Result<(), LpmError> {
+) -> Result<Vec<PathBuf>, LpmError> {
+    let mut paths = Vec::new();
     // Workspace runs delegate `lpm.lock` / `lpm.lockb` ownership to
-    // `WorkspaceLockfileCoordinator`, which writes the shared lockfile during
-    // batch commit before staged manifest transactions verify their guards.
+    // `WorkspaceLockfileCoordinator`, which verifies the shared lockfile
+    // fingerprint and writes it atomically at batch commit.
     if effective_pm == PackageManager::Lpm
         && crate::commands::install::workspace_lockfile::active_workspace_root().is_none()
     {
         let lpm_lock_path =
             crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
         let lpm_lock_bin_path = lpm_lock_path.with_extension("lockb");
-        transaction
-            .snapshot_optional_path(&lpm_lock_path)
-            .map_err(|error| {
-                LpmError::Io(std::io::Error::new(
-                    error.kind(),
-                    format!("failed to snapshot lockfile: {error}"),
-                ))
-            })?;
-        transaction
-            .snapshot_optional_path(&lpm_lock_bin_path)
-            .map_err(|error| {
-                LpmError::Io(std::io::Error::new(
-                    error.kind(),
-                    format!("failed to snapshot binary lockfile: {error}"),
-                ))
-            })?;
+        paths.push(lpm_lock_path);
+        paths.push(lpm_lock_bin_path);
     }
-    for path in pm_lockfile_paths(effective_pm, project_dir) {
-        transaction.snapshot_optional_path(&path).map_err(|error| {
+    paths.extend(pm_lockfile_paths(effective_pm, project_dir));
+
+    for path in &paths {
+        transaction.snapshot_optional_path(path).map_err(|error| {
             LpmError::Io(std::io::Error::new(
                 error.kind(),
                 format!("failed to snapshot lockfile '{}': {error}", path.display()),
             ))
         })?;
+        // Arm the guard before running the installer so a failed install never
+        // overwrites concurrent user edits made while fetching.
+        transaction
+            .restore_only_if_current(path)
+            .map_err(LpmError::Io)?;
     }
-    Ok(())
+    Ok(paths)
 }
 
 fn guard_lockfiles_after_install(
-    project_dir: &Path,
-    effective_pm: PackageManager,
+    lockfile_paths: &[PathBuf],
     transaction: &mut crate::manifest_tx::ManifestTransaction,
 ) -> Result<(), LpmError> {
-    if effective_pm == PackageManager::Lpm
-        && crate::commands::install::workspace_lockfile::active_workspace_root().is_none()
-    {
-        let lpm_lock_path =
-            crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
-        let lpm_lock_bin_path = lpm_lock_path.with_extension("lockb");
+    for path in lockfile_paths {
         transaction
-            .restore_only_if_current(&lpm_lock_path)
-            .map_err(LpmError::Io)?;
-        transaction
-            .restore_only_if_current(&lpm_lock_bin_path)
-            .map_err(LpmError::Io)?;
-    }
-    for path in pm_lockfile_paths(effective_pm, project_dir) {
-        transaction
-            .restore_only_if_current(&path)
+            .restore_only_if_current(path)
             .map_err(LpmError::Io)?;
     }
     Ok(())
@@ -2727,7 +2707,7 @@ async fn run_locked(
         && (!removed_stale_dependencies.is_empty() || !dependency_outcome.requirements.is_empty());
     let mut completion = dependency_outcome.completion;
     if !removed_stale_dependencies.is_empty() && dependency_outcome.requirements.is_empty() {
-        snapshot_lockfiles_for_install(project_dir, effective_pm, &mut tx)?;
+        let lockfile_paths = snapshot_lockfiles_for_install(project_dir, effective_pm, &mut tx)?;
         completion.merge(
             refresh_dependency_install(
                 client,
@@ -2740,7 +2720,7 @@ async fn run_locked(
             )
             .await?,
         );
-        guard_lockfiles_after_install(project_dir, effective_pm, &mut tx)?;
+        guard_lockfiles_after_install(&lockfile_paths, &mut tx)?;
     }
     removed_stale_dependencies.extend(dependency_outcome.yielded);
     let written_dependencies = &dependency_outcome.written;

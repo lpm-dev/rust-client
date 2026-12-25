@@ -82,7 +82,6 @@ pub(crate) struct MaterializedSkillsRollback {
     package: String,
     previous: Option<PreviousMaterializedSkills>,
     written_manifest_bytes: Vec<u8>,
-    max_skill_size: u64,
 }
 
 impl MaterializedSkillsRollback {
@@ -103,7 +102,7 @@ impl MaterializedSkillsRollback {
     }
 
     fn is_unmodified_target(&self, dir: &Path) -> bool {
-        read_intact_set_with_manifest_bytes(dir, &self.package, false, self.max_skill_size)
+        read_intact_set_with_manifest_bytes(dir, &self.package, false)
             .is_some_and(|set| set.manifest_bytes == self.written_manifest_bytes)
     }
 
@@ -152,8 +151,12 @@ impl MaterializedSkillsRollback {
         // Re-verify the quarantined directory after rename so a concurrent file
         // created right before rename is never deleted.
         if !self.is_unmodified_target(&backup) {
-            if std::fs::rename(&backup, target).is_err() {
-                let _ = backup_root.keep();
+            if let Err(restore_error) = std::fs::rename(&backup, target) {
+                let retained = backup_root.keep();
+                tracing::warn!(
+                    "failed to restore concurrently modified package skills ({restore_error}); quarantined files remain in {}",
+                    retained.join("current").display()
+                );
             }
             return;
         }
@@ -163,8 +166,12 @@ impl MaterializedSkillsRollback {
         };
         let staging_path = staging.keep();
         if std::fs::rename(&staging_path, target).is_err() {
-            if std::fs::rename(&backup, target).is_err() {
-                let _ = backup_root.keep();
+            if let Err(restore_error) = std::fs::rename(&backup, target) {
+                let retained = backup_root.keep();
+                tracing::warn!(
+                    "failed to restore package skills after rollback swap failure ({restore_error}); quarantined files remain in {}",
+                    retained.join("current").display()
+                );
             }
             let _ = std::fs::remove_dir_all(&staging_path);
         }
@@ -185,11 +192,14 @@ pub(crate) fn materialize(
     let directories_answered = directories;
     let directories = validated_directories(directories)?;
     let directory_count = directories.len();
-    let root = project_dir.join(".lpm").join("skills");
-    super::path_security::ensure_contained_directory(project_dir, &root, "package skill storage")?;
+    let root = super::path_security::ensure_contained_directory(
+        project_dir,
+        &project_dir.join(".lpm").join("skills"),
+        "package skill storage",
+    )?;
     let target = root.join(&package);
     let had_previous = match std::fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+        Ok(metadata) if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() => {
             return Err(LpmError::Skills(format!(
                 "refusing to replace package skill path that is not a regular directory: {}",
                 target.display()
@@ -201,14 +211,7 @@ pub(crate) fn materialize(
     };
 
     let previous_intact = had_previous
-        .then(|| {
-            read_intact_set_with_manifest_bytes(
-                &target,
-                &package,
-                true,
-                MAX_MATERIALIZED_SKILL_SIZE,
-            )
-        })
+        .then(|| read_intact_set_with_manifest_bytes(&target, &package, true))
         .flatten();
     if had_previous && previous_intact.is_none() {
         return Err(LpmError::Skills(format!(
@@ -232,10 +235,8 @@ pub(crate) fn materialize(
         .tempdir_in(&root)
         .map_err(LpmError::Io)?;
     let mut manifest_skills = BTreeMap::new();
-    let mut max_written_skill_size = MAX_MATERIALIZED_SKILL_SIZE;
     for entry in &entries {
         let bytes = entry.content.as_bytes();
-        max_written_skill_size = max_written_skill_size.max(bytes.len() as u64);
         std::fs::write(staging.path().join(format!("{}.md", entry.name)), bytes)?;
         manifest_skills.insert(entry.name.to_string(), digest(bytes));
     }
@@ -271,6 +272,12 @@ pub(crate) fn materialize(
         )))
     })?;
     manifest_content.push(b'\n');
+    if manifest_content.len() as u64 > MAX_MANIFEST_SIZE {
+        return Err(LpmError::Skills(format!(
+            "package skill manifest exceeds the {MAX_MANIFEST_SIZE}-byte limit ({} bytes)",
+            manifest_content.len()
+        )));
+    }
     std::fs::write(staging.path().join(MANIFEST_FILE), &manifest_content)?;
 
     let backup_root = tempfile::Builder::new()
@@ -280,6 +287,25 @@ pub(crate) fn materialize(
     let backup = backup_root.path().join("previous");
     if had_previous {
         std::fs::rename(&target, &backup)?;
+        // Re-verify the quarantined previous directory after rename so a
+        // concurrent user file created during staging is never discarded.
+        let still_matches_previous = previous_snapshot.as_ref().is_some_and(|prev| {
+            read_intact_set_with_manifest_bytes(&backup, &manifest.package, false)
+                .is_some_and(|set| set.manifest_bytes == prev.manifest_bytes)
+        });
+        if !still_matches_previous {
+            if let Err(restore_error) = std::fs::rename(&backup, &target) {
+                let retained_backup = backup_root.keep();
+                return Err(LpmError::Skills(format!(
+                    "package skills changed during update and could not be restored ({restore_error}); previous files remain in {}",
+                    retained_backup.join("previous").display()
+                )));
+            }
+            return Err(LpmError::Skills(format!(
+                "package skills contain local changes or changed during update: {}. Back up and move this directory before retrying",
+                target.display()
+            )));
+        }
     }
     let staging_path = staging.keep();
     if let Err(error) = std::fs::rename(&staging_path, &target) {
@@ -302,7 +328,6 @@ pub(crate) fn materialize(
         package: manifest.package,
         previous: previous_snapshot,
         written_manifest_bytes: manifest_content,
-        max_skill_size: max_written_skill_size,
     };
     if let Some((package, version, approvals)) = record
         && let Err(error) = super::reviews::write(&package, &version, approvals)
@@ -531,25 +556,16 @@ fn read_manifest_with_bytes(
     expected_package: &str,
 ) -> (PackageManifestStatus, Option<Vec<u8>>) {
     let path = directory.join(MANIFEST_FILE);
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    if PackageName::parse(&format!("@lpm.dev/{expected_package}")).is_err() {
+        return (PackageManifestStatus::Invalid, None);
+    }
+    let content = match lpm_common::read_text_file_capped_nofollow(&path, MAX_MANIFEST_SIZE) {
+        Ok(content) => content,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => {
             return (PackageManifestStatus::Missing, None);
         }
         Err(_) => return (PackageManifestStatus::Invalid, None),
     };
-    if lpm_common::is_symlink_or_junction(&metadata)
-        || !metadata.is_file()
-        || metadata.len() > MAX_MANIFEST_SIZE
-        || PackageName::parse(&format!("@lpm.dev/{expected_package}")).is_err()
-    {
-        return (PackageManifestStatus::Invalid, None);
-    }
-    let content =
-        match lpm_common::read_text_regular_file_capped_with_metadata(&path, MAX_MANIFEST_SIZE) {
-            Ok((content, _)) => content,
-            Err(_) => return (PackageManifestStatus::Invalid, None),
-        };
     let Ok(manifest) = serde_json::from_str::<PackageSkillsManifest>(&content) else {
         return (PackageManifestStatus::Invalid, None);
     };
@@ -735,33 +751,27 @@ pub(crate) fn materialized_set(directory: &Path) -> Option<MaterializedSet> {
     })
 }
 
-/// The manifest of the intact set at `directory`, with each skill's name
-/// and, when `keep_documents`, its document.
 struct IntactSkillSet {
     manifest: PackageSkillsManifest,
     manifest_bytes: Vec<u8>,
     documents: Vec<(String, String)>,
 }
 
+/// The manifest of the intact set at `directory`, with each skill's name
+/// and, when `keep_documents`, its document.
 fn read_intact_set(
     directory: &Path,
     package: &str,
     keep_documents: bool,
 ) -> Option<(PackageSkillsManifest, Vec<(String, String)>)> {
-    read_intact_set_with_manifest_bytes(
-        directory,
-        package,
-        keep_documents,
-        MAX_MATERIALIZED_SKILL_SIZE,
-    )
-    .map(|set| (set.manifest, set.documents))
+    read_intact_set_with_manifest_bytes(directory, package, keep_documents)
+        .map(|set| (set.manifest, set.documents))
 }
 
 fn read_intact_set_with_manifest_bytes(
     directory: &Path,
     package: &str,
     keep_documents: bool,
-    max_skill_size: u64,
 ) -> Option<IntactSkillSet> {
     let Ok(metadata) = std::fs::symlink_metadata(directory) else {
         return None;
@@ -788,19 +798,13 @@ fn read_intact_set_with_manifest_bytes(
             continue;
         }
         let path = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            return None;
-        };
-        if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
-            return None;
-        }
         if path.extension().is_none_or(|extension| extension != "md") {
             return None;
         }
         let skill_name = path.file_stem().and_then(|name| name.to_str())?;
         let expected_digest = manifest.skills.get(skill_name)?;
-        let Ok((content, _)) =
-            lpm_common::read_text_regular_file_capped_with_metadata(&path, max_skill_size)
+        let Ok(content) =
+            lpm_common::read_text_file_capped_nofollow(&path, MAX_MATERIALIZED_SKILL_SIZE)
         else {
             return None;
         };
@@ -843,6 +847,13 @@ fn validated_entries(skills: &[Skill]) -> Result<Vec<ValidatedEntry<'_>>, LpmErr
             )));
         }
         let content = materialized_content(skill)?;
+        if content.len() as u64 > MAX_MATERIALIZED_SKILL_SIZE {
+            return Err(LpmError::Skills(format!(
+                "package skill '{}' exceeds the {MAX_MATERIALIZED_SKILL_SIZE}-byte limit ({} bytes)",
+                skill.name,
+                content.len()
+            )));
+        }
         entries.push(ValidatedEntry {
             name: skill.name.as_str(),
             content,
@@ -1350,20 +1361,37 @@ mod tests {
             "user notes"
         );
 
-        // Oversized (> 1 MiB) materialized skill still rolls back cleanly.
+        // Oversized (> 1 MiB) skill is rejected cleanly before writing.
         let large_project = tempfile::tempdir().unwrap();
         let large_dir = large_project.path().join(".lpm/skills/owner.large");
         let big_body = "x".repeat(MAX_MATERIALIZED_SKILL_SIZE as usize + 64);
-        let r_big = materialize(
-            large_project.path(),
-            "owner.large",
-            Some("1.0.0"),
-            &[skill("guide", &big_body)],
-            &[],
-        )
-        .unwrap();
-        assert!(large_dir.join("guide.md").exists());
-        r_big.rollback.restore();
+        assert!(
+            materialize(
+                large_project.path(),
+                "owner.large",
+                Some("1.0.0"),
+                &[skill("guide", &big_body)],
+                &[],
+            )
+            .is_err()
+        );
         assert!(!large_dir.exists());
+
+        // Oversized (> 64 KiB) skill manifest is rejected cleanly before publishing.
+        let many_skills: Vec<Skill> = (0..900)
+            .map(|i| skill(&format!("skill-{i:04}"), "short body"))
+            .collect();
+        let many_dir = large_project.path().join(".lpm/skills/owner.many");
+        assert!(
+            materialize(
+                large_project.path(),
+                "owner.many",
+                Some("1.0.0"),
+                &many_skills,
+                &[],
+            )
+            .is_err()
+        );
+        assert!(!many_dir.exists());
     }
 }

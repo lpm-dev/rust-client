@@ -16,7 +16,7 @@ pub(super) fn ensure_contained_directory(
     for component in relative.components() {
         current.push(component.as_os_str());
         match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if lpm_common::is_symlink_or_junction(&metadata) => {
                 return Err(LpmError::Skills(format!(
                     "refusing to write {label} through symlinked directory: {}",
                     current.display()
@@ -39,7 +39,7 @@ pub(super) fn ensure_contained_directory(
             Err(error) => return Err(LpmError::Io(error)),
         }
         let metadata = std::fs::symlink_metadata(&current)?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() {
             return Err(LpmError::Skills(format!(
                 "refusing to write {label} through non-directory or symlinked path: {}",
                 current.display()
@@ -76,7 +76,7 @@ pub(super) fn canonicalize_contained_directory(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(LpmError::Io(error)),
         };
-        if metadata.file_type().is_symlink() {
+        if lpm_common::is_symlink_or_junction(&metadata) {
             return Err(LpmError::Skills(format!(
                 "refusing {label} through symlinked directory: {}",
                 current.display()

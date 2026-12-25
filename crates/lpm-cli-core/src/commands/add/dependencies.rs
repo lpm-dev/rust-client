@@ -832,9 +832,11 @@ pub(super) async fn handle_dependencies(
         }
     }
 
-    // Snapshot lockfiles right before invoking the package manager so
-    // dependency-free or early-failing targets never disturb unrelated lockfiles.
-    super::snapshot_lockfiles_for_install(project_dir, effective_pm, transaction)?;
+    // Snapshot and pre-guard lockfiles right before invoking the package manager
+    // so dependency-free or early-failing targets never disturb unrelated
+    // lockfiles or clobber concurrent user edits on install failure.
+    let lockfile_paths =
+        super::snapshot_lockfiles_for_install(project_dir, effective_pm, transaction)?;
 
     // Dispatch to the selected package manager. EVERY failure path
     // returns `Err`, which drops the caller's tx and rolls back the
@@ -852,7 +854,7 @@ pub(super) async fn handle_dependencies(
         firewall_bypass_report,
     )
     .await?;
-    super::guard_lockfiles_after_install(project_dir, effective_pm, transaction)?;
+    super::guard_lockfiles_after_install(&lockfile_paths, transaction)?;
 
     Ok(DependencyOutcome {
         requirements,
@@ -989,12 +991,12 @@ pub(super) fn pm_lockfile_paths(pm: PackageManager, project_dir: &Path) -> Vec<P
     };
     let mut roots = Vec::with_capacity(2);
     roots.push(project_dir.to_path_buf());
-    if let Some(workspace) = lpm_workspace::discover_workspace(project_dir)
+    if let Some(workspace_root) = lpm_workspace::find_workspace_root(project_dir)
         .ok()
         .flatten()
-        && workspace.root != project_dir
+        && !lpm_workspace::is_same_directory(&workspace_root, project_dir)
     {
-        roots.push(workspace.root);
+        roots.push(workspace_root);
     }
     let mut paths = Vec::with_capacity(roots.len() * names.len());
     for root in roots {

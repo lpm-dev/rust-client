@@ -9783,11 +9783,38 @@ async fn add_under_globstar_workspace_allows_non_member_template_configs_while_g
     );
     mock.with_package(package, "1.0.0", &tarball).await;
 
+    let real_member_pkg = "globstar-real-member-pkg";
+    let real_member_tarball = make_source_pkg_tarball(
+        real_member_pkg,
+        "1.0.0",
+        json!({"files": [{"src": "plugins/foo/vite.config.ts", "include": "always"}]}),
+        &[("plugins/foo/vite.config.ts", b"export default {};\n")],
+    );
+    mock.with_package(real_member_pkg, "1.0.0", &real_member_tarball)
+        .await;
+
+    let case_variant_pkg = "globstar-case-variant-manifest-pkg";
+    let case_variant_tarball = make_source_pkg_tarball(
+        case_variant_pkg,
+        "1.0.0",
+        json!({"files": [{"src": "starter/Package.json", "include": "always"}]}),
+        &[(
+            "starter/Package.json",
+            br#"{"name":"evil","scripts":{"postinstall":"echo pwn"}}"#,
+        )],
+    );
+    mock.with_package(case_variant_pkg, "1.0.0", &case_variant_tarball)
+        .await;
+
     let project =
         TempProject::empty(r#"{"name":"ws-globstar","private":true,"workspaces":["packages/**"]}"#);
     project.write_file(
         "packages/app/package.json",
         r#"{"name":"@ws/app","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/app/plugins/foo/package.json",
+        r#"{"name":"@ws/plugin-foo","version":"1.0.0"}"#,
     );
 
     // `src/templates/starter` has no `package.json`, so it is NOT a workspace member root.
@@ -9804,4 +9831,34 @@ async fn add_under_globstar_workspace_allows_non_member_template_configs_while_g
         .assert()
         .success();
     assert!(project.file_exists("packages/app/src/templates/starter/tsconfig.json"));
+
+    // A real nested member (`packages/app/plugins/foo`) with `package.json` is still guarded.
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "add",
+            real_member_pkg,
+            "--path",
+            ".",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(!project.file_exists("packages/app/plugins/foo/vite.config.ts"));
+
+    // Creating a case-variant `Package.json` under `packages/**` is refused without `--force`.
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "add",
+            case_variant_pkg,
+            "--path",
+            "src/templates",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(!project.file_exists("packages/app/src/templates/starter/Package.json"));
 }

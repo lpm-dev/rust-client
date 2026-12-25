@@ -94,20 +94,20 @@ impl SnapshotEntry {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PathFingerprint {
+pub(crate) enum PathFingerprint {
     Missing,
     File(FileFingerprint),
 }
 
 impl PathFingerprint {
-    fn from_path(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn from_path(path: &Path) -> std::io::Result<Self> {
         FileFingerprint::from_path(path).map(|fingerprint| match fingerprint {
             Some(fingerprint) => Self::File(fingerprint),
             None => Self::Missing,
         })
     }
 
-    fn matches_path(self, path: &Path) -> std::io::Result<bool> {
+    pub(crate) fn matches_path(self, path: &Path) -> std::io::Result<bool> {
         match self {
             Self::Missing => match std::fs::symlink_metadata(path) {
                 Ok(_) => Ok(false),
@@ -127,7 +127,7 @@ impl PathFingerprint {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
+pub(crate) struct FileFingerprint {
     len: u64,
     sha256: [u8; 32],
 }
@@ -531,7 +531,17 @@ impl ManifestTransaction {
         path: &Path,
         original_bytes: Vec<u8>,
     ) -> std::io::Result<()> {
-        if !FileFingerprint::from_bytes(&original_bytes).matches_path(path)? {
+        let fingerprint = FileFingerprint::from_bytes(&original_bytes);
+        if let Some(&idx) = self.snapshot_indices.get(path)
+            && let Some(expected) = self.snapshots[idx].restore_guard
+            && expected != PathFingerprint::File(fingerprint)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} changed since it was last written", path.display()),
+            ));
+        }
+        if !fingerprint.matches_path(path)? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("{} changed since it was read", path.display()),

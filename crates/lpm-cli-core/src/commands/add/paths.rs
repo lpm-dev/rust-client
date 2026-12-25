@@ -229,14 +229,27 @@ pub(super) fn sensitive_root_target_reason_with_workspace(
             if dir == project_root_canonical || !dir.starts_with(project_root_canonical) {
                 break;
             }
-            if let Some(reason) = sensitive_root_target_reason(dir, destination)
-                && !dir
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::Normal(s) if s == "node_modules"))
-                && matcher.matches_lexical_path(dir)
+            if matcher.matches_lexical_path(dir)
+                && let Some(reason) = sensitive_root_target_reason(dir, destination)
             {
-                let is_existing_member = dir.join("package.json").symlink_metadata().is_ok();
-                let creates_member_manifest = destination == dir.join("package.json");
+                let is_existing_member = !matches!(
+                    dir.join("package.json").symlink_metadata(),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        )
+                );
+                let creates_member_manifest = destination.parent() == Some(dir)
+                    && destination.file_name().is_some_and(|name| {
+                        name.to_str().is_some_and(|s| {
+                            lpm_common::names::fold_name(s).eq_ignore_ascii_case("package.json")
+                        }) || lpm_common::project_state::is_short_name_of(
+                            dir,
+                            name,
+                            std::iter::once("package.json"),
+                        )
+                    });
                 if is_existing_member || creates_member_manifest {
                     return Some(reason);
                 }
@@ -2341,6 +2354,63 @@ mod tests {
                 &outer,
                 Some(&matcher),
                 &outer.join("src/templates/starter/tsconfig.json"),
+                "write",
+                false
+            )
+            .is_ok()
+        );
+        // Case-folded / Unicode-folded `package.json` creating a new member under `packages/**` is refused.
+        for variant in [
+            "package.json",
+            "Package.json",
+            "PACKAGE.JSON",
+            "package\u{200b}.json",
+        ] {
+            assert!(
+                check_sensitive_root_action(
+                    &outer,
+                    Some(&matcher),
+                    &outer.join("src/templates/starter").join(variant),
+                    "write",
+                    false
+                )
+                .is_err(),
+                "expected member manifest creation variant {variant:?} to be refused"
+            );
+        }
+        // Workspace nested beneath an ancestor named `node_modules` still guards real members,
+        // while `node_modules` inside the workspace is not treated as a member.
+        let nm_parent = tempfile::tempdir().unwrap();
+        let nm_ws = nm_parent.path().join("node_modules/ws");
+        let nm_member = nm_ws.join("packages/app");
+        let nm_inside = nm_member.join("node_modules/dep");
+        std::fs::create_dir_all(&nm_inside).unwrap();
+        std::fs::write(
+            nm_ws.join("package.json"),
+            r#"{"name":"ws-nm","private":true,"workspaces":["packages/**"]}"#,
+        )
+        .unwrap();
+        std::fs::write(nm_member.join("package.json"), r#"{"name":"@ws/app"}"#).unwrap();
+        std::fs::write(nm_inside.join("package.json"), r#"{"name":"dep"}"#).unwrap();
+        let nm_ws_canon = nm_ws.canonicalize().unwrap();
+        let nm_matcher = lpm_workspace::WorkspaceMemberMatcher::from_root(&nm_ws_canon)
+            .unwrap()
+            .expect("workspace matcher loaded");
+        assert!(
+            check_sensitive_root_action(
+                &nm_ws_canon,
+                Some(&nm_matcher),
+                &nm_ws_canon.join("packages/app/vite.config.ts"),
+                "write",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            check_sensitive_root_action(
+                &nm_ws_canon,
+                Some(&nm_matcher),
+                &nm_ws_canon.join("packages/app/node_modules/dep/vite.config.ts"),
                 "write",
                 false
             )
