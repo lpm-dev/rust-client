@@ -532,7 +532,8 @@ jobs:
           # a stable build to a self-hosted runner's label. The label must be
           # one of its own: a runner registered as xcode-27 gets no jobs. Keep
           # it set until the whole run passes: rerunning failed jobs reads it
-          # again, and a changed runner builds this leg a second time.
+          # again, and a changed runner builds this leg a second time. Then
+          # unset it, or the next stable build waits for that runner.
           - target: aarch64-apple-darwin
             os: ${{ needs.release-metadata.outputs.channel == 'stable' && vars.RELEASE_MACOS_ARM64_RUNNER || 'xcode-27' }}
             binary: lpm-darwin-arm64
