@@ -251,16 +251,7 @@ pub(super) fn plan_package(
             Some(text) => added_sources_state::digest_bytes(text.as_bytes()),
             None => added_sources_state::digest_file(&source)?,
         };
-        let co_owned_unchanged = previous_file.is_none()
-            && force
-            && current.as_ref() == Some(&incoming)
-            && state.packages.values().any(|rec| {
-                rec.files.get(&manifest_path).is_some_and(|f| {
-                    f.action.is_some() && f.installed_digest.as_ref() == Some(&incoming)
-                })
-            });
-        let managed =
-            plan::managed_file_matches(previous_file, current.as_deref()) || co_owned_unchanged;
+        let managed = plan::managed_file_matches(previous_file, current.as_deref());
         let action = if current.is_none() {
             "create"
         } else if managed && current.as_ref() == Some(&incoming) {
@@ -281,18 +272,6 @@ pub(super) fn plan_package(
                     )?;
                 }
                 tracked_files.push((manifest_path, previous_file.clone()));
-            } else if co_owned_unchanged {
-                tracked_files.push((
-                    manifest_path,
-                    AddedSourceFile {
-                        source: Some(PathBuf::from(source_relative)),
-                        installed_digest: Some(incoming),
-                        action: Some(AddedSourceFileAction::Create),
-                        backup_path: None,
-                        backup_digest: None,
-                        backup_mode: None,
-                    },
-                ));
             }
         } else {
             let file =

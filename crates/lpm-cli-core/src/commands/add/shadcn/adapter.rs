@@ -504,7 +504,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     preview_matched_old_paths.insert(old_path.clone());
                 }
                 let previous_file = direct_match
-                    .map(|(_, f, _)| f)
+                    .as_ref()
+                    .map(|(_, f, _)| *f)
                     .or_else(|| transferred_match.as_ref().map(|(_, _, f, _)| f));
 
                 let current_digest = match std::fs::symlink_metadata(&file.dest_path) {
@@ -549,6 +550,25 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                             })
                     })
                 };
+                let migrated_preview_old = direct_match
+                    .as_ref()
+                    .filter(|(_, _, kind)| *kind != PreviousFileMatchKind::Exact)
+                    .map(|(old_path, _, _)| old_path.as_path())
+                    .or_else(|| {
+                        transferred_match
+                            .as_ref()
+                            .filter(|(_, _, _, kind)| *kind != PreviousFileMatchKind::Exact)
+                            .map(|(old_path, _, _, _)| old_path.as_path())
+                    });
+                let preview_shadowed = is_shadowed_by_other_overwrite(
+                    &project_root_canonical,
+                    &manifest_path,
+                    &file.dest_path,
+                    migrated_preview_old,
+                    previous_file,
+                    current_digest.as_deref(),
+                    &preview_state.packages,
+                )?;
                 let same_origin_managed = previous_file.is_none()
                     && current_digest
                         .as_deref()
@@ -556,7 +576,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 let co_owned_unchanged = previous_file.is_none()
                     && current_digest.as_deref() == Some(incoming_digest.as_str())
                     && other_owner_matches(false, &incoming_digest);
-                let managed = plan::managed_file_matches(previous_file, current_digest.as_deref())
+                let managed = (!preview_shadowed
+                    && plan::managed_file_matches(previous_file, current_digest.as_deref()))
                     || same_origin_managed
                     || co_owned_unchanged;
                 // Matches real delivery: managed unchanged files always skip;
@@ -598,6 +619,40 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
         let mut preview_declared_paths = graph_declared_manifest_paths;
         preview_declared_paths.extend(preview_matched_old_paths);
+        // Recognize on-disk case/Unicode aliases of declared paths so dry-run
+        // agrees with real delivery on case-insensitive volumes.
+        {
+            let mut decl_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for p in &preview_declared_paths {
+                decl_by_id
+                    .entry(portable_manifest_identity(p))
+                    .or_default()
+                    .push(p.clone());
+            }
+            let mut aliased: Vec<PathBuf> = Vec::new();
+            for prev in preview_previous_records.iter().flatten() {
+                for old_path in prev.files.keys() {
+                    if preview_declared_paths.contains(old_path) {
+                        continue;
+                    }
+                    if let Some(cands) = decl_by_id.get(&portable_manifest_identity(old_path)) {
+                        let old_abs = project_root_canonical.join(old_path);
+                        for decl_path in cands {
+                            if classify_existing_alias(
+                                &old_abs,
+                                &project_root_canonical.join(decl_path),
+                            )?
+                            .is_some()
+                            {
+                                aliased.push(old_path.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            preview_declared_paths.extend(aliased);
+        }
         let shared_by_others: HashSet<PathBuf> = preview_state
             .packages
             .values()
@@ -629,77 +684,133 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     }
                 }
             }
-            for (manifest_path, mut entries) in by_path {
-                if entries.len() < 2 {
+            for (manifest_path, raw_entries) in by_path {
+                if raw_entries.len() < 2 {
                     continue;
                 }
+                let disk_digest =
+                    match std::fs::symlink_metadata(project_root_canonical.join(&manifest_path)) {
+                        Ok(meta)
+                            if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() =>
+                        {
+                            crate::added_sources_state::digest_file(
+                                &project_root_canonical.join(&manifest_path),
+                            )
+                            .ok()
+                        }
+                        _ => None,
+                    };
+                // (item_idx, file, local_backup_available, was_promoted_from_overwrite)
+                let mut entries: Vec<(usize, AddedSourceFile, bool, bool)> = raw_entries
+                    .into_iter()
+                    .map(|(idx, f)| {
+                        let owner_key = &graph.items[planned_items[idx].resolved_idx].key;
+                        let avail = f.action == Some(AddedSourceFileAction::Overwrite)
+                            && local_backup_available(project_dir, owner_key, &manifest_path, &f);
+                        (idx, f, avail, false)
+                    })
+                    .collect();
                 loop {
                     let mut progress = false;
                     // Rule 1: drop a `Create(d)` peer when another active entry
-                    // in this batch owns the same digest `d` (keep `Overwrite`
-                    // over `Create`, deterministic tie-break by owner key).
+                    // in this batch owns digest `d`, EXCEPT when `Create(d)` sits
+                    // below an active `Overwrite(d2, bak=d)` (`d2 != d`) and no
+                    // other `Create(d)` or non-promoted `Overwrite(d, bak=d)` exists.
                     let create_drop_pos = entries
                         .iter()
                         .enumerate()
-                        .filter(|&(pos, (_, f))| {
-                            f.action == Some(AddedSourceFileAction::Create)
-                                && entries.iter().enumerate().any(|(other_pos, (_, of))| {
-                                    other_pos != pos
+                        .filter(|&(pos, (_, f, _, _))| {
+                            if f.action != Some(AddedSourceFileAction::Create) {
+                                return false;
+                            }
+                            let has_non_self_overwrite_above =
+                                entries.iter().enumerate().any(|(op, (_, of, _, _))| {
+                                    op != pos
+                                        && of.action == Some(AddedSourceFileAction::Overwrite)
+                                        && of.backup_digest == f.installed_digest
+                                        && of.installed_digest != f.installed_digest
+                                });
+                            entries
+                                .iter()
+                                .enumerate()
+                                .any(|(op, (_, of, _, promoted))| {
+                                    op != pos
                                         && of.action.is_some()
                                         && of.installed_digest == f.installed_digest
+                                        && (!*promoted
+                                            || of.action == Some(AddedSourceFileAction::Create))
+                                        && (!has_non_self_overwrite_above
+                                            || of.action == Some(AddedSourceFileAction::Create)
+                                            || of.backup_digest == f.installed_digest)
                                 })
                         })
-                        .min_by(|(_, (idx_a, _)), (_, (idx_b, _))| {
+                        .min_by(|(_, (idx_a, _, _, _)), (_, (idx_b, _, _, _))| {
                             let ka = &graph.items[planned_items[*idx_a].resolved_idx].key;
                             let kb = &graph.items[planned_items[*idx_b].resolved_idx].key;
                             ka.cmp(kb)
                         })
                         .map(|(pos, _)| pos);
                     if let Some(pos) = create_drop_pos {
-                        let (dropped_idx, _) = entries.remove(pos);
+                        let (dropped_idx, _, _, _) = entries.remove(pos);
                         preview_batch_dropped.insert((dropped_idx, manifest_path.clone()));
                         continue;
                     }
                     // Rule 2: promote a dropped `Overwrite` into its unique
-                    // successor in this batch (self-same-digest layers first).
+                    // successor in this batch (non-disk-matching and
+                    // self-same-digest layers first, never promoting a live
+                    // disk-matching top layer downward into a 2-cycle).
                     let mut ow_order: Vec<usize> = entries
                         .iter()
                         .enumerate()
-                        .filter(|(_, (_, f))| f.action == Some(AddedSourceFileAction::Overwrite))
+                        .filter(|(_, (_, f, _, _))| {
+                            f.action == Some(AddedSourceFileAction::Overwrite)
+                        })
                         .map(|(pos, _)| pos)
                         .collect();
                     ow_order.sort_by(|&a, &b| {
-                        let (ia, fa) = &entries[a];
-                        let (ib, fb) = &entries[b];
+                        let (ia, fa, _, _) = &entries[a];
+                        let (ib, fb, _, _) = &entries[b];
+                        let on_disk_a =
+                            u8::from(disk_digest.is_some() && fa.installed_digest == disk_digest);
+                        let on_disk_b =
+                            u8::from(disk_digest.is_some() && fb.installed_digest == disk_digest);
                         let self_a = u8::from(fa.backup_digest != fa.installed_digest);
                         let self_b = u8::from(fb.backup_digest != fb.installed_digest);
                         let ka = &graph.items[planned_items[*ia].resolved_idx].key;
                         let kb = &graph.items[planned_items[*ib].resolved_idx].key;
-                        (self_a, ka).cmp(&(self_b, kb))
+                        (on_disk_a, self_a, ka).cmp(&(on_disk_b, self_b, kb))
                     });
                     for pos in ow_order {
-                        let (idx, ref file) = entries[pos];
-                        let owner_key = &graph.items[planned_items[idx].resolved_idx].key;
-                        if !local_backup_available(project_dir, owner_key, &manifest_path, file) {
+                        let (_, ref file, avail, _) = entries[pos];
+                        if !avail {
                             continue;
                         }
                         let is_self_same = file.backup_digest == file.installed_digest;
-                        let has_non_self_peer = entries.iter().enumerate().any(|(op, (_, of))| {
-                            op != pos
-                                && of.action.is_some()
-                                && of.installed_digest == file.installed_digest
-                                && !(of.action == Some(AddedSourceFileAction::Overwrite)
-                                    && of.backup_digest == of.installed_digest)
-                        });
+                        let has_non_self_peer =
+                            entries.iter().enumerate().any(|(op, (_, of, _, _))| {
+                                op != pos
+                                    && of.action.is_some()
+                                    && of.installed_digest == file.installed_digest
+                                    && !(of.action == Some(AddedSourceFileAction::Overwrite)
+                                        && of.backup_digest == of.installed_digest)
+                            });
                         let mut self_succs = Vec::new();
                         let mut real_succs = Vec::new();
-                        for (op, (_, of)) in entries.iter().enumerate() {
+                        for (op, (_, of, _, _)) in entries.iter().enumerate() {
                             if op == pos {
                                 continue;
                             }
                             if of.action == Some(AddedSourceFileAction::Overwrite)
                                 && of.backup_digest == file.installed_digest
                             {
+                                // Never promote downward in a 2-cycle into a
+                                // lower layer that does not match disk.
+                                let is_downward_cycle = !is_self_same
+                                    && of.installed_digest == file.backup_digest
+                                    && of.installed_digest != disk_digest;
+                                if is_downward_cycle {
+                                    continue;
+                                }
                                 if of.installed_digest == of.backup_digest {
                                     self_succs.push(op);
                                 } else {
@@ -724,7 +835,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                             let promoted_backup_mode = file.backup_mode;
                             entries[tpos].1.backup_digest = promoted_backup_digest;
                             entries[tpos].1.backup_mode = promoted_backup_mode;
-                            let (dropped_idx, _) = entries.remove(pos);
+                            entries[tpos].2 = true;
+                            entries[tpos].3 = true;
+                            let (dropped_idx, _, _, _) = entries.remove(pos);
                             preview_batch_dropped.insert((dropped_idx, manifest_path.clone()));
                             progress = true;
                             break;
@@ -734,24 +847,30 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         continue;
                     }
                     // Rule 3: downgrade a unique `Overwrite` successor when a
-                    // dropped `Create` has no remaining same-digest peer.
+                    // dropped `Create` has no remaining non-promoted same-digest peer.
                     let mut create_downgrade = None;
-                    for (pos, (_, file)) in entries.iter().enumerate() {
+                    for (pos, (_, file, _, _)) in entries.iter().enumerate() {
                         if file.action != Some(AddedSourceFileAction::Create) {
                             continue;
                         }
-                        let has_peer = entries.iter().enumerate().any(|(op, (_, of))| {
-                            op != pos
-                                && of.action.is_some()
-                                && of.installed_digest == file.installed_digest
-                        });
+                        let has_peer =
+                            entries
+                                .iter()
+                                .enumerate()
+                                .any(|(op, (_, of, _, promoted))| {
+                                    op != pos
+                                        && of.action.is_some()
+                                        && of.installed_digest == file.installed_digest
+                                        && (!*promoted
+                                            || of.action == Some(AddedSourceFileAction::Create))
+                                });
                         if has_peer {
                             continue;
                         }
                         let succs: Vec<usize> = entries
                             .iter()
                             .enumerate()
-                            .filter(|&(op, (_, of))| {
+                            .filter(|&(op, (_, of, _, _))| {
                                 op != pos
                                     && of.action == Some(AddedSourceFileAction::Overwrite)
                                     && of.backup_digest == file.installed_digest
@@ -768,7 +887,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         entries[tpos].1.backup_path = None;
                         entries[tpos].1.backup_digest = None;
                         entries[tpos].1.backup_mode = None;
-                        let (dropped_idx, _) = entries.remove(pos);
+                        entries[tpos].2 = false;
+                        let (dropped_idx, _, _, _) = entries.remove(pos);
                         preview_batch_dropped.insert((dropped_idx, manifest_path.clone()));
                         progress = true;
                     }
@@ -779,7 +899,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 if entries.len() > 1 {
                     preview_batch_shared.insert(manifest_path.clone());
                 }
-                for (idx, file) in entries {
+                for (idx, file, _, _) in entries {
                     preview_batch_updated.insert((idx, manifest_path.clone()), file);
                 }
             }
@@ -1095,7 +1215,15 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         }
     }
     let mut co_owner_digest_updates: Vec<(String, PathBuf, PathBuf, String)> = Vec::new();
-    let mut forced_successor_checks: Vec<(usize, PathBuf, String, String)> = Vec::new();
+    let mut forced_successor_checks: Vec<(
+        usize,
+        PathBuf,
+        String,
+        String,
+        AddedSourceFileAction,
+        Option<String>,
+    )> = Vec::new();
+    let mut pre_pass1_disk_digests: HashMap<PathBuf, Option<String>> = HashMap::new();
     let item_prev_digests: Vec<HashMap<PathBuf, String>> = previous_records
         .iter()
         .map(|prev| {
@@ -1242,24 +1370,18 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 && (effective_previous.is_some() || other_owners_by_id.contains_key(&manifest_id)))
             .then(|| crate::added_sources_state::digest_file(dest_path))
             .transpose()?;
-            let shadowed_by_other_overwrite = effective_previous.is_some_and(|prev| {
-                prev.action == Some(AddedSourceFileAction::Overwrite)
-                    && prev.backup_digest != prev.installed_digest
-                    && prev.installed_digest.as_deref().is_some_and(|old_d| {
-                        other_owners_by_id.get(&manifest_id).is_some_and(|cands| {
-                            cands.iter().any(|(k, p)| {
-                                added_sources_state
-                                    .packages
-                                    .get(k)
-                                    .and_then(|r| r.files.get(p))
-                                    .is_some_and(|f| {
-                                        f.action == Some(AddedSourceFileAction::Overwrite)
-                                            && f.backup_digest.as_deref() == Some(old_d)
-                                    })
-                            })
-                        })
-                    })
-            });
+            pre_pass1_disk_digests
+                .entry(manifest_path.clone())
+                .or_insert_with(|| current_digest.clone());
+            let shadowed_by_other_overwrite = is_shadowed_by_other_overwrite(
+                &project_root_canonical,
+                &manifest_path,
+                dest_path,
+                migrated_old_manifest_path.as_deref(),
+                effective_previous,
+                current_digest.as_deref(),
+                &added_sources_state.packages,
+            )?;
             let previous_is_current = !shadowed_by_other_overwrite
                 && plan::managed_file_matches(effective_previous, current_digest.as_deref());
             let incoming_digest = crate::added_sources_state::digest_bytes(file.content.as_bytes());
@@ -1682,8 +1804,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 .map_err(LpmError::Io)?;
                 tx.restore_only_if_unchanged(&write_target, file.content.as_bytes())
                     .map_err(LpmError::Io)?;
-                let top_overwrite_peer =
-                    pick_top_overwrite_peer(&matching_other_owners, &added_sources_state.packages);
+                let top_overwrite_peer = pick_top_overwrite_peer(
+                    &matching_other_owners,
+                    &added_sources_state.packages,
+                    &previous_graph_indexes.all_installed_digests,
+                );
                 for (other_key, other_path) in &matching_other_owners {
                     let is_create = added_sources_state
                         .packages
@@ -1725,8 +1850,123 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 continue;
             }
 
+            // If a forced/interactive update of a lower layer (`prev`) is about
+            // to overwrite a file currently owned on disk by its unique
+            // out-of-graph overwrite successor (`succ.backup_digest == old_d`
+            // and `succ.installed_digest == current_digest != incoming_digest`),
+            // re-link `prev` to the top of the stack: hand `prev`'s provenance
+            // up to `succ`, then take a fresh backup of the current disk bytes
+            // so the chain stays linear and completely unwindable.
+            let mut relinked_lower_layer = false;
+            if !previous_is_current
+                && dest_existed
+                && current_digest.as_deref() != Some(incoming_digest.as_str())
+                && let Some(prev) = direct_previous_file.as_ref().filter(|p| p.action.is_some())
+                && let Some(old_d) = prev.installed_digest.as_deref()
+            {
+                let other_owns_old_d = other_owners_by_id.get(&manifest_id).is_some_and(|cands| {
+                    cands.iter().any(|(k, p)| {
+                        added_sources_state
+                            .packages
+                            .get(k)
+                            .and_then(|r| r.files.get(p))
+                            .is_some_and(|f| {
+                                f.action.is_some() && f.installed_digest.as_deref() == Some(old_d)
+                            })
+                    })
+                }) || per_item_stats.iter().any(|stats| {
+                    stats.tracked_files.iter().any(|(p, f)| {
+                        p == &manifest_path
+                            && f.action.is_some()
+                            && f.installed_digest.as_deref() == Some(old_d)
+                    })
+                });
+                if !other_owns_old_d {
+                    let matching_succs: Vec<(String, PathBuf)> = matching_other_owners
+                        .iter()
+                        .filter(|(k, p)| {
+                            added_sources_state
+                                .packages
+                                .get(k)
+                                .and_then(|r| r.files.get(p))
+                                .is_some_and(|f| {
+                                    f.action == Some(AddedSourceFileAction::Overwrite)
+                                        && f.backup_digest.as_deref() == Some(old_d)
+                                })
+                        })
+                        .cloned()
+                        .collect();
+                    let prev_old_path = migrated_old_manifest_path
+                        .as_deref()
+                        .unwrap_or(&manifest_path);
+                    let can_relink = matching_succs.len() == 1
+                        && (prev.action == Some(AddedSourceFileAction::Create)
+                            || local_backup_available(
+                                project_dir,
+                                &resolved.key,
+                                prev_old_path,
+                                prev,
+                            ));
+                    if can_relink {
+                        let (succ_key, succ_path) = &matching_succs[0];
+                        match prev.action.expect("checked above") {
+                            AddedSourceFileAction::Overwrite => {
+                                let succ_source = added_sources_state
+                                    .packages
+                                    .get(succ_key)
+                                    .and_then(|r| r.files.get(succ_path))
+                                    .and_then(|f| f.source.as_deref())
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                let adopted = transfer_file_provenance(
+                                    project_dir,
+                                    &project_root_canonical,
+                                    &resolved.key,
+                                    succ_key,
+                                    prev_old_path,
+                                    succ_path,
+                                    &succ_source,
+                                    prev,
+                                    &mut tx,
+                                    &mut obsolete_transferred_backups,
+                                )?;
+                                if let Some(sf) = added_sources_state
+                                    .packages
+                                    .get_mut(succ_key)
+                                    .and_then(|r| r.files.get_mut(succ_path))
+                                {
+                                    sf.action = adopted.action;
+                                    sf.backup_path = adopted.backup_path;
+                                    sf.backup_digest = adopted.backup_digest;
+                                    sf.backup_mode = adopted.backup_mode;
+                                }
+                                relinked_lower_layer = true;
+                            }
+                            AddedSourceFileAction::Create => {
+                                if let Some(sf) = added_sources_state
+                                    .packages
+                                    .get_mut(succ_key)
+                                    .and_then(|r| r.files.get_mut(succ_path))
+                                {
+                                    retire_validated_backup(
+                                        &project_root_canonical,
+                                        succ_key,
+                                        succ_path,
+                                        sf,
+                                        &mut obsolete_transferred_backups,
+                                    )?;
+                                }
+                                relinked_lower_layer = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             let (source_action, backup_path, backup_digest, backup_mode, destination_snapshot) =
-                if let Some(prev) = direct_previous_file.as_ref().filter(|p| p.action.is_some()) {
+                if !relinked_lower_layer
+                    && let Some(prev) = direct_previous_file.as_ref().filter(|p| p.action.is_some())
+                {
                     if let Some(old_rel) = &migrated_old_manifest_path {
                         migrated_from_by_item[item_idx]
                             .insert(manifest_path.clone(), old_rel.clone());
@@ -1840,76 +2080,133 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 };
 
             // If a managed `Overwrite(Y, bak=X)` (`Y != X`) updates its file
-            // back to `X` while another active surviving owner already holds
-            // `(manifest_path, X)` (meaning this backup only captured that
-            // owner's managed bytes, not an unmanaged user file), downgrade to
-            // `Create(X)` and retire the redundant backup so removing all
-            // owners cleans up completely.
-            let (source_action, backup_path, backup_digest, backup_mode) = if previous_is_current
+            // back to `X` while another active surviving owner (or a dropping
+            // in-graph `Create(X)` with no `Overwrite` holding `X`) owns
+            // `(manifest_path, X)` and no overwrite successor sits above `Y`,
+            // downgrade to `Create(X)` and retire the validated backup so
+            // removing all owners cleans up completely.
+            let (source_action, backup_path, backup_digest, backup_mode) = if !relinked_lower_layer
+                && (previous_is_current
+                    || current_digest.as_deref() == Some(incoming_digest.as_str()))
                 && source_action == AddedSourceFileAction::Overwrite
                 && effective_previous
                     .is_some_and(|prev| prev.installed_digest != prev.backup_digest)
                 && backup_digest.as_deref() == Some(incoming_digest.as_str())
             {
+                let old_installed = effective_previous.and_then(|p| p.installed_digest.as_deref());
+                let has_overwrite_above_old = old_installed.is_some_and(|old_d| {
+                    other_owners_by_id.get(&manifest_id).is_some_and(|cands| {
+                        cands.iter().any(|(k, p)| {
+                            added_sources_state
+                                .packages
+                                .get(k)
+                                .and_then(|r| r.files.get(p))
+                                .is_some_and(|f| {
+                                    f.action == Some(AddedSourceFileAction::Overwrite)
+                                        && f.backup_digest.as_deref() == Some(old_d)
+                                })
+                        })
+                    })
+                });
                 let mut another_owner_holds_backup = false;
-                if let Some(cands) = other_owners_by_id.get(&manifest_id) {
-                    for (k, p) in cands {
-                        let matches_digest = added_sources_state
-                            .packages
-                            .get(k)
-                            .and_then(|r| r.files.get(p))
-                            .is_some_and(|f| {
-                                f.action.is_some()
+                if !has_overwrite_above_old {
+                    if let Some(cands) = other_owners_by_id.get(&manifest_id) {
+                        for (k, p) in cands {
+                            let matches_digest = added_sources_state
+                                .packages
+                                .get(k)
+                                .and_then(|r| r.files.get(p))
+                                .is_some_and(|f| {
+                                    f.action.is_some()
+                                        && f.installed_digest.as_deref()
+                                            == Some(incoming_digest.as_str())
+                                });
+                            if matches_digest
+                                && (p == &manifest_path
+                                    || migrated_old_manifest_path.as_deref() == Some(p.as_path())
+                                    || classify_existing_alias(
+                                        &project_root_canonical.join(p),
+                                        dest_path,
+                                    )?
+                                    .is_some())
+                            {
+                                another_owner_holds_backup = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !another_owner_holds_backup {
+                        another_owner_holds_backup = per_item_stats.iter().any(|stats| {
+                            stats.tracked_files.iter().any(|(p, f)| {
+                                p == &manifest_path
+                                    && f.action.is_some()
                                     && f.installed_digest.as_deref()
                                         == Some(incoming_digest.as_str())
+                            })
+                        }) || ((item_idx + 1)..planned_items.len())
+                            .any(|other_idx| {
+                                let keeps_same_digest = planned_items[other_idx]
+                                    .files
+                                    .iter()
+                                    .zip(final_dests_by_item[other_idx].iter())
+                                    .any(|(of, od)| {
+                                        od == dest_path
+                                            && crate::added_sources_state::digest_bytes(
+                                                of.content.as_bytes(),
+                                            ) == incoming_digest
+                                    });
+                                keeps_same_digest
+                                    && previous_records[other_idx].as_ref().is_some_and(|rec| {
+                                        rec.files.get(&manifest_path).is_some_and(|f| {
+                                            f.action.is_some()
+                                                && f.installed_digest.as_deref()
+                                                    == Some(incoming_digest.as_str())
+                                        })
+                                    })
                             });
-                        if matches_digest
-                            && (p == &manifest_path
-                                || migrated_old_manifest_path.as_deref() == Some(p.as_path())
-                                || classify_existing_alias(
-                                    &project_root_canonical.join(p),
-                                    dest_path,
-                                )?
-                                .is_some())
-                        {
-                            another_owner_holds_backup = true;
-                            break;
+                    }
+                    // Also handle simultaneous in-graph `Create(X)` drop +
+                    // `Overwrite(Y, bak=X)` convergence when no `Overwrite`
+                    // holds `X` (so `X` was package-created, not a user file).
+                    if !another_owner_holds_backup {
+                        let any_overwrite_holds_incoming = previous_records
+                            .iter()
+                            .flatten()
+                            .chain(added_sources_state.packages.values())
+                            .any(|rec| {
+                                rec.files.get(&manifest_path).is_some_and(|f| {
+                                    f.action == Some(AddedSourceFileAction::Overwrite)
+                                        && f.installed_digest.as_deref()
+                                            == Some(incoming_digest.as_str())
+                                })
+                            });
+                        if !any_overwrite_holds_incoming {
+                            another_owner_holds_backup = previous_records
+                                .iter()
+                                .enumerate()
+                                .filter(|&(other_idx, _)| other_idx != item_idx)
+                                .any(|(_, prev_rec)| {
+                                    prev_rec.as_ref().is_some_and(|rec| {
+                                        rec.files.get(&manifest_path).is_some_and(|f| {
+                                            f.action == Some(AddedSourceFileAction::Create)
+                                                && f.installed_digest.as_deref()
+                                                    == Some(incoming_digest.as_str())
+                                        })
+                                    })
+                                });
                         }
                     }
                 }
-                if !another_owner_holds_backup {
-                    another_owner_holds_backup = per_item_stats.iter().any(|stats| {
-                        stats.tracked_files.iter().any(|(p, f)| {
-                            p == &manifest_path
-                                && f.action.is_some()
-                                && f.installed_digest.as_deref() == Some(incoming_digest.as_str())
-                        })
-                    }) || ((item_idx + 1)..planned_items.len()).any(
-                        |other_idx| {
-                            let keeps_same_digest = planned_items[other_idx]
-                                .files
-                                .iter()
-                                .zip(final_dests_by_item[other_idx].iter())
-                                .any(|(of, od)| {
-                                    od == dest_path
-                                        && crate::added_sources_state::digest_bytes(
-                                            of.content.as_bytes(),
-                                        ) == incoming_digest
-                                });
-                            keeps_same_digest
-                                && previous_records[other_idx].as_ref().is_some_and(|rec| {
-                                    rec.files.get(&manifest_path).is_some_and(|f| {
-                                        f.action.is_some()
-                                            && f.installed_digest.as_deref()
-                                                == Some(incoming_digest.as_str())
-                                    })
-                                })
-                        },
-                    );
-                }
                 if another_owner_holds_backup {
                     if let Some(bp) = backup_path {
-                        obsolete_transferred_backups.push(project_root_canonical.join(bp));
+                        let validated_rel =
+                            crate::added_sources_state::validate_recorded_backup_path(
+                                &resolved.key,
+                                &manifest_path,
+                                &bp,
+                            )?;
+                        obsolete_transferred_backups
+                            .push(project_root_canonical.join(validated_rel));
                     }
                     (AddedSourceFileAction::Create, None, None, None)
                 } else {
@@ -1920,22 +2217,26 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             };
 
             // Record forced/interactive updates that move a stale record (`old_d`)
-            // directly onto bytes (`incoming_digest`) already on disk so post-Pass-1
-            // can downgrade any overwrite successor (`backup_digest == old_d`,
-            // `installed_digest == incoming_digest`) across both in-graph and
-            // out-of-graph owners, avoiding a deadlocked dual-overwrite pair.
-            if !previous_is_current
+            // so post-Sub-pass-2A can cleanly downgrade a unique surviving
+            // overwrite successor (`backup_digest == old_d`,
+            // `installed_digest == incoming_digest`), or retire a dropped
+            // successor when `prev` was `Create(old_d)`.
+            if !relinked_lower_layer
+                && !previous_is_current
                 && dest_existed
-                && current_digest.as_deref() == Some(incoming_digest.as_str())
                 && let Some(prev) = direct_previous_file.as_ref().filter(|p| p.action.is_some())
                 && let Some(old_d) = prev.installed_digest.as_deref()
                 && old_d != incoming_digest.as_str()
+                && (current_digest.as_deref() == Some(incoming_digest.as_str())
+                    || prev.action == Some(AddedSourceFileAction::Create))
             {
                 forced_successor_checks.push((
                     item_idx,
                     manifest_path.clone(),
                     old_d.to_string(),
                     incoming_digest.clone(),
+                    prev.action.expect("checked above"),
+                    prev.backup_digest.clone(),
                 ));
             }
 
@@ -1984,25 +2285,36 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             // Refresh out-of-graph co-owners whose digest matched the old
             // on-disk bytes when this write is a managed update (NOT a brand-new
             // `--force` overwrite creating a backup of another package's file).
-            // Never mutate an out-of-graph `Overwrite` peer when this write is
-            // itself `Overwrite`, and never update more than one `Overwrite`
-            // peer (preventing deadlocked dual-overwrite pairs).
+            // Never mutate an out-of-graph `Overwrite` peer into a non-self-same
+            // dual-overwrite pair when this write is itself `Overwrite`, and
+            // never update more than one `Overwrite` peer for `Create` writes.
             if previous_is_current && !matching_other_owners.is_empty() {
                 let top_overwrite_peer = if source_action == AddedSourceFileAction::Create {
-                    pick_top_overwrite_peer(&matching_other_owners, &added_sources_state.packages)
+                    pick_top_overwrite_peer(
+                        &matching_other_owners,
+                        &added_sources_state.packages,
+                        &previous_graph_indexes.all_installed_digests,
+                    )
                 } else {
                     None
                 };
                 for (other_key, other_path) in &matching_other_owners {
-                    let is_create = added_sources_state
+                    let other_file = added_sources_state
                         .packages
                         .get(other_key)
-                        .and_then(|r| r.files.get(other_path))
-                        .is_some_and(|f| f.action == Some(AddedSourceFileAction::Create));
+                        .and_then(|r| r.files.get(other_path));
+                    let is_create =
+                        other_file.is_some_and(|f| f.action == Some(AddedSourceFileAction::Create));
                     let is_top_overwrite = top_overwrite_peer
                         .as_ref()
                         .is_some_and(|(tk, tp)| tk == other_key && tp == other_path);
-                    if !is_create && !is_top_overwrite {
+                    let becomes_self_same_overwrite = source_action
+                        == AddedSourceFileAction::Overwrite
+                        && other_file.is_some_and(|f| {
+                            f.action == Some(AddedSourceFileAction::Overwrite)
+                                && f.backup_digest.as_deref() == Some(incoming_digest.as_str())
+                        });
+                    if !is_create && !is_top_overwrite && !becomes_self_same_overwrite {
                         continue;
                     }
                     let updated_path = if migrated_old_manifest_path.is_some() {
@@ -2061,8 +2373,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     }
 
     // Apply co-owner digest (and case-rename path) refreshes for out-of-graph
-    // co-owners whose files were updated by Pass 1, plus any successor
-    // downgrades triggered by forced updates converging onto a successor's bytes.
+    // co-owners whose files were updated by Pass 1.
     let mut renamed_out_of_graph_paths: HashMap<(String, PathBuf), PathBuf> = HashMap::new();
     for (other_key, old_path, new_path, new_digest) in co_owner_digest_updates {
         if let Some(other_rec) = added_sources_state.packages.get_mut(&other_key)
@@ -2095,95 +2406,54 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             other_rec.files.insert(new_path, other_file);
         }
     }
-    for (item_idx, manifest_path, old_d, new_d) in forced_successor_checks {
-        let other_owns_old_d_in_graph = per_item_stats.iter().enumerate().any(|(other_idx, s)| {
-            other_idx != item_idx
-                && s.tracked_files.iter().any(|(p, f)| {
-                    (p == &manifest_path
-                        || migrated_from_by_item[other_idx].get(p) == Some(&manifest_path))
-                        && f.action.is_some()
-                        && f.installed_digest.as_deref() == Some(old_d.as_str())
-                })
-        });
-        let other_owns_old_d_out_of_graph = added_sources_state.packages.iter().any(|(k, rec)| {
-            let out_path = renamed_out_of_graph_paths
-                .get(&(k.clone(), manifest_path.clone()))
-                .unwrap_or(&manifest_path);
-            rec.files.get(out_path).is_some_and(|f| {
-                f.action.is_some() && f.installed_digest.as_deref() == Some(old_d.as_str())
-            })
-        });
-        if other_owns_old_d_in_graph || other_owns_old_d_out_of_graph {
-            continue;
+
+    // Pass 2: reconcile stale files against the complete post-Pass-0 declared
+    // set plus any pre-write matched alias paths and any on-disk case/Unicode
+    // aliases of declared paths (preventing Pass 2 from restoring a dropped
+    // case-variant path over a file just written in Pass 1 on APFS/NTFS).
+    let mut all_declared_paths = final_declared_manifest_paths;
+    all_declared_paths.extend(matched_old_manifest_paths);
+    let mut alias_of_declared: HashMap<PathBuf, PathBuf> = HashMap::new();
+    {
+        let mut decl_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for p in &all_declared_paths {
+            decl_by_id
+                .entry(portable_manifest_identity(p))
+                .or_default()
+                .push(p.clone());
         }
-        for (other_idx, stats) in per_item_stats.iter_mut().enumerate() {
-            if other_idx == item_idx {
-                continue;
-            }
-            for (p, f) in &mut stats.tracked_files {
-                let path_matches = p == &manifest_path
-                    || migrated_from_by_item[other_idx].get(p) == Some(&manifest_path);
-                if path_matches
-                    && f.action == Some(AddedSourceFileAction::Overwrite)
-                    && f.installed_digest.as_deref() == Some(new_d.as_str())
-                    && f.backup_digest.as_deref() == Some(old_d.as_str())
-                {
-                    if let Some(bp) = f.backup_path.take() {
-                        obsolete_transferred_backups.push(project_root_canonical.join(bp));
+        let mut aliased_paths: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for prev in previous_records.iter().flatten() {
+            for old_path in prev.files.keys() {
+                if all_declared_paths.contains(old_path) {
+                    continue;
+                }
+                if let Some(cands) = decl_by_id.get(&portable_manifest_identity(old_path)) {
+                    let old_abs = project_root_canonical.join(old_path);
+                    for decl_path in cands {
+                        if classify_existing_alias(
+                            &old_abs,
+                            &project_root_canonical.join(decl_path),
+                        )?
+                        .is_some()
+                        {
+                            aliased_paths.push((old_path.clone(), decl_path.clone()));
+                            break;
+                        }
                     }
-                    f.action = Some(AddedSourceFileAction::Create);
-                    f.backup_digest = None;
-                    f.backup_mode = None;
                 }
             }
         }
-        for (k, rec) in &mut added_sources_state.packages {
-            let out_path = renamed_out_of_graph_paths
-                .get(&(k.clone(), manifest_path.clone()))
-                .cloned()
-                .unwrap_or_else(|| manifest_path.clone());
-            if let Some(f) = rec.files.get_mut(&out_path)
-                && f.action == Some(AddedSourceFileAction::Overwrite)
-                && f.installed_digest.as_deref() == Some(new_d.as_str())
-                && f.backup_digest.as_deref() == Some(old_d.as_str())
-            {
-                if let Some(bp) = f.backup_path.take() {
-                    obsolete_transferred_backups.push(project_root_canonical.join(bp));
-                }
-                f.action = Some(AddedSourceFileAction::Create);
-                f.backup_digest = None;
-                f.backup_mode = None;
-            }
+        for (old_path, decl_path) in aliased_paths {
+            all_declared_paths.insert(old_path.clone());
+            alias_of_declared.insert(old_path, decl_path);
         }
     }
 
-    // Pass 2: reconcile stale files against the complete post-Pass-0 declared
-    // set plus any pre-write matched alias paths (zero redundant `lstat`/`same_file` calls).
-    let mut all_declared_paths = final_declared_manifest_paths;
-    all_declared_paths.extend(matched_old_manifest_paths);
-
-    // If an updated graph item drops a file whose path is in `all_declared_paths`
-    // (so Pass 2 stale reconciliation will skip it), reconcile its ownership /
-    // overwrite provenance across BOTH in-graph (`per_item_stats`) and
-    // out-of-graph (`added_sources_state`) survivors in two ordered sub-passes
-    // so multi-layer handoffs are completely independent of CLI argument order:
-    // - Sub-pass 2A (fixed-point over all dropped `Overwrite` records first,
-    //   self-same-digest layers before non-self-same-digest layers, skipping
-    //   teammate checkouts whose backup is `Elsewhere`):
-    //   1. Transfer to a surviving in-graph `Create` co-owner (exact or migrated),
-    //   2. Else transfer to a surviving out-of-graph `Create` co-owner,
-    //   3. Else promote into a surviving in-graph or out-of-graph `Overwrite`
-    //      successor (preferring self-same-digest layers first, requiring <= 1
-    //      real successor).
-    //   Any un-handed-off dropped `Overwrite` is retained on `item_idx`.
-    // - Sub-pass 2B (all dropped `Create` records after 2A):
-    //   Only if no dropped `Overwrite` peer shared `(old_path, installed_digest)`
-    //   and no surviving peer (in-graph or out-of-graph) owns
-    //   `old_file.installed_digest`, downgrade a unique surviving in-graph or
-    //   out-of-graph `Overwrite` successor (never one promoted in Sub-pass 2A).
     let mut dropped_overwrites: Vec<(usize, PathBuf, AddedSourceFile)> = Vec::new();
     let mut dropped_creates: Vec<(usize, PathBuf, AddedSourceFile)> = Vec::new();
-    let mut dropped_or_transferred_overwrite_digests: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut dropped_or_transferred_self_same_overwrite_digests: HashSet<(PathBuf, String)> =
+        HashSet::new();
     for (item_idx, previous_record) in previous_records.iter().enumerate() {
         let Some(prev) = previous_record.as_ref() else {
             continue;
@@ -2198,9 +2468,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
             if transferred_from_in_pass1.contains(&(old_owner_key.clone(), old_path.clone())) {
                 if old_action == AddedSourceFileAction::Overwrite
+                    && old_file.backup_digest == old_file.installed_digest
                     && let Some(d) = &old_file.installed_digest
                 {
-                    dropped_or_transferred_overwrite_digests.insert((old_path.clone(), d.clone()));
+                    dropped_or_transferred_self_same_overwrite_digests
+                        .insert((old_path.clone(), d.clone()));
                 }
                 continue;
             }
@@ -2211,8 +2483,10 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
             match old_action {
                 AddedSourceFileAction::Overwrite => {
-                    if let Some(d) = &old_file.installed_digest {
-                        dropped_or_transferred_overwrite_digests
+                    if old_file.backup_digest == old_file.installed_digest
+                        && let Some(d) = &old_file.installed_digest
+                    {
+                        dropped_or_transferred_self_same_overwrite_digests
                             .insert((old_path.clone(), d.clone()));
                     }
                     dropped_overwrites.push((item_idx, old_path.clone(), old_file.clone()));
@@ -2235,6 +2509,15 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         let kb = &graph.items[planned_items[*ib].resolved_idx].key;
         (self_a, pa, ka).cmp(&(self_b, pb, kb))
     });
+    // Cache `local_backup_available` once per dropped overwrite outside the
+    // fixed-point loop to avoid O(N^2) backup hashing on deep stacks.
+    let dropped_overwrite_backup_available: Vec<bool> = dropped_overwrites
+        .iter()
+        .map(|(item_idx, old_path, old_file)| {
+            let old_owner_key = &graph.items[planned_items[*item_idx].resolved_idx].key;
+            local_backup_available(project_dir, old_owner_key, old_path, old_file)
+        })
+        .collect();
 
     enum PrePass2Successor {
         InGraph { item_idx: usize, file_idx: usize },
@@ -2244,17 +2527,17 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     loop {
         let mut progress = false;
         for (drop_idx, (item_idx, old_path, old_file)) in dropped_overwrites.iter().enumerate() {
-            if resolved_dropped_overwrites[drop_idx] {
+            if resolved_dropped_overwrites[drop_idx]
+                || !dropped_overwrite_backup_available[drop_idx]
+            {
                 continue;
             }
             let item_idx = *item_idx;
             let old_owner_key = &graph.items[planned_items[item_idx].resolved_idx].key;
-            if !local_backup_available(project_dir, old_owner_key, old_path, old_file) {
-                continue;
-            }
+            let aliased_decl = alias_of_declared.get(old_path);
             let mut handed_off = false;
 
-            // 1. Surviving in-graph `Create` co-owner (exact or migrated case-rename).
+            // 1. Surviving in-graph `Create` co-owner (exact, migrated, or case-aliased).
             'create_in_graph: for other_idx in 0..per_item_stats.len() {
                 if other_idx == item_idx {
                     continue;
@@ -2263,7 +2546,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 let other_prev_digest = item_prev_digests[other_idx].get(old_path);
                 for (tracked_path, tracked_file) in &mut per_item_stats[other_idx].tracked_files {
                     let path_matches = tracked_path == old_path
-                        || migrated_from_by_item[other_idx].get(tracked_path) == Some(old_path);
+                        || migrated_from_by_item[other_idx].get(tracked_path) == Some(old_path)
+                        || aliased_decl == Some(tracked_path);
                     let digest_matches = tracked_file.installed_digest == old_file.installed_digest
                         || (other_prev_digest.is_some()
                             && other_prev_digest == old_file.installed_digest.as_ref());
@@ -2347,14 +2631,21 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
 
             // 3. Surviving in-graph or out-of-graph `Overwrite` successor
-            //    (self-same-digest layer first, requiring <= 1 real successor).
+            //    (self-same-digest layer first, requiring <= 1 real successor,
+            //    and blocking 2-cycle downward promotions that would overwrite
+            //    a lower layer's original backup).
             if !handed_off {
                 let is_self_same = old_file.backup_digest == old_file.installed_digest;
+                let pre_disk_digest = pre_pass1_disk_digests
+                    .get(aliased_decl.unwrap_or(old_path))
+                    .and_then(Option::as_deref);
                 let has_non_self_peer_in_graph = (0..per_item_stats.len())
                     .filter(|&i| i != item_idx)
                     .any(|i| {
                         per_item_stats[i].tracked_files.iter().any(|(p, f)| {
-                            (p == old_path || migrated_from_by_item[i].get(p) == Some(old_path))
+                            (p == old_path
+                                || migrated_from_by_item[i].get(p) == Some(old_path)
+                                || aliased_decl == Some(p))
                                 && f.action.is_some()
                                 && f.installed_digest == old_file.installed_digest
                                 && !(f.action == Some(AddedSourceFileAction::Overwrite)
@@ -2386,11 +2677,18 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         stats.tracked_files.iter().enumerate()
                     {
                         let path_matches = tracked_path == old_path
-                            || migrated_from_by_item[other_idx].get(tracked_path) == Some(old_path);
+                            || migrated_from_by_item[other_idx].get(tracked_path) == Some(old_path)
+                            || aliased_decl == Some(tracked_path);
                         if path_matches
                             && tracked_file.action == Some(AddedSourceFileAction::Overwrite)
                             && tracked_file.backup_digest == old_file.installed_digest
                         {
+                            let is_downward_cycle = !is_self_same
+                                && tracked_file.installed_digest == old_file.backup_digest
+                                && tracked_file.installed_digest.as_deref() != pre_disk_digest;
+                            if is_downward_cycle {
+                                continue;
+                            }
                             let entry = PrePass2Successor::InGraph {
                                 item_idx: other_idx,
                                 file_idx,
@@ -2411,6 +2709,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         && f.action == Some(AddedSourceFileAction::Overwrite)
                         && f.backup_digest == old_file.installed_digest
                     {
+                        let is_downward_cycle = !is_self_same
+                            && f.installed_digest == old_file.backup_digest
+                            && f.installed_digest.as_deref() != pre_disk_digest;
+                        if is_downward_cycle {
+                            continue;
+                        }
                         let entry = PrePass2Successor::OutOfGraph {
                             pkg_key: k.clone(),
                             path: out_path.clone(),
@@ -2510,30 +2814,152 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             break;
         }
     }
-    // Never silently discard an un-transferred `Overwrite` backup.
+    // Track which retained entries came from unresolved dropped overwrites so
+    // `forced_successor_checks` can retire a dropped redundant successor cleanly.
+    let mut retained_dropped_entries: HashSet<(usize, PathBuf)> = HashSet::new();
     for (drop_idx, (item_idx, old_path, old_file)) in dropped_overwrites.into_iter().enumerate() {
         if !resolved_dropped_overwrites[drop_idx] {
+            retained_dropped_entries.insert((item_idx, old_path.clone()));
             per_item_stats[item_idx]
                 .tracked_files
                 .push((old_path, old_file));
         }
     }
 
+    // Run `forced_successor_checks` AFTER Sub-pass 2A (so unresolved `Elsewhere`
+    // dropped overwrites are already visible in `per_item_stats`). Require a
+    // unique non-cyclic successor and validate any retired backup path.
+    for (item_idx, manifest_path, old_d, new_d, prev_action, prev_backup_digest) in
+        forced_successor_checks
+    {
+        let other_owns_old_d_in_graph = per_item_stats.iter().enumerate().any(|(other_idx, s)| {
+            other_idx != item_idx
+                && s.tracked_files.iter().any(|(p, f)| {
+                    (p == &manifest_path
+                        || migrated_from_by_item[other_idx].get(p) == Some(&manifest_path)
+                        || alias_of_declared.get(p) == Some(&manifest_path))
+                        && f.action.is_some()
+                        && f.installed_digest.as_deref() == Some(old_d.as_str())
+                })
+        });
+        let other_owns_old_d_out_of_graph = added_sources_state.packages.iter().any(|(k, rec)| {
+            let out_path = renamed_out_of_graph_paths
+                .get(&(k.clone(), manifest_path.clone()))
+                .unwrap_or(&manifest_path);
+            rec.files.get(out_path).is_some_and(|f| {
+                f.action.is_some() && f.installed_digest.as_deref() == Some(old_d.as_str())
+            })
+        });
+        if other_owns_old_d_in_graph || other_owns_old_d_out_of_graph {
+            continue;
+        }
+        // Only downgrade a surviving successor when `prev` was `Create` or does
+        // not form a repeated-digest cycle (`prev.backup_digest != Some(new_d)`).
+        let can_downgrade_matching_new_d = prev_action == AddedSourceFileAction::Create
+            || prev_backup_digest.as_deref() != Some(new_d.as_str());
+        let mut succs: Vec<PrePass2Successor> = Vec::new();
+        for (other_idx, stats) in per_item_stats.iter().enumerate() {
+            if other_idx == item_idx {
+                continue;
+            }
+            for (file_idx, (p, f)) in stats.tracked_files.iter().enumerate() {
+                let path_matches = p == &manifest_path
+                    || migrated_from_by_item[other_idx].get(p) == Some(&manifest_path)
+                    || alias_of_declared.get(p) == Some(&manifest_path);
+                let is_retained_drop = retained_dropped_entries.contains(&(other_idx, p.clone()));
+                let digest_ok = (can_downgrade_matching_new_d
+                    && f.installed_digest.as_deref() == Some(new_d.as_str()))
+                    || (is_retained_drop && prev_action == AddedSourceFileAction::Create);
+                if path_matches
+                    && f.action == Some(AddedSourceFileAction::Overwrite)
+                    && f.backup_digest.as_deref() == Some(old_d.as_str())
+                    && digest_ok
+                {
+                    succs.push(PrePass2Successor::InGraph {
+                        item_idx: other_idx,
+                        file_idx,
+                    });
+                }
+            }
+        }
+        if can_downgrade_matching_new_d {
+            for (k, rec) in &added_sources_state.packages {
+                let out_path = renamed_out_of_graph_paths
+                    .get(&(k.clone(), manifest_path.clone()))
+                    .unwrap_or(&manifest_path);
+                if rec.files.get(out_path).is_some_and(|f| {
+                    f.action == Some(AddedSourceFileAction::Overwrite)
+                        && f.installed_digest.as_deref() == Some(new_d.as_str())
+                        && f.backup_digest.as_deref() == Some(old_d.as_str())
+                }) {
+                    succs.push(PrePass2Successor::OutOfGraph {
+                        pkg_key: k.clone(),
+                        path: out_path.clone(),
+                    });
+                }
+            }
+        }
+        if succs.len() == 1 {
+            match succs.remove(0) {
+                PrePass2Successor::InGraph {
+                    item_idx: other_idx,
+                    file_idx,
+                } => {
+                    let other_owner_key = &graph.items[planned_items[other_idx].resolved_idx].key;
+                    let is_retained_drop = {
+                        let (p, _) = &per_item_stats[other_idx].tracked_files[file_idx];
+                        retained_dropped_entries.contains(&(other_idx, p.clone()))
+                    };
+                    let (p, f) = &mut per_item_stats[other_idx].tracked_files[file_idx];
+                    retire_validated_backup(
+                        &project_root_canonical,
+                        other_owner_key,
+                        p,
+                        f,
+                        &mut obsolete_transferred_backups,
+                    )?;
+                    if is_retained_drop {
+                        per_item_stats[other_idx].tracked_files.remove(file_idx);
+                    }
+                }
+                PrePass2Successor::OutOfGraph { pkg_key, path } => {
+                    if let Some(f) = added_sources_state
+                        .packages
+                        .get_mut(&pkg_key)
+                        .and_then(|rec| rec.files.get_mut(&path))
+                    {
+                        retire_validated_backup(
+                            &project_root_canonical,
+                            &pkg_key,
+                            &path,
+                            f,
+                            &mut obsolete_transferred_backups,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
     // Sub-pass 2B: dropped `Create` records downgrade a unique surviving
     // in-graph or out-of-graph `Overwrite` successor only when no dropped or
-    // Pass-1-transferred `Overwrite` peer and no surviving peer owns
-    // `old_file.installed_digest`.
+    // Pass-1-transferred self-same-digest `Overwrite` peer and no surviving
+    // peer owns `old_file.installed_digest`.
     for (item_idx, old_path, old_file) in dropped_creates {
         if old_file.installed_digest.as_ref().is_some_and(|d| {
-            dropped_or_transferred_overwrite_digests.contains(&(old_path.clone(), d.clone()))
+            dropped_or_transferred_self_same_overwrite_digests
+                .contains(&(old_path.clone(), d.clone()))
         }) {
             continue;
         }
+        let aliased_decl = alias_of_declared.get(&old_path);
         let has_peer_in_graph = (0..per_item_stats.len())
             .filter(|&i| i != item_idx)
             .any(|i| {
                 per_item_stats[i].tracked_files.iter().any(|(p, f)| {
-                    (p == &old_path || migrated_from_by_item[i].get(p) == Some(&old_path))
+                    (p == &old_path
+                        || migrated_from_by_item[i].get(p) == Some(&old_path)
+                        || aliased_decl == Some(p))
                         && f.action.is_some()
                         && f.installed_digest == old_file.installed_digest
                 })
@@ -2556,7 +2982,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
             for (file_idx, (tracked_path, tracked_file)) in stats.tracked_files.iter().enumerate() {
                 let path_matches = tracked_path == &old_path
-                    || migrated_from_by_item[other_idx].get(tracked_path) == Some(&old_path);
+                    || migrated_from_by_item[other_idx].get(tracked_path) == Some(&old_path)
+                    || aliased_decl == Some(tracked_path);
                 if path_matches
                     && tracked_file.action == Some(AddedSourceFileAction::Overwrite)
                     && tracked_file.backup_digest == old_file.installed_digest
@@ -2588,13 +3015,16 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     item_idx: other_idx,
                     file_idx,
                 } => {
-                    let (_, tracked_file) = &mut per_item_stats[other_idx].tracked_files[file_idx];
-                    if let Some(bp) = tracked_file.backup_path.take() {
-                        obsolete_transferred_backups.push(project_root_canonical.join(bp));
-                    }
-                    tracked_file.action = Some(AddedSourceFileAction::Create);
-                    tracked_file.backup_digest = None;
-                    tracked_file.backup_mode = None;
+                    let other_owner_key = &graph.items[planned_items[other_idx].resolved_idx].key;
+                    let (tracked_path, tracked_file) =
+                        &mut per_item_stats[other_idx].tracked_files[file_idx];
+                    retire_validated_backup(
+                        &project_root_canonical,
+                        other_owner_key,
+                        tracked_path,
+                        tracked_file,
+                        &mut obsolete_transferred_backups,
+                    )?;
                 }
                 PrePass2Successor::OutOfGraph { pkg_key, path } => {
                     if let Some(co_file) = added_sources_state
@@ -2602,12 +3032,13 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         .get_mut(&pkg_key)
                         .and_then(|rec| rec.files.get_mut(&path))
                     {
-                        if let Some(bp) = co_file.backup_path.take() {
-                            obsolete_transferred_backups.push(project_root_canonical.join(bp));
-                        }
-                        co_file.action = Some(AddedSourceFileAction::Create);
-                        co_file.backup_digest = None;
-                        co_file.backup_mode = None;
+                        retire_validated_backup(
+                            &project_root_canonical,
+                            &pkg_key,
+                            &path,
+                            co_file,
+                            &mut obsolete_transferred_backups,
+                        )?;
                     }
                 }
             }
@@ -2623,6 +3054,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     let mut batch_dropped_stale: HashSet<(usize, PathBuf)> = HashSet::new();
     let mut batch_updated_stale: HashMap<(usize, PathBuf), AddedSourceFile> = HashMap::new();
     let mut batch_shared_stale: HashSet<PathBuf> = HashSet::new();
+    let mut inherited_created_dirs_by_item: Vec<BTreeSet<PathBuf>> =
+        vec![BTreeSet::new(); planned_items.len()];
     {
         let out_of_graph_paths: HashSet<PathBuf> = added_sources_state
             .packages
@@ -2652,76 +3085,130 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     .push((item_idx, old_file.clone()));
             }
         }
-        for (old_path, mut entries) in stale_by_path {
-            if entries.len() < 2 {
+        for (old_path, raw_entries) in stale_by_path {
+            if raw_entries.len() < 2 {
                 continue;
             }
+            let disk_digest =
+                match std::fs::symlink_metadata(project_root_canonical.join(&old_path)) {
+                    Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() => {
+                        crate::added_sources_state::digest_file(
+                            &project_root_canonical.join(&old_path),
+                        )
+                        .ok()
+                    }
+                    _ => None,
+                };
+            let mut dropped_for_path: Vec<usize> = Vec::new();
+            // (item_idx, file, local_backup_available, was_promoted_from_overwrite)
+            let mut entries: Vec<(usize, AddedSourceFile, bool, bool)> = raw_entries
+                .into_iter()
+                .map(|(idx, f)| {
+                    let owner_key = &graph.items[planned_items[idx].resolved_idx].key;
+                    let avail = f.action == Some(AddedSourceFileAction::Overwrite)
+                        && local_backup_available(project_dir, owner_key, &old_path, &f);
+                    (idx, f, avail, false)
+                })
+                .collect();
             loop {
                 let mut progress = false;
                 // Rule 1: drop a `Create(d)` peer while another active entry
-                // in this batch still owns digest `d`.
+                // in this batch owns digest `d`, EXCEPT when `Create(d)` sits
+                // below an active `Overwrite(d2, bak=d)` (`d2 != d`) and no
+                // other `Create(d)` or non-promoted `Overwrite(d, bak=d)` exists.
                 let create_drop_pos = entries
                     .iter()
                     .enumerate()
-                    .filter(|&(pos, (_, f))| {
-                        f.action == Some(AddedSourceFileAction::Create)
-                            && entries.iter().enumerate().any(|(op, (_, of))| {
+                    .filter(|&(pos, (_, f, _, _))| {
+                        if f.action != Some(AddedSourceFileAction::Create) {
+                            return false;
+                        }
+                        let has_non_self_overwrite_above =
+                            entries.iter().enumerate().any(|(op, (_, of, _, _))| {
+                                op != pos
+                                    && of.action == Some(AddedSourceFileAction::Overwrite)
+                                    && of.backup_digest == f.installed_digest
+                                    && of.installed_digest != f.installed_digest
+                            });
+                        entries
+                            .iter()
+                            .enumerate()
+                            .any(|(op, (_, of, _, promoted))| {
                                 op != pos
                                     && of.action.is_some()
                                     && of.installed_digest == f.installed_digest
+                                    && (!*promoted
+                                        || of.action == Some(AddedSourceFileAction::Create))
+                                    && (!has_non_self_overwrite_above
+                                        || of.action == Some(AddedSourceFileAction::Create)
+                                        || of.backup_digest == f.installed_digest)
                             })
                     })
-                    .min_by(|(_, (ia, _)), (_, (ib, _))| {
+                    .min_by(|(_, (ia, _, _, _)), (_, (ib, _, _, _))| {
                         let ka = &graph.items[planned_items[*ia].resolved_idx].key;
                         let kb = &graph.items[planned_items[*ib].resolved_idx].key;
                         ka.cmp(kb)
                     })
                     .map(|(pos, _)| pos);
                 if let Some(pos) = create_drop_pos {
-                    let (dropped_idx, _) = entries.remove(pos);
+                    let (dropped_idx, _, _, _) = entries.remove(pos);
+                    dropped_for_path.push(dropped_idx);
                     batch_dropped_stale.insert((dropped_idx, old_path.clone()));
                     continue;
                 }
                 // Rule 2: promote a dropped `Overwrite` into its unique
-                // successor in this batch (self-same-digest layers first).
+                // successor in this batch (non-disk-matching and
+                // self-same-digest layers first, never promoting a live
+                // disk-matching top layer downward into a 2-cycle).
                 let mut ow_order: Vec<usize> = entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, (_, f))| f.action == Some(AddedSourceFileAction::Overwrite))
+                    .filter(|(_, (_, f, _, _))| f.action == Some(AddedSourceFileAction::Overwrite))
                     .map(|(pos, _)| pos)
                     .collect();
                 ow_order.sort_by(|&a, &b| {
-                    let (ia, fa) = &entries[a];
-                    let (ib, fb) = &entries[b];
+                    let (ia, fa, _, _) = &entries[a];
+                    let (ib, fb, _, _) = &entries[b];
+                    let on_disk_a =
+                        u8::from(disk_digest.is_some() && fa.installed_digest == disk_digest);
+                    let on_disk_b =
+                        u8::from(disk_digest.is_some() && fb.installed_digest == disk_digest);
                     let self_a = u8::from(fa.backup_digest != fa.installed_digest);
                     let self_b = u8::from(fb.backup_digest != fb.installed_digest);
                     let ka = &graph.items[planned_items[*ia].resolved_idx].key;
                     let kb = &graph.items[planned_items[*ib].resolved_idx].key;
-                    (self_a, ka).cmp(&(self_b, kb))
+                    (on_disk_a, self_a, ka).cmp(&(on_disk_b, self_b, kb))
                 });
                 for pos in ow_order {
-                    let (idx, ref file) = entries[pos];
-                    let owner_key = &graph.items[planned_items[idx].resolved_idx].key;
-                    if !local_backup_available(project_dir, owner_key, &old_path, file) {
+                    let (idx, ref file, avail, _) = entries[pos];
+                    if !avail {
                         continue;
                     }
+                    let owner_key = &graph.items[planned_items[idx].resolved_idx].key;
                     let is_self_same = file.backup_digest == file.installed_digest;
-                    let has_non_self_peer = entries.iter().enumerate().any(|(op, (_, of))| {
-                        op != pos
-                            && of.action.is_some()
-                            && of.installed_digest == file.installed_digest
-                            && !(of.action == Some(AddedSourceFileAction::Overwrite)
-                                && of.backup_digest == of.installed_digest)
-                    });
+                    let has_non_self_peer =
+                        entries.iter().enumerate().any(|(op, (_, of, _, _))| {
+                            op != pos
+                                && of.action.is_some()
+                                && of.installed_digest == file.installed_digest
+                                && !(of.action == Some(AddedSourceFileAction::Overwrite)
+                                    && of.backup_digest == of.installed_digest)
+                        });
                     let mut self_succs = Vec::new();
                     let mut real_succs = Vec::new();
-                    for (op, (_, of)) in entries.iter().enumerate() {
+                    for (op, (_, of, _, _)) in entries.iter().enumerate() {
                         if op == pos {
                             continue;
                         }
                         if of.action == Some(AddedSourceFileAction::Overwrite)
                             && of.backup_digest == file.installed_digest
                         {
+                            let is_downward_cycle = !is_self_same
+                                && of.installed_digest == file.backup_digest
+                                && of.installed_digest != disk_digest;
+                            if is_downward_cycle {
+                                continue;
+                            }
                             if of.installed_digest == of.backup_digest {
                                 self_succs.push(op);
                             } else {
@@ -2766,7 +3253,10 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         entries[tpos].1.backup_path = adopted.backup_path;
                         entries[tpos].1.backup_digest = adopted.backup_digest;
                         entries[tpos].1.backup_mode = adopted.backup_mode;
-                        let (dropped_idx, _) = entries.remove(pos);
+                        entries[tpos].2 = true;
+                        entries[tpos].3 = true;
+                        let (dropped_idx, _, _, _) = entries.remove(pos);
+                        dropped_for_path.push(dropped_idx);
                         batch_dropped_stale.insert((dropped_idx, old_path.clone()));
                         progress = true;
                         break;
@@ -2776,24 +3266,28 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     continue;
                 }
                 // Rule 3: downgrade a unique `Overwrite` successor when a
-                // dropped `Create` has no remaining same-digest peer.
+                // dropped `Create` has no remaining non-promoted same-digest peer.
                 let mut create_downgrade = None;
-                for (pos, (_, file)) in entries.iter().enumerate() {
+                for (pos, (_, file, _, _)) in entries.iter().enumerate() {
                     if file.action != Some(AddedSourceFileAction::Create) {
                         continue;
                     }
-                    let has_peer = entries.iter().enumerate().any(|(op, (_, of))| {
-                        op != pos
-                            && of.action.is_some()
-                            && of.installed_digest == file.installed_digest
-                    });
+                    let has_peer = entries
+                        .iter()
+                        .enumerate()
+                        .any(|(op, (_, of, _, promoted))| {
+                            op != pos
+                                && of.action.is_some()
+                                && of.installed_digest == file.installed_digest
+                                && (!*promoted || of.action == Some(AddedSourceFileAction::Create))
+                        });
                     if has_peer {
                         continue;
                     }
                     let succs: Vec<usize> = entries
                         .iter()
                         .enumerate()
-                        .filter(|&(op, (_, of))| {
+                        .filter(|&(op, (_, of, _, _))| {
                             op != pos
                                 && of.action == Some(AddedSourceFileAction::Overwrite)
                                 && of.backup_digest == file.installed_digest
@@ -2806,13 +3300,18 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     }
                 }
                 if let Some((pos, tpos)) = create_downgrade {
-                    if let Some(bp) = entries[tpos].1.backup_path.take() {
-                        obsolete_transferred_backups.push(project_root_canonical.join(bp));
-                    }
-                    entries[tpos].1.action = Some(AddedSourceFileAction::Create);
-                    entries[tpos].1.backup_digest = None;
-                    entries[tpos].1.backup_mode = None;
-                    let (dropped_idx, _) = entries.remove(pos);
+                    let target_idx = entries[tpos].0;
+                    let target_owner_key = &graph.items[planned_items[target_idx].resolved_idx].key;
+                    retire_validated_backup(
+                        &project_root_canonical,
+                        target_owner_key,
+                        &old_path,
+                        &mut entries[tpos].1,
+                        &mut obsolete_transferred_backups,
+                    )?;
+                    entries[tpos].2 = false;
+                    let (dropped_idx, _, _, _) = entries.remove(pos);
+                    dropped_for_path.push(dropped_idx);
                     batch_dropped_stale.insert((dropped_idx, old_path.clone()));
                     progress = true;
                 }
@@ -2822,8 +3321,25 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
             if entries.len() > 1 {
                 batch_shared_stale.insert(old_path.clone());
+            } else if entries.len() == 1 {
+                // Transfer any owned ancestor directories for `old_path` from
+                // dropped peers onto the winning item so empty directories get
+                // pruned when the winner removes `old_path`.
+                let winner_idx = entries[0].0;
+                let path_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
+                    std::iter::once(old_path.as_path()),
+                );
+                for dropped_idx in dropped_for_path {
+                    if let Some(prev) = previous_records[dropped_idx].as_ref() {
+                        for dir in &prev.created_directories {
+                            if path_ancestors.contains(dir) {
+                                inherited_created_dirs_by_item[winner_idx].insert(dir.clone());
+                            }
+                        }
+                    }
+                }
             }
-            for (idx, file) in entries {
+            for (idx, file, _, _) in entries {
                 batch_updated_stale.insert((idx, old_path.clone()), file);
             }
         }
@@ -2836,6 +3352,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
         let mut adjusted_previous = previous_record.cloned();
         let mut item_declared = all_declared_paths.clone();
+        let mut preserved_batch_shared: Vec<crate::commands::add::StaleChange> = Vec::new();
         if let Some(adj) = adjusted_previous.as_mut() {
             let paths: Vec<PathBuf> = adj.files.keys().cloned().collect();
             for p in paths {
@@ -2846,6 +3363,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 {
                     if batch_shared_stale.contains(&p) {
                         stats.tracked_files.push((p.clone(), updated_file));
+                        preserved_batch_shared.push(crate::commands::add::StaleChange {
+                            path: p.clone(),
+                            action: plan::StaleFileAction::Preserve,
+                            changed_in_project: false,
+                        });
                         item_declared.insert(p);
                     } else {
                         adj.files.insert(p, updated_file);
@@ -2854,7 +3376,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
         }
 
-        let stale_changes = reconcile_stale_source_files(
+        let mut stale_changes = reconcile_stale_source_files(
             project_dir,
             &project_root_canonical,
             project_ctx.workspace_matcher.as_ref(),
@@ -2866,6 +3388,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             &mut tx,
             &mut stats.tracked_files,
         )?;
+        stale_changes.extend(preserved_batch_shared);
 
         let tracked_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
             stats.tracked_files.iter().map(|(path, _)| path.as_path()),
@@ -2882,6 +3405,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 if !tracked_ancestors.contains(dir) && reconciled_ancestors.contains(dir) {
                     stale_owned_directories.push(dir.clone());
                 }
+            }
+        }
+        for dir in &inherited_created_dirs_by_item[item_idx] {
+            if !tracked_ancestors.contains(dir) && reconciled_ancestors.contains(dir) {
+                stale_owned_directories.push(dir.clone());
             }
         }
         stats.stale_changes = stale_changes;
@@ -3178,6 +3706,10 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     // co-owner, drop the superseded transitive record, and cascade-prune its
     // `requiredBy` edges so nothing stays stranded on future `lpm remove`.
     let mut visited_orphans: HashSet<String> = HashSet::new();
+    // Lazily read & parse `package.json` once outside the orphan loop.
+    // `Ok(Some(v))` = parsed, `Ok(None)` = `NotFound`, `Err(())` = read/parse error (fail closed).
+    let mut cached_pkg_manifest: Option<Result<Option<serde_json::Value>, ()>> = None;
+    let mut orphan_disk_digests: HashMap<PathBuf, Option<String>> = HashMap::new();
     while let Some(orphan_key) = newly_orphaned_transitive.pop_front() {
         if !visited_orphans.insert(orphan_key.clone()) {
             continue;
@@ -3255,6 +3787,21 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 }
                 AddedSourceFileAction::Overwrite => {
                     let is_self_same = old_file.backup_digest == old_file.installed_digest;
+                    let disk_digest = orphan_disk_digests
+                        .entry(path.clone())
+                        .or_insert_with(|| {
+                            let abs = project_root_canonical.join(path);
+                            match std::fs::symlink_metadata(&abs) {
+                                Ok(meta)
+                                    if !lpm_common::is_symlink_or_junction(&meta)
+                                        && meta.is_file() =>
+                                {
+                                    crate::added_sources_state::digest_file(&abs).ok()
+                                }
+                                _ => None,
+                            }
+                        })
+                        .as_deref();
                     let has_non_self_peer = added_sources_state.packages.iter().any(|(k, rec)| {
                         k.as_str() != orphan_key.as_str()
                             && rec.files.get(path).is_some_and(|f| {
@@ -3267,12 +3814,22 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     let mut self_succs = Vec::new();
                     let mut real_succs = Vec::new();
                     for k in &overwrite_successors {
-                        let is_real = added_sources_state
+                        let Some(f) = added_sources_state
                             .packages
                             .get(k)
                             .and_then(|rec| rec.files.get(path))
-                            .is_some_and(|f| f.installed_digest != f.backup_digest);
-                        if is_real {
+                        else {
+                            continue;
+                        };
+                        // Block 2-cycle downward promotion that would overwrite a
+                        // lower layer's original backup when `k` is not on disk.
+                        let is_downward_cycle = !is_self_same
+                            && f.installed_digest == old_file.backup_digest
+                            && f.installed_digest.as_deref() != disk_digest;
+                        if is_downward_cycle {
+                            continue;
+                        }
+                        if f.installed_digest != f.backup_digest {
                             real_succs.push(k.clone());
                         } else {
                             self_succs.push(k.clone());
@@ -3372,24 +3929,34 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             } else {
                 // If the user already removed or modified this dependency in
                 // `package.json`, `inserted: true` is dead and does not need
-                // transfer to safely drop the orphan record.
-                let dep_still_unchanged = lpm_common::read_text_file_capped_nofollow(
-                    &project_dir.join("package.json"),
-                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-                )
-                .ok()
-                .and_then(|raw| {
-                    serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
-                        .ok()
-                })
-                .is_some_and(|manifest| {
-                    manifest
-                        .get(&dep_rec.section)
-                        .and_then(serde_json::Value::as_object)
-                        .and_then(|sec| sec.get(dep_name))
-                        .and_then(serde_json::Value::as_str)
-                        == Some(dep_rec.spec.as_str())
+                // transfer to safely drop the orphan record. Fail closed on
+                // any non-`NotFound` read, symlink, size-cap, or parse error.
+                let manifest_state = cached_pkg_manifest.get_or_insert_with(|| {
+                    match lpm_common::read_text_file_capped_nofollow(
+                        &project_dir.join("package.json"),
+                        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                    ) {
+                        Ok(raw) => serde_json::from_str::<serde_json::Value>(
+                            lpm_common::strip_utf8_bom_str(&raw),
+                        )
+                        .map(Some)
+                        .map_err(|_| ()),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(_) => Err(()),
+                    }
                 });
+                let dep_still_unchanged = match manifest_state {
+                    Ok(Some(manifest)) => {
+                        manifest
+                            .get(&dep_rec.section)
+                            .and_then(serde_json::Value::as_object)
+                            .and_then(|sec| sec.get(dep_name))
+                            .and_then(serde_json::Value::as_str)
+                            == Some(dep_rec.spec.as_str())
+                    }
+                    Ok(None) => false,
+                    Err(()) => true,
+                };
                 if dep_still_unchanged {
                     can_drop = false;
                     break;
@@ -3415,12 +3982,13 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         .get_mut(&target_key)
                         .and_then(|rec| rec.files.get_mut(&path))
                     {
-                        if let Some(bp) = co_file.backup_path.take() {
-                            obsolete_transferred_backups.push(project_root_canonical.join(bp));
-                        }
-                        co_file.action = Some(AddedSourceFileAction::Create);
-                        co_file.backup_digest = None;
-                        co_file.backup_mode = None;
+                        retire_validated_backup(
+                            &project_root_canonical,
+                            &target_key,
+                            &path,
+                            co_file,
+                            &mut obsolete_transferred_backups,
+                        )?;
                     }
                 }
                 OrphanFileHandoff::TransferOverwrite { target_key } => {
@@ -3507,7 +4075,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
     // Remove obsolete overwrite backups belonging to old owners whose files
     // were transferred in Pass 1, pre-Pass-2, or orphan-transitive cleanup,
-    // skipping any backup path still referenced by a live record in state.
+    // skipping any backup path still referenced by a live record in state and
+    // confining deletions strictly to regular files inside `.lpm/added-source-backups/`.
+    let backup_dir_abs = project_root_canonical
+        .join(".lpm")
+        .join("added-source-backups");
     let live_backup_paths: HashSet<PathBuf> = added_sources_state
         .packages
         .values()
@@ -3517,12 +4089,16 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         .collect();
     let mut removed_obsolete_backups: HashSet<PathBuf> = HashSet::new();
     for old_backup in obsolete_transferred_backups {
-        if live_backup_paths.contains(&old_backup)
+        if old_backup.parent() != Some(backup_dir_abs.as_path())
+            || live_backup_paths.contains(&old_backup)
             || !removed_obsolete_backups.insert(old_backup.clone())
         {
             continue;
         }
-        if old_backup.symlink_metadata().is_ok() {
+        if let Ok(meta) = old_backup.symlink_metadata()
+            && !lpm_common::is_symlink_or_junction(&meta)
+            && meta.is_file()
+        {
             tx.snapshot_optional_path(&old_backup)
                 .map_err(LpmError::Io)?;
             crate::install_recovery::remove_source(&old_backup).map_err(LpmError::Io)?;
@@ -6107,7 +6683,7 @@ struct PreviousGraphFileIndexes {
     by_path: HashMap<PathBuf, Vec<(String, AddedSourceFile)>>,
     by_id: HashMap<String, Vec<(PathBuf, String, AddedSourceFile)>>,
     shadowed_digests: HashSet<(String, String)>,
-    out_of_graph_shadowed_digests: HashSet<(String, String)>,
+    out_of_graph_shadowed_digests: HashMap<(String, String), Vec<PathBuf>>,
     all_installed_digests: HashSet<(String, String)>,
 }
 
@@ -6135,13 +6711,100 @@ fn local_backup_available(
         .is_some()
 }
 
+/// Validates `file.backup_path` through `validate_recorded_backup_path` before
+/// downgrading `file` to `Create` and scheduling its backup for removal.
+fn retire_validated_backup(
+    project_root_canonical: &Path,
+    owner_key: &str,
+    manifest_path: &Path,
+    file: &mut AddedSourceFile,
+    obsolete_backups: &mut Vec<PathBuf>,
+) -> Result<(), LpmError> {
+    if let Some(bp) = file.backup_path.take() {
+        let validated_rel = crate::added_sources_state::validate_recorded_backup_path(
+            owner_key,
+            manifest_path,
+            &bp,
+        )?;
+        obsolete_backups.push(project_root_canonical.join(validated_rel));
+    }
+    file.action = Some(AddedSourceFileAction::Create);
+    file.backup_digest = None;
+    file.backup_mode = None;
+    Ok(())
+}
+
+/// Checks whether `effective_previous` is shadowed by a live out-of-graph
+/// `Overwrite` layer on the exact same physical file (shared between dry-run
+/// preview and Pass 1).
+/// - For a `Create(old_d)` record, nothing can sit below it, so any `Overwrite`
+///   with `backup_digest == old_d && installed_digest != old_d` shadows it.
+/// - For a non-self-same `Overwrite(old_d, bak)`, an `Overwrite` with
+///   `backup_digest == old_d` shadows it only when that upper layer's
+///   `installed_digest` matches the current disk bytes (so buried predecessors
+///   in repeated-digest cycles never falsely shadow the live top owner).
+fn is_shadowed_by_other_overwrite(
+    project_root_canonical: &Path,
+    manifest_path: &Path,
+    dest_path: &Path,
+    migrated_old_manifest_path: Option<&Path>,
+    effective_previous: Option<&AddedSourceFile>,
+    current_digest: Option<&str>,
+    other_packages: &std::collections::BTreeMap<String, AddedSourceRecord>,
+) -> Result<bool, LpmError> {
+    let Some(prev) = effective_previous else {
+        return Ok(false);
+    };
+    let Some(old_d) = prev.installed_digest.as_deref() else {
+        return Ok(false);
+    };
+    let check_create = prev.action == Some(AddedSourceFileAction::Create);
+    let check_overwrite = prev.action == Some(AddedSourceFileAction::Overwrite)
+        && prev.backup_digest != prev.installed_digest;
+    if !check_create && !check_overwrite {
+        return Ok(false);
+    }
+    let manifest_id = portable_manifest_identity(manifest_path);
+    for rec in other_packages.values() {
+        for (other_path, f) in &rec.files {
+            if f.action != Some(AddedSourceFileAction::Overwrite)
+                || f.backup_digest.as_deref() != Some(old_d)
+            {
+                continue;
+            }
+            let shadows_by_digest = if check_create {
+                f.installed_digest.as_deref() != Some(old_d)
+            } else {
+                current_digest.is_some() && f.installed_digest.as_deref() == current_digest
+            };
+            if !shadows_by_digest {
+                continue;
+            }
+            let same_file = other_path == manifest_path
+                || migrated_old_manifest_path == Some(other_path.as_path())
+                || (portable_manifest_identity(other_path) == manifest_id
+                    && classify_existing_alias(
+                        &project_root_canonical.join(other_path),
+                        dest_path,
+                    )?
+                    .is_some());
+            if same_file {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Among matching out-of-graph owners, picks at most one top-most `Overwrite`
 /// peer to receive a digest refresh when a `Create` peer updates the file.
-/// Prefers an `Overwrite` layer whose `backup_digest == installed_digest` (sitting
-/// above an underlying `Overwrite`) over an underlying layer it shadows.
+/// Prefers a self-same-digest layer first, then an upper layer whose
+/// `backup_digest` is another active owner's `installed_digest` over a bottom
+/// layer whose `backup_digest` is an unmanaged user original.
 fn pick_top_overwrite_peer(
     matching_other_owners: &[(String, PathBuf)],
     other_packages: &std::collections::BTreeMap<String, AddedSourceRecord>,
+    all_installed_digests: &HashSet<(String, String)>,
 ) -> Option<(String, PathBuf)> {
     let overwrites: Vec<(&String, &PathBuf, &AddedSourceFile)> = matching_other_owners
         .iter()
@@ -6158,10 +6821,20 @@ fn pick_top_overwrite_peer(
     }
     overwrites
         .iter()
-        .min_by(|(ka, _, fa), (kb, _, fb)| {
+        .min_by(|(ka, pa, fa), (kb, pb, fb)| {
+            let id_a = portable_manifest_identity(pa);
+            let id_b = portable_manifest_identity(pb);
             let non_self_a = u8::from(fa.backup_digest != fa.installed_digest);
             let non_self_b = u8::from(fb.backup_digest != fb.installed_digest);
-            (non_self_a, ka).cmp(&(non_self_b, kb))
+            let backup_not_layer_a = u8::from(!fa.backup_digest.as_ref().is_some_and(|bd| {
+                fa.installed_digest.as_ref() != Some(bd)
+                    && all_installed_digests.contains(&(id_a, bd.clone()))
+            }));
+            let backup_not_layer_b = u8::from(!fb.backup_digest.as_ref().is_some_and(|bd| {
+                fb.installed_digest.as_ref() != Some(bd)
+                    && all_installed_digests.contains(&(id_b, bd.clone()))
+            }));
+            (non_self_a, backup_not_layer_a, ka).cmp(&(non_self_b, backup_not_layer_b, kb))
         })
         .map(|(k, p, _)| ((*k).clone(), (*p).clone()))
 }
@@ -6173,7 +6846,7 @@ fn build_previous_graph_file_indexes(
     other_packages: &std::collections::BTreeMap<String, AddedSourceRecord>,
 ) -> PreviousGraphFileIndexes {
     let mut shadowed_digests: HashSet<(String, String)> = HashSet::new();
-    let mut out_of_graph_shadowed_digests: HashSet<(String, String)> = HashSet::new();
+    let mut out_of_graph_shadowed_digests: HashMap<(String, String), Vec<PathBuf>> = HashMap::new();
     let mut all_installed_digests: HashSet<(String, String)> = HashSet::new();
     for rec in previous_records.iter().flatten() {
         for (path, file) in &rec.files {
@@ -6204,7 +6877,10 @@ fn build_previous_graph_file_indexes(
                 && file.installed_digest.as_ref() != Some(backup_digest)
             {
                 shadowed_digests.insert((id.clone(), backup_digest.clone()));
-                out_of_graph_shadowed_digests.insert((id, backup_digest.clone()));
+                out_of_graph_shadowed_digests
+                    .entry((id, backup_digest.clone()))
+                    .or_default()
+                    .push(path.clone());
             }
         }
     }
@@ -6645,7 +7321,19 @@ fn find_transferred_previous_file(
             && file.installed_digest.as_ref().is_some_and(|d| {
                 indexes
                     .out_of_graph_shadowed_digests
-                    .contains(&(portable_manifest_identity(path), d.clone()))
+                    .get(&(portable_manifest_identity(path), d.clone()))
+                    .is_some_and(|paths| {
+                        paths.iter().any(|other_path| {
+                            other_path == path
+                                || classify_existing_alias(
+                                    &project_root_canonical.join(other_path),
+                                    dest_path,
+                                )
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        })
+                    })
             })
     };
 
