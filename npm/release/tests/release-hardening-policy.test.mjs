@@ -426,8 +426,9 @@ test("a Linux release binary without hardening or with symbols is refused", {
     ],
     d: [" 0x000000000000001e (FLAGS)              BIND_NOW"],
     S: ["  [ 1] .text             PROGBITS        0000000000001000 001000 000100 00  AX  0   0 16"],
+    h: ["  Type:                              DYN (Position-Independent Executable file)"],
   };
-  const check = (changes = {}) => {
+  const check = (changes = {}, options = []) => {
     const tables = { ...headers, ...changes };
     fs.writeFileSync(
       path.join(root, "readelf"),
@@ -435,7 +436,7 @@ test("a Linux release binary without hardening or with symbols is refused", {
         `-${flag}W) cat <<'EOF'\n${lines.join("\n")}\nEOF\n;;`).join("\n")}\nesac\n`,
       { mode: 0o755 },
     );
-    return spawnSync("bash", [path.join(repoRoot, "scripts/release/check-release-elf.sh"), "lpm"], {
+    return spawnSync("bash", [path.join(repoRoot, "scripts/release/check-release-elf.sh"), ...options, "lpm"], {
       encoding: "utf8",
       env: { PATH: `${root}:/usr/bin:/bin` },
     });
@@ -454,6 +455,23 @@ test("a Linux release binary without hardening or with symbols is refused", {
         /symbol table was not stripped/],
     ]) {
       const refused = check(change);
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, reason);
+    }
+
+    const bindNowInFlags1 = [" 0x000000006ffffffb (FLAGS_1)            Flags: NOW PIE"];
+    for (const [change, options] of [[{ d: bindNowInFlags1 }, []], [{}, ["--static"]]]) {
+      const allowed = check(change, options);
+      assert.equal(allowed.status, 0, allowed.stderr);
+    }
+    for (const [change, reason] of [
+      [{ h: ["  Type:                              EXEC (Executable file)"] }, /static binary is not PIE/],
+      [{ l: [...headers.l, "  INTERP         0x000318 0x318 0x318 0x00001c 0x00001c R   0x1"] },
+        /requires a runtime ELF interpreter/],
+      [{ d: [...headers.d, " 0x0000000000000001 (NEEDED)  Shared library: [libc.so.6]"] },
+        /has dynamic library dependencies/],
+    ]) {
+      const refused = check(change, ["--static"]);
       assert.equal(refused.status, 1);
       assert.match(refused.stderr, reason);
     }
