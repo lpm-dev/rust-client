@@ -312,13 +312,13 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         &planned_items,
         alias_override,
     );
-    for planned in &mut planned_items {
+    for (item_idx, planned) in planned_items.iter_mut().enumerate() {
         let resolved = &graph.items[planned.resolved_idx];
         let mut unresolved_registry_imports: BTreeSet<String> = BTreeSet::new();
         for file in &mut planned.files {
             if file.is_js_ts {
                 if let Some(rewritten) =
-                    import_ctx.rewrite(&file.source_path, &file.dest_path, &file.content)
+                    import_ctx.rewrite(item_idx, &file.source_path, &file.dest_path, &file.content)
                 {
                     file.content = rewritten;
                 }
@@ -422,6 +422,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         let mut preview_state = added_sources_state.clone();
         let mut preview_previous_records: Vec<Option<AddedSourceRecord>> =
             Vec::with_capacity(planned_items.len());
+        let mut preview_prev_record_by_id: Vec<HashMap<String, Vec<PathBuf>>> =
+            Vec::with_capacity(planned_items.len());
         let mut preview_prev_graph_files: HashMap<PathBuf, (String, AddedSourceFile)> =
             HashMap::new();
         let mut preview_prev_graph_files_by_id: HashMap<
@@ -431,17 +433,22 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         for planned in &planned_items {
             let resolved = &graph.items[planned.resolved_idx];
             let prev = preview_state.take_package(&resolved.key);
+            let mut rec_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
             if let Some(rec) = &prev {
                 for (path, file) in &rec.files {
+                    let id = portable_manifest_identity(path);
+                    rec_by_id.entry(id.clone()).or_default().push(path.clone());
                     preview_prev_graph_files
                         .entry(path.clone())
                         .or_insert_with(|| (resolved.key.clone(), file.clone()));
-                    preview_prev_graph_files_by_id
-                        .entry(portable_manifest_identity(path))
-                        .or_default()
-                        .push((path.clone(), resolved.key.clone(), file.clone()));
+                    preview_prev_graph_files_by_id.entry(id).or_default().push((
+                        path.clone(),
+                        resolved.key.clone(),
+                        file.clone(),
+                    ));
                 }
             }
+            preview_prev_record_by_id.push(rec_by_id);
             preview_previous_records.push(prev);
         }
 
@@ -464,6 +471,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         for (item_idx, planned) in planned_items.iter().enumerate() {
             let resolved = &graph.items[planned.resolved_idx];
             let previous_record = preview_previous_records[item_idx].as_ref();
+            let rec_by_id = &preview_prev_record_by_id[item_idx];
             let mut preview_files = Vec::with_capacity(planned.files.len());
 
             for file in &planned.files {
@@ -475,6 +483,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     find_previous_file_for_dest(
                         &project_root_canonical,
                         record,
+                        rec_by_id,
+                        &graph_declared_manifest_paths,
                         &manifest_path,
                         &file.dest_path,
                     )
@@ -485,6 +495,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         &resolved.key,
                         &preview_prev_graph_files,
                         &preview_prev_graph_files_by_id,
+                        &graph_declared_manifest_paths,
                         &manifest_path,
                         &file.dest_path,
                     )
@@ -817,23 +828,30 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     // transfer ownership cleanly without being deleted as stale.
     let mut previous_records: Vec<Option<AddedSourceRecord>> =
         Vec::with_capacity(planned_items.len());
+    let mut prev_record_by_id: Vec<HashMap<String, Vec<PathBuf>>> =
+        Vec::with_capacity(planned_items.len());
     let mut previous_graph_files: HashMap<PathBuf, (String, AddedSourceFile)> = HashMap::new();
     let mut previous_graph_files_by_id: HashMap<String, Vec<(PathBuf, String, AddedSourceFile)>> =
         HashMap::new();
     for planned in &planned_items {
         let resolved = &graph.items[planned.resolved_idx];
         let prev = added_sources_state.take_package(&resolved.key);
+        let mut rec_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
         if let Some(rec) = &prev {
             for (path, file) in &rec.files {
+                let id = portable_manifest_identity(path);
+                rec_by_id.entry(id.clone()).or_default().push(path.clone());
                 previous_graph_files
                     .entry(path.clone())
                     .or_insert_with(|| (resolved.key.clone(), file.clone()));
-                previous_graph_files_by_id
-                    .entry(portable_manifest_identity(path))
-                    .or_default()
-                    .push((path.clone(), resolved.key.clone(), file.clone()));
+                previous_graph_files_by_id.entry(id).or_default().push((
+                    path.clone(),
+                    resolved.key.clone(),
+                    file.clone(),
+                ));
             }
         }
+        prev_record_by_id.push(rec_by_id);
         previous_records.push(prev);
     }
     let mut obsolete_transferred_backups: Vec<PathBuf> = Vec::new();
@@ -859,6 +877,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     for (item_idx, planned) in planned_items.iter().enumerate() {
         let resolved = &graph.items[planned.resolved_idx];
         let previous_record = previous_records[item_idx].as_ref();
+        let rec_by_id = &prev_record_by_id[item_idx];
         let final_dests = &final_dests_by_item[item_idx];
 
         let mut copied = 0usize;
@@ -886,6 +905,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     find_previous_file_for_dest(
                         &project_root_canonical,
                         record,
+                        rec_by_id,
+                        &graph_declared_manifest_paths,
                         &manifest_path,
                         dest_path,
                     )
@@ -898,27 +919,31 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     &resolved.key,
                     &previous_graph_files,
                     &previous_graph_files_by_id,
+                    &graph_declared_manifest_paths,
                     &manifest_path,
                     dest_path,
                 )
             } else {
                 None
             };
-            // On-disk case-only rename source: ONLY set when `old_path != manifest_path`
-            // AND both paths alias the exact same existing regular file on disk.
+            // On-disk case-only rename source: ONLY set when `old_path != manifest_path`,
+            // both paths alias the exact same existing regular file, AND the on-disk
+            // entry is not already at `dest_path`'s spelling.
             let case_only_rename_from = direct_previous_match
                 .as_ref()
-                .filter(|(_, _, kind)| *kind == PreviousFileMatchKind::SameFileAlias)
+                .filter(|(_, _, kind)| *kind == PreviousFileMatchKind::SameFileNeedsRename)
                 .map(|(old_path, _, _)| old_path.clone())
                 .or_else(|| {
                     transferred_previous
                         .as_ref()
-                        .filter(|(_, _, _, kind)| *kind == PreviousFileMatchKind::SameFileAlias)
+                        .filter(|(_, _, _, kind)| {
+                            *kind == PreviousFileMatchKind::SameFileNeedsRename
+                        })
                         .map(|(old_path, _, _, _)| old_path.clone())
                 });
-            // Provenance-migration source: set for BOTH on-disk `SameFileAlias`
-            // and `MissingCaseAlias` (when the prior file was deleted on disk)
-            // so backups migrate cleanly and stale reconciliation skips `old_path`.
+            // Provenance-migration source: set for `SameFileNeedsRename`,
+            // `SameFileAlreadyRenamed`, and `MissingCaseAlias` so backups migrate
+            // cleanly and stale reconciliation skips `old_path`.
             let migrated_old_manifest_path = direct_previous_match
                 .as_ref()
                 .filter(|(_, _, kind)| *kind != PreviousFileMatchKind::Exact)
@@ -1046,7 +1071,26 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         ));
                         if let Some(prev) = direct_previous_file {
                             let kept_path = case_only_rename_from.unwrap_or(manifest_path);
-                            tracked_files.push((kept_path, prev));
+                            if let Some(old_rel) = &migrated_old_manifest_path
+                                && old_rel != &kept_path
+                                && prev.action.is_some()
+                            {
+                                let adopted = transfer_file_provenance(
+                                    project_dir,
+                                    &project_root_canonical,
+                                    &resolved.key,
+                                    &resolved.key,
+                                    old_rel,
+                                    &kept_path,
+                                    &file.source_path,
+                                    &prev,
+                                    &mut tx,
+                                    &mut obsolete_transferred_backups,
+                                )?;
+                                tracked_files.push((kept_path, adopted));
+                            } else {
+                                tracked_files.push((kept_path, prev));
+                            }
                         } else if let Some((old_manifest_path, old_owner, old_file, _)) =
                             &transferred_previous
                         {
@@ -1813,6 +1857,7 @@ fn plan_item_destinations(
     let mut planned = Vec::with_capacity(item.files.len());
     let mut used_slots: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut seen_destinations: HashSet<String> = HashSet::new();
+    let mut consumed_prev_paths: HashSet<PathBuf> = HashSet::new();
     let mut portability_pairs: Vec<(String, String)> = Vec::with_capacity(item.files.len());
 
     for file in &item.files {
@@ -1839,17 +1884,80 @@ fn plan_item_destinations(
             remembered_slot_paths,
         )?;
 
-        // When preserving an existing shared item's locations, prefer each
-        // file's exact previously recorded manifest path over the lossy
-        // per-slot map (so mixed `--path` and explicit `target: "@ui/..."`
-        // files within the same slot each stay where existing parents import them).
-        let (slot_base_dir, rel_inside_slot) = preserved_previous_record
-            .and_then(|record| {
-                record.files.iter().find_map(|(prev_path, prev_file)| {
-                    (prev_file.source.as_deref() == Some(Path::new(&normalized_source_path)))
-                        .then_some(prev_path)
+        let default_manifest_path = {
+            let base_planned = planned_target_root(&default_slot_base_dir)
+                .unwrap_or_else(|_| default_slot_base_dir.clone());
+            let joined = base_planned.join(&default_rel_inside_slot);
+            crate::added_sources_state::manifest_path_for_file(project_root_canonical, &joined)
+        };
+
+        // When preserving an existing shared item's locations, select each
+        // file's best unconsumed previously recorded manifest path:
+        // 1. Exact match on `default_manifest_path` (disambiguates duplicate
+        //    `file.path` entries with distinct `target:`s and active copies vs
+        //    older retained locally-edited copies).
+        // 2. Unmodified managed copy on disk (beats an older locally-edited
+        //    retained copy when the item was moved earlier).
+        // 3. Unique remaining candidate (or one under `remembered_slot_paths`).
+        let chosen_prev_path: Option<PathBuf> = preserved_previous_record.and_then(|record| {
+            let candidates: Vec<(&PathBuf, &AddedSourceFile)> = record
+                .files
+                .iter()
+                .filter(|(prev_path, prev_file)| {
+                    !consumed_prev_paths.contains(*prev_path)
+                        && prev_file.source.as_deref() == Some(Path::new(&normalized_source_path))
                 })
-            })
+                .collect();
+            if candidates.is_empty() {
+                return None;
+            }
+            if let Some((exact, _)) = candidates
+                .iter()
+                .find(|(prev_path, _)| **prev_path == default_manifest_path)
+            {
+                return Some((*exact).clone());
+            }
+            if candidates.len() == 1 {
+                return Some(candidates[0].0.clone());
+            }
+            let managed_active: Vec<(&PathBuf, &AddedSourceFile)> = candidates
+                .iter()
+                .copied()
+                .filter(|(prev_path, prev_file)| {
+                    let abs = project_root_canonical.join(prev_path);
+                    let current = abs
+                        .symlink_metadata()
+                        .ok()
+                        .filter(|m| !lpm_common::is_symlink_or_junction(m) && m.is_file())
+                        .and_then(|_| crate::added_sources_state::digest_file(&abs).ok());
+                    plan::managed_file_matches(Some(prev_file), current.as_deref())
+                })
+                .collect();
+            let pool = if !managed_active.is_empty() {
+                &managed_active
+            } else {
+                &candidates
+            };
+            if let Some(remembered_dir) =
+                remembered_slot_paths.and_then(|slots| slots.get(slot.as_str()))
+                && let Some((matched, _)) = pool.iter().find(|(prev_path, _)| {
+                    if remembered_dir == Path::new(".") {
+                        prev_path.parent().is_none_or(|p| p.as_os_str().is_empty())
+                    } else {
+                        prev_path.starts_with(remembered_dir)
+                    }
+                })
+            {
+                return Some((*matched).clone());
+            }
+            Some(pool[0].0.clone())
+        });
+        if let Some(prev_path) = &chosen_prev_path {
+            consumed_prev_paths.insert(prev_path.clone());
+        }
+
+        let (slot_base_dir, rel_inside_slot) = chosen_prev_path
+            .as_deref()
             .and_then(|prev_path| {
                 split_preserved_manifest_path(prev_path, &default_rel_inside_slot)
             })
@@ -2291,20 +2399,25 @@ fn pick_default_import_prefix(tsconfig: Option<&ResolvedTsconfigPaths>) -> Strin
     "@".to_string()
 }
 
-fn strip_js_ts_extension(path_str: &str) -> String {
+fn strip_js_ts_extension_preserving_index(path_str: &str) -> String {
     let normalized = path_str.replace('\\', "/");
     for ext in [".tsx", ".ts", ".jsx", ".js", ".mts", ".cts", ".mjs", ".cjs"] {
         if let Some(without) = normalized.strip_suffix(ext) {
-            return without
-                .strip_suffix("/index")
-                .unwrap_or(without)
-                .to_string();
+            return without.to_string();
         }
     }
     normalized
 }
 
-fn resolve_relative_source_specifier(from_source_path: &str, specifier: &str) -> Option<String> {
+fn strip_js_ts_extension(path_str: &str) -> String {
+    let without = strip_js_ts_extension_preserving_index(path_str);
+    without
+        .strip_suffix("/index")
+        .unwrap_or(&without)
+        .to_string()
+}
+
+fn resolve_relative_source_path(from_source_path: &str, specifier: &str) -> Option<String> {
     let parent = Path::new(from_source_path).parent()?;
     let mut parts: Vec<String> = parent
         .components()
@@ -2322,16 +2435,7 @@ fn resolve_relative_source_specifier(from_source_path: &str, specifier: &str) ->
             other => parts.push(other.to_string()),
         }
     }
-    if parts.is_empty() {
-        return None;
-    }
-    let stripped = strip_js_ts_extension(&parts.join("/"));
-    Some(
-        stripped
-            .strip_suffix("/index")
-            .unwrap_or(&stripped)
-            .to_string(),
-    )
+    Some(parts.join("/"))
 }
 
 fn normalize_lexical_join(base: &Path, rel: &str) -> Option<PathBuf> {
@@ -2350,11 +2454,75 @@ fn normalize_lexical_join(base: &Path, rel: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+fn insert_unique_target(map: &mut HashMap<String, Option<PathBuf>>, key: String, dest: PathBuf) {
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(Some(dest));
+        }
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            if entry.get().as_deref() != Some(dest.as_path()) {
+                entry.insert(None);
+            }
+        }
+    }
+}
+
+enum TargetLookup<'a> {
+    Found(&'a PathBuf),
+    Ambiguous,
+    Missing,
+}
+
+fn lookup_relative_in_tables<'a>(
+    file_targets: &'a HashMap<String, Option<PathBuf>>,
+    dir_index_targets: &'a HashMap<String, Option<PathBuf>>,
+    resolved_rel: &str,
+    is_dir_only: bool,
+) -> TargetLookup<'a> {
+    if is_dir_only {
+        let hit = if resolved_rel.is_empty() {
+            file_targets.get("index")
+        } else {
+            dir_index_targets.get(resolved_rel)
+        };
+        return match hit {
+            Some(Some(dest)) => TargetLookup::Found(dest),
+            Some(None) => TargetLookup::Ambiguous,
+            None => TargetLookup::Missing,
+        };
+    }
+    let spec_no_ext = strip_js_ts_extension_preserving_index(resolved_rel);
+    let explicit_index = spec_no_ext == "index" || spec_no_ext.ends_with("/index");
+    if let Some(entry) = file_targets.get(&spec_no_ext) {
+        return match entry {
+            Some(dest) => TargetLookup::Found(dest),
+            None => TargetLookup::Ambiguous,
+        };
+    }
+    if !explicit_index && let Some(entry) = dir_index_targets.get(&spec_no_ext) {
+        return match entry {
+            Some(dest) => TargetLookup::Found(dest),
+            None => TargetLookup::Ambiguous,
+        };
+    }
+    TargetLookup::Missing
+}
+
+struct PerItemImportTables {
+    exact_file_targets: HashMap<String, Option<PathBuf>>,
+    source_file_targets: HashMap<String, Option<PathBuf>>,
+    source_dir_index_targets: HashMap<String, Option<PathBuf>>,
+    dest_file_keys: HashSet<String>,
+    dest_dir_index_keys: HashSet<String>,
+}
+
 struct GraphImportContext {
     project_root_canonical: PathBuf,
     compiled_prefixes: crate::import_rewriter::CompiledPrefixRewriter,
-    exact_file_targets: HashMap<String, PathBuf>,
-    source_file_targets: HashMap<String, PathBuf>,
+    per_item: Vec<PerItemImportTables>,
+    exact_file_targets: HashMap<String, Option<PathBuf>>,
+    source_file_targets: HashMap<String, Option<PathBuf>>,
+    source_dir_index_targets: HashMap<String, Option<PathBuf>>,
     slot_alias_dirs: Vec<(PathBuf, String)>,
     utils_file_alias: Option<(PathBuf, String)>,
     tsconfig_wildcard_roots: Vec<(PathBuf, String)>,
@@ -2366,41 +2534,114 @@ struct GraphImportContext {
 }
 
 impl GraphImportContext {
+    fn lookup_exact_target(&self, item_idx: usize, key: &str) -> Option<&PathBuf> {
+        if let Some(item_tables) = self.per_item.get(item_idx)
+            && let Some(entry) = item_tables.exact_file_targets.get(key)
+        {
+            return entry.as_ref();
+        }
+        self.exact_file_targets.get(key).and_then(Option::as_ref)
+    }
+
     fn rewrite(
         &self,
+        item_idx: usize,
         from_source_path: &str,
         from_dest_path: &Path,
         content: &str,
     ) -> Option<String> {
         self.compiled_prefixes
             .rewrite_with_exact_resolver(content, |specifier| {
-                if specifier.starts_with("./") || specifier.starts_with("../") {
-                    if let Some(resolved_source) =
-                        resolve_relative_source_specifier(from_source_path, specifier)
-                        && let Some(target_dest) = self.source_file_targets.get(&resolved_source)
-                    {
-                        let still_resolves_to_same = from_dest_path
-                            .parent()
-                            .and_then(|dir| normalize_lexical_join(dir, specifier))
-                            .is_some_and(|resolved_dest| {
-                                let resolved_no_ext =
-                                    strip_js_ts_extension(&resolved_dest.to_string_lossy());
-                                let resolved_clean = resolved_no_ext
-                                    .strip_suffix("/index")
-                                    .unwrap_or(&resolved_no_ext);
-                                resolved_clean
-                                    == strip_js_ts_extension(&target_dest.to_string_lossy())
-                            });
-                        if !still_resolves_to_same {
-                            return Some(
-                                self.buyer_specifier_for_dest(from_dest_path, target_dest),
-                            );
+                let is_relative = specifier == "."
+                    || specifier == ".."
+                    || specifier.starts_with("./")
+                    || specifier.starts_with("../");
+                if is_relative {
+                    let resolved_rel = resolve_relative_source_path(from_source_path, specifier)?;
+                    let is_dir_only =
+                        specifier == "." || specifier == ".." || specifier.ends_with('/');
+                    let spec_no_ext = strip_js_ts_extension_preserving_index(&resolved_rel);
+                    let explicit_index =
+                        !is_dir_only && (spec_no_ext == "index" || spec_no_ext.ends_with("/index"));
+
+                    let item_tables = self.per_item.get(item_idx);
+                    let target_dest = match item_tables.map(|tables| {
+                        lookup_relative_in_tables(
+                            &tables.source_file_targets,
+                            &tables.source_dir_index_targets,
+                            &resolved_rel,
+                            is_dir_only,
+                        )
+                    }) {
+                        Some(TargetLookup::Found(dest)) => dest,
+                        Some(TargetLookup::Ambiguous) => return None,
+                        Some(TargetLookup::Missing) | None => {
+                            // Never hijack a relative import that already resolves to
+                            // one of the importing item's own planned destinations.
+                            if let Some(tables) = item_tables
+                                && let Some(from_dir) = from_dest_path.parent()
+                                && let Some(resolved_dest) =
+                                    normalize_lexical_join(from_dir, specifier)
+                            {
+                                let dest_key = strip_js_ts_extension_preserving_index(
+                                    &resolved_dest.to_string_lossy(),
+                                );
+                                let hits_own = if is_dir_only {
+                                    tables.dest_dir_index_keys.contains(&dest_key)
+                                } else if explicit_index {
+                                    tables.dest_file_keys.contains(&dest_key)
+                                } else {
+                                    tables.dest_file_keys.contains(&dest_key)
+                                        || tables.dest_dir_index_keys.contains(&dest_key)
+                                };
+                                if hits_own {
+                                    return None;
+                                }
+                            }
+                            match lookup_relative_in_tables(
+                                &self.source_file_targets,
+                                &self.source_dir_index_targets,
+                                &resolved_rel,
+                                is_dir_only,
+                            ) {
+                                TargetLookup::Found(dest) => dest,
+                                TargetLookup::Ambiguous | TargetLookup::Missing => return None,
+                            }
                         }
+                    };
+
+                    let still_resolves_to_same = from_dest_path
+                        .parent()
+                        .and_then(|dir| normalize_lexical_join(dir, specifier))
+                        .is_some_and(|resolved_dest| {
+                            let target_no_ext = strip_js_ts_extension_preserving_index(
+                                &target_dest.to_string_lossy(),
+                            );
+                            let dest_str = resolved_dest.to_string_lossy().replace('\\', "/");
+                            let dest_trimmed = dest_str.trim_end_matches('/');
+                            if is_dir_only {
+                                target_no_ext == format!("{dest_trimmed}/index")
+                            } else if explicit_index {
+                                strip_js_ts_extension_preserving_index(dest_trimmed)
+                                    == target_no_ext
+                            } else {
+                                let dest_no_ext =
+                                    strip_js_ts_extension_preserving_index(dest_trimmed);
+                                dest_no_ext == target_no_ext
+                                    || format!("{dest_no_ext}/index") == target_no_ext
+                            }
+                        });
+                    if !still_resolves_to_same {
+                        return Some(self.buyer_specifier_for_dest(
+                            from_dest_path,
+                            target_dest,
+                            explicit_index,
+                        ));
                     }
                     return None;
                 }
-                if let Some(target_dest) = self.exact_file_targets.get(specifier) {
-                    return Some(self.buyer_specifier_for_dest(from_dest_path, target_dest));
+                if let Some(target_dest) = self.lookup_exact_target(item_idx, specifier) {
+                    return Some(self.buyer_specifier_for_dest(from_dest_path, target_dest, false));
                 }
                 // Handle any third-party `@/registry/<ns>/...` or `~/registry/<ns>/...`
                 // import in O(1) without expanding the prefix table per namespace.
@@ -2413,8 +2654,14 @@ impl GraphImportContext {
                     // Always consult in-graph exact file targets FIRST so custom
                     // `--path` / `[add.paths]` destinations take precedence over
                     // default `buyer_*` aliases for arbitrary registry namespaces.
-                    if let Some(target_dest) = self.exact_file_targets.get(&format!("@/{rest}")) {
-                        return Some(self.buyer_specifier_for_dest(from_dest_path, target_dest));
+                    if let Some(target_dest) =
+                        self.lookup_exact_target(item_idx, &format!("@/{rest}"))
+                    {
+                        return Some(self.buyer_specifier_for_dest(
+                            from_dest_path,
+                            target_dest,
+                            false,
+                        ));
                     }
                     if rest == "lib/utils" {
                         return Some(self.buyer_utils.clone());
@@ -2442,8 +2689,20 @@ impl GraphImportContext {
             })
     }
 
-    fn buyer_specifier_for_dest(&self, from_dest_path: &Path, target_dest: &Path) -> String {
-        if let Some((utils_path, alias)) = &self.utils_file_alias {
+    fn buyer_specifier_for_dest(
+        &self,
+        from_dest_path: &Path,
+        target_dest: &Path,
+        preserve_index: bool,
+    ) -> String {
+        let strip_ext = |s: &str| {
+            if preserve_index {
+                strip_js_ts_extension_preserving_index(s)
+            } else {
+                strip_js_ts_extension(s)
+            }
+        };
+        if !preserve_index && let Some((utils_path, alias)) = &self.utils_file_alias {
             let target_no_ext = strip_js_ts_extension(&target_dest.to_string_lossy());
             let utils_no_ext = strip_js_ts_extension(&utils_path.to_string_lossy());
             if target_no_ext == utils_no_ext {
@@ -2452,7 +2711,7 @@ impl GraphImportContext {
         }
         for (dir, alias) in &self.slot_alias_dirs {
             if let Ok(rel) = target_dest.strip_prefix(dir) {
-                let rel_no_ext = strip_js_ts_extension(&rel.to_string_lossy());
+                let rel_no_ext = strip_ext(&rel.to_string_lossy());
                 if rel_no_ext.is_empty() {
                     return alias.clone();
                 }
@@ -2461,7 +2720,7 @@ impl GraphImportContext {
         }
         for (root_dir, prefix) in &self.tsconfig_wildcard_roots {
             if let Ok(rel) = target_dest.strip_prefix(root_dir) {
-                let rel_no_ext = strip_js_ts_extension(&rel.to_string_lossy());
+                let rel_no_ext = strip_ext(&rel.to_string_lossy());
                 if !rel_no_ext.is_empty() {
                     return format!("{prefix}/{rel_no_ext}");
                 }
@@ -2472,7 +2731,7 @@ impl GraphImportContext {
         if let Some(from_dir) = from_dest_path.parent()
             && let Some(rel) = pathdiff::diff_paths(target_dest, from_dir)
         {
-            let rel_no_ext = strip_js_ts_extension(&rel.to_string_lossy());
+            let rel_no_ext = strip_ext(&rel.to_string_lossy());
             if rel_no_ext.starts_with("../") || rel_no_ext.starts_with("./") {
                 return rel_no_ext;
             }
@@ -2481,7 +2740,7 @@ impl GraphImportContext {
         let rel = target_dest
             .strip_prefix(&self.project_root_canonical)
             .unwrap_or(target_dest);
-        format!("./{}", strip_js_ts_extension(&rel.to_string_lossy()))
+        format!("./{}", strip_ext(&rel.to_string_lossy()))
     }
 }
 
@@ -2662,39 +2921,50 @@ fn build_graph_import_context(
     }
     tsconfig_wildcard_roots.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
 
-    // O(F) exact file-to-dest map (at most ~12 entries per file, zero Cartesian blowup)
-    // plus source-relative map for cross-slot relative import rewriting.
-    let mut exact_file_targets: HashMap<String, PathBuf> = HashMap::new();
-    let mut source_file_targets: HashMap<String, PathBuf> = HashMap::new();
-    let register_slot_specifiers =
-        |map: &mut HashMap<String, PathBuf>, rel_no_ext: &str, dest: &Path| {
-            map.entry(format!("@/{rel_no_ext}"))
-                .or_insert_with(|| dest.to_path_buf());
-            map.entry(format!("~/{rel_no_ext}"))
-                .or_insert_with(|| dest.to_path_buf());
-            if let Some(after_ui) = rel_no_ext.strip_prefix("ui/") {
-                map.entry(format!("@/components/ui/{after_ui}"))
-                    .or_insert_with(|| dest.to_path_buf());
-                map.entry(format!("~/components/ui/{after_ui}"))
-                    .or_insert_with(|| dest.to_path_buf());
-                map.entry(format!("@ui/{after_ui}"))
-                    .or_insert_with(|| dest.to_path_buf());
-            } else if let Some(after_ui) = rel_no_ext.strip_prefix("components/ui/") {
-                map.entry(format!("@ui/{after_ui}"))
-                    .or_insert_with(|| dest.to_path_buf());
-            } else if let Some(after_components) = rel_no_ext.strip_prefix("components/") {
-                map.entry(format!("@components/{after_components}"))
-                    .or_insert_with(|| dest.to_path_buf());
-            } else if let Some(after_hooks) = rel_no_ext.strip_prefix("hooks/") {
-                map.entry(format!("@hooks/{after_hooks}"))
-                    .or_insert_with(|| dest.to_path_buf());
-            } else if let Some(after_lib) = rel_no_ext.strip_prefix("lib/") {
-                map.entry(format!("@lib/{after_lib}"))
-                    .or_insert_with(|| dest.to_path_buf());
-            }
+    // O(F) exact file-to-dest maps and source-relative maps, scoped per-item
+    // first with collision-aware graph-wide fallbacks (`None` on ambiguity).
+    let mut per_item: Vec<PerItemImportTables> = Vec::with_capacity(planned_items.len());
+    let mut exact_file_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut source_file_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut source_dir_index_targets: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let register_slot_specifiers = |item_map: &mut HashMap<String, Option<PathBuf>>,
+                                    graph_map: &mut HashMap<String, Option<PathBuf>>,
+                                    rel_no_ext: &str,
+                                    dest: &Path| {
+        let mut insert_both = |key: String| {
+            insert_unique_target(item_map, key.clone(), dest.to_path_buf());
+            insert_unique_target(graph_map, key, dest.to_path_buf());
         };
+        insert_both(format!("@/{rel_no_ext}"));
+        insert_both(format!("~/{rel_no_ext}"));
+        if let Some(after_ui) = rel_no_ext.strip_prefix("ui/") {
+            insert_both(format!("@/components/ui/{after_ui}"));
+            insert_both(format!("~/components/ui/{after_ui}"));
+            insert_both(format!("@ui/{after_ui}"));
+        } else if let Some(after_ui) = rel_no_ext.strip_prefix("components/ui/") {
+            insert_both(format!("@ui/{after_ui}"));
+        } else if let Some(after_components) = rel_no_ext.strip_prefix("components/") {
+            insert_both(format!("@components/{after_components}"));
+        } else if let Some(after_hooks) = rel_no_ext.strip_prefix("hooks/") {
+            insert_both(format!("@hooks/{after_hooks}"));
+        } else if let Some(after_lib) = rel_no_ext.strip_prefix("lib/") {
+            insert_both(format!("@lib/{after_lib}"));
+        }
+    };
     for planned in planned_items {
+        let mut item_exact: HashMap<String, Option<PathBuf>> = HashMap::new();
+        let mut item_source_files: HashMap<String, Option<PathBuf>> = HashMap::new();
+        let mut item_source_dir_index: HashMap<String, Option<PathBuf>> = HashMap::new();
+        let mut dest_file_keys: HashSet<String> = HashSet::new();
+        let mut dest_dir_index_keys: HashSet<String> = HashSet::new();
         for file in &planned.files {
+            let dest_no_ext =
+                strip_js_ts_extension_preserving_index(&file.dest_path.to_string_lossy());
+            if let Some(dir_key) = dest_no_ext.strip_suffix("/index") {
+                dest_dir_index_keys.insert(dir_key.to_string());
+            }
+            dest_file_keys.insert(dest_no_ext);
+
             // Register normalized destination-slot specifiers so flat paths
             // (`child.tsx`, `registry/magicui/marquee.tsx`) and `src/`-prefixed
             // paths (`src/components/ui/child.tsx`) always match in O(1).
@@ -2703,6 +2973,7 @@ fn build_graph_import_context(
                 match file.slot {
                     DestinationSlot::Ui => {
                         register_slot_specifiers(
+                            &mut item_exact,
                             &mut exact_file_targets,
                             &format!("ui/{slot_rel_no_ext}"),
                             &file.dest_path,
@@ -2710,6 +2981,7 @@ fn build_graph_import_context(
                     }
                     DestinationSlot::Components => {
                         register_slot_specifiers(
+                            &mut item_exact,
                             &mut exact_file_targets,
                             &format!("components/{slot_rel_no_ext}"),
                             &file.dest_path,
@@ -2717,6 +2989,7 @@ fn build_graph_import_context(
                     }
                     DestinationSlot::Hooks => {
                         register_slot_specifiers(
+                            &mut item_exact,
                             &mut exact_file_targets,
                             &format!("hooks/{slot_rel_no_ext}"),
                             &file.dest_path,
@@ -2724,23 +2997,53 @@ fn build_graph_import_context(
                     }
                     DestinationSlot::Lib => {
                         register_slot_specifiers(
+                            &mut item_exact,
                             &mut exact_file_targets,
                             &format!("lib/{slot_rel_no_ext}"),
                             &file.dest_path,
                         );
                     }
                     DestinationSlot::Utils => {
-                        exact_file_targets
-                            .entry("@/lib/utils".to_string())
-                            .or_insert_with(|| file.dest_path.clone());
-                        exact_file_targets
-                            .entry("~/lib/utils".to_string())
-                            .or_insert_with(|| file.dest_path.clone());
-                        exact_file_targets
-                            .entry("@utils".to_string())
-                            .or_insert_with(|| file.dest_path.clone());
+                        for key in ["@/lib/utils", "~/lib/utils", "@utils"] {
+                            insert_unique_target(
+                                &mut item_exact,
+                                key.to_string(),
+                                file.dest_path.clone(),
+                            );
+                            insert_unique_target(
+                                &mut exact_file_targets,
+                                key.to_string(),
+                                file.dest_path.clone(),
+                            );
+                        }
                     }
                     DestinationSlot::Styles | DestinationSlot::Root => {}
+                }
+            }
+
+            let source_preserving_index = strip_js_ts_extension_preserving_index(&file.source_path);
+            if !source_preserving_index.is_empty() {
+                insert_unique_target(
+                    &mut item_source_files,
+                    source_preserving_index.clone(),
+                    file.dest_path.clone(),
+                );
+                insert_unique_target(
+                    &mut source_file_targets,
+                    source_preserving_index.clone(),
+                    file.dest_path.clone(),
+                );
+                if let Some(dir_part) = source_preserving_index.strip_suffix("/index") {
+                    insert_unique_target(
+                        &mut item_source_dir_index,
+                        dir_part.to_string(),
+                        file.dest_path.clone(),
+                    );
+                    insert_unique_target(
+                        &mut source_dir_index_targets,
+                        dir_part.to_string(),
+                        file.dest_path.clone(),
+                    );
                 }
             }
 
@@ -2748,42 +3051,58 @@ fn build_graph_import_context(
             if source_no_ext.is_empty() {
                 continue;
             }
-            source_file_targets
-                .entry(source_no_ext.clone())
-                .or_insert_with(|| file.dest_path.clone());
+            register_slot_specifiers(
+                &mut item_exact,
+                &mut exact_file_targets,
+                &source_no_ext,
+                &file.dest_path,
+            );
             if let Some(after_src) = source_no_ext.strip_prefix("src/") {
-                source_file_targets
-                    .entry(after_src.to_string())
-                    .or_insert_with(|| file.dest_path.clone());
-            }
-            register_slot_specifiers(&mut exact_file_targets, &source_no_ext, &file.dest_path);
-            if let Some(after_src) = source_no_ext.strip_prefix("src/") {
-                register_slot_specifiers(&mut exact_file_targets, after_src, &file.dest_path);
+                register_slot_specifiers(
+                    &mut item_exact,
+                    &mut exact_file_targets,
+                    after_src,
+                    &file.dest_path,
+                );
             }
             if let Some(after_reg) = source_no_ext.strip_prefix("registry/") {
                 if let Some((_, rest)) = after_reg.split_once('/') {
-                    register_slot_specifiers(&mut exact_file_targets, rest, &file.dest_path);
+                    register_slot_specifiers(
+                        &mut item_exact,
+                        &mut exact_file_targets,
+                        rest,
+                        &file.dest_path,
+                    );
                     for style in &standard_styles {
-                        exact_file_targets
-                            .entry(format!("@/registry/{style}/{rest}"))
-                            .or_insert_with(|| file.dest_path.clone());
+                        let key = format!("@/registry/{style}/{rest}");
+                        insert_unique_target(&mut item_exact, key.clone(), file.dest_path.clone());
+                        insert_unique_target(&mut exact_file_targets, key, file.dest_path.clone());
                     }
                 }
             } else {
                 for style in &standard_styles {
-                    exact_file_targets
-                        .entry(format!("@/registry/{style}/{source_no_ext}"))
-                        .or_insert_with(|| file.dest_path.clone());
+                    let key = format!("@/registry/{style}/{source_no_ext}");
+                    insert_unique_target(&mut item_exact, key.clone(), file.dest_path.clone());
+                    insert_unique_target(&mut exact_file_targets, key, file.dest_path.clone());
                 }
             }
         }
+        per_item.push(PerItemImportTables {
+            exact_file_targets: item_exact,
+            source_file_targets: item_source_files,
+            source_dir_index_targets: item_source_dir_index,
+            dest_file_keys,
+            dest_dir_index_keys,
+        });
     }
 
     GraphImportContext {
         project_root_canonical: project_root_canonical.to_path_buf(),
         compiled_prefixes,
+        per_item,
         exact_file_targets,
         source_file_targets,
+        source_dir_index_targets,
         slot_alias_dirs,
         utils_file_alias,
         tsconfig_wildcard_roots,
@@ -2853,7 +3172,10 @@ fn transfer_file_provenance(
 }
 
 fn portable_manifest_identity(path: &Path) -> String {
-    lpm_common::names::fold_name(&path.to_string_lossy().replace('\\', "/")).to_lowercase()
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let nfc = lpm_common::names::composed(&normalized);
+    let folded = lpm_common::names::fold_name(&nfc);
+    lpm_common::names::composed(&folded.to_lowercase()).into_owned()
 }
 
 fn paths_refer_to_same_regular_file(a: &Path, b: &Path) -> bool {
@@ -2873,25 +3195,83 @@ fn paths_refer_to_same_regular_file(a: &Path, b: &Path) -> bool {
     same_file::is_same_file(a, b).unwrap_or(false)
 }
 
-/// Returns true only when `dest_path`'s exact filename does NOT exist as a
-/// distinct entry in its parent directory (distinguishing case-insensitive /
-/// Unicode-normalizing aliases on APFS/NTFS from distinct hard links on Linux).
-fn is_case_or_normalization_alias(old_abs: &Path, dest_path: &Path) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExistingAliasKind {
+    NeedsRename,
+    AlreadyAtDestSpelling,
+}
+
+/// Classifies two paths with the same folded+NFC identity when `dest_path`
+/// already exists on disk. Fails closed on distinct parent directories,
+/// `read_dir` errors, and distinct same-directory hard links (where BOTH
+/// exact names appear simultaneously in `read_dir`).
+fn classify_existing_alias(old_abs: &Path, dest_path: &Path) -> Option<ExistingAliasKind> {
     if !paths_refer_to_same_regular_file(old_abs, dest_path) {
-        return false;
+        return None;
     }
-    if old_abs.parent() == dest_path.parent()
-        && let (Some(parent), Some(dest_name)) = (dest_path.parent(), dest_path.file_name())
-        && let Ok(entries) = std::fs::read_dir(parent)
-    {
-        let has_exact_dest = entries
-            .flatten()
-            .any(|entry| entry.file_name() == dest_name);
-        if has_exact_dest {
-            return false;
+    let old_parent = old_abs.parent()?;
+    let dest_parent = dest_path.parent()?;
+    if !same_file::is_same_file(old_parent, dest_parent).unwrap_or(false) {
+        return None;
+    }
+    let old_name = old_abs.file_name()?;
+    let dest_name = dest_path.file_name()?;
+    if old_name == dest_name {
+        return Some(ExistingAliasKind::AlreadyAtDestSpelling);
+    }
+    let entries = std::fs::read_dir(dest_parent).ok()?;
+    let mut has_exact_old = false;
+    let mut has_exact_dest = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == old_name {
+            has_exact_old = true;
+        }
+        if name == dest_name {
+            has_exact_dest = true;
         }
     }
-    true
+    if has_exact_old && has_exact_dest {
+        // Both spellings exist simultaneously as distinct hard links.
+        return None;
+    }
+    if !has_exact_old && has_exact_dest {
+        return Some(ExistingAliasKind::AlreadyAtDestSpelling);
+    }
+    Some(ExistingAliasKind::NeedsRename)
+}
+
+fn file_matches_expected_sha256(path: &Path, expected_len: u64, expected_sha256: [u8; 32]) -> bool {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+
+    let Ok(file) = lpm_common::open_nofollow(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected_len {
+        return false;
+    }
+    let mut reader = file.take(expected_len.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > expected_len {
+                    return false;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => return false,
+        }
+    }
+    total == expected_len && hasher.finalize().as_slice() == expected_sha256
 }
 
 fn rename_case_only_with_rollback(
@@ -2901,21 +3281,30 @@ fn rename_case_only_with_rollback(
     tx: &mut crate::manifest_tx::ManifestTransaction,
 ) -> Result<(), LpmError> {
     if !paths_refer_to_same_regular_file(old_abs, dest_path) {
-        return Ok(());
+        return Err(LpmError::SourcePackage(format!(
+            "cannot apply case-only rename from '{}' to '{}': paths do not alias the same regular file",
+            old_abs.display(),
+            dest_path.display()
+        )));
     }
     std::fs::rename(old_abs, dest_path).map_err(LpmError::Io)?;
     let rollback_from = dest_path.to_path_buf();
     let rollback_to = old_abs.to_path_buf();
-    let expected = expected_bytes.map(<[u8]>::to_vec);
+    let expected_fingerprint = expected_bytes.map(|bytes| {
+        use sha2::{Digest as _, Sha256};
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        (bytes.len() as u64, digest)
+    });
     tx.on_rollback(move || {
-        if let Some(expected) = expected.as_deref()
-            && std::fs::read(&rollback_from).ok().as_deref() != Some(expected)
+        if !paths_refer_to_same_regular_file(&rollback_from, &rollback_to) {
+            return;
+        }
+        if let Some((expected_len, expected_sha256)) = expected_fingerprint
+            && !file_matches_expected_sha256(&rollback_from, expected_len, expected_sha256)
         {
             return;
         }
-        if paths_refer_to_same_regular_file(&rollback_from, &rollback_to) {
-            let _ = std::fs::rename(&rollback_from, &rollback_to);
-        }
+        let _ = std::fs::rename(&rollback_from, &rollback_to);
     });
     Ok(())
 }
@@ -2923,40 +3312,61 @@ fn rename_case_only_with_rollback(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PreviousFileMatchKind {
     Exact,
-    SameFileAlias,
+    SameFileNeedsRename,
+    SameFileAlreadyRenamed,
     MissingCaseAlias,
 }
 
 fn find_previous_file_for_dest<'a>(
     project_root_canonical: &Path,
     record: &'a AddedSourceRecord,
+    record_by_id: &HashMap<String, Vec<PathBuf>>,
+    graph_declared_manifest_paths: &HashSet<PathBuf>,
     manifest_path: &Path,
     dest_path: &Path,
 ) -> Option<(&'a PathBuf, &'a AddedSourceFile, PreviousFileMatchKind)> {
     if let Some((k, v)) = record.files.get_key_value(manifest_path) {
         return Some((k, v, PreviousFileMatchKind::Exact));
     }
+    let target_id = portable_manifest_identity(manifest_path);
+    let bucket = record_by_id.get(&target_id)?;
     match std::fs::symlink_metadata(dest_path) {
-        Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() => record
-            .files
-            .iter()
-            .find(|(k, _)| {
-                is_case_or_normalization_alias(&project_root_canonical.join(k), dest_path)
-            })
-            .map(|(k, v)| (k, v, PreviousFileMatchKind::SameFileAlias)),
+        Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() => {
+            for candidate in bucket {
+                if graph_declared_manifest_paths.contains(candidate) {
+                    continue;
+                }
+                if let Some(alias_kind) =
+                    classify_existing_alias(&project_root_canonical.join(candidate), dest_path)
+                    && let Some((k, v)) = record.files.get_key_value(candidate)
+                {
+                    let match_kind = match alias_kind {
+                        ExistingAliasKind::NeedsRename => {
+                            PreviousFileMatchKind::SameFileNeedsRename
+                        }
+                        ExistingAliasKind::AlreadyAtDestSpelling => {
+                            PreviousFileMatchKind::SameFileAlreadyRenamed
+                        }
+                    };
+                    return Some((k, v, match_kind));
+                }
+            }
+            None
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let target_id = portable_manifest_identity(manifest_path);
-            record
-                .files
-                .iter()
-                .find(|(k, _)| {
-                    portable_manifest_identity(k) == target_id
-                        && matches!(
-                            std::fs::symlink_metadata(project_root_canonical.join(k)),
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
-                        )
-                })
-                .map(|(k, v)| (k, v, PreviousFileMatchKind::MissingCaseAlias))
+            for candidate in bucket {
+                if graph_declared_manifest_paths.contains(candidate) {
+                    continue;
+                }
+                if matches!(
+                    std::fs::symlink_metadata(project_root_canonical.join(candidate)),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                ) && let Some((k, v)) = record.files.get_key_value(candidate)
+                {
+                    return Some((k, v, PreviousFileMatchKind::MissingCaseAlias));
+                }
+            }
+            None
         }
         _ => None,
     }
@@ -2967,6 +3377,7 @@ fn find_transferred_previous_file(
     current_owner: &str,
     previous_graph_files: &HashMap<PathBuf, (String, AddedSourceFile)>,
     previous_graph_files_by_id: &HashMap<String, Vec<(PathBuf, String, AddedSourceFile)>>,
+    graph_declared_manifest_paths: &HashSet<PathBuf>,
     manifest_path: &Path,
     dest_path: &Path,
 ) -> Option<(PathBuf, String, AddedSourceFile, PreviousFileMatchKind)> {
@@ -2981,45 +3392,48 @@ fn find_transferred_previous_file(
             PreviousFileMatchKind::Exact,
         ));
     }
+    let target_id = portable_manifest_identity(manifest_path);
+    let bucket = previous_graph_files_by_id.get(&target_id)?;
     match std::fs::symlink_metadata(dest_path) {
         Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() => {
-            previous_graph_files
-                .iter()
-                .find_map(|(old_path, (owner, file))| {
-                    (owner != current_owner
-                        && is_case_or_normalization_alias(
-                            &project_root_canonical.join(old_path),
-                            dest_path,
-                        ))
-                    .then(|| {
-                        (
-                            old_path.clone(),
-                            owner.clone(),
-                            file.clone(),
-                            PreviousFileMatchKind::SameFileAlias,
-                        )
-                    })
-                })
+            for (old_path, owner, file) in bucket {
+                if owner == current_owner || graph_declared_manifest_paths.contains(old_path) {
+                    continue;
+                }
+                if let Some(alias_kind) =
+                    classify_existing_alias(&project_root_canonical.join(old_path), dest_path)
+                {
+                    let match_kind = match alias_kind {
+                        ExistingAliasKind::NeedsRename => {
+                            PreviousFileMatchKind::SameFileNeedsRename
+                        }
+                        ExistingAliasKind::AlreadyAtDestSpelling => {
+                            PreviousFileMatchKind::SameFileAlreadyRenamed
+                        }
+                    };
+                    return Some((old_path.clone(), owner.clone(), file.clone(), match_kind));
+                }
+            }
+            None
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let target_id = portable_manifest_identity(manifest_path);
-            previous_graph_files_by_id.get(&target_id)?.iter().find_map(
-                |(old_path, owner, file)| {
-                    (owner != current_owner
-                        && matches!(
-                            std::fs::symlink_metadata(project_root_canonical.join(old_path)),
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
-                        ))
-                    .then(|| {
-                        (
-                            old_path.clone(),
-                            owner.clone(),
-                            file.clone(),
-                            PreviousFileMatchKind::MissingCaseAlias,
-                        )
-                    })
-                },
-            )
+            for (old_path, owner, file) in bucket {
+                if owner == current_owner || graph_declared_manifest_paths.contains(old_path) {
+                    continue;
+                }
+                if matches!(
+                    std::fs::symlink_metadata(project_root_canonical.join(old_path)),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    return Some((
+                        old_path.clone(),
+                        owner.clone(),
+                        file.clone(),
+                        PreviousFileMatchKind::MissingCaseAlias,
+                    ));
+                }
+            }
+            None
         }
         _ => None,
     }

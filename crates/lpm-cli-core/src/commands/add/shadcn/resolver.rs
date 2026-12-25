@@ -183,7 +183,7 @@ pub async fn resolve_shadcn_graph(
             .await?;
     }
 
-    resolver.finalize_persisted_keys();
+    resolver.finalize_persisted_keys()?;
 
     Ok(ResolvedShadcnGraph {
         items: resolver.items,
@@ -201,9 +201,16 @@ impl<'a> GraphResolver<'a> {
     /// separate runs adding distinct query-selected items never collide on
     /// `<base>`, while `button.json?token=xyz` (stem `button` == `item.name`)
     /// keeps the same key as queryless `button.json`.
-    fn finalize_persisted_keys(&mut self) {
+    fn finalize_persisted_keys(&mut self) -> Result<(), LpmError> {
+        let secrets = self.trust.resolved_secrets();
         // Step 1: assign stable deterministic base keys for query-dispatched URLs.
+        // Only applies to direct URL keys (never namespaced `@scope/item` keys
+        // whose template URL happens to carry `?name={name}` / `?token=...`).
         for (idx, item) in self.items.iter_mut().enumerate() {
+            let is_url_key = item.key.starts_with("https://") || item.key.starts_with("http://");
+            if !is_url_key {
+                continue;
+            }
             let fetch_key = &self.fetch_keys_by_item[idx];
             if let Ok(parsed) = Url::parse(fetch_key)
                 && parsed.query().is_some()
@@ -212,10 +219,23 @@ impl<'a> GraphResolver<'a> {
                     .path_segments()
                     .and_then(|mut segs| segs.next_back())
                     .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
-                let has_explicit_selector = parsed
-                    .query_pairs()
-                    .any(|(k, v)| (k == "name" || k == "item") && !v.is_empty());
                 let item_name = item.item.name.trim();
+                let mut has_explicit_selector = false;
+                for (k, v) in parsed.query_pairs() {
+                    if (k == "name" || k == "item") && !v.is_empty() {
+                        has_explicit_selector = true;
+                        if v.as_ref() != item_name {
+                            let scrubbed_base = super::trust::scrub_secrets(&item.key, secrets);
+                            let scrubbed_val = super::trust::scrub_secrets(v.as_ref(), secrets);
+                            return Err(LpmError::SourcePackage(format!(
+                                "shadcn item URL '{}' requested '{}' via '{k}=' query parameter, but the registry returned item '{}'",
+                                lpm_common::sanitize_terminal_inline(&scrubbed_base),
+                                lpm_common::sanitize_terminal_inline(&scrubbed_val),
+                                lpm_common::sanitize_terminal_inline(item_name),
+                            )));
+                        }
+                    }
+                }
                 if !item_name.is_empty()
                     && (has_explicit_selector || !stem.eq_ignore_ascii_case(item_name))
                     && !item_name.contains('#')
@@ -280,7 +300,8 @@ impl<'a> GraphResolver<'a> {
                         .get(parent_fetch_key)
                         .cloned()
                         .unwrap_or_else(|| {
-                            lpm_http::redact_urls_in_text(parent_fetch_key).into_owned()
+                            let redacted = lpm_http::redact_urls_in_text(parent_fetch_key);
+                            super::trust::scrub_secrets(&redacted, secrets)
                         })
                 })
                 .collect();
@@ -292,11 +313,13 @@ impl<'a> GraphResolver<'a> {
                         .get(dep_fetch_key)
                         .cloned()
                         .unwrap_or_else(|| {
-                            lpm_http::redact_urls_in_text(dep_fetch_key).into_owned()
+                            let redacted = lpm_http::redact_urls_in_text(dep_fetch_key);
+                            super::trust::scrub_secrets(&redacted, secrets)
                         })
                 })
                 .collect();
         }
+        Ok(())
     }
 
     fn record_fetched_budget(
@@ -690,15 +713,17 @@ impl<'a> GraphResolver<'a> {
         }
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("https://") || lower.starts_with("http://") {
+            let secrets = self.trust.resolved_secrets();
             let parsed = Url::parse(trimmed).map_err(|_| {
+                let redacted = lpm_http::redact_urls_in_text(trimmed);
+                let scrubbed = super::trust::scrub_secrets(&redacted, secrets);
                 LpmError::SourcePackage(format!(
                     "invalid URL in shadcn registryDependencies: '{}'",
-                    lpm_common::sanitize_terminal_inline(&lpm_http::redact_urls_in_text(trimmed))
+                    lpm_common::sanitize_terminal_inline(&scrubbed)
                 ))
             })?;
             // Transitive HTTP dependencies are rejected unless they match the
             // exact same loopback dev origin as the parent.
-            let secrets = self.trust.resolved_secrets();
             validate_url_syntax(&parsed, parent_loopback_origin, false).map_err(|err| {
                 LpmError::SourcePackage(super::trust::scrub_secrets(&err.to_string(), secrets))
             })?;
@@ -726,10 +751,21 @@ impl<'a> GraphResolver<'a> {
                     parent_loopback_origin,
                     false,
                 )
-                .await;
+                .await
+                .map_err(|err| {
+                    LpmError::SourcePackage(super::trust::scrub_secrets(
+                        &err.to_string(),
+                        self.trust.resolved_secrets(),
+                    ))
+                });
         }
 
-        validate_item_segment(trimmed, "registryDependency")?;
+        validate_item_segment(trimmed, "registryDependency").map_err(|err| {
+            LpmError::SourcePackage(super::trust::scrub_secrets(
+                &err.to_string(),
+                self.trust.resolved_secrets(),
+            ))
+        })?;
         self.plan_official(trimmed)
     }
 

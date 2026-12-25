@@ -4512,3 +4512,500 @@ async fn shadcn_preserves_mixed_target_shared_locations_direct_promotion_and_cro
         "expected bounded tailwind.config warning with truncation marker, got: {tw_stderr}"
     );
 }
+
+#[tokio::test]
+async fn shadcn_locally_renamed_case_alias_hard_links_and_nfc_nfd_renames_behave_safely() {
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Locally pre-renamed `foo.tsx` -> `Foo.tsx` before upstream rename (unchanged + --force).
+    Mock::given(method("GET"))
+        .and(path("/r/prerenamed.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "prerenamed",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/foo.tsx", "type": "registry:ui", "content": "export const Foo = 1;\n" }]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/prerenamed.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "prerenamed",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/Foo.tsx", "type": "registry:ui", "content": "export const Foo = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Cross-directory hard link update (`ui/a.tsx` -> `components/b.tsx`).
+    Mock::given(method("GET"))
+        .and(path("/r/hardlink.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "hardlink",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/a.tsx", "type": "registry:ui", "content": "export const V = 1;\n" }]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/hardlink.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "hardlink",
+            "type": "registry:component",
+            "files": [{ "path": "components/b.tsx", "type": "registry:component", "content": "export const V = 2;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 3. Deleted NFC (`caf\u{00e9}.tsx`) overwritten file renamed to NFD (`cafe\u{0301}.tsx`).
+    Mock::given(method("GET"))
+        .and(path("/r/nfcdel.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "nfcdel",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/caf\u{00e9}.tsx", "type": "registry:ui", "content": "export const C = 1;\n" }]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/nfcdel.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "nfcdel",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/cafe\u{0301}.tsx", "type": "registry:ui", "content": "export const C = 2;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 4. Intra-item NFC + NFD collision must be rejected at planning time.
+    Mock::given(method("GET"))
+        .and(path("/r/nfc-collide.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "nfc-collide",
+            "type": "registry:ui",
+            "files": [
+                { "path": "ui/caf\u{00e9}.tsx", "type": "registry:ui", "content": "export const A = 1;\n" },
+                { "path": "ui/cafe\u{0301}.tsx", "type": "registry:ui", "content": "export const B = 2;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // Case 1: Locally renamed `foo.tsx` -> `Foo.tsx` before upstream rename (both `--yes` and `--force`).
+    let run_prerenamed = |use_force: bool| async move {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/r/prerenamed.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "prerenamed",
+                "type": "registry:ui",
+                "files": [{ "path": "ui/foo.tsx", "type": "registry:ui", "content": "export const Foo = 1;\n" }]
+            })))
+            .up_to_n_times(1)
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/r/prerenamed.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "prerenamed",
+                "type": "registry:ui",
+                "files": [{ "path": "ui/Foo.tsx", "type": "registry:ui", "content": "export const Foo = 1;\n" }]
+            })))
+            .mount(&srv)
+            .await;
+        let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(&project, json!({}));
+        let url = format!("{}/r/prerenamed.json", srv.uri());
+        lpm(&project)
+            .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+            .assert()
+            .success();
+        std::fs::rename(
+            project.path().join("src/components/ui/foo.tsx"),
+            project.path().join("src/components/ui/Foo.tsx"),
+        )
+        .unwrap();
+        let mut args = vec!["add", &url, "--yes", "--no-install-deps", "--no-skills"];
+        if use_force {
+            args.push("--force");
+        }
+        lpm(&project).args(&args).assert().success();
+        assert_eq!(
+            project.read_file("src/components/ui/Foo.tsx"),
+            "export const Foo = 1;\n",
+            "locally renamed Foo.tsx must not be deleted (force={use_force})"
+        );
+        let sources: serde_json::Value =
+            serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
+        let files = sources["packages"][&url]["files"].as_object().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files.contains_key("src/components/ui/Foo.tsx"));
+    };
+    run_prerenamed(false).await;
+    run_prerenamed(true).await;
+
+    // Case 2: Cross-directory hard link updates `components/b.tsx` cleanly without corrupting `ui/a.tsx`.
+    let project_hl = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project_hl, json!({}));
+    let hl_url = format!("{}/r/hardlink.json", shadcn_server.uri());
+    lpm(&project_hl)
+        .args(["add", &hl_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    std::fs::hard_link(
+        project_hl.path().join("src/components/ui/a.tsx"),
+        project_hl.path().join("src/components/b.tsx"),
+    )
+    .unwrap();
+    lpm(&project_hl)
+        .args([
+            "add",
+            &hl_url,
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project_hl.read_file("src/components/b.tsx"),
+        "export const V = 2;\n"
+    );
+    assert!(
+        !project_hl.file_exists("src/components/ui/a.tsx"),
+        "old stale hard-link source should be cleaned up cleanly"
+    );
+
+    // Case 3: Deleted NFC overwritten file renamed to NFD migrates backup cleanly.
+    let project_nfc = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project_nfc, json!({}));
+    project_nfc.write_file(
+        "src/components/ui/caf\u{00e9}.tsx",
+        "export const OriginalUser = 1;\n",
+    );
+    let nfc_url = format!("{}/r/nfcdel.json", shadcn_server.uri());
+    lpm(&project_nfc)
+        .args([
+            "add",
+            &nfc_url,
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    std::fs::remove_file(project_nfc.path().join("src/components/ui/caf\u{00e9}.tsx")).unwrap();
+    lpm(&project_nfc)
+        .args(["add", &nfc_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    let sources_nfc: serde_json::Value =
+        serde_json::from_str(&project_nfc.read_file("lpm-sources.json")).unwrap();
+    assert_eq!(
+        sources_nfc["packages"][&nfc_url]["files"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1,
+        "NFC->NFD rename must not leave duplicate entries: {sources_nfc}"
+    );
+    lpm(&project_nfc)
+        .args(["remove", &nfc_url])
+        .assert()
+        .success();
+    assert_eq!(
+        project_nfc.read_file("src/components/ui/cafe\u{0301}.tsx"),
+        "export const OriginalUser = 1;\n",
+        "removing NFC->NFD migrated overwrite must restore user original"
+    );
+
+    // Case 4: Intra-item NFC + NFD collision is rejected before writing.
+    let collide_out = lpm(&project_nfc)
+        .args([
+            "add",
+            &format!("{}/r/nfc-collide.json", shadcn_server.uri()),
+            "--yes",
+            "--dry-run",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!collide_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&collide_out.stderr).contains("maps multiple files"),
+        "{}",
+        String::from_utf8_lossy(&collide_out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn shadcn_per_item_relative_imports_index_disambiguation_shared_promotion_and_selector_guards()
+ {
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Two items sharing `utils.ts`: alpha (`@lib/alpha-utils.ts`) and beta (`card.tsx` importing `./utils`).
+    Mock::given(method("GET"))
+        .and(path("/r/alpha.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "alpha",
+            "type": "registry:lib",
+            "files": [{ "path": "utils.ts", "type": "registry:lib", "target": "@lib/alpha-utils.ts", "content": "export const a = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/beta.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "beta",
+            "type": "registry:component",
+            "files": [
+                { "path": "utils.ts", "type": "registry:component", "content": "export const b = 2;\n" },
+                { "path": "card.tsx", "type": "registry:component", "content": "import { b } from \"./utils\";\nexport const Card = () => b;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Explicit `./foo` vs `./foo/index` + bare `..` barrel import across slots.
+    Mock::given(method("GET"))
+        .and(path("/r/idx-test.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "idx-test",
+            "type": "registry:block",
+            "files": [
+                { "path": "ui/foo.tsx", "type": "registry:ui", "target": "@ui/a/foo.tsx", "content": "export const F = 1;\n" },
+                { "path": "ui/foo/index.tsx", "type": "registry:ui", "target": "@ui/b/foo/index.tsx", "content": "export const I = 2;\n" },
+                { "path": "ui/bar.tsx", "type": "registry:ui", "content": "import { F } from \"./foo\";\nimport { I } from \"./foo/index\";\nexport const Bar = () => [F, I];\n" },
+                { "path": "lib/index.ts", "type": "registry:lib", "content": "export const Root = 3;\n" },
+                { "path": "lib/sub/widget.tsx", "type": "registry:ui", "content": "import { Root } from \"..\";\nexport const W = () => Root;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 3. Shared item with duplicate `file.path` under two distinct targets + edited-copy promotion.
+    Mock::given(method("GET"))
+        .and(path("/r/dup-src.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dup-src",
+            "type": "registry:ui",
+            "files": [
+                { "path": "ui/a.tsx", "type": "registry:ui", "target": "@ui/one.tsx", "content": "export const One = 1;\n" },
+                { "path": "ui/a.tsx", "type": "registry:ui", "target": "@ui/two.tsx", "content": "export const Two = 2;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    for p in ["dp1", "dp2"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/r/{p}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": p,
+                "type": "registry:ui",
+                "registryDependencies": ["@t/dup-src"],
+                "files": [{ "path": format!("ui/{p}.tsx"), "type": "registry:ui", "content": "export const P = 1;\n" }]
+            })))
+            .mount(&shadcn_server)
+            .await;
+    }
+
+    // 4. Shared dependency moved after editing old copy (`aaa/helper.tsx` edited -> `zzz/helper.tsx` active -> promote).
+    Mock::given(method("GET"))
+        .and(path("/r/helper.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "helper",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/helper.tsx", "type": "registry:ui", "content": "export const H = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/holder.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "holder",
+            "type": "registry:ui",
+            "registryDependencies": ["@t/helper"],
+            "files": [{ "path": "ui/holder.tsx", "type": "registry:ui", "content": "export const Holder = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 5. Mismatched `?name=button` returning `button-v2` + malformed dep URL echoing `${PRIV_TOK}`.
+    Mock::given(method("GET"))
+        .and(path("/sel"))
+        .and(query_param("name", "button"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "button-v2",
+            "type": "registry:ui",
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/vault/sec-987654/baddep.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "baddep",
+            "type": "registry:ui",
+            "registryDependencies": ["https://[bad-host/sec-987654/dep.json"],
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({
+            "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()),
+            "@priv": format!("{}/vault/${{PRIV_TOK}}/{{name}}.json", shadcn_server.uri())
+        }),
+    );
+
+    // 1. Per-item relative imports: beta keeps `./utils` instead of importing alpha's file.
+    lpm(&project)
+        .args([
+            "add",
+            "@t/alpha",
+            "@t/beta",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(
+        project
+            .read_file("src/components/card.tsx")
+            .contains(r#"from "./utils""#),
+        "beta's sibling ./utils must not be hijacked by alpha's utils.ts"
+    );
+
+    // 2. Explicit `./foo` vs `./foo/index` + bare `..` rewrite cleanly.
+    lpm(&project)
+        .args([
+            "add",
+            "@t/idx-test",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let bar = project.read_file("src/components/ui/bar.tsx");
+    assert!(bar.contains(r#"from "~/components/ui/a/foo""#), "{bar}");
+    assert!(
+        bar.contains(r#"from "~/components/ui/b/foo/index""#),
+        "{bar}"
+    );
+    let widget = project.read_file("src/components/ui/lib/sub/widget.tsx");
+    assert!(
+        widget.contains(r#"from "~/lib/index""#) || widget.contains(r#"from "~/lib""#),
+        "bare `..` moved across slots must rewrite to ~/lib or ~/lib/index, got: {widget}"
+    );
+
+    // 3. Duplicate `file.path` with two distinct explicit targets succeeds on second parent.
+    lpm(&project)
+        .args(["add", "@t/dp1", "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    lpm(&project)
+        .args(["add", "@t/dp2", "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert!(project.file_exists("src/components/ui/one.tsx"));
+    assert!(project.file_exists("src/components/ui/two.tsx"));
+
+    // 4. Edited old copy `aaa/helper.tsx` + active `zzz/helper.tsx`: direct promotion keeps `zzz/helper.tsx`!
+    let project_prom = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project_prom,
+        json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+    lpm(&project_prom)
+        .args([
+            "add",
+            "@t/holder",
+            "--path",
+            "aaa",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    project_prom.write_file("aaa/helper.tsx", "export const Edited = true;\n");
+    lpm(&project_prom)
+        .args([
+            "add",
+            "@t/holder",
+            "--path",
+            "zzz",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project_prom.file_exists("zzz/helper.tsx"));
+    lpm(&project_prom)
+        .args([
+            "add",
+            "@t/helper",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(
+        project_prom.file_exists("zzz/helper.tsx"),
+        "direct promotion must preserve active zzz/helper.tsx instead of deleting it for retained edited aaa/helper.tsx"
+    );
+
+    // 5. Mismatched `?name=button` returning `button-v2` is rejected cleanly.
+    let mismatch = lpm(&project)
+        .args([
+            "add",
+            &format!("{}/sel?name=button", shadcn_server.uri()),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr).contains("button-v2"),
+        "{}",
+        String::from_utf8_lossy(&mismatch.stderr)
+    );
+
+    // 6. Malformed URL in `registryDependencies` echoing `${PRIV_TOK}` scrubs secret from stderr.
+    let port = shadcn_server.address().port();
+    let allow_flag = format!("127.0.0.1:{port}:PRIV_TOK");
+    let bad_dep = lpm(&project)
+        .env("PRIV_TOK", "sec-987654")
+        .args([
+            "add",
+            "@priv/baddep",
+            "--allow-registry-env",
+            &allow_flag,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_dep.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_dep.stderr);
+    assert!(
+        !bad_stderr.contains("sec-987654"),
+        "secret leaked in malformed registryDependencies URL error: {bad_stderr}"
+    );
+}

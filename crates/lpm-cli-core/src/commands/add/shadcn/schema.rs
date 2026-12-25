@@ -258,7 +258,11 @@ impl RegistryItem {
         if let Some(vars) = self.css_vars.as_ref().filter(|v| !v.is_empty()) {
             let mut css_block = String::new();
             let mut append_vars_block = |header: &str, entries: &BTreeMap<String, String>| {
-                if entries.is_empty() || css_block.len() >= MAX_SECTION_RENDER_BYTES {
+                if entries.is_empty() {
+                    return;
+                }
+                if css_block.len() >= MAX_SECTION_RENDER_BYTES {
+                    truncated = true;
                     return;
                 }
                 push_bounded_str(
@@ -420,6 +424,9 @@ struct BoundedByteWriter {
 
 impl std::io::Write for BoundedByteWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
         let remaining = self.limit.saturating_sub(self.buf.len());
         if remaining == 0 {
             self.truncated = true;

@@ -104,10 +104,16 @@ fn push_url_lookup_keys(
         return;
     }
 
-    if let Some((_, name_val)) = url
+    let mut named_selectors: Vec<String> = url
         .query_pairs()
-        .find(|(k, v)| (k == "name" || k == "item") && !v.is_empty())
-    {
+        .filter_map(|(k, v)| {
+            ((k == "name" || k == "item") && !v.is_empty()).then(|| v.into_owned())
+        })
+        .collect();
+    named_selectors.sort();
+    named_selectors.dedup();
+    if named_selectors.len() == 1 {
+        let name_val = &named_selectors[0];
         // Named query selectors (`?name=` / `?item=`) always persist under
         // `<redacted>#<item_name>`. Match exact `<redacted>#<name_val>` only;
         // if absent while other `<redacted>#*` records exist, list them.
