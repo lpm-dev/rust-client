@@ -1130,6 +1130,52 @@ async fn an_unsandboxed_rebuilds_edit_to_another_dependency_is_undone_by_the_nex
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_linked_members_install_script_edit_to_another_members_dependency_is_undone_by_the_next_install()
  {
+    assert_linked_member_script_edit_is_undone(false, &[]).await;
+}
+
+/// The same edit to an entry another project's install published, by renaming
+/// the dependency's object into it wherever the store can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linked_members_install_script_edit_to_an_entry_another_project_published_is_undone_by_the_next_install()
+ {
+    assert_linked_member_script_edit_is_undone(true, &[]).await;
+}
+
+/// The same, where the published entry is a clone of its object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linked_members_install_script_edit_to_a_clone_another_project_published_is_undone_by_the_next_install()
+ {
+    assert_linked_member_script_edit_is_undone(true, &[("LPM_DISABLE_EXT4_DIRECT_RENAME", "1")])
+        .await;
+}
+
+/// The same edit, where the member's own install clones the entry from its
+/// object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linked_members_install_script_edit_to_a_cloned_dependency_is_undone_by_the_next_install()
+{
+    assert_linked_member_script_edit_is_undone(false, &[("LPM_DISABLE_EXT4_DIRECT_RENAME", "1")])
+        .await;
+}
+
+/// Whether the store holds a package tree under `objects/`, rather than only
+/// the record of one renamed into its link entry.
+#[cfg(target_os = "macos")]
+fn store_holds_an_object(project: &TempProject) -> bool {
+    let objects = lpm_store::v2::Store::at(project.store_dir().join("v2"))
+        .paths()
+        .objects_root();
+    std::fs::read_dir(objects)
+        .unwrap()
+        .any(|entry| entry.unwrap().path().join("package.json").exists())
+}
+
+/// With `published_elsewhere`, the edited store entry is the one another
+/// project's install published; otherwise the member's install makes it.
+async fn assert_linked_member_script_edit_is_undone(
+    published_elsewhere: bool,
+    envs: &[(&str, &str)],
+) {
     const SIBLING: &str = "lifecycle-sibling";
     let registry = support::mock_registry::MockRegistry::start().await;
     registry
@@ -1179,6 +1225,7 @@ async fn a_linked_members_install_script_edit_to_another_members_dependency_is_u
     let install = |dir: &std::path::Path| {
         let output = support::lpm_with_registry(&project, &registry.url())
             .current_dir(dir)
+            .envs(envs.iter().copied())
             .args(["install", "--policy", "deny", "--no-skills"])
             .output()
             .unwrap();
@@ -1189,17 +1236,25 @@ async fn a_linked_members_install_script_edit_to_another_members_dependency_is_u
             .unwrap()
     };
 
-    // The dependency's store object, kept from another project's install
-    // without its links, so the member's first install clones the link from
-    // it instead of from a copy made while resolving.
     install(elsewhere.path());
     std::fs::remove_dir_all(elsewhere.path().join("node_modules")).unwrap();
-    std::fs::remove_dir_all(project.store_dir().join("v2/links")).unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        store_holds_an_object(&project),
+        !envs.is_empty(),
+        "the install renames the object into its entry unless told not to"
+    );
+    if !published_elsewhere {
+        // The store object, when the first install left one, stays without its
+        // entry, so the member's install makes the entry from it instead of
+        // from a copy made while resolving.
+        std::fs::remove_dir_all(project.store_dir().join("v2/links")).unwrap();
+    }
     let app = project.path().join("packages/app");
     install(&app);
     assert!(sibling_in(&app).contains("//edited"));
     #[cfg(target_os = "macos")]
-    {
+    if !published_elsewhere && !envs.is_empty() {
         let snapshot = dependency_link_snapshot(&project, SIBLING);
         assert_eq!(snapshot["metadata_basis"], "clone_preserved", "{snapshot}");
         assert!(
