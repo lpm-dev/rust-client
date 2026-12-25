@@ -82,6 +82,7 @@ pub(crate) struct MaterializedSkillsRollback {
     package: String,
     previous: Option<PreviousMaterializedSkills>,
     written_manifest_bytes: Vec<u8>,
+    max_skill_size: u64,
 }
 
 impl MaterializedSkillsRollback {
@@ -90,58 +91,54 @@ impl MaterializedSkillsRollback {
             return;
         };
         let root = self.project_dir.join(".lpm").join("skills");
-        if super::path_security::ensure_contained_directory(
+        let Ok(Some(canonical_root)) = super::path_security::canonicalize_contained_directory(
             &self.project_dir,
             &root,
             "package skill storage",
-        )
-        .is_err()
-        {
+        ) else {
             return;
-        }
-        let target = root.join(&self.package);
-        self.restore_locked(&root, &target);
+        };
+        let target = canonical_root.join(&self.package);
+        self.restore_locked(&canonical_root, &target);
+    }
+
+    fn is_unmodified_target(&self, dir: &Path) -> bool {
+        read_intact_set_with_manifest_bytes(dir, &self.package, false, self.max_skill_size)
+            .is_some_and(|set| set.manifest_bytes == self.written_manifest_bytes)
     }
 
     fn restore_locked(&self, root: &Path, target: &Path) {
-        // Verify the directory is still intact and matches the exact manifest
-        // we materialized so concurrent user edits (e.g. local.md) or a
-        // concurrent `lpm skills add` are never destroyed.
-        let Ok(current_manifest_bytes) =
-            lpm_common::read_file_capped(&target.join(MANIFEST_FILE), MAX_MANIFEST_SIZE)
-        else {
-            return;
+        // Stage previous files BEFORE verifying `target` so the intactness
+        // check happens immediately before the atomic directory swap.
+        let staged = if let Some(prev) = &self.previous {
+            let Ok(staging) = tempfile::Builder::new()
+                .prefix(".package-skills-rollback-")
+                .tempdir_in(root)
+            else {
+                return;
+            };
+            for (name, content) in &prev.skills {
+                if std::fs::write(
+                    staging.path().join(format!("{name}.md")),
+                    content.as_bytes(),
+                )
+                .is_err()
+                {
+                    return;
+                }
+            }
+            if std::fs::write(staging.path().join(MANIFEST_FILE), &prev.manifest_bytes).is_err() {
+                return;
+            }
+            Some(staging)
+        } else {
+            None
         };
-        if current_manifest_bytes != self.written_manifest_bytes {
-            return;
-        }
-        if read_intact_set(target, &self.package, false).is_none() {
+
+        if !self.is_unmodified_target(target) {
             return;
         }
 
-        let Some(prev) = &self.previous else {
-            let _ = std::fs::remove_dir_all(target);
-            return;
-        };
-        let Ok(staging) = tempfile::Builder::new()
-            .prefix(".package-skills-rollback-")
-            .tempdir_in(root)
-        else {
-            return;
-        };
-        for (name, content) in &prev.skills {
-            if std::fs::write(
-                staging.path().join(format!("{name}.md")),
-                content.as_bytes(),
-            )
-            .is_err()
-            {
-                return;
-            }
-        }
-        if std::fs::write(staging.path().join(MANIFEST_FILE), &prev.manifest_bytes).is_err() {
-            return;
-        }
         let Ok(backup_root) = tempfile::Builder::new()
             .prefix(".package-skills-rollback-backup-")
             .tempdir_in(root)
@@ -152,9 +149,23 @@ impl MaterializedSkillsRollback {
         if std::fs::rename(target, &backup).is_err() {
             return;
         }
+        // Re-verify the quarantined directory after rename so a concurrent file
+        // created right before rename is never deleted.
+        if !self.is_unmodified_target(&backup) {
+            if std::fs::rename(&backup, target).is_err() {
+                let _ = backup_root.keep();
+            }
+            return;
+        }
+
+        let Some(staging) = staged else {
+            return;
+        };
         let staging_path = staging.keep();
         if std::fs::rename(&staging_path, target).is_err() {
-            let _ = std::fs::rename(&backup, target);
+            if std::fs::rename(&backup, target).is_err() {
+                let _ = backup_root.keep();
+            }
             let _ = std::fs::remove_dir_all(&staging_path);
         }
     }
@@ -191,11 +202,12 @@ pub(crate) fn materialize(
 
     let previous_intact = had_previous
         .then(|| {
-            let (manifest, skills) = read_intact_set(&target, &package, true)?;
-            let manifest_bytes =
-                lpm_common::read_file_capped(&target.join(MANIFEST_FILE), MAX_MANIFEST_SIZE)
-                    .ok()?;
-            Some((manifest, manifest_bytes, skills))
+            read_intact_set_with_manifest_bytes(
+                &target,
+                &package,
+                true,
+                MAX_MATERIALIZED_SKILL_SIZE,
+            )
         })
         .flatten();
     if had_previous && previous_intact.is_none() {
@@ -205,11 +217,11 @@ pub(crate) fn materialize(
         )));
     }
     let (previous_origin, previous_snapshot) = match previous_intact {
-        Some((manifest, manifest_bytes, skills)) => (
-            manifest.origin,
+        Some(set) => (
+            set.manifest.origin,
             Some(PreviousMaterializedSkills {
-                manifest_bytes,
-                skills,
+                manifest_bytes: set.manifest_bytes,
+                skills: set.documents,
             }),
         ),
         None => (SetOrigin::default(), None),
@@ -220,12 +232,12 @@ pub(crate) fn materialize(
         .tempdir_in(&root)
         .map_err(LpmError::Io)?;
     let mut manifest_skills = BTreeMap::new();
+    let mut max_written_skill_size = MAX_MATERIALIZED_SKILL_SIZE;
     for entry in &entries {
-        std::fs::write(
-            staging.path().join(format!("{}.md", entry.name)),
-            entry.content.as_bytes(),
-        )?;
-        manifest_skills.insert(entry.name.to_string(), digest(entry.content.as_bytes()));
+        let bytes = entry.content.as_bytes();
+        max_written_skill_size = max_written_skill_size.max(bytes.len() as u64);
+        std::fs::write(staging.path().join(format!("{}.md", entry.name)), bytes)?;
+        manifest_skills.insert(entry.name.to_string(), digest(bytes));
     }
     let manifest = PackageSkillsManifest {
         schema_version: MANIFEST_VERSION,
@@ -290,6 +302,7 @@ pub(crate) fn materialize(
         package: manifest.package,
         previous: previous_snapshot,
         written_manifest_bytes: manifest_content,
+        max_skill_size: max_written_skill_size,
     };
     if let Some((package, version, approvals)) = record
         && let Err(error) = super::reviews::write(&package, &version, approvals)
@@ -510,27 +523,35 @@ pub(crate) fn remove(project_dir: &Path, package: &str) -> Result<u64, LpmError>
 }
 
 pub(super) fn read_manifest(directory: &Path, expected_package: &str) -> PackageManifestStatus {
+    read_manifest_with_bytes(directory, expected_package).0
+}
+
+fn read_manifest_with_bytes(
+    directory: &Path,
+    expected_package: &str,
+) -> (PackageManifestStatus, Option<Vec<u8>>) {
     let path = directory.join(MANIFEST_FILE);
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return PackageManifestStatus::Missing;
+            return (PackageManifestStatus::Missing, None);
         }
-        Err(_) => return PackageManifestStatus::Invalid,
+        Err(_) => return (PackageManifestStatus::Invalid, None),
     };
     if lpm_common::is_symlink_or_junction(&metadata)
         || !metadata.is_file()
         || metadata.len() > MAX_MANIFEST_SIZE
         || PackageName::parse(&format!("@lpm.dev/{expected_package}")).is_err()
     {
-        return PackageManifestStatus::Invalid;
+        return (PackageManifestStatus::Invalid, None);
     }
-    let content = match lpm_common::read_text_file_capped(&path, MAX_MANIFEST_SIZE) {
-        Ok(content) => content,
-        Err(_) => return PackageManifestStatus::Invalid,
-    };
+    let content =
+        match lpm_common::read_text_regular_file_capped_with_metadata(&path, MAX_MANIFEST_SIZE) {
+            Ok((content, _)) => content,
+            Err(_) => return (PackageManifestStatus::Invalid, None),
+        };
     let Ok(manifest) = serde_json::from_str::<PackageSkillsManifest>(&content) else {
-        return PackageManifestStatus::Invalid;
+        return (PackageManifestStatus::Invalid, None);
     };
     if manifest.schema_version == MANIFEST_VERSION
         && manifest.package == expected_package
@@ -543,9 +564,12 @@ pub(super) fn read_manifest(directory: &Path, expected_package: &str) -> Package
             .iter()
             .all(|(name, digest)| lpm_skill::is_skill_name(name) && is_files_digest(digest))
     {
-        PackageManifestStatus::Valid(manifest)
+        (
+            PackageManifestStatus::Valid(manifest),
+            Some(content.into_bytes()),
+        )
     } else {
-        PackageManifestStatus::Invalid
+        (PackageManifestStatus::Invalid, None)
     }
 }
 
@@ -713,18 +737,41 @@ pub(crate) fn materialized_set(directory: &Path) -> Option<MaterializedSet> {
 
 /// The manifest of the intact set at `directory`, with each skill's name
 /// and, when `keep_documents`, its document.
+struct IntactSkillSet {
+    manifest: PackageSkillsManifest,
+    manifest_bytes: Vec<u8>,
+    documents: Vec<(String, String)>,
+}
+
 fn read_intact_set(
     directory: &Path,
     package: &str,
     keep_documents: bool,
 ) -> Option<(PackageSkillsManifest, Vec<(String, String)>)> {
+    read_intact_set_with_manifest_bytes(
+        directory,
+        package,
+        keep_documents,
+        MAX_MATERIALIZED_SKILL_SIZE,
+    )
+    .map(|set| (set.manifest, set.documents))
+}
+
+fn read_intact_set_with_manifest_bytes(
+    directory: &Path,
+    package: &str,
+    keep_documents: bool,
+    max_skill_size: u64,
+) -> Option<IntactSkillSet> {
     let Ok(metadata) = std::fs::symlink_metadata(directory) else {
         return None;
     };
     if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() {
         return None;
     }
-    let PackageManifestStatus::Valid(manifest) = read_manifest(directory, package) else {
+    let (PackageManifestStatus::Valid(manifest), Some(manifest_bytes)) =
+        read_manifest_with_bytes(directory, package)
+    else {
         return None;
     };
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -752,7 +799,8 @@ fn read_intact_set(
         }
         let skill_name = path.file_stem().and_then(|name| name.to_str())?;
         let expected_digest = manifest.skills.get(skill_name)?;
-        let Ok(content) = lpm_common::read_text_file_capped(&path, MAX_MATERIALIZED_SKILL_SIZE)
+        let Ok((content, _)) =
+            lpm_common::read_text_regular_file_capped_with_metadata(&path, max_skill_size)
         else {
             return None;
         };
@@ -765,7 +813,11 @@ fn read_intact_set(
         }
     }
     documents.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    (seen.len() == manifest.skills.len()).then_some((manifest, documents))
+    (seen.len() == manifest.skills.len()).then_some(IntactSkillSet {
+        manifest,
+        manifest_bytes,
+        documents,
+    })
 }
 
 struct ValidatedEntry<'a> {
@@ -1297,5 +1349,21 @@ mod tests {
             std::fs::read_to_string(dir.join("local.md")).unwrap(),
             "user notes"
         );
+
+        // Oversized (> 1 MiB) materialized skill still rolls back cleanly.
+        let large_project = tempfile::tempdir().unwrap();
+        let large_dir = large_project.path().join(".lpm/skills/owner.large");
+        let big_body = "x".repeat(MAX_MATERIALIZED_SKILL_SIZE as usize + 64);
+        let r_big = materialize(
+            large_project.path(),
+            "owner.large",
+            Some("1.0.0"),
+            &[skill("guide", &big_body)],
+            &[],
+        )
+        .unwrap();
+        assert!(large_dir.join("guide.md").exists());
+        r_big.rollback.restore();
+        assert!(!large_dir.exists());
     }
 }

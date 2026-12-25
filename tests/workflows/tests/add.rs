@@ -9769,3 +9769,39 @@ async fn add_refuses_sensitive_file_in_nested_workspace_member_when_invoked_from
         .failure();
     assert!(!project.file_exists("packages/app/plugins/foo/vite.config.ts"));
 }
+
+#[tokio::test]
+async fn add_under_globstar_workspace_allows_non_member_template_configs_while_guarding_real_members()
+ {
+    let mock = MockRegistry::start().await;
+    let package = "globstar-template-pkg";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "starter/tsconfig.json", "include": "always"}]}),
+        &[("starter/tsconfig.json", br#"{"compilerOptions":{}}"#)],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+
+    let project =
+        TempProject::empty(r#"{"name":"ws-globstar","private":true,"workspaces":["packages/**"]}"#);
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0"}"#,
+    );
+
+    // `src/templates/starter` has no `package.json`, so it is NOT a workspace member root.
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "add",
+            package,
+            "--path",
+            "src/templates",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("packages/app/src/templates/starter/tsconfig.json"));
+}

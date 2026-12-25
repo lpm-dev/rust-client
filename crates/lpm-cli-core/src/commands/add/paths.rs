@@ -210,8 +210,9 @@ pub(super) fn sensitive_root_target_reason(
 
 /// Returns a human-readable reason when `destination` targets a sensitive file
 /// under `project_root_canonical` or any workspace member directory strictly
-/// below `project_root_canonical` matching `workspace_matcher` (checked in
-/// memory against workspace globs without parsing sibling member manifests).
+/// below `project_root_canonical` matching `workspace_matcher` (verified via a
+/// single `lstat` on `dir/package.json` only when a sensitive filename matches,
+/// without reading sibling member manifests).
 pub(super) fn sensitive_root_target_reason_with_workspace(
     project_root_canonical: &Path,
     workspace_matcher: Option<&lpm_workspace::WorkspaceMemberMatcher>,
@@ -228,10 +229,17 @@ pub(super) fn sensitive_root_target_reason_with_workspace(
             if dir == project_root_canonical || !dir.starts_with(project_root_canonical) {
                 break;
             }
-            if matcher.matches_lexical_path(dir)
-                && let Some(reason) = sensitive_root_target_reason(dir, destination)
+            if let Some(reason) = sensitive_root_target_reason(dir, destination)
+                && !dir
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::Normal(s) if s == "node_modules"))
+                && matcher.matches_lexical_path(dir)
             {
-                return Some(reason);
+                let is_existing_member = dir.join("package.json").symlink_metadata().is_ok();
+                let creates_member_manifest = destination == dir.join("package.json");
+                if is_existing_member || creates_member_manifest {
+                    return Some(reason);
+                }
             }
             cursor = dir.parent();
         }
@@ -2292,15 +2300,18 @@ mod tests {
             );
         }
 
-        // Workspace member roots reached from workspace root OR from an outer member.
+        // Workspace member roots reached from workspace root OR from an outer member,
+        // while non-member subdirectories under `packages/**` remain allowed.
         std::fs::write(
             root.join("package.json"),
-            r#"{"name":"ws-root","private":true,"workspaces":["packages/*","packages/app/plugins/*"]}"#,
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/**"]}"#,
         )
         .unwrap();
         let outer = root.join("packages/app");
         let nested = root.join("packages/app/plugins/foo");
         std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(outer.join("package.json"), r#"{"name":"@ws/app"}"#).unwrap();
+        std::fs::write(nested.join("package.json"), r#"{"name":"@ws/plugin-foo"}"#).unwrap();
         let matcher = lpm_workspace::WorkspaceMemberMatcher::from_root(&root)
             .unwrap()
             .expect("workspace matcher loaded");
@@ -2323,6 +2334,17 @@ mod tests {
                 false
             )
             .is_err()
+        );
+        // Non-member template directory under `packages/**` has no `package.json`: allowed.
+        assert!(
+            check_sensitive_root_action(
+                &outer,
+                Some(&matcher),
+                &outer.join("src/templates/starter/tsconfig.json"),
+                "write",
+                false
+            )
+            .is_ok()
         );
         assert!(
             check_sensitive_root_action(

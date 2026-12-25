@@ -804,25 +804,26 @@ pub(super) async fn handle_dependencies(
         }
 
         if doc_mutated {
+            let mut updated = serde_json::to_string_pretty(&doc).map_err(|e| {
+                LpmError::PackageJson(format!("failed to serialize package.json: {e}"))
+            })?;
+            updated.push('\n');
             transaction
-                .snapshot_optional_path_with_bytes(
-                    &pkg_json_path,
-                    Some(content.as_bytes().to_vec()),
-                )
+                .snapshot_path_with_bytes_if_unchanged(&pkg_json_path, content.as_bytes().to_vec())
                 .map_err(|error| {
                     LpmError::PackageJson(format!("failed to snapshot package.json: {error}"))
                 })?;
-            let updated = serde_json::to_string_pretty(&doc).map_err(|e| {
-                LpmError::PackageJson(format!("failed to serialize package.json: {e}"))
-            })?;
-            crate::install_recovery::write_manifest(
-                &pkg_json_path,
-                &content,
-                format!("{updated}\n"),
-            )
-            .map_err(|e| LpmError::PackageJson(format!("failed to write package.json: {e}")))?;
             transaction
-                .restore_only_if_current(&pkg_json_path)
+                .restore_only_if_unchanged(&pkg_json_path, content.as_bytes())
+                .map_err(|error| {
+                    LpmError::PackageJson(format!(
+                        "failed to guard package.json before write: {error}"
+                    ))
+                })?;
+            crate::install_recovery::write_manifest(&pkg_json_path, &content, &updated)
+                .map_err(|e| LpmError::PackageJson(format!("failed to write package.json: {e}")))?;
+            transaction
+                .restore_only_if_unchanged(&pkg_json_path, updated.as_bytes())
                 .map_err(|error| {
                     LpmError::PackageJson(format!(
                         "failed to protect package.json from concurrent edits: {error}"
@@ -851,6 +852,7 @@ pub(super) async fn handle_dependencies(
         firewall_bypass_report,
     )
     .await?;
+    super::guard_lockfiles_after_install(project_dir, effective_pm, transaction)?;
 
     Ok(DependencyOutcome {
         requirements,
