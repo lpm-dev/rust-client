@@ -69,6 +69,8 @@ struct ManifestLookupSpec {
     fragment_mode: FragmentLookupMode,
     /// Bare base URL paired with `UniqueAcrossBaseAndFragments`.
     fallback_base_key: Option<String>,
+    /// True when the URL carries multiple conflicting `name=` / `item=` query selectors.
+    conflicting_selectors: bool,
 }
 
 fn push_url_lookup_keys(
@@ -77,6 +79,7 @@ fn push_url_lookup_keys(
     fragment_prefix: &mut Option<String>,
     fragment_mode: &mut FragmentLookupMode,
     fallback_base_key: &mut Option<String>,
+    conflicting_selectors: &mut bool,
 ) {
     let Ok(url) = reqwest::Url::parse(raw_url) else {
         return;
@@ -112,6 +115,12 @@ fn push_url_lookup_keys(
         .collect();
     named_selectors.sort();
     named_selectors.dedup();
+    if named_selectors.len() > 1 {
+        // Conflicting `name=` / `item=` selectors must NEVER fall through to
+        // `UniqueAcrossBaseAndFragments` and delete an unrelated item.
+        *conflicting_selectors = true;
+        return;
+    }
     if named_selectors.len() == 1 {
         let name_val = &named_selectors[0];
         // Named query selectors (`?name=` / `?item=`) always persist under
@@ -140,6 +149,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
     let mut fragment_prefix = None;
     let mut fragment_mode = FragmentLookupMode::None;
     let mut fallback_base_key = None;
+    let mut conflicting_selectors = false;
     if !require_shadcn_origin {
         keys.push(package.to_string());
         if let Ok(name) = lpm_common::PackageName::parse(package) {
@@ -158,6 +168,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
                 &mut fragment_prefix,
                 &mut fragment_mode,
                 &mut fallback_base_key,
+                &mut conflicting_selectors,
             );
         } else if trimmed.starts_with('@') {
             keys.push(trimmed.to_string());
@@ -171,6 +182,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
             &mut fragment_prefix,
             &mut fragment_mode,
             &mut fallback_base_key,
+            &mut conflicting_selectors,
         );
     }
     ManifestLookupSpec {
@@ -179,6 +191,7 @@ fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
         fragment_prefix,
         fragment_mode,
         fallback_base_key,
+        conflicting_selectors,
     }
 }
 
@@ -3212,6 +3225,12 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     let (mut state, state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
     let lookup = manifest_lookup_spec(package);
+    if lookup.conflicting_selectors {
+        return Err(LpmError::SourcePackage(format!(
+            "conflicting 'name=' / 'item=' query selectors in '{}'; specify a single item with #<name>",
+            lpm_common::sanitize_terminal_inline(&display_remove_package(package))
+        )));
+    }
     let matches_origin = |record: &AddedSourceRecord| {
         !lookup.require_shadcn_origin
             || record

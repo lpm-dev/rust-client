@@ -18,7 +18,6 @@ use crate::commands::add::slots::{ComponentsJson, ComponentsRegistryEntry};
 use futures::stream::{self, StreamExt as _};
 use lpm_common::LpmError;
 use reqwest::Url;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const MAX_RECURSION_DEPTH: usize = 16;
@@ -207,6 +206,14 @@ impl<'a> GraphResolver<'a> {
         // Only applies to direct URL keys (never namespaced `@scope/item` keys
         // whose template URL happens to carry `?name={name}` / `?token=...`).
         for (idx, item) in self.items.iter_mut().enumerate() {
+            let item_name = item.item.name.trim();
+            if !item_name.is_empty() && super::trust::scrub_secrets(item_name, secrets) != item_name
+            {
+                return Err(LpmError::SourcePackage(
+                    "shadcn registry item name echoed a resolved environment secret and was rejected"
+                        .to_string(),
+                ));
+            }
             let is_url_key = item.key.starts_with("https://") || item.key.starts_with("http://");
             if !is_url_key {
                 continue;
@@ -219,7 +226,6 @@ impl<'a> GraphResolver<'a> {
                     .path_segments()
                     .and_then(|mut segs| segs.next_back())
                     .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
-                let item_name = item.item.name.trim();
                 let mut has_explicit_selector = false;
                 for (k, v) in parsed.query_pairs() {
                     if (k == "name" || k == "item") && !v.is_empty() {
@@ -227,11 +233,12 @@ impl<'a> GraphResolver<'a> {
                         if v.as_ref() != item_name {
                             let scrubbed_base = super::trust::scrub_secrets(&item.key, secrets);
                             let scrubbed_val = super::trust::scrub_secrets(v.as_ref(), secrets);
+                            let scrubbed_name = super::trust::scrub_secrets(item_name, secrets);
                             return Err(LpmError::SourcePackage(format!(
                                 "shadcn item URL '{}' requested '{}' via '{k}=' query parameter, but the registry returned item '{}'",
                                 lpm_common::sanitize_terminal_inline(&scrubbed_base),
                                 lpm_common::sanitize_terminal_inline(&scrubbed_val),
-                                lpm_common::sanitize_terminal_inline(item_name),
+                                lpm_common::sanitize_terminal_inline(&scrubbed_name),
                             )));
                         }
                     }
@@ -246,43 +253,25 @@ impl<'a> GraphResolver<'a> {
             }
         }
 
-        // Step 2: disambiguate any remaining collisions within the graph.
+        // Step 2: reject ambiguous batches where two distinct fetch URLs collapse
+        // onto the same persisted key (so persisted identities never depend on
+        // batch composition or invent unremovable ephemeral `#q-...` suffixes).
         let mut counts: HashMap<String, usize> = HashMap::new();
         for item in &self.items {
             *counts.entry(item.key.clone()).or_insert(0) += 1;
         }
         let mut rename_by_fetch_key: HashMap<String, String> =
             HashMap::with_capacity(self.items.len());
-        let mut used_keys: BTreeSet<String> = self
-            .items
-            .iter()
-            .filter(|item| counts.get(&item.key).copied().unwrap_or(0) <= 1)
-            .map(|item| item.key.clone())
-            .collect();
-
         for (idx, item) in self.items.iter().enumerate() {
             let fetch_key = &self.fetch_keys_by_item[idx];
             if counts.get(&item.key).copied().unwrap_or(0) > 1 {
-                let candidate_named = format!("{}#{}", item.key, item.item.name);
-                let disambiguated = if !used_keys.contains(&candidate_named)
-                    && !item.key.contains('#')
-                    && !item.item.name.contains('#')
-                    && !item.item.name.contains('?')
-                {
-                    candidate_named
-                } else {
-                    let digest = hex::encode(Sha256::digest(fetch_key.as_bytes()));
-                    let base = item
-                        .key
-                        .split_once('#')
-                        .map_or(item.key.as_str(), |(b, _)| b);
-                    format!("{base}#q-{}", &digest[..12])
-                };
-                used_keys.insert(disambiguated.clone());
-                rename_by_fetch_key.insert(fetch_key.clone(), disambiguated);
-            } else {
-                rename_by_fetch_key.insert(fetch_key.clone(), item.key.clone());
+                let scrubbed_key = super::trust::scrub_secrets(&item.key, secrets);
+                return Err(LpmError::SourcePackage(format!(
+                    "multiple shadcn targets in one command resolve to the same tracked key '{}'; install one variant at a time or use distinct item names",
+                    lpm_common::sanitize_terminal_inline(&scrubbed_key)
+                )));
             }
+            rename_by_fetch_key.insert(fetch_key.clone(), item.key.clone());
         }
 
         // Step 3: ALWAYS remap `item.key`, `required_by`, and `resolved_dependencies`

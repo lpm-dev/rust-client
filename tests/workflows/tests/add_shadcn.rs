@@ -5009,3 +5009,264 @@ async fn shadcn_per_item_relative_imports_index_disambiguation_shared_promotion_
         "secret leaked in malformed registryDependencies URL error: {bad_stderr}"
     );
 }
+
+#[tokio::test]
+async fn shadcn_handles_conflicting_remove_selectors_dir_case_reinstall_two_pass_shared_and_dir_barrel_imports()
+ {
+    let shadcn_server = MockServer::start().await;
+
+    // 1. Conflicting `?name=foo&item=bar` remove + ambiguous batch URLs + secret-echoing item name.
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("name", "card"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "card",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/card.tsx", "type": "registry:ui", "content": "export const Card = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("name", "button"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "button",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/button.tsx", "type": "registry:ui", "content": "export const Btn = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/vault/sec-echo-777/echo.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "sec-echo-777",
+            "type": "registry:ui",
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Directory-case canonicalization (`CustomDir/a.tsx` + `customdir/b.tsx`).
+    Mock::given(method("GET"))
+        .and(path("/r/dircase.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dircase",
+            "type": "registry:ui",
+            "files": [
+                { "path": "ui/a.tsx", "type": "registry:file", "target": "~/CustomDir/a.tsx", "content": "export const A = 1;\n" },
+                { "path": "ui/b.tsx", "type": "registry:file", "target": "~/customdir/b.tsx", "content": "export const B = 2;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 3. Two-pass shared destination reservation with duplicate `file.path` (prepend + rename without swap).
+    Mock::given(method("GET"))
+        .and(path("/r/shared-dup.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "shared-dup",
+            "type": "registry:ui",
+            "files": [
+                { "path": "tpl.ts", "type": "registry:file", "target": "~/z/one.ts", "content": "export const ONE = 1;\n" },
+                { "path": "tpl.ts", "type": "registry:file", "target": "~/b/two.ts", "content": "export const TWO = 2;\n" }
+            ]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/shared-dup.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "shared-dup",
+            "type": "registry:ui",
+            "files": [
+                { "path": "tpl.ts", "type": "registry:file", "target": "~/z/one-new.ts", "content": "export const ONE_NEW = 11;\n" },
+                { "path": "tpl.ts", "type": "registry:file", "target": "~/b/two.ts", "content": "export const TWO = 2;\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/shared-par.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "shared-par",
+            "type": "registry:ui",
+            "registryDependencies": ["@t/shared-dup"],
+            "files": [{ "path": "ui/par.tsx", "type": "registry:ui", "content": "export const Par = 1;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 4. Exact alias `foo.tsx` vs `foo/index.tsx` + multi-level `../..` and `./foo/` preserving `/index`.
+    Mock::given(method("GET"))
+        .and(path("/r/barrel.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "barrel",
+            "type": "registry:block",
+            "files": [
+                { "path": "index.ts", "type": "registry:lib", "content": "export const RootIdx = 0;\n" },
+                { "path": "ui/foo.tsx", "type": "registry:ui", "target": "@ui/group/foo.tsx", "content": "export const FooFile = 1;\n" },
+                { "path": "ui/foo/index.tsx", "type": "registry:ui", "target": "@ui/group/foo/index.tsx", "content": "export const FooDir = 2;\n" },
+                { "path": "ui/consumer.tsx", "type": "registry:ui", "content": "import { FooFile } from \"@/components/ui/foo\";\nimport { FooDir } from \"@/components/ui/foo/index\";\nimport { FooReg } from \"@/registry/new-york/ui/foo\";\nimport { FooSlash } from \"./foo/\";\nexport const C = () => [FooFile, FooDir, FooReg, FooSlash];\n" },
+                { "path": "ui/foo/leaf.tsx", "type": "registry:hook", "content": "import { FooDir } from \".\";\nimport { RootIdx } from \"../..\";\nexport const L = () => [FooDir, RootIdx];\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({
+            "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()),
+            "@priv": format!("{}/vault/${{PRIV_TOK}}/{{name}}.json", shadcn_server.uri())
+        }),
+    );
+
+    // 1a. Conflicting `?name=foo&item=bar` in `lpm remove` must fail and keep `card.tsx`.
+    let api_url = format!("{}/api", shadcn_server.uri());
+    lpm(&project)
+        .args([
+            "add",
+            &format!("{api_url}?name=card"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let bad_rm = lpm(&project)
+        .args(["remove", &format!("{api_url}?name=foo&item=bar")])
+        .output()
+        .unwrap();
+    assert!(!bad_rm.status.success());
+    assert!(
+        project.file_exists("src/components/ui/card.tsx"),
+        "conflicting remove selectors must never delete unrelated card.tsx"
+    );
+
+    // 1b. Batch with two URLs resolving to same key (`?name=button&theme=light` + `dark`) is rejected.
+    let batch_dup = lpm(&project)
+        .args([
+            "add",
+            &format!("{api_url}?name=button&theme=light"),
+            &format!("{api_url}?name=button&theme=dark"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!batch_dup.status.success());
+    assert!(
+        String::from_utf8_lossy(&batch_dup.stderr).contains("same tracked key"),
+        "{}",
+        String::from_utf8_lossy(&batch_dup.stderr)
+    );
+
+    // 1c. Secret-echoing item name is rejected cleanly without leaking secret.
+    let port = shadcn_server.address().port();
+    let allow_flag = format!("127.0.0.1:{port}:PRIV_TOK");
+    let echo_out = lpm(&project)
+        .env("PRIV_TOK", "sec-echo-777")
+        .args([
+            "add",
+            "@priv/echo",
+            "--allow-registry-env",
+            &allow_flag,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!echo_out.status.success());
+    assert!(!String::from_utf8_lossy(&echo_out.stderr).contains("sec-echo-777"));
+
+    // 2. Directory-case canonicalization reinstall must NOT delete `CustomDir/b.tsx`.
+    let dc_url = format!("{}/r/dircase.json", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &dc_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    std::fs::remove_dir_all(project.path().join("CustomDir")).unwrap();
+    lpm(&project)
+        .args(["add", &dc_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert!(project.file_exists("CustomDir/a.tsx"));
+    assert!(
+        project.file_exists("CustomDir/b.tsx") || project.file_exists("customdir/b.tsx"),
+        "Pass 2 must not delete freshly written CustomDir/b.tsx after directory-case canonicalization"
+    );
+
+    // 3. Two-pass shared destination preservation never swaps `b/two.ts` with renamed `z/one-new.ts`.
+    lpm(&project)
+        .args([
+            "add",
+            "@t/shared-par",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(project.read_file("b/two.ts"), "export const TWO = 2;\n");
+    lpm(&project)
+        .args([
+            "add",
+            "@t/shared-dup",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("b/two.ts"),
+        "export const TWO = 2;\n",
+        "b/two.ts content must not be swapped with z/one-new.ts"
+    );
+    assert_eq!(
+        project.read_file("z/one-new.ts"),
+        "export const ONE_NEW = 11;\n"
+    );
+
+    // 4. Exact alias `foo` vs `foo/index` + `./foo/`, `.`, and `../..` rewrite accurately.
+    lpm(&project)
+        .args([
+            "add",
+            "@t/barrel",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let consumer = project.read_file("src/components/ui/consumer.tsx");
+    assert!(
+        consumer.contains(r#"FooFile } from "~/components/ui/group/foo""#),
+        "{consumer}"
+    );
+    assert!(
+        consumer.contains(r#"FooDir } from "~/components/ui/group/foo/index""#),
+        "{consumer}"
+    );
+    assert!(
+        consumer.contains(r#"FooReg } from "~/components/ui/group/foo""#),
+        "{consumer}"
+    );
+    assert!(
+        consumer.contains(r#"FooSlash } from "~/components/ui/group/foo/index""#),
+        "{consumer}"
+    );
+    let leaf = project.read_file("src/hooks/ui/foo/leaf.tsx");
+    assert!(
+        leaf.contains(r#"FooDir } from "~/components/ui/group/foo/index""#),
+        "{leaf}"
+    );
+    assert!(
+        leaf.contains(r#"RootIdx } from "~/lib/index""#),
+        "multi-level `../..` must resolve to root index.ts at ~/lib/index, got: {leaf}"
+    );
+}
