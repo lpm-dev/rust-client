@@ -1695,6 +1695,24 @@ struct WorkspaceLockfileTransaction {
     manifest_transactions: Mutex<Vec<crate::manifest_tx::ManifestTransaction>>,
 }
 
+impl Drop for WorkspaceLockfileTransaction {
+    fn drop(&mut self) {
+        // Roll back staged transactions newest-first (LIFO) so sequential
+        // mutations to shared state files restore cleanly to their initial state.
+        let mut transactions = self
+            .manifest_transactions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(transaction) = transactions.pop() {
+            drop(transaction);
+        }
+    }
+}
+
+pub fn in_workspace_transaction() -> bool {
+    ACTIVE_TRANSACTION.try_with(|_| ()).is_ok()
+}
+
 fn legacy_lockfile_paths(legacy_importers: &[(String, PathBuf)]) -> Vec<PathBuf> {
     legacy_importers
         .iter()
@@ -2335,6 +2353,11 @@ pub fn commit_manifest_transaction(transaction: crate::manifest_tx::ManifestTran
 pub fn commit_manifest_transaction_checked(
     transaction: crate::manifest_tx::ManifestTransaction,
 ) -> Result<(), LpmError> {
+    transaction.verify_guarded_paths().map_err(|error| {
+        LpmError::ProjectFile(format!(
+            "project files changed during the transaction: {error}"
+        ))
+    })?;
     let mut transaction = Some(transaction);
     let staged = ACTIVE_TRANSACTION
         .try_with(|workspace| {
@@ -2348,11 +2371,6 @@ pub fn commit_manifest_transaction_checked(
         })
         .is_ok();
     if !staged && let Some(transaction) = transaction {
-        transaction.verify_guarded_paths().map_err(|error| {
-            LpmError::ProjectFile(format!(
-                "project files changed during the transaction: {error}"
-            ))
-        })?;
         transaction.commit();
     }
     Ok(())
@@ -2360,18 +2378,23 @@ pub fn commit_manifest_transaction_checked(
 
 fn commit_pending_manifest_transactions() -> Result<(), LpmError> {
     ACTIVE_TRANSACTION.with(|workspace| {
-        let transactions = std::mem::take(
+        let mut transactions = std::mem::take(
             &mut *workspace
                 .manifest_transactions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for transaction in &transactions {
-            transaction.verify_guarded_paths().map_err(|error| {
-                LpmError::ProjectFile(format!(
+        for idx in 0..transactions.len() {
+            if let Err(error) =
+                transactions[idx].verify_guarded_paths_against_next(&transactions[idx + 1..])
+            {
+                while let Some(transaction) = transactions.pop() {
+                    drop(transaction);
+                }
+                return Err(LpmError::ProjectFile(format!(
                     "project files changed during the transaction: {error}"
-                ))
-            })?;
+                )));
+            }
         }
         for transaction in transactions {
             transaction.commit();

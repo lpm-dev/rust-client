@@ -244,11 +244,18 @@ pub(super) fn destination_for_display(destination: &str) -> String {
     shown
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "destination validation keeps project, sensitive roots, preview, and ownership explicit"
+)]
 fn validate_destination_plan(
+    project_dir: &Path,
     project_root_canonical: &Path,
+    sensitive_roots: &[PathBuf],
     target_root_canonical: &Path,
     target_dir: &Path,
     files: &[(String, String)],
+    previous_package_record: Option<&crate::added_sources_state::AddedSourceRecord>,
     preview: Option<&preview::PreviewState>,
     force: bool,
 ) -> Result<Vec<PathBuf>, LpmError> {
@@ -288,7 +295,22 @@ fn validate_destination_plan(
                 planned_target_root(&resolved)?
             };
         validate_source_delivery_namespace(project_root_canonical, &resolved)?;
-        paths::check_sensitive_root_write(project_root_canonical, &resolved, force)?;
+        if !force
+            && paths::sensitive_root_target_reason_in_roots(sensitive_roots, &resolved).is_some()
+        {
+            let manifest_path =
+                crate::added_sources_state::manifest_path_for_file(project_dir, &resolved);
+            let owned_by_package = previous_package_record
+                .is_some_and(|record| record.files.contains_key(&manifest_path));
+            if !owned_by_package {
+                paths::check_sensitive_root_write_in_roots(
+                    sensitive_roots,
+                    project_root_canonical,
+                    &resolved,
+                    force,
+                )?;
+            }
+        }
         let identity = portable_destination_identity(&resolved);
         if !identities.insert(identity) {
             return Err(LpmError::SourcePackage(format!(
@@ -690,11 +712,11 @@ struct MultiAddJsonOutput<'a> {
 }
 
 struct ProjectAddContext {
-    pub add_paths: Option<lpm_cli_config::project_config::AddPathsProjectConfig>,
-    pub components_json: Option<slots::ComponentsJson>,
     pub components_json_warning: Option<String>,
     pub tsconfig: Option<slots::ResolvedTsconfigPaths>,
     pub framework: String,
+    pub default_js_install_dir: PathBuf,
+    pub sensitive_roots: Vec<PathBuf>,
     pub no_skills: bool,
 }
 
@@ -704,22 +726,66 @@ impl ProjectAddContext {
         skills: crate::lpm_skills_config::LpmSkillsPreference,
     ) -> Result<Self, LpmError> {
         let no_skills = !skills.resolve(&crate::commands::config::GlobalConfig::load_checked()?)?;
-        let workspace_root = lpm_workspace::find_workspace_root(project_dir)
+        let workspace = lpm_workspace::discover_workspace(project_dir)
             .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?;
+        let workspace_root = workspace.as_ref().map(|ws| ws.root.clone());
+        let project_root_canonical = project_dir.canonicalize().map_err(LpmError::Io)?;
+        let mut sensitive_roots = vec![project_root_canonical.clone()];
+        if let Some(ws) = &workspace {
+            for member in &ws.members {
+                if let Ok(member_canonical) = member.path.canonicalize()
+                    && member_canonical != project_root_canonical
+                    && member_canonical.starts_with(&project_root_canonical)
+                {
+                    sensitive_roots.push(member_canonical);
+                }
+            }
+        }
         let add_paths = load_add_paths_config(project_dir, workspace_root.as_deref())?;
         let (components_json, components_json_warning) =
             slots::load_components_json_for_paths(project_dir);
         let tsconfig = slots::load_tsconfig_paths(project_dir, workspace_root.as_deref());
         let framework = detect_framework(project_dir);
+        let fallback = detect_default_install_dir(project_dir, &framework);
+        let default_js_install_dir = if add_paths.is_some() || components_json.is_some() {
+            slots::resolve_slot_dir_with_tsconfig(
+                project_dir,
+                slots::DestinationSlot::Components,
+                add_paths.as_ref(),
+                components_json.as_ref(),
+                tsconfig.as_ref(),
+                &framework,
+                &fallback,
+            )
+        } else {
+            fallback
+        };
         Ok(Self {
-            add_paths,
-            components_json,
             components_json_warning,
             tsconfig,
             framework,
+            default_js_install_dir,
+            sensitive_roots,
             no_skills,
         })
     }
+}
+
+fn is_project_config_file_name(path: &Path) -> bool {
+    path.parent().is_none_or(|p| p.as_os_str().is_empty())
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "package.json"
+                        | "tsconfig.json"
+                        | "jsconfig.json"
+                        | "components.json"
+                        | "lpm.toml"
+                )
+            })
 }
 
 struct RunLockedOutcome {
@@ -727,6 +793,8 @@ struct RunLockedOutcome {
     item_json: Option<serde_json::Value>,
     dry_run_preview: Option<preview::PackagePreview>,
     needs_skill_reconciliation: bool,
+    project_config_changed: bool,
+    committed_package: Option<String>,
 }
 
 fn display_install_path(project_dir: &Path, target_dir: &Path) -> String {
@@ -833,16 +901,6 @@ pub async fn run(
     #[cfg(windows)]
     let project_dir = canonical_project.as_path();
 
-    let project_ctx = ProjectAddContext::load(project_dir, skills)?;
-    let mut command_warnings: Vec<String> = Vec::new();
-    if let Some(warning) = &project_ctx.components_json_warning {
-        if !json_output {
-            output::warn(&lpm_common::sanitize_terminal_inline(warning));
-        } else {
-            command_warnings.push(warning.clone());
-        }
-    }
-
     let multi = package_specs.len() > 1;
     let mut reviewed_multi_specs: Vec<String> = Vec::new();
     if multi {
@@ -874,7 +932,19 @@ pub async fn run(
             yes || dry_run,
             json_output,
         )?;
+        let mut reviewed_seen_names = HashSet::with_capacity(guarded.specs.len());
         for (reviewed, query) in guarded.specs.into_iter().zip(query_parts) {
+            let (reviewed_target, _) = parse_add_target(&reviewed)?;
+            let canonical_name = reviewed_target.json_name();
+            if !reviewed_seen_names.insert(canonical_name.clone()) {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidValue,
+                    message: format!(
+                        "duplicate package '{}' in `lpm add` arguments after typosquat review; pass each package once",
+                        lpm_common::sanitize_terminal_inline(&canonical_name)
+                    ),
+                });
+            }
             reviewed_multi_specs.push(match query {
                 Some(q) => format!("{reviewed}?{q}"),
                 None => reviewed,
@@ -892,6 +962,16 @@ pub async fn run(
             return Err(LpmError::SourcePackage("source preview requires completed recovery; run lpm add without --dry-run or lpm remove to recover first".into()));
         }
         crate::release_plan::ensure_no_pending_release_transaction(root)?;
+
+        let project_ctx = ProjectAddContext::load(project_dir, skills)?;
+        let mut command_warnings: Vec<String> = Vec::new();
+        if let Some(warning) = &project_ctx.components_json_warning {
+            if !json_output {
+                output::warn(&lpm_common::sanitize_terminal_inline(warning));
+            } else {
+                command_warnings.push(warning.clone());
+            }
+        }
 
         if !multi {
             let mut swift_traversal = SwiftTraversal::default();
@@ -925,9 +1005,10 @@ pub async fn run(
                 .into_result(lpm_common::PoolAttributionRetry::ProjectInstall);
         }
 
+        let mut swift_traversal = SwiftTraversal::default();
         let mut root_previews = Vec::with_capacity(reviewed_multi_specs.len());
         for spec in &reviewed_multi_specs {
-            let mut swift_traversal = SwiftTraversal::default();
+            swift_traversal.begin_root_target();
             let outcome = run_locked(
                 client,
                 project_dir,
@@ -957,15 +1038,12 @@ pub async fn run(
                 command_warnings.extend(swift_traversal.take_warnings());
             }
         }
+        swift_traversal.preview.ensure_unchanged()?;
         display::print_multi_dry_run(&mut root_previews, json_output, command_warnings)?;
         return Ok(());
     }
 
     if !multi {
-        let mut swift_traversal = SwiftTraversal::default();
-        for warning in command_warnings {
-            swift_traversal.push_warning(warning);
-        }
         let json_mode = if json_output {
             JsonOutputMode::CollectItem
         } else {
@@ -978,6 +1056,15 @@ pub async fn run(
                 project_dir,
                 async {
                     crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
+                    let project_ctx = ProjectAddContext::load(project_dir, skills)?;
+                    let mut swift_traversal = SwiftTraversal::default();
+                    if let Some(warning) = &project_ctx.components_json_warning {
+                        if !json_output {
+                            output::warn(&lpm_common::sanitize_terminal_inline(warning));
+                        } else {
+                            swift_traversal.push_warning(warning.clone());
+                        }
+                    }
                     run_locked(
                         client,
                         project_dir,
@@ -1015,63 +1102,123 @@ pub async fn run(
         return Ok(());
     }
 
-    // Multi-target real run: scope each target in its own workspace source-delivery
-    // transaction so sequential writes to `lpm-sources.json` / `package.json` commit
-    // cleanly without invalidating an earlier target's restore guard, and defer JSON
-    // output until every transaction and skill reconciliation has succeeded.
+    // Multi-target real run: hold one source-delivery scope for the batch so
+    // project context loads under the lock, workspace members commit/rollback
+    // atomically via LIFO staged transactions, and JSON output waits until
+    // every transaction and skill reconciliation has succeeded.
     let item_json_mode = if json_output {
         JsonOutputMode::CollectItem
     } else {
         JsonOutputMode::Suppress
     };
-    let batch_result =
-        crate::commands::install::scope_lockfile_libc_verification(client, json_output, async {
-            crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
-            let mut completion = crate::commands::install::InstallCompletion::confirmed();
-            let mut items: Vec<serde_json::Value> = Vec::with_capacity(reviewed_multi_specs.len());
-            let mut any_needs_skill_reconciliation = false;
-
-            for spec in &reviewed_multi_specs {
-                let mut swift_traversal = SwiftTraversal::default();
-                let outcome =
-                    crate::commands::install::workspace_lockfile::scope_member_source_delivery(
-                        project_dir,
-                        run_locked(
-                            client,
-                            project_dir,
-                            &project_ctx,
-                            AddRequest::CommandLine(spec),
-                            target_path,
-                            yes,
-                            json_output,
-                            force,
-                            false,
-                            no_install_deps,
-                            skills,
-                            no_engine_strict,
-                            *pm,
-                            alias_override,
-                            swift_target,
-                            &mut swift_traversal,
-                            item_json_mode,
-                            false,
-                            true,
-                        ),
-                    )
-                    .await?;
-                completion.merge(outcome.completion);
-                any_needs_skill_reconciliation |= outcome.needs_skill_reconciliation;
-                if let Some(item_value) = outcome.item_json {
-                    items.push(item_value);
+    let batch_result = crate::commands::install::scope_lockfile_libc_verification(
+        client,
+        json_output,
+        crate::commands::install::workspace_lockfile::scope_member_source_delivery(
+            project_dir,
+            async {
+                crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
+                let mut project_ctx = ProjectAddContext::load(project_dir, skills)?;
+                let mut command_warnings: Vec<String> = Vec::new();
+                if let Some(warning) = &project_ctx.components_json_warning {
+                    if !json_output {
+                        output::warn(&lpm_common::sanitize_terminal_inline(warning));
+                    } else {
+                        command_warnings.push(warning.clone());
+                    }
                 }
-            }
-            Ok::<_, LpmError>((completion, items, any_needs_skill_reconciliation))
-        })
-        .await?;
+                let in_workspace =
+                    crate::commands::install::workspace_lockfile::in_workspace_transaction();
+                let mut swift_traversal = SwiftTraversal::default();
+                let mut completion = crate::commands::install::InstallCompletion::confirmed();
+                let mut items: Vec<serde_json::Value> =
+                    Vec::with_capacity(reviewed_multi_specs.len());
+                let mut any_needs_skill_reconciliation = false;
+                let mut committed_packages: Vec<String> = Vec::new();
 
-    let (completion, items, any_needs_skill_reconciliation) = batch_result;
-    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
+                for spec in &reviewed_multi_specs {
+                    swift_traversal.begin_root_target();
+                    let outcome = match run_locked(
+                        client,
+                        project_dir,
+                        &project_ctx,
+                        AddRequest::CommandLine(spec),
+                        target_path,
+                        yes,
+                        json_output,
+                        force,
+                        false,
+                        no_install_deps,
+                        skills,
+                        no_engine_strict,
+                        *pm,
+                        alias_override,
+                        swift_target,
+                        &mut swift_traversal,
+                        item_json_mode,
+                        false,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            if !in_workspace {
+                                if any_needs_skill_reconciliation
+                                    && !crate::commands::install::dependency_skills_deferred()
+                                {
+                                    let reconciled =
+                                        crate::commands::install_host::reconcile_dependency_skills(
+                                            project_dir,
+                                            skills,
+                                            crate::commands::install::InstallOmitPolicy::default(),
+                                            false,
+                                        );
+                                    if !json_output {
+                                        crate::dependency_skills::print_report(&reconciled);
+                                    }
+                                }
+                                if !committed_packages.is_empty() {
+                                    let applied = committed_packages.join(", ");
+                                    let (noted, unreported) = error.with_note(format_args!(
+                                        "earlier target(s) were already applied before this failure: {applied}"
+                                    ));
+                                    if !json_output && let Some(note) = unreported {
+                                        output::warn(&note);
+                                    }
+                                    return Err(noted);
+                                }
+                            }
+                            return Err(error);
+                        }
+                    };
+                    completion.merge(outcome.completion);
+                    any_needs_skill_reconciliation |= outcome.needs_skill_reconciliation;
+                    if let Some(pkg) = outcome.committed_package {
+                        committed_packages.push(pkg);
+                    }
+                    if let Some(item_value) = outcome.item_json {
+                        items.push(item_value);
+                    }
+                    if !completion.is_confirmed() {
+                        break;
+                    }
+                    if outcome.project_config_changed {
+                        project_ctx = ProjectAddContext::load(project_dir, skills)?;
+                    }
+                }
+                Ok::<_, LpmError>((
+                    completion,
+                    items,
+                    any_needs_skill_reconciliation,
+                    command_warnings,
+                ))
+            },
+        ),
+    )
+    .await?;
 
+    let (completion, items, any_needs_skill_reconciliation, mut command_warnings) = batch_result;
     let dependency_skills = (any_needs_skill_reconciliation
         && !crate::commands::install::dependency_skills_deferred())
     .then(|| {
@@ -1087,6 +1234,8 @@ pub async fn run(
     } else if !json_output && let Some(reconciled) = &dependency_skills {
         crate::dependency_skills::print_report(reconciled);
     }
+
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
     if json_output {
         let total_files_copied: usize = items
@@ -1313,13 +1462,22 @@ async fn run_locked(
             &resolver_policy,
         )?
     };
-    if !swift_traversal.record_resolution(&target.json_name(), &version)? {
-        return Ok(RunLockedOutcome {
-            completion: crate::commands::install::InstallCompletion::confirmed(),
-            item_json: None,
-            dry_run_preview: None,
-            needs_skill_reconciliation: false,
-        });
+    match request {
+        AddRequest::CommandLine(_) => {
+            swift_traversal.record_explicit_resolution(&target.json_name(), &version)?;
+        }
+        AddRequest::SwiftDependency { .. } => {
+            if !swift_traversal.record_swift_dependency(&target.json_name(), &version)? {
+                return Ok(RunLockedOutcome {
+                    completion: crate::commands::install::InstallCompletion::confirmed(),
+                    item_json: None,
+                    dry_run_preview: None,
+                    needs_skill_reconciliation: false,
+                    project_config_changed: false,
+                    committed_package: None,
+                });
+            }
+        }
     }
 
     let ver_meta = metadata
@@ -1624,22 +1782,9 @@ async fn run_locked(
     };
 
     let default_dir_without_memory = if ecosystem == "swift" {
-        resolve_target_dir(project_dir, None, ecosystem, framework, swift_target)
+        resolve_target_dir(project_dir, None, ecosystem, framework, None)
     } else {
-        let fallback = detect_default_install_dir(project_dir, framework);
-        if project_ctx.add_paths.is_some() || project_ctx.components_json.is_some() {
-            slots::resolve_slot_dir_with_tsconfig(
-                project_dir,
-                slots::DestinationSlot::Components,
-                project_ctx.add_paths.as_ref(),
-                project_ctx.components_json.as_ref(),
-                project_ctx.tsconfig.as_ref(),
-                framework,
-                &fallback,
-            )
-        } else {
-            fallback
-        }
+        project_ctx.default_js_install_dir.clone()
     };
 
     let remembered_dir = remembered_install_path
@@ -1653,7 +1798,7 @@ async fn run_locked(
             }
         });
 
-    let target_dir = if target_path.is_some() {
+    let target_dir = if target_path.is_some() || (ecosystem == "swift" && swift_target.is_some()) {
         resolve_target_dir(project_dir, target_path, ecosystem, framework, swift_target)
     } else if !yes && !json_output && is_tty && ecosystem != "swift" {
         let default_dir = remembered_dir
@@ -1731,11 +1876,15 @@ async fn run_locked(
     ensure_unique_destinations(&files)?;
     ensure_portable_destinations(&files)?;
     let project_root_canonical = project_dir.canonicalize().map_err(LpmError::Io)?;
+    let existing_package_record = added_sources_state.package(&target.json_name());
     let planned_destinations = validate_destination_plan(
+        project_dir,
         &project_root_canonical,
+        &project_ctx.sensitive_roots,
         &target_root_planned,
         &target_dir,
         &files,
+        existing_package_record,
         dry_run.then_some(&swift_traversal.preview),
         force,
     )?;
@@ -1823,6 +1972,58 @@ async fn run_locked(
         template_destinations: &template_destinations,
         selection: selection.as_ref(),
     };
+    // Allow re-adding a package that already owns a sensitive root file without
+    // `--force` only when the file on disk is unmodified and the incoming
+    // package delivers the exact same bytes (i.e. a no-op skip).
+    let mut owned_unchanged_sensitive: HashSet<PathBuf> = HashSet::new();
+    if !force {
+        for ((src_rel, dest_rel), dest_path) in files.iter().zip(planned_destinations.iter()) {
+            if paths::sensitive_root_target_reason_in_roots(&project_ctx.sensitive_roots, dest_path)
+                .is_none()
+            {
+                continue;
+            }
+            let manifest_path =
+                crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
+            let previous_file =
+                existing_package_record.and_then(|record| record.files.get(&manifest_path));
+            let is_unchanged = if let Some(previous) = previous_file
+                && dest_path.exists()
+            {
+                let current_digest = crate::added_sources_state::digest_file(dest_path)?;
+                if plan::managed_file_matches(Some(previous), Some(current_digest.as_str())) {
+                    let src_path = temp_dir.path().join(src_rel);
+                    let mut ignored_imports = HashSet::new();
+                    let prepared = source_content.prepare(
+                        &src_path,
+                        src_rel,
+                        dest_rel,
+                        &mut ignored_imports,
+                    )?;
+                    let incoming_digest = if let Some(text) = prepared.as_deref() {
+                        crate::added_sources_state::digest_bytes(text.as_bytes())
+                    } else {
+                        crate::added_sources_state::digest_file(&src_path)?
+                    };
+                    previous.installed_digest.as_deref() == Some(incoming_digest.as_str())
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_unchanged {
+                owned_unchanged_sensitive.insert(manifest_path);
+            } else {
+                paths::check_sensitive_root_write_in_roots(
+                    &project_ctx.sensitive_roots,
+                    &project_root_canonical,
+                    dest_path,
+                    force,
+                )?;
+            }
+        }
+    }
     if dry_run {
         preview::plan_package(
             project_dir,
@@ -1856,6 +2057,7 @@ async fn run_locked(
                 swift_traversal,
             )
             .await?
+            .completion
             .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
         }
         if emit_output {
@@ -1878,6 +2080,8 @@ async fn run_locked(
                 item_json: None,
                 dry_run_preview: None,
                 needs_skill_reconciliation: false,
+                project_config_changed: false,
+                committed_package: None,
             });
         }
         let mut dry_run_preview = None;
@@ -1897,6 +2101,8 @@ async fn run_locked(
             item_json: None,
             dry_run_preview,
             needs_skill_reconciliation: false,
+            project_config_changed: false,
+            committed_package: None,
         });
     }
 
@@ -2001,10 +2207,13 @@ async fn run_locked(
             planned_destinations
         } else {
             validate_destination_plan(
+                project_dir,
                 &project_root_canonical,
+                &project_ctx.sensitive_roots,
                 &target_root_canonical,
                 &target_dir,
                 &files,
+                previous_package_record.as_ref(),
                 None,
                 force,
             )?
@@ -2055,6 +2264,27 @@ async fn run_locked(
                 Ok::<PathBuf, LpmError>(candidate)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut final_identities = HashSet::with_capacity(final_dest_paths.len());
+        for destination in &final_dest_paths {
+            validate_source_delivery_namespace(&project_root_canonical, destination)?;
+            let manifest_path =
+                crate::added_sources_state::manifest_path_for_file(project_dir, destination);
+            if !owned_unchanged_sensitive.contains(&manifest_path) {
+                paths::check_sensitive_root_write_in_roots(
+                    &project_ctx.sensitive_roots,
+                    &project_root_canonical,
+                    destination,
+                    force,
+                )?;
+            }
+            let identity = portable_destination_identity(destination);
+            if !final_identities.insert(identity) {
+                return Err(LpmError::SourcePackage(format!(
+                    "source package resolves multiple files to destination '{}'",
+                    destination.display()
+                )));
+            }
+        }
         Ok::<_, LpmError>((target_root_canonical, final_dest_paths))
     })();
     let (_, final_dest_paths) = match prepared_destinations {
@@ -2064,19 +2294,6 @@ async fn run_locked(
             return Err(error);
         }
     };
-
-    let mut final_identities = HashSet::with_capacity(final_dest_paths.len());
-    for destination in &final_dest_paths {
-        validate_source_delivery_namespace(&project_root_canonical, destination)?;
-        paths::check_sensitive_root_write(&project_root_canonical, destination, force)?;
-        let identity = portable_destination_identity(destination);
-        if !final_identities.insert(identity) {
-            return Err(LpmError::SourcePackage(format!(
-                "source package resolves multiple files to destination '{}'",
-                destination.display()
-            )));
-        }
-    }
     let declared_manifest_paths: HashSet<PathBuf> = final_dest_paths
         .iter()
         .map(|path| crate::added_sources_state::manifest_path_for_file(project_dir, path))
@@ -2568,21 +2785,24 @@ async fn run_locked(
         tracked_skill_short,
         delivered_answers,
     );
-    // Record `installPath` only when the directory differs from the computed
-    // default (or a previous record already held one) so default-path projects
-    // keep `schemaVersion` 1/2 readable by earlier LPM releases.
-    let recorded_install_path =
-        if target_dir != default_dir_without_memory || remembered_install_path.is_some() {
-            target_dir.strip_prefix(project_dir).ok().map(|p| {
-                if p.as_os_str().is_empty() {
-                    PathBuf::from(".")
-                } else {
-                    p.to_path_buf()
-                }
-            })
-        } else {
-            None
-        };
+    // Record `installPath` whenever the package has no `lpm.config.json` (so
+    // non-interactive updates never require `--path` again), when the directory
+    // differs from the computed default, or when a previous record already held
+    // one — keeping configured default-path projects at `schemaVersion` 1/2.
+    let recorded_install_path = if lpm_config.is_none()
+        || target_dir != default_dir_without_memory
+        || remembered_install_path.is_some()
+    {
+        target_dir.strip_prefix(project_dir).ok().map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                p.to_path_buf()
+            }
+        })
+    } else {
+        None
+    };
     added_sources_state.record_package_paths(
         &package_state_key,
         recorded_install_path,
@@ -2658,7 +2878,33 @@ async fn run_locked(
 
     // Source recovery remains active across recursive Swift delivery.
     crate::commands::install::workspace_lockfile::commit_manifest_transaction_checked(tx)?;
-    let needs_skill_reconciliation = installed_with_lpm || materialized_package_skills;
+
+    // For Swift, handle recursive LPM dependencies before reconciling skills so
+    // any dependency skills installed by recursive children are included too.
+    let mut swift_deps_needs_skill_reconciliation = false;
+    if ecosystem == "swift" {
+        let swift_deps_outcome = handle_swift_lpm_deps(
+            client,
+            project_dir,
+            project_ctx,
+            &ver_meta,
+            yes,
+            json_output,
+            force,
+            dry_run,
+            no_install_deps,
+            skills,
+            no_engine_strict,
+            pm,
+            swift_traversal,
+        )
+        .await?;
+        completion.merge(swift_deps_outcome.completion);
+        swift_deps_needs_skill_reconciliation = swift_deps_outcome.needs_skill_reconciliation;
+    }
+
+    let needs_skill_reconciliation =
+        installed_with_lpm || materialized_package_skills || swift_deps_needs_skill_reconciliation;
     let dependency_skills = (emit_output
         && needs_skill_reconciliation
         && !crate::commands::install::dependency_skills_deferred())
@@ -2676,27 +2922,11 @@ async fn run_locked(
         }
     }
 
-    // For Swift, handle recursive LPM dependencies.
-    if ecosystem == "swift" {
-        completion.merge(
-            handle_swift_lpm_deps(
-                client,
-                project_dir,
-                project_ctx,
-                &ver_meta,
-                yes,
-                json_output,
-                force,
-                dry_run,
-                no_install_deps,
-                skills,
-                no_engine_strict,
-                pm,
-                swift_traversal,
-            )
-            .await?,
-        );
-    }
+    let project_config_changed = !written_dependencies.is_empty()
+        || !removed_stale_dependencies.is_empty()
+        || declared_manifest_paths
+            .iter()
+            .any(|path| is_project_config_file_name(path));
 
     // Output. An unconfirmed Pool attribution is the command's error, so
     // nothing reports success.
@@ -2705,7 +2935,9 @@ async fn run_locked(
             completion,
             item_json: None,
             dry_run_preview: None,
-            needs_skill_reconciliation: false,
+            needs_skill_reconciliation,
+            project_config_changed,
+            committed_package: Some(package_state_key),
         });
     }
     let mut emitted_item_json = None;
@@ -2792,6 +3024,8 @@ async fn run_locked(
         item_json: emitted_item_json,
         dry_run_preview: None,
         needs_skill_reconciliation,
+        project_config_changed,
+        committed_package: Some(package_state_key),
     })
 }
 

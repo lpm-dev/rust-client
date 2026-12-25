@@ -358,7 +358,14 @@ pub fn rewrite_imports_with_prefix_map(
             return;
         }
         for &(from, to) in &ordered {
-            if from.ends_with('/') {
+            if let Some(from_barrel) = from.strip_suffix('/') {
+                if specifier == from_barrel {
+                    let target = to.trim_end_matches('/');
+                    if target != specifier {
+                        replacements.push((range, target.to_string()));
+                    }
+                    break;
+                }
                 if let Some(rest) = specifier.strip_prefix(from) {
                     let rewritten = if to.ends_with('/') {
                         format!("{to}{rest}")
@@ -2297,5 +2304,41 @@ import { api } from "@/lib/api";
             "unchanged utils alias must not be clobbered by lib rule: {rewritten}"
         );
         assert!(rewritten.contains(r#"from "~/lib/api""#), "{rewritten}");
+    }
+
+    #[test]
+    fn multi_prefix_rewriter_handles_bare_barrel_imports_with_trailing_slash_rules() {
+        let code = r#"
+import { Button } from "@/components/ui";
+import { Header } from "@/components/header";
+"#;
+        let identity_rules = vec![
+            ("@/components/".to_string(), "~/components/".to_string()),
+            (
+                "@/components/ui/".to_string(),
+                "@/components/ui/".to_string(),
+            ),
+        ];
+        let rewritten = rewrite_imports_with_prefix_map(code, &identity_rules)
+            .expect("header import must rewrite");
+        assert!(
+            rewritten.contains(r#"from "@/components/ui""#),
+            "identity trailing-slash rule must protect bare barrel import: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "~/components/header""#),
+            "{rewritten}"
+        );
+
+        let moved_rules = vec![
+            ("@/components/".to_string(), "~/components/".to_string()),
+            ("@/components/ui/".to_string(), "~/ui/".to_string()),
+        ];
+        let rewritten_moved = rewrite_imports_with_prefix_map(code, &moved_rules)
+            .expect("moved barrel import must rewrite");
+        assert!(
+            rewritten_moved.contains(r#"from "~/ui""#),
+            "{rewritten_moved}"
+        );
     }
 }

@@ -4,11 +4,12 @@
 use lpm_cli_config::project_config::AddPathsProjectConfig;
 use lpm_common::LpmError;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_TSCONFIG_EXTENDS_DEPTH: usize = 16;
+const MAX_TSCONFIG_TOTAL_LOADS: usize = 64;
 
 /// Named destination slots shared by `lpm.config.json` and shadcn registry items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -132,14 +133,15 @@ pub struct ComponentsAliases {
 
 impl ComponentsAliases {
     pub fn alias_for_slot(&self, slot: DestinationSlot) -> Option<&str> {
-        match slot {
+        let raw = match slot {
             DestinationSlot::Ui => self.ui.as_deref(),
             DestinationSlot::Components => self.components.as_deref(),
             DestinationSlot::Hooks => self.hooks.as_deref(),
             DestinationSlot::Lib => self.lib.as_deref(),
             DestinationSlot::Utils => self.utils.as_deref(),
             DestinationSlot::Styles | DestinationSlot::Root => None,
-        }
+        };
+        raw.map(str::trim).filter(|s| !s.is_empty())
     }
 }
 
@@ -271,17 +273,52 @@ pub(crate) fn load_components_json_for_paths(
         );
     };
 
-    let aliases = obj
-        .get("aliases")
-        .and_then(|v| serde_json::from_value::<ComponentsAliases>(v.clone()).ok())
-        .unwrap_or_default();
-    let tailwind = obj
-        .get("tailwind")
-        .and_then(|v| v.as_object())
-        .map(|tw| ComponentsTailwind {
-            css: tw.get("css").and_then(|v| v.as_str()).map(str::to_owned),
-            ..Default::default()
-        });
+    let mut warnings: Vec<String> = Vec::new();
+    let mut aliases = ComponentsAliases::default();
+    if let Some(aliases_val) = obj.get("aliases") {
+        if let Some(aliases_obj) = aliases_val.as_object() {
+            let mut read_alias = |field: &str| -> Option<String> {
+                match aliases_obj.get(field) {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(_) => {
+                        warnings.push(format!(
+                            "ignoring non-string components.json aliases.{field}"
+                        ));
+                        None
+                    }
+                }
+            };
+            aliases.components = read_alias("components");
+            aliases.utils = read_alias("utils");
+            aliases.ui = read_alias("ui");
+            aliases.lib = read_alias("lib");
+            aliases.hooks = read_alias("hooks");
+        } else if !aliases_val.is_null() {
+            warnings.push("ignoring malformed components.json aliases (expected object)".into());
+        }
+    }
+    let tailwind = match obj.get("tailwind") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(tw)) => {
+            let css = match tw.get("css") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    warnings.push("ignoring non-string components.json tailwind.css".into());
+                    None
+                }
+            };
+            Some(ComponentsTailwind {
+                css,
+                ..Default::default()
+            })
+        }
+        Some(_) => {
+            warnings.push("ignoring malformed components.json tailwind (expected object)".into());
+            None
+        }
+    };
     let registries = obj
         .get("registries")
         .and_then(|v| {
@@ -289,6 +326,7 @@ pub(crate) fn load_components_json_for_paths(
         })
         .unwrap_or_default();
 
+    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     (
         Some(ComponentsJson {
             tailwind,
@@ -296,7 +334,7 @@ pub(crate) fn load_components_json_for_paths(
             registries,
             ..Default::default()
         }),
-        None,
+        warning,
     )
 }
 
@@ -305,12 +343,19 @@ pub(crate) fn load_components_json_for_paths(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ResolvedTsconfigPaths {
     pub(crate) base_url: Option<PathBuf>,
-    pub(crate) paths: Vec<(String, Vec<String>)>,
+    /// True when `compilerOptions.baseUrl` was declared in tsconfig but
+    /// resolved outside the project or failed validation. Prevents bare
+    /// aliases from falling back to project-root resolution.
+    pub(crate) base_url_invalid: bool,
+    /// Ordered `(pattern, targets)` entries. Rejected targets stay as `None`
+    /// so primary-target precedence, unsafe-match rejection, and alias
+    /// shadowing checks match TypeScript.
+    pub(crate) paths: Vec<(String, Vec<Option<String>>)>,
 }
 
 type RawTsconfigPaths = Vec<(String, Vec<String>)>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RawTsconfigMerge {
     /// `(raw_base_url, declaring_config_dir)`
     base_url: Option<(String, PathBuf)>,
@@ -335,11 +380,20 @@ pub(crate) fn load_tsconfig_paths(
     for config_name in ["tsconfig.json", "jsconfig.json"] {
         let config_path = project_canonical.join(config_name);
         let mut visiting = HashSet::new();
-        let Some(raw) = load_tsconfig_raw(&config_path, &boundary, 0, &mut visiting) else {
+        let mut cache = HashMap::new();
+        let mut remaining_loads = MAX_TSCONFIG_TOTAL_LOADS;
+        let Some((raw, _)) = load_tsconfig_raw(
+            &config_path,
+            &boundary,
+            0,
+            &mut visiting,
+            &mut cache,
+            &mut remaining_loads,
+        ) else {
             continue;
         };
         let resolved = finalize_tsconfig(&project_canonical, &project_canonical, raw);
-        if !resolved.paths.is_empty() || resolved.base_url.is_some() {
+        if !resolved.paths.is_empty() || resolved.base_url.is_some() || resolved.base_url_invalid {
             return Some(resolved);
         }
     }
@@ -351,7 +405,9 @@ fn load_tsconfig_raw(
     boundary: &Path,
     depth: usize,
     visiting: &mut HashSet<PathBuf>,
-) -> Option<RawTsconfigMerge> {
+    cache: &mut HashMap<PathBuf, Option<RawTsconfigMerge>>,
+    remaining_loads: &mut usize,
+) -> Option<(RawTsconfigMerge, bool)> {
     if depth >= MAX_TSCONFIG_EXTENDS_DEPTH {
         return None;
     }
@@ -359,11 +415,22 @@ fn load_tsconfig_raw(
     if !canonical.starts_with(boundary) {
         return None;
     }
-    // Track only the active recursion chain so diamond `extends` merge left-to-right.
+    // Track the active recursion stack so diamond `extends` merge left-to-right,
+    // while memoizing acyclic subtrees and bounding total loads to prevent DAG DoS.
     if !visiting.insert(canonical.clone()) {
         return None;
     }
+    if let Some(cached) = cache.get(&canonical) {
+        visiting.remove(&canonical);
+        return cached.clone().map(|merged| (merged, false));
+    }
+    if *remaining_loads == 0 {
+        visiting.remove(&canonical);
+        return None;
+    }
+    *remaining_loads -= 1;
 
+    let mut hit_cycle_or_cap = false;
     let result = (|| {
         let (content, _) = lpm_common::read_text_regular_file_capped_with_metadata(
             &canonical,
@@ -384,14 +451,26 @@ fn load_tsconfig_raw(
             };
             for parent_spec in parents {
                 if let Some(parent_path) = resolve_extends_path(&config_dir, boundary, parent_spec)
-                    && let Some(parent_raw) =
-                        load_tsconfig_raw(&parent_path, boundary, depth + 1, visiting)
                 {
-                    if parent_raw.base_url.is_some() {
-                        merged.base_url = parent_raw.base_url;
+                    if visiting.contains(&parent_path) || *remaining_loads == 0 {
+                        hit_cycle_or_cap = true;
+                        continue;
                     }
-                    if parent_raw.paths.is_some() {
-                        merged.paths = parent_raw.paths;
+                    if let Some((parent_raw, child_hit_cycle)) = load_tsconfig_raw(
+                        &parent_path,
+                        boundary,
+                        depth + 1,
+                        visiting,
+                        cache,
+                        remaining_loads,
+                    ) {
+                        hit_cycle_or_cap |= child_hit_cycle;
+                        if parent_raw.base_url.is_some() {
+                            merged.base_url = parent_raw.base_url;
+                        }
+                        if parent_raw.paths.is_some() {
+                            merged.paths = parent_raw.paths;
+                        }
                     }
                 }
             }
@@ -424,7 +503,10 @@ fn load_tsconfig_raw(
     })();
 
     visiting.remove(&canonical);
-    result
+    if !hit_cycle_or_cap {
+        cache.insert(canonical, result.clone());
+    }
+    result.map(|merged| (merged, hit_cycle_or_cap))
 }
 
 fn finalize_tsconfig(
@@ -432,6 +514,7 @@ fn finalize_tsconfig(
     root_config_dir: &Path,
     raw: RawTsconfigMerge,
 ) -> ResolvedTsconfigPaths {
+    let has_declared_base_url = raw.base_url.is_some();
     let resolved_base_abs: Option<PathBuf> = raw.base_url.as_ref().and_then(|(raw_base, decl)| {
         resolve_config_dir_or_relative(root_config_dir, decl, raw_base)
     });
@@ -440,19 +523,25 @@ fn finalize_tsconfig(
         let rel = pathdiff::diff_paths(abs, project_canonical)?;
         normalize_relative_path(&rel.to_string_lossy().replace('\\', "/"))
     });
+    let base_url_invalid = has_declared_base_url && base_url_rel.is_none();
 
     let mut paths = Vec::new();
     if let Some((entries, paths_decl_dir)) = raw.paths {
-        let default_base = resolved_base_abs.as_deref().unwrap_or(&paths_decl_dir);
+        // When `baseUrl` was explicitly declared but invalid (e.g. absolute),
+        // non-`${configDir}` targets must be rejected rather than silently
+        // falling back to `paths_decl_dir`.
+        let default_base: Option<&Path> = if has_declared_base_url {
+            resolved_base_abs.as_deref()
+        } else {
+            Some(paths_decl_dir.as_path())
+        };
         for (key, targets) in entries {
-            let mut rebased = Vec::with_capacity(targets.len());
-            for target in targets {
-                if let Some(pattern) =
-                    rebase_target_pattern(project_canonical, root_config_dir, default_base, &target)
-                {
-                    rebased.push(pattern);
-                }
-            }
+            let rebased: Vec<Option<String>> = targets
+                .iter()
+                .map(|target| {
+                    rebase_target_pattern(project_canonical, root_config_dir, default_base, target)
+                })
+                .collect();
             if !rebased.is_empty() {
                 paths.push((key, rebased));
             }
@@ -461,6 +550,7 @@ fn finalize_tsconfig(
 
     ResolvedTsconfigPaths {
         base_url: base_url_rel,
+        base_url_invalid,
         paths,
     }
 }
@@ -475,12 +565,15 @@ fn resolve_config_dir_or_relative(
         return None;
     }
     if let Some(rest) = strip_config_dir_token(trimmed) {
-        return Some(join_normalized_abs(root_config_dir, rest));
+        return join_normalized_abs(root_config_dir, rest);
     }
-    if Path::new(trimmed).is_absolute() || lpm_source_config::starts_with_drive(trimmed) {
+    if Path::new(trimmed).is_absolute()
+        || trimmed.starts_with('/')
+        || lpm_source_config::starts_with_drive(trimmed)
+    {
         return None;
     }
-    Some(join_normalized_abs(declaring_dir, trimmed))
+    join_normalized_abs(declaring_dir, trimmed)
 }
 
 fn strip_config_dir_token(raw: &str) -> Option<&str> {
@@ -490,25 +583,49 @@ fn strip_config_dir_token(raw: &str) -> Option<&str> {
     raw.strip_prefix("${configDir}/")
 }
 
-fn join_normalized_abs(base: &Path, rel: &str) -> PathBuf {
+fn join_normalized_abs(base: &Path, rel: &str) -> Option<PathBuf> {
     let mut out = base.to_path_buf();
     for component in Path::new(rel).components() {
         match component {
             Component::CurDir => {}
             Component::Normal(seg) => out.push(seg),
             Component::ParentDir => {
-                out.pop();
+                if !out.pop() {
+                    return None;
+                }
             }
-            Component::RootDir | Component::Prefix(_) => {}
+            Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    out
+    Some(out)
+}
+
+fn format_rebased_relative(rel_dir: &Path, suffix: &str) -> String {
+    let rendered = rel_dir.to_string_lossy().replace('\\', "/");
+    let dir_clean = rendered.trim_end_matches('/');
+    if dir_clean.is_empty() || dir_clean == "." {
+        if suffix.is_empty() {
+            ".".to_string()
+        } else {
+            format!("./{suffix}")
+        }
+    } else if suffix.is_empty() {
+        if dir_clean.starts_with("./") || dir_clean.starts_with("../") || dir_clean == ".." {
+            dir_clean.to_string()
+        } else {
+            format!("./{dir_clean}")
+        }
+    } else if dir_clean.starts_with("./") || dir_clean.starts_with("../") || dir_clean == ".." {
+        format!("{dir_clean}/{suffix}")
+    } else {
+        format!("./{dir_clean}/{suffix}")
+    }
 }
 
 fn rebase_target_pattern(
     project_canonical: &Path,
     root_config_dir: &Path,
-    default_base: &Path,
+    default_base: Option<&Path>,
     raw_pattern: &str,
 ) -> Option<String> {
     if raw_pattern.contains('\0') || raw_pattern.contains('\\') {
@@ -524,31 +641,28 @@ fn rebase_target_pattern(
         {
             return None;
         }
-        (default_base, raw_pattern)
+        (default_base?, raw_pattern)
     };
 
-    if base_dir == project_canonical {
-        return Some(rel_pattern.to_string());
+    if let Some((before_star, after_star)) = rel_pattern.split_once('*') {
+        if let Some(slash_idx) = before_star.rfind('/') {
+            let dir_prefix = &before_star[..=slash_idx];
+            let tail = &before_star[slash_idx + 1..];
+            let resolved_abs = join_normalized_abs(base_dir, dir_prefix)?;
+            let rel_dir = pathdiff::diff_paths(&resolved_abs, project_canonical)?;
+            let star_part = format!("{tail}*{after_star}");
+            return Some(format_rebased_relative(&rel_dir, &star_part));
+        }
+        if base_dir == project_canonical {
+            return Some(rel_pattern.to_string());
+        }
+        let rel_dir = pathdiff::diff_paths(base_dir, project_canonical)?;
+        return Some(format_rebased_relative(&rel_dir, rel_pattern));
     }
-    let rel_base = pathdiff::diff_paths(base_dir, project_canonical)?;
-    let clean_pattern = rel_pattern.strip_prefix("./").unwrap_or(rel_pattern);
-    if clean_pattern.is_empty() || clean_pattern == "." {
-        let rendered = rel_base.to_string_lossy().replace('\\', "/");
-        return Some(if rendered.is_empty() {
-            ".".to_string()
-        } else if rendered.starts_with("./") || rendered.starts_with("../") {
-            rendered
-        } else {
-            format!("./{rendered}")
-        });
-    }
-    let combined = rel_base.join(clean_pattern);
-    let rendered = combined.to_string_lossy().replace('\\', "/");
-    if rendered.starts_with("./") || rendered.starts_with("../") {
-        Some(rendered)
-    } else {
-        Some(format!("./{rendered}"))
-    }
+
+    let resolved_abs = join_normalized_abs(base_dir, rel_pattern)?;
+    let rel_path = pathdiff::diff_paths(&resolved_abs, project_canonical)?;
+    Some(format_rebased_relative(&rel_path, ""))
 }
 
 fn resolve_extends_path(config_dir: &Path, boundary: &Path, spec: &str) -> Option<PathBuf> {
@@ -649,20 +763,26 @@ pub(crate) fn resolve_alias_to_project_path(
         .strip_prefix("@/")
         .or_else(|| alias.strip_prefix("~/"))
     {
+        let rel = normalize_relative_path(rest)?;
         let base = if project_dir.join("src").is_dir() && rest != "src" && !rest.starts_with("src/")
         {
-            PathBuf::from("src").join(rest)
+            PathBuf::from("src").join(rel)
         } else {
-            PathBuf::from(rest)
+            rel
         };
         return sanitize_project_relative(base);
     }
 
     if !alias.starts_with('@') && !alias.starts_with('#') && !alias.starts_with('~') {
-        if let Some(base_url) = tsconfig.and_then(|t| t.base_url.as_deref()) {
-            return sanitize_project_relative(base_url.join(alias));
+        if tsconfig.is_some_and(|t| t.base_url_invalid) {
+            return None;
         }
-        return sanitize_project_relative(PathBuf::from(alias));
+        if let Some(base_url) = tsconfig.and_then(|t| t.base_url.as_deref()) {
+            let rel = normalize_relative_path(alias)?;
+            return sanitize_project_relative(base_url.join(rel));
+        }
+        let rel = normalize_relative_path(alias)?;
+        return sanitize_project_relative(rel);
     }
 
     None
@@ -674,12 +794,15 @@ fn match_tsconfig_alias(alias: &str, tsconfig: &ResolvedTsconfigPaths) -> Tsconf
     let mut best_wildcard: Option<(usize, Option<PathBuf>)> = None;
 
     for (pattern, targets) in &tsconfig.paths {
-        let Some(first_target) = targets.first() else {
+        let Some(first_target_slot) = targets.first() else {
             continue;
         };
         if !pattern.contains('*') {
             if pattern == alias {
-                return match normalize_relative_path(first_target) {
+                return match first_target_slot
+                    .as_deref()
+                    .and_then(normalize_relative_path)
+                {
                     Some(norm) => TsconfigAliasMatch::Safe(norm),
                     None => TsconfigAliasMatch::Unsafe,
                 };
@@ -704,8 +827,10 @@ fn match_tsconfig_alias(alias: &str, tsconfig: &ResolvedTsconfigPaths) -> Tsconf
         };
 
         if let Some(matched) = matched {
-            let replaced = first_target.replacen('*', matched, 1);
-            let norm = normalize_relative_path(&replaced);
+            let norm = first_target_slot.as_deref().and_then(|first_target| {
+                let replaced = first_target.replacen('*', matched, 1);
+                normalize_relative_path(&replaced)
+            });
             let score = prefix.len();
             if best_wildcard
                 .as_ref()
@@ -744,11 +869,29 @@ fn normalize_relative_path(raw: &str) -> Option<PathBuf> {
 }
 
 fn sanitize_project_relative(path: PathBuf) -> Option<PathBuf> {
-    let raw = path.to_string_lossy();
-    if raw.contains('\\') || lpm_source_config::starts_with_drive(&raw) {
-        return None;
+    // Inspect `PathBuf` components directly rather than stringifying with a
+    // backslash check so native `\` separators on Windows are accepted.
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(seg) => {
+                if seg
+                    .to_str()
+                    .is_some_and(lpm_source_config::starts_with_drive)
+                {
+                    return None;
+                }
+                normalized.push(seg);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
     }
-    let normalized = normalize_relative_path(&raw)?;
     if normalized.as_os_str().is_empty() {
         return None;
     }
@@ -794,9 +937,10 @@ pub(crate) fn resolve_slot_dir_with_tsconfig(
     if let Some(cj) = components_json {
         if slot == DestinationSlot::Styles {
             if let Some(css_file) = cj.tailwind.as_ref().and_then(|t| t.css.as_deref()) {
-                let css_path = Path::new(css_file);
+                let css_path = normalize_relative_path(css_file);
                 if let Some(parent) = css_path
-                    .parent()
+                    .as_deref()
+                    .and_then(Path::parent)
                     .filter(|p| !p.as_os_str().is_empty())
                     .and_then(|p| sanitize_project_relative(p.to_path_buf()))
                 {
@@ -938,8 +1082,8 @@ pub fn build_shadcn_alias_rewrites(components_json: &ComponentsJson) -> Vec<(Str
         .as_deref()
         .map(|s| s.trim().trim_end_matches('/'))
         .filter(|s| !s.is_empty())
-        .unwrap_or("@/lib/utils");
-    rules.push(("@/lib/utils".to_string(), utils_target.to_string()));
+        .map_or_else(|| format!("{lib_prefix}utils"), str::to_owned);
+    rules.push(("@/lib/utils".to_string(), utils_target));
     rules.push(("@/components/ui/".to_string(), ui_prefix));
     rules.push(("@/components/".to_string(), components_prefix));
     rules.push(("@/lib/".to_string(), lib_prefix));
@@ -1227,14 +1371,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tsconfig = ResolvedTsconfigPaths {
             base_url: None,
+            base_url_invalid: false,
             paths: vec![
-                ("@/*".to_string(), vec!["../outside/*".to_string()]),
+                ("@/*".to_string(), vec![Some("../outside/*".to_string())]),
                 (
                     "@components/*".to_string(),
-                    vec!["./src/components/*".to_string()],
+                    vec![Some("./src/components/*".to_string())],
                 ),
-                ("@/*/components".to_string(), vec!["./wrong/*".to_string()]),
-                ("@/ui/*".to_string(), vec!["./right/*".to_string()]),
+                (
+                    "@/*/components".to_string(),
+                    vec![Some("./wrong/*".to_string())],
+                ),
+                ("@/ui/*".to_string(), vec![Some("./right/*".to_string())]),
             ],
         };
         // Explicit escaping `@/*` must NOT fall back to `@/` default mapping.
@@ -1248,6 +1396,219 @@ mod tests {
         assert_eq!(
             resolve_alias_to_project_path(dir.path(), "@/ui/components", Some(&tsconfig)),
             Some(PathBuf::from("right/components"))
+        );
+    }
+
+    #[test]
+    fn tsconfig_monorepo_root_extends_resolves_member_subpath_and_buyer_alias() {
+        let workspace = tempfile::tempdir().unwrap();
+        let member = workspace.path().join("apps/web");
+        std::fs::create_dir_all(member.join("src/components")).unwrap();
+        std::fs::write(
+            workspace.path().join("tsconfig.base.json"),
+            r#"{
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": {
+                        "@web/*": ["apps/web/src/*"],
+                        "@other/*": ["apps/other/src/*"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("tsconfig.json"),
+            r#"{"extends":"../../tsconfig.base.json"}"#,
+        )
+        .unwrap();
+
+        let resolved =
+            load_tsconfig_paths(&member, Some(workspace.path())).expect("monorepo tsconfig loads");
+        assert_eq!(
+            resolve_alias_to_project_path(&member, "@web/ui", Some(&resolved)),
+            Some(PathBuf::from("src/ui"))
+        );
+        // Paths pointing to a sibling app outside the current member stay rejected.
+        assert!(resolve_alias_to_project_path(&member, "@other/ui", Some(&resolved)).is_none());
+        assert_eq!(
+            super::super::project::detect_buyer_alias_with_tsconfig(
+                &member,
+                &member.join("src/components"),
+                &resolved
+            )
+            .as_deref(),
+            Some("@web/components/")
+        );
+    }
+
+    #[test]
+    fn tsconfig_rejected_targets_and_invalid_base_url_block_fallback_promotion_and_shadowing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/components")).unwrap();
+
+        // Single absolute target: must NOT fall back to `@/` -> `src/`.
+        std::fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["/tmp/outside/*"]}}}"#,
+        )
+        .unwrap();
+        let resolved = load_tsconfig_paths(dir.path(), None).expect("unsafe entry retained");
+        assert!(resolve_alias_to_project_path(dir.path(), "@/ui", Some(&resolved)).is_none());
+
+        // Rejected first target must NOT promote the second target.
+        std::fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["/tmp/outside/*","./src/*"]}}}"#,
+        )
+        .unwrap();
+        let resolved = load_tsconfig_paths(dir.path(), None).expect("loaded");
+        assert!(resolve_alias_to_project_path(dir.path(), "@/ui", Some(&resolved)).is_none());
+
+        // Rejected shadowing key must still block buyer alias detection for the parent key.
+        std::fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["./src/*"],"@/components/*":["/tmp/outside/*"]}}}"#,
+        )
+        .unwrap();
+        let resolved = load_tsconfig_paths(dir.path(), None).expect("loaded");
+        assert!(
+            super::super::project::detect_buyer_alias_with_tsconfig(
+                dir.path(),
+                &dir.path().join("src/components"),
+                &resolved
+            )
+            .is_none()
+        );
+
+        // Invalid absolute `baseUrl` must invalidate non-${configDir} paths instead of falling back.
+        std::fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"/tmp/outside","paths":{"@/*":["./src/*"]}}}"#,
+        )
+        .unwrap();
+        let resolved = load_tsconfig_paths(dir.path(), None).expect("loaded");
+        assert!(resolve_alias_to_project_path(dir.path(), "@/ui", Some(&resolved)).is_none());
+
+        // Escaping relative `baseUrl` must prevent bare-alias fallback to project root.
+        std::fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"../outside"}}"#,
+        )
+        .unwrap();
+        let resolved = load_tsconfig_paths(dir.path(), None).expect("loaded");
+        assert!(resolve_alias_to_project_path(dir.path(), "utils/cn", Some(&resolved)).is_none());
+    }
+
+    #[test]
+    fn tsconfig_diamond_extends_dag_is_memoized_and_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let depth = 12;
+        for i in 0..depth {
+            let next = format!("./t{}.json", i + 1);
+            let parents = vec![next; 8];
+            let name = if i == 0 {
+                "tsconfig.json".to_string()
+            } else {
+                format!("t{i}.json")
+            };
+            std::fs::write(
+                dir.path().join(name),
+                serde_json::json!({ "extends": parents }).to_string(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.path().join(format!("t{depth}.json")),
+            r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let resolved = load_tsconfig_paths(dir.path(), None).expect("memoized diamond resolves");
+        assert_eq!(
+            resolve_alias_to_project_path(dir.path(), "@/ui", Some(&resolved)),
+            Some(PathBuf::from("src/ui"))
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "diamond extends DAG should resolve in O(V+E), took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn components_json_lenient_loader_keeps_valid_aliases_and_blank_ui_falls_back_to_components() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"~/*":["./src/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("components.json"),
+            r#"{"aliases":{"components":"~/blocks","ui":5,"lib":"~/shared"}}"#,
+        )
+        .unwrap();
+
+        let (cj, warning) = load_components_json_for_paths(dir.path());
+        let cj = cj.expect("valid aliases kept despite malformed ui");
+        assert!(
+            warning.as_deref().is_some_and(|w| w.contains("aliases.ui")),
+            "expected warning naming malformed field, got {warning:?}"
+        );
+        assert_eq!(cj.aliases.components.as_deref(), Some("~/blocks"));
+        assert_eq!(cj.aliases.lib.as_deref(), Some("~/shared"));
+
+        let tsconfig = load_tsconfig_paths(dir.path(), None);
+        let fallback = dir.path().join("components");
+        assert_eq!(
+            resolve_slot_dir_with_tsconfig(
+                dir.path(),
+                DestinationSlot::Components,
+                None,
+                Some(&cj),
+                tsconfig.as_ref(),
+                "vite",
+                &fallback
+            ),
+            dir.path().join("src/blocks")
+        );
+
+        // Blank `aliases.ui` falls back to `aliases.components + "/ui"`.
+        let blank_ui_cj = ComponentsJson {
+            aliases: ComponentsAliases {
+                components: Some("~/blocks".to_string()),
+                ui: Some("   ".to_string()),
+                lib: Some("~/shared".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_slot_dir_with_tsconfig(
+                dir.path(),
+                DestinationSlot::Ui,
+                None,
+                Some(&blank_ui_cj),
+                tsconfig.as_ref(),
+                "vite",
+                &fallback
+            ),
+            dir.path().join("src/blocks/ui")
+        );
+        // Unset `aliases.utils` defaults from `lib_prefix`, not hardcoded `@/lib/utils`.
+        let rules = build_shadcn_alias_rewrites(&blank_ui_cj);
+        assert!(
+            rules
+                .iter()
+                .any(|(f, t)| f == "@/lib/utils" && t == "~/shared/utils"),
+            "{rules:?}"
+        );
+        // Multi-component PathBuf passes `sanitize_project_relative` on every OS.
+        assert_eq!(
+            sanitize_project_relative(PathBuf::from("src").join("components").join("ui")),
+            Some(PathBuf::from("src").join("components").join("ui"))
         );
     }
 

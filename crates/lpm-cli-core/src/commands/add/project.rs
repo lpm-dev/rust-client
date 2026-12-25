@@ -199,7 +199,7 @@ pub(super) fn detect_buyer_alias_with_tsconfig(
         .paths
         .iter()
         .map(|(key, targets)| {
-            let first = targets.first().map(String::as_str);
+            let first = targets.first().and_then(Option::as_deref);
             let key = key.as_str();
             let literal = key.split('*').next().unwrap_or(key);
             let key_prefix = suffix_wildcard_prefix(key);

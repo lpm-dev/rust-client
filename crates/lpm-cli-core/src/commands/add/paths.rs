@@ -31,6 +31,19 @@ const SENSITIVE_ROOT_EXACT_FILES: &[&str] = &[
     ".envrc",
     ".gitlab-ci.yml",
     ".gitmodules",
+    ".mcp.json",
+    ".pre-commit-config.yaml",
+    "lefthook.yml",
+    "lefthook.yaml",
+    ".lefthook.yml",
+    ".lefthook.yaml",
+    ".eslintrc",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+    ".eslintrc.mjs",
+    ".eslintrc.json",
+    ".eslintrc.yml",
+    ".eslintrc.yaml",
     "tsconfig.json",
     "jsconfig.json",
     "components.json",
@@ -42,6 +55,7 @@ const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
     "vite.config.",
     "astro.config.",
     "remix.config.",
+    "react-router.config.",
     "nuxt.config.",
     "svelte.config.",
     "tailwind.config.",
@@ -105,20 +119,45 @@ pub(super) fn sensitive_root_target_reason(
         _ => None,
     };
 
+    let is_github_dir = first_os
+        .to_str()
+        .is_some_and(|s| lpm_common::names::fold_name(s).eq_ignore_ascii_case(".github"))
+        || lpm_common::project_state::is_short_name_of(
+            project_root_canonical,
+            first_os,
+            std::iter::once(".github"),
+        );
+
+    if is_github_dir && let Some(second_os) = second_os {
+        if second_os.to_str().is_some_and(|second| {
+            matches_folded_name(
+                lpm_common::names::fold_name(second).as_ref(),
+                SENSITIVE_GITHUB_SUBDIRS,
+            )
+        }) {
+            return Some("a GitHub CI workflow or action under `.github/`");
+        }
+        let github_dir = project_root_canonical.join(".github");
+        let resolved_first_dir = project_root_canonical.join(first_os);
+        if lpm_common::project_state::is_short_name_of(
+            &github_dir,
+            second_os,
+            SENSITIVE_GITHUB_SUBDIRS.iter().copied(),
+        ) || lpm_common::project_state::is_short_name_of(
+            &resolved_first_dir,
+            second_os,
+            SENSITIVE_GITHUB_SUBDIRS.iter().copied(),
+        ) {
+            return Some("a GitHub CI workflow or action under `.github/`");
+        }
+    }
+
     if let Some(first) = first_os.to_str() {
         let folded = lpm_common::names::fold_name(first);
         let folded_str = folded.as_ref();
 
         if matches_folded_name(folded_str, SENSITIVE_ROOT_DIRS) {
             return Some("a sensitive project-root configuration or hook directory");
-        }
-        if folded_str.eq_ignore_ascii_case(".github")
-            && let Some(second) = second_os.and_then(OsStr::to_str)
-        {
-            let second_folded = lpm_common::names::fold_name(second);
-            if matches_folded_name(second_folded.as_ref(), SENSITIVE_GITHUB_SUBDIRS) {
-                return Some("a GitHub CI workflow or action under `.github/`");
-            }
         }
         if matches_folded_name(folded_str, SENSITIVE_ROOT_EXACT_FILES) {
             return Some("a sensitive project-root manifest or configuration file");
@@ -144,25 +183,6 @@ pub(super) fn sensitive_root_target_reason(
     ) {
         return Some("a sensitive project-root manifest or configuration file");
     }
-    if (first_os
-        .to_str()
-        .is_some_and(|s| lpm_common::names::fold_name(s).eq_ignore_ascii_case(".github"))
-        || lpm_common::project_state::is_short_name_of(
-            project_root_canonical,
-            first_os,
-            std::iter::once(".github"),
-        ))
-        && let Some(second_os) = second_os
-    {
-        let github_dir = project_root_canonical.join(".github");
-        if lpm_common::project_state::is_short_name_of(
-            &github_dir,
-            second_os,
-            SENSITIVE_GITHUB_SUBDIRS.iter().copied(),
-        ) {
-            return Some("a GitHub CI workflow or action under `.github/`");
-        }
-    }
     if first_os.to_str().is_some_and(|s| s.contains('~'))
         && let Ok(entries) = std::fs::read_dir(project_root_canonical)
     {
@@ -185,18 +205,53 @@ pub(super) fn sensitive_root_target_reason(
     None
 }
 
+/// Returns a human-readable reason when `destination` targets a sensitive file
+/// under any of the supplied canonical roots (the project root and, when
+/// invoked from a workspace root, any workspace member root containing it).
+pub(super) fn sensitive_root_target_reason_in_roots<'a>(
+    sensitive_roots: &'a [PathBuf],
+    destination: &Path,
+) -> Option<(&'a Path, &'static str)> {
+    for root in sensitive_roots {
+        if let Some(reason) = sensitive_root_target_reason(root, destination) {
+            return Some((root.as_path(), reason));
+        }
+    }
+    None
+}
+
 /// Refuses writing to a sensitive root-level file unless `force` is set.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "helper for single-root callers and unit tests")
+)]
 pub(super) fn check_sensitive_root_write(
     project_root_canonical: &Path,
+    destination: &Path,
+    force: bool,
+) -> Result<(), LpmError> {
+    check_sensitive_root_write_in_roots(
+        &[project_root_canonical.to_path_buf()],
+        project_root_canonical,
+        destination,
+        force,
+    )
+}
+
+/// Refuses writing to a sensitive root-level file under any root in
+/// `sensitive_roots` unless `force` is set.
+pub(super) fn check_sensitive_root_write_in_roots(
+    sensitive_roots: &[PathBuf],
+    display_root: &Path,
     destination: &Path,
     force: bool,
 ) -> Result<(), LpmError> {
     if force {
         return Ok(());
     }
-    if let Some(reason) = sensitive_root_target_reason(project_root_canonical, destination) {
+    if let Some((_, reason)) = sensitive_root_target_reason_in_roots(sensitive_roots, destination) {
         let display = destination
-            .strip_prefix(project_root_canonical)
+            .strip_prefix(display_root)
             .unwrap_or(destination)
             .display();
         return Err(LpmError::SourcePackage(format!(
@@ -2154,6 +2209,11 @@ mod tests {
             ".vscode/settings.json",
             ".cursor/rules.mdc",
             ".claude/settings.json",
+            ".mcp.json",
+            "react-router.config.ts",
+            "lefthook.yml",
+            ".pre-commit-config.yaml",
+            ".eslintrc.js",
         ] {
             let dest = project.join(sensitive);
             assert!(
@@ -2183,5 +2243,53 @@ mod tests {
                 "expected `{safe}` to be allowed without --force"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sensitive_root_guard_blocks_short_name_github_with_literal_subdir_and_workspace_member_roots()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".github")).unwrap();
+        std::os::unix::fs::symlink(root.join(".github"), root.join("GITHUB~1")).unwrap();
+
+        for dest in [
+            root.join("GITHUB~1/workflows/ci.yml"),
+            root.join("GITHUB~1/actions/pwn/action.yml"),
+        ] {
+            assert!(
+                check_sensitive_root_write(&root, &dest, false).is_err(),
+                "expected `{}` to be refused without --force",
+                dest.display()
+            );
+        }
+
+        // Workspace member root reached via `--path packages/web` from workspace root.
+        let member = root.join("packages/web");
+        std::fs::create_dir_all(&member).unwrap();
+        let roots = vec![root.clone(), member.clone()];
+        assert!(
+            check_sensitive_root_write_in_roots(&roots, &root, &member.join(".env.local"), false)
+                .is_err()
+        );
+        assert!(
+            check_sensitive_root_write_in_roots(
+                &roots,
+                &root,
+                &member.join("vite.config.ts"),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            check_sensitive_root_write_in_roots(
+                &roots,
+                &root,
+                &member.join("src/Button.tsx"),
+                false
+            )
+            .is_ok()
+        );
     }
 }
