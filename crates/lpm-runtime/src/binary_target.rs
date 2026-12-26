@@ -55,6 +55,8 @@ struct BinaryHeaderCacheKey {
     mtime_secs: u64,
     mtime_nanos: u32,
     #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
     ino: u64,
     #[cfg(unix)]
     ctime_secs: i64,
@@ -81,6 +83,7 @@ impl BinaryHeaderCacheKey {
                 len: meta.len(),
                 mtime_secs: mtime.as_secs(),
                 mtime_nanos: mtime.subsec_nanos(),
+                dev: meta.dev(),
                 ino: meta.ino(),
                 ctime_secs: meta.ctime(),
                 ctime_nanos: meta.ctime_nsec(),
@@ -324,8 +327,12 @@ fn mach_o_fat_arch_for_host(
         many => {
             if translated_by_rosetta && many.contains(&"x86_64") {
                 Some("x86_64")
+            } else if let Some(exact) = many.iter().copied().find(|arch| *arch == host_arch) {
+                Some(exact)
+            } else if host_arch == "aarch64" && many.contains(&"x86_64") {
+                Some("x86_64")
             } else {
-                many.iter().copied().find(|arch| *arch == host_arch)
+                None
             }
         }
     }
@@ -424,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn mach_o_names_its_architecture_and_a_universal_binary_does_not() {
+    fn mach_o_names_its_architecture_and_empty_fat_header_returns_none() {
         let dir = tempfile::tempdir().unwrap();
         let mut arm = vec![0_u8; 32];
         arm[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);

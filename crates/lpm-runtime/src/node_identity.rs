@@ -311,6 +311,25 @@ pub(crate) fn workspace_selector_digest(
     Some(hasher.finish())
 }
 
+/// Whether `canonical` is a self-contained static native Node binary (not a
+/// launcher, shim, or dynamically-linked `libnode` executable whose shared
+/// library can change independently of the binary's own metadata).
+pub(crate) fn is_static_native_node_binary(canonical: &Path) -> bool {
+    let Ok(metadata) = canonical.metadata() else {
+        return false;
+    };
+    let environment = SelectorEnvironment::from_process();
+    matches!(
+        classify_runtime_binary(
+            canonical,
+            &metadata,
+            RuntimeKind::Node,
+            environment.has_loader_override(),
+        ),
+        RuntimeBinaryMatch::StaticBinary
+    )
+}
+
 /// Whether `executable` resolves through a version-manager shim directory or binary.
 pub(crate) fn is_version_manager_shim_for_path(
     executable: &Path,

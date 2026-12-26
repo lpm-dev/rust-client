@@ -735,475 +735,483 @@ pub fn spawn_chunked_npm_firewall_preflight(
     client: Arc<RegistryClient>,
     config: NpmFirewallChunkedPreflightConfig,
 ) -> NpmFirewallPreflightJoin {
-    let handle = tokio::spawn(async move {
-        let NpmFirewallChunkedPreflightConfig {
-            route_table,
-            mode,
-            lookup_mode,
-            policy_profile,
-            offline,
-            chunk_size,
-            bypass,
-            released_bypasses,
-            stopped,
-            pre_resolved,
-        } = config;
+    let target_platform = lpm_common::platform::TargetPlatform::effective();
+    let handle = tokio::spawn(lpm_common::platform::scope_target_platform(
+        target_platform,
+        async move {
+            let NpmFirewallChunkedPreflightConfig {
+                route_table,
+                mode,
+                lookup_mode,
+                policy_profile,
+                offline,
+                chunk_size,
+                bypass,
+                released_bypasses,
+                stopped,
+                pre_resolved,
+            } = config;
 
-        if !mode.is_enabled() {
-            while let Some(event) = selected_rx.recv().await {
-                if fetch_tx.send(event).await.is_err() {
-                    break;
-                }
-            }
-            return Ok(NpmFirewallPreflightResult::empty(mode, lookup_mode));
-        }
-        let chunk_size = chunk_size.clamp(1, MAX_FIREWALL_BATCH_PACKAGES);
-        let mut stats = NpmFirewallPreflightStats::for_mode(mode, lookup_mode);
-        stats.note_bypass_rules(&bypass);
-        let mut decisions = Vec::new();
-        let mut report_error = None;
-        let total_started = Instant::now();
-
-        if offline {
-            if matches!(mode, NpmFirewallMode::Enforce) {
-                return Err(LpmError::InstallPolicy(
-                    NPM_FIREWALL_OFFLINE_HINT.to_string(),
-                ));
-            }
-            stats.offline_skipped = true;
-            stats.checked_count = pre_resolved.len() as u64;
-            while let Some(event) = selected_rx.recv().await {
-                if npm_firewall_package_from_selected_event(
-                    &event,
-                    &route_table,
-                    client.as_ref(),
-                    lookup_mode,
-                )
-                .is_some()
-                {
-                    stats.checked_count = stats.checked_count.saturating_add(1);
-                }
-                if fetch_tx.send(event).await.is_err() {
-                    break;
-                }
-            }
-            report_error = Some(format!(
-                "{NPM_FIREWALL_OFFLINE_HINT}; continuing because monitor mode is active"
-            ));
-            stats.batch_ms = total_started.elapsed().as_millis();
-            return Ok(NpmFirewallPreflightResult {
-                failure: None,
-                stats,
-                decisions,
-                report_error,
-            });
-        }
-
-        let preflight_client = NpmFirewallPreflightClient::new(Arc::clone(&client));
-        let (monitor_cache_read_entries, monitor_cache_feature_on, monitor_cache_now_secs) =
-            if matches!(mode, NpmFirewallMode::Monitor)
-                && monitor_verdict_cache_enabled(mode, false, offline)
-            {
-                let (effective_client, ephemeral_oidc) = match preflight_client.for_mode(mode).await
-                {
-                    Ok(resolved) => resolved,
-                    Err(error) => {
-                        stats.rpc_failed = true;
-                        stats.checked_count = pre_resolved.len() as u64;
-                        while let Some(event) = selected_rx.recv().await {
-                            if npm_firewall_package_from_selected_event(
-                                &event,
-                                &route_table,
-                                client.as_ref(),
-                                lookup_mode,
-                            )
-                            .is_some()
-                            {
-                                stats.checked_count = stats.checked_count.saturating_add(1);
-                            }
-                            if fetch_tx.send(event).await.is_err() {
-                                break;
-                            }
-                        }
-                        stats.batch_ms = total_started.elapsed().as_millis();
-                        return Ok(NpmFirewallPreflightResult {
-                            failure: None,
-                            stats,
-                            decisions,
-                            report_error: Some(npm_firewall_preflight_report_error(error)),
-                        });
-                    }
-                };
-                if ephemeral_oidc {
-                    (HashMap::new(), false, 0)
-                } else {
-                    let now_secs = current_unix_secs();
-                    let entries = if let Ok(Some(target)) = monitor_verdict_cache_target(
-                        &effective_client,
-                        mode,
-                        lookup_mode,
-                        policy_profile,
-                    ) {
-                        tokio::task::spawn_blocking(move || {
-                            read_monitor_verdict_cache(&target, now_secs)
-                        })
-                        .await
-                        .unwrap_or_default()
-                    } else {
-                        HashMap::new()
-                    };
-                    (entries, true, now_secs)
-                }
-            } else {
-                (HashMap::new(), false, 0)
-            };
-
-        let pre_resolved_releases: HashSet<(String, String)> = pre_resolved
-            .iter()
-            .map(|package| (package.name.clone(), package.version.clone()))
-            .collect();
-        let dispatch = FirewallChunkDispatch {
-            fetch_tx: &fetch_tx,
-            client: &preflight_client,
-            mode,
-            policy_profile,
-            bypass: &bypass,
-            released_bypasses: &released_bypasses,
-            pre_resolved: &pre_resolved_releases,
-        };
-        let hold_for_verdict = mode.disables_tarball_prefetch();
-        let mut chunk = FirewallSelectedChunk::with_capacity(chunk_size);
-        let mut seen_verdicts: HashMap<StreamVerdictKey, StreamVerdictState> = HashMap::new();
-        let mut receiver_closed = false;
-        let mut tasks = tokio::task::JoinSet::new();
-        let mut idle_flush_deadline: Option<tokio::time::Instant> = None;
-        let mut monitor_cache_additions = Vec::new();
-        let mut monitor_cache_removals = Vec::new();
-        // After an enforced block, or a failed request, the install fails, so
-        // later chunks are still checked to name every blocked package, but
-        // nothing more downloads.
-        let mut blocked = false;
-        let mut failure: Option<LpmError> = None;
-        // What rules lifted in chunks held back from download.
-        let mut held_bypassed = Vec::new();
-        // Uncovered events buffered while earlier public-registry chunks are
-        // still awaiting Enforce verdicts; released only once in-flight chunks
-        // settle clean and discarded on any block or preflight failure.
-        let mut held_uncovered_events: Vec<lpm_resolver::SelectedPackageEvent> = Vec::new();
-        // Versions resolved before streaming started go out with the
-        // resolver's first versions, a chunk at a time.
-        let mut seeds = pre_resolved.into_iter();
-
-        loop {
-            if (blocked || failure.is_some())
-                && let Some(stopped) = &stopped
-            {
-                stopped.cancel();
-            }
-            // A full chunk goes out at once, and every chunk once the
-            // resolver is done; a partial one waits for its first versions.
-            loop {
-                while chunk.verdict_packages.len() < chunk_size {
-                    let Some(package) = seeds.next() else {
+            if !mode.is_enabled() {
+                while let Some(event) = selected_rx.recv().await {
+                    if fetch_tx.send(event).await.is_err() {
                         break;
-                    };
-                    if let std::collections::hash_map::Entry::Vacant(slot) =
-                        seen_verdicts.entry(stream_verdict_key(&package))
-                    {
-                        slot.insert(StreamVerdictState::Pending(Vec::new()));
-                        chunk.verdict_packages.push(package);
                     }
                 }
-                let ready = chunk.len() >= chunk_size || (receiver_closed && !chunk.is_empty());
-                if !ready || tasks.len() >= MAX_FIREWALL_INFLIGHT_CHUNKS {
-                    break;
-                }
-                spawn_or_release_firewall_chunk(
-                    &mut chunk,
-                    &dispatch,
-                    blocked || failure.is_some(),
-                    &mut stats,
-                    &mut tasks,
-                    &mut held_uncovered_events,
-                )
-                .await;
-                idle_flush_deadline = None;
+                return Ok(NpmFirewallPreflightResult::empty(mode, lookup_mode));
             }
-            if receiver_closed && tasks.is_empty() && chunk.is_empty() && seeds.len() == 0 {
-                break;
-            }
-            let can_recv = !receiver_closed
-                && (tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS
-                    || chunk.verdict_packages.len() < MAX_FIREWALL_BATCH_PACKAGES);
-            let idle_deadline_active = (!chunk.is_empty()
-                && tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS
-                && !receiver_closed)
-                .then_some(idle_flush_deadline)
-                .flatten();
+            let chunk_size = chunk_size.clamp(1, MAX_FIREWALL_BATCH_PACKAGES);
+            let mut stats = NpmFirewallPreflightStats::for_mode(mode, lookup_mode);
+            stats.note_bypass_rules(&bypass);
+            let mut decisions = Vec::new();
+            let mut report_error = None;
+            let total_started = Instant::now();
 
-            tokio::select! {
-                event = selected_rx.recv(), if can_recv => {
-                    match event {
-                        Some(event) => {
-                            let outcome = record_firewall_stream_event(
-                                &mut chunk,
-                                &mut seen_verdicts,
-                                event,
-                                &route_table,
-                                client.as_ref(),
-                                lookup_mode,
-                                hold_for_verdict,
-                                monitor_cache_feature_on.then_some(&monitor_cache_read_entries),
-                                monitor_cache_now_secs,
-                                &mut stats,
-                            );
-                            match outcome {
-                                StreamEventAction::ReleaseImmediate(released) => {
-                                    if !(blocked || failure.is_some()) {
-                                        let _ = fetch_tx.send(*released).await;
-                                    }
-                                }
-                                StreamEventAction::HandOffLifted(released, lifted) => {
-                                    if !(blocked || failure.is_some()) {
-                                        let delivered = hand_off_firewall_events(
-                                            &fetch_tx,
-                                            vec![*released],
-                                            std::slice::from_ref(lifted.as_ref()),
-                                            mode,
-                                            &released_bypasses,
-                                        )
-                                        .await;
-                                        if delivered.first().copied() == Some(false) {
-                                            failure.get_or_insert_with(|| {
-                                                LpmError::Internal(
-                                                    "npm firewall preflight couldn't hand a version a bypass rule let through to the download, which has stopped".into(),
-                                                )
-                                            });
-                                        }
-                                    }
-                                }
-                                StreamEventAction::BufferedOrHeld => {}
-                            }
-                            if idle_flush_deadline.is_none() && !chunk.is_empty() {
-                                idle_flush_deadline =
-                                    Some(tokio::time::Instant::now() + STREAM_CHUNK_IDLE_FLUSH);
-                            }
-                            if tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS
-                                && chunk.len() >= chunk_size
-                            {
-                                spawn_or_release_firewall_chunk(
-                                    &mut chunk,
-                                    &dispatch,
-                                    blocked || failure.is_some(),
-                                    &mut stats,
-                                    &mut tasks,
-                                    &mut held_uncovered_events,
-                                )
-                                .await;
-                                idle_flush_deadline = None;
-                            }
-                        }
-                        None => {
-                            receiver_closed = true;
-                            idle_flush_deadline = None;
-                            if tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS && !chunk.is_empty() {
-                                spawn_or_release_firewall_chunk(
-                                    &mut chunk,
-                                    &dispatch,
-                                    blocked || failure.is_some(),
-                                    &mut stats,
-                                    &mut tasks,
-                                    &mut held_uncovered_events,
-                                )
-                                .await;
-                            }
-                        }
+            if offline {
+                if matches!(mode, NpmFirewallMode::Enforce) {
+                    return Err(LpmError::InstallPolicy(
+                        NPM_FIREWALL_OFFLINE_HINT.to_string(),
+                    ));
+                }
+                stats.offline_skipped = true;
+                stats.checked_count = pre_resolved.len() as u64;
+                while let Some(event) = selected_rx.recv().await {
+                    if npm_firewall_package_from_selected_event(
+                        &event,
+                        &route_table,
+                        client.as_ref(),
+                        lookup_mode,
+                    )
+                    .is_some()
+                    {
+                        stats.checked_count = stats.checked_count.saturating_add(1);
+                    }
+                    if fetch_tx.send(event).await.is_err() {
+                        break;
                     }
                 }
-                () = async {
-                    if let Some(deadline) = idle_deadline_active {
-                        tokio::time::sleep_until(deadline).await;
-                    }
-                }, if idle_deadline_active.is_some() => {
-                    idle_flush_deadline = None;
-                    if tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS && !chunk.is_empty() {
-                        spawn_or_release_firewall_chunk(
-                            &mut chunk,
-                            &dispatch,
-                            blocked || failure.is_some(),
-                            &mut stats,
-                            &mut tasks,
-                            &mut held_uncovered_events,
-                        )
-                        .await;
-                    }
-                }
-                joined = tasks.join_next(), if !tasks.is_empty() => {
-                    let mut chunk_result = match joined
-                        .ok_or_else(|| LpmError::Internal("npm firewall chunk task ended unexpectedly".into()))?
-                        .map_err(|error| LpmError::Internal(format!("npm firewall chunk task panicked: {error}")))?
-                    {
-                        Ok(chunk_result) => chunk_result,
-                        Err(error) => {
-                            failure.get_or_insert(error);
-                            held_uncovered_events.clear();
-                            if tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS
-                                && !chunk.is_empty()
-                                && (receiver_closed || chunk.len() >= chunk_size)
-                            {
-                                spawn_or_release_firewall_chunk(
-                                    &mut chunk,
-                                    &dispatch,
-                                    blocked || failure.is_some(),
-                                    &mut stats,
-                                    &mut tasks,
-                                    &mut held_uncovered_events,
-                                )
-                                .await;
-                                idle_flush_deadline = None;
+                report_error = Some(format!(
+                    "{NPM_FIREWALL_OFFLINE_HINT}; continuing because monitor mode is active"
+                ));
+                stats.batch_ms = total_started.elapsed().as_millis();
+                return Ok(NpmFirewallPreflightResult {
+                    failure: None,
+                    stats,
+                    decisions,
+                    report_error,
+                });
+            }
+
+            let preflight_client = NpmFirewallPreflightClient::new(Arc::clone(&client));
+            let (monitor_cache_read_entries, monitor_cache_feature_on, monitor_cache_now_secs) =
+                if matches!(mode, NpmFirewallMode::Monitor)
+                    && monitor_verdict_cache_enabled(mode, false, offline)
+                {
+                    let (effective_client, ephemeral_oidc) =
+                        match preflight_client.for_mode(mode).await {
+                            Ok(resolved) => resolved,
+                            Err(error) => {
+                                stats.rpc_failed = true;
+                                stats.checked_count = pre_resolved.len() as u64;
+                                while let Some(event) = selected_rx.recv().await {
+                                    if npm_firewall_package_from_selected_event(
+                                        &event,
+                                        &route_table,
+                                        client.as_ref(),
+                                        lookup_mode,
+                                    )
+                                    .is_some()
+                                    {
+                                        stats.checked_count = stats.checked_count.saturating_add(1);
+                                    }
+                                    if fetch_tx.send(event).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                stats.batch_ms = total_started.elapsed().as_millis();
+                                return Ok(NpmFirewallPreflightResult {
+                                    failure: None,
+                                    stats,
+                                    decisions,
+                                    report_error: Some(npm_firewall_preflight_report_error(error)),
+                                });
                             }
-                            continue;
-                        }
-                    };
-                    if monitor_cache_feature_on
-                        && let Some(response) = chunk_result.response.as_ref()
-                    {
-                        collect_monitor_cache_updates(
-                            &chunk_result.verdict_packages,
-                            response,
+                        };
+                    if ephemeral_oidc {
+                        (HashMap::new(), false, 0)
+                    } else {
+                        let now_secs = current_unix_secs();
+                        let entries = if let Ok(Some(target)) = monitor_verdict_cache_target(
+                            &effective_client,
+                            mode,
                             lookup_mode,
-                            monitor_cache_now_secs,
-                            true,
-                            &mut monitor_cache_additions,
-                            &mut monitor_cache_removals,
-                        );
+                            policy_profile,
+                        ) {
+                            tokio::task::spawn_blocking(move || {
+                                read_monitor_verdict_cache(&target, now_secs)
+                            })
+                            .await
+                            .unwrap_or_default()
+                        } else {
+                            HashMap::new()
+                        };
+                        (entries, true, now_secs)
                     }
-                    // Attach any duplicate events that arrived while this chunk
-                    // was in flight so they receive identical release/block/bypass
-                    // handoff handling.
-                    let settled_keys: Vec<StreamVerdictKey> = chunk_result
-                        .verdict_packages
-                        .iter()
-                        .map(stream_verdict_key)
-                        .collect();
-                    for key in &settled_keys {
-                        if let Some(StreamVerdictState::Pending(deferred)) =
-                            seen_verdicts.get_mut(key)
+                } else {
+                    (HashMap::new(), false, 0)
+                };
+
+            let pre_resolved_releases: HashSet<(String, String)> = pre_resolved
+                .iter()
+                .map(|package| (package.name.clone(), package.version.clone()))
+                .collect();
+            let dispatch = FirewallChunkDispatch {
+                fetch_tx: &fetch_tx,
+                client: &preflight_client,
+                mode,
+                policy_profile,
+                bypass: &bypass,
+                released_bypasses: &released_bypasses,
+                pre_resolved: &pre_resolved_releases,
+            };
+            let hold_for_verdict = mode.disables_tarball_prefetch();
+            let mut chunk = FirewallSelectedChunk::with_capacity(chunk_size);
+            let mut seen_verdicts: HashMap<StreamVerdictKey, StreamVerdictState> = HashMap::new();
+            let mut receiver_closed = false;
+            let mut tasks = tokio::task::JoinSet::new();
+            let mut idle_flush_deadline: Option<tokio::time::Instant> = None;
+            let mut monitor_cache_additions = Vec::new();
+            let mut monitor_cache_removals = Vec::new();
+            // After an enforced block, or a failed request, the install fails, so
+            // later chunks are still checked to name every blocked package, but
+            // nothing more downloads.
+            let mut blocked = false;
+            let mut failure: Option<LpmError> = None;
+            // What rules lifted in chunks held back from download.
+            let mut held_bypassed = Vec::new();
+            // Uncovered events buffered while earlier public-registry chunks are
+            // still awaiting Enforce verdicts; released only once in-flight chunks
+            // settle clean and discarded on any block or preflight failure.
+            let mut held_uncovered_events: Vec<lpm_resolver::SelectedPackageEvent> = Vec::new();
+            // Versions resolved before streaming started go out with the
+            // resolver's first versions, a chunk at a time.
+            let mut seeds = pre_resolved.into_iter();
+
+            loop {
+                if (blocked || failure.is_some())
+                    && let Some(stopped) = &stopped
+                {
+                    stopped.cancel();
+                }
+                // A full chunk goes out at once, and every chunk once the
+                // resolver is done; a partial one waits for its first versions.
+                loop {
+                    while chunk.verdict_packages.len() < chunk_size {
+                        let Some(package) = seeds.next() else {
+                            break;
+                        };
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            seen_verdicts.entry(stream_verdict_key(&package))
                         {
-                            chunk_result.events.append(deferred);
+                            slot.insert(StreamVerdictState::Pending(Vec::new()));
+                            chunk.verdict_packages.push(package);
                         }
                     }
-                    let applied = apply_firewall_chunk_result(
-                        chunk_result,
+                    let ready = chunk.len() >= chunk_size || (receiver_closed && !chunk.is_empty());
+                    if !ready || tasks.len() >= MAX_FIREWALL_INFLIGHT_CHUNKS {
+                        break;
+                    }
+                    spawn_or_release_firewall_chunk(
+                        &mut chunk,
                         &dispatch,
                         blocked || failure.is_some(),
                         &mut stats,
-                        &mut decisions,
-                        &mut held_bypassed,
-                        &mut report_error,
+                        &mut tasks,
+                        &mut held_uncovered_events,
                     )
                     .await;
-                    blocked |= applied.blocks;
-                    for key in settled_keys {
-                        if applied
-                            .blocked_coords
-                            .get(key.0.as_str())
-                            .is_some_and(|versions| versions.contains(key.1.as_str()))
-                        {
-                            seen_verdicts.insert(key, StreamVerdictState::Blocked);
-                        } else {
-                            let lifted = applied
-                                .lifted_by_coord
-                                .get(key.0.as_str())
-                                .and_then(|versions| versions.get(key.1.as_str()))
-                                .cloned()
-                                .map(Box::new);
-                            seen_verdicts.insert(key, StreamVerdictState::Allowed(lifted));
+                    idle_flush_deadline = None;
+                }
+                if receiver_closed && tasks.is_empty() && chunk.is_empty() && seeds.len() == 0 {
+                    break;
+                }
+                let can_recv = !receiver_closed
+                    && (tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS
+                        || chunk.verdict_packages.len() < MAX_FIREWALL_BATCH_PACKAGES);
+                let idle_deadline_active = (!chunk.is_empty()
+                    && tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS
+                    && !receiver_closed)
+                    .then_some(idle_flush_deadline)
+                    .flatten();
+
+                tokio::select! {
+                    event = selected_rx.recv(), if can_recv => {
+                        match event {
+                            Some(event) => {
+                                let outcome = record_firewall_stream_event(
+                                    &mut chunk,
+                                    &mut seen_verdicts,
+                                    event,
+                                    &route_table,
+                                    client.as_ref(),
+                                    lookup_mode,
+                                    hold_for_verdict,
+                                    monitor_cache_feature_on.then_some(&monitor_cache_read_entries),
+                                    monitor_cache_now_secs,
+                                    &mut stats,
+                                );
+                                match outcome {
+                                    StreamEventAction::ReleaseImmediate(released) => {
+                                        if !(blocked || failure.is_some()) {
+                                            let _ = fetch_tx.send(*released).await;
+                                        }
+                                    }
+                                    StreamEventAction::HandOffLifted(released, lifted) => {
+                                        if !(blocked || failure.is_some()) {
+                                            let delivered = hand_off_firewall_events(
+                                                &fetch_tx,
+                                                vec![*released],
+                                                std::slice::from_ref(lifted.as_ref()),
+                                                mode,
+                                                &released_bypasses,
+                                            )
+                                            .await;
+                                            if delivered.first().copied() == Some(false) {
+                                                failure.get_or_insert_with(|| {
+                                                    LpmError::Internal(
+                                                        "npm firewall preflight couldn't hand a version a bypass rule let through to the download, which has stopped".into(),
+                                                    )
+                                                });
+                                            }
+                                        }
+                                    }
+                                    StreamEventAction::BufferedOrHeld => {}
+                                }
+                                if idle_flush_deadline.is_none() && !chunk.is_empty() {
+                                    idle_flush_deadline =
+                                        Some(tokio::time::Instant::now() + STREAM_CHUNK_IDLE_FLUSH);
+                                }
+                                if tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS
+                                    && chunk.len() >= chunk_size
+                                {
+                                    spawn_or_release_firewall_chunk(
+                                        &mut chunk,
+                                        &dispatch,
+                                        blocked || failure.is_some(),
+                                        &mut stats,
+                                        &mut tasks,
+                                        &mut held_uncovered_events,
+                                    )
+                                    .await;
+                                    idle_flush_deadline = None;
+                                }
+                            }
+                            None => {
+                                receiver_closed = true;
+                                idle_flush_deadline = None;
+                                if tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS && !chunk.is_empty() {
+                                    spawn_or_release_firewall_chunk(
+                                        &mut chunk,
+                                        &dispatch,
+                                        blocked || failure.is_some(),
+                                        &mut stats,
+                                        &mut tasks,
+                                        &mut held_uncovered_events,
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                     }
-                    if applied.lifted_version_not_handed_off {
-                        failure.get_or_insert_with(|| {
-                            LpmError::Internal(
-                                "npm firewall preflight couldn't hand a version a bypass rule let through to the download, which has stopped".into(),
+                    () = async {
+                        if let Some(deadline) = idle_deadline_active {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if idle_deadline_active.is_some() => {
+                        idle_flush_deadline = None;
+                        if tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS && !chunk.is_empty() {
+                            spawn_or_release_firewall_chunk(
+                                &mut chunk,
+                                &dispatch,
+                                blocked || failure.is_some(),
+                                &mut stats,
+                                &mut tasks,
+                                &mut held_uncovered_events,
                             )
-                        });
+                            .await;
+                        }
                     }
-                    if tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS
-                        && !chunk.is_empty()
-                        && (receiver_closed || chunk.len() >= chunk_size)
-                    {
-                        spawn_or_release_firewall_chunk(
-                            &mut chunk,
+                    joined = tasks.join_next(), if !tasks.is_empty() => {
+                        let mut chunk_result = match joined
+                            .ok_or_else(|| LpmError::Internal("npm firewall chunk task ended unexpectedly".into()))?
+                            .map_err(|error| LpmError::Internal(format!("npm firewall chunk task panicked: {error}")))?
+                        {
+                            Ok(chunk_result) => chunk_result,
+                            Err(error) => {
+                                failure.get_or_insert(error);
+                                held_uncovered_events.clear();
+                                if tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS
+                                    && !chunk.is_empty()
+                                    && (receiver_closed || chunk.len() >= chunk_size)
+                                {
+                                    spawn_or_release_firewall_chunk(
+                                        &mut chunk,
+                                        &dispatch,
+                                        blocked || failure.is_some(),
+                                        &mut stats,
+                                        &mut tasks,
+                                        &mut held_uncovered_events,
+                                    )
+                                    .await;
+                                    idle_flush_deadline = None;
+                                }
+                                continue;
+                            }
+                        };
+                        if monitor_cache_feature_on
+                            && let Some(response) = chunk_result.response.as_ref()
+                        {
+                            collect_monitor_cache_updates(
+                                &chunk_result.verdict_packages,
+                                response,
+                                lookup_mode,
+                                monitor_cache_now_secs,
+                                true,
+                                &mut monitor_cache_additions,
+                                &mut monitor_cache_removals,
+                            );
+                        }
+                        // Attach any duplicate events that arrived while this chunk
+                        // was in flight so they receive identical release/block/bypass
+                        // handoff handling.
+                        let settled_keys: Vec<StreamVerdictKey> = chunk_result
+                            .verdict_packages
+                            .iter()
+                            .map(stream_verdict_key)
+                            .collect();
+                        for key in &settled_keys {
+                            if let Some(StreamVerdictState::Pending(deferred)) =
+                                seen_verdicts.get_mut(key)
+                            {
+                                chunk_result.events.append(deferred);
+                            }
+                        }
+                        let applied = apply_firewall_chunk_result(
+                            chunk_result,
                             &dispatch,
                             blocked || failure.is_some(),
                             &mut stats,
-                            &mut tasks,
-                            &mut held_uncovered_events,
+                            &mut decisions,
+                            &mut held_bypassed,
+                            &mut report_error,
                         )
                         .await;
-                        idle_flush_deadline = None;
+                        blocked |= applied.blocks;
+                        for key in settled_keys {
+                            if applied
+                                .blocked_coords
+                                .get(key.0.as_str())
+                                .is_some_and(|versions| versions.contains(key.1.as_str()))
+                            {
+                                seen_verdicts.insert(key, StreamVerdictState::Blocked);
+                            } else {
+                                let lifted = applied
+                                    .lifted_by_coord
+                                    .get(key.0.as_str())
+                                    .and_then(|versions| versions.get(key.1.as_str()))
+                                    .cloned()
+                                    .map(Box::new);
+                                seen_verdicts.insert(key, StreamVerdictState::Allowed(lifted));
+                            }
+                        }
+                        if applied.lifted_version_not_handed_off {
+                            failure.get_or_insert_with(|| {
+                                LpmError::Internal(
+                                    "npm firewall preflight couldn't hand a version a bypass rule let through to the download, which has stopped".into(),
+                                )
+                            });
+                        }
+                        if tasks.len() < MAX_FIREWALL_INFLIGHT_CHUNKS
+                            && !chunk.is_empty()
+                            && (receiver_closed || chunk.len() >= chunk_size)
+                        {
+                            spawn_or_release_firewall_chunk(
+                                &mut chunk,
+                                &dispatch,
+                                blocked || failure.is_some(),
+                                &mut stats,
+                                &mut tasks,
+                                &mut held_uncovered_events,
+                            )
+                            .await;
+                            idle_flush_deadline = None;
+                        }
+                        if blocked || failure.is_some() {
+                            held_uncovered_events.clear();
+                        } else if tasks.is_empty() && !held_uncovered_events.is_empty() {
+                            release_firewall_events(&fetch_tx, held_uncovered_events.drain(..)).await;
+                        }
                     }
-                    if blocked || failure.is_some() {
-                        held_uncovered_events.clear();
-                    } else if tasks.is_empty() && !held_uncovered_events.is_empty() {
-                        release_firewall_events(&fetch_tx, held_uncovered_events.drain(..)).await;
-                    }
-                }
-                else => {
-                    if receiver_closed && tasks.is_empty() && chunk.is_empty() && seeds.len() == 0 {
-                        break;
+                    else => {
+                        if receiver_closed && tasks.is_empty() && chunk.is_empty() && seeds.len() == 0 {
+                            break;
+                        }
                     }
                 }
             }
-        }
 
-        if blocked || failure.is_some() {
-            if let Some(stopped) = &stopped {
-                stopped.cancel();
+            if blocked || failure.is_some() {
+                if let Some(stopped) = &stopped {
+                    stopped.cancel();
+                }
+                held_uncovered_events.clear();
+            } else if !held_uncovered_events.is_empty() {
+                release_firewall_events(&fetch_tx, held_uncovered_events.drain(..)).await;
             }
-            held_uncovered_events.clear();
-        } else if !held_uncovered_events.is_empty() {
-            release_firewall_events(&fetch_tx, held_uncovered_events.drain(..)).await;
-        }
 
-        if monitor_cache_feature_on
-            && (!monitor_cache_additions.is_empty() || !monitor_cache_removals.is_empty())
-            && let Ok((effective_client, false)) = preflight_client.for_mode(mode).await
-            && let Ok(Some(write_target)) =
-                monitor_verdict_cache_target(&effective_client, mode, lookup_mode, policy_profile)
-        {
-            let write_now = current_unix_secs();
-            let _ = tokio::task::spawn_blocking(move || {
-                update_monitor_verdict_cache(
-                    &write_target,
-                    monitor_cache_additions,
-                    monitor_cache_removals,
-                    write_now,
-                );
+            if monitor_cache_feature_on
+                && (!monitor_cache_additions.is_empty() || !monitor_cache_removals.is_empty())
+                && let Ok((effective_client, false)) = preflight_client.for_mode(mode).await
+                && let Ok(Some(write_target)) = monitor_verdict_cache_target(
+                    &effective_client,
+                    mode,
+                    lookup_mode,
+                    policy_profile,
+                )
+            {
+                let write_now = current_unix_secs();
+                let _ = tokio::task::spawn_blocking(move || {
+                    update_monitor_verdict_cache(
+                        &write_target,
+                        monitor_cache_additions,
+                        monitor_cache_removals,
+                        write_now,
+                    );
+                })
+                .await;
+            }
+
+            let failure = match failure {
+                Some(error) if blocked => {
+                    stats.unchecked_reason = Some(error.to_string());
+                    None
+                }
+                failure => failure,
+            };
+            // A block names every version a rule lifted, downloaded or not;
+            // otherwise only what was released to download was let through.
+            if blocked {
+                stats.bypassed.append(&mut held_bypassed);
+            }
+            stats.batch_ms = total_started.elapsed().as_millis();
+            Ok(NpmFirewallPreflightResult {
+                stats,
+                decisions,
+                report_error,
+                failure,
             })
-            .await;
-        }
-
-        let failure = match failure {
-            Some(error) if blocked => {
-                stats.unchecked_reason = Some(error.to_string());
-                None
-            }
-            failure => failure,
-        };
-        // A block names every version a rule lifted, downloaded or not;
-        // otherwise only what was released to download was let through.
-        if blocked {
-            stats.bypassed.append(&mut held_bypassed);
-        }
-        stats.batch_ms = total_started.elapsed().as_millis();
-        Ok(NpmFirewallPreflightResult {
-            stats,
-            decisions,
-            report_error,
-            failure,
-        })
-    });
+        },
+    ));
     NpmFirewallPreflightJoin {
         handle: Some(handle),
     }

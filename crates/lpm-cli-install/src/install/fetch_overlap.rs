@@ -555,9 +555,12 @@ pub(super) fn spawn_fetch_overlap_dispatcher(
 
         FetchOverlapDrain { outcomes, stats }
     };
-    let handle = tokio::spawn(task.instrument(
-        tracing::debug_span!(target: "lpm_install_timeline", "selected_fetch_dispatch"),
-    ));
+    let target_platform = lpm_common::platform::TargetPlatform::effective();
+    let handle = tokio::spawn(
+        lpm_common::platform::scope_target_platform(target_platform, task).instrument(
+            tracing::debug_span!(target: "lpm_install_timeline", "selected_fetch_dispatch"),
+        ),
+    );
 
     FetchOverlapJoin {
         handle: Some(handle),
@@ -666,9 +669,12 @@ pub(super) fn spawn_workspace_fetch_overlap_dispatcher(
 
         FetchOverlapDrain { outcomes, stats }
     };
-    let handle = tokio::spawn(task.instrument(
-        tracing::debug_span!(target: "lpm_install_timeline", "workspace_fetch_dispatch"),
-    ));
+    let target_platform = lpm_common::platform::TargetPlatform::effective();
+    let handle = tokio::spawn(
+        lpm_common::platform::scope_target_platform(target_platform, task).instrument(
+            tracing::debug_span!(target: "lpm_install_timeline", "workspace_fetch_dispatch"),
+        ),
+    );
 
     FetchOverlapJoin {
         handle: Some(handle),
@@ -950,9 +956,12 @@ pub(super) fn spawn_fetch_overlap_for_packages_with_fused_specs(
 
         FetchOverlapDrain { outcomes, stats }
     };
-    let handle = tokio::spawn(task.instrument(
-        tracing::debug_span!(target: "lpm_install_timeline", "package_fetch_dispatch"),
-    ));
+    let target_platform = lpm_common::platform::TargetPlatform::effective();
+    let handle = tokio::spawn(
+        lpm_common::platform::scope_target_platform(target_platform, task).instrument(
+            tracing::debug_span!(target: "lpm_install_timeline", "package_fetch_dispatch"),
+        ),
+    );
 
     FetchOverlapJoin {
         handle: Some(handle),

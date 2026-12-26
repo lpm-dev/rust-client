@@ -1162,6 +1162,8 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                     include_optional_dependencies: true,
                                     policy: resolver_policy.clone(),
                                     selected_package_tx: selected_package_tx.clone(),
+                                    target_platform:
+                                        lpm_common::platform::TargetPlatform::effective(),
                                 },
                             )
                             .await?;

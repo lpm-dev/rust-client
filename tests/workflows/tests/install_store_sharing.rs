@@ -1579,7 +1579,7 @@ async fn install_selects_optional_dependency_matching_active_node_binary_archite
         .await;
 
     let project = TempProject::empty(
-        r#"{"name":"rosetta-app","version":"1.0.0","dependencies":{"native-host":"1.0.0"}}"#,
+        r#"{"name":"rosetta-app","version":"1.0.0","scripts":{"hi":"echo hello"},"dependencies":{"native-host":"1.0.0"}}"#,
     );
     let fake_bin = tempfile::tempdir().unwrap();
     let node_name = if cfg!(windows) { "node.exe" } else { "node" };
@@ -1624,6 +1624,52 @@ async fn install_selects_optional_dependency_matching_active_node_binary_archite
     assert!(
         !dep_parent.join(&unexpected_host).exists(),
         "did not expect host-arch {unexpected_host} when active Node is {opposite_cpu}"
+    );
+
+    // 1b. `lpm run` with strict dependency freshness check must agree with the cross-arch install.
+    let run_out = lpm_with_registry(&project, &registry.url())
+        .env("PATH", &test_path)
+        .env("LPM_VERIFY_DEPS_BEFORE_RUN", "error")
+        .args(["run", "hi"])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "lpm run under LPM_VERIFY_DEPS_BEFORE_RUN=error must treat cross-arch install as fresh: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    // 1c. `lpm fetch` followed by `lpm install --offline` in a fresh home must fetch the active Node's arch.
+    let fresh_home = tempfile::tempdir().unwrap();
+    let fetch_out = lpm_with_registry(&project, &registry.url())
+        .env("HOME", fresh_home.path())
+        .env("LPM_HOME", fresh_home.path().join(".lpm"))
+        .env("PATH", &test_path)
+        .args(["fetch"])
+        .output()
+        .unwrap();
+    assert!(
+        fetch_out.status.success(),
+        "lpm fetch should succeed for cross-arch Node: {}",
+        String::from_utf8_lossy(&fetch_out.stderr)
+    );
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let offline_out = lpm_with_registry(&project, &registry.url())
+        .env("HOME", fresh_home.path())
+        .env("LPM_HOME", fresh_home.path().join(".lpm"))
+        .env("PATH", &test_path)
+        .args([
+            "install",
+            "--offline",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        offline_out.status.success(),
+        "lpm install --offline after lpm fetch must succeed for cross-arch Node: {}",
+        String::from_utf8_lossy(&offline_out.stderr)
     );
 
     // 2. Swap active node binary to host_cpu — install state must invalidate (no stale fast-lane hit).

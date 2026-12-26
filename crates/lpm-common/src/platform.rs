@@ -1087,13 +1087,15 @@ std::thread_local! {
     static SYNC_TARGET_PLATFORM: std::cell::Cell<Option<TargetPlatform>> = const { std::cell::Cell::new(None) };
 }
 
-/// Current scoped target platform, if an async or sync scope is active.
+/// Current scoped target platform, if a sync or async scope is active.
+/// Sync scopes take precedence over an enclosing async task-local so
+/// `with_sync_target_platform` inside a scoped task overrides cleanly.
 #[inline]
 pub fn current_scoped_target_platform() -> Option<TargetPlatform> {
-    if let Ok(target) = SCOPED_TARGET_PLATFORM.try_with(|target| *target) {
+    if let Some(target) = SYNC_TARGET_PLATFORM.with(std::cell::Cell::get) {
         return Some(target);
     }
-    SYNC_TARGET_PLATFORM.with(std::cell::Cell::get)
+    SCOPED_TARGET_PLATFORM.try_with(|target| *target).ok()
 }
 
 /// Scope `target` as the effective [`TargetPlatform`] for the duration of `fut`.
