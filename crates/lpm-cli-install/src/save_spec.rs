@@ -204,19 +204,114 @@ pub struct SaveSpecDecision {
 ///
 /// Reject unknown protocols and source specifications that this CLI argument
 /// path cannot preserve. Supported local workspace requests remain explicit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveSpecContext {
+    Project,
+    Global,
+}
+
 pub fn parse_user_save_intent(spec: &str) -> Result<(String, UserSaveIntent), LpmError> {
-    reject_unsupported_cli_source_spec(spec)?;
+    reject_unsupported_cli_source_spec(spec, SaveSpecContext::Project)?;
     parse_save_intent(spec).map_err(SaveIntentError::into_usage)
 }
 
-fn reject_unsupported_cli_source_spec(spec: &str) -> Result<(), LpmError> {
+/// Like [`parse_user_save_intent`], for global install/update commands where
+/// `package.json` dependency edits do not apply.
+pub fn parse_global_save_intent(spec: &str) -> Result<(String, UserSaveIntent), LpmError> {
+    reject_unsupported_cli_source_spec(spec, SaveSpecContext::Global)?;
+    parse_save_intent(spec).map_err(SaveIntentError::into_usage)
+}
+
+fn format_manifest_entry_hint(manifest_spec: &str) -> String {
+    let encoded =
+        serde_json::to_string(manifest_spec).unwrap_or_else(|_| format!("\"{manifest_spec}\""));
+    format!("Add `\"<pkg>\": {encoded}` to `dependencies` in package.json and run `lpm install`.")
+}
+
+fn looks_like_scp_git_url(spec: &str) -> bool {
+    if spec.starts_with('@') {
+        return false;
+    }
+    let Some((user, rest)) = spec.split_once('@') else {
+        return false;
+    };
+    if user.is_empty() || user.contains(['/', '\\', ':']) {
+        return false;
+    }
+    let Some((host, path)) = rest.split_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && host.contains('.')
+        && !host.contains(['/', '\\', '@'])
+        && !path.is_empty()
+        && !path.starts_with("//")
+        && !path.starts_with("./")
+        && !path.starts_with("../")
+        && (path.contains('/') || path.ends_with(".git"))
+}
+
+fn reject_unsupported_cli_source_spec(
+    spec: &str,
+    context: SaveSpecContext,
+) -> Result<(), LpmError> {
+    let redacted = lpm_resolver::spec_without_url_secrets(spec);
+    let sanitized = lpm_common::sanitize_terminal_inline(&redacted);
+    let command_hint = |project_msg: String, label: &str| -> LpmError {
+        match context {
+            SaveSpecContext::Project => LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message: project_msg,
+            },
+            SaveSpecContext::Global => LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message: format!(
+                    "{label} '{sanitized}' is not supported by global install or update; specify a registry package name (such as `pkg` or `@scope/pkg@1.0.0`)."
+                ),
+            },
+        }
+    };
+
+    if looks_like_scp_git_url(spec) {
+        let suggested = format!("git+ssh://{sanitized}");
+        return Err(command_hint(
+            format!(
+                "git source '{sanitized}' cannot be passed directly to `lpm install`. {}",
+                format_manifest_entry_hint(&suggested)
+            ),
+            "git source",
+        ));
+    }
+
     let (candidate_name, version_token) = split_name_and_version_token(spec);
     if version_token.is_some() && looks_like_registry_package_name(&candidate_name) {
         return Ok(());
     }
 
-    let redacted = lpm_resolver::spec_without_url_secrets(spec);
-    let sanitized = lpm_common::sanitize_terminal_inline(&redacted);
+    let lower = spec.to_ascii_lowercase();
+    if lower.starts_with("portal:") {
+        let rest = &sanitized["portal:".len()..];
+        let suggested = format!("file:{rest}");
+        return Err(command_hint(
+            format!(
+                "`portal:` specifier '{sanitized}' is not supported by LPM. \
+                 Use `file:` or `link:` instead: {}",
+                format_manifest_entry_hint(&suggested)
+            ),
+            "`portal:` specifier",
+        ));
+    }
+
+    if lower.starts_with("patch:") {
+        return Err(command_hint(
+            format!(
+                "`patch:` specifier '{sanitized}' is not supported in `lpm install` or package.json dependencies. \
+                 Install the package normally and use `lpm patch` to manage patches."
+            ),
+            "`patch:` specifier",
+        ));
+    }
+
     let is_windows_drive_path = spec.len() >= 3
         && spec.as_bytes()[0].is_ascii_alphabetic()
         && spec.as_bytes()[1] == b':'
@@ -230,37 +325,46 @@ fn reject_unsupported_cli_source_spec(spec: &str) -> Result<(), LpmError> {
         || spec.starts_with("..\\")
         || is_windows_drive_path
         || spec.starts_with("file:")
-        || spec.starts_with("link:")
-        || spec.starts_with("portal:");
+        || spec.starts_with("link:");
     if is_local_path {
-        let manifest_spec = if spec.starts_with("file:")
-            || spec.starts_with("link:")
-            || spec.starts_with("portal:")
-        {
+        if spec.starts_with("~/") {
+            return Err(command_hint(
+                format!(
+                    "local path '{sanitized}' cannot be passed directly to `lpm install`. \
+                     Add a `file:` entry using a relative or absolute path (without `~`) to `dependencies` in package.json and run `lpm install`."
+                ),
+                "local path",
+            ));
+        }
+        let manifest_spec = if spec.starts_with("file:") || spec.starts_with("link:") {
             sanitized.as_ref().to_string()
         } else {
             format!("file:{sanitized}")
         };
-        return Err(LpmError::Usage {
-            kind: lpm_common::UsageKind::InvalidValue,
-            message: format!(
-                "local path '{sanitized}' cannot be passed directly to `lpm install`. \
-                 Add `\"<pkg>\": \"{manifest_spec}\"` to `dependencies` in package.json and run `lpm install`."
+        return Err(command_hint(
+            format!(
+                "local path '{sanitized}' cannot be passed directly to `lpm install`. {}",
+                format_manifest_entry_hint(&manifest_spec)
             ),
-        });
+            "local path",
+        ));
     }
 
-    let lower = spec.to_ascii_lowercase();
     let is_http_url = lower.starts_with("http://") || lower.starts_with("https://");
     let is_tarball = lower.ends_with(".tgz") || lower.ends_with(".tar.gz");
     if is_http_url || is_tarball {
-        return Err(LpmError::Usage {
-            kind: lpm_common::UsageKind::InvalidValue,
-            message: format!(
-                "tarball or URL source '{sanitized}' cannot be passed directly to `lpm install`. \
-                 Add `\"<pkg>\": \"{sanitized}\"` to `dependencies` in package.json and run `lpm install`."
+        let manifest_spec = if is_http_url {
+            sanitized.as_ref().to_string()
+        } else {
+            format!("file:{sanitized}")
+        };
+        return Err(command_hint(
+            format!(
+                "tarball or URL source '{sanitized}' cannot be passed directly to `lpm install`. {}",
+                format_manifest_entry_hint(&manifest_spec)
             ),
-        });
+            "tarball or URL source",
+        ));
     }
 
     let is_git_or_host = lower.starts_with("git+")
@@ -270,42 +374,61 @@ fn reject_unsupported_cli_source_spec(spec: &str) -> Result<(), LpmError> {
         || lower.starts_with("gitlab:")
         || lower.starts_with("bitbucket:");
     if is_git_or_host {
-        return Err(LpmError::Usage {
-            kind: lpm_common::UsageKind::InvalidValue,
-            message: format!(
-                "git source '{sanitized}' cannot be passed directly to `lpm install`. \
-                 Add `\"<pkg>\": \"{sanitized}\"` to `dependencies` in package.json and run `lpm install`."
+        let manifest_spec = if lower.starts_with("ssh://") {
+            format!("git+{sanitized}")
+        } else {
+            sanitized.as_ref().to_string()
+        };
+        return Err(command_hint(
+            format!(
+                "git source '{sanitized}' cannot be passed directly to `lpm install`. {}",
+                format_manifest_entry_hint(&manifest_spec)
             ),
-        });
+            "git source",
+        ));
     }
 
     let is_unsupported_protocol = lower.starts_with("npm:")
         || lower.starts_with("jsr:")
         || lower.starts_with("catalog:")
-        || lower.starts_with("workspace:")
-        || lower.starts_with("patch:");
+        || lower.starts_with("workspace:");
     if is_unsupported_protocol {
-        return Err(LpmError::Usage {
-            kind: lpm_common::UsageKind::InvalidValue,
-            message: format!(
+        return Err(command_hint(
+            format!(
                 "source specifier '{sanitized}' cannot be passed directly to `lpm install`. \
                  Declare it under `dependencies` in package.json and run `lpm install`."
             ),
-        });
+            "source specifier",
+        ));
     }
 
-    if !spec.starts_with('@') {
-        let before_version = spec.split('@').next().unwrap_or(spec);
-        if before_version.contains('/') || before_version.contains('\\') || before_version.contains(':')
+    if let Some(rest) = candidate_name.strip_prefix('@') {
+        let slash_count = rest.bytes().filter(|&b| b == b'/').count();
+        if slash_count != 1
+            || rest.starts_with('/')
+            || rest.ends_with('/')
+            || rest.contains(['\\', ':'])
         {
             return Err(LpmError::Usage {
                 kind: lpm_common::UsageKind::InvalidValue,
                 message: format!(
-                    "'{sanitized}' is not a registry package name (it looks like a GitHub shorthand, path, or source specifier). \
-                     Add `\"<pkg>\": \"{sanitized}\"` to `dependencies` in package.json and run `lpm install`."
+                    "'{sanitized}' is not a valid scoped registry package name; expected `@scope/name`."
                 ),
             });
         }
+        return Ok(());
+    }
+
+    let before_version = spec.split('@').next().unwrap_or(spec);
+    if before_version.contains('/') || before_version.contains('\\') || before_version.contains(':')
+    {
+        return Err(command_hint(
+            format!(
+                "'{sanitized}' is not a registry package name (it looks like a GitHub shorthand, path, or source specifier). {}",
+                format_manifest_entry_hint(sanitized.as_ref())
+            ),
+            "non-registry specifier",
+        ));
     }
 
     Ok(())
@@ -1284,30 +1407,85 @@ mod tests {
     }
 
     #[test]
-    fn cli_install_spec_rejects_local_paths_tarballs_urls_and_github_shorthands_before_network() {
-        for spec in [
-            "../lib",
-            "./lib",
-            "/abs/path/lib",
-            "file:../lib",
-            "link:../lib",
-            "./pkg.tgz",
-            "../pkg.tar.gz",
-            "owner/repo",
-            "owner/repo#main",
-            "github:owner/repo",
-            "git+https://github.com/owner/repo.git",
-            "https://example.com/pkg.tgz",
-            r"..\lib",
-            r"C:\path\to\lib",
+    fn parse_user_save_intent_rejects_non_registry_sources_with_valid_manifest_guidance() {
+        for (spec, expected_snippet) in [
+            ("../lib", r#""file:../lib""#),
+            ("./lib", r#""file:./lib""#),
+            ("/abs/path/lib", r#""file:/abs/path/lib""#),
+            ("file:../lib", r#""file:../lib""#),
+            ("link:../lib", r#""link:../lib""#),
+            ("./pkg.tgz", r#""file:./pkg.tgz""#),
+            ("pkg.tgz", r#""file:pkg.tgz""#),
+            ("foo.tar.gz", r#""file:foo.tar.gz""#),
+            ("owner/repo", r#""owner/repo""#),
+            ("owner/repo#main", r#""owner/repo#main""#),
+            ("github:owner/repo", r#""github:owner/repo""#),
+            (
+                "git+https://github.com/owner/repo.git",
+                r#""git+https://github.com/owner/repo.git""#,
+            ),
+            (
+                "ssh://git@github.com/owner/repo.git",
+                r#""git+ssh://github.com/owner/repo.git""#,
+            ),
+            (
+                "git@github.com:owner/repo.git",
+                r#""git+ssh://git@github.com:owner/repo.git""#,
+            ),
+            (
+                "https://example.com/pkg.tgz",
+                r#""https://example.com/pkg.tgz""#,
+            ),
+            (r"..\lib", r#""file:..\\lib""#),
+            (r"C:\path\to\lib", r#""file:C:\\path\\to\\lib""#),
         ] {
             let err = parse_user_save_intent(spec)
-                .expect_err(&format!("CLI spec '{spec}' must be rejected before registry lookup"));
+                .expect_err(&format!("CLI spec '{spec}' must be rejected"));
             let msg = err.to_string();
             assert!(
-                msg.contains("package.json"),
-                "rejection for '{spec}' should explain how to declare it in package.json: {msg}"
+                msg.contains("package.json") && msg.contains(expected_snippet),
+                "rejection for '{spec}' must contain {expected_snippet}: {msg}"
             );
         }
+
+        let portal_err = parse_user_save_intent("portal:../lib")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            portal_err.contains("not supported") && portal_err.contains(r#""file:../lib""#),
+            "{portal_err}"
+        );
+
+        let patch_err = parse_user_save_intent("patch:foo@1.0.0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            patch_err.contains("not supported") && patch_err.contains("lpm patch"),
+            "{patch_err}"
+        );
+
+        let tilde_err = parse_user_save_intent("~/lib").unwrap_err().to_string();
+        assert!(
+            tilde_err.contains("without `~`") && !tilde_err.contains("file:~/lib"),
+            "{tilde_err}"
+        );
+
+        for malformed_scoped in ["@scope/pkg/subdir", "@scope", "@scope/", "@/pkg"] {
+            let err = parse_user_save_intent(malformed_scoped).expect_err(&format!(
+                "malformed scoped spec '{malformed_scoped}' must fail"
+            ));
+            assert!(
+                err.to_string().contains("@scope/name"),
+                "unexpected error for '{malformed_scoped}': {err}"
+            );
+        }
+
+        let global_err = super::parse_global_save_intent("./tool")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !global_err.contains("package.json") && global_err.contains("global"),
+            "global install rejection must not tell users to edit package.json: {global_err}"
+        );
     }
 }

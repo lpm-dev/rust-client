@@ -420,9 +420,67 @@ impl AuthScope {
         })
     }
 
+    pub(super) fn from_request_url(url: &str) -> Option<Self> {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        let origin = OriginKey::from_parsed_url(&parsed)?;
+        let path = parsed.path();
+        let path_prefix = if path.is_empty() || path == "/" {
+            Arc::from("/")
+        } else {
+            let mut normalized = String::with_capacity(path.len() + 2);
+            normalized.push('/');
+            normalized.push_str(path.trim_matches('/'));
+            normalized.push('/');
+            Arc::from(normalized)
+        };
+        Some(Self {
+            origin,
+            path_prefix,
+        })
+    }
+
     pub(super) fn matches(&self, origin: &OriginKey, path: &str) -> bool {
         self.origin == *origin
             && lpm_common::path_matches_base_scope(path, self.path_prefix.as_ref())
+    }
+}
+
+/// Trusted registry endpoints that a project-local `.npmrc` may bind
+/// allowlisted `${VAR}` credential references to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TrustedProjectAuthScopes {
+    /// Registry endpoints authorized by environment variables (`LPM_TRUSTED_REGISTRIES`,
+    /// `LPM_REGISTRY`, `NPM_CONFIG_REGISTRY`, `npm_config_registry`) or lower-precedence
+    /// global/user `.npmrc` layers. Preserves host, explicit port, and path prefix.
+    pub(super) general: Vec<AuthScope>,
+    /// Active LPM registry origins (`--registry` or `LPM_REGISTRY_URL`), trusted only
+    /// for `LPM_TOKEN` and `LPM_REGISTRY_TOKEN`.
+    pub(super) lpm_only: Vec<OriginKey>,
+}
+
+impl TrustedProjectAuthScopes {
+    pub(super) fn push_general(&mut self, scope: AuthScope) {
+        if !self.general.contains(&scope) {
+            self.general.push(scope);
+        }
+    }
+
+    pub(super) fn push_lpm_only(&mut self, origin: OriginKey) {
+        if !self.lpm_only.contains(&origin) {
+            self.lpm_only.push(origin);
+        }
+    }
+
+    pub(super) fn allows(&self, scope: &AuthScope, var_name: &str) -> bool {
+        if self
+            .general
+            .iter()
+            .any(|trusted| trusted.matches(&scope.origin, scope.path_prefix.as_ref()))
+        {
+            return true;
+        }
+        matches!(var_name, "LPM_TOKEN" | "LPM_REGISTRY_TOKEN")
+            && self.lpm_only.contains(&scope.origin)
     }
 }
 

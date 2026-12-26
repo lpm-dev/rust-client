@@ -885,6 +885,7 @@ fn config_set_writes_value_into_isolated_home() {
             "--json",
             "config",
             "set",
+            "--custom",
             "registry",
             "https://registry.example.test",
         ])
@@ -1488,7 +1489,13 @@ fn config_set_human_uses_slim_success() {
     let project = TempProject::empty(r#"{"name":"config-test","version":"1.0.0"}"#);
 
     let output = lpm(&project)
-        .args(["config", "set", "registry", "https://registry.example.test"])
+        .args([
+            "config",
+            "set",
+            "--custom",
+            "registry",
+            "https://registry.example.test",
+        ])
         .output()
         .expect("failed to run lpm config set");
 
@@ -1671,7 +1678,13 @@ fn config_mutations_wait_for_one_shared_transaction_lock_and_preserve_prior_upda
 
     for (index, args) in [
         vec!["config", "release-age-exclude", "add", "react"],
-        vec!["config", "set", "registry", "https://registry.example.test"],
+        vec![
+            "config",
+            "set",
+            "--custom",
+            "registry",
+            "https://registry.example.test",
+        ],
         vec!["config", "lpm-skills", "--set", "false"],
         vec!["config", "delete", "registry"],
     ]
@@ -2825,7 +2838,7 @@ fn config_mutation_preserves_unrelated_toml_comments_and_formatting() {
     );
 
     let output = lpm(&project)
-        .args(["config", "set", "color", "always"])
+        .args(["config", "set", "--custom", "color", "always"])
         .output()
         .expect("failed to mutate commented config");
     assert!(output.status.success());
@@ -3006,7 +3019,14 @@ fn config_output_redacts_secret_values_except_for_explicit_get() {
     let project = TempProject::empty(r#"{"name":"config-redaction","version":"1.0.0"}"#);
 
     let set = lpm(&project)
-        .args(["--json", "config", "set", "api-token", "super-secret"])
+        .args([
+            "--json",
+            "config",
+            "set",
+            "--custom",
+            "api-token",
+            "super-secret",
+        ])
         .output()
         .expect("failed to set secret-like config key");
     assert!(set.status.success());
@@ -3037,7 +3057,7 @@ fn config_mutation_creates_an_owner_only_config_file() {
 
     let project = TempProject::empty(r#"{"name":"config-mode","version":"1.0.0"}"#);
     let output = lpm(&project)
-        .args(["config", "set", "color", "always"])
+        .args(["config", "set", "--custom", "color", "always"])
         .output()
         .expect("failed to create config file");
     assert!(output.status.success());
@@ -3075,7 +3095,14 @@ fn config_delete_sandbox_mode_preserves_the_forced_user_floor() {
 
 #[test]
 fn config_set_rejects_unaddressable_keys_without_mutation() {
-    for key in ["custom.value", ".custom", "custom.", "custom..value", ""] {
+    for key in [
+        "custom.a.b",
+        "other.value",
+        ".custom",
+        "custom.",
+        "custom..value",
+        "",
+    ] {
         let project = TempProject::empty(r#"{"name":"config-key","version":"1.0.0"}"#);
         let before = "custom = \"preserved\"\n";
         seed_config(&project, before);
@@ -3093,6 +3120,33 @@ fn config_set_rejects_unaddressable_keys_without_mutation() {
             before
         );
     }
+}
+
+#[test]
+fn config_set_rejects_unknown_key_in_json_without_mutating_config() {
+    let project = TempProject::empty(r#"{"name":"config-unknown","version":"1.0.0"}"#);
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "config",
+            "set",
+            "registry",
+            "https://registry.example.test",
+        ])
+        .output()
+        .expect("failed to run lpm config set");
+    assert!(!output.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["success"], serde_json::json!(false));
+    let message = envelope["error"].to_string();
+    assert!(
+        message.contains("unknown LPM config key") && message.contains(".npmrc"),
+        "expected actionable unknown-key diagnostic, got: {envelope}"
+    );
+    assert!(
+        !config_path(&project).exists(),
+        "rejected unknown key must not create or mutate config.toml"
+    );
 }
 
 #[test]

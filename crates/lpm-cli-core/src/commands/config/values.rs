@@ -71,7 +71,25 @@ const ALL_SUGGESTABLE_KEYS: &[&str] = &[
     "force-security-floor",
 ];
 
+const DEDICATED_ERROR_KEYS: &[&str] = &[
+    "script-read-allow",
+    "max-sandbox-write-roots",
+    "engine-strict-dependencies",
+];
+
+const ACTION_ALIAS_SUGGESTIONS: &[(&str, &str)] = &[
+    ("minimum-release-age", "minimum-release-age-secs"),
+    ("release-age", "minimum-release-age-secs"),
+    ("source-analysis", "install-time-source-analysis"),
+    ("lpm-skills", "skills.lpm-dev-packages"),
+    ("npm-skills", "skills.other-packages"),
+    ("lpm-insights", "fetch-lpm-security-insights"),
+];
+
 pub(super) fn validate_known_scalar_key(key: &str, allow_custom: bool) -> Result<(), LpmError> {
+    if DEDICATED_ERROR_KEYS.contains(&key) {
+        return Ok(());
+    }
     if allow_custom || KNOWN_SCALAR_KEYS.contains(&key) {
         return Ok(());
     }
@@ -80,6 +98,14 @@ pub(super) fn validate_known_scalar_key(key: &str, allow_custom: bool) -> Result
         && !rest.contains('.')
     {
         return Ok(());
+    }
+    if let Some((_, canonical)) = ACTION_ALIAS_SUGGESTIONS
+        .iter()
+        .find(|&&(alias, _)| alias.eq_ignore_ascii_case(key))
+    {
+        return Err(LpmError::Config(format!(
+            "unknown LPM config key `{key}`. Did you mean `{canonical}`? Pass `--custom` to save an arbitrary custom key."
+        )));
     }
     if key == "registry" || (key.starts_with('@') && key.ends_with(":registry")) {
         return Err(LpmError::Config(format!(

@@ -127,81 +127,9 @@ pub fn npmrc_layer_permissions_safe_for_routing(
 /// primary group, named identically to the owner, with no other members).
 #[cfg(unix)]
 pub fn npmrc_is_private_user_group(metadata: &std::fs::Metadata) -> bool {
-    use std::ffi::CStr;
     use std::os::unix::fs::MetadataExt as _;
 
-    let uid = metadata.uid();
-    let gid = metadata.gid();
-
-    let mut pw = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut pw_buf = vec![0u8; 4096];
-    let mut pw_ptr: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: `pw` and `pw_buf` are valid writable buffers of the stated
-    // length, and `pw_ptr` receives either null or `&mut pw` on success.
-    let pw_rc = unsafe {
-        libc::getpwuid_r(
-            uid,
-            pw.as_mut_ptr(),
-            pw_buf.as_mut_ptr().cast::<libc::c_char>(),
-            pw_buf.len(),
-            &mut pw_ptr,
-        )
-    };
-    if pw_rc != 0 || pw_ptr.is_null() {
-        return false;
-    }
-    // SAFETY: `getpwuid_r` succeeded with non-null `pw_ptr`, so `pw` is
-    // initialized and `pw_name` points into `pw_buf` as a NUL-terminated string.
-    let pw = unsafe { pw.assume_init() };
-    if pw.pw_gid != gid || pw.pw_name.is_null() {
-        return false;
-    }
-    // SAFETY: `pw.pw_name` is non-null and NUL-terminated in `pw_buf`.
-    let owner_name = unsafe { CStr::from_ptr(pw.pw_name) }.to_bytes();
-
-    let mut gr = std::mem::MaybeUninit::<libc::group>::uninit();
-    let mut gr_buf = vec![0u8; 4096];
-    let mut gr_ptr: *mut libc::group = std::ptr::null_mut();
-    // SAFETY: `gr` and `gr_buf` are valid writable buffers of the stated
-    // length, and `gr_ptr` receives either null or `&mut gr` on success.
-    let gr_rc = unsafe {
-        libc::getgrgid_r(
-            gid,
-            gr.as_mut_ptr(),
-            gr_buf.as_mut_ptr().cast::<libc::c_char>(),
-            gr_buf.len(),
-            &mut gr_ptr,
-        )
-    };
-    if gr_rc != 0 || gr_ptr.is_null() {
-        return false;
-    }
-    // SAFETY: `getgrgid_r` succeeded with non-null `gr_ptr`, so `gr` is
-    // initialized and its string/member pointers point into `gr_buf`.
-    let gr = unsafe { gr.assume_init() };
-    if gr.gr_name.is_null() {
-        return false;
-    }
-    // SAFETY: `gr.gr_name` is non-null and NUL-terminated in `gr_buf`.
-    let group_name = unsafe { CStr::from_ptr(gr.gr_name) }.to_bytes();
-    if group_name != owner_name {
-        return false;
-    }
-    if !gr.gr_mem.is_null() {
-        let mut cursor = gr.gr_mem;
-        // SAFETY: `gr_mem` is a NULL-terminated array of NUL-terminated C
-        // strings inside `gr_buf`.
-        unsafe {
-            while !(*cursor).is_null() {
-                let member = CStr::from_ptr(*cursor).to_bytes();
-                if member != owner_name {
-                    return false;
-                }
-                cursor = cursor.add(1);
-            }
-        }
-    }
-    true
+    crate::path_trust::group_is_private(metadata.gid(), metadata.uid()).unwrap_or(false)
 }
 
 fn npm_user_config_prefix(content: &str) -> Option<PathBuf> {

@@ -1,6 +1,6 @@
 use super::super::global_util::pick_version_with_policy;
 use crate::save_spec::{
-    SaveConfig, SaveFlags, decide_saved_dependency_spec, parse_user_save_intent,
+    SaveConfig, SaveFlags, decide_saved_dependency_spec, parse_global_save_intent,
 };
 use lpm_common::LpmError;
 use lpm_global::PackageSource;
@@ -25,7 +25,7 @@ pub(super) async fn pre_resolve(
     save_flags: SaveFlags,
     routing_root: &Path,
 ) -> Result<ResolvedSpec, LpmError> {
-    let (name, intent) = parse_user_save_intent(spec)?;
+    let (name, intent) = parse_global_save_intent(spec)?;
     let route_table = lpm_registry::RouteTable::from_env_and_filesystem(routing_root)?;
     let route = route_table.route_for_package(&name);
     let reads = if lpm_common::package_name::is_lpm_package(&name) {

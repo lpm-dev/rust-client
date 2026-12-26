@@ -1,11 +1,13 @@
 use super::config::NpmrcConfig;
-use super::types::{AuthScope, RegistryTarget, TaggedBool, TaggedPath, TaggedRoot, TaggedValue};
+use super::types::{
+    AuthScope, RegistryTarget, TaggedBool, TaggedPath, TaggedRoot, TaggedValue,
+    TrustedProjectAuthScopes,
+};
 use lpm_common::{
     TLS_MATERIAL_FILE_SIZE_CAP_BYTES, interpolate_npmrc_env, parse_npmrc_ini_settings,
     read_regular_file_capped_with_metadata,
 };
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -66,7 +68,7 @@ impl NpmrcConfig {
         is_project_layer: bool,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
-        let empty_trusted = HashSet::new();
+        let empty_trusted = TrustedProjectAuthScopes::default();
         Self::parse_layer_with_credential_policy(
             content,
             source_label,
@@ -84,7 +86,7 @@ impl NpmrcConfig {
         source_dir: Option<&Path>,
         is_project_layer: bool,
         credential_policy: CredentialPolicy<'_>,
-        trusted_hosts: &HashSet<String>,
+        trusted_scopes: &TrustedProjectAuthScopes,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
         let mut cfg = NpmrcConfig::default();
@@ -166,15 +168,10 @@ impl NpmrcConfig {
                                 cfg.push_error(source_label, || message);
                                 continue;
                             }
-                            if !is_trusted_project_auth_host(
-                                &scope.origin.host_lower,
-                                var_name,
-                                trusted_hosts,
-                            ) {
-                                let host = &scope.origin.host_lower;
+                            if !is_trusted_project_auth_scope(&scope, var_name, trusted_scopes) {
                                 let message = format!(
-                                    "{source_label}:{}: refusing to send '${{{var_name}}}' from project-local .npmrc to untrusted registry host '{host}': \
-                                     add '{host}' to LPM_TRUSTED_REGISTRIES, set NPM_CONFIG_REGISTRY, or configure auth in ~/.npmrc",
+                                    "{source_label}:{}: refusing to send '${{{var_name}}}' from project-local .npmrc to untrusted registry scope '{scope}': \
+                                     add the registry URL to LPM_TRUSTED_REGISTRIES, set NPM_CONFIG_REGISTRY, or configure auth in ~/.npmrc",
                                     raw_value.line,
                                 );
                                 cfg.push_security_warning(source_label, || message.clone());
@@ -203,6 +200,24 @@ impl NpmrcConfig {
                         });
                         continue;
                     }
+                }
+
+                // Do not materialize an unset `${VAR}` as a literal bearer token
+                // on project layers or non-owner-only user layers, which would
+                // shadow valid user credentials and send `Bearer ${NPM_TOKEN}`.
+                if is_credential_key
+                    && (is_project_layer
+                        || matches!(credential_policy, CredentialPolicy::RefuseLiteral { .. }))
+                    && let Some(var_name) = pure_env_ref
+                    && env_lookup(var_name).as_deref().is_none_or(str::is_empty)
+                {
+                    cfg.push_warning(source_label, || {
+                        format!(
+                            "{source_label}:{}: credential environment variable '${{{var_name}}}' is not set; skipped credential line",
+                            raw_value.line,
+                        )
+                    });
+                    continue;
                 }
 
                 let value = match interpolate_npmrc_env(raw_value.value.as_ref(), env_lookup) {
@@ -423,7 +438,11 @@ fn is_registry_routing_key(key: &str) -> bool {
 fn extract_pure_env_ref(raw_value: &str) -> Option<&str> {
     let inner = raw_value.strip_prefix("${")?.strip_suffix('}')?;
     let name = inner.strip_suffix('?').unwrap_or(inner);
-    if name.is_empty() || name.bytes().any(|b| matches!(b, b'$' | b'{' | b'}' | b'\\' | b'?')) {
+    if name.is_empty()
+        || name
+            .bytes()
+            .any(|b| matches!(b, b'$' | b'{' | b'}' | b'\\' | b'?'))
+    {
         return None;
     }
     Some(name)
@@ -437,6 +456,7 @@ fn is_allowed_project_npmrc_auth_var(var_name: &str) -> bool {
             | "NPM_AUTH_TOKEN"
             | "GITHUB_TOKEN"
             | "GH_TOKEN"
+            | "JSR_TOKEN"
             | "CI_JOB_TOKEN"
             | "GITLAB_TOKEN"
             | "LPM_TOKEN"
@@ -465,49 +485,51 @@ fn is_allowed_project_npmrc_auth_var(var_name: &str) -> bool {
     .any(|suffix| var_name.len() > suffix.len() && var_name.ends_with(suffix))
 }
 
-fn is_trusted_project_auth_host(
-    host_lower: &str,
+fn is_trusted_project_auth_scope(
+    scope: &AuthScope,
     var_name: &str,
-    trusted_hosts: &HashSet<String>,
+    trusted_scopes: &TrustedProjectAuthScopes,
 ) -> bool {
-    if trusted_hosts.contains(host_lower) {
-        return true;
+    // Enforce canonical public registry variable allowlists BEFORE general
+    // trusted-scope matching so a user's `~/.npmrc` entry for npmjs cannot
+    // authorize a repo to exfiltrate `GITHUB_TOKEN` or arbitrary suffix tokens
+    // to `registry.npmjs.org`.
+    if scope.origin.port.is_none() {
+        match scope.origin.host_lower.as_str() {
+            "registry.npmjs.org" => {
+                return matches!(
+                    var_name,
+                    "NPM_TOKEN"
+                        | "NODE_AUTH_TOKEN"
+                        | "NPM_AUTH_TOKEN"
+                        | "NPM_USERNAME"
+                        | "NPM_PASSWORD"
+                        | "NPM_AUTH"
+                );
+            }
+            "npm.pkg.github.com" => {
+                return matches!(
+                    var_name,
+                    "NODE_AUTH_TOKEN"
+                        | "GITHUB_TOKEN"
+                        | "GH_TOKEN"
+                        | "NPM_TOKEN"
+                        | "NPM_AUTH_TOKEN"
+                );
+            }
+            "registry.lpm.dev" | "lpm.dev" => {
+                return matches!(
+                    var_name,
+                    "LPM_TOKEN" | "LPM_REGISTRY_TOKEN" | "NPM_TOKEN" | "NODE_AUTH_TOKEN"
+                );
+            }
+            "npm.jsr.io" => {
+                return matches!(var_name, "JSR_TOKEN" | "NPM_TOKEN" | "NODE_AUTH_TOKEN");
+            }
+            _ => {}
+        }
     }
-    let is_custom_registry_suffix = var_name.ends_with("_NPM_TOKEN")
-        || var_name.ends_with("_REGISTRY_TOKEN")
-        || var_name.ends_with("_NPM_AUTH_TOKEN")
-        || var_name.ends_with("_NPM_AUTH")
-        || var_name.ends_with("_NPM_PASSWORD")
-        || var_name.ends_with("_NPM_USERNAME");
-    match host_lower {
-        "registry.npmjs.org" => {
-            matches!(
-                var_name,
-                "NPM_TOKEN"
-                    | "NODE_AUTH_TOKEN"
-                    | "NPM_AUTH_TOKEN"
-                    | "NPM_USERNAME"
-                    | "NPM_PASSWORD"
-                    | "NPM_AUTH"
-            ) || is_custom_registry_suffix
-        }
-        "npm.pkg.github.com" => {
-            matches!(
-                var_name,
-                "NODE_AUTH_TOKEN" | "GITHUB_TOKEN" | "GH_TOKEN" | "NPM_TOKEN" | "NPM_AUTH_TOKEN"
-            ) || is_custom_registry_suffix
-        }
-        "registry.lpm.dev" | "lpm.dev" => {
-            matches!(
-                var_name,
-                "LPM_TOKEN" | "LPM_REGISTRY_TOKEN" | "NPM_TOKEN" | "NODE_AUTH_TOKEN"
-            ) || var_name.ends_with("_REGISTRY_TOKEN")
-        }
-        "npm.jsr.io" => {
-            matches!(var_name, "NPM_TOKEN" | "NODE_AUTH_TOKEN") || is_custom_registry_suffix
-        }
-        _ => false,
-    }
+    trusted_scopes.allows(scope, var_name)
 }
 
 fn is_unscoped_legacy_auth_key(key: &str) -> bool {

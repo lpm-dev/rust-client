@@ -1729,3 +1729,29 @@ async fn config_set_accepts_unknown_key_with_custom_flag_or_custom_prefix() {
         Some("beta")
     );
 }
+
+#[tokio::test]
+async fn config_set_preserves_dedicated_errors_for_array_and_derived_keys() {
+    let (_dir, _path, _env) = tmp_config();
+    for (key, value, expected) in [
+        ("script-read-allow", "/tmp", "requires a TOML array"),
+        ("max-sandbox-write-roots", "/tmp", "requires a TOML array"),
+        (
+            "engine-strict-dependencies",
+            "true",
+            "derived from `engine-strict`",
+        ),
+        ("minimum-release-age", "86400", "minimum-release-age-secs"),
+        ("source-analysis", "true", "install-time-source-analysis"),
+        ("lpm-skills", "false", "skills.lpm-dev-packages"),
+    ] {
+        let err = run(Some("set"), Some(key), Some(value), None, false, false)
+            .await
+            .expect_err(&format!("{key} must fail"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains(expected),
+            "expected `{expected}` for `{key}`, got: {msg}"
+        );
+    }
+}
