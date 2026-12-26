@@ -90,7 +90,7 @@ futures-util = "0.3"
 hex = { workspace = true }
 hmac = { workspace = true }
 insta = { version = "1", features = ["json"] }
-jsonschema = { version = "0.64", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 lpm-cert = { workspace = true }
 lpm-cli-config = { workspace = true }
 lpm-cli-test-support = { workspace = true }
