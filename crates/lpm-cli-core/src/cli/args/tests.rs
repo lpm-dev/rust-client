@@ -2419,6 +2419,8 @@ fn approve_scripts_no_args_parses_to_interactive_default() {
             group,
             dry_run,
             query,
+            sync_committed,
+            trust_manifest_hash,
         }) => {
             assert!(package.is_none());
             assert!(!yes);
@@ -2427,6 +2429,8 @@ fn approve_scripts_no_args_parses_to_interactive_default() {
             assert!(!group);
             assert!(!dry_run);
             assert!(query.is_none());
+            assert!(!sync_committed);
+            assert!(trust_manifest_hash.is_none());
         }
         _ => panic!("expected ApproveScripts command"),
     }

@@ -4239,5 +4239,27 @@ fn config_set_key_storage_file_persists_and_enforces_managed_policy_and_anti_dow
             "expected saved env value, got:\n{}",
             String::from_utf8_lossy(&env_get.stdout)
         );
+
+        // A different LPM_VAULT_KEY_FILE must report a wrong vault key, NOT vault damage.
+        let wrong_key_file = vault_project.home().join("wrong-vault.key");
+        std::fs::write(&wrong_key_file, "different-container-secret-material\n").unwrap();
+        std::fs::set_permissions(&wrong_key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let wrong_get = lpm(&vault_project)
+            .env_remove("LPM_FORCE_FILE_VAULT")
+            .env_remove("LPM_FORCE_FILE_AUTH")
+            .env("LPM_KEY_STORAGE", "file")
+            .env("LPM_VAULT_KEY_FILE", &wrong_key_file)
+            .args(["env", "get", "HEADLESS_API_URL", "--reveal"])
+            .output()
+            .expect("run lpm env get with wrong LPM_VAULT_KEY_FILE");
+        assert!(
+            !wrong_get.status.success(),
+            "wrong LPM_VAULT_KEY_FILE must fail"
+        );
+        let wrong_err = String::from_utf8_lossy(&wrong_get.stderr);
+        assert!(
+            wrong_err.contains("wrong vault key"),
+            "expected wrong vault key diagnostic, got:\n{wrong_err}"
+        );
     }
 }

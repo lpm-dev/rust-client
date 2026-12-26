@@ -12,6 +12,24 @@ use crate::{
     script_policy_config, security_approval, tool_pin_validation, update_check,
 };
 
+fn collect_lockfile_integrities(
+    lockfile: &lpm_lockfile::Lockfile,
+) -> std::sync::Arc<std::collections::HashSet<(String, String, String)>> {
+    let mut locked = std::collections::HashSet::with_capacity(
+        lockfile.packages.len() + lockfile.workspace_packages.len(),
+    );
+    for pkg in lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+    {
+        if let Some(integrity) = pkg.integrity.as_ref() {
+            locked.insert((pkg.name.clone(), pkg.version.clone(), integrity.clone()));
+        }
+    }
+    std::sync::Arc::new(locked)
+}
+
 fn build_committed_approval_scope(
     project_dir: &std::path::Path,
     trust_committed_approvals: bool,
@@ -34,27 +52,52 @@ fn build_committed_approval_scope(
         .map(security_approval::normalize_manifest_hash)
         .transpose()?;
 
-    let lockfile = lpm_lockfile::Lockfile::read_full_for_project(project_dir).map_err(|err| {
-        lpm_common::LpmError::NotFound(format!(
-            "`--trust-committed-approvals` requires a valid `lpm.lock` to verify package SRI integrity: {err}"
-        ))
-    })?;
-    let locked_integrities: std::collections::HashSet<(String, String, String)> = lockfile
-        .packages
-        .iter()
-        .filter_map(|pkg| {
-            pkg.integrity
-                .as_ref()
-                .map(|integrity| (pkg.name.clone(), pkg.version.clone(), integrity.clone()))
-        })
-        .collect();
+    let lockfile = match lpm_lockfile::Lockfile::read_full_for_project(project_dir) {
+        Ok(lockfile) => lockfile,
+        Err(_) if !explicit_cli_opt_in && managed_policy_allowed => return Ok(None),
+        Err(err) => {
+            return Err(lpm_common::LpmError::NotFound(format!(
+                "`--trust-committed-approvals` requires a valid `lpm.lock` to verify package SRI integrity: {err}"
+            )));
+        }
+    };
+    let locked_integrities = collect_lockfile_integrities(&lockfile);
 
     Ok(Some(security_approval::CommittedApprovalScope {
         explicit_cli_opt_in,
         expected_manifest_hash,
         managed_policy_allowed,
         locked_integrities,
+        prevalidated_workspace_dirs: None,
     }))
+}
+
+fn discover_workspace_member_dirs(
+    workspace_root: &std::path::Path,
+) -> Result<Vec<(String, std::path::PathBuf)>, lpm_common::LpmError> {
+    let Some(ws) = lpm_workspace::discover_workspace(workspace_root)
+        .map_err(|err| lpm_common::LpmError::Workspace(err.to_string()))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut members: Vec<(String, std::path::PathBuf)> = ws
+        .members
+        .into_iter()
+        .filter_map(|member| {
+            let rel = member
+                .path
+                .strip_prefix(workspace_root)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.is_empty() || rel == "." {
+                return None;
+            }
+            Some((rel, member.path))
+        })
+        .collect();
+    members.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(members)
 }
 
 use super::args::{
@@ -3093,7 +3136,9 @@ async fn async_main(
                 trust_committed_approvals,
                 trust_manifest_hash.as_deref(),
             )?;
-            if let Some(scope) = committed_scope.as_ref() {
+            if let Some(scope) = committed_scope.as_ref()
+                && scope.explicit_cli_opt_in
+            {
                 security_approval::validate_committed_approvals_for_scope(&cwd, scope)?;
             }
             // engines.* enforcement: rebuild executes lifecycle scripts
@@ -4075,7 +4120,7 @@ async fn async_main(
 
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let (cwd, _) = resolve_install_project_dir(&cwd, false, cli.json, |_| Ok(()))?;
-            let committed_scope = build_committed_approval_scope(
+            let mut committed_scope = build_committed_approval_scope(
                 &cwd,
                 trust_committed_approvals,
                 trust_manifest_hash.as_deref(),
@@ -4188,10 +4233,19 @@ async fn async_main(
                 }
             };
 
-            if let Some(scope) = committed_scope.as_ref()
-                && !recursive_install
+            if let Some(scope) = committed_scope.as_mut()
+                && scope.explicit_cli_opt_in
             {
-                security_approval::validate_committed_approvals_for_scope(&cwd, scope)?;
+                if recursive_install {
+                    let member_dirs = discover_workspace_member_dirs(&cwd)?;
+                    security_approval::validate_workspace_committed_approvals_for_scope(
+                        &cwd,
+                        &member_dirs,
+                        scope,
+                    )?;
+                } else {
+                    security_approval::validate_committed_approvals_for_scope(&cwd, scope)?;
+                }
             }
 
             let ci_install_future = async {

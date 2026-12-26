@@ -1244,8 +1244,10 @@ pub(crate) fn lpm_root_dir() -> Option<PathBuf> {
 }
 
 pub fn storage_backend() -> VaultStorageBackend {
-    if force_file_vault_backend() {
-        return VaultStorageBackend::FileFallback;
+    match use_file_vault_backend_checked() {
+        Ok(true) => return VaultStorageBackend::FileFallback,
+        Ok(false) => {}
+        Err(message) => return VaultStorageBackend::Unavailable { message },
     }
 
     #[cfg(target_os = "macos")]
@@ -1256,6 +1258,16 @@ pub fn storage_backend() -> VaultStorageBackend {
     {
         fallback::storage_backend_status()
     }
+}
+
+pub fn has_existing_keyring_vault_state() -> Result<bool, String> {
+    if force_file_vault_env_flag() {
+        return Ok(false);
+    }
+    if fallback::has_existing_keyring_vault_files_or_key()? {
+        return Ok(true);
+    }
+    Ok(crypto::has_existing_keyring_wrapping_key())
 }
 
 /// Validate a vault key against the POSIX env var name shape

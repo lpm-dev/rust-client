@@ -1033,16 +1033,54 @@ fn add_security_entries(
         GROUP_SECURITY,
     ));
 
-    let key_storage = lpm_common::key_storage::resolve_key_storage().map_err(LpmError::Config)?;
-    let key_storage_source = match key_storage.source {
-        lpm_common::key_storage::KeyStorageSource::Env => lpm_common::key_storage::KEY_STORAGE_ENV,
-        lpm_common::key_storage::KeyStorageSource::Config => user_source,
-        lpm_common::key_storage::KeyStorageSource::Default => DEFAULT_SOURCE,
+    let (candidate_key_storage, candidate_key_storage_source) = if let Some(raw_env) =
+        std::env::var_os(lpm_common::key_storage::KEY_STORAGE_ENV)
+        && !raw_env.to_string_lossy().trim().is_empty()
+    {
+        let value = raw_env.to_str().ok_or_else(|| {
+            LpmError::Config(format!(
+                "invalid `{}` value: expected `keyring` or `file`",
+                lpm_common::key_storage::KEY_STORAGE_ENV
+            ))
+        })?;
+        (
+            lpm_common::key_storage::KeyStorageMode::parse(value).map_err(LpmError::Config)?,
+            lpm_common::key_storage::KEY_STORAGE_ENV,
+        )
+    } else if let Some(value) = global.get_value(lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY) {
+        let raw = value.as_str().ok_or_else(|| {
+            invalid_global_value(
+                global_path,
+                lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY,
+                "keyring | file",
+            )
+        })?;
+        (
+            lpm_common::key_storage::KeyStorageMode::parse(raw).map_err(LpmError::Config)?,
+            user_source,
+        )
+    } else {
+        (
+            lpm_common::key_storage::KeyStorageMode::Keyring,
+            DEFAULT_SOURCE,
+        )
+    };
+    let (effective_key_storage, effective_key_storage_source) = if candidate_key_storage
+        == lpm_common::key_storage::KeyStorageMode::File
+        && !lpm_common::key_storage::managed_policy_allows_file_key_storage()
+            .map_err(LpmError::Config)?
+    {
+        (
+            lpm_common::key_storage::KeyStorageMode::Keyring,
+            "managed security policy",
+        )
+    } else {
+        (candidate_key_storage, candidate_key_storage_source)
     };
     entries.push(EffectiveConfigEntry::new(
         lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY,
-        key_storage.mode.as_str(),
-        key_storage_source,
+        effective_key_storage.as_str(),
+        effective_key_storage_source,
         GROUP_SECURITY,
     ));
 
