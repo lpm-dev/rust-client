@@ -2896,14 +2896,25 @@ async fn run_locked(
             } else {
                 false
             };
-            let is_unchanged = if !shadowed_by_higher_layer
-                && let Some(previous) = previous_file
-                && dest_path
+            let is_unchanged = if !shadowed_by_higher_layer && let Some(previous) = previous_file {
+                let planned_digest_opt = if dry_run {
+                    swift_traversal.preview.planned_digest(dest_path)
+                } else {
+                    None
+                };
+                let current_digest_opt = if let Some(planned) = planned_digest_opt {
+                    planned.map(str::to_string)
+                } else if dest_path
                     .symlink_metadata()
                     .is_ok_and(|meta| !lpm_common::is_symlink_or_junction(&meta) && meta.is_file())
-            {
-                let current_digest = crate::added_sources_state::digest_file(dest_path)?;
-                if plan::managed_file_matches(Some(previous), Some(current_digest.as_str())) {
+                {
+                    Some(crate::added_sources_state::digest_file(dest_path)?)
+                } else {
+                    None
+                };
+                if let Some(current_digest) = current_digest_opt
+                    && plan::managed_file_matches(Some(previous), Some(current_digest.as_str()))
+                {
                     let src_path = temp_dir.path().join(src_rel);
                     let mut ignored_imports = HashSet::new();
                     let prepared = source_content.prepare(

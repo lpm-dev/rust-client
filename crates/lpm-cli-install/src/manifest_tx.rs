@@ -828,24 +828,23 @@ impl ManifestTransaction {
                             lpm_common::project_git::folded_path_key(&entry.path)
                         });
                         later.folded_snapshot_indices.get(key).and_then(|cands| {
-                            cands.iter().copied().find(|&cand_idx| {
-                                let cand_path = &later.snapshots[cand_idx].path;
-                                if lpm_common::project_git::same_file(&entry.path, cand_path) {
-                                    return true;
-                                }
-                                let (Some(parent_a), Some(parent_b)) =
-                                    (entry.path.parent(), cand_path.parent())
-                                else {
-                                    return false;
-                                };
-                                let same_parent = parent_a == parent_b
-                                    || lpm_common::project_git::same_file(parent_a, parent_b);
-                                same_parent
-                                    && (entry.path.file_name() == cand_path.file_name()
-                                        || lpm_common::project_git::directory_ignores_case(
-                                            parent_a,
-                                        ))
-                            })
+                            cands
+                                .iter()
+                                .copied()
+                                .find(|&cand_idx| {
+                                    lpm_common::project_git::same_file(
+                                        &entry.path,
+                                        &later.snapshots[cand_idx].path,
+                                    )
+                                })
+                                .or_else(|| {
+                                    cands.iter().copied().find(|&cand_idx| {
+                                        lpm_common::project_git::missing_paths_alias(
+                                            &entry.path,
+                                            &later.snapshots[cand_idx].path,
+                                        )
+                                    })
+                                })
                         })
                     }
                 };
@@ -1633,5 +1632,52 @@ mod tests {
 
         tx1.verify_guarded_paths_against_next(&[tx2]).unwrap();
         tx1.commit();
+    }
+
+    #[test]
+    fn verify_guarded_paths_keeps_distinct_dotless_i_separate_and_hands_off_pruned_parent_aliases()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        if !lpm_common::project_git::directory_ignores_case(dir.path()) {
+            return;
+        }
+        let ui = dir.path().join("src/ui");
+        fs::create_dir_all(&ui).unwrap();
+
+        // Distinct `ı.tsx` and `I.tsx` must never conflate during verification.
+        let dotless = ui.join("\u{0131}.tsx");
+        let upper_i = ui.join("I.tsx");
+        let mut tx1 = ManifestTransaction::snapshot_install_state(&[], &[], &[]).unwrap();
+        tx1.snapshot_optional_path(&dotless).unwrap();
+        write(&dotless, b"dotless");
+        tx1.restore_only_if_unchanged(&dotless, b"dotless").unwrap();
+
+        let mut tx2 = ManifestTransaction::snapshot_install_state(&[], &[], &[]).unwrap();
+        tx2.snapshot_optional_path(&upper_i).unwrap();
+        write(&upper_i, b"upper-i");
+        tx2.restore_only_if_unchanged(&upper_i, b"upper-i").unwrap();
+
+        tx1.verify_guarded_paths_against_next(&[tx2]).unwrap();
+        tx1.commit();
+
+        // Pruned parent directory: tx_a writes `src/nested/Foo.tsx`, tx_b deletes it
+        // and prunes `src/nested` via `src/NESTED/foo.tsx`.
+        let nested = dir.path().join("src/nested");
+        fs::create_dir_all(&nested).unwrap();
+        let f_orig = nested.join("Foo.tsx");
+        let f_alias = dir.path().join("src/NESTED/foo.tsx");
+        let mut tx_a = ManifestTransaction::snapshot_install_state(&[], &[], &[]).unwrap();
+        tx_a.snapshot_optional_path(&f_orig).unwrap();
+        write(&f_orig, b"v1");
+        tx_a.restore_only_if_unchanged(&f_orig, b"v1").unwrap();
+
+        let mut tx_b = ManifestTransaction::snapshot_install_state(&[], &[], &[]).unwrap();
+        tx_b.snapshot_optional_path(&f_alias).unwrap();
+        fs::remove_file(&f_alias).unwrap();
+        fs::remove_dir(&nested).unwrap();
+        tx_b.restore_only_if_missing(&f_alias).unwrap();
+
+        tx_a.verify_guarded_paths_against_next(&[tx_b]).unwrap();
+        tx_a.commit();
     }
 }

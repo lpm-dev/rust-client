@@ -1668,6 +1668,36 @@ pub fn file_identity(_file: &std::fs::File) -> io::Result<(u64, u64)> {
     Ok((0, 0))
 }
 
+/// A directory handle's device/volume and file number.
+#[cfg(unix)]
+pub fn dir_identity(dir: &cap_std::fs::Dir) -> io::Result<(u64, u64)> {
+    use cap_std::fs::MetadataExt as _;
+    let metadata = dir.dir_metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+pub fn dir_identity(dir: &cap_std::fs::Dir) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `dir.as_raw_handle()` is a live open directory handle and `information` is writable.
+    if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), &mut information) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        u64::from(information.dwVolumeSerialNumber),
+        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn dir_identity(_dir: &cap_std::fs::Dir) -> io::Result<(u64, u64)> {
+    Ok((0, 0))
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]

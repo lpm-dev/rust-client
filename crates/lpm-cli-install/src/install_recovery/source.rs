@@ -66,6 +66,7 @@ pub(super) struct Sources {
 #[derive(Default)]
 struct Limits {
     files: BTreeSet<PathBuf>,
+    folded_files: HashMap<String, Vec<PathBuf>>,
     directories: BTreeSet<PathBuf>,
     metadata_bytes: usize,
 }
@@ -239,8 +240,26 @@ impl Sources {
         }
     }
 
-    pub(super) fn contains(&self, path: &Path) -> bool {
-        self.limits.files.contains(path)
+    pub(super) fn contains(&self, root: &Path, path: &Path) -> bool {
+        if self.limits.files.contains(path) {
+            return true;
+        }
+        let key = lpm_common::project_git::folded_path_key(path);
+        let Some(cands) = self.limits.folded_files.get(&key) else {
+            return false;
+        };
+        let full_path = root.join(path);
+        for cand in cands {
+            if lpm_common::project_git::same_file(&full_path, &root.join(cand)) {
+                return true;
+            }
+        }
+        for cand in cands {
+            if lpm_common::project_git::missing_paths_alias(&full_path, &root.join(cand)) {
+                return true;
+            }
+        }
+        false
     }
 
     fn write_metadata(&mut self, state: &Dir, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
@@ -274,9 +293,100 @@ impl Sources {
         )
     }
 
-    fn dir_ignores_case(dir: &Dir) -> bool {
+    fn dir_ignore_marks(dir: &Dir) -> bool {
         #[cfg(target_os = "macos")]
         {
+            use std::os::unix::io::AsRawFd as _;
+            // SAFETY: an all-zero `statfs` is valid storage for `fstatfs` to fill.
+            let mut volume: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `dir.as_raw_fd()` is a live open directory descriptor.
+            if unsafe { libc::fstatfs(dir.as_raw_fd(), &mut volume) } == 0 {
+                // SAFETY: `fstatfs` NUL-terminates `f_fstypename` within its length.
+                let name = unsafe { std::ffi::CStr::from_ptr(volume.f_fstypename.as_ptr()) };
+                return name.to_bytes() == b"hfs";
+            }
+            false
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
+            let mut flags: libc::c_int = 0;
+            // SAFETY: `dir.as_raw_fd()` is a live open directory descriptor.
+            let read = unsafe { libc::ioctl(dir.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+            read == 0 && flags & FS_CASEFOLD_FL != 0
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = dir;
+            false
+        }
+    }
+
+    #[cfg(any(all(unix, not(target_os = "macos")), windows))]
+    fn probe_dir_case_entry(dir: &Dir, name: &OsStr) -> Option<bool> {
+        let s = name.to_str()?;
+        let swapped: String = s
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        if swapped == s {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt as _;
+            let m1 = dir.symlink_metadata(name).ok()?;
+            match dir.symlink_metadata(&swapped) {
+                Ok(m2) => Some(m1.dev() == m2.dev() && m1.ino() == m2.ino()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+                Err(_) => None,
+            }
+        }
+        #[cfg(windows)]
+        {
+            let m1 = dir.symlink_metadata(name).ok()?;
+            match dir.symlink_metadata(&swapped) {
+                Ok(m2) => {
+                    if m1.is_dir() && m2.is_dir() {
+                        match (dir.open_dir_nofollow(name), dir.open_dir_nofollow(&swapped)) {
+                            (Ok(d1), Ok(d2)) => Some(
+                                lpm_common::atomic_write::dir_identity(&d1).ok()
+                                    == lpm_common::atomic_write::dir_identity(&d2).ok(),
+                            ),
+                            _ => None,
+                        }
+                    } else if m1.is_file() && m2.is_file() {
+                        match (
+                            open_regular(dir, name),
+                            open_regular(dir, OsStr::new(&swapped)),
+                        ) {
+                            (Ok(f1), Ok(f2)) => Some(
+                                lpm_common::atomic_write::file_identity(&f1.into_std()).ok()
+                                    == lpm_common::atomic_write::file_identity(&f2.into_std()).ok(),
+                            ),
+                            _ => None,
+                        }
+                    } else {
+                        Some(false)
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+                Err(_) => None,
+            }
+        }
+    }
+
+    fn dir_ignores_case(root: &Dir, dir: &Dir, parent_rel: &Path) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (root, parent_rel);
             use std::os::unix::io::AsRawFd as _;
             // SAFETY: `dir.as_raw_fd()` is a live open directory descriptor.
             let val = unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
@@ -284,43 +394,36 @@ impl Sources {
                 return val == 0;
             }
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(target_os = "linux")]
         {
-            use cap_std::fs::MetadataExt as _;
+            if Self::dir_ignore_marks(dir) {
+                return true;
+            }
+        }
+        #[cfg(any(all(unix, not(target_os = "macos")), windows))]
+        {
             if let Ok(entries) = dir.entries() {
                 for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let Some(s) = name.to_str() else {
-                        continue;
-                    };
-                    let swapped: String = s
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_lowercase() {
-                                c.to_ascii_uppercase()
-                            } else {
-                                c.to_ascii_lowercase()
-                            }
-                        })
-                        .collect();
-                    if swapped == s {
-                        continue;
-                    }
-                    let Ok(m1) = dir.symlink_metadata(&name) else {
-                        continue;
-                    };
-                    match dir.symlink_metadata(&swapped) {
-                        Ok(m2) => return m1.dev() == m2.dev() && m1.ino() == m2.ino(),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
-                        Err(_) => continue,
+                    if let Some(ignores) = Self::probe_dir_case_entry(dir, &entry.file_name()) {
+                        return ignores;
                     }
                 }
             }
-            return false;
-        }
-        #[cfg(windows)]
-        {
-            return true;
+            // Directory is empty or has no ASCII-letter entries: probe the
+            // directory's own name (and ancestors) in their parent directory.
+            let mut cur = parent_rel;
+            while let Some(name) = cur.file_name() {
+                if let Ok(anc_parent) = parent(root, cur)
+                    && let Some(ignores) = Self::probe_dir_case_entry(&anc_parent, name)
+                {
+                    return ignores;
+                }
+                let Some(next) = cur.parent() else {
+                    break;
+                };
+                cur = next;
+            }
+            return cfg!(windows);
         }
         #[allow(unreachable_code)]
         false
@@ -333,27 +436,28 @@ impl Sources {
         let Ok(parent_b) = parent(root, path_b) else {
             return false;
         };
-        #[cfg(unix)]
-        {
-            use cap_std::fs::MetadataExt as _;
-            matches!(
-                (parent_a.dir_metadata(), parent_b.dir_metadata()),
-                (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
-            )
-        }
-        #[cfg(windows)]
-        {
-            let _ = (parent_a, parent_b);
-            lpm_common::project_git::folded_path_key(path_a.parent().unwrap_or(Path::new("")))
-                == lpm_common::project_git::folded_path_key(
-                    path_b.parent().unwrap_or(Path::new("")),
-                )
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (parent_a, parent_b);
-            false
-        }
+        matches!(
+            (
+                lpm_common::atomic_write::dir_identity(parent_a),
+                lpm_common::atomic_write::dir_identity(&parent_b),
+            ),
+            (Ok(a), Ok(b)) if a == b
+        )
+    }
+
+    fn exists_in_root(root: &Dir, dir: &Dir, path: &Path, other: &Path) -> bool {
+        let Some(other_name) = other.file_name() else {
+            return false;
+        };
+        let meta = if other.parent() == path.parent() {
+            dir.symlink_metadata(other_name)
+        } else {
+            match parent(root, other) {
+                Ok(ep) => ep.symlink_metadata(other_name),
+                Err(_) => return false,
+            }
+        };
+        meta.is_ok()
     }
 
     fn existing_physical_alias(
@@ -393,19 +497,34 @@ impl Sources {
             }
             return None;
         }
+        let parent_rel = path.parent().unwrap_or(Path::new(""));
         let mut cached_ci: Option<bool> = None;
+        let mut cached_marks: Option<bool> = None;
         for existing_path in cands {
             if existing_path == path {
+                continue;
+            }
+            if Self::exists_in_root(root, dir, path, existing_path) {
                 continue;
             }
             if !Self::same_dir_in_root(root, dir, path, existing_path) {
                 continue;
             }
-            if existing_path.file_name() == path.file_name() {
+            let Some(existing_name) = existing_path.file_name() else {
+                continue;
+            };
+            if existing_name == name {
                 return Some(existing_path.clone());
             }
-            let ignores_case = *cached_ci.get_or_insert_with(|| Self::dir_ignores_case(dir));
-            if ignores_case {
+            let ignores_case =
+                *cached_ci.get_or_insert_with(|| Self::dir_ignores_case(root, dir, parent_rel));
+            let ignore_marks = *cached_marks.get_or_insert_with(|| Self::dir_ignore_marks(dir));
+            if lpm_common::project_git::missing_names_alias(
+                existing_name,
+                name,
+                ignores_case,
+                ignore_marks,
+            ) {
                 return Some(existing_path.clone());
             }
         }
@@ -431,9 +550,6 @@ impl Sources {
             self.existing_physical_alias(root, &parent, &path, name, expected.is_some())
                 .unwrap_or_else(|| path.clone())
         };
-        if record_path != path {
-            self.limits.files.insert(path.clone());
-        }
         self.prepare(&parent, state, &record_path, expected)?;
         let record = self
             .records
@@ -489,9 +605,6 @@ impl Sources {
             self.existing_physical_alias(root, &parent, &path, name, expected.is_some())
                 .unwrap_or_else(|| path.clone())
         };
-        if record_path != path {
-            self.limits.files.insert(path.clone());
-        }
         self.prepare(&parent, state, &record_path, expected)?;
         let record = self
             .records
@@ -523,7 +636,13 @@ impl Sources {
         if !self.limits.files.contains(path) && self.limits.files.len() >= ENTRY_LIMIT {
             return Err(invalid("too many source recovery files"));
         }
-        self.limits.files.insert(path.to_path_buf());
+        if self.limits.files.insert(path.to_path_buf()) {
+            self.limits
+                .folded_files
+                .entry(lpm_common::project_git::folded_path_key(path))
+                .or_default()
+                .push(path.to_path_buf());
+        }
         let record = Record {
             path: path.to_path_buf(),
             original,
@@ -581,9 +700,18 @@ impl Sources {
                 {
                     return Err(invalid("invalid source recovery record"));
                 }
+                let folded = lpm_common::project_git::folded_path_key(&record.path);
+                if result.limits.files.insert(record.path.clone()) {
+                    result
+                        .limits
+                        .folded_files
+                        .entry(folded.clone())
+                        .or_default()
+                        .push(record.path.clone());
+                }
                 result
                     .folded_records
-                    .entry(lpm_common::project_git::folded_path_key(&record.path))
+                    .entry(folded)
                     .or_default()
                     .push(record.path.clone());
                 result.records.insert(record.path.clone(), record);
@@ -977,7 +1105,7 @@ mod tests {
             .remove(&root, &state, PathBuf::from("src/ui/foo.tsx"))
             .unwrap();
         assert_eq!(sources.records.len(), 1);
-        assert!(sources.contains(Path::new("src/ui/foo.tsx")));
+        assert!(sources.contains(temp.path(), Path::new("src/ui/foo.tsx")));
 
         // Recreating via the case alias (and via a parent-dir case alias) must
         // coalesce write-ahead into the single record and preserve `orig` on restore.
@@ -987,15 +1115,67 @@ mod tests {
             })
             .unwrap();
         assert_eq!(sources.records.len(), 1);
-        assert!(sources.contains(Path::new("src/UI/foo.tsx")));
+        assert!(sources.contains(temp.path(), Path::new("src/UI/foo.tsx")));
+        assert!(sources.contains(temp.path(), Path::new("src/ui/foo.tsx")));
+
+        // Distinct Unicode filenames (`ı.tsx` vs `I.tsx`) must never coalesce
+        // and must both roll back cleanly.
+        sources
+            .write(
+                &root,
+                &state,
+                PathBuf::from("src/ui/\u{0131}.tsx"),
+                None,
+                |f| f.write_all(b"dotless"),
+            )
+            .unwrap();
+        sources
+            .write(&root, &state, PathBuf::from("src/ui/I.tsx"), None, |f| {
+                f.write_all(b"ascii-i")
+            })
+            .unwrap();
+        assert_eq!(sources.records.len(), 3);
+
+        // True APFS Unicode case aliases (`ẞ.tsx` vs `ß.tsx`) must coalesce
+        // into one record without duplicate conflicts.
+        if cfg!(target_os = "macos") {
+            std::fs::write(temp.path().join("src/ui/\u{1E9E}.tsx"), b"orig-sz").unwrap();
+            sources
+                .write(
+                    &root,
+                    &state,
+                    PathBuf::from("src/ui/\u{1E9E}.tsx"),
+                    None,
+                    |f| f.write_all(b"v1"),
+                )
+                .unwrap();
+            sources
+                .write(
+                    &root,
+                    &state,
+                    PathBuf::from("src/ui/\u{00DF}.tsx"),
+                    None,
+                    |f| f.write_all(b"v2"),
+                )
+                .unwrap();
+            assert_eq!(sources.records.len(), 4);
+        }
 
         let loaded = Sources::load(&state).unwrap();
-        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records.len(), sources.records.len());
         loaded.validate(&root, &state).unwrap();
         loaded.restore(&root, &state).unwrap();
         assert_eq!(
             std::fs::read(temp.path().join("src/ui/Foo.tsx")).unwrap(),
             b"orig"
         );
+        assert!(!temp.path().join("src/ui/\u{0131}.tsx").exists());
+        assert!(!temp.path().join("src/ui/I.tsx").exists());
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                std::fs::read(temp.path().join("src/ui/\u{1E9E}.tsx")).unwrap(),
+                b"orig-sz"
+            );
+        }
     }
 }

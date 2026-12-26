@@ -21187,3 +21187,899 @@ async fn shadcn_backfill_bridge_priority_mode_tiebreak_orphan_parity_and_alias_r
         }
     }
 }
+
+#[tokio::test]
+async fn shadcn_unicode_aliases_parent_may_restore_orphan_dep_sections_and_backfill_modes() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let shadcn_server = MockServer::start().await;
+    let lpm_mock = MockRegistry::start().await;
+
+    for (route, body) in [
+        (
+            "/r/top.json",
+            json!({
+                "name": "top",
+                "type": "registry:ui",
+                "files": [{"path": "ui/shared.tsx", "type": "registry:ui", "content": "// TOP\n"}]
+            }),
+        ),
+        (
+            "/r/eszett-upper.json",
+            json!({
+                "name": "eszett-upper",
+                "type": "registry:ui",
+                "files": [{"path": "ui/\u{1E9E}.tsx", "type": "registry:ui", "content": "// UPPER-SZ\n"}]
+            }),
+        ),
+        (
+            "/r/dotless-i.json",
+            json!({
+                "name": "dotless-i",
+                "type": "registry:ui",
+                "files": [{"path": "ui/\u{0131}.tsx", "type": "registry:ui", "content": "// DOTLESS\n"}]
+            }),
+        ),
+        (
+            "/r/drop-parent.json",
+            json!({
+                "name": "drop-parent",
+                "type": "registry:ui",
+                "files": [{"path": "ui/other.tsx", "type": "registry:ui", "content": "// OTHER\n"}]
+            }),
+        ),
+        (
+            "/r/parent-wants-dev.json",
+            json!({
+                "name": "parent-wants-dev",
+                "type": "registry:ui",
+                "devDependencies": ["clsx"],
+                "files": [{"path": "ui/parent.tsx", "type": "registry:ui", "content": "// PARENT\n"}]
+            }),
+        ),
+        (
+            "/r/parent-wants-rt.json",
+            json!({
+                "name": "parent-wants-rt",
+                "type": "registry:ui",
+                "dependencies": ["clsx"],
+                "files": [{"path": "ui/parent.tsx", "type": "registry:ui", "content": "// PARENT\n"}]
+            }),
+        ),
+        (
+            "/r/parent-no-deps.json",
+            json!({
+                "name": "parent-no-deps",
+                "type": "registry:ui",
+                "files": [{"path": "ui/parent.tsx", "type": "registry:ui", "content": "// PARENT\n"}]
+            }),
+        ),
+        (
+            "/r/orphan-only.json",
+            json!({
+                "name": "orphan-only",
+                "type": "registry:ui",
+                "files": [{"path": "ui/shared.tsx", "type": "registry:ui", "content": "// SHARED\n"}]
+            }),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&shadcn_server)
+            .await;
+    }
+
+    for (name, ver, dest, body) in [
+        ("native-sz-lower", "1.0.0", "\u{00DF}.tsx", "// LOWER-SZ\n"),
+        ("native-ascii-i", "1.0.0", "I.tsx", "// ASCII-I\n"),
+        ("native-b", "2.0.0", "other.tsx", "// B-OTHER\n"),
+        ("native-alpha", "2.0.0", "alpha-new.tsx", "// A2\n"),
+        ("native-zebra", "2.0.0", "zebra-new.tsx", "// Z2\n"),
+        ("native-ui-file", "1.0.0", "ui", "// FILE-AT-UI\n"),
+    ] {
+        let cfg = serde_json::to_vec(&json!({
+            "ecosystem": "js",
+            "files": [{"src": dest}]
+        }))
+        .unwrap();
+        let tgz = crate::support::mock_registry::make_tarball_with_files(
+            name,
+            ver,
+            &[("lpm.config.json", &cfg), (dest, body.as_bytes())],
+        );
+        lpm_mock
+            .with_package_metadata_and_tarballs(
+                name,
+                json!({
+                    "name": name,
+                    "dist-tags": {"latest": ver},
+                    "versions": {
+                        ver: {
+                            "name": name,
+                            "version": ver,
+                            "dist": {
+                                "tarball": lpm_mock.tarball_url(name, ver),
+                                "integrity": crate::support::mock_registry::compute_integrity(&tgz)
+                            }
+                        }
+                    }
+                }),
+                &[(ver, tgz)],
+            )
+            .await;
+    }
+
+    let setup = || {
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0","dependencies":{}}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p
+    };
+
+    let mp = "src/components/ui/shared.tsx";
+    let sha = |body: &str| {
+        use sha2::{Digest as _, Sha256};
+        format!("sha256-{}", hex::encode(Sha256::digest(body.as_bytes())))
+    };
+    let backup_rel = |pkg: &str, rel: &str| -> String {
+        use sha2::{Digest as _, Sha256};
+        let mut h = Sha256::new();
+        h.update(pkg.as_bytes());
+        h.update(b"\0");
+        h.update(rel.as_bytes());
+        format!(
+            ".lpm/added-source-backups/{}.bak",
+            hex::encode(h.finalize())
+        )
+    };
+    let make_ow_mode =
+        |p: &TempProject, pkg: &str, bak: &str, inst: &str, layer: Option<u64>, mode: u32| {
+            let bak_rel = backup_rel(pkg, mp);
+            p.write_file(&bak_rel, bak);
+            let mut f = json!({
+                "source": "shared.tsx",
+                "digest": sha(inst),
+                "action": "overwrite",
+                "originalDigest": sha(bak),
+                "originalMode": mode,
+            });
+            if let Some(l) = layer {
+                f["layer"] = json!(l);
+            }
+            json!({
+                "version": "1.0.0",
+                "files": { mp: f }
+            })
+        };
+    let make_cr = |inst: &str, layer: Option<u64>| {
+        let mut f = json!({
+            "source": "shared.tsx",
+            "digest": sha(inst),
+            "action": "create",
+        });
+        if let Some(l) = layer {
+            f["layer"] = json!(l);
+        }
+        json!({
+            "version": "1.0.0",
+            "files": { mp: f }
+        })
+    };
+
+    // Part 1: Unicode aliases (`ẞ`/`ß` coalesce; distinct `ı`/`I` stay separate).
+    #[cfg(target_os = "macos")]
+    {
+        let probe = setup();
+        if lpm_common::project_git::directory_ignores_case(probe.path()) {
+            // 1a: `ẞ.tsx` + `ß.tsx` over `0600` file — valid batch succeeds AND
+            // failed batch rolls back cleanly to `0600` without wedging recovery.
+            let p_ok = setup();
+            let sz_path = "src/components/ui/\u{00DF}.tsx";
+            p_ok.write_file(sz_path, "// ORIG-SZ\n");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    p_ok.path().join(sz_path),
+                    std::fs::Permissions::from_mode(0o600),
+                )
+                .unwrap();
+            }
+            crate::support::lpm_with_registry(&p_ok, &lpm_mock.url())
+                .args([
+                    "add",
+                    "@t/eszett-upper",
+                    "native-sz-lower@1.0.0",
+                    "--path",
+                    "src/components/ui",
+                    "--force",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .assert()
+                .success();
+            assert!(!p_ok.file_exists(".lpm/install-recovery"));
+
+            let p_fail = setup();
+            p_fail.write_file(sz_path, "// ORIG-SZ-600\n");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    p_fail.path().join(sz_path),
+                    std::fs::Permissions::from_mode(0o600),
+                )
+                .unwrap();
+            }
+            crate::support::lpm_with_registry(&p_fail, &lpm_mock.url())
+                .args([
+                    "add",
+                    "@t/eszett-upper",
+                    "native-sz-lower@1.0.0",
+                    "nonexistent-pkg@1.0.0",
+                    "--path",
+                    "src/components/ui",
+                    "--force",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .assert()
+                .failure();
+            assert_eq!(p_fail.read_file(sz_path), "// ORIG-SZ-600\n");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(
+                    std::fs::metadata(p_fail.path().join(sz_path))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
+            assert!(!p_fail.file_exists(".lpm/install-recovery"));
+
+            // 1b: Distinct `ı.tsx` and `I.tsx` both install cleanly and both roll
+            // back cleanly on failure with zero leaked files.
+            let p_di_ok = setup();
+            crate::support::lpm_with_registry(&p_di_ok, &lpm_mock.url())
+                .args([
+                    "add",
+                    "@t/dotless-i",
+                    "native-ascii-i@1.0.0",
+                    "--path",
+                    "src/components/ui",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .assert()
+                .success();
+            assert_eq!(
+                p_di_ok.read_file("src/components/ui/\u{0131}.tsx"),
+                "// DOTLESS\n"
+            );
+            assert_eq!(p_di_ok.read_file("src/components/ui/I.tsx"), "// ASCII-I\n");
+
+            let p_di_fail = setup();
+            crate::support::lpm_with_registry(&p_di_fail, &lpm_mock.url())
+                .args([
+                    "add",
+                    "@t/dotless-i",
+                    "native-ascii-i@1.0.0",
+                    "nonexistent-pkg@1.0.0",
+                    "--path",
+                    "src/components/ui",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .assert()
+                .failure();
+            assert!(!p_di_fail.file_exists("src/components/ui/\u{0131}.tsx"));
+            assert!(!p_di_fail.file_exists("src/components/ui/I.tsx"));
+            assert!(!p_di_fail.file_exists(".lpm/install-recovery"));
+
+            // Part 2: Parent-directory case alias in tracked state (`src/components/UI/shared.tsx`)
+            // rolls back cleanly preserving `0600` without bypassing `may_restore`.
+            let p_parent = setup();
+            p_parent.write_file(mp, "// PARENT-ALIAS-600\n");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    p_parent.path().join(mp),
+                    std::fs::Permissions::from_mode(0o600),
+                )
+                .unwrap();
+            }
+            p_parent.write_file(
+                "lpm-sources.json",
+                &serde_json::to_string_pretty(&json!({
+                    "schemaVersion": 4,
+                    "packages": {
+                        "@t/drop-parent": {
+                            "version": "old",
+                            "source": {
+                                "kind": "shadcn",
+                                "url": format!("{}/r/drop-parent.json", shadcn_server.uri()),
+                                "itemDigest": "old",
+                                "itemName": "drop-parent"
+                            },
+                            "files": {
+                                "src/components/UI/shared.tsx": {
+                                    "digest": sha("// PARENT-ALIAS-600\n"),
+                                    "action": "create",
+                                    "layer": 1
+                                }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+            crate::support::lpm_with_registry(&p_parent, &lpm_mock.url())
+                .args([
+                    "add",
+                    "@t/drop-parent",
+                    "nonexistent-pkg@1.0.0",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .assert()
+                .failure();
+            assert_eq!(p_parent.read_file(mp), "// PARENT-ALIAS-600\n");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(
+                    std::fs::metadata(p_parent.path().join(mp))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
+            assert!(!p_parent.file_exists(".lpm/install-recovery"));
+        }
+    }
+
+    // Part 3: Dry-run orphan pruning parity (persisted empty spec, cross-section
+    // dep promotion/retention, and `created_directories` physical co-owner transfer).
+    {
+        // 3a: Persisted empty-spec native dep must NOT satisfy orphan's inserted `^1.0.0`.
+        let p = setup();
+        p.write_file(
+            "package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"clsx":"^1.0.0"}}"#,
+        );
+        p.write_file(mp, "// SHARED\n");
+        p.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "@t/parent-no-deps": {
+                        "version": "old",
+                        "source": {"kind":"shadcn","url":format!("{}/r/parent-no-deps.json", shadcn_server.uri()),"itemDigest":"old","itemName":"parent-no-deps"},
+                        "files": {}
+                    },
+                    "@t/orphan-only": {
+                        "version": "old",
+                        "transitive": true,
+                        "requiredBy": ["@t/parent-no-deps"],
+                        "source": {"kind":"shadcn","url":format!("{}/r/orphan-only.json", shadcn_server.uri()),"itemDigest":"old","itemName":"orphan-only"},
+                        "dependencies": {"clsx": {"spec": "^1.0.0", "section": "dependencies", "inserted": true}},
+                        "files": {mp: {"digest": sha("// SHARED\n"), "action": "create", "layer": 1}}
+                    },
+                    "native-b": {
+                        "version": "1.0.0",
+                        "dependencies": {"clsx": {"spec": "", "section": "dependencies", "inserted": false}},
+                        "files": {mp: {"digest": sha("// SHARED\n"), "action": "create", "layer": 1}}
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let dry_out = crate::support::lpm_with_registry(&p, &lpm_mock.url())
+            .args([
+                "add",
+                "@t/parent-no-deps",
+                "native-b@2.0.0",
+                "--path",
+                "src/components/ui",
+                "--dry-run",
+                "--json",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let dry_json: serde_json::Value = serde_json::from_slice(&dry_out).unwrap();
+        assert_eq!(
+            dry_json["items"][1]["stale_files"][0]["action"].as_str(),
+            Some("preserve")
+        );
+        let real_out = crate::support::lpm_with_registry(&p, &lpm_mock.url())
+            .args([
+                "add",
+                "@t/parent-no-deps",
+                "native-b@2.0.0",
+                "--path",
+                "src/components/ui",
+                "--json",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let real_json: serde_json::Value = serde_json::from_slice(&real_out).unwrap();
+        assert_eq!(
+            real_json["items"][1]["stale_files"][0]["action"].as_str(),
+            Some("preserve")
+        );
+        assert!(p.file_exists(mp));
+
+        // 3b: Cross-section dep parity: orphan owns `clsx` in `dependencies` and
+        // parent declares `devDependencies: ["clsx"]`; mirror: orphan owns `clsx`
+        // in `devDependencies` and parent declares `dependencies: ["clsx"]`.
+        for (orphan_sec, pkg_json, parent_item) in [
+            (
+                "dependencies",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"clsx":"^2.0.0"}}"#,
+                "@t/parent-wants-dev",
+            ),
+            (
+                "devDependencies",
+                r#"{"name":"app","version":"1.0.0","devDependencies":{"clsx":"^2.0.0"}}"#,
+                "@t/parent-wants-rt",
+            ),
+        ] {
+            let p_sec = setup();
+            p_sec.write_file("package.json", pkg_json);
+            p_sec.write_file(mp, "// SHARED\n");
+            let parent_name = parent_item.trim_start_matches("@t/");
+            p_sec.write_file(
+                "lpm-sources.json",
+                &serde_json::to_string_pretty(&json!({
+                    "schemaVersion": 4,
+                    "packages": {
+                        parent_item: {
+                            "version": "old",
+                            "source": {"kind":"shadcn","url":format!("{}/r/{parent_name}.json", shadcn_server.uri()),"itemDigest":"old","itemName":parent_name},
+                            "files": {}
+                        },
+                        "@t/orphan-only": {
+                            "version": "old",
+                            "transitive": true,
+                            "requiredBy": [parent_item],
+                            "source": {"kind":"shadcn","url":format!("{}/r/orphan-only.json", shadcn_server.uri()),"itemDigest":"old","itemName":"orphan-only"},
+                            "dependencies": {"clsx": {"spec": "^2.0.0", "section": orphan_sec, "inserted": true}},
+                            "files": {mp: {"digest": sha("// SHARED\n"), "action": "create", "layer": 1}}
+                        },
+                        "native-b": {
+                            "version": "1.0.0",
+                            "files": {mp: {"digest": sha("// SHARED\n"), "action": "create", "layer": 1}}
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+            let dry_sec = crate::support::lpm_with_registry(&p_sec, &lpm_mock.url())
+                .args([
+                    "add",
+                    parent_item,
+                    "native-b@2.0.0",
+                    "--path",
+                    "src/components/ui",
+                    "--dry-run",
+                    "--json",
+                    "--yes",
+                    "--no-skills",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let dry_sec_json: serde_json::Value = serde_json::from_slice(&dry_sec).unwrap();
+            assert_eq!(
+                dry_sec_json["items"][1]["stale_files"][0]["action"].as_str(),
+                Some("remove"),
+                "dry-run must agree with real delivery for cross-section dep ({orphan_sec})"
+            );
+        }
+
+        // 3c: Dry-run orphan `created_directories` inheritance goes to physical
+        // co-owner `native-zebra`, NOT unrelated alphabetically-earlier `native-alpha`.
+        let p_dir = setup();
+        p_dir.write_file(mp, "// SHARED\n");
+        p_dir.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "@t/parent-no-deps": {
+                        "version": "old",
+                        "source": {"kind":"shadcn","url":format!("{}/r/parent-no-deps.json", shadcn_server.uri()),"itemDigest":"old","itemName":"parent-no-deps"},
+                        "files": {}
+                    },
+                    "@t/orphan-only": {
+                        "version": "old",
+                        "transitive": true,
+                        "requiredBy": ["@t/parent-no-deps"],
+                        "source": {"kind":"shadcn","url":format!("{}/r/orphan-only.json", shadcn_server.uri()),"itemDigest":"old","itemName":"orphan-only"},
+                        "createdDirectories": ["src/components/ui"],
+                        "files": {mp: {"digest": sha("// SHARED\n"), "action": "create", "layer": 1}}
+                    },
+                    "native-alpha": {
+                        "version": "1.0.0",
+                        "files": {"src/components/ui/unrelated.tsx": {"digest": sha("// U\n"), "action": "create", "layer": 1}}
+                    },
+                    "native-zebra": {
+                        "version": "1.0.0",
+                        "files": {mp: {"digest": sha("// SHARED\n"), "action": "create", "layer": 1}}
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        crate::support::lpm_with_registry(&p_dir, &lpm_mock.url())
+            .args([
+                "add",
+                "@t/parent-no-deps",
+                "native-alpha@2.0.0",
+                "native-zebra@2.0.0",
+                "native-ui-file@1.0.0",
+                "--path",
+                "src/components",
+                "--dry-run",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        crate::support::lpm_with_registry(&p_dir, &lpm_mock.url())
+            .args([
+                "add",
+                "@t/parent-no-deps",
+                "native-alpha@2.0.0",
+                "native-zebra@2.0.0",
+                "native-ui-file@1.0.0",
+                "--path",
+                "src/components",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+    }
+
+    // Part 4: Backfill correctness & perf (0600 parallel edges, competing Pass 1
+    // gaps, 3-hop live tail, pinned self-overwrite 0600 splice, and O(V+E) scale).
+    {
+        // 4a: Parallel `B->A` edges with `a` at mode `0600`: `a` lands at layer 1,
+        // and removing all owners restores `// B\n` with mode `0600`.
+        let p_mode = setup();
+        p_mode.write_file(mp, "// A\n");
+        p_mode.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "a": make_ow_mode(&p_mode, "a", "// B\n", "// A\n", None, 0o600),
+                    "b": make_ow_mode(&p_mode, "b", "// B\n", "// A\n", None, 0o644),
+                    "c": make_ow_mode(&p_mode, "c", "// A\n", "// B\n", None, 0o644),
+                    "d": make_ow_mode(&p_mode, "d", "// A\n", "// B\n", Some(4), 0o644),
+                    "e": make_ow_mode(&p_mode, "e", "// B\n", "// A\n", None, 0o644),
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p_mode)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st_mode: serde_json::Value =
+            serde_json::from_str(&p_mode.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st_mode["packages"]["a"]["files"][mp]["layer"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            st_mode["packages"]["d"]["files"][mp]["layer"].as_u64(),
+            Some(4)
+        );
+        let mut by_layer: Vec<(u64, String)> = st_mode["packages"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (v["files"][mp]["layer"].as_u64().unwrap(), k.clone()))
+            .collect();
+        by_layer.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, pkg) in by_layer {
+            lpm(&p_mode).args(["remove", &pkg]).assert().success();
+        }
+        assert_eq!(p_mode.read_file(mp), "// B\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(p_mode.path().join(mp))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        // 4b: Competing Pass 1 interior gaps (`p1@1..p4@8`) — shortest-gap-first
+        // recovers exact 0-break, 0-displacement layers.
+        let p_gaps = setup();
+        p_gaps.write_file(mp, "// D\n");
+        p_gaps.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "p1": make_cr("// A\n", Some(1)),
+                    "z1": make_ow_mode(&p_gaps, "z1", "// A\n", "// D\n", None, 0o644),
+                    "z2": make_ow_mode(&p_gaps, "z2", "// D\n", "// B\n", None, 0o644),
+                    "p2": make_ow_mode(&p_gaps, "p2", "// B\n", "// C\n", Some(4), 0o644),
+                    "a2": make_ow_mode(&p_gaps, "a2", "// C\n", "// B\n", None, 0o644),
+                    "p3": make_ow_mode(&p_gaps, "p3", "// B\n", "// A\n", Some(6), 0o644),
+                    "a0": make_ow_mode(&p_gaps, "a0", "// A\n", "// C\n", None, 0o644),
+                    "p4": make_ow_mode(&p_gaps, "p4", "// C\n", "// D\n", Some(8), 0o644),
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p_gaps)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st_gaps: serde_json::Value =
+            serde_json::from_str(&p_gaps.read_file("lpm-sources.json")).unwrap();
+        for (pkg, expected) in [
+            ("p1", 1),
+            ("z1", 2),
+            ("z2", 3),
+            ("p2", 4),
+            ("a2", 5),
+            ("p3", 6),
+            ("a0", 7),
+            ("p4", 8),
+        ] {
+            assert_eq!(
+                st_gaps["packages"][pkg]["files"][mp]["layer"].as_u64(),
+                Some(expected),
+                "unexpected layer for {pkg}: {st_gaps}"
+            );
+        }
+
+        // 4c: 3-hop live tail returning to pinned-gap digest (`C`) keeps pure
+        // `Create(C)` co-owners merged at L1 and shadcn top co-owner at L5.
+        let p_tail = setup();
+        p_tail.write_file(mp, "// C\n");
+        let mut p6_rec = make_cr("// C\n", None);
+        p6_rec["source"] = json!({"kind":"shadcn","url":"https://example.test/r/p6.json","itemDigest":"d","itemName":"p6"});
+        p_tail.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "pkg1": make_cr("// C\n", None),
+                    "pkg2": make_cr("// C\n", None),
+                    "p1": make_ow_mode(&p_tail, "p1", "// C\n", "// D\n", Some(2), 0o644),
+                    "u1": make_ow_mode(&p_tail, "u1", "// D\n", "// X\n", None, 0o644),
+                    "u2": make_ow_mode(&p_tail, "u2", "// X\n", "// B\n", None, 0o644),
+                    "u3": make_ow_mode(&p_tail, "u3", "// B\n", "// C\n", None, 0o644),
+                    "@t/p6": p6_rec,
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p_tail)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st_tail: serde_json::Value =
+            serde_json::from_str(&p_tail.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st_tail["packages"]["pkg1"]["files"][mp]["layer"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            st_tail["packages"]["pkg2"]["files"][mp]["layer"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            st_tail["packages"]["p1"]["files"][mp]["layer"].as_u64(),
+            Some(2)
+        );
+        assert_eq!(
+            st_tail["packages"]["u3"]["files"][mp]["layer"].as_u64(),
+            Some(5)
+        );
+        assert_eq!(
+            st_tail["packages"]["@t/p6"]["files"][mp]["layer"].as_u64(),
+            Some(5)
+        );
+        // Same 3-hop tail with an overwrite prefix `p0(X->C)` below `p1@2(C->D)`:
+        // `@t/p6` must co-own `u3` at L5 instead of burying itself below `p0`.
+        let p_tail_ow = setup();
+        p_tail_ow.write_file(mp, "// C\n");
+        let mut p6_ow = make_cr("// C\n", None);
+        p6_ow["source"] = json!({"kind":"shadcn","url":"https://example.test/r/p6.json","itemDigest":"d","itemName":"p6"});
+        p_tail_ow.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "p0": make_ow_mode(&p_tail_ow, "p0", "// ORIG\n", "// C\n", None, 0o644),
+                    "p1": make_ow_mode(&p_tail_ow, "p1", "// C\n", "// D\n", Some(2), 0o644),
+                    "u1": make_ow_mode(&p_tail_ow, "u1", "// D\n", "// X\n", None, 0o644),
+                    "u2": make_ow_mode(&p_tail_ow, "u2", "// X\n", "// B\n", None, 0o644),
+                    "u3": make_ow_mode(&p_tail_ow, "u3", "// B\n", "// C\n", None, 0o644),
+                    "@t/p6": p6_ow,
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p_tail_ow)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st_tail_ow: serde_json::Value =
+            serde_json::from_str(&p_tail_ow.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st_tail_ow["packages"]["p0"]["files"][mp]["layer"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            st_tail_ow["packages"]["p1"]["files"][mp]["layer"].as_u64(),
+            Some(2)
+        );
+        assert_eq!(
+            st_tail_ow["packages"]["u3"]["files"][mp]["layer"].as_u64(),
+            Some(5)
+        );
+        assert_eq!(
+            st_tail_ow["packages"]["@t/p6"]["files"][mp]["layer"].as_u64(),
+            Some(5)
+        );
+
+        // 4d: Unlayered `0600` self-overwrite splices below pinned `D->D @ 2`.
+        let p_self = setup();
+        p_self.write_file(mp, "// D\n");
+        p_self.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "low": make_ow_mode(&p_self, "low", "// D\n", "// D\n", None, 0o600),
+                    "pin": make_ow_mode(&p_self, "pin", "// D\n", "// D\n", Some(2), 0o644),
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p_self)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st_self: serde_json::Value =
+            serde_json::from_str(&p_self.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st_self["packages"]["low"]["files"][mp]["layer"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            st_self["packages"]["pin"]["files"][mp]["layer"].as_u64(),
+            Some(2)
+        );
+
+        // 4e: Scale guard for `non_tail_reached` O(V+E): 1 pinned `U->P`,
+        // 2,000 `P->A`, 2,000 `A->D`, disk `D` finishes well under 5s.
+        let p_scale = setup();
+        p_scale.write_file(mp, "// D\n");
+        let mut pkgs = serde_json::Map::new();
+        pkgs.insert(
+            "pin".to_string(),
+            json!({
+                "version": "1.0.0",
+                "files": { mp: {"digest": sha("// P\n"), "action": "overwrite", "originalDigest": sha("// U\n"), "layer": 1} }
+            }),
+        );
+        let dig_p = sha("// P\n");
+        let dig_a = sha("// A\n");
+        let dig_d = sha("// D\n");
+        for i in 0..2000 {
+            pkgs.insert(
+                format!("pa-{i:04}"),
+                json!({
+                    "version": "1.0.0",
+                    "files": { mp: {"digest": dig_a, "action": "overwrite", "originalDigest": dig_p} }
+                }),
+            );
+            pkgs.insert(
+                format!("ad-{i:04}"),
+                json!({
+                    "version": "1.0.0",
+                    "files": { mp: {"digest": dig_d, "action": "overwrite", "originalDigest": dig_a} }
+                }),
+            );
+        }
+        p_scale.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string(&json!({"schemaVersion": 4, "packages": pkgs})).unwrap(),
+        );
+        let t0 = std::time::Instant::now();
+        lpm(&p_scale)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--dry-run",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        assert!(
+            t0.elapsed().as_secs_f64() < 5.0,
+            "backfill took too long on 4,001-owner fan-in: {:?}",
+            t0.elapsed()
+        );
+    }
+}

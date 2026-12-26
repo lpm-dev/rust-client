@@ -1191,15 +1191,165 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     matches!((path_identity(a), path_identity(b)), (Ok(a), Ok(b)) if a == b)
 }
 
+/// Unicode-folded, NFC-normalized string helper matching APFS/ext4-casefold
+/// equivalence (folding `ẞ`/`ß`, `İ`/`i\u{0307}`, `ϴ`/`θ`, `ΐ`/`ΰ`, `ſ`/`s`
+/// while preserving Turkish dotless `ı`, which no filesystem folds to `i`/`I`).
+fn fold_unicode_name(input: &str, strip_ignored_marks: bool) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
+    let normalized: String = input
+        .chars()
+        .filter(|c| !strip_ignored_marks || !crate::names::is_ignored_in_names(*c))
+        .nfc()
+        .collect();
+    let mut folded = String::with_capacity(normalized.len());
+    for c in normalized.chars() {
+        if c == '\u{0131}' {
+            folded.push(c);
+        } else {
+            for lc in c.to_lowercase() {
+                for uc in lc.to_uppercase() {
+                    for flc in uc.to_lowercase() {
+                        folded.push(flc);
+                    }
+                }
+            }
+        }
+    }
+    folded.nfc().collect()
+}
+
 /// Case-folded, Unicode-NFC path key with `/` separators for O(1) candidate
 /// alias indexing across case-insensitive and NFD-normalizing filesystems.
+///
+/// This key is a superset bucket key only: callers must verify physical file
+/// identity when either path exists, or OS-level missing-name equivalence via
+/// [`missing_names_alias`] / [`missing_paths_alias`] when both are absent.
 pub fn folded_path_key(path: &Path) -> String {
-    use unicode_normalization::UnicodeNormalization as _;
     let raw = path.to_string_lossy().replace('\\', "/");
-    if raw.is_ascii() {
-        raw.to_ascii_uppercase()
-    } else {
-        raw.nfc().collect::<String>().to_uppercase()
+    fold_unicode_name(&raw, true)
+}
+
+/// Whether two missing filename components in the same directory refer to the
+/// same filesystem entry under this platform's lookup rules.
+pub fn missing_names_alias(
+    a: &std::ffi::OsStr,
+    b: &std::ffi::OsStr,
+    ignores_case: bool,
+    ignore_marks: bool,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(sa), Some(sb)) = (a.to_str(), b.to_str()) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if ignores_case {
+            fold_unicode_name(sa, ignore_marks) == fold_unicode_name(sb, ignore_marks)
+        } else {
+            use unicode_normalization::UnicodeNormalization as _;
+            let na: String = sa
+                .chars()
+                .filter(|c| !ignore_marks || !crate::names::is_ignored_in_names(*c))
+                .nfc()
+                .collect();
+            let nb: String = sb
+                .chars()
+                .filter(|c| !ignore_marks || !crate::names::is_ignored_in_names(*c))
+                .nfc()
+                .collect();
+            na == nb
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = ignore_marks;
+        if !ignores_case {
+            return false;
+        }
+        let single_upper = |c: char| -> Option<char> {
+            if c == '\u{0131}' || c == '\u{017F}' {
+                return None;
+            }
+            let mut it = c.to_uppercase();
+            let first = it.next()?;
+            it.next().is_none().then_some(first)
+        };
+        let mut ia = sa.chars();
+        let mut ib = sb.chars();
+        loop {
+            match (ia.next(), ib.next()) {
+                (None, None) => return true,
+                (Some(ca), Some(cb)) => {
+                    if ca != cb
+                        && !(single_upper(ca).is_some() && single_upper(ca) == single_upper(cb))
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        if !ignores_case {
+            return false;
+        }
+        fold_unicode_name(sa, ignore_marks) == fold_unicode_name(sb, ignore_marks)
+    }
+}
+
+/// Whether two paths that are both currently absent from disk refer to the same
+/// physical location on this filesystem (walking up past pruned directories to
+/// their nearest existing ancestor). Returns `false` if either path exists on
+/// disk (callers must decide existing paths with [`same_file`]).
+pub fn missing_paths_alias(a: &Path, b: &Path) -> bool {
+    if !matches!(std::fs::symlink_metadata(a), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return false;
+    }
+    if !matches!(std::fs::symlink_metadata(b), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return false;
+    }
+    let mut cur_a = a;
+    let mut cur_b = b;
+    let mut missing_pairs: Vec<(&std::ffi::OsStr, &std::ffi::OsStr)> = Vec::new();
+    loop {
+        let (Some(na), Some(nb)) = (cur_a.file_name(), cur_b.file_name()) else {
+            return false;
+        };
+        let (Some(pa), Some(pb)) = (cur_a.parent(), cur_b.parent()) else {
+            return false;
+        };
+        missing_pairs.push((na, nb));
+        if pa == pb && std::fs::symlink_metadata(pa).is_ok() {
+            let ignores_case = directory_ignores_case(pa);
+            let ignore_marks = crate::names::names_ignore_marks(pa);
+            return missing_pairs
+                .iter()
+                .all(|&(ca, cb)| missing_names_alias(ca, cb, ignores_case, ignore_marks));
+        }
+        let pa_exists = std::fs::symlink_metadata(pa).is_ok();
+        let pb_exists = std::fs::symlink_metadata(pb).is_ok();
+        if pa_exists && pb_exists {
+            if pa != pb && !same_file(pa, pb) {
+                return false;
+            }
+            let ignores_case = directory_ignores_case(pa);
+            let ignore_marks = crate::names::names_ignore_marks(pa);
+            return missing_pairs
+                .iter()
+                .all(|&(ca, cb)| missing_names_alias(ca, cb, ignores_case, ignore_marks));
+        }
+        if pa_exists != pb_exists {
+            return false;
+        }
+        cur_a = pa;
+        cur_b = pb;
     }
 }
 
@@ -2534,5 +2684,67 @@ mod tests {
         assert_eq!(shell_word("C:\\work\\app"), "C:\\work\\app");
         assert_eq!(shell_word("C:\\my work\\it's"), "'C:\\my work\\it''s'");
         assert_eq!(shell_word("$(calc)"), "'$(calc)'");
+    }
+
+    #[test]
+    fn folded_path_key_and_missing_names_alias_handle_unicode_case_and_dotless_i() {
+        use std::ffi::OsStr;
+
+        // APFS/ext4 Unicode case-equivalent spellings must share a folded bucket.
+        assert_eq!(
+            folded_path_key(Path::new("src/ui/\u{1E9E}.tsx")),
+            folded_path_key(Path::new("src/ui/\u{00DF}.tsx"))
+        );
+        assert_eq!(
+            folded_path_key(Path::new("src/ui/\u{0130}.tsx")),
+            folded_path_key(Path::new("src/ui/i\u{0307}.tsx"))
+        );
+        assert_eq!(
+            folded_path_key(Path::new("src/ui/\u{03F4}.tsx")),
+            folded_path_key(Path::new("src/ui/\u{03B8}.tsx"))
+        );
+        assert_eq!(
+            folded_path_key(Path::new("src/ui/caf\u{00E9}.tsx")),
+            folded_path_key(Path::new("src/ui/cafe\u{0301}.tsx"))
+        );
+
+        // Turkish dotless `ı` never aliases ASCII `i` or `I` on any OS.
+        assert_ne!(
+            folded_path_key(Path::new("src/ui/\u{0131}.tsx")),
+            folded_path_key(Path::new("src/ui/I.tsx"))
+        );
+        assert!(!missing_names_alias(
+            OsStr::new("\u{0131}.tsx"),
+            OsStr::new("I.tsx"),
+            true,
+            false
+        ));
+        assert!(missing_names_alias(
+            OsStr::new("Foo.tsx"),
+            OsStr::new("foo.tsx"),
+            true,
+            false
+        ));
+        assert!(!missing_names_alias(
+            OsStr::new("Foo.tsx"),
+            OsStr::new("foo.tsx"),
+            false,
+            false
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(missing_names_alias(
+                OsStr::new("\u{1E9E}.tsx"),
+                OsStr::new("\u{00DF}.tsx"),
+                true,
+                false
+            ));
+            assert!(missing_names_alias(
+                OsStr::new("caf\u{00E9}.tsx"),
+                OsStr::new("cafe\u{0301}.tsx"),
+                false,
+                false
+            ));
+        }
     }
 }
