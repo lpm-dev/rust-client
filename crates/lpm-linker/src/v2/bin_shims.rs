@@ -1592,7 +1592,9 @@ fn unix_bin_wrapper_content(
     let mut content = String::with_capacity(target.as_os_str().len() + 128);
     content.push_str("#!/bin/sh\n");
     if relative_target.is_some() {
-        content.push_str("basedir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n");
+        content.push_str(
+            "p=\"$0\"\nwhile [ -L \"$p\" ]; do\n  d=$(CDPATH= cd -- \"$(dirname -- \"$p\")\" && pwd)\n  t=$(readlink -- \"$p\") || break\n  case \"$t\" in /*) p=\"$t\" ;; *) p=\"$d/$t\" ;; esac\ndone\nbasedir=$(CDPATH= cd -- \"$(dirname -- \"$p\")\" && pwd)\n",
+        );
     }
     if let Some(project_node_modules) = project_node_modules {
         if relative_target.is_some() {

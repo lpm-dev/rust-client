@@ -426,6 +426,7 @@ pub struct WorkspaceMaterializationCoordinator {
     >,
     link_materializations:
         StdMutex<HashMap<LinkMaterializationKey, Arc<RetainedOperation<LinkMaterialization>>>>,
+    links_cancelled: Arc<std::sync::atomic::AtomicBool>,
     script_hash_cache: dashmap::DashMap<
         std::path::PathBuf,
         Result<Option<lpm_security::script_hash::ScriptHashWithPhaseBodies>, String>,
@@ -471,6 +472,7 @@ impl WorkspaceMaterializationCoordinator {
             union_object_validation: StdMutex::new(HashMap::new()),
             local_source_populations: SingleFlight::default(),
             link_materializations: StdMutex::new(HashMap::new()),
+            links_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             script_hash_cache: dashmap::DashMap::new(),
             blocked_set_meta_cache: StdMutex::new(HashMap::new()),
         }
@@ -1193,6 +1195,23 @@ impl WorkspaceMaterializationCoordinator {
         self.dispatch_link(plan, target, store)?.wait().await
     }
 
+    /// Cancel any queued workspace link tasks and wait for every already-running
+    /// blocking link task to exit before workspace rollback removes `node_modules`.
+    pub(super) async fn cancel_and_drain_links(&self) {
+        self.links_cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        let ops: Vec<Arc<RetainedOperation<LinkMaterialization>>> = {
+            let materializations = self
+                .link_materializations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            materializations.values().cloned().collect()
+        };
+        for op in ops {
+            let _ = op.wait().await;
+        }
+    }
+
     pub(super) fn dispatch_link(
         &self,
         plan: Arc<lpm_linker::v2::LinkPlanV2>,
@@ -1225,21 +1244,36 @@ impl WorkspaceMaterializationCoordinator {
         if performed {
             let task_operation = Arc::clone(&operation);
             let semaphore = Arc::clone(&self.v2_link_task_semaphore);
+            let links_cancelled = Arc::clone(&self.links_cancelled);
             let span = tracing::debug_span!(target: "lpm_install_timeline", "v2_link_task");
             let dispatched = std::time::Instant::now();
             tokio::spawn(async move {
                 let result = async {
+                    if links_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(SharedMaterializationError::from(LpmError::Internal(
+                            "workspace link cancelled".to_string(),
+                        )));
+                    }
                     tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
                     let _permit = semaphore.acquire_owned().await.map_err(|_| {
                         SharedMaterializationError::from(LpmError::Internal(
                             "virtual-store link semaphore closed".to_string(),
                         ))
                     })?;
+                    if links_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(SharedMaterializationError::from(LpmError::Internal(
+                            "workspace link cancelled".to_string(),
+                        )));
+                    }
                     let admitted = std::time::Instant::now();
                     tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
                     let worker_span = tracing::Span::current();
                     tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
+                    let links_cancelled_blocking = Arc::clone(&links_cancelled);
                     tokio::task::spawn_blocking(move || {
+                        if links_cancelled_blocking.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err(LpmError::Internal("workspace link cancelled".to_string()));
+                        }
                         let _entered = worker_span.enter();
                         tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
                         let work_start = std::time::Instant::now();

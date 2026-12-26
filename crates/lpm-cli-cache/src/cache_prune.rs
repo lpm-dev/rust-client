@@ -1591,7 +1591,7 @@ fn compute_prune(
             &mut visited_local_stores,
             &mut object_referenced_segments,
             build_full_plan.then_some(&mut live_graph_keys),
-        );
+        )?;
     }
 
     let mut object_entries_total = 0usize;
@@ -1731,35 +1731,77 @@ fn collect_project_local_store_references(
     visited_stores: &mut HashSet<PathBuf>,
     referenced_segments: &mut HashSet<String>,
     mut live_graph_keys: Option<&mut HashSet<String>>,
-) {
+) -> Result<(), LpmError> {
     let local_lpm = project.join("node_modules").join(".lpm");
     let manifest_path = local_lpm.join(".manifest.json");
-    let resolved_store = lpm_common::read_file_capped(&manifest_path, 16 * 1024 * 1024)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|value| {
-            value
-                .get("virtual_store_rel")
-                .and_then(|v| v.as_str())
-                .map(|rel| {
-                    if rel.is_empty() || rel == "." {
-                        local_lpm.clone()
-                    } else {
-                        local_lpm.join(rel)
-                    }
-                })
-        })
-        .unwrap_or(local_lpm);
-    let Ok(canonical_store) = resolved_store.canonicalize() else {
-        return;
+    let resolved_store = match lpm_common::read_text_file_capped_nofollow(
+        &manifest_path,
+        16 * 1024 * 1024,
+    ) {
+        Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("virtual_store_rel")
+                    .and_then(|v| v.as_str())
+                    .and_then(|rel| {
+                        if rel.is_empty() || rel == "." {
+                            Some(local_lpm.clone())
+                        } else {
+                            let rel_path = Path::new(rel);
+                            if rel_path.is_absolute()
+                                || rel_path
+                                    .components()
+                                    .any(|c| matches!(c, std::path::Component::Prefix(_)))
+                            {
+                                None
+                            } else {
+                                Some(local_lpm.join(rel_path))
+                            }
+                        }
+                    })
+            })
+            .unwrap_or(local_lpm),
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => local_lpm,
+        Err(err) => {
+            return Err(LpmError::Store(format!(
+                "cache prune: cannot inspect {}: {err}; no pruning plan is safe with unreadable state",
+                manifest_path.display()
+            )));
+        }
     };
-    if !visited_stores.insert(canonical_store.clone()) {
-        return;
+    let meta = match resolved_store.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(prune_inspection_error(&resolved_store, err)),
+    };
+    if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+        return Ok(());
     }
-    let Ok(entries) = std::fs::read_dir(&canonical_store) else {
-        return;
+    let canonical_store = match resolved_store.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(prune_inspection_error(&resolved_store, err)),
     };
-    for entry in entries.flatten() {
+    if canonical_store.file_name().and_then(|n| n.to_str()) != Some(".lpm")
+        || canonical_store
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            != Some("node_modules")
+    {
+        return Ok(());
+    }
+    if !visited_stores.insert(canonical_store.clone()) {
+        return Ok(());
+    }
+    let entries = match std::fs::read_dir(&canonical_store) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(prune_inspection_error(&canonical_store, err)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| prune_inspection_error(&canonical_store, err))?;
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -1791,6 +1833,7 @@ fn collect_project_local_store_references(
             keys.insert(meta.graph_key_digest_hex);
         }
     }
+    Ok(())
 }
 
 fn collect_project_link_roots_for_stores(

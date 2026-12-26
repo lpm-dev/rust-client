@@ -1694,6 +1694,109 @@ fn scripted_project_local_package_files_do_not_share_writable_store_inodes() {
     }
 }
 
+#[test]
+fn script_free_project_local_package_files_do_not_share_writable_store_inodes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let sri = synthetic_sri(b"script_free_project_local_package_files_do_not_share_store_inodes");
+    write_object(
+        &store,
+        &sri,
+        &[
+            (
+                "package.json",
+                b"{\"name\":\"plain\",\"version\":\"1.0.0\"}",
+            ),
+            ("index.js", b"original plain bytes"),
+        ],
+    );
+    let t = target("plain", "1.0.0", &sri, true);
+    let plan = link_v2_prepare(&project, vec![t.clone()], &store, LinkerMode::Isolated).unwrap();
+    link_v2_one(&plan, &t, &store).unwrap();
+    link_v2_finalize(&project, &plan, &store, None).unwrap();
+
+    let store_file = store.paths().object_dir(&sri).unwrap().join("index.js");
+    let project_file = project.join("node_modules/plain/index.js");
+    std::fs::write(&project_file, b"mutated in project").unwrap();
+    assert_eq!(
+        std::fs::read(&store_file).unwrap(),
+        b"original plain bytes",
+        "editing a script-free package inside node_modules/.lpm must never mutate objects/<sri>"
+    );
+}
+
+#[test]
+fn warm_project_local_reuse_repairs_deleted_internal_dependency_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let dep_sri = synthetic_sri(b"warm_reuse_repairs_dep/dep");
+    let parent_sri = synthetic_sri(b"warm_reuse_repairs_dep/parent");
+    write_object(
+        &store,
+        &dep_sri,
+        &[
+            ("package.json", b"{\"name\":\"leaf\",\"version\":\"1.0.0\"}"),
+            ("index.js", b"module.exports = 'leaf';"),
+        ],
+    );
+    write_object(
+        &store,
+        &parent_sri,
+        &[
+            (
+                "package.json",
+                b"{\"name\":\"parent\",\"version\":\"1.0.0\",\"dependencies\":{\"leaf\":\"1.0.0\"}}",
+            ),
+            ("index.js", b"module.exports = require('leaf');"),
+        ],
+    );
+    let dep_target = target("leaf", "1.0.0", &dep_sri, false);
+    let mut parent_target = target("parent", "1.0.0", &parent_sri, true);
+    Arc::make_mut(&mut parent_target.target)
+        .dependencies
+        .push(crate::LinkDependency {
+            local: "leaf".into(),
+            target_name: "leaf".into(),
+            target_version: "1.0.0".into(),
+            target_wrapper_id: None,
+        });
+    parent_target
+        .dependency_targets
+        .insert("leaf".into(), dep_target.instance_id);
+
+    link_packages_v2(
+        &project,
+        vec![parent_target.clone(), dep_target.clone()],
+        &store,
+        LinkerMode::Isolated,
+        None,
+    )
+    .unwrap();
+
+    let parent_pkg_dir = project.join("node_modules/parent").canonicalize().unwrap();
+    let dep_link = parent_pkg_dir.parent().unwrap().join("leaf");
+    assert!(dep_link.symlink_metadata().is_ok());
+    lpm_common::symlink::remove_path_entry(&dep_link).unwrap();
+    assert!(dep_link.symlink_metadata().is_err());
+
+    link_packages_v2(
+        &project,
+        vec![parent_target, dep_target],
+        &store,
+        LinkerMode::Isolated,
+        None,
+    )
+    .unwrap();
+    assert!(
+        dep_link.symlink_metadata().is_ok(),
+        "warm project-local reinstall must detect and repair missing internal dependency symlinks"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn link_packages_v2_refuses_legacy_cleanup_through_symlinked_lpm_dir() {

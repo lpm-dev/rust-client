@@ -1326,20 +1326,18 @@ async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
         r#"{"name":"app","version":"1.0.0","dependencies":{"edited":"1.0.0","kysely-codegen":"1.0.0"}}"#,
     );
     neighbours.install("first", &registry);
-    let edited_global = neighbours.mirror_link_into_global_v2_links(
-        neighbours
-            .store_entry("first", "edited")
-            .ancestors()
-            .nth(2)
-            .unwrap(),
-    );
-    let kysely_global = neighbours.mirror_link_into_global_v2_links(
-        neighbours
-            .store_entry("first", "kysely-codegen")
-            .ancestors()
-            .nth(2)
-            .unwrap(),
-    );
+    let edited_link = neighbours
+        .store_entry("first", "edited")
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .to_path_buf();
+    let kysely_link = neighbours
+        .store_entry("first", "kysely-codegen")
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .to_path_buf();
     let verify = || {
         let output = support::lpm(&neighbours.holder)
             .args(["--json", "store", "verify", "--deep"])
@@ -1357,7 +1355,7 @@ async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
     };
 
     std::fs::write(
-        edited_global.join("node_modules/edited/.DS_Store"),
+        edited_link.join("node_modules/edited/.DS_Store"),
         "a file manager",
     )
     .unwrap();
@@ -1367,10 +1365,7 @@ async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
         "a file beside the package's own changes none of them"
     );
 
-    for (package, link_dir) in [
-        ("edited", &edited_global),
-        ("kysely-codegen", &kysely_global),
-    ] {
+    for (package, link_dir) in [("edited", &edited_link), ("kysely-codegen", &kysely_link)] {
         std::fs::write(
             link_dir
                 .join("node_modules")
@@ -1391,19 +1386,7 @@ async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
         )
     );
 
-    std::fs::write(
-        neighbours.store_entry("first", "edited").join("owner.txt"),
-        "a tool",
-    )
-    .unwrap();
     neighbours.install_with("first", &registry, &["--force"]);
-    neighbours.mirror_link_into_global_v2_links(
-        neighbours
-            .store_entry("first", "edited")
-            .ancestors()
-            .nth(2)
-            .unwrap(),
-    );
     assert_eq!(verify(), (true, serde_json::json!([])));
     assert_eq!(
         neighbours.installed("first", "edited/owner.txt"),
@@ -2128,5 +2111,337 @@ async fn ownership_manifest_preserves_unknown_user_directories_and_purges_foreig
         std::fs::read_to_string(nm.join("my-custom-assets/logo.svg")).unwrap(),
         "<svg/>",
         "unknown user directory inside LPM-owned node_modules must be preserved"
+    );
+}
+
+#[tokio::test]
+async fn deleting_workspace_root_node_modules_invalidates_members_and_rebuilds_shared_store() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "root-pkg", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'root-v1';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "a-pkg", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'a-v1';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "b-pkg", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'b-v1';\n")],
+        )
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"mono-root","private":true,"workspaces":["packages/*"],"dependencies":{"root-pkg":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@mono/a","version":"1.0.0","dependencies":{"a-pkg":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@mono/b","version":"1.0.0","dependencies":{"b-pkg":"1.0.0"}}"#,
+    );
+
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    // Delete ONLY root `node_modules` (leaving members' `node_modules` and `.lpm/install-hash` intact).
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    for (member, pkg, expected) in [
+        ("packages/a", "a-pkg", "a-v1"),
+        ("packages/b", "b-pkg", "b-v1"),
+    ] {
+        let out = std::process::Command::new("node")
+            .current_dir(project.path().join(member))
+            .args(["-e", &format!("console.log(require('{pkg}'))")])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "member {member} must resolve {pkg} after root node_modules wipe + reinstall: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    }
+}
+
+#[tokio::test]
+async fn workspace_reinstall_preserves_user_owned_directories_in_root_and_members() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_package("alpha", "1.0.0", &owned_package("alpha", "v1"))
+        .await;
+    registry
+        .with_package("beta", "1.0.0", &owned_package("beta", "v1"))
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"mono-user-dirs","private":true,"workspaces":["packages/*"],"dependencies":{"alpha":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@mono/a","version":"1.0.0","dependencies":{"alpha":"1.0.0"}}"#,
+    );
+
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    std::fs::create_dir_all(project.path().join("node_modules/custom")).unwrap();
+    std::fs::write(
+        project.path().join("node_modules/custom/note.txt"),
+        "keep-root",
+    )
+    .unwrap();
+    std::fs::create_dir_all(project.path().join("packages/a/node_modules/custom")).unwrap();
+    std::fs::write(
+        project
+            .path()
+            .join("packages/a/node_modules/custom/note.txt"),
+        "keep-member",
+    )
+    .unwrap();
+
+    // Change dependencies in root and member to trigger a full workspace reinstall.
+    project.write_file(
+        "package.json",
+        r#"{"name":"mono-user-dirs","private":true,"workspaces":["packages/*"],"dependencies":{"beta":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@mono/a","version":"1.0.0","dependencies":{"beta":"1.0.0"}}"#,
+    );
+
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("node_modules/custom/note.txt")).unwrap(),
+        "keep-root"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            project
+                .path()
+                .join("packages/a/node_modules/custom/note.txt")
+        )
+        .unwrap(),
+        "keep-member"
+    );
+}
+
+#[tokio::test]
+async fn workspace_mixed_strict_hoist_isolates_strict_members_without_races() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "leaf-dep", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'leaf-v1';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "provider-pkg",
+                "version": "1.0.0",
+                "dependencies": { "leaf-dep": "1.0.0" },
+            }),
+            &[("index.js", b"module.exports = require('leaf-dep');\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "consumer-pkg", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = require('leaf-dep');\n")],
+        )
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"mixed-hoist","private":true,"workspaces":["packages/*"],"lpm":{"strictHoist":true},"dependencies":{"provider-pkg":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/strict-member/package.json",
+        r#"{"name":"@mixed/strict","version":"1.0.0","dependencies":{"provider-pkg":"1.0.0","consumer-pkg":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/fallback-member/package.json",
+        r#"{"name":"@mixed/fallback","version":"1.0.0","lpm":{"strictHoist":false},"dependencies":{"provider-pkg":"1.0.0","consumer-pkg":"1.0.0"}}"#,
+    );
+
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    // Strict member shares root's strict store (no hidden fallback): undeclared require fails.
+    let strict_out = std::process::Command::new("node")
+        .current_dir(project.path().join("packages/strict-member"))
+        .args(["-e", "require('consumer-pkg')"])
+        .output()
+        .unwrap();
+    assert!(
+        !strict_out.status.success(),
+        "strict workspace member must not see hidden fallback created by another member"
+    );
+
+    // Fallback member is isolated to its own `.lpm/` with hidden fallback: undeclared require works.
+    let fallback_out = std::process::Command::new("node")
+        .current_dir(project.path().join("packages/fallback-member"))
+        .args(["-e", "console.log(require('consumer-pkg'))"])
+        .output()
+        .unwrap();
+    assert!(
+        fallback_out.status.success(),
+        "fallback member with strictHoist:false must resolve via its own hidden fallback: {}",
+        String::from_utf8_lossy(&fallback_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&fallback_out.stdout).trim(),
+        "leaf-v1"
+    );
+}
+
+#[tokio::test]
+async fn workspace_shared_store_prunes_removed_packages_and_preserves_filtered_members() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_package("pkg-a", "1.0.0", &owned_package("pkg-a", "a-v1"))
+        .await;
+    registry
+        .with_package("pkg-b", "1.0.0", &owned_package("pkg-b", "b-v1"))
+        .await;
+    registry
+        .with_package("pkg-c", "1.0.0", &owned_package("pkg-c", "c-v1"))
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"prune-mono","private":true,"workspaces":["packages/*"],"dependencies":{"pkg-a":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@prune/a","version":"1.0.0","dependencies":{"pkg-b":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@prune/b","version":"1.0.0","dependencies":{"pkg-c":"1.0.0"}}"#,
+    );
+
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    let shared_store = project.path().join("node_modules/.lpm");
+    let has_store_entry = |prefix: &str| {
+        std::fs::read_dir(&shared_store)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(prefix))
+    };
+    assert!(has_store_entry("pkg-a@1.0.0+"));
+    assert!(has_store_entry("pkg-b@1.0.0+"));
+    assert!(has_store_entry("pkg-c@1.0.0+"));
+
+    // Remove `pkg-b` from member `a` and run a filtered install for `a`:
+    // `pkg-b` must be pruned from the shared store and hidden fallback, while
+    // unaffected member `b`'s `pkg-c` stays intact!
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@prune/a","version":"1.0.0","dependencies":{}}"#,
+    );
+    lpm_with_registry(&project, &registry.url())
+        .args([
+            "install",
+            "--filter",
+            "@prune/a",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .assert()
+        .success();
+
+    assert!(
+        !has_store_entry("pkg-b@1.0.0+"),
+        "removed dependency must be pruned from shared workspace virtual store"
+    );
+    assert!(
+        !shared_store.join("node_modules/pkg-b").exists(),
+        "removed dependency must be pruned from shared hidden fallback"
+    );
+    assert!(
+        has_store_entry("pkg-c@1.0.0+"),
+        "unaffected workspace member's dependency must remain in shared store during filtered install"
+    );
+}
+
+#[tokio::test]
+async fn tampered_project_local_package_repaired_on_reinstall_without_state_and_under_strict_integrity()
+ {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "tamper-pkg", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'pristine-v1';\n")],
+        )
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"tamper-app","version":"1.0.0","dependencies":{"tamper-pkg":"1.0.0"}}"#,
+    );
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    let pkg_index = project
+        .path()
+        .join("node_modules/tamper-pkg")
+        .canonicalize()
+        .unwrap()
+        .join("index.js");
+
+    // 1. Tamper with installed bytes and remove `.lpm` (simulating committed/copied node_modules).
+    std::fs::write(&pkg_index, "module.exports = 'tampered';").unwrap();
+    std::fs::remove_dir_all(project.path().join(".lpm")).unwrap();
+
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    let content = std::fs::read_to_string(&pkg_index).unwrap();
+    assert!(
+        content.contains("pristine-v1"),
+        "reinstall without .lpm state must repair tampered project-local bytes, got: {content}"
+    );
+
+    // 2. Delete `index.js` while keeping `.lpm` intact; `LPM_V2_OBJECT_INTEGRITY=tree`
+    //    must detect the missing file against the global store and repair it.
+    std::fs::remove_file(&pkg_index).unwrap();
+    lpm_with_registry(&project, &registry.url())
+        .env("LPM_V2_OBJECT_INTEGRITY", "tree")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    let content2 = std::fs::read_to_string(&pkg_index).unwrap();
+    assert!(
+        content2.contains("pristine-v1"),
+        "LPM_V2_OBJECT_INTEGRITY=tree must verify tree against global store and repair missing/tampered files, got: {content2}"
     );
 }

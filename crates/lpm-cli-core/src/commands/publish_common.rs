@@ -3010,7 +3010,7 @@ fn collect_bundled_dependencies(
                 .collect()
             });
     let (project_virtual_root, _) =
-        lpm_linker::v2::resolve_virtual_store_root(canonical_project_root);
+        lpm_linker::v2::resolve_installed_virtual_store_root(canonical_project_root);
     if let Ok(canonical_virtual_root) = project_virtual_root.canonicalize() {
         links_roots.push(canonical_virtual_root);
     }

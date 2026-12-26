@@ -90,10 +90,13 @@ pub use self::compat_island::project_compatibility_bins_ready;
 use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};
 pub use self::project_store::{
-    PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME, PROJECT_VIRTUAL_STORE_DIR,
-    ProjectOwnershipManifest, detect_foreign_package_manager, link_dir_in, link_package_dir_in,
+    PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME, PROJECT_STORE_ID_FILENAME,
+    PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest, detect_foreign_package_manager,
+    ensure_virtual_store_id, is_lpm_managed_symlink, link_dir_in, link_package_dir_in,
     project_hidden_node_modules_dir, project_link_dir, project_link_package_dir,
-    project_manifest_path, project_virtual_store_root, resolve_virtual_store_root,
+    project_manifest_path, project_virtual_store_root, read_virtual_store_id,
+    reconcile_shared_workspace_virtual_store, resolve_installed_virtual_store_root,
+    resolve_virtual_store_root, restore_pristine_project_package_dir,
 };
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;
@@ -174,6 +177,12 @@ pub struct LinkPlanV2 {
     /// When `true`, disables the hidden private fallback directory
     /// `<project>/node_modules/.lpm/node_modules/`.
     pub strict_hoist: bool,
+    /// Serializes and caches `ensure_virtual_store_ready` so concurrent
+    /// `link_v2_one` tasks never race while creating `.lpm/` or `.store-id`.
+    virtual_store_ready: std::sync::Mutex<bool>,
+    /// Whether already-materialized entries inside `virtual_store_root` may be
+    /// reused without restaging from `~/.lpm/store/v2/objects/<sri>/`.
+    pub trust_existing_local_store: bool,
 }
 
 impl LinkPlanV2 {
@@ -181,6 +190,45 @@ impl LinkPlanV2 {
     /// (`node_modules/.lpm/node_modules/`) is disabled.
     pub fn with_strict_hoist(mut self, strict_hoist: bool) -> Self {
         self.strict_hoist = strict_hoist;
+        self
+    }
+
+    /// Isolate this target to its own `<project>/node_modules/.lpm/` rather
+    /// than sharing `<workspace_root>/node_modules/.lpm/` (used when a member's
+    /// effective `strict_hoist` disagrees with the workspace root's policy).
+    pub fn with_isolated_virtual_store(mut self) -> Result<Self, LpmError> {
+        if self.is_shared_workspace_store {
+            self.virtual_store_root = project_store::project_virtual_store_root(&self.project_dir);
+            self.is_shared_workspace_store = false;
+            *self
+                .virtual_store_ready
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        }
+        Ok(self)
+    }
+
+    fn ensure_store_ready(&self) -> Result<(), LpmError> {
+        let mut ready = self
+            .virtual_store_ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *ready {
+            return Ok(());
+        }
+        project_store::ensure_virtual_store_ready(
+            &self.project_dir,
+            &self.virtual_store_root,
+            !self.is_shared_workspace_store,
+        )?;
+        *ready = true;
+        Ok(())
+    }
+
+    /// Control whether pre-existing project-local virtual store entries may be
+    /// reused without restaging from the immutable global store.
+    pub fn with_trust_existing_local_store(mut self, trust: bool) -> Self {
+        self.trust_existing_local_store = trust;
         self
     }
 
@@ -613,6 +661,8 @@ fn link_v2_prepare_inner(
         meta_platform,
         linker_mode,
         strict_hoist: false,
+        virtual_store_ready: std::sync::Mutex::new(false),
+        trust_existing_local_store: true,
     })
 }
 
@@ -710,6 +760,7 @@ fn link_v2_one_inner(
         version = %target.target.version,
     )
     .entered();
+    plan.ensure_store_ready()?;
     let entry = project_store::populate_project_link_entry(
         &plan.virtual_store_root,
         target,
@@ -718,6 +769,7 @@ fn link_v2_one_inner(
         &plan.meta_platform,
         post_stage,
         force_restage,
+        plan.trust_existing_local_store,
     )?;
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),
@@ -742,6 +794,7 @@ pub fn link_v2_try_warm_hit(
         target,
         store,
         &plan.key_map,
+        plan.trust_existing_local_store,
     )?
     else {
         return Ok(None);
@@ -843,14 +896,16 @@ pub fn refresh_links_after_package_mutation(
         &empty_compat,
         false,
     )?;
-    project_store::reconcile_hidden_fallback_node_modules(
-        &plan.virtual_store_root,
-        &plan.augmented_targets,
-        &plan.key_map,
-        plan.linker_mode,
-        plan.strict_hoist,
-        !plan.is_shared_workspace_store,
-    )?;
+    if !plan.is_shared_workspace_store {
+        project_store::reconcile_hidden_fallback_node_modules(
+            &plan.virtual_store_root,
+            &plan.augmented_targets,
+            &plan.key_map,
+            plan.linker_mode,
+            plan.strict_hoist,
+            true,
+        )?;
+    }
     create_bin_links_v2(
         project_dir,
         &plan.virtual_store_root,
@@ -947,7 +1002,10 @@ fn link_v2_finalize_inner(
     .entered();
     let augmented_slice = &plan.augmented_targets[..];
     let stage_timer = std::time::Instant::now();
-    let (_nm, fresh_node_modules) = ensure_node_modules_dir_with_status(project_dir)?;
+    let (_nm, finalize_fresh_nm) = ensure_node_modules_dir_with_status(project_dir)?;
+    plan.ensure_store_ready()?;
+    let fresh_node_modules =
+        finalize_fresh_nm || project_store::node_modules_has_only_virtual_store(project_dir);
     cleanup_v1_state(project_dir)?;
     if !fresh_node_modules {
         project_store::reconcile_project_node_modules_with_ownership(
@@ -966,7 +1024,7 @@ fn link_v2_finalize_inner(
     let reconcile_ms = stage_timer.elapsed().as_millis();
 
     let stage_timer = std::time::Instant::now();
-    let _hidden_fallback_count = {
+    let _hidden_fallback_count = if !plan.is_shared_workspace_store {
         let _s = tracing::info_span!("linker.finalize.hidden_fallback").entered();
         project_store::reconcile_hidden_fallback_node_modules(
             &plan.virtual_store_root,
@@ -974,8 +1032,10 @@ fn link_v2_finalize_inner(
             &plan.key_map,
             plan.linker_mode,
             plan.strict_hoist,
-            !plan.is_shared_workspace_store,
+            true,
         )?
+    } else {
+        0
     };
     let compatibility_ms = stage_timer.elapsed().as_millis();
 
@@ -1024,12 +1084,20 @@ fn link_v2_finalize_inner(
         false
     };
 
+    let owned_self_name = self_package_name.filter(|name| {
+        self_referenced
+            || project_dir
+                .join("node_modules")
+                .join(name)
+                .symlink_metadata()
+                .is_ok_and(|meta| lpm_common::is_symlink_or_junction(&meta))
+    });
     project_store::write_project_ownership_manifest(
         project_dir,
         &plan.virtual_store_root,
         augmented_slice,
         &plan.key_map,
-        self_package_name,
+        owned_self_name,
         plan.linker_mode,
         plan.strict_hoist,
     )?;

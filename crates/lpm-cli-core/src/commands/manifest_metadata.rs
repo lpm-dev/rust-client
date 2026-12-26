@@ -1256,19 +1256,36 @@ impl<'a> SlotResolver<'a> {
     }
 
     fn try_canonicalize_vstore_target(&mut self, target: &Path) -> Option<PathBuf> {
-        if !target.is_absolute()
-            || target
+        let resolved_target: std::borrow::Cow<'_, Path> = if target.is_absolute() {
+            if target
                 .components()
                 .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-        {
-            return None;
-        }
+            {
+                return None;
+            }
+            std::borrow::Cow::Borrowed(target)
+        } else {
+            let parent = self.scratch_path.parent()?;
+            let mut normalized = PathBuf::new();
+            for component in parent.join(target).components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if !normalized.pop() {
+                            return None;
+                        }
+                    }
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            std::borrow::Cow::Owned(normalized)
+        };
         let (canonical_root, rel) = self.store_links_roots.iter().find_map(|root| {
             let canonical_root = root.canonical.as_deref()?;
-            if let Ok(rel) = target.strip_prefix(canonical_root) {
+            if let Ok(rel) = resolved_target.strip_prefix(canonical_root) {
                 return Some((canonical_root, rel));
             }
-            let rel = target.strip_prefix(&root.raw).ok()?;
+            let rel = resolved_target.strip_prefix(&root.raw).ok()?;
             Some((canonical_root, rel))
         })?;
         // Verify every intermediate and final component under `canonical_root`

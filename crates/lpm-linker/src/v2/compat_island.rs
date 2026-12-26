@@ -128,16 +128,42 @@ pub fn project_compatibility_bins_ready(project_dir: &Path, bin_names: &[String]
     if expected_bin_names.is_empty() {
         return true;
     }
-    let (virtual_store_root, _) = super::project_store::resolve_virtual_store_root(project_dir);
+    let (virtual_store_root, _) =
+        super::project_store::resolve_installed_virtual_store_root(project_dir);
     let Ok(project_store_root) = virtual_store_root.canonicalize() else {
         return false;
     };
     let bin_dir = project_dir.join("node_modules").join(".bin");
     expected_bin_names.iter().all(|bin_name| {
-        bin_dir
-            .join(bin_name)
-            .canonicalize()
-            .is_ok_and(|real| real.starts_with(&project_store_root))
+        #[cfg(unix)]
+        {
+            let shim_path = bin_dir.join(bin_name);
+            let Ok(meta) = shim_path.symlink_metadata() else {
+                return false;
+            };
+            if meta.file_type().is_symlink() {
+                return shim_path
+                    .canonicalize()
+                    .is_ok_and(|real| real.starts_with(&project_store_root));
+            }
+            if meta.file_type().is_file() {
+                return lpm_common::read_text_file_capped(
+                    &shim_path,
+                    lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+                )
+                .is_ok_and(|content| {
+                    content.starts_with("#!/bin/sh\n")
+                        && (content.contains("/.lpm/")
+                            || content.contains(project_store_root.to_string_lossy().as_ref()))
+                });
+            }
+            false
+        }
+        #[cfg(windows)]
+        {
+            let cmd_path = bin_dir.join(format!("{bin_name}.cmd"));
+            cmd_path.is_file()
+        }
     })
 }
 
