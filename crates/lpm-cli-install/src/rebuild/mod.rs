@@ -940,18 +940,10 @@ async fn run_under_store_lock(
                 install_ui::warn_untrusted(&format!(
                     "{untrusted_unbuilt_count_local} package(s) are not in trustedDependencies and will be skipped."
                 ));
-                if effective_policy == ScriptPolicy::Triage {
-                    eprintln!(
-                        "  Run {} to review and approve blocked packages.",
-                        "lpm approve-scripts".bold(),
-                    );
-                } else {
-                    eprintln!(
-                        "  Add them to {} or use {}.",
-                        "package.json > lpm > trustedDependencies".dimmed(),
-                        "lpm rebuild --all".bold(),
-                    );
-                }
+                eprintln!(
+                    "  Run {} to review and approve blocked packages.",
+                    "lpm approve-scripts".bold(),
+                );
             } else {
                 install_ui::done_untrusted(&format!(
                     "All {built}/{total} packages with scripts are already built."
@@ -1093,18 +1085,10 @@ async fn run_under_store_lock(
         install_ui::warn_untrusted(&format!(
             "{untrusted_unbuilt_count} package(s) are not in trustedDependencies and will be skipped."
         ));
-        if effective_policy == ScriptPolicy::Triage {
-            eprintln!(
-                "  Run {} to review and approve blocked packages.",
-                "lpm approve-scripts".bold(),
-            );
-        } else {
-            eprintln!(
-                "  Add them to {} or use {}.",
-                "package.json > lpm > trustedDependencies".dimmed(),
-                "lpm rebuild --all".bold(),
-            );
-        }
+        eprintln!(
+            "  Run {} to review and approve blocked packages.",
+            "lpm approve-scripts".bold(),
+        );
     }
 
     if !json_output {
@@ -1191,7 +1175,12 @@ async fn run_under_store_lock(
     // sourced from config / the wizard instead of a CLI flag.
     // `scrub_env=false` covers BOTH paths so the contract is
     // symmetric.
-    let sanitized_env = if scrub_env {
+    let managed_runtime_hint =
+        crate::run_runtime::resolve_managed_runtimes_for_rebuild(project_dir).await?;
+    let managed_runtime_bins = managed_runtime_bin_dirs(&managed_runtime_hint);
+    let managed_runtime_read_roots = managed_runtime_sandbox_read_roots(&managed_runtime_bins);
+
+    let mut sanitized_env = if scrub_env {
         sandbox_env::build_env_with_approved_names(&requested_capabilities.pass_env)
             .map_err(LpmError::PackageJson)?
     } else {
@@ -1237,6 +1226,7 @@ async fn run_under_store_lock(
             })
             .collect::<sandbox_env::ChildEnvironment>()
     };
+    prepend_managed_runtime_bins_to_env(&mut sanitized_env, &managed_runtime_bins);
     let unix_socket_connect_allow = sandbox_env::unix_socket_connect_allow(
         requested_capabilities
             .pass_env
@@ -1822,6 +1812,7 @@ async fn run_under_store_lock(
                         &package_sandbox_options,
                         &extra_write_dirs,
                         &extra_secret_read_allow,
+                        &managed_runtime_read_roots,
                         &store_root,
                         &home_dir,
                         &script_tmpdir,
@@ -1989,11 +1980,7 @@ async fn run_under_store_lock(
                 install_ui::section(&untrusted_unbuilt_count.to_string()),
                 package_word,
             ));
-            let hint = if effective_policy == ScriptPolicy::Triage {
-                "run lpm approve-scripts"
-            } else {
-                "add trustedDependencies or run lpm rebuild --all"
-            };
+            let hint = "run lpm approve-scripts";
             install_ui::detail_line(crate::install_ui::terminal_line!(
                 "  {} {}",
                 install_ui::dim("hint:"),
@@ -2013,7 +2000,7 @@ async fn run_under_store_lock(
     if !failures.is_empty() && json_output && emit_summary {
         Err(LpmError::ExitCode(1))
     } else if !failures.is_empty() {
-        Err(LpmError::Script(format!(
+        Err(LpmError::DependencyBuild(format!(
             "{} package(s) failed to build",
             failures.len()
         )))
@@ -2022,6 +2009,49 @@ async fn run_under_store_lock(
             covered_packages,
             built_packages,
         })
+    }
+}
+
+fn managed_runtime_bin_dirs(hint: &lpm_runner::bin_path::ManagedRuntimeHint) -> Vec<PathBuf> {
+    match hint {
+        lpm_runner::bin_path::ManagedRuntimeHint::Resolved(bins) => {
+            bins.iter().map(|bin| bin.bin_dir.clone()).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn managed_runtime_sandbox_read_roots(bin_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    bin_dirs
+        .iter()
+        .map(|bin_dir| {
+            if bin_dir.file_name() == Some(std::ffi::OsStr::new("bin")) {
+                bin_dir.parent().unwrap_or(bin_dir).to_path_buf()
+            } else {
+                bin_dir.clone()
+            }
+        })
+        .collect()
+}
+
+fn prepend_managed_runtime_bins_to_env(
+    env: &mut sandbox_env::ChildEnvironment,
+    managed_runtime_bins: &[PathBuf],
+) {
+    if managed_runtime_bins.is_empty() {
+        return;
+    }
+    let mut entries = managed_runtime_bins.to_vec();
+    if let Some(existing) = script_execution::find_env_case_insensitive(env, "PATH") {
+        entries.extend(std::env::split_paths(existing));
+    }
+    if let Ok(joined) = std::env::join_paths(entries) {
+        let path_key = env
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("PATH"))
+            .cloned()
+            .unwrap_or_else(|| std::ffi::OsString::from("PATH"));
+        env.insert(path_key, joined);
     }
 }
 

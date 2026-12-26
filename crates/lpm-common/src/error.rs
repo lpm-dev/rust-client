@@ -906,6 +906,16 @@ pub enum LpmError {
     )]
     Script(String),
 
+    /// One or more dependency native/lifecycle rebuilds failed.
+    #[error("dependency build error: {0}")]
+    #[diagnostic(
+        code(lpm::dependency_build),
+        help(
+            "Inspect the failing package's build output above, or run `lpm doctor` to check build toolchains and sandbox settings."
+        )
+    )]
+    DependencyBuild(String),
+
     #[error("certificate error: {0}")]
     #[diagnostic(
         code(lpm::cert),
@@ -1961,6 +1971,7 @@ impl LpmError {
             },
             LpmError::RateLimited { .. } => "rate_limited",
             LpmError::Script(_) => "script",
+            LpmError::DependencyBuild(_) => "dependency_build",
             LpmError::ScriptWithOutput { .. } => "script",
             LpmError::ScriptPhase { .. } => "script",
             LpmError::Cert(_) => "cert",
@@ -2400,6 +2411,7 @@ mod tests {
                 retry_after_secs: 5,
             },
             LpmError::Script("x".into()),
+            LpmError::DependencyBuild("x".into()),
             LpmError::ScriptWithOutput {
                 code: 1,
                 stdout: String::new(),
@@ -3225,5 +3237,18 @@ mod tests {
                 Some("stopping the tunnel also failed")
             );
         }
+    }
+
+    #[test]
+    fn dependency_build_failure_help_does_not_blame_project_scripts() {
+        use miette::Diagnostic as _;
+
+        let err = LpmError::DependencyBuild("1 package(s) failed to build".into());
+        assert_eq!(err.error_code(), "dependency_build");
+        let help = err.help().unwrap().to_string();
+        assert!(
+            !help.contains("package.json scripts or lpm.json tasks"),
+            "dependency build error should not point users at project scripts: {help}"
+        );
     }
 }

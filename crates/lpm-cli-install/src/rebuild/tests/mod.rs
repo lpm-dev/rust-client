@@ -1699,45 +1699,29 @@ fn build_strict_gate_or_scope_trusted_runs_script_via_scope() {
 // against an already-trust-filtered set.
 
 #[test]
+fn blocked_rebuild_hints_route_to_approve_scripts_without_manual_trusted_deps_edit() {
+    let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rebuild/mod.rs"));
+    assert!(
+        src.contains("lpm approve-scripts"),
+        "rebuild blocked hints must route users to `lpm approve-scripts`"
+    );
+    assert!(
+        !src.contains("\"package.json > lpm > trustedDependencies\""),
+        "rebuild must never tell users to hand-edit `package.json > lpm > trustedDependencies`"
+    );
+    assert!(
+        !src.contains("add trustedDependencies or run lpm rebuild --all"),
+        "rebuild summary hint must route users to `lpm approve-scripts`"
+    );
+}
+
+#[test]
 fn triage_pointer_routes_to_approve_scripts() {
     let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rebuild/mod.rs"));
-    const TRIAGE_HEAD: &str = "if effective_policy == ScriptPolicy::Triage {";
     const APPROVE_POINTER: &str = "lpm approve-scripts";
-    const LEGACY_POINTER: &str = "package.json > lpm > trustedDependencies";
-
-    let triage_pos = src.find(TRIAGE_HEAD).unwrap_or_else(|| {
-        panic!(
-            "triage-branch marker `{TRIAGE_HEAD}` disappeared from rebuild::run — \
-                 required this branch so triage users are pointed at \
-                 `lpm approve-scripts` instead of editing trustedDependencies by hand. \
-                 If the control flow was legitimately refactored, update this test \
-                 with the new marker; if the triage branch was removed, that's a \
-                 contract regression and needs a deliberate test update."
-        )
-    });
-    let approve_pos = src[triage_pos..].find(APPROVE_POINTER).unwrap_or_else(|| {
-        panic!(
-            "`{APPROVE_POINTER}` pointer not found inside the triage branch — \
-                 wires this specific next-step message for triage \
-                 blocked-packages UX."
-        )
-    });
-    // The legacy pointer must still exist (the `else` branch for
-    // deny/allow); just not inside the triage branch we just found.
-    let legacy_pos = src.find(LEGACY_POINTER).unwrap_or_else(|| {
-        panic!(
-            "legacy `{LEGACY_POINTER}` pointer was removed — deny-mode messaging \
-                 must stay unchanged by contract (the existing pointer is still the \
-                 honest next step under deny)."
-        )
-    });
     assert!(
-        approve_pos < src.len() - triage_pos,
-        "`{APPROVE_POINTER}` must appear AFTER the triage branch header, not before",
-    );
-    assert_ne!(
-        legacy_pos, triage_pos,
-        "legacy pointer must live in the else branch, not inside the triage arm",
+        src.contains(APPROVE_POINTER),
+        "`{APPROVE_POINTER}` pointer must appear in rebuild::run"
     );
 }
 
@@ -5786,4 +5770,37 @@ fn build_denied_package_is_excluded_even_under_allow_script_policy_and_all() {
     let all_selected = widen_to_build_by_policy(&scriptable, true, ScriptPolicy::Deny);
     assert_eq!(all_selected.len(), 1);
     assert_eq!(all_selected[0].name, "other-pkg");
+}
+
+#[test]
+fn managed_runtime_bins_prepend_before_host_path_and_expand_bin_read_roots() {
+    let mut env = sandbox_env::ChildEnvironment::new();
+    let host_bin = PathBuf::from("/usr/local/bin");
+    env.insert(
+        std::ffi::OsString::from("PATH"),
+        host_bin.as_os_str().to_os_string(),
+    );
+    let managed_unix_bin = PathBuf::from("/home/u/.lpm/runtimes/node/v20.18.0/bin");
+    let managed_flat_bin = PathBuf::from("/home/u/.lpm/runtimes/node/v20.18.0-win");
+
+    prepend_managed_runtime_bins_to_env(
+        &mut env,
+        &[managed_unix_bin.clone(), managed_flat_bin.clone()],
+    );
+    let paths: Vec<PathBuf> =
+        std::env::split_paths(env.get(std::ffi::OsStr::new("PATH")).unwrap()).collect();
+    assert_eq!(
+        paths,
+        vec![managed_unix_bin.clone(), managed_flat_bin.clone(), host_bin]
+    );
+
+    let read_roots =
+        managed_runtime_sandbox_read_roots(&[managed_unix_bin, managed_flat_bin.clone()]);
+    assert_eq!(
+        read_roots,
+        vec![
+            PathBuf::from("/home/u/.lpm/runtimes/node/v20.18.0"),
+            managed_flat_bin,
+        ]
+    );
 }

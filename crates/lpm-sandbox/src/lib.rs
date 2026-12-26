@@ -1084,20 +1084,130 @@ pub(crate) fn hoisted_prisma_client_dir(
         .then(|| node_modules.join(PRISMA_GENERATED_DIR))
 }
 
+/// Narrow per-dependency scratch directories that `node-gyp`'s `make`
+/// generator writes under `<links>/<pkg_key>/<dep_key>` when a package with
+/// `binding.gyp` depends on a sibling store package containing `*.gyp` files
+/// (such as `node-addon-api`). Grants write access only to those narrow
+/// scratch directories, never to `<links>/<pkg_key>` itself where
+/// `.lpm-link-meta.json` and `node_modules/` symlinks live.
+pub fn gyp_target_write_dirs(spec: &SandboxSpec) -> Vec<PathBuf> {
+    use std::collections::BTreeSet;
+    use std::path::Component;
+
+    if !spec.package_dir.join("binding.gyp").is_file() {
+        return Vec::new();
+    }
+    let links_dir = spec.store_root.join("v2").join("links");
+    let pkg_links_root = match package_links_root(&links_dir, &spec.package_dir) {
+        Some(pair) => pair,
+        None => return Vec::new(),
+    };
+    let (pkg_key_dir, pkg_key_name) = pkg_links_root;
+    let mut dep_keys = BTreeSet::new();
+    for dep_dir in &spec.dependency_read_dirs {
+        let Some((_, dep_key_name)) = package_links_root(&links_dir, dep_dir) else {
+            continue;
+        };
+        if dep_key_name == pkg_key_name {
+            continue;
+        }
+        if !matches!(
+            Path::new(&dep_key_name).components().next(),
+            Some(Component::Normal(_))
+        ) || dep_key_name == "node_modules"
+            || dep_key_name.starts_with('.')
+        {
+            continue;
+        }
+        if dir_contains_gyp_file(dep_dir) {
+            dep_keys.insert(dep_key_name);
+        }
+    }
+    let canonical_pkg_key_dir = std::fs::canonicalize(&pkg_key_dir).unwrap_or(pkg_key_dir);
+    dep_keys
+        .into_iter()
+        .map(|dep_key| canonical_pkg_key_dir.join(dep_key))
+        .collect()
+}
+
+fn package_links_root(links_dir: &Path, package_dir: &Path) -> Option<(PathBuf, String)> {
+    use std::path::Component;
+
+    let strip = |base: &Path, target: &Path| -> Option<(PathBuf, String)> {
+        let rest = target.strip_prefix(base).ok()?;
+        let mut comps = rest.components();
+        let Component::Normal(key) = comps.next()? else {
+            return None;
+        };
+        let Component::Normal(nm) = comps.next()? else {
+            return None;
+        };
+        if nm != "node_modules" {
+            return None;
+        }
+        let key_str = key.to_str()?.to_string();
+        Some((base.join(key), key_str))
+    };
+
+    if let Some(found) = strip(links_dir, package_dir) {
+        return Some(found);
+    }
+    let canon_links = std::fs::canonicalize(links_dir).ok()?;
+    let canon_pkg = std::fs::canonicalize(package_dir).ok()?;
+    strip(&canon_links, &canon_pkg)
+}
+
+fn dir_contains_gyp_file(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.extension().and_then(|ext| ext.to_str()) == Some("gyp") && path.is_file()
+    })
+}
+
 /// Creates the directories one package's sandbox grants that may not
 /// exist yet: landlock and the Windows DACLs grant only existing paths,
 /// and the script can't create them itself, as their parent stays
 /// read-only. A link in their place is refused, not followed.
 fn prepare_package_write_dirs(spec: &SandboxSpec) -> Result<(), SandboxError> {
-    let Some(dir) =
+    if let Some(dir) =
         hoisted_prisma_client_dir(&spec.project_dir, &spec.package_dir, &spec.package_name)
-    else {
-        return Ok(());
-    };
-    let relative = Path::new("node_modules").join(PRISMA_GENERATED_DIR);
-    config::validate_project_write_dir(spec, &relative)?;
-    ensure_writable_dir_exists(&dir)?;
-    config::validate_project_write_dir(spec, &relative)
+    {
+        let relative = Path::new("node_modules").join(PRISMA_GENERATED_DIR);
+        config::validate_project_write_dir(spec, &relative)?;
+        ensure_writable_dir_exists(&dir)?;
+        config::validate_project_write_dir(spec, &relative)?;
+    }
+    for dir in gyp_target_write_dirs(spec) {
+        if let Ok(meta) = std::fs::symlink_metadata(&dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(SandboxError::InvalidSpec {
+                reason: format!(
+                    "refusing gyp scratch directory that is not a real directory: {}",
+                    dir.display()
+                ),
+            });
+        }
+        ensure_writable_dir_exists(&dir)?;
+        let meta = std::fs::symlink_metadata(&dir).map_err(|e| SandboxError::InvalidSpec {
+            reason: format!(
+                "failed to verify gyp scratch directory {}: {e}",
+                dir.display()
+            ),
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(SandboxError::InvalidSpec {
+                reason: format!(
+                    "refusing gyp scratch directory that is not a real directory: {}",
+                    dir.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Ensure the "standard" writable subpaths referenced by the sandbox

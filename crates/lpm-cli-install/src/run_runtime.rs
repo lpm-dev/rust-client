@@ -652,6 +652,34 @@ pub fn prepare_node_runtime_for_engine_fallback<'fut>(
     })
 }
 
+/// Resolve managed runtime selectors for dependency lifecycle rebuilds without
+/// re-running `engines.node` strictness checks that `lpm install` already handles.
+pub fn resolve_managed_runtimes_for_rebuild<'fut>(
+    project_dir: &'fut Path,
+) -> lpm_common::BoxFuture<'fut, Result<ManagedRuntimeHint, LpmError>> {
+    Box::pin(async move {
+        let ws_root = find_parent_workspace_root(project_dir);
+        let constraints =
+            detect_dev_engine_runtime_constraints_with_root(project_dir, ws_root.as_deref())?;
+        let detected = detect_runtime_selectors_with_root(project_dir, ws_root.as_deref())?;
+        if !detected.iter().any(|entry| entry.is_runtime_selector()) {
+            return Ok(ManagedRuntimeHint::Absent);
+        }
+        let locked_runtimes = load_locked_runtimes(project_dir)?;
+        let mut node_versions = crate::engine_check::path_node_versions();
+        let mut bun_versions = PathBunVersionCache::default();
+        ensure_detected_runtimes_with_locked(
+            project_dir,
+            detected,
+            &locked_runtimes,
+            Some(&constraints),
+            Some(&mut node_versions),
+            Some(&mut bun_versions),
+        )
+        .await
+    })
+}
+
 /// Apply managed runtime selectors, then validate the selected runtimes against
 /// `package.json > engines.node` and `package.json > devEngines.runtime`.
 pub fn prepare_runtime<'fut>(

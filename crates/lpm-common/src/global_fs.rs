@@ -325,7 +325,7 @@ fn ensure_real_lpm_home(root: &LpmRoot) -> Result<(), LpmError> {
             ));
         }
     }
-    std::fs::create_dir_all(root.root())
+    ensure_owner_only_dir(root.root())
         .map_err(|error| contextual_io_error(error, "LPM home directory", root.root(), "create"))?;
     let metadata = std::fs::symlink_metadata(root.root()).map_err(|error| {
         contextual_io_error(error, "LPM home directory", root.root(), "inspect")
@@ -335,6 +335,88 @@ fn ensure_real_lpm_home(root: &LpmRoot) -> Result<(), LpmError> {
             "refusing LPM home directory that is not a real directory: {}",
             root.root().display()
         ))));
+    }
+    Ok(())
+}
+
+/// Create `dir` (and any missing parents) with owner-only `0o700` permissions
+/// on Unix, and tighten `dir` itself (and every ancestor down from `lpm_root`
+/// when `dir` lives inside `lpm_root`) to `0o700` via `fchmod` on a verified
+/// non-symlink directory handle owned by the current effective user.
+pub fn ensure_owner_only_state_dir(lpm_root: &Path, target: &Path) -> std::io::Result<()> {
+    create_dir_all_owner_only(target)?;
+    #[cfg(unix)]
+    {
+        if let Ok(rel) = target.strip_prefix(lpm_root) {
+            let mut cursor = lpm_root.to_path_buf();
+            tighten_dir_if_owned(&cursor)?;
+            for component in rel.components() {
+                cursor.push(component);
+                tighten_dir_if_owned(&cursor)?;
+            }
+            return Ok(());
+        }
+        if let (Ok(canon_root), Ok(canon_target)) = (
+            std::fs::canonicalize(lpm_root),
+            std::fs::canonicalize(target),
+        ) && let Ok(rel) = canon_target.strip_prefix(&canon_root)
+        {
+            let mut cursor = canon_root;
+            tighten_dir_if_owned(&cursor)?;
+            for component in rel.components() {
+                cursor.push(component);
+                tighten_dir_if_owned(&cursor)?;
+            }
+            return Ok(());
+        }
+        tighten_dir_if_owned(target)?;
+    }
+    #[cfg(not(unix))]
+    let _ = lpm_root;
+    Ok(())
+}
+
+/// Create `dir` with `0o700` mode on Unix and tighten `dir` itself if owned
+/// by the current effective user.
+pub fn ensure_owner_only_dir(dir: &Path) -> std::io::Result<()> {
+    create_dir_all_owner_only(dir)?;
+    #[cfg(unix)]
+    tighten_dir_if_owned(dir)?;
+    Ok(())
+}
+
+fn create_dir_all_owner_only(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+#[cfg(unix)]
+fn tighten_dir_if_owned(dir: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let meta = file.metadata()?;
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() == euid && (meta.permissions().mode() & 0o077) != 0 {
+        // SAFETY: `file` is an open directory fd verified non-symlink and owned by euid.
+        let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o700) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     Ok(())
 }
@@ -632,5 +714,60 @@ mod tests {
 
         assert!(!home.path().join("global/installs/pkg@1.0.0").exists());
         assert!(home.path().join("global/installs").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_owner_only_state_dir_tightens_world_writable_ancestors_under_lpm_home() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = TempDir::new().unwrap();
+        let lpm_root = parent.path().join("lpm-home");
+        let store_dir = lpm_root.join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::set_permissions(&lpm_root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let target = store_dir.join("v2").join("objects");
+        super::ensure_owner_only_state_dir(&lpm_root, &target).unwrap();
+
+        for dir in [&lpm_root, &store_dir, &store_dir.join("v2"), &target] {
+            let mode = std::fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "expected 0700 on {}, got {mode:o}",
+                dir.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_owner_only_state_dir_refuses_symlinked_leaf_without_chmodding_target() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = TempDir::new().unwrap();
+        let lpm_root = parent.path().join("lpm-home");
+        let victim = parent.path().join("victim");
+        std::fs::create_dir_all(&lpm_root).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = lpm_root.join("store");
+        symlink(&victim, &link).unwrap();
+
+        let err = super::ensure_owner_only_state_dir(&lpm_root, &link).unwrap_err();
+        assert!(
+            err.kind() == std::io::ErrorKind::InvalidInput
+                || err.raw_os_error() == Some(libc::ELOOP)
+                || err.raw_os_error() == Some(libc::ENOTDIR),
+            "unexpected error for symlinked state dir: {err:?}"
+        );
+        let victim_mode = std::fs::symlink_metadata(&victim)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(victim_mode, 0o755);
     }
 }

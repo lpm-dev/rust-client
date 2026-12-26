@@ -144,6 +144,20 @@ pub(crate) fn render_profile_widening(
     let home_cache = quoted_path(&canon_home_dir.join(".cache"), "home_dir/.cache")?;
     let home_node_gyp = quoted_path(&canon_home_dir.join(".node-gyp"), "home_dir/.node-gyp")?;
     let home_npm = quoted_path(&canon_home_dir.join(".npm"), "home_dir/.npm")?;
+    let macos_tool_caches = [
+        quoted_path(
+            &canon_home_dir.join("Library/Caches/electron"),
+            "home_dir/Library/Caches/electron",
+        )?,
+        quoted_path(
+            &canon_home_dir.join("Library/Caches/Cypress"),
+            "home_dir/Library/Caches/Cypress",
+        )?,
+        quoted_path(
+            &canon_home_dir.join("Library/Caches/ms-playwright"),
+            "home_dir/Library/Caches/ms-playwright",
+        )?,
+    ];
     let home_nvm = quoted_path(
         &canon_home_dir.join(".nvm").join("versions"),
         "home_dir/.nvm/versions",
@@ -167,6 +181,14 @@ pub(crate) fn render_profile_widening(
         .as_deref()
         .map(|path| quoted_path(path, "package layout directory"))
         .transpose()?;
+    let gyp_target_paths: Vec<PathBuf> = crate::gyp_target_write_dirs(spec)
+        .into_iter()
+        .map(|path| canonicalize_or_passthrough(&path, "gyp target scratch directory"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let gyp_target_dirs: Vec<String> = gyp_target_paths
+        .iter()
+        .map(|path| quoted_path(path, "gyp target scratch directory"))
+        .collect::<Result<Vec<_>, _>>()?;
 
     // Extra writable dirs are already filesystem-resolved effective
     // paths. Rendering that exact spelling preserves the validator's
@@ -242,6 +264,9 @@ pub(crate) fn render_profile_widening(
     // deny-default profile.
     out.push_str("  (literal \"/\")\n");
     push_subpath_rule(&mut out, &package_dir);
+    for path in &gyp_target_dirs {
+        push_subpath_rule(&mut out, path);
+    }
     let canon_source_dirs = spec
         .source_read_dirs
         .iter()
@@ -266,6 +291,7 @@ pub(crate) fn render_profile_widening(
         for path in extras
             .iter()
             .chain([&home_cache, &home_node_gyp, &home_npm])
+            .chain(macos_tool_caches.iter())
         {
             push_subpath_rule(&mut out, path);
         }
@@ -303,7 +329,8 @@ pub(crate) fn render_profile_widening(
     out.push_str("  (subpath \"/opt/homebrew/bin\")\n");
     out.push_str("  (subpath \"/opt/homebrew/Cellar\")\n");
     out.push_str("  (subpath \"/opt/homebrew/opt\")\n");
-    out.push_str("  (subpath \"/opt/homebrew/etc/openssl@3\")\n");
+    out.push_str("  (regex #\"^/opt/homebrew/etc/openssl(@[0-9.]+)?(/|$)\")\n");
+    out.push_str("  (subpath \"/opt/homebrew/etc/ca-certificates\")\n");
     out.push_str("  (subpath \"/private/etc\")\n");
     out.push_str("  (subpath \"/private/var/db/dyld\")\n");
     out.push_str("  (subpath \"/private/var/db/timezone\")\n");
@@ -352,6 +379,9 @@ pub(crate) fn render_profile_widening(
     // `/dev/null` permits shell redirection.
     out.push_str("(allow file-write*\n");
     push_subpath_rule(&mut out, &package_dir);
+    for path in &gyp_target_dirs {
+        push_subpath_rule(&mut out, path);
+    }
     if !build_cache_isolation {
         if let Some(path) = &prisma_client {
             push_subpath_rule(&mut out, path);
@@ -362,6 +392,9 @@ pub(crate) fn render_profile_widening(
         push_subpath_rule(&mut out, &home_cache);
         push_subpath_rule(&mut out, &home_node_gyp);
         push_subpath_rule(&mut out, &home_npm);
+        for path in &macos_tool_caches {
+            push_subpath_rule(&mut out, path);
+        }
     }
     push_subpath_rule(&mut out, &tmpdir);
     out.push_str("  (literal \"/dev/null\")\n");
@@ -402,11 +435,20 @@ pub(crate) fn render_profile_widening(
                 .collect()
         };
         let mut writable_roots = vec![canon_package_dir, canon_tmpdir];
+        writable_roots.extend(gyp_target_paths.iter().cloned());
         if !build_cache_isolation {
             writable_roots.extend(prisma_client_path.iter().cloned());
             writable_roots.extend(package_layout_path.iter().cloned());
             writable_roots
                 .extend([".cache", ".node-gyp", ".npm"].map(|dir| canon_home_dir.join(dir)));
+            writable_roots.extend(
+                [
+                    "Library/Caches/electron",
+                    "Library/Caches/Cypress",
+                    "Library/Caches/ms-playwright",
+                ]
+                .map(|dir| canon_home_dir.join(dir)),
+            );
             writable_roots.extend(spec.extra_write_dirs.iter().cloned());
         }
         render_unix_socket_rules(
@@ -4216,9 +4258,64 @@ mod tests {
         assert!(p.contains("(subpath \"/opt/homebrew/Cellar\")"));
         assert!(p.contains("(subpath \"/opt/homebrew/opt\")"));
         assert!(p.contains("(subpath \"/opt/homebrew/bin\")"));
-        assert!(p.contains("(subpath \"/opt/homebrew/etc/openssl@3\")"));
+        assert!(p.contains("(regex #\"^/opt/homebrew/etc/openssl(@[0-9.]+)?(/|$)\")"));
+        assert!(p.contains("(subpath \"/opt/homebrew/etc/ca-certificates\")"));
         assert!(!p.contains("(subpath \"/opt/homebrew\")\n"));
         assert!(!p.contains("(subpath \"/opt/homebrew/etc\")\n"));
+    }
+
+    #[test]
+    fn profile_allows_narrow_macos_tool_caches_without_exposing_all_library_caches() {
+        let p = render_profile(&spec(), false).unwrap();
+        assert!(p.contains("/home/u/Library/Caches/electron"));
+        assert!(p.contains("/home/u/Library/Caches/Cypress"));
+        assert!(p.contains("/home/u/Library/Caches/ms-playwright"));
+        assert!(!p.contains("(subpath \"/home/u/Library/Caches\")"));
+
+        let isolated = render_profile_with_isolation(&spec(), false, true).unwrap();
+        assert!(!isolated.contains("/home/u/Library/Caches/electron"));
+        assert!(!isolated.contains("/home/u/Library/Caches/Cypress"));
+    }
+
+    #[test]
+    fn profile_allows_narrow_gyp_target_scratch_dir_without_opening_link_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("store");
+        let links = store_root.join("v2").join("links");
+        let pkg_key = links.join("node-pty@1.1.0+aaaa");
+        let pkg_dir = pkg_key.join("node_modules").join("node-pty");
+        let dep_key = links.join("node-addon-api@7.1.1+bbbb");
+        let dep_dir = dep_key.join("node_modules").join("node-addon-api");
+        let proj = dir.path().join("proj");
+        let home = dir.path().join("home");
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&dep_dir).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(pkg_dir.join("binding.gyp"), "{}").unwrap();
+        std::fs::write(dep_dir.join("node_addon_api.gyp"), "{}").unwrap();
+
+        let mut s = spec();
+        s.store_root = store_root;
+        s.package_dir = pkg_dir;
+        s.project_dir = proj;
+        s.home_dir = home;
+        s.tmpdir = tmp;
+        s.dependency_read_dirs = vec![dep_dir];
+
+        let p = render_profile(&s, false).unwrap();
+        let canon_pkg_key = std::fs::canonicalize(&pkg_key).unwrap();
+        let expected_scratch = canon_pkg_key.join("node-addon-api@7.1.1+bbbb");
+        assert!(
+            p.contains(&format!("(subpath \"{}\")", expected_scratch.display())),
+            "narrow gyp target scratch dir must be writable:\n{p}"
+        );
+        assert!(
+            !p.contains(&format!("(subpath \"{}\")\n", canon_pkg_key.display())),
+            "link entry root must not be broadly writable:\n{p}"
+        );
     }
 
     #[test]

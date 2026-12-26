@@ -117,6 +117,13 @@ pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
         let _ = lpm_common::owner_only::protect_owner_only_directory(&dir);
     }
 
+    #[cfg(unix)]
+    if let Ok(root) = lpm_common::paths::LpmRoot::from_env()
+        && path.starts_with(root.root())
+    {
+        let _ = lpm_common::ensure_owner_only_state_dir(root.root(), path);
+    }
+
     #[cfg(target_os = "macos")]
     drop_inherited_access(path)?;
     #[cfg(unix)]
