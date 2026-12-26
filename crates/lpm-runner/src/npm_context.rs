@@ -4,20 +4,121 @@ use lpm_common::LpmError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-pub(crate) const KEYS: [&str; 6] = [
+pub(crate) const KEYS: [&str; 10] = [
     "npm_lifecycle_event",
     "npm_lifecycle_script",
     "npm_package_name",
     "npm_package_version",
     "npm_package_json",
     "INIT_CWD",
+    "npm_execpath",
+    "npm_node_execpath",
+    "npm_config_user_agent",
+    "npm_command",
 ];
+
+const MANAGED_PREFIXES: [&str; 2] = ["npm_package_config_", "npm_package_bin_"];
+
+pub(crate) fn is_managed_key(key: &std::ffi::OsStr) -> bool {
+    if KEYS.iter().any(|managed| managed_key_matches(key, managed)) {
+        return true;
+    }
+    let Some(text) = key.to_str() else {
+        return false;
+    };
+    if cfg!(windows) {
+        let lower = text.to_ascii_lowercase();
+        MANAGED_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+    } else {
+        MANAGED_PREFIXES
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+    }
+}
+
+fn npm_user_agent() -> String {
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        "powerpc64" => "ppc64",
+        other => other,
+    };
+    format!(
+        "lpm/{} npm/? node/? {} {}",
+        env!("CARGO_PKG_VERSION"),
+        platform,
+        arch
+    )
+}
+
+fn npm_command_for_phase(phase: &str) -> &'static str {
+    match phase {
+        "test" => "test",
+        "start" => "start",
+        "stop" => "stop",
+        "restart" => "restart",
+        _ => "run-script",
+    }
+}
+
+fn resolve_node_execpath(path_env: Option<&std::ffi::OsStr>) -> Option<String> {
+    let paths = path_env
+        .map(std::ffi::OsStr::to_os_string)
+        .or_else(|| std::env::var_os("PATH"))?;
+    #[cfg(windows)]
+    let names = ["node.exe", "node.cmd", "node"];
+    #[cfg(not(windows))]
+    let names = ["node"];
+    for dir in std::env::split_paths(&paths) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn flatten_package_config(
+    prefix: &str,
+    value: &serde_json::Value,
+    out: &mut Vec<(String, String)>,
+) {
+    match value {
+        serde_json::Value::String(s) => out.push((prefix.to_string(), s.clone())),
+        serde_json::Value::Number(n) => out.push((prefix.to_string(), n.to_string())),
+        serde_json::Value::Bool(b) => out.push((prefix.to_string(), b.to_string())),
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(k, _)| *k);
+            for (k, v) in entries {
+                flatten_package_config(&format!("{prefix}_{k}"), v, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                flatten_package_config(&format!("{prefix}_{idx}"), item, out);
+            }
+        }
+        serde_json::Value::Null => {}
+    }
+}
 
 pub struct NpmScriptContext {
     name: String,
     version: String,
     manifest: PathBuf,
     invocation_dir: PathBuf,
+    extra_vars: Vec<(String, String)>,
 }
 
 impl NpmScriptContext {
@@ -37,7 +138,52 @@ impl NpmScriptContext {
             }
             .join("package.json"),
             invocation_dir: invocation_dir.to_path_buf(),
+            extra_vars: Vec::new(),
         }
+    }
+
+    pub fn from_package(
+        package: Option<&lpm_workspace::PackageJson>,
+        package_dir: &Path,
+        invocation_dir: &Path,
+    ) -> Self {
+        let mut ctx = Self::new(
+            package.and_then(|p| p.name.as_deref()),
+            package.and_then(|p| p.version.as_deref()),
+            package_dir,
+            invocation_dir,
+        );
+        if let Some(pkg) = package {
+            let mut config_keys: Vec<_> = pkg.config.iter().collect();
+            config_keys.sort_by_key(|(k, _)| *k);
+            for (key, value) in config_keys {
+                flatten_package_config(
+                    &format!("npm_package_config_{key}"),
+                    value,
+                    &mut ctx.extra_vars,
+                );
+            }
+            if let Some(bin) = &pkg.bin {
+                match bin {
+                    lpm_workspace::BinConfig::Single(path) => {
+                        if let Some(name) = pkg.name.as_deref().filter(|n| !n.is_empty()) {
+                            let bin_name = name.rsplit('/').next().unwrap_or(name);
+                            ctx.extra_vars
+                                .push((format!("npm_package_bin_{bin_name}"), path.clone()));
+                        }
+                    }
+                    lpm_workspace::BinConfig::Map(map) => {
+                        let mut entries: Vec<_> = map.iter().collect();
+                        entries.sort_by_key(|(k, _)| *k);
+                        for (bin_name, path) in entries {
+                            ctx.extra_vars
+                                .push((format!("npm_package_bin_{bin_name}"), path.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        ctx
     }
 
     pub fn load(package_dir: &Path, invocation_dir: &Path) -> Result<Self, LpmError> {
@@ -50,24 +196,58 @@ impl NpmScriptContext {
                 )));
             }
         };
-        Ok(Self::new(
-            package.as_ref().and_then(|p| p.name.as_deref()),
-            package.as_ref().and_then(|p| p.version.as_deref()),
+        Ok(Self::from_package(
+            package.as_ref(),
             package_dir,
             invocation_dir,
         ))
     }
 
-    pub fn envs(&self, phase: &str, command: &str) -> [(String, String); 6] {
-        let mut values = [
-            phase.to_string(),
-            command.to_string(),
-            self.name.clone(),
-            self.version.clone(),
+    pub(crate) fn extra_keys(&self) -> impl Iterator<Item = &str> {
+        self.extra_vars.iter().map(|(k, _)| k.as_str())
+    }
+
+    pub fn envs(&self, phase: &str, command: &str) -> Vec<(String, String)> {
+        self.envs_with_path(phase, command, None)
+    }
+
+    fn envs_with_path(
+        &self,
+        phase: &str,
+        command: &str,
+        path_env: Option<&std::ffi::OsStr>,
+    ) -> Vec<(String, String)> {
+        let execpath = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let node_execpath = resolve_node_execpath(path_env).unwrap_or_default();
+        let mut out = Vec::with_capacity(KEYS.len() + self.extra_vars.len());
+        out.push(("npm_lifecycle_event".to_string(), phase.to_string()));
+        out.push(("npm_lifecycle_script".to_string(), command.to_string()));
+        out.push(("npm_package_name".to_string(), self.name.clone()));
+        out.push(("npm_package_version".to_string(), self.version.clone()));
+        out.push((
+            "npm_package_json".to_string(),
             self.manifest.to_string_lossy().into_owned(),
+        ));
+        out.push((
+            "INIT_CWD".to_string(),
             self.invocation_dir.to_string_lossy().into_owned(),
-        ];
-        std::array::from_fn(|index| (KEYS[index].to_string(), std::mem::take(&mut values[index])))
+        ));
+        if !execpath.is_empty() {
+            out.push(("npm_execpath".to_string(), execpath));
+        }
+        if !node_execpath.is_empty() {
+            out.push(("npm_node_execpath".to_string(), node_execpath));
+        }
+        out.push(("npm_config_user_agent".to_string(), npm_user_agent()));
+        out.push((
+            "npm_command".to_string(),
+            npm_command_for_phase(phase).to_string(),
+        ));
+        out.extend(self.extra_vars.iter().cloned());
+        out
     }
 
     /// Replace the npm lifecycle variables in `environment`, whose keys and
@@ -75,15 +255,21 @@ impl NpmScriptContext {
     pub fn apply<K, V>(&self, environment: &mut HashMap<K, V>, phase: &str, command: &str)
     where
         K: From<String> + AsRef<std::ffi::OsStr> + Eq + std::hash::Hash,
-        V: From<String>,
+        V: From<String> + AsRef<std::ffi::OsStr>,
     {
-        environment.retain(|key, _| {
-            !KEYS
-                .iter()
-                .any(|managed| managed_key_matches(key.as_ref(), managed))
-        });
+        let path_env = environment
+            .iter()
+            .find(|(k, _)| {
+                if cfg!(windows) {
+                    k.as_ref().eq_ignore_ascii_case("PATH")
+                } else {
+                    k.as_ref() == "PATH"
+                }
+            })
+            .map(|(_, v)| v.as_ref().to_os_string());
+        environment.retain(|key, _| !is_managed_key(key.as_ref()));
         environment.extend(
-            self.envs(phase, command)
+            self.envs_with_path(phase, command, path_env.as_deref())
                 .into_iter()
                 .map(|(key, value)| (K::from(key), V::from(value))),
         );
@@ -223,5 +409,40 @@ mod tests {
             portable_cache_path(&first, root),
             portable_cache_path(&second, root)
         );
+    }
+
+    #[test]
+    fn npm_script_context_exports_config_bins_execpath_user_agent_and_clears_stale_values() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{
+                "name": "demo-app",
+                "version": "2.3.4",
+                "bin": { "demo": "./bin/demo.js" },
+                "config": { "port": 8080, "nested": { "flag": true } }
+            }"#,
+        )
+        .unwrap();
+        let context = NpmScriptContext::load(project.path(), project.path()).unwrap();
+        let mut environment = HashMap::<String, String>::from([
+            (
+                "npm_package_config_stale".to_string(),
+                "from-parent".to_string(),
+            ),
+            (
+                "npm_package_bin_stale".to_string(),
+                "./stale.js".to_string(),
+            ),
+        ]);
+        context.apply(&mut environment, "test", "vitest");
+        assert!(!environment.contains_key("npm_package_config_stale"));
+        assert!(!environment.contains_key("npm_package_bin_stale"));
+        assert_eq!(environment["npm_package_config_port"], "8080");
+        assert_eq!(environment["npm_package_config_nested_flag"], "true");
+        assert_eq!(environment["npm_package_bin_demo"], "./bin/demo.js");
+        assert_eq!(environment["npm_command"], "test");
+        assert!(environment["npm_config_user_agent"].starts_with("lpm/"));
+        assert!(!environment["npm_execpath"].is_empty());
     }
 }

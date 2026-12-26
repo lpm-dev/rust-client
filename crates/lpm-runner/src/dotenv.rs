@@ -714,6 +714,18 @@ impl ChildEnv {
         for key in crate::npm_context::KEYS {
             self.origins.release(key);
         }
+        for key in context.extra_keys() {
+            self.origins.release(key);
+        }
+        let stale_managed: Vec<String> = self
+            .vars
+            .keys()
+            .filter(|key| crate::npm_context::is_managed_key(std::ffi::OsStr::new(key.as_str())))
+            .cloned()
+            .collect();
+        for key in stale_managed {
+            self.origins.release(&key);
+        }
         context.apply(&mut self.vars, phase, command);
     }
 

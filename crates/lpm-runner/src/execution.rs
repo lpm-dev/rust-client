@@ -388,7 +388,8 @@ impl ChildWait<'_> {
                 && let Ok(pgid) = libc::pid_t::try_from(child.id())
             {
                 // Signal the detached `setsid` process group directly (and
-                // resume if stopped) so grandchildren in the session also die.
+                // resume if stopped) so grandchildren in the session also die,
+                // without sending a duplicate stop signal afterward.
                 // SAFETY: Valid process group id of our direct `setsid` child.
                 unsafe {
                     libc::kill(-pgid, sig);
@@ -396,8 +397,10 @@ impl ChildWait<'_> {
                         libc::kill(-pgid, libc::SIGCONT);
                     }
                 }
+                crate::ports::stop_signaled_child_process_tree(child, sig)
+            } else {
+                crate::ports::stop_child_process_tree(child, sig)
             }
-            crate::ports::stop_child_process_tree(child, sig)
         };
         #[cfg(not(unix))]
         let stopped = crate::ports::terminate_child_process_tree(child).map(drop);

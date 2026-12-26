@@ -2379,7 +2379,19 @@ pub fn run_install_filtered_add<'fut>(
                     None => base.to_string(),
                 }));
             }
-            if !json_output {
+            if json_output {
+                let mut json = serde_json::json!({
+                    "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
+                    "success": true,
+                    "matched_packages": 0,
+                    "targets": [],
+                    "warnings": ["No packages matched the filter; nothing to install."],
+                });
+                if let Some(h) = hint {
+                    json["hint"] = serde_json::json!(h);
+                }
+                report_capture::emit_install_json(&json);
+            } else {
                 output::warn("No packages matched the filter; nothing to install.");
                 if let Some(h) = hint {
                     eprintln!();

@@ -24,7 +24,7 @@ pub(crate) struct PortAllocation {
     _lock: ExclusiveLockHandle,
 }
 
-pub(crate) struct PortLease {
+pub struct PortLease {
     lock: Option<fd_lock::RwLock<std::fs::File>>,
 }
 
@@ -408,6 +408,30 @@ fn bind_without_listening(address: SocketAddr) -> std::io::Result<socket2::Socke
 /// Find the next available port starting from `start`.
 pub fn find_available_port(start: u16) -> Option<u16> {
     (start..=65535).find(|port| loopback_port_available(*port))
+}
+
+/// Reserve the next available port starting from `start` (excluding `excluded`)
+/// using the cross-process port-lease lock so concurrent `lpm dev` startups do
+/// not select the same port before their servers bind.
+pub fn reserve_available_port(start: u16, excluded: &[u16]) -> Result<(u16, PortLease), LpmError> {
+    let allocation = PortAllocation::acquire()?;
+    for port in start..=65535 {
+        if excluded.contains(&port) || !loopback_port_available(port) {
+            continue;
+        }
+        if let Some(lease) = allocation.try_acquire_lease(port)? {
+            return Ok((port, lease));
+        }
+    }
+    Err(LpmError::Dev(format!(
+        "no available port found starting from {start}"
+    )))
+}
+
+/// Best-effort cross-process reservation for a specific port.
+pub fn try_reserve_port(port: u16) -> Result<Option<PortLease>, LpmError> {
+    let allocation = PortAllocation::acquire()?;
+    allocation.try_acquire_lease(port)
 }
 
 /// Kill the process using a specific port.
@@ -1500,7 +1524,17 @@ pub(crate) fn descendant_process_snapshot_until(
 /// Forward a stop signal, allow cleanup, then stop captured surviving descendants.
 #[cfg(unix)]
 pub(crate) fn stop_child_process_tree(child: &mut Child, signal: i32) -> std::io::Result<()> {
-    stop_child_process_tree_within(child, signal, CHILD_STOP_GRACE)
+    stop_child_process_tree_within(child, signal, CHILD_STOP_GRACE, false)
+}
+
+/// Wait for an already-signaled detached process group's tree to finish cleanup
+/// within the stop grace window, then forcibly terminate any remaining descendants.
+#[cfg(unix)]
+pub(crate) fn stop_signaled_child_process_tree(
+    child: &mut Child,
+    signal: i32,
+) -> std::io::Result<()> {
+    stop_child_process_tree_within(child, signal, CHILD_STOP_GRACE, true)
 }
 
 #[cfg(unix)]
@@ -1509,27 +1543,66 @@ pub(crate) fn stop_child_process_tree(child: &mut Child, signal: i32) -> std::io
 const CHILD_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(unix)]
+fn wait_for_descendants_exit_until(
+    root_pid: u32,
+    identities: &HashMap<u32, Option<ProcessIdentity>>,
+    deadline: std::time::Instant,
+) {
+    let tracked: Vec<(u32, &ProcessIdentity)> = identities
+        .iter()
+        .filter_map(|(&pid, id)| (pid != root_pid).then_some((pid, id.as_ref()?)))
+        .collect();
+    if tracked.is_empty() {
+        return;
+    }
+    loop {
+        let any_alive = tracked
+            .iter()
+            .any(|&(pid, id)| process_identity_for_pid(pid).as_ref() == Some(id));
+        if !any_alive {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20).min(deadline - now));
+    }
+}
+
+#[cfg(unix)]
 fn stop_child_process_tree_within(
     child: &mut Child,
     signal: i32,
     grace: std::time::Duration,
+    already_signaled: bool,
 ) -> std::io::Result<()> {
     let root_pid = child.id();
     let mut snapshot = descendant_process_snapshot(root_pid);
+    let deadline = std::time::Instant::now() + grace;
     // A terminal Ctrl+C reaches the whole foreground process group, the
     // child included. Sending SIGINT again would read as a second Ctrl+C,
     // which many tools treat as "quit without cleaning up". A SIGINT sent to
     // LPM alone, as a process manager sends it, is still forwarded.
-    let terminal_delivered = signal == libc::SIGINT
+    let terminal_delivered = !already_signaled
+        && signal == libc::SIGINT
         && shares_our_process_group(root_pid)
         && our_group_is_terminal_foreground();
-    if !terminal_delivered {
+    if !already_signaled && !terminal_delivered {
         signal_process_tree(root_pid, &snapshot, signal);
     }
-    if !wait_for_child_exit(child, grace)? && terminal_delivered {
+    let child_exited = wait_for_child_exit(child, grace)?;
+    if !child_exited && terminal_delivered {
         // The SIGINT may have been sent to LPM alone; ask once more, politely.
         signal_process_tree(root_pid, &snapshot, libc::SIGTERM);
+        let second_deadline = std::time::Instant::now() + grace;
         wait_for_child_exit(child, grace)?;
+        wait_for_descendants_exit_until(root_pid, &snapshot.identities, second_deadline);
+    } else {
+        // Compound shell scripts (`node server.js && true`) can exit `sh` before
+        // child processes finish their SIGTERM cleanup; honor the remaining grace
+        // window for captured descendants before escalating to SIGKILL.
+        wait_for_descendants_exit_until(root_pid, &snapshot.identities, deadline);
     }
     let remaining = descendant_process_snapshot(root_pid);
     snapshot.identities.extend(remaining.identities);
@@ -7163,6 +7236,7 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
             &mut child,
             libc::SIGTERM,
             std::time::Duration::from_secs(5),
+            false,
         )
         .unwrap();
 
@@ -7188,6 +7262,7 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
             &mut child,
             libc::SIGTERM,
             std::time::Duration::from_secs(5),
+            false,
         )
         .unwrap();
 
@@ -7589,5 +7664,53 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
             "expected IPv6 listener on port {v6_port} in {rows:?}"
         );
         drop((v4, v6));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_child_process_tree_waits_for_descendant_cleanup_after_shell_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let cleaned = dir.path().join("cleaned");
+        // Simulate a compound shell script where the grandchild traps SIGTERM,
+        // does 150ms of cleanup, writes `cleaned`, and exits cleanly.
+        let script = format!(
+            "sh -c 'trap \"sleep 0.15; echo ok > {cleaned}; exit 0\" TERM; echo ready > {ready}; while :; do sleep 0.05; done' && true",
+            cleaned = cleaned.display(),
+            ready = ready.display(),
+        );
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .spawn()
+            .unwrap();
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !ready.exists() && std::time::Instant::now() < wait_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "grandchild did not become ready");
+
+        stop_child_process_tree_within(
+            &mut child,
+            libc::SIGTERM,
+            std::time::Duration::from_secs(3),
+            false,
+        )
+        .expect("stop_child_process_tree_within should succeed");
+        assert!(
+            cleaned.exists(),
+            "descendant cleanup handler must finish within grace before SIGKILL"
+        );
+    }
+
+    #[test]
+    fn reserve_available_port_avoids_ports_leased_by_concurrent_startups() {
+        let (first_port, first_lease) = reserve_available_port(41_000, &[]).unwrap();
+        let (second_port, second_lease) = reserve_available_port(first_port, &[]).unwrap();
+        assert_ne!(
+            first_port, second_port,
+            "second reservation must skip the already-leased port"
+        );
+        drop((first_lease, second_lease));
     }
 }

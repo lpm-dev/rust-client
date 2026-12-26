@@ -695,15 +695,25 @@ impl ProjectOwnershipManifest {
     }
 }
 
+fn is_ephemeral_npm_compat_lock(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|meta| meta.is_file() && meta.len() <= 256)
+        && std::fs::read_to_string(path)
+            .ok()
+            .is_some_and(|text| text.contains("\"_lpm_ephemeral_compat\":true"))
+}
+
 /// Detect whether `<project>/node_modules/` carries a foreign package manager's
 /// marker file (npm, pnpm, yarn, or bun). Checked even when `.lpm/.manifest.json`
 /// exists so `lpm -> npm -> lpm` transitions cleanly purge foreign trees.
 pub fn detect_foreign_package_manager(project_dir: &Path) -> Option<&'static str> {
     let nm = project_dir.join("node_modules");
-    FOREIGN_MANAGER_MARKERS
-        .iter()
-        .copied()
-        .find(|marker| nm.join(marker).symlink_metadata().is_ok())
+    FOREIGN_MANAGER_MARKERS.iter().copied().find(|marker| {
+        let path = nm.join(marker);
+        path.symlink_metadata().is_ok()
+            && !(*marker == ".package-lock.json" && is_ephemeral_npm_compat_lock(&path))
+    })
 }
 
 /// Fast warm-hit check for an already-materialized project-local link entry.

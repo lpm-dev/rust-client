@@ -80,6 +80,69 @@ fn node_arch(arch: &str) -> &str {
     }
 }
 
+const EPHEMERAL_COMPAT_MARKER: &str = "\"_lpm_ephemeral_compat\":true";
+const EPHEMERAL_NPM_LOCK_CONTENT: &[u8] =
+    b"{\"lockfileVersion\":3,\"packages\":{},\"_lpm_ephemeral_compat\":true}\n";
+
+const FOREIGN_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+];
+
+struct EphemeralNpmLockCompat {
+    path: PathBuf,
+}
+
+impl EphemeralNpmLockCompat {
+    fn create_if_needed(project_dir: &Path) -> Option<Self> {
+        if !project_dir.join("lpm.lock").is_file() {
+            return None;
+        }
+        if FOREIGN_LOCKFILES
+            .iter()
+            .any(|file| project_dir.join(file).exists())
+        {
+            return None;
+        }
+        let nm = project_dir.join("node_modules");
+        let nm_meta = std::fs::symlink_metadata(&nm).ok()?;
+        if !nm_meta.is_dir() || lpm_common::is_symlink_or_junction(&nm_meta) {
+            return None;
+        }
+        let lock_path = nm.join(".package-lock.json");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&lock_path).ok()?;
+        if file.write_all(EPHEMERAL_NPM_LOCK_CONTENT).is_err() {
+            let _ = std::fs::remove_file(&lock_path);
+            return None;
+        }
+        Some(Self { path: lock_path })
+    }
+}
+
+impl Drop for EphemeralNpmLockCompat {
+    fn drop(&mut self) {
+        let is_ours = std::fs::symlink_metadata(&self.path)
+            .ok()
+            .is_some_and(|meta| meta.is_file() && meta.len() <= 256)
+            && std::fs::read_to_string(&self.path)
+                .ok()
+                .is_some_and(|text| text.contains(EPHEMERAL_COMPAT_MARKER));
+        if is_ours {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Shims and the command log for one tool run.
 pub(crate) struct NestedPmSession {
     shim_dir: PathBuf,
@@ -87,17 +150,17 @@ pub(crate) struct NestedPmSession {
 }
 
 impl NestedPmSession {
-    /// Shims for the package managers found on `path`. `None` when none
-    /// is installed, so the tool sees the same commands it would without
-    /// LPM.
+    /// Shims for the package managers found on `path` (always including `npm`
+    /// so tools that detect an npm fallback route installs through LPM even
+    /// when real `npm` is not installed).
     pub(crate) fn prepare(path: &OsStr) -> Result<Option<Self>, LpmError> {
-        let managers: Vec<&str> = MANAGERS
+        let mut managers: Vec<&str> = MANAGERS
             .iter()
             .copied()
-            .filter(|manager| find_on_path(manager, path).is_some())
+            .filter(|manager| *manager == "npm" || find_on_path(manager, path).is_some())
             .collect();
         if managers.is_empty() {
-            return Ok(None);
+            managers.push("npm");
         }
         let lpm = std::env::current_exe()?;
         let shim_dir = ensure_shim_dir(&lpm, &managers)?;
@@ -1145,10 +1208,15 @@ fn path_without_shims(path: &OsStr) -> Result<OsString, LpmError> {
 /// installed, the shims on its PATH.
 pub(crate) struct ToolRun {
     session: Option<NestedPmSession>,
+    _compat_lock: Option<EphemeralNpmLockCompat>,
 }
 
 impl ToolRun {
     pub(crate) fn attach(command: &mut Command) -> Self {
+        Self::attach_in_project(command, None)
+    }
+
+    pub(crate) fn attach_in_project(command: &mut Command, project_dir: Option<&Path>) -> Self {
         apply_user_agent(command);
         let path = command
             .get_envs()
@@ -1171,7 +1239,13 @@ impl ToolRun {
                 None
             }
         };
-        Self { session }
+        let compat_lock = project_dir
+            .filter(|_| session.is_some())
+            .and_then(EphemeralNpmLockCompat::create_if_needed);
+        Self {
+            session,
+            _compat_lock: compat_lock,
+        }
     }
 
     /// List the package-manager commands the tool ran and the script
@@ -1404,7 +1478,7 @@ pub(crate) fn run_local_tool(
         no_env_check,
         bin_hint,
     )?;
-    let tool = ToolRun::attach(&mut command);
+    let tool = ToolRun::attach_in_project(&mut command, Some(project_dir));
     let result = lpm_runner::script::run_built_local_bin_command(command);
     tool.report(command_name, project_dir);
     result
@@ -2130,5 +2204,38 @@ mod tests {
                 .mode();
             assert_ne!(mode & 0o100, 0);
         }
+    }
+
+    #[test]
+    fn ephemeral_npm_lock_compat_creates_and_cleans_up_only_for_lpm_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lpm.lock"), "# lock\n").unwrap();
+        std::fs::create_dir(dir.path().join("node_modules")).unwrap();
+        let lock_path = dir.path().join("node_modules/.package-lock.json");
+
+        {
+            let guard = EphemeralNpmLockCompat::create_if_needed(dir.path())
+                .expect("lpm project with node_modules gets ephemeral compat lock");
+            assert!(lock_path.is_file());
+            let content = std::fs::read_to_string(&lock_path).unwrap();
+            assert!(content.contains("\"_lpm_ephemeral_compat\":true"));
+            assert!(
+                lpm_linker::v2::detect_foreign_package_manager(dir.path()).is_none(),
+                "ephemeral compat lock must not trigger foreign package manager purge"
+            );
+            drop(guard);
+        }
+        assert!(
+            !lock_path.exists(),
+            "ephemeral compat lock must be removed on drop"
+        );
+
+        // Existing foreign lockfile suppresses ephemeral creation.
+        std::fs::write(
+            dir.path().join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n",
+        )
+        .unwrap();
+        assert!(EphemeralNpmLockCompat::create_if_needed(dir.path()).is_none());
     }
 }

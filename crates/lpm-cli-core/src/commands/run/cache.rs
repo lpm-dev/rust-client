@@ -1339,6 +1339,8 @@ fn is_portable_worktree_path_env(key: &std::ffi::OsStr) -> bool {
         "LPM_TS_RUNTIME_PROJECT_DIR",
         "LPM_TS_RUNTIME_WORKSPACE_ROOT",
         "LPM_TS_RUNTIME_CACHE_DIR",
+        "npm_execpath",
+        "npm_node_execpath",
     ]
     .iter()
     .any(|name| {

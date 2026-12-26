@@ -3239,3 +3239,53 @@ deny = ["apps/*"]
         "rerun_command must preserve --against HEAD: {env:#}"
     );
 }
+
+#[test]
+fn install_filter_with_zero_matches_emits_valid_json_envelope() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "zero-match-filter-ws",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0"}"#,
+    );
+
+    let out = lpm(&project)
+        .args(["install", "ms", "--filter", "nonexistent-pkg", "--json"])
+        .output()
+        .expect("run filtered install-add with zero matches");
+    assert!(
+        out.status.success(),
+        "zero-match filtered install should exit 0 without --fail-if-no-match:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let env = parse_json_output(&out.stdout);
+    assert_eq!(env["success"], true);
+    assert_eq!(env["matched_packages"], 0);
+    assert_eq!(env["targets"], serde_json::json!([]));
+    insta::assert_json_snapshot!(env, @r###"
+    {
+      "schema_version": 2,
+      "success": true,
+      "matched_packages": 0,
+      "targets": [],
+      "warnings": [
+        "No packages matched the filter; nothing to install."
+      ],
+      "hint": "removed the legacy substring matcher (design decision D2).\nBare names are now strict exact matches. To recover the old behavior:\n\n    \"nonexistent-pkg\"  →  use \"*nonexistent-pkg*\" (any name containing 'nonexistent-pkg')  or  \"*/nonexistent-pkg\" (suffix-after-scope)\n\nSee `lpm filter --help` for the full grammar reference."
+    }
+    "###);
+
+    let sync_out = lpm(&project)
+        .args(["install", "--filter", "nonexistent-pkg", "--json"])
+        .output()
+        .expect("run filtered workspace sync install with zero matches");
+    assert!(sync_out.status.success());
+    let sync_env = parse_json_output(&sync_out.stdout);
+    assert_eq!(sync_env["success"], true);
+}

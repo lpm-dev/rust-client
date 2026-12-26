@@ -223,6 +223,7 @@ where
     }
     move_leading_recursive_flag_after_install(&mut args);
     insert_run_file_command_for_naked_source(&mut args);
+    insert_passthrough_separator_for_child_commands(&mut args);
     args
 }
 
@@ -305,12 +306,148 @@ fn top_level_global_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
 
 fn run_file_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
     match arg.to_str()? {
-        "--watch" | "--no-env-check" | "--no-verify-deps" | "--plain-node" | "--no-augment" => {
-            Some(1)
-        }
+        "--watch" | "--no-env-check" | "--no-verify-deps" | "--plain-node" | "--no-augment"
+        | "--scrub-env" => Some(1),
         "--env" => Some(2),
         value if value.starts_with("--env=") => Some(1),
         _ => None,
+    }
+}
+
+fn exec_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
+    match arg.to_str()? {
+        "--no-env-check" | "--no-verify-deps" | "--scrub-env" => Some(1),
+        "--env" => Some(2),
+        value if value.starts_with("--env=") => Some(1),
+        _ => None,
+    }
+}
+
+fn test_or_bench_flag_width(arg: &std::ffi::OsStr, is_test: bool) -> Option<usize> {
+    match arg.to_str()? {
+        "--all" | "--affected" | "--fail-if-no-match" | "--no-verify-deps" | "--json"
+        | "--insecure" => Some(1),
+        "--scrub-env" if is_test => Some(1),
+        "--filter"
+        | "--filter-prod"
+        | "--base"
+        | "--changed-files-ignore-pattern"
+        | "--test-pattern"
+        | "--workspace-concurrency"
+        | "--registry"
+        | "--token"
+        | "--color" => Some(2),
+        value
+            if value.starts_with("--filter=")
+                || value.starts_with("--filter-prod=")
+                || value.starts_with("--base=")
+                || value.starts_with("--changed-files-ignore-pattern=")
+                || value.starts_with("--test-pattern=")
+                || value.starts_with("--workspace-concurrency=")
+                || value.starts_with("--registry=")
+                || value.starts_with("--token=")
+                || value.starts_with("--color=") =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+/// Prevent global LPM flags like `-v`, `-V`, `--version`, `--json`, and `--verbose`
+/// from intercepting arguments intended for the child binary or runner invoked by
+/// `lpm exec`, `lpm <file>`, `lpm test`, and `lpm bench`.
+fn insert_passthrough_separator_for_child_commands(args: &mut Vec<std::ffi::OsString>) {
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_os_str();
+        if arg == std::ffi::OsStr::new("--") {
+            return;
+        }
+        if let Some(skip) = top_level_global_flag_width(arg) {
+            index += skip;
+            continue;
+        }
+        let Some(subcommand) = arg.to_str() else {
+            return;
+        };
+        let mut cursor = index + 1;
+        match subcommand {
+            "exec" => {
+                while cursor < args.len() {
+                    let token = args[cursor].as_os_str();
+                    if token == std::ffi::OsStr::new("--")
+                        || matches!(token.to_str(), Some("-h" | "--help"))
+                    {
+                        return;
+                    }
+                    if let Some(skip) =
+                        exec_flag_width(token).or_else(|| top_level_global_flag_width(token))
+                    {
+                        cursor += skip;
+                        continue;
+                    }
+                    let sep_pos = cursor + 1;
+                    if sep_pos < args.len() && args[sep_pos] != std::ffi::OsStr::new("--") {
+                        args.insert(sep_pos, std::ffi::OsString::from("--"));
+                    }
+                    return;
+                }
+                return;
+            }
+            "__run-file" => {
+                while cursor < args.len() {
+                    let token = args[cursor].as_os_str();
+                    if token == std::ffi::OsStr::new("--")
+                        || matches!(token.to_str(), Some("-h" | "--help"))
+                    {
+                        return;
+                    }
+                    if let Some(skip) =
+                        run_file_flag_width(token).or_else(|| top_level_global_flag_width(token))
+                    {
+                        cursor += skip;
+                        continue;
+                    }
+                    let mut sep_pos = cursor + 1;
+                    while sep_pos < args.len() {
+                        let trailing = args[sep_pos].as_os_str();
+                        if trailing == std::ffi::OsStr::new("--")
+                            || matches!(trailing.to_str(), Some("-h" | "--help"))
+                        {
+                            return;
+                        }
+                        if let Some(skip) = run_file_flag_width(trailing) {
+                            sep_pos += skip;
+                            continue;
+                        }
+                        args.insert(sep_pos, std::ffi::OsString::from("--"));
+                        return;
+                    }
+                    return;
+                }
+                return;
+            }
+            "test" | "bench" => {
+                let is_test = subcommand == "test";
+                while cursor < args.len() {
+                    let token = args[cursor].as_os_str();
+                    if token == std::ffi::OsStr::new("--")
+                        || matches!(token.to_str(), Some("-h" | "--help"))
+                    {
+                        return;
+                    }
+                    if let Some(skip) = test_or_bench_flag_width(token, is_test) {
+                        cursor += skip;
+                        continue;
+                    }
+                    args.insert(cursor, std::ffi::OsString::from("--"));
+                    return;
+                }
+                return;
+            }
+            _ => return,
+        }
     }
 }
 
@@ -2127,5 +2264,54 @@ mod tests {
             !help.contains("internal-session-tunnel"),
             "hidden internal subcommand must not appear in top-level --help"
         );
+    }
+
+    #[test]
+    fn child_command_args_preserve_flags_without_global_interception() {
+        use clap::Parser;
+
+        let parse = |raw: &[&str]| {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            super::super::args::Cli::try_parse_from(argv).expect("args should parse")
+        };
+
+        let exec_cli = parse(&["lpm", "exec", "tsc", "-v", "--json"]);
+        assert!(!exec_cli.version_flag);
+        assert!(!exec_cli.json);
+        match exec_cli.command {
+            Some(Commands::Exec(args)) => {
+                assert_eq!(args.command, "tsc");
+                assert_eq!(args.args, vec!["-v", "--json"]);
+            }
+            _ => panic!("expected Exec command"),
+        }
+
+        let file_cli = parse(&["lpm", "script.ts", "-v", "--json"]);
+        assert!(!file_cli.version_flag);
+        assert!(!file_cli.json);
+        match file_cli.command {
+            Some(Commands::RunFile(args)) => {
+                assert_eq!(args.file, "script.ts");
+                assert_eq!(args.args, vec!["-v", "--json"]);
+            }
+            _ => panic!("expected RunFile command"),
+        }
+
+        let test_cli = parse(&["lpm", "test", "--filter", "app", "-v", "--verbose"]);
+        assert!(!test_cli.version_flag);
+        match test_cli.command {
+            Some(Commands::Test(args)) => {
+                assert_eq!(args.filter, vec!["app"]);
+                assert_eq!(args.args, vec!["-v", "--verbose"]);
+            }
+            _ => panic!("expected Test command"),
+        }
+
+        let test_json_cli = parse(&["lpm", "test", "--json"]);
+        assert!(test_json_cli.json);
+        match test_json_cli.command {
+            Some(Commands::Test(args)) => assert!(args.args.is_empty()),
+            _ => panic!("expected Test command"),
+        }
     }
 }

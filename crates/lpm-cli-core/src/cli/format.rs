@@ -2140,12 +2140,89 @@ fn clap_context_first(error: &clap::Error, kind: clap::error::ContextKind) -> Op
     clap_context_values(error, kind).into_iter().next()
 }
 
+fn is_suppressed_security_suggestion(flag: &str) -> bool {
+    let trimmed = flag
+        .trim()
+        .trim_matches(|c| matches!(c, '[' | ']' | '\'' | '"' | '`'));
+    let name = trimmed.split_once('=').map_or(trimmed, |(f, _)| f);
+    matches!(
+        name,
+        "--no-sandbox"
+            | "--yolo"
+            | "--insecure"
+            | "--allow-new"
+            | "--ignore-provenance-drift"
+            | "--ignore-provenance-drift-package"
+            | "--allow-secrets"
+            | "--trust-committed-approvals"
+            | "--no-verify"
+            | "--no-verify-deps"
+            | "--no-verify-integrity"
+            | "--no-env-check"
+            | "--no-engine-strict"
+            | "--no-audit"
+            | "--force"
+            | "-f"
+    )
+}
+
+fn curated_npm_flag_hint(invalid_arg: &str) -> Option<&'static str> {
+    let flag = invalid_arg
+        .trim()
+        .split_once('=')
+        .map_or(invalid_arg.trim(), |(f, _)| f);
+    match flag {
+        "--save-exact" | "-E" => Some(
+            "Use `--exact` to save an exact version in package.json (or set `save-exact = true` in lpm.toml).",
+        ),
+        "--save" => Some("LPM saves packages to `dependencies` by default; omit `--save`."),
+        "--no-save" => Some(
+            "Use `lpm dlx <pkg>` to run a package without modifying package.json, or run `lpm install --help`.",
+        ),
+        "--ignore-scripts" => Some(
+            "LPM denies dependency lifecycle scripts by default; omit `--ignore-scripts` or pass `--policy=deny`.",
+        ),
+        "--ignore-engines" => Some(
+            "Check the package's `engines.node` requirement or run `lpm install --help` for options.",
+        ),
+        "--legacy-peer-deps" => Some(
+            "LPM resolves peer dependencies automatically; omit `--legacy-peer-deps` or run `lpm install --help`.",
+        ),
+        _ => None,
+    }
+}
+
+fn strip_suppressed_flags_from_usage(usage: &str) -> String {
+    let tokens: Vec<&str> = usage.split_whitespace().collect();
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let token = tokens[idx];
+        if is_suppressed_security_suggestion(token) {
+            // Also drop a placeholder value token (e.g. `<PKG>`) that belonged to the stripped flag.
+            if !token.ends_with(']')
+                && idx + 1 < tokens.len()
+                && tokens[idx + 1].starts_with('<')
+                && tokens[idx + 1].ends_with('>')
+            {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        kept.push(token);
+        idx += 1;
+    }
+    kept.join(" ")
+}
+
 fn clap_context_values(error: &clap::Error, kind: clap::error::ContextKind) -> Vec<String> {
     let Some(value) = error.get(kind) else {
         return Vec::new();
     };
 
-    match value {
+    let mut values = match value {
         clap::error::ContextValue::None => Vec::new(),
         clap::error::ContextValue::Bool(value) => vec![value.to_string()],
         clap::error::ContextValue::String(value) => one_non_empty(value),
@@ -2160,7 +2237,11 @@ fn clap_context_values(error: &clap::Error, kind: clap::error::ContextKind) -> V
             .collect(),
         clap::error::ContextValue::Number(value) => vec![value.to_string()],
         _ => one_non_empty(&value.to_string()),
+    };
+    if kind == clap::error::ContextKind::SuggestedArg {
+        values.retain(|suggestion| !is_suppressed_security_suggestion(suggestion));
     }
+    values
 }
 
 fn one_non_empty(value: &str) -> Vec<String> {
@@ -2180,7 +2261,7 @@ fn clap_usage(error: &clap::Error) -> Option<String> {
             .unwrap_or(&usage)
             .trim()
             .to_owned();
-        normalize_clap_program_name(&usage)
+        strip_suppressed_flags_from_usage(&normalize_clap_program_name(&usage))
     })
 }
 
@@ -2256,6 +2337,11 @@ fn clap_error_kind_code(kind: clap::error::ErrorKind) -> &'static str {
 }
 
 fn clap_help_hint(error: &clap::Error, fallback: Option<&str>) -> String {
+    if let Some(invalid_arg) = clap_context_first(error, clap::error::ContextKind::InvalidArg)
+        && let Some(curated) = curated_npm_flag_hint(&invalid_arg)
+    {
+        return curated.to_owned();
+    }
     let fallback_hint = || {
         lpm_http::redact_urls_in_text(fallback.unwrap_or("Run `lpm --help` for usage."))
             .into_owned()
@@ -3548,5 +3634,54 @@ mod tests {
           }
         }
         "###);
+    }
+
+    #[test]
+    fn unknown_npm_flags_suppress_security_weakening_suggestions_and_offer_curated_hints() {
+        use clap::Parser;
+
+        let err = super::super::args::Cli::try_parse_from(["lpm", "install", "--no-save", "ms"])
+            .err()
+            .expect("--no-save should fail clap parsing");
+        let lines = slim_clap_error_lines(&err, None)
+            .iter()
+            .map(plain_slim_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !lines.contains("--no-sandbox"),
+            "security-weakening flag --no-sandbox must never be suggested:\n{lines}"
+        );
+        assert!(
+            lines.contains("lpm dlx"),
+            "curated hint for --no-save should appear:\n{lines}"
+        );
+
+        let json = clap_error_json(&err, None);
+        let json_str = serde_json::to_string(&json).unwrap();
+        assert!(
+            !json_str.contains("--no-sandbox"),
+            "JSON error must also suppress --no-sandbox: {json_str}"
+        );
+        assert!(
+            json["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("lpm dlx"),
+            "JSON error must include curated hint: {json_str}"
+        );
+
+        let exact_err =
+            super::super::args::Cli::try_parse_from(["lpm", "install", "--save-exact", "ms"])
+                .err()
+                .expect("--save-exact should fail clap parsing");
+        let exact_json = clap_error_json(&exact_err, None);
+        assert!(
+            exact_json["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("--exact"),
+            "JSON error for --save-exact must suggest --exact: {exact_json}"
+        );
     }
 }

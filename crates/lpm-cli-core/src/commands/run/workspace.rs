@@ -812,6 +812,7 @@ pub async fn run_workspace(
         (0..ws_graph.members.len()).map(|_| None).collect();
 
     let env_access = lpm_runner::env_access::EnvAccessScope::current_or_new();
+    let signals = Arc::new(lpm_runner::execution::ExecutionSignals::new()?);
     let shared_client = Arc::new(client.clone_with_config());
     // Consumers whose copies a refresh failed to update: under --no-bail
     // they don't run on stale copies.
@@ -832,7 +833,9 @@ pub async fn run_workspace(
                 .copied()
                 .filter(|idx| runnable_members[*idx])
             {
-                if !continue_on_error && failed_flag.load(Ordering::Relaxed) {
+                if signals.is_stopped()
+                    || (!continue_on_error && failed_flag.load(Ordering::Relaxed))
+                {
                     break;
                 }
                 let member_task_plan = member_task_plans[idx].as_ref().ok_or_else(|| {
@@ -871,6 +874,7 @@ pub async fn run_workspace(
                         &workspace_dependency_identities,
                         &initially_failed_tasks,
                         session.clone(),
+                        Some(signals.as_ref()),
                     )
                 })?;
                 if !no_cache {
@@ -911,9 +915,10 @@ pub async fn run_workspace(
         } else {
             let runnable_dag = runnable_dag.expect("DAG constructed for workspace_concurrency > 1");
             let mut dag_state = (&mut completed_task_identities, &mut completed_task_states);
-            runnable_dag.execute_parallel(
+            runnable_dag.execute_parallel_with_stop(
                 workspace_concurrency,
                 continue_on_error,
+                Some(signals.as_ref()),
                 &ws_graph.members,
                 &mut dag_state,
                 |idx, isolated, (completed_identities, completed_states)| {
@@ -952,6 +957,7 @@ pub async fn run_workspace(
                     let member_runtime_hint = Arc::clone(&member_runtime_hints[idx]);
                     let required_task_identities = required_task_identities[idx].clone();
                     let worker_env_access = env_access.clone();
+                    let worker_signals = Arc::clone(&signals);
                     let runtime = runtime.clone();
                     let client = Arc::clone(&shared_client);
                     Ok(move || {
@@ -972,6 +978,7 @@ pub async fn run_workspace(
                                 &workspace_dependency_identities,
                                 &initially_failed_tasks,
                                 session,
+                                Some(worker_signals.as_ref()),
                             )?;
                             // Before the member counts as done, so a
                             // dependent never starts on stale copies.
@@ -1070,6 +1077,7 @@ pub async fn run_workspace(
         ));
     }
 
+    signals.check()?;
     if has_failed {
         Err(LpmError::ExitCode(1))
     } else {
@@ -1215,6 +1223,7 @@ fn run_workspace_package(
     workspace_dependency_identities: &WorkspaceDependencyIdentities,
     initially_failed_tasks: &HashSet<String>,
     session: Option<Arc<lpm_auth::SessionManager>>,
+    stop: Option<&lpm_runner::execution::ExecutionSignals>,
 ) -> Result<TaskRunReport, LpmError> {
     let member_task_config = &member_task_plan.config;
     let scripts = &member_task_plan.requested_tasks;
@@ -1320,7 +1329,7 @@ fn run_workspace_package(
             initially_failed_tasks,
             session,
             Some(member_name),
-            None,
+            stop,
         )
     } else {
         let topo_order = &member_task_plan.sequential_tasks;
@@ -1340,7 +1349,7 @@ fn run_workspace_package(
             Some(&member_task_config.package_scripts),
             initially_failed_tasks,
             session,
-            None,
+            stop,
         )
     }
 }
@@ -1440,10 +1449,39 @@ impl RunnableWorkspaceDag {
         true
     }
 
+    #[cfg(test)]
     fn execute_parallel<S, T, F, Prep, Done>(
         &self,
         workspace_concurrency: usize,
         continue_on_error: bool,
+        members: &[lpm_task::graph::GraphNode],
+        state: &mut S,
+        prepare: Prep,
+        on_complete: Done,
+    ) -> Result<(), LpmError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, LpmError> + Send + 'static,
+        Prep: FnMut(usize, bool, &S) -> Result<F, LpmError>,
+        Done: FnMut(usize, T, &mut S) -> bool,
+    {
+        self.execute_parallel_with_stop(
+            workspace_concurrency,
+            continue_on_error,
+            None,
+            members,
+            state,
+            prepare,
+            on_complete,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_parallel_with_stop<S, T, F, Prep, Done>(
+        &self,
+        workspace_concurrency: usize,
+        continue_on_error: bool,
+        stop: Option<&lpm_runner::execution::ExecutionSignals>,
         members: &[lpm_task::graph::GraphNode],
         state: &mut S,
         mut prepare: Prep,
@@ -1471,6 +1509,7 @@ impl RunnableWorkspaceDag {
 
             loop {
                 while !stop_requested.load(Ordering::Acquire)
+                    && !stop.is_some_and(lpm_runner::execution::ExecutionSignals::is_stopped)
                     && (continue_on_error || !failed)
                     && handles.len() < concurrency
                     && let Some(idx) = ready.pop_first()

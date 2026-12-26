@@ -1506,7 +1506,7 @@ pub async fn run(
         )?)
     };
     let requested_port = port;
-    let port = resolve_dev_port(port, has_services);
+    let (port, _single_port_lease) = resolve_dev_port(port, has_services);
     if tunnel
         && !no_inspect
         && let Some(inspect_port) = inspect_port
@@ -2945,10 +2945,12 @@ pub async fn run(
     } else {
         None
     };
-    let child_port_hint = if https {
-        find_internal_dev_port_excluding(port, explicit_inspector_port)?
+    let (child_port_hint, _internal_port_lease) = if https {
+        let (internal_port, lease) =
+            find_internal_dev_port_excluding_with_lease(port, explicit_inspector_port)?;
+        (internal_port, lease)
     } else {
-        port
+        (port, None)
     };
     let child_requested_port = if https {
         Some(child_port_hint)
@@ -4905,14 +4907,48 @@ fn is_privileged_port(port: u16) -> bool {
     port < 1024
 }
 
-fn resolve_dev_port(requested: Option<u16>, has_services: bool) -> u16 {
+fn resolve_dev_port(
+    requested: Option<u16>,
+    has_services: bool,
+) -> (u16, Option<lpm_runner::ports::PortLease>) {
     if let Some(port) = requested {
-        return port;
+        let lease = if has_services {
+            None
+        } else {
+            lpm_runner::ports::try_reserve_port(port).ok().flatten()
+        };
+        return (port, lease);
     }
     if has_services {
-        return 3000;
+        return (3000, None);
     }
-    lpm_runner::ports::find_available_port(3000).unwrap_or(3000)
+    match lpm_runner::ports::reserve_available_port(3000, &[]) {
+        Ok((port, lease)) => (port, Some(lease)),
+        Err(_) => (
+            lpm_runner::ports::find_available_port(3000).unwrap_or(3000),
+            None,
+        ),
+    }
+}
+
+fn find_internal_dev_port_excluding_with_lease(
+    public_port: u16,
+    excluded_port: Option<u16>,
+) -> Result<(u16, Option<lpm_runner::ports::PortLease>), LpmError> {
+    let mut excluded = vec![public_port];
+    if let Some(port) = excluded_port {
+        excluded.push(port);
+    }
+    let reserve = |start| lpm_runner::ports::reserve_available_port(start, &excluded).ok();
+    if let Some((port, lease)) = public_port
+        .checked_add(1)
+        .and_then(reserve)
+        .or_else(|| reserve(3000))
+    {
+        return Ok((port, Some(lease)));
+    }
+    let port = find_internal_dev_port_excluding(public_port, excluded_port)?;
+    Ok((port, None))
 }
 
 fn find_internal_dev_port_excluding(

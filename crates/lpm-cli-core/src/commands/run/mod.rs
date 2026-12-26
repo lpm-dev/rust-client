@@ -287,13 +287,14 @@ fn run_single_package_plan_sync(
     }
 
     let started = std::time::Instant::now();
+    let signals = lpm_runner::execution::ExecutionSignals::new().ok();
     let report = match execute_single_package_task_plan(
         project_dir,
         plan,
         extra_args,
         env_mode,
         TaskExecutionOptions {
-            stop: None,
+            stop: signals.as_ref(),
             defer_json_report: json_output,
             parallel,
             continue_on_error,
@@ -314,7 +315,9 @@ fn run_single_package_plan_sync(
         }
     };
     let succeeded = report.succeeded_tasks();
-    let result = if total_tasks == 1 && scripts.len() == 1 {
+    let result = if let Some(sig_err) = signals.as_ref().and_then(|s| s.check().err()) {
+        Err(sig_err)
+    } else if total_tasks == 1 && scripts.len() == 1 {
         report.single_outcome()
     } else {
         report.outcome()
@@ -747,7 +750,11 @@ fn try_run_external_shortcut_sync_inner(
         return Ok(Some(()));
     };
     crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
-    let extra_args = if args.len() > 1 { &args[1..] } else { &[] };
+    let extra_args = match args.get(1..) {
+        Some(rest) if rest.first().map(String::as_str) == Some("--") => &rest[1..],
+        Some(rest) => rest,
+        None => &[],
+    };
 
     let (pkg_content, package) = {
         let pkg_json_path = project_dir.join("package.json");
@@ -892,7 +899,11 @@ pub async fn run_external_shortcut(
         return Ok(());
     };
     crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
-    let extra_args = if args.len() > 1 { &args[1..] } else { &[] };
+    let extra_args = match args.get(1..) {
+        Some(rest) if rest.first().map(String::as_str) == Some("--") => &rest[1..],
+        Some(rest) => rest,
+        None => &[],
+    };
 
     if script_or_task_exists(project_dir, command_name)? {
         crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;

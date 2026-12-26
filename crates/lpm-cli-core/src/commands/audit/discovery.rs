@@ -2673,6 +2673,13 @@ fn npm_installed_paths(project_root: &Path) -> Option<HashSet<String>> {
         lpm_migrate::read_lockfile_snapshot(&project_root.join("node_modules/.package-lock.json"))
             .ok()?;
     let record: serde_json::Value = serde_json::from_str(&record).ok()?;
+    if record
+        .get("_lpm_ephemeral_compat")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
     Some(
         record
             .get("packages")?

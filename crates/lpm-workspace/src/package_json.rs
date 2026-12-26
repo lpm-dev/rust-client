@@ -119,6 +119,9 @@ pub struct PackageJson {
     /// Scripts defined in package.json (e.g., "build": "tsup", "dev": "vite dev").
     pub scripts: HashMap<String, String>,
 
+    /// Arbitrary key-value config declared in package.json `"config"` (exported as `npm_package_config_*`).
+    pub config: HashMap<String, serde_json::Value>,
+
     /// `gypfile`: `false` says the `binding.gyp` beside the manifest isn't
     /// to be built by an install that names no `install` script.
     pub gypfile: Option<bool>,
@@ -673,6 +676,13 @@ impl<'de> Deserialize<'de> for PackageJson {
                         "cpu" => pkg.cpu = map.next_value::<LossyStringVec>()?.0,
                         "libc" => pkg.libc = map.next_value::<LossyStringVec>()?.0,
                         "scripts" => pkg.scripts = map.next_value::<LossyStringMap>()?.0,
+                        "config" => {
+                            let val = map.next_value::<serde_json::Value>()?;
+                            if let Some(obj) = val.as_object() {
+                                pkg.config =
+                                    obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                            }
+                        }
                         "gypfile" => pkg.gypfile = map.next_value::<LossyBool>()?.0,
                         "bin" => pkg.bin = map.next_value::<LossyBinConfig>()?.0,
                         "catalog" => {

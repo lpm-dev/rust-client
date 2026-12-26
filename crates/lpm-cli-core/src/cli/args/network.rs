@@ -178,7 +178,7 @@ pub(crate) struct RunFileArgs {
     pub(crate) watch: bool,
 
     /// Extra arguments passed to the file. Use -- to separate from lpm flags.
-    #[arg(num_args = 0..)]
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
 }
 
