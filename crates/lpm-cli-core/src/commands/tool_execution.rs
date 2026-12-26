@@ -349,6 +349,14 @@ pub(super) fn emit_envelope(
         "duration_ms": elapsed.as_millis() as u64,
         "members": members,
     });
+    if lpm_runner::shell::project_command_env_configured() {
+        let stripped_env = lpm_common::child_env::stripped_inherited_env_names_for_policy(
+            lpm_runner::shell::active_child_env_policy(),
+        );
+        if !stripped_env.is_empty() {
+            envelope["stripped_env"] = serde_json::json!(stripped_env);
+        }
+    }
     lpm_common::secret_mask::mask_json_values_only(&mut envelope);
 
     write_json(&envelope, signals)

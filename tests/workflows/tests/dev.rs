@@ -2092,7 +2092,7 @@ fn dev_explicit_env_credentials_survive_filtered_parent_credentials() {
         let output = lpm(&project)
             .env("API_TOKEN", "parent")
             .env("ORDINARY_VALUE", "parent")
-            .args(["dev", "--no-install", "--no-open"])
+            .args(["dev", "--scrub-env", "--no-install", "--no-open"])
             .output()
             .unwrap();
         assert!(
@@ -2105,7 +2105,26 @@ fn dev_explicit_env_credentials_survive_filtered_parent_credentials() {
         assert_eq!(
             actual,
             serde_json::json!({"token":"project","ordinary":"parent"}),
-            "configuration {config}"
+            "configuration {config} under --scrub-env"
+        );
+
+        let default_output = lpm(&project)
+            .env("API_TOKEN", "parent")
+            .env("ORDINARY_VALUE", "parent")
+            .args(["dev", "--no-install", "--no-open"])
+            .output()
+            .unwrap();
+        assert!(
+            default_output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&default_output.stderr)
+        );
+        let default_actual: serde_json::Value =
+            serde_json::from_str(&project.read_file("env.json")).unwrap();
+        assert_eq!(
+            default_actual,
+            serde_json::json!({"token":"parent","ordinary":"parent"}),
+            "configuration {config} passes caller app vars by default"
         );
     }
 }

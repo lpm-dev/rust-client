@@ -3954,7 +3954,7 @@ mod tests {
         for required in ["LPM_TOKEN", "NODE_OPTIONS", "BASH_ENV", "GIT_SSH_COMMAND"] {
             assert!(
                 stripped.contains(&required),
-                "local-bin exec must strip {required}"
+                "local-bin exec must strip {required} under default StrictScrub policy"
             );
         }
     }

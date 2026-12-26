@@ -90,31 +90,45 @@ impl LpmDependencyProvider {
             }
         }
 
-        if let Some(latest) = info.latest_version.as_ref()
-            && !preferred_locked.is_some_and(|list| list.contains(latest))
-            && range.contains(latest)
-            && version_allowed_by_policy(&key, info, latest, &self.policy)
-        {
-            return Some(latest.clone());
-        }
-
-        // Versions are sorted newest-first; first match wins.
-        for version in info.versions.iter() {
-            if info.latest_version.as_ref() == Some(version)
-                || preferred_locked.is_some_and(|list| list.contains(version))
+        let is_exact_singleton = range.as_singleton().is_some();
+        let prefer_non_deprecated = info.has_deprecated_versions() && !is_exact_singleton;
+        let pick_pass = |allow_deprecated: bool| -> Option<NpmVersion> {
+            if let Some(latest) = info.latest_version.as_ref()
+                && !preferred_locked.is_some_and(|list| list.contains(latest))
+                && (allow_deprecated || !info.is_version_deprecated(latest))
+                && range.contains(latest)
+                && version_allowed_by_policy(&key, info, latest, &self.policy)
             {
-                continue;
-            }
-            if !range.contains(version) {
-                continue;
-            }
-            if !version_allowed_by_policy(&key, info, version, &self.policy) {
-                continue;
+                return Some(latest.clone());
             }
 
-            return Some(version.clone());
+            // Versions are sorted newest-first; first match wins.
+            for version in info.versions.iter() {
+                if info.latest_version.as_ref() == Some(version)
+                    || preferred_locked.is_some_and(|list| list.contains(version))
+                {
+                    continue;
+                }
+                if !allow_deprecated && info.is_version_deprecated(version) {
+                    continue;
+                }
+                if !range.contains(version) {
+                    continue;
+                }
+                if !version_allowed_by_policy(&key, info, version, &self.policy) {
+                    continue;
+                }
+
+                return Some(version.clone());
+            }
+            None
+        };
+
+        if prefer_non_deprecated {
+            pick_pass(false).or_else(|| pick_pass(true))
+        } else {
+            pick_pass(true)
         }
-        None
     }
 
     /// Apply an [`OverrideTarget`] to produce a final forced version.

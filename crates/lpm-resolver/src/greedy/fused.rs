@@ -4228,6 +4228,8 @@ pub(super) async fn resolve_fused_pass(
                         .range
                         .exact_version_ref()
                         .is_some_and(|version| !info_arc.contains_version(version));
+                let partial_already_covered = !info_arc.versions_complete
+                    && info_arc.covered_ranges.contains(edge.range.raw());
                 let preferred_covers_range = !overrides_match
                     && !preferred_locked_edge
                     && !prefer_lowest_edge
@@ -4309,6 +4311,7 @@ pub(super) async fn resolve_fused_pass(
                                 && !preferred_locked_needs_history
                                 && !prefer_lowest_needs_history
                                 && !exact_missing_in_partial
+                                && !partial_already_covered
                                 && !worker_batch_disabled.load(Ordering::Relaxed)
                                 && matches!(
                                     route_table.route_for_package(name),
@@ -4495,11 +4498,38 @@ pub(super) async fn resolve_fused_pass(
             let canonical = edge.canonical.clone();
             let overrides_match = !state.overrides.is_empty()
                 && state.overrides.may_match_package(&canonical.to_string());
+            let preferred_locked_edge = policy.has_preferred_versions()
+                && edge.range.dist_tag().is_none()
+                && policy.preferred_versions_for(&canonical).is_some();
+            let preferred_locked_exact = (!overrides_match
+                && preferred_locked_edge
+                && edge.range.exact_version().is_none()
+                && exact_metadata_fast_path_eligible(&client, &route_table, &canonical, &policy)
+                && !matches!(
+                    &canonical,
+                    CanonicalKey::Npm { name }
+                        if matches!(
+                            route_table.route_for_package(name),
+                            UpstreamRoute::LpmWorker
+                        )
+                ))
+            .then(|| {
+                policy
+                    .preferred_versions_for(&canonical)
+                    .and_then(|preferred| {
+                        preferred
+                            .iter()
+                            .find(|version| edge.range.satisfies(version))
+                            .map(ToString::to_string)
+                    })
+            })
+            .flatten();
             let exact_version = edge
                 .range
                 .exact_version()
                 .filter(|_| !overrides_match)
-                .map(|version| version.to_string());
+                .map(|version| version.to_string())
+                .or(preferred_locked_exact);
             let request = MetadataFetchKey::for_request(
                 canonical.clone(),
                 exact_version.clone(),
@@ -4518,9 +4548,6 @@ pub(super) async fn resolve_fused_pass(
                     counted_metadata_edge_misses.insert(request.clone());
                 }
             }
-            let preferred_locked_edge = policy.has_preferred_versions()
-                && edge.range.dist_tag().is_none()
-                && policy.preferred_versions_for(&canonical).is_some();
             let prefer_lowest_edge =
                 super::edge::edge_prefers_lowest(&edge, &state) && edge.range.dist_tag().is_none();
             let preferred_range = (exact_version.is_none()

@@ -104,6 +104,11 @@ pub(crate) struct InstallArgs {
     #[arg(long)]
     pub(crate) force: bool,
 
+    /// Ignore locked versions in lpm.lock and resolve to the newest versions
+    /// that satisfy package.json ranges.
+    #[arg(long, conflicts_with_all = ["frozen_lockfile", "offline", "packages", "global"])]
+    pub(crate) update: bool,
+
     /// Allow recently published packages (skip minimumReleaseAge check).
     #[arg(long)]
     pub(crate) allow_new: bool,

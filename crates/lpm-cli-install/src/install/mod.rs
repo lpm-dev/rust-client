@@ -223,6 +223,40 @@ fn is_from_its_registry(
     }
 }
 
+fn apply_preferred_versions_with_patches<V>(
+    resolver_policy: lpm_resolver::ResolverPolicy,
+    preferred_versions: &Arc<lpm_resolver::PreferredVersionSet>,
+    current_patches: &HashMap<String, V>,
+) -> lpm_resolver::ResolverPolicy {
+    if preferred_versions.is_empty() {
+        return resolver_policy;
+    }
+    if current_patches.is_empty() {
+        return resolver_policy.with_preferred_versions(Arc::clone(preferred_versions));
+    }
+    let mut importer_patches: Vec<(lpm_resolver::CanonicalKey, lpm_resolver::NpmVersion)> =
+        current_patches
+            .keys()
+            .filter_map(|key| {
+                let (name, version) = key.rsplit_once('@')?;
+                if name.is_empty() || version.is_empty() {
+                    return None;
+                }
+                let parsed = lpm_resolver::NpmVersion::parse(version).ok()?;
+                Some((lpm_resolver::CanonicalKey::from_dep_name(name), parsed))
+            })
+            .collect();
+    // Sort deterministically ascending so the highest patched version
+    // per package is moved to index 0 last and wins priority.
+    importer_patches
+        .sort_by_cached_key(|(canonical, version)| (canonical.to_string(), version.clone()));
+    if let Some(reordered) = preferred_versions.with_prioritized_versions(&importer_patches) {
+        resolver_policy.with_preferred_versions(Arc::new(reordered))
+    } else {
+        resolver_policy.with_preferred_versions(Arc::clone(preferred_versions))
+    }
+}
+
 /// The version of each package the lockfile has from its registry, read once
 /// for all members of a workspace that share it.
 fn locked_versions(
@@ -232,10 +266,22 @@ fn locked_versions(
     client: &lpm_registry::RegistryClient,
 ) -> Arc<lpm_resolver::PreferredVersionSet> {
     struct LockedVersions(Arc<lpm_resolver::PreferredVersionSet>);
+    let active_path = workspace_lockfile::active_lockfile_path(project_dir);
+    let effective_path = if lockfile_path.exists() {
+        lockfile_path
+    } else {
+        active_path.as_path()
+    };
     let read = || {
         let mut versions = lpm_resolver::PreferredVersionMap::default();
-        if let Ok(lockfile) = lpm_lockfile::Lockfile::read_from_file(lockfile_path) {
-            for package in &lockfile.packages {
+        let lockfile = lpm_lockfile::Lockfile::read_from_file(effective_path)
+            .or_else(|_| workspace_lockfile::read_project(project_dir));
+        if let Ok(lockfile) = lockfile {
+            for package in lockfile
+                .packages
+                .iter()
+                .chain(lockfile.workspace_packages.values())
+            {
                 if is_from_its_registry(package, routes, client)
                     && let Ok(version) = lpm_resolver::NpmVersion::parse(&package.version)
                 {
@@ -247,13 +293,13 @@ fn locked_versions(
             }
         }
         for versions in versions.values_mut() {
-            versions.sort_unstable();
+            versions.sort_unstable_by(|a, b| b.cmp(a));
             versions.dedup();
         }
         Arc::new(lpm_resolver::PreferredVersionSet::new(versions))
     };
     match crate::workspace_discovery_cache::active_workspace(project_dir) {
-        Some(workspace) if lockfile_path == workspace.root.join(lpm_lockfile::LOCKFILE_NAME) => {
+        Some(workspace) if effective_path == workspace.root.join(lpm_lockfile::LOCKFILE_NAME) => {
             match crate::workspace_discovery_cache::memoized(&workspace, || {
                 Ok::<_, std::convert::Infallible>(LockedVersions(read()))
             }) {
@@ -263,6 +309,20 @@ fn locked_versions(
         }
         _ => read(),
     }
+}
+
+fn locked_importer_resolution_mode_matches(
+    project_dir: &Path,
+    resolution_mode: lpm_resolver::ResolutionMode,
+) -> bool {
+    let Ok(existing) = workspace_lockfile::read_project(project_dir) else {
+        return true;
+    };
+    let locked_mode = existing
+        .importers
+        .get(".")
+        .and_then(|importer| importer.resolution_mode.as_deref());
+    locked_mode == crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
 }
 
 fn release_age_policy_applies_to_install_package(
@@ -565,11 +625,30 @@ pub struct DedupeInstallOptions {
     pub bypass_lockfile_reuse: bool,
     pub reuse_fresh_lockfile: bool,
     pub pin_unchanged_locked_roots: bool,
+    pub is_update: bool,
     pub preferred_versions: Option<Arc<lpm_resolver::PreferredVersionSet>>,
     pub output_mode: InstallOutputMode,
     pub captured_lockfile: Option<Arc<std::sync::Mutex<Option<Arc<lpm_lockfile::Lockfile>>>>>,
     pub updated_lockfile: Arc<std::sync::atomic::AtomicBool>,
     pub linked_node_modules: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DedupeInstallOptions {
+    /// Options for `lpm install --update`: bypass lockfile reuse and resolve
+    /// fresh versions without preferring previously locked versions.
+    pub fn for_update() -> Self {
+        Self {
+            bypass_lockfile_reuse: true,
+            reuse_fresh_lockfile: false,
+            pin_unchanged_locked_roots: false,
+            is_update: true,
+            preferred_versions: None,
+            output_mode: InstallOutputMode::Full,
+            captured_lockfile: None,
+            updated_lockfile: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            linked_node_modules: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
 }
 
 /// What a caller requires of the packages an install resolves, checked
@@ -2815,33 +2894,7 @@ async fn run_with_options_under_store_lock(
         .as_ref()
         .and_then(|opts| opts.preferred_versions.as_ref())
     {
-        if current_patches.is_empty() {
-            resolver_policy.with_preferred_versions(Arc::clone(preferred_versions))
-        } else {
-            let mut importer_patches: Vec<(lpm_resolver::CanonicalKey, lpm_resolver::NpmVersion)> =
-                current_patches
-                    .keys()
-                    .filter_map(|key| {
-                        let (name, version) = key.rsplit_once('@')?;
-                        if name.is_empty() || version.is_empty() {
-                            return None;
-                        }
-                        let parsed = lpm_resolver::NpmVersion::parse(version).ok()?;
-                        Some((lpm_resolver::CanonicalKey::from_dep_name(name), parsed))
-                    })
-                    .collect();
-            // Sort deterministically ascending so the highest patched version
-            // per package is moved to index 0 last and wins priority.
-            importer_patches.sort_by_cached_key(|(canonical, version)| {
-                (canonical.to_string(), version.clone())
-            });
-            if let Some(reordered) = preferred_versions.with_prioritized_versions(&importer_patches)
-            {
-                resolver_policy.with_preferred_versions(Arc::new(reordered))
-            } else {
-                resolver_policy.with_preferred_versions(Arc::clone(preferred_versions))
-            }
-        }
+        apply_preferred_versions_with_patches(resolver_policy, preferred_versions, &current_patches)
     } else {
         resolver_policy
     };
@@ -3265,20 +3318,56 @@ async fn run_with_options_under_store_lock(
         });
 
     let mut resolver_policy = resolver_policy;
-    if let Some(setting) = release_age_setting
-        && lockfile_result.is_none()
-        && resolver_min_age_secs > 0
-    {
-        if !json_output {
+    if lockfile_result.is_none() {
+        let needs_release_age_kept = release_age_setting.is_some()
+            && resolver_min_age_secs > 0
+            && !release_age_checks_locked_versions;
+        let needs_implicit_locked_preferred = !force
+            && !bypass_lockfile_reuse
+            && !resolver_policy.has_preferred_versions()
+            && workspace_lockfile::exists(&lockfile_path)
+            && locked_importer_resolution_mode_matches(project_dir, resolution_mode);
+
+        if let Some(setting) = release_age_setting
+            && resolver_min_age_secs > 0
+            && !json_output
+        {
             crate::package_manager_release_age::announce(setting, resolver_min_age_secs);
         }
-        if !release_age_checks_locked_versions {
-            resolver_policy = resolver_policy.with_release_age_kept_versions(locked_versions(
-                project_dir,
-                &lockfile_path,
-                &route_table,
-                &arc_client,
-            ));
+
+        if needs_release_age_kept || needs_implicit_locked_preferred {
+            let locked = locked_versions(project_dir, &lockfile_path, &route_table, &arc_client);
+            if needs_release_age_kept {
+                resolver_policy =
+                    resolver_policy.with_release_age_kept_versions(Arc::clone(&locked));
+            }
+            if needs_implicit_locked_preferred && !locked.is_empty() {
+                let mut excluded_staged = HashSet::new();
+                if let Some(finalizer) = manifest_finalizer.as_ref() {
+                    for entry in &finalizer.staged.entries {
+                        if matches!(entry.kind, manifest::StagedKind::Skipped) {
+                            continue;
+                        }
+                        excluded_staged
+                            .insert(lpm_resolver::CanonicalKey::from_dep_name(&entry.name));
+                        if let Some(spec) = deps.get(&entry.name)
+                            && let Some(alias) = lpm_resolver::ranges::parse_npm_alias(spec)
+                        {
+                            excluded_staged
+                                .insert(lpm_resolver::CanonicalKey::from_dep_name(&alias.target));
+                        }
+                    }
+                }
+                let preferred = locked
+                    .without_packages(&excluded_staged)
+                    .map(Arc::new)
+                    .unwrap_or(locked);
+                resolver_policy = apply_preferred_versions_with_patches(
+                    resolver_policy,
+                    &preferred,
+                    &current_patches,
+                );
+            }
         }
     }
     let online_resolution = run_online_resolution_phase(OnlineResolutionPhaseInput {
@@ -3578,7 +3667,11 @@ async fn run_with_options_under_store_lock(
         .await?;
     }
     drop(packages_as_published);
-    if bypass_lockfile_reuse && !current_patches.is_empty() {
+    let is_update = expectations
+        .dedupe_options
+        .as_ref()
+        .is_some_and(|opts| opts.is_update);
+    if bypass_lockfile_reuse && !is_update && !current_patches.is_empty() {
         let lockfile_pkgs = packages_for_lockfile.as_deref().unwrap_or(&packages);
         for key in current_patches.keys() {
             let present = key.rsplit_once('@').is_some_and(|(name, version)| {

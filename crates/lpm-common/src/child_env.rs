@@ -3,6 +3,22 @@
 use std::ffi::OsStr;
 use std::process::Command;
 
+/// Controls which inherited environment variables LPM removes before spawning
+/// a child process.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ChildEnvPolicy {
+    /// Default for user-authored project commands (`lpm run`, `lpm exec`,
+    /// `lpm test`, `lpm dev`): pass application variables and caller
+    /// `NODE_OPTIONS` through, stripping only LPM/npm/cloud/CI-OIDC publish
+    /// tokens, dynamic-loader preload hooks, and internal LPM markers.
+    #[default]
+    ProjectCommand,
+    /// Strict scrub (`--scrub-env`, `lpm dlx`, dependency lifecycle scripts,
+    /// and internal tool probes): strip all credential-shaped suffixes
+    /// (`*_SECRET`, `*_KEY`, `*_TOKEN`, etc.) and every runtime hook.
+    StrictScrub,
+}
+
 /// Inherited-env names that MUST be stripped from any `lpm run` /
 /// `lpm exec` child before spawn.
 ///
@@ -16,27 +32,57 @@ use std::process::Command;
 ///
 /// Credential carriers and runtime hooks are listed by name;
 /// suffix-shaped patterns (`*_SECRET`, `*_TOKEN`, etc.) get
-/// stripped programmatically via `STRIPPED_INHERITED_ENV_SUFFIXES`.
+/// stripped programmatically under [`ChildEnvPolicy::StrictScrub`] via
+/// `STRIPPED_INHERITED_ENV_SUFFIXES`.
 const STRIPPED_INHERITED_CREDENTIALS: &[&str] = &[
     "LPM_TOKEN",
+    "LPM_REGISTRY_TOKEN",
+    "LPM_OIDC_TOKEN",
+    "LPM_OIDC_READ_TOKEN",
+    "LPM_GITLAB_OIDC_TOKEN",
+    "LPM_REMOTE_CACHE_TOKEN",
+    "LPM_REMOTE_CACHE_SIGNATURE_KEY",
+    "LPM_KEY_PASSPHRASE",
     "NPM_TOKEN",
+    "NPM_AUTH_TOKEN",
+    "NPM_PASSWORD",
+    "NPM_ID_TOKEN",
     "NODE_AUTH_TOKEN",
+    "YARN_NPM_AUTH_TOKEN",
+    "SIGSTORE_ID_TOKEN",
+    "JSR_TOKEN",
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GITLAB_TOKEN",
+    "CI_JOB_TOKEN",
+    "CI_JOB_JWT_V2",
+    "CI_REGISTRY_PASSWORD",
+    "CI_DEPLOY_PASSWORD",
     "BITBUCKET_TOKEN",
+    "BITBUCKET_STEP_OIDC_TOKEN",
+    "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AZURE_CLIENT_SECRET",
-    "LPM_KEY_PASSPHRASE",
+    "GOOGLE_OAUTH_ACCESS_TOKEN",
+    "SOCKET_CLI_API_TOKEN",
+    "SOCKET_SECURITY_API_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     // Useless without the request token stripped beside it, and named like a
     // secret, so a task that saw it would keep its outputs from the remote
     // cache in every OIDC job.
     "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "TURBO_TOKEN",
+    "VERCEL_TOKEN",
+    "VERCEL_ARTIFACTS_TOKEN",
+    "VERCEL_OIDC_TOKEN",
     // Names the file holding a Vercel OIDC token, which LPM exchanges as
-    // VERCEL_OIDC_TOKEN, itself stripped by its suffix.
+    // VERCEL_OIDC_TOKEN.
     "VERCEL_OIDC_TOKEN_FILE",
 ];
+
+const PROJECT_COMMAND_LOADER_HOOKS: &[&str] = &["LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES"];
 
 pub const LPM_PM_SWITCHED_ENV: &str = "LPM_PM_SWITCHED";
 
@@ -54,27 +100,72 @@ const STRIPPED_INHERITED_ENV_SUFFIXES: &[&str] = &[
 
 const STRIPPED_INHERITED_ENV_PREFIXES: &[&str] = &["LPM_TS_RUNTIME_"];
 
-/// Whether LPM removes the inherited variable `name` from its child processes.
+fn is_internal_stripped_key(upper: &[u8]) -> bool {
+    STRIPPED_INHERITED_INTERNAL_MARKERS
+        .iter()
+        .any(|pattern| upper == pattern.as_bytes())
+        || STRIPPED_INHERITED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix.as_bytes()))
+}
+
+/// Whether LPM removes the inherited variable `name` under [`ChildEnvPolicy::StrictScrub`].
 pub fn inherited_env_is_stripped(name: &str) -> bool {
     inherited_env_key_is_stripped(OsStr::new(name))
+}
+
+/// Whether LPM removes the inherited variable `name` under `policy`.
+pub fn inherited_env_is_stripped_with_policy(name: &str, policy: ChildEnvPolicy) -> bool {
+    inherited_env_key_is_stripped_with_policy(OsStr::new(name), policy)
 }
 
 /// [`inherited_env_is_stripped`] for a key that may not be valid UTF-8. The
 /// match runs on the key's bytes, so such a key is still stripped when it
 /// ends in a credential suffix.
 pub fn inherited_env_key_is_stripped(name: &OsStr) -> bool {
+    inherited_env_key_is_stripped_with_policy(name, ChildEnvPolicy::StrictScrub)
+}
+
+/// [`inherited_env_is_stripped_with_policy`] for a key that may not be valid UTF-8.
+pub fn inherited_env_key_is_stripped_with_policy(name: &OsStr, policy: ChildEnvPolicy) -> bool {
     let upper = name.as_encoded_bytes().to_ascii_uppercase();
-    STRIPPED_INHERITED_CREDENTIALS
-        .iter()
-        .chain(STRIPPED_INHERITED_INTERNAL_MARKERS)
-        .chain(lpm_env::INHERITED_RUNTIME_HOOKS)
-        .any(|pattern| upper == pattern.as_bytes())
-        || STRIPPED_INHERITED_ENV_SUFFIXES
+    if is_internal_stripped_key(&upper) {
+        return true;
+    }
+    match policy {
+        ChildEnvPolicy::ProjectCommand => STRIPPED_INHERITED_CREDENTIALS
             .iter()
-            .any(|suffix| upper.ends_with(suffix.as_bytes()))
-        || STRIPPED_INHERITED_ENV_PREFIXES
-            .iter()
-            .any(|prefix| upper.starts_with(prefix.as_bytes()))
+            .chain(PROJECT_COMMAND_LOADER_HOOKS)
+            .any(|pattern| upper == pattern.as_bytes()),
+        ChildEnvPolicy::StrictScrub => {
+            STRIPPED_INHERITED_CREDENTIALS
+                .iter()
+                .chain(lpm_env::INHERITED_RUNTIME_HOOKS)
+                .any(|pattern| upper == pattern.as_bytes())
+                || STRIPPED_INHERITED_ENV_SUFFIXES
+                    .iter()
+                    .any(|suffix| upper.ends_with(suffix.as_bytes()))
+        }
+    }
+}
+
+/// Sorted, deduplicated names of inherited environment variables currently set
+/// in this process that `policy` strips, excluding internal LPM markers.
+/// Values are never returned.
+pub fn stripped_inherited_env_names_for_policy(policy: ChildEnvPolicy) -> Vec<String> {
+    let mut names = Vec::new();
+    for (key, _value) in std::env::vars_os() {
+        let upper = key.as_encoded_bytes().to_ascii_uppercase();
+        if is_internal_stripped_key(&upper) {
+            continue;
+        }
+        if inherited_env_key_is_stripped_with_policy(&key, policy) {
+            names.push(key.to_string_lossy().into_owned());
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// Strip the inherited credentials of [`strip_inherited_env_hooks`] from
@@ -102,8 +193,52 @@ pub fn strip_inherited_credentials(cmd: &mut Command) {
     }
 }
 
+/// Whether the current process inherited any `LPM_TS_RUNTIME_*` variables from
+/// an outer LPM TypeScript runtime invocation. When true, nested child spawns
+/// must also strip `NODE_OPTIONS` so the outer `--require=<ts-loader>` does not
+/// start without its stripped `LPM_TS_RUNTIME_TRANSFORMER`.
+pub fn has_lpm_ts_runtime_env() -> bool {
+    std::env::vars_os().any(|(key, _)| {
+        let upper = key.as_encoded_bytes().to_ascii_uppercase();
+        STRIPPED_INHERITED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix.as_bytes()))
+    })
+}
+
+/// Strip inherited env vars from `cmd` according to `policy` before spawn.
+pub fn strip_inherited_env_with_policy(cmd: &mut Command, policy: ChildEnvPolicy) {
+    let exact_hooks = match policy {
+        ChildEnvPolicy::ProjectCommand => PROJECT_COMMAND_LOADER_HOOKS,
+        ChildEnvPolicy::StrictScrub => lpm_env::INHERITED_RUNTIME_HOOKS,
+    };
+    for &pattern in STRIPPED_INHERITED_CREDENTIALS
+        .iter()
+        .chain(STRIPPED_INHERITED_INTERNAL_MARKERS)
+        .chain(exact_hooks)
+    {
+        cmd.env_remove(pattern);
+    }
+    let mut saw_ts_runtime_env = false;
+    for (key, _value) in std::env::vars_os() {
+        let upper = key.as_encoded_bytes().to_ascii_uppercase();
+        if STRIPPED_INHERITED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix.as_bytes()))
+        {
+            saw_ts_runtime_env = true;
+        }
+        if inherited_env_key_is_stripped_with_policy(&key, policy) {
+            cmd.env_remove(&key);
+        }
+    }
+    if saw_ts_runtime_env {
+        cmd.env_remove("NODE_OPTIONS");
+    }
+}
+
 /// Strip credential + runtime-hijack inherited env vars from `cmd`
-/// before spawn. Must run before any `command.envs(...)` that adds
+/// before spawn (strict mode). Must run before any `command.envs(...)` that adds
 /// project-resolved `.env` values, so a project that legitimately
 /// overrides one of these names via its `.env` file (rare) still
 /// takes effect.
@@ -112,18 +247,7 @@ pub fn strip_inherited_credentials(cmd: &mut Command) {
 /// `ShellCommand.envs`, since those are project-controlled and
 /// already gated by the project's `.env` policy.
 pub fn strip_inherited_env_hooks(cmd: &mut Command) {
-    for &pattern in STRIPPED_INHERITED_CREDENTIALS
-        .iter()
-        .chain(STRIPPED_INHERITED_INTERNAL_MARKERS)
-        .chain(lpm_env::INHERITED_RUNTIME_HOOKS)
-    {
-        cmd.env_remove(pattern);
-    }
-    for (key, _value) in std::env::vars_os() {
-        if inherited_env_key_is_stripped(&key) {
-            cmd.env_remove(&key);
-        }
-    }
+    strip_inherited_env_with_policy(cmd, ChildEnvPolicy::StrictScrub);
 }
 
 #[cfg(all(test, unix))]
@@ -245,6 +369,86 @@ mod policy_tests {
         for hook in lpm_env::INHERITED_RUNTIME_HOOKS {
             assert!(lpm_env::is_denied_env_var(hook), "{hook}");
             assert!(inherited_env_is_stripped(hook), "{hook}");
+        }
+    }
+
+    #[test]
+    fn project_command_policy_passes_app_vars_and_node_options_while_stripping_publish_tokens_and_loaders()
+     {
+        for passed in [
+            "VITE_MAPS_KEY",
+            "NEXT_PUBLIC_API_KEY",
+            "API_TOKEN",
+            "APP_SECRET",
+            "NODE_OPTIONS",
+            "BASH_ENV",
+            "GIT_SSH_COMMAND",
+            "PATH",
+        ] {
+            assert!(
+                !inherited_env_is_stripped_with_policy(passed, ChildEnvPolicy::ProjectCommand),
+                "ProjectCommand must pass {passed}"
+            );
+        }
+
+        for stripped in [
+            "LPM_TOKEN",
+            "NPM_TOKEN",
+            "NPM_AUTH_TOKEN",
+            "NPM_PASSWORD",
+            "NPM_ID_TOKEN",
+            "YARN_NPM_AUTH_TOKEN",
+            "SIGSTORE_ID_TOKEN",
+            "JSR_TOKEN",
+            "NODE_AUTH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "CI_JOB_TOKEN",
+            "CI_JOB_JWT_V2",
+            "CI_REGISTRY_PASSWORD",
+            "CI_DEPLOY_PASSWORD",
+            "BITBUCKET_STEP_OIDC_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AZURE_CLIENT_SECRET",
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
+            "SOCKET_CLI_API_TOKEN",
+            "SOCKET_SECURITY_API_TOKEN",
+            "ACTIONS_RUNTIME_TOKEN",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+            "TURBO_TOKEN",
+            "VERCEL_TOKEN",
+            "VERCEL_ARTIFACTS_TOKEN",
+            "VERCEL_OIDC_TOKEN",
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES",
+            "LPM_PM_SWITCHED",
+            "LPM_TS_RUNTIME_TRANSFORMER",
+        ] {
+            assert!(
+                inherited_env_is_stripped_with_policy(stripped, ChildEnvPolicy::ProjectCommand),
+                "ProjectCommand must strip {stripped}"
+            );
+            assert!(
+                inherited_env_is_stripped_with_policy(stripped, ChildEnvPolicy::StrictScrub),
+                "StrictScrub must strip {stripped}"
+            );
+        }
+
+        for strict_only in [
+            "VITE_MAPS_KEY",
+            "API_TOKEN",
+            "APP_SECRET",
+            "NODE_OPTIONS",
+            "BASH_ENV",
+            "GIT_SSH_COMMAND",
+        ] {
+            assert!(
+                inherited_env_is_stripped_with_policy(strict_only, ChildEnvPolicy::StrictScrub),
+                "StrictScrub must strip {strict_only}"
+            );
         }
     }
 }

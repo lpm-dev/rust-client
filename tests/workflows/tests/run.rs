@@ -11833,3 +11833,247 @@ fn a_service_with_its_own_folder_gets_the_values_of_that_folder() {
     assert_eq!(seen["VITE_API"], "web", "{seen}");
     assert_eq!(seen["VITE_ONLY"], "base", "{seen}");
 }
+
+#[test]
+fn run_passes_app_vars_and_node_options_by_default_strips_publish_tokens_and_supports_scrub_env() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "env-boundary-test",
+            "version": "1.0.0",
+            "scripts": {
+                "dump": "node dump.js"
+            }
+        }"#,
+    );
+    project.write_file(
+        "dump.js",
+        r#"
+const fs = require('fs');
+fs.writeFileSync('out.json', JSON.stringify({
+  vite: process.env.VITE_MAPS_KEY || null,
+  next: process.env.NEXT_PUBLIC_API_KEY || null,
+  nodeOptions: process.env.NODE_OPTIONS || null,
+  lpmToken: process.env.LPM_TOKEN || null,
+  githubToken: process.env.GITHUB_TOKEN || null,
+  npmToken: process.env.NPM_TOKEN || null,
+}));
+"#,
+    );
+
+    let default_out = lpm(&project)
+        .env("VITE_MAPS_KEY", "maps-public-123")
+        .env("NEXT_PUBLIC_API_KEY", "next-public-456")
+        .env("NODE_OPTIONS", "--max-old-space-size=4096")
+        .env("LPM_TOKEN", "lpm-secret-value-never-print")
+        .env("GITHUB_TOKEN", "ghp-secret-value-never-print")
+        .env("NPM_TOKEN", "npm-secret-value-never-print")
+        .args(["run", "dump"])
+        .output()
+        .expect("run lpm run dump");
+    assert!(
+        default_out.status.success(),
+        "default lpm run must succeed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&default_out.stdout),
+        String::from_utf8_lossy(&default_out.stderr),
+    );
+    let dumped: serde_json::Value =
+        serde_json::from_str(&project.read_file("out.json")).expect("parse out.json");
+    assert_eq!(dumped["vite"], serde_json::json!("maps-public-123"));
+    assert_eq!(dumped["next"], serde_json::json!("next-public-456"));
+    assert_eq!(
+        dumped["nodeOptions"],
+        serde_json::json!("--max-old-space-size=4096")
+    );
+    assert_eq!(dumped["lpmToken"], serde_json::Value::Null);
+    assert_eq!(dumped["githubToken"], serde_json::Value::Null);
+    assert_eq!(dumped["npmToken"], serde_json::Value::Null);
+
+    let stderr = String::from_utf8_lossy(&default_out.stderr);
+    assert!(
+        stderr.contains("LPM_TOKEN")
+            && stderr.contains("GITHUB_TOKEN")
+            && stderr.contains("NPM_TOKEN"),
+        "stderr must name stripped credentials:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("lpm-secret-value-never-print")
+            && !stderr.contains("ghp-secret-value-never-print")
+            && !stderr.contains("npm-secret-value-never-print"),
+        "stderr must never leak stripped credential values:\n{stderr}"
+    );
+
+    // --json reports stripped_env names (never values).
+    let json_out = lpm(&project)
+        .env("VITE_MAPS_KEY", "maps-public-123")
+        .env("LPM_TOKEN", "lpm-secret-value-never-print")
+        .args(["--json", "run", "dump"])
+        .output()
+        .expect("run lpm --json run dump");
+    assert!(json_out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("valid run JSON");
+    assert_eq!(json["stripped_env"], serde_json::json!(["LPM_TOKEN"]));
+    insta::assert_json_snapshot!(
+        json,
+        {
+            ".duration_ms" => "[duration]",
+            ".tasks[0].duration_ms" => "[duration]",
+        },
+        @r#"
+    {
+      "success": true,
+      "tasks": [
+        {
+          "name": "dump",
+          "success": true,
+          "cached": false,
+          "skipped": false,
+          "duration_ms": "[duration]"
+        }
+      ],
+      "total": 1,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "cached": 0,
+      "duration_ms": "[duration]",
+      "stripped_env": [
+        "LPM_TOKEN"
+      ]
+    }
+    "#
+    );
+
+    // --scrub-env enables strict scrubbing of app *_KEY vars and NODE_OPTIONS too.
+    let scrub_out = lpm(&project)
+        .env("VITE_MAPS_KEY", "maps-public-123")
+        .env("NODE_OPTIONS", "--max-old-space-size=4096")
+        .env("LPM_TOKEN", "lpm-secret-value-never-print")
+        .args(["run", "--scrub-env", "dump"])
+        .output()
+        .expect("run lpm run --scrub-env dump");
+    assert!(
+        scrub_out.status.success(),
+        "--scrub-env must succeed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&scrub_out.stdout),
+        String::from_utf8_lossy(&scrub_out.stderr),
+    );
+    let scrubbed: serde_json::Value =
+        serde_json::from_str(&project.read_file("out.json")).expect("parse scrubbed out.json");
+    assert_eq!(scrubbed["vite"], serde_json::Value::Null);
+    assert_eq!(scrubbed["nodeOptions"], serde_json::Value::Null);
+    assert_eq!(scrubbed["lpmToken"], serde_json::Value::Null);
+}
+
+#[test]
+fn run_task_cache_splits_on_passed_app_env_var_value() {
+    let project = TempProject::empty(
+        r#"{"name":"env-cache-split","version":"1.0.0","scripts":{"build":"node build.js"}}"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"cache":true,"inputs":["build.js","package.json"],"outputs":["dist/**"]}}}"#,
+    );
+    project.write_file(
+        "build.js",
+        r#"
+const fs = require('fs');
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/key.txt', process.env.VITE_MAPS_KEY || 'missing');
+"#,
+    );
+
+    let first = lpm(&project)
+        .env("VITE_MAPS_KEY", "key-alpha")
+        .args(["run", "build"])
+        .output()
+        .expect("first cached build");
+    assert!(first.status.success());
+    assert_eq!(project.read_file("dist/key.txt"), "key-alpha");
+
+    // Different passed app var must miss the task cache and rebuild.
+    let second = lpm(&project)
+        .env("VITE_MAPS_KEY", "key-beta")
+        .args(["run", "build"])
+        .output()
+        .expect("second build with changed VITE_MAPS_KEY");
+    assert!(second.status.success());
+    assert!(
+        !String::from_utf8_lossy(&second.stderr).contains("restored from cache"),
+        "changed VITE_MAPS_KEY must split cache key:\n{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(project.read_file("dist/key.txt"), "key-beta");
+
+    // Repeating with the first value restores the first cached output.
+    let third = lpm(&project)
+        .env("VITE_MAPS_KEY", "key-alpha")
+        .args(["run", "build"])
+        .output()
+        .expect("third build repeating key-alpha");
+    assert!(third.status.success());
+    assert!(
+        String::from_utf8_lossy(&third.stderr).contains("restored from cache"),
+        "repeating VITE_MAPS_KEY=key-alpha must hit cache:\n{}",
+        String::from_utf8_lossy(&third.stderr)
+    );
+    assert_eq!(project.read_file("dist/key.txt"), "key-alpha");
+
+    // --scrub-env must not reuse an output built without scrubbing even when cacheEnv is [].
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"cache":true,"cacheEnv":[],"inputs":["build.js","package.json"],"outputs":["dist/**"]}}}"#,
+    );
+    let unscrubbed = lpm(&project)
+        .env("VITE_MAPS_KEY", "key-secret-in-output")
+        .args(["run", "build"])
+        .output()
+        .expect("build with cacheEnv [] and VITE_MAPS_KEY");
+    assert!(unscrubbed.status.success());
+    assert_eq!(project.read_file("dist/key.txt"), "key-secret-in-output");
+
+    let scrubbed = lpm(&project)
+        .env("VITE_MAPS_KEY", "key-secret-in-output")
+        .args(["run", "--scrub-env", "build"])
+        .output()
+        .expect("build with --scrub-env");
+    assert!(scrubbed.status.success());
+    assert_eq!(
+        project.read_file("dist/key.txt"),
+        "missing",
+        "--scrub-env must not restore a cached output built under ProjectCommand"
+    );
+}
+
+#[test]
+fn nested_lpm_run_inside_typescript_file_does_not_crash_on_inherited_ts_loader() {
+    let project = TempProject::empty(
+        r#"{"name":"nested-ts-run","version":"1.0.0","scripts":{"show":"node -e \"console.log('nested-ok')\""}}"#,
+    );
+    project.write_file(
+        "orchestrate.ts",
+        r#"
+import { execFileSync } from 'node:child_process';
+const lpmBin: string = process.env.TEST_LPM_BIN!;
+const out = execFileSync(lpmBin, ['run', 'show'], { encoding: 'utf8' });
+console.log('outer:' + out.trim());
+"#,
+    );
+
+    let bin_path = lpm(&project).get_program().to_os_string();
+    let output = lpm(&project)
+        .env("TEST_LPM_BIN", bin_path)
+        .args(["orchestrate.ts"])
+        .output()
+        .expect("run orchestrate.ts invoking nested lpm run");
+    assert!(
+        output.status.success(),
+        "nested lpm run inside a TS script must succeed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("outer:nested-ok"),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

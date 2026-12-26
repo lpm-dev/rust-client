@@ -534,6 +534,11 @@ fn compute_non_fs_contract_digest(
         hasher.update(bytes);
     };
     hash_field(&mut hasher, b"non-fs-contract-v1");
+    if lpm_runner::shell::active_child_env_policy()
+        == lpm_common::child_env::ChildEnvPolicy::StrictScrub
+    {
+        hash_field(&mut hasher, b"strict-scrub-env");
+    }
     hash_field(&mut hasher, command.as_bytes());
     hasher.update((extra_args.len() as u64).to_le_bytes());
     for arg in extra_args {
@@ -1053,6 +1058,11 @@ fn evaluate_non_fs_cache_contract(
         "lpm-effective-task-config:v1".into(),
         task_config.canonical_cache_identity_json(),
     ));
+    if lpm_runner::shell::active_child_env_policy()
+        == lpm_common::child_env::ChildEnvPolicy::StrictScrub
+    {
+        dependency_pairs.push(("lpm-child-env-policy:v1".into(), "strict-scrub".into()));
+    }
 
     let non_fs_contract_digest = compute_non_fs_contract_digest(
         &command,

@@ -284,6 +284,7 @@ pub async fn run(
                     bypass_lockfile_reuse: false,
                     reuse_fresh_lockfile: false,
                     pin_unchanged_locked_roots: false,
+                    is_update: false,
                     preferred_versions: Some(preferred_versions),
                     output_mode: crate::commands::install::InstallOutputMode::Full,
                     captured_lockfile: None,

@@ -662,6 +662,53 @@ fn find_best_version_preferred_versions_still_enforces_release_age_policy() {
 }
 
 #[test]
+fn find_best_version_prefers_non_deprecated_version_in_range_and_falls_back_when_all_deprecated() {
+    let mut info = mk_info(&["1.1.0", "1.0.0"], &[]);
+    info.latest_version = Some(NpmVersion::parse("1.1.0").unwrap());
+    info.preferred_latest = Some(NpmVersion::parse("1.1.0").unwrap());
+    info.mark_version_deprecated_for_test(&NpmVersion::parse("1.1.0").unwrap());
+
+    let canonical = CanonicalKey::npm("dep-pref");
+    let caret = NpmRange::parse("^1.0.0").unwrap();
+    assert!(
+        !info.preferred_latest_satisfies(&caret),
+        "preferred_latest_satisfies must reject a deprecated latest for range queries"
+    );
+    assert_eq!(
+        picked(find_best_version(&info, &caret)).to_string(),
+        "1.0.0",
+        "range resolution must skip deprecated 1.1.0 in favor of non-deprecated 1.0.0"
+    );
+    assert_eq!(
+        picked(find_best_version(&info, &NpmRange::parse("1.1.0").unwrap())).to_string(),
+        "1.1.0",
+        "explicit exact pin must still pick deprecated 1.1.0"
+    );
+    assert_eq!(
+        picked(find_best_version(
+            &info,
+            &NpmRange::parse("^1.1.0").unwrap()
+        ))
+        .to_string(),
+        "1.1.0",
+        "range matching only deprecated versions must still fall back to 1.1.0"
+    );
+
+    let mut preferred = crate::PreferredVersionMap::new();
+    preferred.insert(canonical.clone(), vec![NpmVersion::parse("1.1.0").unwrap()]);
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)));
+    assert_eq!(
+        picked(find_best_version_with_policy(
+            &canonical, &info, &caret, &policy
+        ))
+        .to_string(),
+        "1.1.0",
+        "locked preferred version 1.1.0 must remain pinned even if deprecated"
+    );
+}
+
+#[test]
 fn find_best_version_lowest_direct_honors_explicit_dist_tag_and_ignores_implicit_latest() {
     let mut info = mk_info(&["2.0.0", "1.5.0", "1.0.0"], &[]);
     info.latest_version = Some(NpmVersion::parse("1.5.0").unwrap());

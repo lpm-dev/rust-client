@@ -546,7 +546,9 @@ fn migration_json_reserves_stdout_for_install_hooks_and_cached_verification() {
               "skipped_count": 0,
               "warning_count": 0,
               "workspace_members": 0,
-              "registry_changes": []
+              "registry_changes": [],
+              "locked_versions_kept": 0,
+              "locked_versions_changed": 0
             }
             "#); }
             let stderr = String::from_utf8_lossy(&output.stderr);
