@@ -2259,6 +2259,7 @@ fn maybe_spawn_workspace_replay_prefetch(
         min_release_age_exclude: &options.min_release_age_exclude,
         resolution_mode_override: options.resolution_mode_override,
         timing: options.timing,
+        extra_declared_deps: &[],
     })
     .ok()?;
     if !setup.store_version.uses_virtual_store()

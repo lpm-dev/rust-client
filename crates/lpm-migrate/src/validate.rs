@@ -9,13 +9,9 @@ use std::path::Path;
 
 /// Accepted integrity hash prefixes (SRI format).
 ///
-/// `sha1-` is intentionally absent — old yarn-v1 / npm lockfiles
-/// commonly carry sha1 entries, and migrating them verbatim silently
-/// downgrades supply-chain assurance for unique-version packages that
-/// aren't re-resolved. `lpm_common::integrity::Integrity::parse` also
-/// rejects sha1 at install time, so a sha1 entry in the migrated
-/// lockfile would block `lpm install` later with a less actionable
-/// error than the migrate-time warning emitted here.
+/// Legacy `sha1-` hashes from older npm/yarn lockfiles are surfaced with an
+/// informational note during migration; `lpm install` replaces them with the
+/// registry's SHA-512 integrity when re-fetched.
 const VALID_INTEGRITY_PREFIXES: &[&str] = &["sha256-", "sha384-", "sha512-"];
 
 /// Threshold for "huge lockfile" warning.
@@ -134,19 +130,13 @@ fn check_root_deps(lockfile: &Lockfile, project_dir: &Path, warnings: &mut Vec<S
 }
 
 /// Check that integrity hashes use an accepted SRI prefix.
-///
-/// `sha1-` entries are surfaced with a dedicated message because they
-/// are common in legacy lockfiles and the install pipeline will reject
-/// them with a less actionable error — flagging the weakness at
-/// migrate time gives the user a chance to refresh the affected
-/// packages before depending on the migrated lockfile.
 fn check_integrity_format(lockfile: &Lockfile, warnings: &mut Vec<String>) {
     for pkg in &lockfile.packages {
         if let Some(ref integrity) = pkg.integrity {
             if integrity.starts_with("sha1-") {
                 warnings.push(format!(
                     "legacy SHA-1 integrity hash for {}@{}: '{}'; \
-                     lpm install will verify it and upgrade to SHA-512 when re-fetched",
+                     lpm install will replace it with the registry's SHA-512 integrity when re-fetched",
                     pkg.name, pkg.version, integrity,
                 ));
                 continue;
@@ -167,7 +157,8 @@ fn check_integrity_format(lockfile: &Lockfile, warnings: &mut Vec<String>) {
 /// Check for dependency cycles in the lockfile.
 ///
 /// Uses iterative DFS with explicit coloring to detect back-edges.
-/// Cycles in a lockfile typically indicate a corrupt or hand-edited file.
+/// Dependency cycles are normal in JavaScript package graphs and are reported
+/// for visibility.
 fn check_cycles(lockfile: &Lockfile, warnings: &mut Vec<String>) {
     let n = lockfile.packages.len();
     let mut id_to_idx: HashMap<(&str, &str), usize> = HashMap::with_capacity(n);
@@ -697,10 +688,8 @@ mod tests {
     /// SHA-1 entries surface a dedicated weak-hash warning so the user
     /// can re-resolve before install (where the integrity parser will
     /// hard-reject the entry with a less actionable message). Pre-fix,
-    /// `sha1-` was on the accepted-prefix list and migrated lockfiles
-    /// silently carried the weaker hash forward.
     #[test]
-    fn sha1_integrity_surfaces_weak_hash_warning() {
+    fn sha1_integrity_surfaces_legacy_hash_note() {
         let dir = tempfile::tempdir().unwrap();
 
         let lockfile = make_lockfile(vec![LockedPackage {

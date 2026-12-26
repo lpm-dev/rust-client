@@ -60,9 +60,8 @@ pub(crate) struct RunArgs {
     /// git ref (`[origin/main]`), forward closure (`foo...`, `foo^...`),
     /// reverse closure (`...foo`, `...^foo`), exclusion (`!foo`).
     ///
-    /// Note: removed the legacy substring matcher per design
-    /// decision D2. `--filter core` no longer matches `@babel/core` —
-    /// write `--filter '*/core'` for that.
+    /// Bare names match package names exactly; use `--filter '*/core'`
+    /// to match a scoped package by suffix.
     #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
 

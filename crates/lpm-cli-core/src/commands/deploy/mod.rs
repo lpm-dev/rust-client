@@ -376,9 +376,11 @@ pub async fn run(
             )
             .ok()
             .map(|pkg| {
-                pkg.dev_dependencies
+                pkg.dependencies
                     .keys()
+                    .chain(pkg.dev_dependencies.keys())
                     .chain(pkg.optional_dependencies.keys())
+                    .chain(pkg.peer_dependencies.keys())
                     .cloned()
                     .collect()
             })

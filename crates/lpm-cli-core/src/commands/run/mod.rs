@@ -1016,38 +1016,64 @@ fn npm_command_suggestion(command_name: &str) -> Option<&'static str> {
         "list" => Some("lpm ls"),
         "view" | "show" => Some("lpm info"),
         "link" => Some("lpm global link"),
-        "unlink" => Some("lpm global unlink"),
         "prune" => Some("lpm install` or `lpm cache prune"),
         "x" => Some("lpm dlx` or `lpm exec"),
-        "create" => Some("lpm init` or `lpm dlx create-<template>"),
-        "dedupe" => Some("lpm install --dedupe"),
-        "pack" => Some("lpm publish --dry-run"),
-        "login" | "adduser" => Some("lpm login"),
-        "dist-tag" => Some("lpm dist-tag"),
-        "unpublish" => Some("lpm yank"),
+        "adduser" => Some("lpm login"),
         _ => None,
     }
 }
 
-fn levenshtein_distance(a: &str, b: &str) -> usize {
+fn is_common_project_script_name(name: &str) -> bool {
+    matches!(
+        name,
+        "start"
+            | "build"
+            | "dev"
+            | "lint"
+            | "format"
+            | "check"
+            | "typecheck"
+            | "clean"
+            | "watch"
+            | "preview"
+            | "serve"
+            | "compile"
+            | "prepare"
+            | "prebuild"
+            | "postbuild"
+            | "test"
+    )
+}
+
+fn damerau_levenshtein_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut curr = vec![0usize; b.len() + 1];
-    for (i, ca) in a.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
+    let (m, n) = (a.len(), b.len());
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for (i, row) in dp.iter_mut().enumerate() {
+        row[0] = i;
     }
-    prev[b.len()]
+    for (j, cell) in dp[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[m][n]
 }
 
 fn nearest_cli_subcommand(command_name: &str) -> Option<String> {
     use clap::CommandFactory as _;
-    if command_name.len() < 3 {
+    if command_name.len() < 3 || is_common_project_script_name(command_name) {
         return None;
     }
     let cmd = crate::cli::args::Cli::command();
@@ -1058,7 +1084,7 @@ fn nearest_cli_subcommand(command_name: &str) -> Option<String> {
             continue;
         }
         let name = sub.get_name();
-        let dist = levenshtein_distance(command_name, name);
+        let dist = damerau_levenshtein_distance(command_name, name);
         if dist <= max_dist && best.as_ref().is_none_or(|(best_dist, _)| dist < *best_dist) {
             best = Some((dist, name.to_owned()));
         }

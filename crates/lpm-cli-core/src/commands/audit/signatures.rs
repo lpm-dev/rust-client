@@ -37,9 +37,12 @@ pub async fn run_signatures(
             .await;
 
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report.to_json()).unwrap()
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stdout().lock(),
+            format_args!(
+                "{}\n",
+                serde_json::to_string_pretty(&report.to_json()).unwrap()
+            ),
         );
     } else {
         print_registry_signature_report(&report);

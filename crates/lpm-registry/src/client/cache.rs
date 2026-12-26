@@ -253,14 +253,14 @@ pub fn ensure_private_metadata_cache_dir(path: &std::path::Path) -> std::io::Res
             std::io::Error::new(
                 kind,
                 format!(
-                    "cannot create cache directory {}: {e} (set LPM_HOME to a writable directory)",
+                    "cannot access cache directory {}: {e} (set LPM_HOME to a writable directory)",
                     path.display()
                 ),
             )
         } else {
             std::io::Error::new(
                 kind,
-                format!("cannot create cache directory {}: {e}", path.display()),
+                format!("cannot access cache directory {}: {e}", path.display()),
             )
         }
     };

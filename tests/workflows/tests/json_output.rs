@@ -3277,7 +3277,7 @@ fn install_filter_with_zero_matches_emits_valid_json_envelope() {
       "warnings": [
         "No packages matched the filter; nothing to install."
       ],
-      "hint": "removed the legacy substring matcher (design decision D2).\nBare names are now strict exact matches. To recover the old behavior:\n\n    \"nonexistent-pkg\"  →  use \"*nonexistent-pkg*\" (any name containing 'nonexistent-pkg')  or  \"*/nonexistent-pkg\" (suffix-after-scope)\n\nSee `lpm filter --help` for the full grammar reference."
+      "hint": "Filter patterns match package names exactly. For partial matches, use globs:\n\n    \"nonexistent-pkg\"  →  use \"*nonexistent-pkg*\" (any name containing 'nonexistent-pkg')  or  \"*/nonexistent-pkg\" (suffix-after-scope)\n\nSee `lpm filter --help` for the full filter grammar."
     }
     "###);
 

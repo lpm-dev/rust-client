@@ -1172,7 +1172,8 @@ fn finalize_errors_when_resolved_version_missing_for_deferred_entry() {
 // ── invariant: migration hint on filtered install no-match ──
 
 #[tokio::test]
-async fn run_install_filtered_add_no_match_with_fail_flag_includes_d2_hint_for_bare_names() {
+async fn run_install_filtered_add_no_match_with_fail_flag_includes_exact_match_hint_for_bare_names()
+{
     // Filtered install must surface the substring-to-glob migration hint when
     // --fail-if-no-match fires and a filter looks like a bare name.
     let dir = tempfile::tempdir().unwrap();
@@ -1218,8 +1219,12 @@ async fn run_install_filtered_add_no_match_with_fail_flag_includes_d2_hint_for_b
     assert!(result.is_err(), "fail_if_no_match must error on no match");
     let err = result.unwrap_err().to_string();
     assert!(
-        err.contains("D2"),
-        "error must reference design decision D2, got: {err}"
+        err.contains("match package names exactly"),
+        "error must explain exact filter matching, got: {err}"
+    );
+    assert!(
+        !err.contains("D2"),
+        "error must not expose internal design note IDs, got: {err}"
     );
     assert!(
         err.contains("\"*app*\"") || err.contains("\"*/app\""),
@@ -1228,7 +1233,7 @@ async fn run_install_filtered_add_no_match_with_fail_flag_includes_d2_hint_for_b
 }
 
 #[tokio::test]
-async fn run_install_filtered_add_no_match_for_glob_filter_does_not_emit_d2_hint() {
+async fn run_install_filtered_add_no_match_for_glob_filter_does_not_emit_exact_match_hint() {
     // Negative case: glob filter is already migrated, no hint needed.
     let dir = tempfile::tempdir().unwrap();
     write_workspace_for_install_tests(dir.path(), &[("foo", "packages/foo")]);

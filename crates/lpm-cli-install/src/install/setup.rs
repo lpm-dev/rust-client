@@ -13,6 +13,7 @@ pub(super) struct InstallSetupInput<'a> {
     pub(super) min_release_age_exclude: &'a [String],
     pub(super) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
     pub(super) timing: bool,
+    pub(super) extra_declared_deps: &'a [String],
 }
 
 pub(super) struct InstallSetupContext {
@@ -77,6 +78,7 @@ pub fn validate_dependency_free_dev_config(project_dir: &Path) -> Result<(), Lpm
         min_release_age_exclude: &[],
         resolution_mode_override: None,
         timing: false,
+        extra_declared_deps: &[],
     })?;
     crate::source_analysis_config::resolve_install_time_source_analysis(
         &setup.global_config,
@@ -187,6 +189,7 @@ pub(super) fn prepare_install_setup_context(
         &pkg_json_path,
         &pkg,
         input.json_output,
+        input.extra_declared_deps,
     )?;
     let socket_firewall = super::socket_firewall::SocketFirewall::resolve(
         &global_config,
@@ -376,10 +379,12 @@ pub(super) fn check_project_policy(
         manifest_path,
         package,
         json_output,
+        &[],
     )
     .map(|(firewall, _)| firewall)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_project_policy_with_strict_imports(
     global_config: &lpm_cli_config::GlobalConfig,
     project_dir: &Path,
@@ -388,6 +393,7 @@ fn check_project_policy_with_strict_imports(
     manifest_path: &Path,
     package: &lpm_workspace::PackageJson,
     json_output: bool,
+    extra_declared_deps: &[String],
 ) -> Result<
     (
         crate::npm_firewall_config::RuntimeFirewall,
@@ -395,7 +401,7 @@ fn check_project_policy_with_strict_imports(
     ),
     LpmError,
 > {
-    let strict_deps_imports = super::strict_deps::check(project_dir, package)?;
+    let strict_deps_imports = super::strict_deps::check(project_dir, package, extra_declared_deps)?;
     crate::security_approval::ensure_project_policy_authorized(
         policy_project_dir,
         json_output,
@@ -454,6 +460,7 @@ mod tests {
             min_release_age_exclude: &[],
             resolution_mode_override: None,
             timing: false,
+            extra_declared_deps: &[],
         }
     }
 

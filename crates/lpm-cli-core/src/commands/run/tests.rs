@@ -147,13 +147,59 @@ fn workspace_target_selection_no_match_path_suggests_glob_migration() {
     );
     let hint = hint.unwrap();
     assert!(
-        hint.contains("D2"),
-        "hint must reference the compatibility note"
+        hint.contains("match package names exactly"),
+        "hint must explain exact matching: {hint}"
+    );
+    assert!(
+        !hint.contains("D2"),
+        "hint must not leak internal design note IDs: {hint}"
     );
     assert!(
         hint.contains("\"*pkg*\"") || hint.contains("\"*/pkg\""),
         "hint must suggest at least one glob form"
     );
+}
+
+#[test]
+fn missing_external_shortcut_suggests_real_commands_and_skips_common_scripts() {
+    use clap::CommandFactory as _;
+    let cli_cmd = crate::cli::args::Cli::command();
+    let subcommands: std::collections::HashSet<&str> = cli_cmd
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set())
+        .flat_map(|s| std::iter::once(s.get_name()).chain(s.get_all_aliases()))
+        .collect();
+
+    for npm_cmd in [
+        "update", "up", "list", "view", "show", "link", "prune", "x", "adduser",
+    ] {
+        let suggestion = super::npm_command_suggestion(npm_cmd)
+            .unwrap_or_else(|| panic!("expected suggestion for {npm_cmd}"));
+        for candidate in suggestion.split("` or `") {
+            let first = candidate
+                .strip_prefix("lpm ")
+                .unwrap_or(candidate)
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert!(
+                subcommands.contains(first),
+                "suggested command `{candidate}` for `{npm_cmd}` is not a real lpm subcommand"
+            );
+        }
+    }
+
+    assert_eq!(super::npm_command_suggestion("dist-tag"), None);
+    assert_eq!(
+        super::nearest_cli_subcommand("instal").as_deref(),
+        Some("lpm install")
+    );
+    assert_eq!(
+        super::nearest_cli_subcommand("tset").as_deref(),
+        Some("lpm test")
+    );
+    assert_eq!(super::nearest_cli_subcommand("start"), None);
+    assert_eq!(super::nearest_cli_subcommand("build"), None);
 }
 
 // --- output truncation ---

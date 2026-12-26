@@ -3,6 +3,17 @@ use serde::Serialize;
 use std::fmt;
 use thiserror::Error;
 
+fn resolution_error_help(context: &ResolutionErrorContext) -> &'static str {
+    if context.kind == ResolutionFailureKind::FetchFailed {
+        let lower = context.reason.to_ascii_lowercase();
+        if lower.contains("not found") || lower.contains("404") || lower.contains("no such package")
+        {
+            return "Check the package name and version.";
+        }
+    }
+    "Update the requested version range, change the package that requires it, or add an override if you intentionally want to force a compatible version."
+}
+
 /// Machine-readable category for a dependency resolution failure.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -603,9 +614,7 @@ pub enum LpmError {
     #[error("{0}")]
     #[diagnostic(
         code(lpm::resolution_failed),
-        help(
-            "Update the requested version range, change the package that requires it, or add an override if you intentionally want to force a compatible version."
-        )
+        help("{}", resolution_error_help(.0))
     )]
     Resolution(Box<ResolutionErrorContext>),
 
@@ -2601,6 +2610,45 @@ mod tests {
         assert!(help.contains("real directory"), "help: {help}");
         assert!(!help.contains("store clean"), "help: {help}");
         assert!(!help.contains("cache prune"), "help: {help}");
+    }
+
+    #[test]
+    fn resolution_fetch_not_found_help_guides_name_check_while_other_fetch_errors_keep_range_help()
+    {
+        let not_found = LpmError::Resolution(Box::new(ResolutionErrorContext {
+            kind: ResolutionFailureKind::FetchFailed,
+            package: "lodahs-zz".into(),
+            requested: "^1.0.0".into(),
+            dependency: "lodahs-zz".into(),
+            required_by: None,
+            reason: "package not found (HTTP 404)".into(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        }));
+        assert_eq!(
+            not_found.help().unwrap().to_string(),
+            "Check the package name and version."
+        );
+
+        let non_404 = LpmError::Resolution(Box::new(ResolutionErrorContext {
+            kind: ResolutionFailureKind::FetchFailed,
+            package: "pkg-a".into(),
+            requested: "workspace:*".into(),
+            dependency: "pkg-a".into(),
+            required_by: None,
+            reason: "published package declares a workspace: range".into(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        }));
+        assert!(
+            non_404
+                .help()
+                .unwrap()
+                .to_string()
+                .contains("Update the requested version range")
+        );
     }
 
     #[test]

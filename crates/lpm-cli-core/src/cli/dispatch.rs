@@ -5175,14 +5175,7 @@ fn log_subscriber(
     ));
     #[cfg(not(feature = "tracy"))]
     let registry = tracing_subscriber::registry();
-    use std::io::IsTerminal as _;
-    let stderr_ansi = match lpm_cli_ui::color_policy::current_choice() {
-        Some(lpm_cli_ui::color_policy::ColorChoice::Always) => true,
-        Some(lpm_cli_ui::color_policy::ColorChoice::Never) => false,
-        Some(lpm_cli_ui::color_policy::ColorChoice::Auto) | None => {
-            lpm_common::color::enabled() && std::io::stderr().is_terminal()
-        }
-    };
+    let stderr_ansi = lpm_cli_ui::color_policy::stderr_color_enabled();
     let base = registry.with(lpm_events(
         tracing_subscriber::fmt::layer()
             .with_ansi(stderr_ansi)

@@ -94,7 +94,15 @@ impl StoreVersion {
             other => {
                 static WARNED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
-                if !warn_once || !WARNED.swap(true, Ordering::AcqRel) {
+                if !warn_once {
+                    tracing::warn!(
+                        "{}={other:?} not recognized; falling back to v2 (valid: v1, v2, v3)",
+                        Self::ENV_VAR
+                    );
+                } else if tracing::dispatcher::has_been_set()
+                    && tracing::enabled!(tracing::Level::WARN)
+                    && !WARNED.swap(true, Ordering::AcqRel)
+                {
                     tracing::warn!(
                         "{}={other:?} not recognized; falling back to v2 (valid: v1, v2, v3)",
                         Self::ENV_VAR

@@ -2490,6 +2490,7 @@ async fn run_with_options_under_store_lock(
         min_release_age_exclude,
         resolution_mode_override,
         timing,
+        extra_declared_deps: &expectations.extra_declared_deps,
     })?;
     if frozen_lockfile_active {
         workspace_lockfile::mark_active_install_frozen();
@@ -2683,11 +2684,6 @@ async fn run_with_options_under_store_lock(
             declared
                 .entry(name.clone())
                 .or_insert_with(|| range.clone());
-        }
-        for name in &expectations.extra_declared_deps {
-            declared
-                .entry(name.clone())
-                .or_insert_with(|| "*".to_string());
         }
         if pkg.engines.contains_key("vscode") {
             declared
@@ -4506,13 +4502,39 @@ async fn run_with_options_under_store_lock(
         };
 
         // Phantom dependency detection
+        let extra_declared_set: HashSet<&str> = expectations
+            .extra_declared_deps
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let filtered_imports: Vec<crate::intelligence::SourceImport>;
+        let imports_for_phantom_check = if extra_declared_set.is_empty() {
+            scanned_imports.as_slice()
+        } else {
+            filtered_imports = scanned_imports
+                .iter()
+                .filter(|import| {
+                    let file_path: &Path = import.file.as_ref();
+                    let rel_file = file_path.strip_prefix(project_dir).unwrap_or(file_path);
+                    !(import
+                        .package_name
+                        .as_deref()
+                        .is_some_and(|name| extra_declared_set.contains(name))
+                        && strict_deps::is_test_source_path(rel_file))
+                })
+                .cloned()
+                .collect();
+            filtered_imports.as_slice()
+        };
         let phantom_result = crate::intelligence::detect_phantom_deps_from_imports(
-            &scanned_imports,
+            imports_for_phantom_check,
             &declared_deps,
             &installed_names,
         );
+        let reportable_phantoms: Vec<&crate::intelligence::PhantomImport> =
+            phantom_result.phantom_imports.iter().collect();
 
-        if !phantom_result.phantom_imports.is_empty() {
+        if !reportable_phantoms.is_empty() {
             eprintln!();
             let member_label = if policy_project_dir != project_dir {
                 let rel_member = project_dir
@@ -4529,9 +4551,9 @@ async fn run_with_options_under_store_lock(
             };
             install_ui::warn_untrusted(&format!(
                 "{} phantom dependency import(s) detected{member_label}:",
-                phantom_result.phantom_imports.len()
+                reportable_phantoms.len()
             ));
-            for phantom in phantom_result.phantom_imports.iter().take(5) {
+            for phantom in reportable_phantoms.iter().take(5) {
                 let rel_file = phantom
                     .file
                     .strip_prefix(project_dir)
@@ -4551,19 +4573,28 @@ async fn run_with_options_under_store_lock(
                         crate::install_ui::terminal_line!("      {}", install_ui::dim(via))
                     );
                 }
-                eprintln!(
-                    "{}",
-                    crate::install_ui::terminal_line!(
-                        "      Fix: {}",
-                        install_ui::dim(&format!("lpm install {}", phantom.package_name))
-                    )
-                );
+                if extra_declared_set.contains(phantom.package_name.as_str()) {
+                    eprintln!(
+                        "{}",
+                        crate::install_ui::terminal_line!(
+                            "      {}",
+                            install_ui::dim(
+                                "Declared in source package.json but omitted from deploy output; move to dependencies if needed at runtime"
+                            )
+                        )
+                    );
+                } else {
+                    eprintln!(
+                        "{}",
+                        crate::install_ui::terminal_line!(
+                            "      Fix: {}",
+                            install_ui::dim(&format!("lpm install {}", phantom.package_name))
+                        )
+                    );
+                }
             }
-            if phantom_result.phantom_imports.len() > 5 {
-                eprintln!(
-                    "    ... and {} more",
-                    phantom_result.phantom_imports.len() - 5
-                );
+            if reportable_phantoms.len() > 5 {
+                eprintln!("    ... and {} more", reportable_phantoms.len() - 5);
             }
         }
 

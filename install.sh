@@ -1064,17 +1064,20 @@ case ":$PATH:" in
         QUOTED_INSTALL_DIR="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
         PATH_LINE="export PATH='$QUOTED_INSTALL_DIR':\"\$PATH\""
       fi
+      PATH_UPDATED=0
       append_path_line_to_rc() {
         _rc="$1"
         _line="$2"
         if [ -f "$_rc" ] && grep -Fqx -- "$_line" "$_rc" 2>/dev/null; then
           echo "PATH is already configured in $_rc"
+          PATH_UPDATED=1
           return 0
         fi
         if mkdir -p "$(dirname "$_rc")" 2>/dev/null \
-          && [ ! -e "$_rc" -o -w "$_rc" ] \
-          && printf '\n%s\n' "$_line" >> "$_rc" 2>/dev/null; then
+          && { [ ! -e "$_rc" ] || [ -w "$_rc" ]; } \
+          && ( printf '\n%s\n' "$_line" >> "$_rc" ) 2>/dev/null; then
           echo "Added $INSTALL_DIR to PATH in $_rc"
+          PATH_UPDATED=1
           return 0
         fi
         echo "Warning: Could not update $_rc (permission denied or read-only)."
@@ -1087,7 +1090,9 @@ case ":$PATH:" in
       if [ -n "$RC_EXTRA" ]; then
         append_path_line_to_rc "$RC_EXTRA" "$PATH_LINE"
       fi
-      echo "Open a new terminal to use lpm."
+      if [ "$PATH_UPDATED" -eq 1 ]; then
+        echo "Open a new terminal to use lpm."
+      fi
     else
       echo "Add $INSTALL_DIR to your PATH manually."
     fi

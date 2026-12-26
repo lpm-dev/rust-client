@@ -3400,14 +3400,13 @@ fn render_result(
             install_ui::yellow(package)
         ));
         if let Ok(pkg) = lpm_workspace::read_package_json(&project_dir.join("package.json"))
-            && (pkg.dependencies.contains_key(package)
-                || pkg.dev_dependencies.contains_key(package)
-                || pkg.optional_dependencies.contains_key(package)
-                || pkg.peer_dependencies.contains_key(package))
+            && let Some(matched_dep) = manifest_lookup_keys(package).into_iter().find(|key| {
+                pkg.dependencies.contains_key(key) || pkg.dev_dependencies.contains_key(key)
+            })
         {
             install_ui::detail_line(crate::install_ui::terminal_line!(
                 "  To remove a dependency from package.json, run {}.",
-                install_ui::cyan(&format!("lpm uninstall {package}"))
+                install_ui::cyan(&format!("lpm uninstall {matched_dep}"))
             ));
         }
         return Ok(());

@@ -1571,7 +1571,10 @@ fn emit_audit_fix_report(
             report["security"] = security;
         }
         crate::commands::install::attach_lockfile_libc_report(&mut report);
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stdout().lock(),
+            format_args!("{}\n", serde_json::to_string_pretty(&report).unwrap()),
+        );
         return;
     }
 

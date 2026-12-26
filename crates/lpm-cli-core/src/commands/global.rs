@@ -19,10 +19,7 @@ pub(crate) use local_transaction::{pending as local_link_pending, recover as rec
 const LOCAL_LINK_SPEC_PREFIX: &str = "link:";
 const GLOBAL_OUTDATED_METADATA_CONCURRENCY: usize = 4;
 
-/// Subcommands of `lpm global`. Defined here (not in `main.rs`) so the
-/// dispatcher and the implementation share the same type without needing
-/// `crate::main::*` imports — `main` is a binary entry point and isn't
-/// addressable as a module from sibling files.
+/// Subcommands for managing globally installed packages (`lpm global`).
 #[derive(Debug, clap::Subcommand)]
 pub enum GlobalCmd {
     /// List globally-installed packages with their active versions and exposed commands.

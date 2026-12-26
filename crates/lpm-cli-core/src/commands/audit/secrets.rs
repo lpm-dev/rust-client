@@ -49,15 +49,18 @@ pub async fn run_secrets(
             })
             .collect();
 
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "success": true,
-                "packagesScanned": total_packages,
-                "packagesWithSecrets": packages_with_secrets.len(),
-                "findings": findings,
-            }))
-            .unwrap()
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stdout().lock(),
+            format_args!(
+                "{}\n",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "success": true,
+                    "packagesScanned": total_packages,
+                    "packagesWithSecrets": packages_with_secrets.len(),
+                    "findings": findings,
+                }))
+                .unwrap()
+            ),
         );
         if should_fail_secrets(fail_policy, !packages_with_secrets.is_empty()) {
             return Err(LpmError::ExitCode(1));

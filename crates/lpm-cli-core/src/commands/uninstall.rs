@@ -2762,7 +2762,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_uninstall_filter_no_match_with_fail_flag_includes_d2_hint_for_bare_names() {
+    async fn run_uninstall_filter_no_match_with_fail_flag_includes_exact_match_hint_for_bare_names()
+    {
         // When --fail-if-no-match fires and the filter list contains bare names
         // that would have substring-matched previously, the error message must
         // surface the D2 migration hint.
@@ -2786,8 +2787,12 @@ mod tests {
 
         let err = result.unwrap_err().to_string();
         assert!(
-            err.contains("D2"),
-            "error must reference design decision D2, got: {err}"
+            err.contains("match package names exactly"),
+            "error must explain exact filter matching, got: {err}"
+        );
+        assert!(
+            !err.contains("D2"),
+            "error must not expose internal design note IDs, got: {err}"
         );
         assert!(
             err.contains("\"*core*\"") || err.contains("\"*/core\""),
@@ -2796,9 +2801,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_uninstall_filter_no_match_for_glob_filter_does_not_emit_d2_hint() {
-        // Negative case: if the user is already using a glob, they don't
-        // need the migration hint (they're not coming from substring matching).
+    async fn run_uninstall_filter_no_match_for_glob_filter_does_not_emit_exact_match_hint() {
         let dir = tempfile::tempdir().unwrap();
         write_workspace_fixture(dir.path(), &[("foo", "packages/foo", &[("bar", "1.0.0")])]);
         let client = lpm_registry::RegistryClient::new();
@@ -2817,8 +2820,8 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(
-            !err.contains("D2"),
-            "glob-only filter must NOT trigger the D2 migration hint, got: {err}"
+            !err.contains("match package names exactly"),
+            "glob-only filter must NOT trigger the exact-match hint, got: {err}"
         );
     }
 

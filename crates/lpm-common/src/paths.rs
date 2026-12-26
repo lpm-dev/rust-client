@@ -868,6 +868,7 @@ pub struct SingleFileExclusiveLockHandle {
 }
 
 fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    let inside_home = crate::global_fs::path_is_inside_lpm_home_from_env(lock_path);
     match open_lock_file_nofollow(lock_path) {
         Ok(file) => Ok(file),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -878,9 +879,13 @@ fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
                 std::fs::create_dir_all(parent)?;
             }
             open_lock_file_nofollow(lock_path)
-                .map_err(|e| crate::global_fs::wrap_state_dir_io_error(lock_path, e))
+                .map_err(|e| crate::global_fs::wrap_state_dir_io_error(lock_path, e, inside_home))
         }
-        Err(error) => Err(crate::global_fs::wrap_state_dir_io_error(lock_path, error)),
+        Err(error) => Err(crate::global_fs::wrap_state_dir_io_error(
+            lock_path,
+            error,
+            inside_home,
+        )),
     }
 }
 

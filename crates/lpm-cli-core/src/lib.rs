@@ -149,3 +149,9 @@ pub fn run_cli(trim_allocator: fn()) -> miette::Result<()> {
     commands::install_host::register();
     cli::run()
 }
+
+/// Runs process-exit cleanup after the main thread unwound a stdout/stderr
+/// broken-pipe panic so active broker sessions and refreshes settle cleanly.
+pub fn cleanup_after_broken_pipe() {
+    cli::cleanup_after_broken_pipe();
+}

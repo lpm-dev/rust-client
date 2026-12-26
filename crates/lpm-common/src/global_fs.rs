@@ -339,6 +339,44 @@ fn ensure_real_lpm_home(root: &LpmRoot) -> Result<(), LpmError> {
     Ok(())
 }
 
+pub(crate) fn wrap_state_dir_io_error(
+    path: &Path,
+    err: std::io::Error,
+    inside_lpm_home: bool,
+) -> std::io::Error {
+    let kind = err.kind();
+    if !matches!(
+        kind,
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::NotFound
+    ) {
+        return err;
+    }
+    let msg = err.to_string();
+    let path_str = path.display().to_string();
+    if msg.contains(&path_str) {
+        return err;
+    }
+    if inside_lpm_home
+        && matches!(
+            kind,
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+        )
+    {
+        std::io::Error::new(
+            kind,
+            format!("cannot access {path_str}: {err} (set LPM_HOME to a writable directory)"),
+        )
+    } else {
+        std::io::Error::new(kind, format!("cannot access {path_str}: {err}"))
+    }
+}
+
+pub(crate) fn path_is_inside_lpm_home_from_env(path: &Path) -> bool {
+    LpmRoot::from_env()
+        .ok()
+        .is_some_and(|root| relative_inside_lpm_root(root.root(), path).is_some())
+}
+
 /// Create `target` inside `lpm_root` with owner-only `0o700` permissions on
 /// Unix, walking every component below `lpm_root` without following symlinks.
 ///
@@ -352,31 +390,12 @@ fn ensure_real_lpm_home(root: &LpmRoot) -> Result<(), LpmError> {
 ///   created non-recursively and tightened to `0o700` via `O_DIRECTORY |
 ///   O_NOFOLLOW | O_CLOEXEC` + `fchmod`, so no intermediate symlink can ever
 ///   be traversed or chmodded.
-pub(crate) fn wrap_state_dir_io_error(path: &Path, err: std::io::Error) -> std::io::Error {
-    let kind = err.kind();
-    let msg = err.to_string();
-    let path_str = path.display().to_string();
-    if msg.contains(&path_str) {
-        return err;
-    }
-    if matches!(
-        kind,
-        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-    ) {
-        std::io::Error::new(
-            kind,
-            format!("cannot access {path_str}: {err} (set LPM_HOME to a writable directory)"),
-        )
-    } else {
-        std::io::Error::new(kind, format!("cannot access {path_str}: {err}"))
-    }
-}
-
 /// - If `target` lies outside `lpm_root`, missing directories are created
 ///   without altering permissions on pre-existing external directories.
 pub fn ensure_owner_only_state_dir(lpm_root: &Path, target: &Path) -> std::io::Result<()> {
     let Some(rel) = relative_inside_lpm_root(lpm_root, target) else {
-        return std::fs::create_dir_all(target).map_err(|e| wrap_state_dir_io_error(target, e));
+        return std::fs::create_dir_all(target)
+            .map_err(|e| wrap_state_dir_io_error(target, e, false));
     };
     let resolved_root = ensure_lpm_root_not_group_or_world_writable(lpm_root)?;
     #[cfg(unix)]
@@ -387,8 +406,8 @@ pub fn ensure_owner_only_state_dir(lpm_root: &Path, target: &Path) -> std::io::R
                 Component::CurDir => continue,
                 Component::Normal(segment) => {
                     cursor.push(segment);
-                    create_single_dir_owner_only(&cursor)?;
-                    tighten_dir_if_owned(&cursor, 0o700, 0o077)?;
+                    create_single_dir_owner_only(&cursor, true)?;
+                    tighten_dir_if_owned(&cursor, 0o700, 0o077, true)?;
                 }
                 _ => {
                     return Err(std::io::Error::new(
@@ -406,7 +425,7 @@ pub fn ensure_owner_only_state_dir(lpm_root: &Path, target: &Path) -> std::io::R
     #[cfg(not(unix))]
     {
         let dest = resolved_root.join(rel);
-        std::fs::create_dir_all(&dest).map_err(|e| wrap_state_dir_io_error(&dest, e))
+        std::fs::create_dir_all(&dest).map_err(|e| wrap_state_dir_io_error(&dest, e, true))
     }
 }
 
@@ -501,21 +520,23 @@ pub fn ensure_owner_only_state_dir_from_env(target: &Path) -> std::io::Result<()
     if let Ok(root) = LpmRoot::from_env() {
         ensure_owner_only_state_dir(root.root(), target)
     } else {
-        std::fs::create_dir_all(target).map_err(|e| wrap_state_dir_io_error(target, e))
+        std::fs::create_dir_all(target).map_err(|e| wrap_state_dir_io_error(target, e, true))
     }
 }
 
 /// Create `dir` with `0o700` mode on Unix and tighten `dir` itself if owned
 /// by the current effective user.
 pub fn ensure_owner_only_dir(dir: &Path) -> std::io::Result<()> {
+    let inside_home = path_is_inside_lpm_home_from_env(dir);
     if let Some(parent) = dir.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| wrap_state_dir_io_error(parent, e, inside_home))?;
     }
-    create_single_dir_owner_only(dir)?;
+    create_single_dir_owner_only(dir, inside_home)?;
     #[cfg(unix)]
-    tighten_dir_if_owned(dir, 0o700, 0o077)?;
+    tighten_dir_if_owned(dir, 0o700, 0o077, inside_home)?;
     Ok(())
 }
 
@@ -657,18 +678,19 @@ fn ensure_lpm_root_not_group_or_world_writable(lpm_root: &Path) -> std::io::Resu
         if let Some(parent) = lpm_root.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).map_err(|e| wrap_state_dir_io_error(parent, e))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| wrap_state_dir_io_error(parent, e, true))?;
         }
-        create_single_dir_owner_only(lpm_root)?;
+        create_single_dir_owner_only(lpm_root, true)?;
     }
     let resolved =
-        std::fs::canonicalize(lpm_root).map_err(|e| wrap_state_dir_io_error(lpm_root, e))?;
+        std::fs::canonicalize(lpm_root).map_err(|e| wrap_state_dir_io_error(lpm_root, e, true))?;
     #[cfg(unix)]
     strip_group_other_write_if_owned(&resolved)?;
     Ok(resolved)
 }
 
-fn create_single_dir_owner_only(dir: &Path) -> std::io::Result<()> {
+fn create_single_dir_owner_only(dir: &Path, inside_lpm_home: bool) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -677,7 +699,7 @@ fn create_single_dir_owner_only(dir: &Path) -> std::io::Result<()> {
         match builder.create(dir) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
-            Err(err) => Err(wrap_state_dir_io_error(dir, err)),
+            Err(err) => Err(wrap_state_dir_io_error(dir, err, inside_lpm_home)),
         }
     }
     #[cfg(not(unix))]
@@ -685,7 +707,7 @@ fn create_single_dir_owner_only(dir: &Path) -> std::io::Result<()> {
         match std::fs::create_dir(dir) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
-            Err(err) => Err(wrap_state_dir_io_error(dir, err)),
+            Err(err) => Err(wrap_state_dir_io_error(dir, err, inside_lpm_home)),
         }
     }
 }
@@ -695,6 +717,7 @@ fn tighten_dir_if_owned(
     dir: &Path,
     target_mode: libc::mode_t,
     forbidden_mask: u32,
+    inside_lpm_home: bool,
 ) -> std::io::Result<()> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -702,15 +725,22 @@ fn tighten_dir_if_owned(
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dir)?;
-    let meta = file.metadata()?;
+        .open(dir)
+        .map_err(|e| wrap_state_dir_io_error(dir, e, inside_lpm_home))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| wrap_state_dir_io_error(dir, e, inside_lpm_home))?;
     // SAFETY: `geteuid` has no preconditions and always succeeds.
     let euid = unsafe { libc::geteuid() };
     if meta.uid() == euid && (meta.permissions().mode() & forbidden_mask) != 0 {
         // SAFETY: `file` is an open directory fd verified non-symlink and owned by euid.
         let rc = unsafe { libc::fchmod(file.as_raw_fd(), target_mode) };
         if rc != 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(wrap_state_dir_io_error(
+                dir,
+                std::io::Error::last_os_error(),
+                inside_lpm_home,
+            ));
         }
     }
     Ok(())
@@ -724,8 +754,11 @@ fn strip_group_other_write_if_owned(dir: &Path) -> std::io::Result<()> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dir)?;
-    let meta = file.metadata()?;
+        .open(dir)
+        .map_err(|e| wrap_state_dir_io_error(dir, e, true))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| wrap_state_dir_io_error(dir, e, true))?;
     // SAFETY: `geteuid` has no preconditions and always succeeds.
     let euid = unsafe { libc::geteuid() };
     let mode = meta.permissions().mode();
@@ -734,7 +767,11 @@ fn strip_group_other_write_if_owned(dir: &Path) -> std::io::Result<()> {
         // SAFETY: `file` is an open directory fd verified non-symlink and owned by euid.
         let rc = unsafe { libc::fchmod(file.as_raw_fd(), tightened) };
         if rc != 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(wrap_state_dir_io_error(
+                dir,
+                std::io::Error::last_os_error(),
+                true,
+            ));
         }
     }
     Ok(())
@@ -848,6 +885,26 @@ mod tests {
     use super::GlobalStateDirectories;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn wrap_state_dir_io_error_names_path_and_restricts_lpm_home_hint_to_home_paths() {
+        let path = std::path::Path::new("/readonly-home/.lpm/cache");
+        let home_err = super::wrap_state_dir_io_error(
+            path,
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+            true,
+        );
+        assert!(home_err.to_string().contains("/readonly-home/.lpm/cache"));
+        assert!(home_err.to_string().contains("LPM_HOME"));
+
+        let project_err = super::wrap_state_dir_io_error(
+            std::path::Path::new("/project/.lpm/lock"),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+            false,
+        );
+        assert!(project_err.to_string().contains("/project/.lpm/lock"));
+        assert!(!project_err.to_string().contains("LPM_HOME"));
+    }
 
     #[test]
     fn the_global_folder_opens_only_once_it_exists() {

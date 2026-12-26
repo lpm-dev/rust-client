@@ -71,6 +71,16 @@ pub fn current_choice() -> Option<ColorChoice> {
     }
 }
 
+/// Whether ANSI escapes should be emitted to stderr, honoring the same
+/// precedence (`--color` > `FORCE_COLOR` > `NO_COLOR` > `stderr().is_terminal()`).
+pub fn stderr_color_enabled() -> bool {
+    let cli = current_choice();
+    let force = env_force_color();
+    let no_color = env_no_color();
+    let is_tty = std::io::stderr().is_terminal();
+    color::resolve(cli.map(Into::into), force, no_color, is_tty)
+}
+
 /// Resolve the color policy and apply it process-wide.
 ///
 /// Must run BEFORE any styled output is emitted — the call site is at the

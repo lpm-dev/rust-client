@@ -1130,10 +1130,17 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     let stdout_handle = std::thread::spawn(move || -> String {
         child_stdout.map_or_else(String::new, |stdout| {
             drain_captured_stream_with_masker(stdout, stdout_masker, |line| {
+                let sanitized = sanitize_terminal_inline(line);
                 if reserve_stdout {
-                    eprintln!("{}", sanitize_terminal_inline(line));
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr().lock(),
+                        format_args!("{sanitized}\n"),
+                    );
                 } else {
-                    println!("{}", sanitize_terminal_inline(line));
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stdout().lock(),
+                        format_args!("{sanitized}\n"),
+                    );
                 }
             })
         })
@@ -1144,7 +1151,11 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     let stderr_handle = std::thread::spawn(move || -> String {
         child_stderr.map_or_else(String::new, |stderr| {
             drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
-                eprintln!("{}", sanitize_terminal_inline(line));
+                let sanitized = sanitize_terminal_inline(line);
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr().lock(),
+                    format_args!("{sanitized}\n"),
+                );
             })
         })
     });

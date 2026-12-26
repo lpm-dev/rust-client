@@ -56,8 +56,9 @@ fn filter_bare_name_does_not_fuzzy_match_scoped_member() {
         "strict exact-name matching must not fuzzy-match scoped members like @test/core\nfull stdout:\n{stdout}",
     );
     assert!(
-        combined.contains("strict exact matches") || combined.contains("design decision D2"),
-        "empty strict-name matches should keep the D2 migration hint\nfull output:\n{combined}",
+        combined.contains("match package names exactly")
+            && !combined.contains("design decision D2"),
+        "empty strict-name matches should explain exact matching without internal notes\nfull output:\n{combined}",
     );
 }
 

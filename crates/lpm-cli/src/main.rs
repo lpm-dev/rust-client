@@ -247,7 +247,27 @@ fn format_masked_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: Option<&
     format_masked_panic_parts(thread_name, location.as_deref(), payload, backtrace)
 }
 
-fn is_stdout_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
+fn is_stdio_broken_pipe_message(payload: &str) -> bool {
+    (payload.starts_with("failed printing to stdout:")
+        || payload.starts_with("failed printing to stderr:"))
+        && (payload.contains("Broken pipe")
+            || payload.contains("os error 32")
+            || payload.contains("os error 109")
+            || payload.contains("os error 232"))
+}
+
+fn is_stdio_broken_pipe_payload(payload: &(dyn std::any::Any + Send)) -> bool {
+    let text = if let Some(s) = payload.downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        return false;
+    };
+    is_stdio_broken_pipe_message(text)
+}
+
+fn is_stdio_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
     let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
         *s
     } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -255,10 +275,7 @@ fn is_stdout_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
     } else {
         return false;
     };
-    payload.starts_with("failed printing to stdout:")
-        && (payload.contains("Broken pipe")
-            || payload.contains("os error 32")
-            || payload.contains("os error 232"))
+    is_stdio_broken_pipe_message(payload)
 }
 
 fn install_masking_panic_hook() {
@@ -267,8 +284,10 @@ fn install_masking_panic_hook() {
         // Restore raw outer terminal mode and halt stdin forwarding before any
         // panic report prints to stderr.
         lpm_runner::child_io::restore_terminal_on_panic();
-        if is_stdout_broken_pipe_panic(info) {
-            std::process::exit(0);
+        if is_stdio_broken_pipe_panic(info) {
+            // Suppress panic output and let normal unwinding run Drop guards;
+            // `main` catches the unwind and exits cleanly.
+            return;
         }
         if !lpm_common::secret_mask::has_active_patterns() {
             default_hook(info);
@@ -411,7 +430,16 @@ fn main() -> Result<()> {
 
     let _mask_session = lpm_common::secret_mask::ActiveMaskSession::enter();
 
-    lpm_cli_core::run_cli(trim_allocator_after_phase)
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lpm_cli_core::run_cli(trim_allocator_after_phase)
+    })) {
+        Ok(result) => result,
+        Err(payload) if is_stdio_broken_pipe_payload(payload.as_ref()) => {
+            lpm_cli_core::cleanup_after_broken_pipe();
+            std::process::exit(0);
+        }
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 #[cfg(test)]
@@ -440,6 +468,28 @@ mod panic_hook_tests {
             rendered.contains("[hidden:PANIC_SECRET]"),
             "panic formatter must replace secret with hidden marker: {rendered}"
         );
+    }
+
+    #[test]
+    fn stdio_broken_pipe_classifier_matches_unix_and_windows_stdout_and_stderr_only() {
+        assert!(is_stdio_broken_pipe_message(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        ));
+        assert!(is_stdio_broken_pipe_message(
+            "failed printing to stderr: Broken pipe (os error 32)"
+        ));
+        assert!(is_stdio_broken_pipe_message(
+            "failed printing to stdout: The pipe has been ended. (os error 109)"
+        ));
+        assert!(is_stdio_broken_pipe_message(
+            "failed printing to stdout: The pipe is being closed. (os error 232)"
+        ));
+        assert!(!is_stdio_broken_pipe_message(
+            "failed writing to child stdin: Broken pipe (os error 32)"
+        ));
+        assert!(!is_stdio_broken_pipe_message(
+            "index out of bounds: the len is 0 but the index is 1"
+        ));
     }
 
     #[test]

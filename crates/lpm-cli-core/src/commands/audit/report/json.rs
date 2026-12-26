@@ -109,5 +109,8 @@ pub(in crate::commands::audit) fn print_json_report(
     if !ignore_eval.policy_failures.is_empty() {
         json["ignore_policy_failures"] = serde_json::json!(ignore_eval.policy_failures);
     }
-    println!("{}", serde_json::to_string_pretty(&json).unwrap());
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stdout().lock(),
+        format_args!("{}\n", serde_json::to_string_pretty(&json).unwrap()),
+    );
 }

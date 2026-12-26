@@ -13,4 +13,6 @@ pub(crate) use args::{
     value_validation_error,
 };
 pub(crate) use dispatch::run;
-pub(crate) use format::{print_json_clap_error, render_lpm_error, render_slim_clap_error};
+pub(crate) use format::{
+    cleanup_after_broken_pipe, print_json_clap_error, render_lpm_error, render_slim_clap_error,
+};
