@@ -219,6 +219,7 @@ async fn run_workspace_fetch_overlap_hub(
                     context.install_accounting,
                     context.streaming_fetch,
                     ArtifactSelection::FreshResolution,
+                    None,
                 )
                 .instrument(timeline),
             );
@@ -815,6 +816,45 @@ pub(super) fn spawn_fetch_overlap_for_packages(
     streaming_lane: Option<Arc<super::fetch::V2StreamingLane>>,
     streaming_ranking: Option<&[InstallPackage]>,
 ) -> FetchOverlapJoin {
+    spawn_fetch_overlap_for_packages_with_fused_specs(
+        packages,
+        client,
+        route_table,
+        store,
+        store_v2_handle,
+        fetch_semaphore,
+        fetch_coord,
+        project_dir,
+        gate_stats,
+        fetch_extract_limiter,
+        install_accounting,
+        streaming_fetch,
+        artifact_selection,
+        streaming_lane,
+        streaming_ranking,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_fetch_overlap_for_packages_with_fused_specs(
+    packages: Vec<InstallPackage>,
+    client: Arc<RegistryClient>,
+    route_table: RouteTable,
+    store: PackageStore,
+    store_v2_handle: Option<Arc<lpm_store::v2::Store>>,
+    fetch_semaphore: Arc<Semaphore>,
+    fetch_coord: Arc<FetchCoordinator>,
+    project_dir: PathBuf,
+    gate_stats: Arc<GateStats>,
+    fetch_extract_limiter: FetchExtractLimiter,
+    install_accounting: ManagedInstallAccounting,
+    streaming_fetch: bool,
+    artifact_selection: ArtifactSelection,
+    streaming_lane: Option<Arc<super::fetch::V2StreamingLane>>,
+    streaming_ranking: Option<&[InstallPackage]>,
+    fused_specs: Option<tokio::task::JoinHandle<HashMap<String, lpm_store::v2::FusedLinkSpec>>>,
+) -> FetchOverlapJoin {
     let mut packages = packages;
     super::resolve::prioritize_fetch_schedule(&mut packages);
     let (streamed_keys, rolling_streams, defer_rolling): (HashSet<String>, bool, bool) =
@@ -832,6 +872,10 @@ pub(super) fn spawn_fetch_overlap_for_packages(
             (HashSet::new(), false, false)
         };
     let task = async move {
+        let fused_specs = match fused_specs {
+            Some(handle) => handle.await.ok().filter(|specs| !specs.is_empty()),
+            None => None,
+        };
         let mut seen = HashSet::with_capacity(packages.len());
         let mut tasks = tokio::task::JoinSet::new();
         let mut outcomes = Vec::new();
@@ -875,6 +919,10 @@ pub(super) fn spawn_fetch_overlap_for_packages(
                 let joined = tasks.join_next().await;
                 record_overlap_task(joined, &mut stats, &mut outcomes);
             }
+            let fused_spec = package
+                .integrity
+                .as_deref()
+                .and_then(|sri| fused_specs.as_ref()?.get(sri).cloned());
             dispatch_install_package(
                 package,
                 package_lane,
@@ -890,6 +938,7 @@ pub(super) fn spawn_fetch_overlap_for_packages(
                 install_accounting,
                 streaming_fetch,
                 artifact_selection,
+                fused_spec,
                 &mut tasks,
                 &mut stats,
             );
@@ -989,6 +1038,7 @@ fn dispatch_selected_event(
         install_accounting,
         streaming_fetch,
         ArtifactSelection::FreshResolution,
+        None,
         tasks,
         stats,
     );
@@ -1041,6 +1091,7 @@ fn dispatch_install_package(
     install_accounting: ManagedInstallAccounting,
     streaming_fetch: bool,
     artifact_selection: ArtifactSelection,
+    fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
     tasks: &mut tokio::task::JoinSet<FetchOverlapTaskStatus>,
     stats: &mut FetchOverlapStats,
 ) {
@@ -1061,6 +1112,7 @@ fn dispatch_install_package(
             install_accounting,
             streaming_fetch,
             artifact_selection,
+            fused_spec,
         )
         .instrument(tracing::debug_span!(target: "lpm_install_timeline", "overlap_fetch_task")),
     );
@@ -1141,6 +1193,7 @@ async fn fetch_selected_package(
     install_accounting: ManagedInstallAccounting,
     streaming_fetch: bool,
     artifact_selection: ArtifactSelection,
+    fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
 ) -> FetchOverlapTaskStatus {
     if !package_platform_compatible(&package) {
         return FetchOverlapTaskStatus::SkippedPlatform;
@@ -1165,7 +1218,7 @@ async fn fetch_selected_package(
             .await
             .map_err(|_| LpmError::Internal("fetch overlap semaphore closed".into()))?;
         let queue_wait_ms = queue_start.elapsed().as_millis();
-        let fetched = fetch_and_store_registry(
+        let fetched = super::fetch::fetch_and_store_registry_with_fused_spec(
             streaming_fetch,
             &client,
             &route_table,
@@ -1183,10 +1236,21 @@ async fn fetch_selected_package(
                 V2StreamingEligibility::CriticalCandidate,
             ),
             None,
+            fused_spec.clone(),
         )
         .await;
-        let (computed_sri, timings, final_url, extracted_object) =
+        let (computed_sri, timings, final_url, extracted_object, fused_link_entry) =
             fetched.map_err(|error| package_fetch_error(error, &package))?;
+        let fused_pkg_dir = if let (Some(store_v2), Some(spec), Some(entry)) = (
+            store_v2_handle.as_deref(),
+            fused_spec.as_ref(),
+            fused_link_entry.as_ref(),
+        ) {
+            fetch_coord.record_fused_v2_link(store_v2, &spec.graph_key, entry);
+            Some(store_v2.paths().link_package_dir(&spec.graph_key))
+        } else {
+            None
+        };
         if let (Some(store_v2), Some(extracted)) = (store_v2_handle.as_deref(), extracted_object) {
             if let Some(coordinator) = super::workspace_materialization::current()
                 && !store_v2.uses_file_cas()
@@ -1194,10 +1258,17 @@ async fn fetch_selected_package(
                     == lpm_store::v2::ObjectIntegrityPolicy::Source
                 && !store_v2.security_analysis_policy().is_enabled()
             {
-                let (sri, reusable) = extracted.clone().into_reusable();
+                let (sri, mut reusable) = extracted.clone().into_reusable();
+                if let Some(ref resolved) = fused_pkg_dir {
+                    reusable.path = resolved.clone();
+                }
                 coordinator.record_fresh_object(store_v2, sri, reusable);
             }
-            fetch_coord.record_fresh_v2_object(store_v2, extracted);
+            if let Some(resolved) = fused_pkg_dir {
+                fetch_coord.record_fresh_v2_object_with_dir(store_v2, extracted, resolved);
+            } else {
+                fetch_coord.record_fresh_v2_object(store_v2, extracted);
+            }
         }
 
         Ok(FetchOverlapTaskStatus::Completed(Box::new(

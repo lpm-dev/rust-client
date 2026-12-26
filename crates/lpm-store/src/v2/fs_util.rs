@@ -85,9 +85,11 @@ pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
             #[cfg(not(unix))]
             std::fs::create_dir_all(path)?;
             #[cfg(windows)]
-            if path.file_name() == Some(std::ffi::OsStr::new("objects"))
-                && let Ok(dir) =
-                    cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+            if matches!(
+                path.file_name().and_then(std::ffi::OsStr::to_str),
+                Some("objects" | "links")
+            ) && let Ok(dir) =
+                cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
             {
                 let _ = lpm_common::owner_only::protect_owner_only_directory(&dir);
             }
@@ -102,6 +104,18 @@ pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
         }
         Err(error) => return Err(error),
     };
+
+    // Only enforce owner-only DACL on existing `"objects"` dirs: Windows
+    // sandboxed scripts add non-inheriting AppContainer / capability traversal
+    // ACEs on existing `"links"`, which `protect_owner_only_directory` would
+    // overwrite if run on an existing `"links"` directory. Fused extraction
+    // protects each freshly created `tmp_dir` individually on Windows instead.
+    #[cfg(windows)]
+    if path.file_name().and_then(std::ffi::OsStr::to_str) == Some("objects")
+        && let Ok(dir) = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+    {
+        let _ = lpm_common::owner_only::protect_owner_only_directory(&dir);
+    }
 
     #[cfg(target_os = "macos")]
     drop_inherited_access(path)?;

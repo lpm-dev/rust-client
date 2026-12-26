@@ -1149,10 +1149,34 @@ async fn store_verify_deep_reports_a_link_that_holds_another_objects_files() {
         links.push(package.ancestors().nth(2).unwrap().to_path_buf());
     }
     assert_ne!(links[0], links[1]);
-    for name in ["node_modules", ".lpm-tree-snapshot.json"] {
+    std::fs::rename(
+        links[0].join("node_modules"),
+        links[0].join("node_modules.old"),
+    )
+    .unwrap();
+    std::fs::rename(links[1].join("node_modules"), links[0].join("node_modules")).unwrap();
+    std::fs::rename(
+        links[0].join("node_modules.old"),
+        links[1].join("node_modules"),
+    )
+    .unwrap();
+    let read_meta = |link: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(link.join(".lpm-link-meta.json")).unwrap())
+            .unwrap()
+    };
+    if links[0].join(".lpm-tree-snapshot.json").exists() {
+        let name = ".lpm-tree-snapshot.json";
         std::fs::rename(links[0].join(name), links[0].join(format!("{name}.old"))).unwrap();
         std::fs::rename(links[1].join(name), links[0].join(name)).unwrap();
         std::fs::rename(links[0].join(format!("{name}.old")), links[1].join(name)).unwrap();
+    } else {
+        let mut meta0 = read_meta(&links[0]);
+        let mut meta1 = read_meta(&links[1]);
+        let snap0 = meta0["tree_snapshot"].clone();
+        meta0["tree_snapshot"] = meta1["tree_snapshot"].clone();
+        meta1["tree_snapshot"] = snap0;
+        std::fs::write(links[0].join(".lpm-link-meta.json"), meta0.to_string()).unwrap();
+        std::fs::write(links[1].join(".lpm-link-meta.json"), meta1.to_string()).unwrap();
     }
 
     let output = support::lpm(&neighbours.holder)
@@ -1194,12 +1218,30 @@ async fn store_verify_deep_analyses_a_link_whose_own_snapshot_matches_its_files(
         links.push(package.ancestors().nth(2).unwrap().to_path_buf());
     }
     let snapshot = |link: &Path| -> serde_json::Value {
-        let text = std::fs::read_to_string(link.join(".lpm-tree-snapshot.json")).unwrap();
-        serde_json::from_str(&text).unwrap()
+        let standalone = link.join(".lpm-tree-snapshot.json");
+        if standalone.exists() {
+            let text = std::fs::read_to_string(standalone).unwrap();
+            serde_json::from_str(&text).unwrap()
+        } else {
+            let meta: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(link.join(".lpm-link-meta.json")).unwrap(),
+            )
+            .unwrap();
+            meta["tree_snapshot"].clone()
+        }
     };
     let mut forged = snapshot(&links[1]);
     forged["content_integrity"] = snapshot(&links[0])["content_integrity"].clone();
-    std::fs::write(links[0].join(".lpm-tree-snapshot.json"), forged.to_string()).unwrap();
+    if links[0].join(".lpm-tree-snapshot.json").exists() {
+        std::fs::write(links[0].join(".lpm-tree-snapshot.json"), forged.to_string()).unwrap();
+    } else {
+        let mut meta0: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(links[0].join(".lpm-link-meta.json")).unwrap(),
+        )
+        .unwrap();
+        meta0["tree_snapshot"] = forged;
+        std::fs::write(links[0].join(".lpm-link-meta.json"), meta0.to_string()).unwrap();
+    }
     std::fs::rename(links[0].join("node_modules"), links[0].join("aside")).unwrap();
     std::fs::rename(links[1].join("node_modules"), links[0].join("node_modules")).unwrap();
 

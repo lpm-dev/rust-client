@@ -15,10 +15,37 @@ fn artifacts(directory: &std::path::Path) -> Vec<serde_json::Value> {
 }
 
 fn assert_link_materialization_timeline(records: &[serde_json::Value]) -> &serde_json::Value {
-    let task = records
+    let Some(task) = records
         .iter()
         .find(|record| record["name"] == "v2_link_task")
-        .expect("link task must expose admission and blocking-worker timing");
+    else {
+        // Scriptless Source-policy packages on direct-rename volumes can fuse
+        // extraction and link publication directly inside `file_extract`,
+        // skipping a separate blocking `v2_link_task`.
+        let file_extract_ids: std::collections::HashSet<u64> = records
+            .iter()
+            .filter(|record| record["kind"] == "span_open" && record["name"] == "file_extract")
+            .filter_map(|record| record["id"].as_u64())
+            .collect();
+        let fused = records
+            .iter()
+            .find(|record| {
+                record["kind"] == "span_open"
+                    && record["name"] == "link_materialize"
+                    && record["parent"]
+                        .as_u64()
+                        .is_some_and(|parent| file_extract_ids.contains(&parent))
+            })
+            .expect(
+                "link materialization must expose either v2_link_task or fused link_materialize under file_extract",
+            );
+        assert!(
+            records
+                .iter()
+                .any(|record| record["kind"] == "span_close" && record["id"] == fused["id"])
+        );
+        return fused;
+    };
     let events: Vec<_> = records
         .iter()
         .filter(|record| record["kind"] == "event" && record["parent"] == task["id"])

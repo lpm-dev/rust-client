@@ -36,10 +36,17 @@ pub const LINK_META_FILENAME: &str = ".lpm-link-meta.json";
 /// the bulk enumerators treat them like a malformed sidecar.
 pub const LINK_META_MAX_BYTES: u64 = 256 * 1024;
 
+/// Legacy schema version accepted on read for pre-embedded-snapshot stores.
+pub const LINK_META_LEGACY_SCHEMA_VERSION: u32 = 1;
+
 /// Schema version of the sidecar payload. Bump in lock-step with any
 /// breaking field change. Readers MUST reject unknown versions and
 /// treat the link entry as malformed. Prune must refuse an incomplete graph.
-pub const LINK_META_SCHEMA_VERSION: u32 = 1;
+///
+/// Schema 2 adds optional embedded `tree_snapshot` inside `.lpm-link-meta.json`
+/// so older schema-1 writers cannot mutate a link entry in place without
+/// observing its embedded snapshot guard.
+pub const LINK_META_SCHEMA_VERSION: u32 = 2;
 
 /// One sibling-symlink target recorded in [`LinkMeta::deps`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +92,8 @@ pub(crate) struct LinkMetaHeader {
     pub source_sri: String,
     #[serde(default)]
     pub linked_directory: bool,
+    #[serde(default)]
+    pub(crate) tree_snapshot: Option<crate::v2::integrity::TreeSnapshot>,
 }
 
 impl LinkMetaHeader {
@@ -92,18 +101,28 @@ impl LinkMetaHeader {
         let path = link_dir.join(LINK_META_FILENAME);
         let bytes = lpm_common::read_text_file_capped_nofollow(&path, LINK_META_MAX_BYTES)
             .map_err(|error| map_link_meta_read_error(&path, error))?;
-        let parsed: Self = serde_json::from_str(&bytes).map_err(|e| {
+        let mut parsed: Self = serde_json::from_str(&bytes).map_err(|e| {
             LpmError::Store(format!(
                 "malformed virtual-store link sidecar at {}: {e}",
                 path.display()
             ))
         })?;
-        if parsed.schema != LINK_META_SCHEMA_VERSION {
+        if parsed.schema != LINK_META_SCHEMA_VERSION
+            && parsed.schema != LINK_META_LEGACY_SCHEMA_VERSION
+        {
             return Err(LpmError::Store(format!(
-                "virtual-store link sidecar at {} has unsupported schema {} (expected {})",
+                "virtual-store link sidecar at {} has unsupported schema {} (expected {} or {})",
                 path.display(),
                 parsed.schema,
+                LINK_META_LEGACY_SCHEMA_VERSION,
                 LINK_META_SCHEMA_VERSION
+            )));
+        }
+        if parsed.schema == LINK_META_LEGACY_SCHEMA_VERSION && parsed.tree_snapshot.is_some() {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} carries an embedded tree snapshot under legacy schema {}",
+                path.display(),
+                LINK_META_LEGACY_SCHEMA_VERSION
             )));
         }
         if let Err(why) = validate_name_for_path_join(&parsed.name) {
@@ -118,6 +137,13 @@ impl LinkMetaHeader {
                 "virtual-store link sidecar at {} has invalid graph-key digest",
                 path.display()
             )));
+        }
+        if parsed
+            .tree_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.is_valid())
+        {
+            parsed.tree_snapshot = None;
         }
         Ok(parsed)
     }
@@ -175,6 +201,12 @@ pub struct LinkMeta {
     /// Updated on every install that resolves to this graph-key.
     /// Drives `lpm cache prune --max-age <duration>` semantics.
     pub last_referenced_at: Timestamp,
+    /// Optional embedded tree snapshot (replaces the separate
+    /// `.lpm-tree-snapshot.json` file to halve per-link metadata writes and
+    /// warm-reuse JSON reads while remaining backwards-compatible with legacy
+    /// entries that store `.lpm-tree-snapshot.json` beside this file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tree_snapshot: Option<crate::v2::integrity::TreeSnapshot>,
 }
 
 impl LinkMeta {
@@ -206,12 +238,28 @@ impl LinkMeta {
             platform,
             created_at: now,
             last_referenced_at: now,
+            tree_snapshot: None,
         }
     }
 
     pub(crate) fn with_tree_digest(mut self, tree_digest: Option<String>) -> Self {
         self.tree_digest = tree_digest;
         self
+    }
+
+    pub(crate) fn with_tree_snapshot(
+        mut self,
+        tree_snapshot: Option<crate::v2::integrity::TreeSnapshot>,
+    ) -> Self {
+        self.tree_snapshot = tree_snapshot;
+        self
+    }
+
+    pub(crate) fn set_tree_snapshot(
+        &mut self,
+        tree_snapshot: Option<crate::v2::integrity::TreeSnapshot>,
+    ) {
+        self.tree_snapshot = tree_snapshot;
     }
 
     /// Mark the sidecar as a linked directory's (see
@@ -377,18 +425,28 @@ impl LinkMeta {
         bytes: &str,
         mtime: Option<std::time::SystemTime>,
     ) -> Result<(Self, Option<std::time::SystemTime>), LpmError> {
-        let parsed: LinkMeta = serde_json::from_str(bytes).map_err(|e| {
+        let mut parsed: LinkMeta = serde_json::from_str(bytes).map_err(|e| {
             LpmError::Store(format!(
                 "malformed virtual-store link sidecar at {}: {e}",
                 path.display()
             ))
         })?;
-        if parsed.schema != LINK_META_SCHEMA_VERSION {
+        if parsed.schema != LINK_META_SCHEMA_VERSION
+            && parsed.schema != LINK_META_LEGACY_SCHEMA_VERSION
+        {
             return Err(LpmError::Store(format!(
-                "virtual-store link sidecar at {} has unsupported schema {} (expected {})",
+                "virtual-store link sidecar at {} has unsupported schema {} (expected {} or {})",
                 path.display(),
                 parsed.schema,
+                LINK_META_LEGACY_SCHEMA_VERSION,
                 LINK_META_SCHEMA_VERSION
+            )));
+        }
+        if parsed.schema == LINK_META_LEGACY_SCHEMA_VERSION && parsed.tree_snapshot.is_some() {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} carries an embedded tree snapshot under legacy schema {}",
+                path.display(),
+                LINK_META_LEGACY_SCHEMA_VERSION
             )));
         }
         if let Err(why) = validate_name_for_path_join(&parsed.name) {
@@ -419,6 +477,13 @@ impl LinkMeta {
                 "virtual-store link sidecar at {} records stored content for a linked directory",
                 path.display()
             )));
+        }
+        if parsed
+            .tree_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.is_valid())
+        {
+            parsed.tree_snapshot = None;
         }
         Ok((parsed, mtime))
     }
@@ -480,6 +545,57 @@ impl LinkMeta {
             ))
         })?;
         Ok(final_path)
+    }
+
+    /// Serialize and write this sidecar to `dir`, guaranteeing the sidecar
+    /// never exceeds [`LINK_META_MAX_BYTES`].
+    ///
+    /// When `self.tree_snapshot` is `Some` and the combined payload would
+    /// exceed [`LINK_META_MAX_BYTES`], strips `tree_snapshot` from the sidecar,
+    /// writes the sidecar without it, and writes the snapshot to the standalone
+    /// `.lpm-tree-snapshot.json` file instead. Returns `Ok(true)` when the
+    /// snapshot was embedded inside `.lpm-link-meta.json`, or `Ok(false)` when
+    /// no snapshot was embedded (either absent or written standalone).
+    pub(crate) fn write_to_with_snapshot_fallback(
+        &mut self,
+        dir: &Path,
+        unpublished: bool,
+    ) -> Result<bool, LpmError> {
+        let mut bytes = serde_json::to_vec(self).map_err(|e| {
+            LpmError::Store(format!(
+                "failed to serialize virtual-store link sidecar: {e}"
+            ))
+        })?;
+        let mut fallback_snapshot = None;
+        if bytes.len() as u64 > LINK_META_MAX_BYTES && self.tree_snapshot.is_some() {
+            fallback_snapshot = self.tree_snapshot.take();
+            bytes = serde_json::to_vec(self).map_err(|e| {
+                LpmError::Store(format!(
+                    "failed to serialize virtual-store link sidecar: {e}"
+                ))
+            })?;
+        }
+        let final_path = dir.join(LINK_META_FILENAME);
+        if unpublished {
+            std::fs::write(&final_path, &bytes).map_err(|e| {
+                LpmError::Store(format!(
+                    "failed to write virtual-store link sidecar at {}: {e}",
+                    final_path.display()
+                ))
+            })?;
+        } else {
+            lpm_common::write_file_atomic(&final_path, &bytes).map_err(|e| {
+                LpmError::Store(format!(
+                    "failed to atomically install virtual-store link sidecar at {}: {e}",
+                    final_path.display()
+                ))
+            })?;
+        }
+        if let Some(snapshot) = fallback_snapshot {
+            crate::v2::integrity::write_tree_snapshot_value(dir, &snapshot, unpublished)?;
+            return Ok(false);
+        }
+        Ok(self.tree_snapshot.is_some())
     }
 }
 

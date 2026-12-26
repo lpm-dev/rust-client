@@ -275,6 +275,16 @@ impl<'a> ProjectScopes<'a> {
                     aliases.entry(*target).or_default().push(alias);
                 }
             }
+            for peer in &package.peers {
+                if peer.local_name != peer.target_name
+                    && let Some(target) = package.peer_targets.get(&peer.local_name)
+                {
+                    aliases
+                        .entry(*target)
+                        .or_default()
+                        .push(peer.local_name.as_str());
+                }
+            }
         }
         Self {
             unshared: UnsharedPackages::for_project(project_dir),
@@ -295,6 +305,26 @@ impl<'a> ProjectScopes<'a> {
         let from_root = target.root_link_names.iter().flatten().map(String::as_str);
         let from_dependents = self.aliases.get(instance_id).into_iter().flatten().copied();
         self.unshared.scope(
+            std::iter::once(target.name.as_str())
+                .chain(from_root)
+                .chain(from_dependents),
+        )
+    }
+
+    /// Read-only variant of [`Self::scope`] for speculative background prefetch:
+    /// returns `None` instead of mutating `copy-owners.json` when an unshared
+    /// package has no previously claimed owner id.
+    pub(super) fn scope_if_claimed(
+        &self,
+        instance_id: &lpm_common::PackageInstanceId,
+        target: &LinkTarget,
+    ) -> Option<Option<Arc<str>>> {
+        if target.materialization != lpm_linker::Materialization::CasBacked {
+            return Some(None);
+        }
+        let from_root = target.root_link_names.iter().flatten().map(String::as_str);
+        let from_dependents = self.aliases.get(instance_id).into_iter().flatten().copied();
+        self.unshared.scope_if_claimed(
             std::iter::once(target.name.as_str())
                 .chain(from_root)
                 .chain(from_dependents),

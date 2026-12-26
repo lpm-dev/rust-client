@@ -119,12 +119,13 @@ fn parse_adopted_link_relpath(rel: &str) -> Option<ParsedAdoptedLinkRelpath<'_>>
 /// - verifies EVERY intermediate directory component is a real non-symlink dir
 /// - verifies `links/<key>/.lpm-link-meta.json` matches `record.source_sri`,
 ///   `graph_key`, package name, and `!linked_directory`
-/// - returns `(pkg_dir, link_dir, graph_key_digest_hex)` so callers can also
-///   acquire `build_entry_read_lock(graph_key_digest_hex)` for cross-process safety.
+/// - returns `(pkg_dir, link_dir, graph_key_digest_hex, embedded_snapshot)` so
+///   callers can acquire `build_entry_read_lock(graph_key_digest_hex)` and
+///   reuse the embedded snapshot without a second file read.
 pub(crate) fn resolve_adopted_link_details(
     store_root: &Path,
     record: &ObjectRecord,
-) -> Option<(PathBuf, PathBuf, String)> {
+) -> Option<(PathBuf, PathBuf, String, Option<TreeSnapshot>)> {
     let rel = record.adopted_link_pkg_dir.as_deref()?;
     let parsed = parse_adopted_link_relpath(rel)?;
 
@@ -166,14 +167,19 @@ pub(crate) fn resolve_adopted_link_details(
     {
         return None;
     }
-    Some((pkg_dir, link_dir, meta.graph_key_digest_hex))
+    Some((
+        pkg_dir,
+        link_dir,
+        meta.graph_key_digest_hex,
+        meta.tree_snapshot,
+    ))
 }
 
 pub(crate) fn resolve_adopted_link_pkg_dir(
     store_root: &Path,
     record: &ObjectRecord,
 ) -> Option<PathBuf> {
-    resolve_adopted_link_details(store_root, record).map(|(pkg_dir, _, _)| pkg_dir)
+    resolve_adopted_link_details(store_root, record).map(|(pkg_dir, _, _, _)| pkg_dir)
 }
 
 impl ObjectRecord {
@@ -365,6 +371,7 @@ impl RecordFileIdentity {
 pub(crate) struct PreparedObjectRecord {
     path: PathBuf,
     bytes: Vec<u8>,
+    created: bool,
     created_identity: Option<RecordFileIdentity>,
 }
 
@@ -373,6 +380,12 @@ impl PreparedObjectRecord {
     /// record file before renaming `tmp_dir` into `object_dir`.
     pub(crate) fn created_identity(&self) -> Option<RecordFileIdentity> {
         self.created_identity
+    }
+
+    /// Returns `true` when this publish created or replaced the record file on
+    /// disk (works on both Unix and Windows, unlike `has_exclusive_identity`).
+    pub(crate) fn was_created(&self) -> bool {
+        self.created
     }
 
     /// Returns `true` when this publish exclusively created the record file
@@ -388,6 +401,21 @@ impl PreparedObjectRecord {
     pub(crate) fn exclusively_created_record_intact(&self) -> bool {
         self.created_identity
             .is_some_and(|identity| identity.matches_path(&self.path))
+    }
+
+    /// Cross-platform check that the record we created/replaced is still intact
+    /// at `self.path` (uses `lstat` identity on Unix; exact bytes comparison on
+    /// non-Unix).
+    pub(crate) fn created_record_intact(&self) -> bool {
+        if !self.created {
+            return false;
+        }
+        if let Some(identity) = self.created_identity {
+            return identity.matches_path(&self.path);
+        }
+        parent_is_real_dir(&self.path)
+            && lpm_common::read_text_file_capped_nofollow(&self.path, OBJECT_RECORD_MAX_BYTES)
+                .is_ok_and(|current| current.as_bytes() == self.bytes.as_slice())
     }
 }
 
@@ -411,15 +439,18 @@ pub(crate) fn write_object_record_before_publish(
         Ok(created_identity) => Ok(PreparedObjectRecord {
             path,
             bytes,
+            created: true,
             created_identity,
         }),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if record_is_torn(&path) {
+            let replaced_torn = record_is_torn(&path);
+            if replaced_torn {
                 replace_record_bytes(&path, &bytes)?;
             }
             Ok(PreparedObjectRecord {
                 path,
                 bytes,
+                created: replaced_torn,
                 created_identity: None,
             })
         }
@@ -442,6 +473,7 @@ pub(crate) fn settle_object_record_after_publish(
     let prepared = PreparedObjectRecord {
         path,
         bytes,
+        created: false,
         created_identity: None,
     };
     settle_object_record_after_publish_prepared(object_dir, record, &prepared)
@@ -503,6 +535,24 @@ pub(crate) fn replace_object_record_with_identity(
     let bytes = record.to_bytes()?;
     ensure_record_dir(&path)?;
     replace_record_bytes_with_identity(&path, &bytes)
+}
+
+/// Replace the record for `object_dir` atomically and return a
+/// [`PreparedObjectRecord`] armed for post-publish verification and rollback.
+pub(crate) fn replace_object_record_prepared(
+    object_dir: &Path,
+    record: &ObjectRecord,
+) -> Result<PreparedObjectRecord, LpmError> {
+    let path = object_record_path(object_dir)?;
+    let bytes = record.to_bytes()?;
+    ensure_record_dir(&path)?;
+    let created_identity = replace_record_bytes_with_identity(&path, &bytes)?;
+    Ok(PreparedObjectRecord {
+        path,
+        bytes,
+        created: true,
+        created_identity,
+    })
 }
 
 pub(crate) fn remove_object_record_best_effort(object_dir: &Path) {
@@ -681,6 +731,14 @@ fn ensure_record_dir(record_path: &Path) -> Result<(), LpmError> {
     let Some(dir) = record_path.parent() else {
         return Ok(());
     };
+    if let Some(objects_root) = dir.parent() {
+        ensure_store_tier_dir_locked_once(objects_root).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to create virtual-store objects dir at {}: {error}",
+                objects_root.display()
+            ))
+        })?;
+    }
     ensure_store_tier_dir_locked_once(dir).map_err(|error| {
         LpmError::Store(format!(
             "failed to create virtual-store object metadata dir at {}: {error}",

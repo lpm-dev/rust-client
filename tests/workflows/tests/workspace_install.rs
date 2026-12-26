@@ -2937,6 +2937,10 @@ async fn assert_recursive_workspace_materialization_processes_shared_registry_ro
 
     let output = lpm_with_registry(&project, &mock.url())
         .env("LPM_STORE_VERSION", "v2")
+        // Disable warm-link index hits so this test specifically exercises
+        // cross-member union object prevalidation and link-dispatch deduplication
+        // (with WarmLinkIndex enabled, fine-ctime volumes skip both entirely).
+        .env("LPM_WARM_LINK_INDEX", "0")
         .env("LPM_TIMING_DETAIL", "1")
         .env("RUST_LOG", "lpm=debug")
         .arg("--verbose")

@@ -6251,6 +6251,40 @@ pub(super) fn filter_dependency_engine_packages_for_install(
     Ok(skipped_count)
 }
 
+/// Like [`filter_dependency_engine_packages_for_install`], but uses
+/// [`crate::engine_check::DependencyEnginePolicy::decide_dependency`] so
+/// background workspace prefetch never prints duplicate `engines.node` warnings.
+pub(super) fn filter_dependency_engine_packages_silent(
+    packages: &mut Vec<InstallPackage>,
+    policy: &crate::engine_check::DependencyEnginePolicy,
+    ambient_peer_installs: &[String],
+) -> Result<usize, LpmError> {
+    let mut skipped: Option<Vec<bool>> = None;
+    let mut skipped_count = 0usize;
+    for (index, package) in packages.iter().enumerate() {
+        let Some(required) = package.node_engine.as_deref() else {
+            continue;
+        };
+        match policy.decide_dependency(
+            &package.name,
+            &package.version,
+            required,
+            package.optional,
+        )? {
+            crate::engine_check::DependencyEngineDecision::Keep
+            | crate::engine_check::DependencyEngineDecision::KeepWithWarning(_) => {}
+            crate::engine_check::DependencyEngineDecision::Skip(_) => {
+                skipped.get_or_insert_with(|| vec![false; packages.len()])[index] = true;
+                skipped_count += 1;
+            }
+        }
+    }
+    if let Some(skipped) = skipped {
+        prune_after_skipping(packages, &skipped, ambient_peer_installs);
+    }
+    Ok(skipped_count)
+}
+
 pub(super) fn lockfile_satisfies_fast_path_with_packages(
     lockfile: &lpm_lockfile::Lockfile,
     packages: &[&lpm_lockfile::LockedPackage],

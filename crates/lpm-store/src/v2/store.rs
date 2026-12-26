@@ -42,21 +42,21 @@ pub use super::integrity::{
     TrustRestoredStoreOverrideGuard, override_trust_restored_store_for_test,
 };
 use super::integrity::{
-    current_tree_content_matches_snapshot, drop_link_snapshot_guard,
-    finish_object_rename_after_collision, harden_tier_of, has_local_source_sentinel,
-    is_complete_object_dir, object_dir_is_reusable_or_remove, object_integrity_for_link,
-    object_integrity_or_remove, object_integrity_or_remove_with_timings,
-    object_integrity_policy_from_env, read_object_integrity, read_object_source_sri,
-    read_object_tree_snapshot, read_shallow_package_guard,
+    build_clone_preserved_link_snapshot, build_link_tree_snapshot_with_fine_ctime,
+    build_tree_snapshot_with_layout_content, current_tree_content_matches_snapshot,
+    drop_link_snapshot_guard, finish_object_rename_after_collision, harden_tier_of,
+    has_local_source_sentinel, is_complete_object_dir, object_dir_is_reusable_or_remove,
+    object_integrity_for_link, object_integrity_or_remove, object_integrity_or_remove_with_timings,
+    object_integrity_policy_from_env, read_link_tree_snapshot, read_object_integrity,
+    read_object_source_sri, read_object_tree_snapshot, read_shallow_package_guard,
     read_shallow_package_guard_with_pkg_json_meta, read_tree_snapshot,
     refresh_link_snapshot_shallow_guard_best_effort,
     refresh_link_snapshot_shallow_guard_with_guard_best_effort, remove_unusable_object_dir,
     source_object_integrity, source_policy_uses_source_integrity,
-    write_clone_preserved_link_snapshot_unpublished, write_link_tree_snapshot_best_effort,
-    write_link_tree_snapshot_unpublished_with_fine_ctime, write_object_integrity_for_policy,
+    write_link_tree_snapshot_best_effort, write_object_integrity_for_policy,
     write_object_integrity_for_policy_with_tree,
-    write_object_integrity_for_policy_with_tree_unpublished, write_tree_snapshot_best_effort,
-    write_tree_snapshot_with_layout_content, write_tree_snapshot_with_layout_content_unpublished,
+    write_object_integrity_for_policy_with_tree_unpublished,
+    write_tree_snapshot_with_layout_content,
 };
 use super::local_source::{
     LocalSourceFingerprint, compute_local_source_fingerprint, local_source_snapshot_matches,
@@ -66,9 +66,10 @@ use super::local_source::{
 };
 use super::object_record::{
     ObjectRecord, RecordFileIdentity, object_record_path, read_object_record,
-    remove_object_record_best_effort, replace_object_record, replace_object_record_with_identity,
-    resolve_adopted_link_pkg_dir, settle_object_record_after_publish_prepared,
-    strip_object_metadata_names, write_object_record_before_publish,
+    remove_object_record_best_effort, replace_object_record, replace_object_record_prepared,
+    replace_object_record_with_identity, resolve_adopted_link_pkg_dir,
+    settle_object_record_after_publish_prepared, strip_object_metadata_names,
+    write_object_record_before_publish,
 };
 use super::tree_hash::{
     ClonePreservedDigests, ObjectTreeStats, StreamedTreeBuilder, TreeContentSchema,
@@ -640,6 +641,30 @@ fn sri_to_segment(sri: &str) -> Result<String, LpmError> {
     Ok(result)
 }
 
+/// Target link entry specification for fused cold extraction: lets a
+/// freshly downloaded scriptless Source-policy tarball extract directly into
+/// `links/<graph-key>.tmp.../node_modules/<pkg>` without staging through
+/// `objects/<sri>/` or writing `<sri>.json` twice.
+#[derive(Clone)]
+pub struct FusedLinkSpec {
+    pub graph_key: Arc<GraphKey>,
+    pub deps: Vec<DepLink>,
+    pub platform: Arc<LinkMetaPlatform>,
+}
+
+/// Outcome of [`Store::extract_and_populate_link_from_owned_bytes_timed`] or
+/// [`Store::extract_and_populate_link_from_file_timed`]. When `link_entry` is
+/// `Some`, both the adopted object record and `links/<graph-key>/` were
+/// published atomically in a single fused pass; when `None`, the caller falls
+/// through to normal `populate_link_entry_with_fresh_object`.
+pub struct FusedExtractResult {
+    pub object: ExtractedObject,
+    pub link_entry: Option<LinkEntry>,
+    pub source_sri: String,
+    pub stage_timings: StageTimings,
+    pub integrity_ms: u128,
+}
+
 /// Sibling symlink target known at populate time.
 #[derive(Debug, Clone)]
 pub struct LinkEntryRequest {
@@ -1011,19 +1036,47 @@ struct AdoptedPrecheck {
     record_path: PathBuf,
     record_stamp: super::warm_index::FileStamp,
     snapshot_stamp: super::warm_index::FileStamp,
+    snapshot_embedded: bool,
     snapshot: super::integrity::TreeSnapshot,
+}
+
+struct PendingColdWarmEntry {
+    key: Arc<GraphKey>,
+    final_dir: PathBuf,
+    source_sri: String,
+    deps: Vec<DepLink>,
+    self_adopted: bool,
+    embedded_snapshot: bool,
+    pkg_dir_stamp: super::warm_index::FileStamp,
+    pkg_json_stamp: super::warm_index::FileStamp,
+    sidecar_stamp: super::warm_index::FileStamp,
+    snapshot_stamp: super::warm_index::FileStamp,
+    dep_dirs_fingerprint: [u8; 16],
+    object_record_stamp: super::warm_index::FileStamp,
 }
 
 struct WarmIndexCell {
     index: std::sync::OnceLock<std::sync::RwLock<super::warm_index::WarmLinkIndex>>,
     flush_lock: std::sync::Mutex<()>,
     pending_tombstones: std::sync::Mutex<Vec<[u8; 32]>>,
+    /// Tracks keys invalidated while `flush_warm_link_index` is capturing
+    /// `pending_cold_entries` outside the `index` lock so a concurrent
+    /// invalidation can never be resurrected by a cold capture in flight.
+    cold_flush_invalidated: std::sync::Mutex<Option<std::collections::HashSet<[u8; 32]>>>,
+    /// Freshly populated scriptless Source-policy link entries queued during a
+    /// cold install and materialized into `warm-link-index.bin` once at
+    /// `flush_warm_link_index()` (using standard 2s non-racy capture on all
+    /// volumes — including Windows NTFS/ReFS — and `FLAG_FINE_CTIME_CAPTURED`
+    /// on Linux 6.13+ `FS_MGTIME` & macOS APFS when clone guards are trusted).
+    pending_cold_entries:
+        std::sync::Mutex<std::collections::HashMap<[u8; 32], PendingColdWarmEntry>>,
     scriptless_pkg_dirs: std::sync::RwLock<std::collections::HashSet<PathBuf>>,
     /// One-install cache populated when `verify_adopted_object_reusable`
     /// succeeds via its O(1) shallow-guard fast path, avoiding 2nd/3rd
-    /// redundant reads of `.lpm-tree-snapshot.json`, shallow guard `lstat`s,
-    /// `object.json`, and `resolve_adopted_link_details` in `link_entry_is_reusable`
-    /// and `record_warm_link_entry` during `first-warm` installs.
+    /// redundant reads of the embedded or standalone tree snapshot, shallow
+    /// guard `lstat`s, `object.json`, and `resolve_adopted_link_details` in
+    /// `link_entry_is_reusable` and `record_warm_link_entry` during
+    /// `first-warm` installs.
     adopted_prechecks: std::sync::RwLock<std::collections::HashMap<PathBuf, AdoptedPrecheck>>,
 }
 
@@ -1033,6 +1086,8 @@ impl WarmIndexCell {
             index: std::sync::OnceLock::new(),
             flush_lock: std::sync::Mutex::new(()),
             pending_tombstones: std::sync::Mutex::new(Vec::new()),
+            cold_flush_invalidated: std::sync::Mutex::new(None),
+            pending_cold_entries: std::sync::Mutex::new(std::collections::HashMap::new()),
             scriptless_pkg_dirs: std::sync::RwLock::new(std::collections::HashSet::new()),
             adopted_prechecks: std::sync::RwLock::new(std::collections::HashMap::new()),
         }
@@ -1790,6 +1845,7 @@ impl Store {
             observed_snapshot,
             dep_dirs_fp,
             dep_dirs_max_change,
+            dep_dirs_max_ctime,
         ) = {
             use std::os::fd::AsRawFd as _;
             let fd = final_dir_fd.as_raw_fd();
@@ -1812,14 +1868,22 @@ impl Store {
             if observed_sidecar != record.sidecar_stamp {
                 return None;
             }
-            let observed_snapshot = super::warm_index::fstatat_rel_file_stamp(
-                fd,
-                super::integrity::TREE_SNAPSHOT_FILENAME,
-            )?;
-            if observed_snapshot != record.snapshot_stamp {
-                return None;
-            }
-            let (dep_dirs_fp, dep_dirs_max_change) =
+            let observed_snapshot = if record.is_embedded_snapshot() {
+                if record.snapshot_stamp != super::warm_index::FileStamp::ZERO {
+                    return None;
+                }
+                super::warm_index::FileStamp::ZERO
+            } else {
+                let stamp = super::warm_index::fstatat_rel_file_stamp(
+                    fd,
+                    super::integrity::TREE_SNAPSHOT_FILENAME,
+                )?;
+                if stamp != record.snapshot_stamp {
+                    return None;
+                }
+                stamp
+            };
+            let (dep_dirs_fp, dep_dirs_max_change, dep_dirs_max_ctime) =
                 super::warm_index::compute_dep_dirs_fingerprint_with_fd(fd, key, deps)?;
             (
                 observed_dir,
@@ -1828,6 +1892,7 @@ impl Store {
                 observed_snapshot,
                 dep_dirs_fp,
                 dep_dirs_max_change,
+                dep_dirs_max_ctime,
             )
         };
         #[cfg(not(unix))]
@@ -1838,6 +1903,7 @@ impl Store {
             observed_snapshot,
             dep_dirs_fp,
             dep_dirs_max_change,
+            dep_dirs_max_ctime,
         ) = {
             let observed_dir = super::warm_index::FileStamp::from_dir_path(&pkg_dir)?;
             if observed_dir != record.pkg_dir_stamp {
@@ -1852,12 +1918,20 @@ impl Store {
             if observed_sidecar != record.sidecar_stamp {
                 return None;
             }
-            let snapshot_path = final_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME);
-            let observed_snapshot = super::warm_index::FileStamp::from_file_path(&snapshot_path)?;
-            if observed_snapshot != record.snapshot_stamp {
-                return None;
-            }
-            let (dep_dirs_fp, dep_dirs_max_change) =
+            let observed_snapshot = if record.is_embedded_snapshot() {
+                if record.snapshot_stamp != super::warm_index::FileStamp::ZERO {
+                    return None;
+                }
+                super::warm_index::FileStamp::ZERO
+            } else {
+                let snapshot_path = final_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME);
+                let stamp = super::warm_index::FileStamp::from_file_path(&snapshot_path)?;
+                if stamp != record.snapshot_stamp {
+                    return None;
+                }
+                stamp
+            };
+            let (dep_dirs_fp, dep_dirs_max_change, dep_dirs_max_ctime) =
                 super::warm_index::compute_dep_dirs_fingerprint(&final_dir, key, deps)?;
             (
                 observed_dir,
@@ -1866,6 +1940,7 @@ impl Store {
                 observed_snapshot,
                 dep_dirs_fp,
                 dep_dirs_max_change,
+                dep_dirs_max_ctime,
             )
         };
         let _ = (
@@ -1878,7 +1953,12 @@ impl Store {
             return None;
         }
         let now_nanos = super::warm_index::now_unix_nanos();
-        if !record.is_non_racy_at_lookup(dep_dirs_max_change, now_nanos) {
+        if !record.is_non_racy_at_lookup(
+            dep_dirs_max_change,
+            dep_dirs_max_ctime,
+            now_nanos,
+            self.clone_trust().guard,
+        ) {
             return None;
         }
         if !lock_held && !read_only_fs && lock_path.exists() {
@@ -1959,6 +2039,7 @@ impl Store {
         freshly_populated: bool,
         known_scriptless: bool,
         adopted_precheck: Option<&AdoptedPrecheck>,
+        lock_held: bool,
     ) {
         if key.is_unshared() || !self.warm_link_index_enabled() {
             return;
@@ -2052,18 +2133,40 @@ impl Store {
         else {
             return;
         };
-        let snapshot_path = final_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME);
-        let Some(snapshot_stamp) = super::warm_index::FileStamp::from_file_path(&snapshot_path)
-        else {
+        // Match `read_link_tree_snapshot` / `link_entry_is_reusable` precedence:
+        // embedded `tree_snapshot` in `.lpm-link-meta.json` is authoritative
+        // over any leftover standalone `.lpm-tree-snapshot.json`.
+        let Ok(header) = super::link_meta::LinkMetaHeader::read_from(final_dir) else {
             return;
         };
-        let Some((dep_dirs_fingerprint, dep_dirs_max_change)) =
+        let (snapshot_stamp, embedded_snapshot_flag) = if let Some(snap) = header.tree_snapshot {
+            if snap.layout_content_integrity.is_some() || snap.shallow_guard().is_none() {
+                return;
+            }
+            (
+                super::warm_index::FileStamp::ZERO,
+                super::warm_index::FLAG_EMBEDDED_SNAPSHOT,
+            )
+        } else {
+            let snapshot_path = final_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME);
+            let Some(stamp) = super::warm_index::FileStamp::from_file_path(&snapshot_path) else {
+                return;
+            };
+            let has_guarded_standalone = read_tree_snapshot(final_dir).is_some_and(|snap| {
+                snap.layout_content_integrity.is_none() && snap.shallow_guard().is_some()
+            });
+            if !has_guarded_standalone {
+                return;
+            }
+            (stamp, 0u8)
+        };
+        let Some((dep_dirs_fingerprint, dep_dirs_max_change, _)) =
             super::warm_index::compute_dep_dirs_fingerprint(final_dir, key, deps)
         else {
             return;
         };
 
-        let (flags, object_record_stamp) = if let Some(precheck) = adopted_precheck
+        let (self_adopted_flag, object_record_stamp) = if let Some(precheck) = adopted_precheck
             && precheck.source_sri == source_sri
             && let Ok(object_dir) = self.paths.object_dir(source_sri)
             && !super::integrity::is_real_directory(&object_dir)
@@ -2078,7 +2181,7 @@ impl Store {
             && let Some(obj_rec) = super::object_record::read_object_record(&object_dir)
             && obj_rec.source_sri == source_sri
             && super::object_record::resolve_adopted_link_details(self.paths.root(), &obj_rec)
-                .is_some_and(|(_, link_dir, _)| link_dir == final_dir)
+                .is_some_and(|(_, link_dir, _, _)| link_dir == final_dir)
             && let Ok(rec_path) = super::object_record::object_record_path(&object_dir)
             && super::integrity::parent_is_real_dir(&rec_path)
             && let Some(rec_stamp) = super::warm_index::FileStamp::from_file_path(&rec_path)
@@ -2087,6 +2190,7 @@ impl Store {
         } else {
             (0, super::warm_index::FileStamp::ZERO)
         };
+        let flags = self_adopted_flag | embedded_snapshot_flag;
 
         // Exclude `sidecar_stamp` and `snapshot_stamp` from the racily-clean
         // content window because `reused_link_entry` and shallow-guard refresh
@@ -2101,6 +2205,16 @@ impl Store {
         // Never persist a record captured inside the racily-clean window; a
         // subsequent slow-path reuse after the window will record it safely.
         if !super::warm_index::is_capture_non_racy(captured_total, max_change) {
+            return;
+        }
+        // If this capture ran unlocked, bail out if a concurrent writer created
+        // the per-entry build lock while we were reading stamps.
+        if !lock_held
+            && self
+                .paths
+                .build_entry_lock_path(&key.digest_hex())
+                .is_ok_and(|lock_path| lock_path.symlink_metadata().is_ok())
+        {
             return;
         }
 
@@ -2123,6 +2237,302 @@ impl Store {
             .insert(super::warm_index::key_digest(key), record);
     }
 
+    /// Queue a freshly published scriptless Source-policy link entry for
+    /// end-of-install `warm-link-index.bin` persistence.
+    ///
+    /// MUST be called while the caller still holds `build_entry_lock` on `key`
+    /// so the publication stamps captured here reflect the exact verified state
+    /// published to `final_dir`. At `flush_warm_link_index()`, every recorded
+    /// stamp and dependency fingerprint is re-checked and must match identically.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_cold_warm_link_entry(
+        &self,
+        key: &Arc<GraphKey>,
+        final_dir: &Path,
+        source_sri: &str,
+        deps: &[DepLink],
+        known_scriptless: bool,
+        self_adopted: bool,
+        embedded_snapshot: bool,
+    ) {
+        if key.is_unshared() || !self.warm_link_index_enabled() {
+            return;
+        }
+        let pkg_dir = link_entry_package_dir(final_dir, key);
+        let is_scriptless = if known_scriptless {
+            self.warm_index
+                .scriptless_pkg_dirs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(pkg_dir);
+            true
+        } else if self
+            .warm_index
+            .scriptless_pkg_dirs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&pkg_dir)
+        {
+            true
+        } else if super::warm_index::inspect_package_manifest_is_scriptless(&pkg_dir)
+            .is_some_and(|(scriptless, _)| scriptless)
+        {
+            self.warm_index
+                .scriptless_pkg_dirs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(pkg_dir);
+            true
+        } else {
+            false
+        };
+        if !is_scriptless {
+            return;
+        }
+        let Some((
+            pkg_dir_stamp,
+            pkg_json_stamp,
+            sidecar_stamp,
+            snapshot_stamp,
+            dep_dirs_fingerprint,
+            _,
+            _,
+        )) = Self::stat_cold_warm_link_entry(final_dir, key, deps, embedded_snapshot)
+        else {
+            return;
+        };
+        let (effective_self_adopted, object_record_stamp) = if self_adopted {
+            let Ok(object_dir) = self.paths.object_dir(source_sri) else {
+                return;
+            };
+            if super::integrity::is_real_directory(&object_dir) {
+                (false, super::warm_index::FileStamp::ZERO)
+            } else {
+                let Ok(rec_path) = super::object_record::object_record_path(&object_dir) else {
+                    return;
+                };
+                if !super::integrity::parent_is_real_dir(&rec_path) {
+                    return;
+                }
+                let Some(rec_stamp) = super::warm_index::FileStamp::from_file_path(&rec_path)
+                else {
+                    return;
+                };
+                (true, rec_stamp)
+            }
+        } else {
+            (false, super::warm_index::FileStamp::ZERO)
+        };
+        self.warm_index
+            .pending_cold_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                super::warm_index::key_digest(key),
+                PendingColdWarmEntry {
+                    key: Arc::clone(key),
+                    final_dir: final_dir.to_path_buf(),
+                    source_sri: source_sri.to_owned(),
+                    deps: deps.to_vec(),
+                    self_adopted: effective_self_adopted,
+                    embedded_snapshot,
+                    pkg_dir_stamp,
+                    pkg_json_stamp,
+                    sidecar_stamp,
+                    snapshot_stamp,
+                    dep_dirs_fingerprint,
+                    object_record_stamp,
+                },
+            );
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn stat_cold_warm_link_entry(
+        final_dir: &Path,
+        key: &GraphKey,
+        deps: &[DepLink],
+        embedded_snapshot: bool,
+    ) -> Option<(
+        super::warm_index::FileStamp,
+        super::warm_index::FileStamp,
+        super::warm_index::FileStamp,
+        super::warm_index::FileStamp,
+        [u8; 16],
+        i128,
+        i128,
+    )> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd as _;
+            let final_dir_fd = super::warm_index::open_real_dir_fd(final_dir)?;
+            let fd = final_dir_fd.as_raw_fd();
+            let mut rel =
+                String::with_capacity(LINK_NODE_MODULES.len() + 1 + key.name().len() + 14);
+            rel.push_str(LINK_NODE_MODULES);
+            rel.push('/');
+            rel.push_str(key.name());
+            let pkg_dir_stamp = super::warm_index::fstatat_rel_dir_stamp(fd, &rel)?;
+            let base_len = rel.len();
+            rel.push('/');
+            rel.push_str(LINK_BUILD_MARKER);
+            if super::warm_index::fstatat_rel_exists(fd, &rel) {
+                return None;
+            }
+            rel.truncate(base_len);
+            rel.push_str("/package.json");
+            let pkg_json_stamp = super::warm_index::fstatat_rel_file_stamp(fd, &rel)?;
+            let sidecar_stamp = super::warm_index::fstatat_rel_file_stamp(fd, LINK_META_FILENAME)?;
+            let snapshot_stamp = if embedded_snapshot {
+                super::warm_index::FileStamp::ZERO
+            } else {
+                super::warm_index::fstatat_rel_file_stamp(
+                    fd,
+                    super::integrity::TREE_SNAPSHOT_FILENAME,
+                )?
+            };
+            let (dep_dirs_fp, dep_dirs_max_change, dep_dirs_max_ctime) =
+                super::warm_index::compute_dep_dirs_fingerprint_with_fd(fd, key, deps)?;
+            Some((
+                pkg_dir_stamp,
+                pkg_json_stamp,
+                sidecar_stamp,
+                snapshot_stamp,
+                dep_dirs_fp,
+                dep_dirs_max_change,
+                dep_dirs_max_ctime,
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = super::warm_index::FileStamp::from_dir_path(final_dir)?;
+            let pkg_dir = link_entry_package_dir(final_dir, key);
+            if pkg_dir.join(LINK_BUILD_MARKER).symlink_metadata().is_ok() {
+                return None;
+            }
+            let pkg_dir_stamp = super::warm_index::FileStamp::from_dir_path(&pkg_dir)?;
+            let pkg_json_stamp =
+                super::warm_index::FileStamp::from_file_path(&pkg_dir.join("package.json"))?;
+            let sidecar_stamp =
+                super::warm_index::FileStamp::from_file_path(&final_dir.join(LINK_META_FILENAME))?;
+            let snapshot_stamp = if embedded_snapshot {
+                super::warm_index::FileStamp::ZERO
+            } else {
+                super::warm_index::FileStamp::from_file_path(
+                    &final_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME),
+                )?
+            };
+            let (dep_dirs_fp, dep_dirs_max_change, dep_dirs_max_ctime) =
+                super::warm_index::compute_dep_dirs_fingerprint(final_dir, key, deps)?;
+            Some((
+                pkg_dir_stamp,
+                pkg_json_stamp,
+                sidecar_stamp,
+                snapshot_stamp,
+                dep_dirs_fp,
+                dep_dirs_max_change,
+                dep_dirs_max_ctime,
+            ))
+        }
+    }
+
+    fn capture_cold_warm_link_record(
+        &self,
+        entry: &PendingColdWarmEntry,
+        fine_ctime_trusted: bool,
+    ) -> Option<([u8; 32], super::warm_index::WarmLinkRecord)> {
+        let final_dir = &entry.final_dir;
+        let key = &entry.key;
+        let (
+            pkg_dir_stamp,
+            pkg_json_stamp,
+            sidecar_stamp,
+            snapshot_stamp,
+            dep_dirs_fingerprint,
+            dep_dirs_max_change,
+            dep_dirs_max_ctime,
+        ) = Self::stat_cold_warm_link_entry(final_dir, key, &entry.deps, entry.embedded_snapshot)?;
+
+        // Require every publication-time stamp and dependency fingerprint to
+        // remain unchanged between publication (under `build_entry_lock`) and
+        // flush so a concurrent mutation or snapshot invalidation can never be
+        // certified into `warm-link-index.bin`.
+        if pkg_dir_stamp != entry.pkg_dir_stamp
+            || pkg_json_stamp != entry.pkg_json_stamp
+            || sidecar_stamp != entry.sidecar_stamp
+            || snapshot_stamp != entry.snapshot_stamp
+            || dep_dirs_fingerprint != entry.dep_dirs_fingerprint
+        {
+            return None;
+        }
+        let embedded_flag = if entry.embedded_snapshot {
+            super::warm_index::FLAG_EMBEDDED_SNAPSHOT
+        } else {
+            0u8
+        };
+
+        let (self_adopted_flag, object_record_stamp) = if entry.self_adopted {
+            let object_dir = self.paths.object_dir(&entry.source_sri).ok()?;
+            if super::integrity::is_real_directory(&object_dir) {
+                return None;
+            }
+            let rec_path = super::object_record::object_record_path(&object_dir).ok()?;
+            if !super::integrity::parent_is_real_dir(&rec_path) {
+                return None;
+            }
+            let rec_stamp = super::warm_index::FileStamp::from_file_path(&rec_path)?;
+            if rec_stamp != entry.object_record_stamp {
+                return None;
+            }
+            (super::warm_index::FLAG_SELF_ADOPTED, rec_stamp)
+        } else {
+            (0u8, super::warm_index::FileStamp::ZERO)
+        };
+
+        // Capture timestamp STRICTLY AFTER all `stat()`/`fstatat()` calls above
+        // (on Linux 6.13+ `FS_MGTIME`, those stats set `I_CTIME_QUERIED`, so any
+        // subsequent mutation is guaranteed to advance `ctime >= captured`).
+        let (captured_at_secs, captured_at_nanos) = super::warm_index::now_unix_parts();
+        let captured_total =
+            i128::from(captured_at_secs) * 1_000_000_000 + i128::from(captured_at_nanos);
+
+        let mut max_change = pkg_json_stamp
+            .latest_change_nanos()
+            .max(pkg_dir_stamp.latest_change_nanos())
+            .max(dep_dirs_max_change);
+        let mut max_ctime = pkg_json_stamp
+            .ctime_nanos_i128()
+            .max(pkg_dir_stamp.ctime_nanos_i128())
+            .max(dep_dirs_max_ctime);
+        if self_adopted_flag != 0 {
+            max_change = max_change.max(object_record_stamp.latest_change_nanos());
+            max_ctime = max_ctime.max(object_record_stamp.ctime_nanos_i128());
+        }
+
+        let fine_ctime_flag = if super::warm_index::is_capture_non_racy(captured_total, max_change)
+        {
+            0u8
+        } else if fine_ctime_trusted && max_ctime > 0 && max_ctime < captured_total {
+            super::warm_index::FLAG_FINE_CTIME_CAPTURED
+        } else {
+            return None;
+        };
+
+        let record = super::warm_index::WarmLinkRecord {
+            source_sri_hash: super::warm_index::hash_source_sri(&entry.source_sri),
+            deps_hash: super::warm_index::hash_deps(&entry.deps),
+            dep_dirs_fingerprint,
+            pkg_json_stamp,
+            pkg_dir_stamp,
+            sidecar_stamp,
+            snapshot_stamp,
+            object_record_stamp,
+            captured_at_secs,
+            captured_at_nanos,
+            flags: self_adopted_flag | embedded_flag | fine_ctime_flag,
+        };
+        Some((super::warm_index::key_digest(key), record))
+    }
+
     pub fn invalidate_warm_link_entry(&self, key: &GraphKey) {
         let link_dir = self.paths.link_dir(key);
         let pkg_dir = link_entry_package_dir(&link_dir, key);
@@ -2136,6 +2546,20 @@ impl Store {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&pkg_dir);
+        self.warm_index
+            .pending_cold_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key.digest());
+        if let Some(in_flight) = self
+            .warm_index
+            .cold_flush_invalidated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            in_flight.insert(*key.digest());
+        }
         if let Some(lock) = self.warm_index.index.get() {
             lock.write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2159,6 +2583,115 @@ impl Store {
             .flush_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ClearColdFlushGuard<'a>(
+            &'a std::sync::Mutex<Option<std::collections::HashSet<[u8; 32]>>>,
+        );
+        impl Drop for ClearColdFlushGuard<'_> {
+            fn drop(&mut self) {
+                *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+        *self
+            .warm_index
+            .cold_flush_invalidated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::collections::HashSet::new());
+        let _clear_cold_flush = ClearColdFlushGuard(&self.warm_index.cold_flush_invalidated);
+        let pending_cold = if self.bypass_warm_index && !clone_guards_distrusted() {
+            std::collections::HashMap::new()
+        } else {
+            std::mem::take(
+                &mut *self
+                    .warm_index
+                    .pending_cold_entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        };
+        if !pending_cold.is_empty()
+            && self.warm_link_index_enabled()
+            && !self.bypass_warm_index
+            && !clone_guards_distrusted()
+        {
+            let fine_ctime_trusted = self.clone_trust().guard;
+            let entries: Vec<PendingColdWarmEntry> = pending_cold.into_values().collect();
+            let captured: Vec<([u8; 32], super::warm_index::WarmLinkRecord)> = if entries.len()
+                >= 64
+            {
+                let workers = lpm_common::resources::effective_cpu_count().clamp(1, 4);
+                if workers > 1 {
+                    let chunk_size = entries.len().div_ceil(workers);
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for chunk in entries.chunks(chunk_size) {
+                            handles.push(scope.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for entry in chunk {
+                                    if let Some(rec) = self
+                                        .capture_cold_warm_link_record(entry, fine_ctime_trusted)
+                                    {
+                                        out.push(rec);
+                                    }
+                                }
+                                out
+                            }));
+                        }
+                        let mut merged = Vec::with_capacity(entries.len());
+                        for handle in handles {
+                            if let Ok(part) = handle.join() {
+                                merged.extend(part);
+                            }
+                        }
+                        merged
+                    })
+                } else {
+                    entries
+                        .iter()
+                        .filter_map(|e| self.capture_cold_warm_link_record(e, fine_ctime_trusted))
+                        .collect()
+                }
+            } else {
+                entries
+                    .iter()
+                    .filter_map(|e| self.capture_cold_warm_link_record(e, fine_ctime_trusted))
+                    .collect()
+            };
+            if !captured.is_empty() {
+                let mut guard = self
+                    .warm_index_lock()
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let invalidated = self
+                    .warm_index
+                    .cold_flush_invalidated
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .unwrap_or_default();
+                let pending_now = std::mem::take(
+                    &mut *self
+                        .warm_index
+                        .pending_tombstones
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                if !pending_now.is_empty() {
+                    guard.apply_pending_removals(&pending_now);
+                }
+                if !clone_guards_distrusted() {
+                    for (digest, record) in captured {
+                        if !invalidated.contains(&digest) && !guard.has_pending_removal(&digest) {
+                            guard.insert(digest, record);
+                        }
+                    }
+                }
+            }
+        }
+        drop(_clear_cold_flush);
         let pending = std::mem::take(
             &mut *self
                 .warm_index
@@ -2324,12 +2857,14 @@ impl Store {
         global_object_move_lock(self.paths.root(), sri)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_adopted_object_reusable(
         &self,
         object_dir: &Path,
         adopted: &Path,
         link_dir: &Path,
         adopted_key_digest: &str,
+        embedded_snapshot: Option<super::integrity::TreeSnapshot>,
         record: &mut ObjectRecord,
         policy: ObjectIntegrityPolicy,
     ) -> bool {
@@ -2339,8 +2874,12 @@ impl Store {
         // distrusted, or within a fine-ctime capture window on APFS/6.13+),
         // ctimes and mtimes have not shifted (e.g. not an `actions/cache` restore).
         let clone_trust = self.clone_trust();
+        let (snapshot_opt, snapshot_embedded) = match embedded_snapshot {
+            Some(snap) => (Some(snap), true),
+            None => (read_tree_snapshot(link_dir), false),
+        };
         if clone_trust.non_racy_guard
-            && let Some(snapshot) = read_tree_snapshot(link_dir)
+            && let Some(snapshot) = snapshot_opt
             && snapshot.metadata_integrity == record.tree_snapshot.metadata_integrity
             && let Some(recorded_guard) = snapshot.shallow_guard()
             && let Some(current_guard) = read_shallow_package_guard(adopted)
@@ -2349,12 +2888,17 @@ impl Store {
                     && current_guard
                         .matches_clone_capture(&recorded_guard, snapshot.cloned_after_nanos)))
         {
+            let snapshot_stamp = if snapshot_embedded {
+                Some(super::warm_index::FileStamp::ZERO)
+            } else {
+                super::warm_index::FileStamp::from_file_path(
+                    &link_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME),
+                )
+            };
             if let Ok(record_path) = super::object_record::object_record_path(object_dir)
                 && let Some(record_stamp) =
                     super::warm_index::FileStamp::from_file_path(&record_path)
-                && let Some(snapshot_stamp) = super::warm_index::FileStamp::from_file_path(
-                    &link_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME),
-                )
+                && let Some(snapshot_stamp) = snapshot_stamp
             {
                 self.warm_index
                     .adopted_prechecks
@@ -2367,6 +2911,7 @@ impl Store {
                             record_path,
                             record_stamp,
                             snapshot_stamp,
+                            snapshot_embedded,
                             snapshot,
                         },
                     );
@@ -2432,7 +2977,7 @@ impl Store {
         {
             return None;
         }
-        if let Some((adopted, link_dir, adopted_key_digest)) =
+        if let Some((adopted, link_dir, adopted_key_digest, embedded_snapshot)) =
             super::object_record::resolve_adopted_link_details(self.paths.root(), &record)
         {
             return self
@@ -2441,6 +2986,7 @@ impl Store {
                     &adopted,
                     &link_dir,
                     &adopted_key_digest,
+                    embedded_snapshot,
                     &mut record,
                     policy,
                 )
@@ -2461,7 +3007,7 @@ impl Store {
             {
                 record = fresh_record;
             }
-            if let Some((adopted, link_dir, adopted_key_digest)) =
+            if let Some((adopted, link_dir, adopted_key_digest, embedded_snapshot)) =
                 super::object_record::resolve_adopted_link_details(self.paths.root(), &record)
             {
                 return self
@@ -2470,6 +3016,7 @@ impl Store {
                         &adopted,
                         &link_dir,
                         &adopted_key_digest,
+                        embedded_snapshot,
                         &mut record,
                         policy,
                     )
@@ -2633,7 +3180,7 @@ impl Store {
         let canonical = self.paths.objects_root().join(segment);
         let record = super::object_record::read_object_record(&canonical)?;
         super::object_record::resolve_adopted_link_details(self.paths.root(), &record)
-            .map(|(_, link_dir, _)| link_dir)
+            .map(|(_, link_dir, _, _)| link_dir)
     }
 
     /// Promotes an adopted `links/<key>/node_modules/<pkg>` back to
@@ -2659,7 +3206,7 @@ impl Store {
         let Some(mut record) = super::object_record::read_object_record(&canonical) else {
             return Ok(false);
         };
-        let Some((pkg_dir, _, _)) =
+        let Some((pkg_dir, _, _, _)) =
             super::object_record::resolve_adopted_link_details(self.paths.root(), &record)
         else {
             return Ok(false);
@@ -3015,7 +3562,7 @@ impl Store {
                 {
                     return Ok(false);
                 }
-                let Some((adopted_dir, _, _)) =
+                let Some((adopted_dir, _, _, _)) =
                     super::object_record::resolve_adopted_link_details(prior_paths.root(), &record)
                 else {
                     return Ok(false);
@@ -3870,6 +4417,614 @@ impl Store {
             self.object_integrity_policy,
         )?;
         Ok((object, canonical_sri.to_string(), timings, verification_ms))
+    }
+
+    /// Whether this store configuration supports fused cold extraction
+    /// straight into `links/<graph-key>/node_modules/<pkg>` (independent of
+    /// per-package spec checks).
+    pub fn fused_cold_extract_supported(&self) -> bool {
+        self.uses_direct_link_rename()
+            && self.file_cas.is_none()
+            && self.object_integrity_policy == ObjectIntegrityPolicy::Source
+            && !self.security_analysis_policy.is_enabled()
+            && self
+                .migration_paths
+                .as_ref()
+                .is_none_or(|prior| !super::integrity::is_real_directory(&prior.objects_root()))
+    }
+
+    /// Whether `spec` is eligible for fused cold extraction straight into
+    /// `links/<graph-key>/node_modules/<pkg>`.
+    pub fn can_fuse_cold_extract(&self, spec: &FusedLinkSpec) -> bool {
+        self.fused_cold_extract_supported()
+            && !spec.graph_key.is_unshared()
+            && !spec
+                .deps
+                .iter()
+                .any(|dep| dep.local == spec.graph_key.name())
+    }
+
+    /// Fused cold extraction from owned in-memory tarball bytes straight into
+    /// `links/<graph-key>/` when eligible, falling back transparently to
+    /// standard object extraction when contended, scripted, or already present.
+    pub fn extract_and_populate_link_from_owned_bytes_timed(
+        &self,
+        tarball_bytes: Vec<u8>,
+        canonical_sri: &str,
+        expected_integrity: Option<&str>,
+        spec: &FusedLinkSpec,
+    ) -> Result<FusedExtractResult, LpmError> {
+        if Integrity::parse(canonical_sri)?.algorithm != HashAlgorithm::Sha512 {
+            return Err(LpmError::InvalidIntegrity(
+                "virtual-store object identity must use sha512".to_string(),
+            ));
+        }
+        let expected = expected_integrity
+            .filter(|expected| *expected != canonical_sri)
+            .map(Integrity::parse)
+            .transpose()?;
+        let verification_start = std::time::Instant::now();
+        if let Some(expected) = &expected {
+            expected.verify(&tarball_bytes)?;
+        }
+        let integrity_ms = verification_start.elapsed().as_millis();
+        self.extract_and_populate_fused_input(
+            canonical_sri,
+            TarballInput::OwnedBytes(tarball_bytes),
+            spec,
+            integrity_ms,
+        )
+    }
+
+    /// Fused cold extraction from a spooled tarball file straight into
+    /// `links/<graph-key>/` when eligible, falling back transparently to
+    /// standard object extraction when contended, scripted, or already present.
+    pub fn extract_and_populate_link_from_file_timed(
+        &self,
+        tarball_path: &Path,
+        canonical_sri: &str,
+        expected_integrity: Option<&str>,
+        spec: &FusedLinkSpec,
+    ) -> Result<FusedExtractResult, LpmError> {
+        if Integrity::parse(canonical_sri)?.algorithm != HashAlgorithm::Sha512 {
+            return Err(LpmError::InvalidIntegrity(
+                "virtual-store object identity must use sha512".to_string(),
+            ));
+        }
+        let expected = expected_integrity
+            .filter(|expected| *expected != canonical_sri)
+            .map(Integrity::parse)
+            .transpose()?;
+        let verification_start = std::time::Instant::now();
+        if let Some(expected) = &expected {
+            expected.verify_file(tarball_path)?;
+        }
+        let integrity_ms = verification_start.elapsed().as_millis();
+        let file = std::fs::File::open(tarball_path).map_err(LpmError::Io)?;
+        self.extract_and_populate_fused_input(
+            canonical_sri,
+            TarballInput::File(tarball_file_reader(file)),
+            spec,
+            integrity_ms,
+        )
+    }
+
+    fn extract_and_populate_fused_input(
+        &self,
+        sri: &str,
+        tarball_input: TarballInput<'_>,
+        spec: &FusedLinkSpec,
+        integrity_ms: u128,
+    ) -> Result<FusedExtractResult, LpmError> {
+        if !self.can_fuse_cold_extract(spec) {
+            let (object, stage_timings) = self.extract_object_from_input_with_policy(
+                sri,
+                tarball_input,
+                self.object_integrity_policy,
+            )?;
+            return Ok(FusedExtractResult {
+                object,
+                link_entry: None,
+                source_sri: sri.to_string(),
+                stage_timings,
+                integrity_ms,
+            });
+        }
+
+        let object_dir = self.paths.object_dir(sri)?;
+        let final_dir = self.paths.link_dir(&spec.graph_key);
+        let try_reusable_without_extract = || -> Option<FusedExtractResult> {
+            let reusable = self
+                .reusable_object_with_policy(sri, self.object_integrity_policy)
+                .ok()
+                .flatten()?;
+            Some(FusedExtractResult {
+                object: ExtractedObject {
+                    path: object_dir.clone(),
+                    source_sri: sri.to_string(),
+                    object_integrity: FreshObjectIntegrity::new(reusable.object_integrity),
+                    published_record: None,
+                    published_record_identity: None,
+                },
+                link_entry: None,
+                source_sri: sri.to_string(),
+                stage_timings: StageTimings::default(),
+                integrity_ms,
+            })
+        };
+        if final_dir.symlink_metadata().is_ok()
+            || super::integrity::is_real_directory(&object_dir)
+            || super::object_record::has_object_record(&object_dir)
+        {
+            if let Some(reused) = try_reusable_without_extract() {
+                return Ok(reused);
+            }
+            let (object, stage_timings) = self.extract_object_from_input_with_policy(
+                sri,
+                tarball_input,
+                self.object_integrity_policy,
+            )?;
+            return Ok(FusedExtractResult {
+                object,
+                link_entry: None,
+                source_sri: sri.to_string(),
+                stage_timings,
+                integrity_ms,
+            });
+        }
+
+        let total_link_start = std::time::Instant::now();
+        let build_lock_start = std::time::Instant::now();
+        let entry_lock = self.acquire_build_entry_lock(&spec.graph_key.digest_hex())?;
+        let build_lock_wait_ns = nanos_between(build_lock_start, std::time::Instant::now());
+        if final_dir.symlink_metadata().is_ok() {
+            drop(entry_lock);
+            if let Some(reused) = try_reusable_without_extract() {
+                return Ok(reused);
+            }
+            let (object, stage_timings) = self.extract_object_from_input_with_policy(
+                sri,
+                tarball_input,
+                self.object_integrity_policy,
+            )?;
+            return Ok(FusedExtractResult {
+                object,
+                link_entry: None,
+                source_sri: sri.to_string(),
+                stage_timings,
+                integrity_ms,
+            });
+        }
+
+        // Strict canonical lock order:
+        // `build_entry_lock(own) -> object_move_lock(sri) -> adopt_process_lock(sri)`
+        let Ok(move_write_guard) = self.object_move_lock(sri).try_write() else {
+            drop(entry_lock);
+            let (object, stage_timings) = self.extract_object_from_input_with_policy(
+                sri,
+                tarball_input,
+                self.object_integrity_policy,
+            )?;
+            return Ok(FusedExtractResult {
+                object,
+                link_entry: None,
+                source_sri: sri.to_string(),
+                stage_timings,
+                integrity_ms,
+            });
+        };
+        let Some(adopt_process_lock) = self.try_acquire_object_adopt_lock(sri).ok().flatten()
+        else {
+            drop(move_write_guard);
+            drop(entry_lock);
+            let (object, stage_timings) = self.extract_object_from_input_with_policy(
+                sri,
+                tarball_input,
+                self.object_integrity_policy,
+            )?;
+            return Ok(FusedExtractResult {
+                object,
+                link_entry: None,
+                source_sri: sri.to_string(),
+                stage_timings,
+                integrity_ms,
+            });
+        };
+        if super::integrity::is_real_directory(&object_dir)
+            || super::object_record::has_object_record(&object_dir)
+        {
+            drop(adopt_process_lock);
+            drop(move_write_guard);
+            drop(entry_lock);
+            if let Some(reused) = try_reusable_without_extract() {
+                return Ok(reused);
+            }
+            let (object, stage_timings) = self.extract_object_from_input_with_policy(
+                sri,
+                tarball_input,
+                self.object_integrity_policy,
+            )?;
+            return Ok(FusedExtractResult {
+                object,
+                link_entry: None,
+                source_sri: sri.to_string(),
+                stage_timings,
+                integrity_ms,
+            });
+        }
+
+        if let Some(parent) = final_dir.parent() {
+            ensure_store_tier_dir_locked_once(parent).map_err(|e| {
+                LpmError::Store(format!("failed to create virtual-store links dir: {e}"))
+            })?;
+        }
+        let tmp_dir = tmp_sibling(&final_dir);
+        if tmp_dir.exists() {
+            let _ = lpm_common::remove_path_entry(&tmp_dir);
+        }
+        if let Err(e) = create_tmp_dir_locked(&tmp_dir) {
+            if e.kind() == std::io::ErrorKind::NotFound
+                && let Some(parent) = final_dir.parent()
+            {
+                invalidate_hardened_store_tier(parent);
+                ensure_store_tier_dir_locked_once(parent).map_err(|err| {
+                    LpmError::Store(format!("failed to create virtual-store links dir: {err}"))
+                })?;
+                create_tmp_dir_locked(&tmp_dir).map_err(|err| {
+                    LpmError::Store(format!(
+                        "failed to create virtual-store tmp staging dir: {err}"
+                    ))
+                })?;
+            } else {
+                return Err(LpmError::Store(format!(
+                    "failed to create virtual-store tmp staging dir: {e}"
+                )));
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(dir) = cap_std::fs::Dir::open_ambient_dir(&tmp_dir, cap_std::ambient_authority())
+        {
+            let _ = lpm_common::owner_only::protect_owner_only_directory(&dir);
+        }
+        let _tmp_cleanup = RemoveStagingOnDrop(tmp_dir.clone());
+
+        let node_modules = tmp_dir.join(LINK_NODE_MODULES);
+        std::fs::create_dir_all(&node_modules).map_err(|e| {
+            LpmError::Store(format!(
+                "failed to create virtual-store link node_modules at {}: {e}",
+                node_modules.display()
+            ))
+        })?;
+        let pkg_dir = node_modules.join(spec.graph_key.name());
+        if let Some(parent) = pkg_dir.parent()
+            && parent != node_modules
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                LpmError::Store(format!(
+                    "failed to create virtual-store link package parent at {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        // Create `pkg_dir` at 0o700 so `lpm-extractor` enables private staging
+        // and permissions match `objects/<sri>` identically.
+        create_tmp_dir_locked(&pkg_dir).map_err(|e| {
+            LpmError::Store(format!(
+                "failed to create fused package staging dir at {}: {e}",
+                pkg_dir.display()
+            ))
+        })?;
+
+        let clone_started_nanos = populate_window_start_nanos();
+        let (staged, prepared_cas, mut stage_timings, _) = self.extract_input_into_staging(
+            tarball_input,
+            &pkg_dir,
+            Some((&object_dir, sri)),
+            ObjectIntegrityPolicy::Source,
+        )?;
+
+        let is_scriptless_and_no_skills = pkg_dir.join("skills").symlink_metadata().is_err()
+            && super::warm_index::inspect_package_manifest_is_scriptless(&pkg_dir)
+                .is_some_and(|(scriptless, _)| scriptless);
+
+        if !is_scriptless_and_no_skills {
+            // Package has lifecycle scripts or `skills/`: move `pkg_dir` to an
+            // `objects/` staging dir and delegate to standard `publish_staged_object`
+            // without re-extracting the archive.
+            if let Some(parent) = object_dir.parent() {
+                ensure_store_tier_dir_locked_once(parent).map_err(|e| {
+                    LpmError::Store(format!("failed to create virtual-store objects dir: {e}"))
+                })?;
+            }
+            let objects_tmp = tmp_sibling(&object_dir);
+            let _objects_tmp_cleanup = RemoveStagingOnDrop(objects_tmp.clone());
+            let mut moved_to_objects = true;
+            let mut copied_meta = None;
+            if let Err(err) = rename_entry_with_retry(&pkg_dir, &objects_tmp, &[5, 15, 50]) {
+                moved_to_objects = false;
+                #[cfg(target_os = "linux")]
+                if err.kind() == std::io::ErrorKind::CrossesDevices
+                    && super::fs_util::linux_copy::statfs_type_cached(self.paths.root())
+                        != Some(super::fs_util::linux_copy::OVERLAYFS_SUPER_MAGIC)
+                {
+                    self.linux_direct_link_rename_exdev
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let _ = err;
+                create_tmp_dir_locked(&objects_tmp).map_err(|e| {
+                    LpmError::Store(format!(
+                        "failed to create fallback object staging dir at {}: {e}",
+                        objects_tmp.display()
+                    ))
+                })?;
+                copied_meta = materialize_into_with_integrity(
+                    &pkg_dir,
+                    &objects_tmp,
+                    false,
+                    false,
+                    !self.uses_serialized_volume_metadata(),
+                )?;
+            }
+            let staged_for_publish = if moved_to_objects {
+                staged
+            } else {
+                let meta = match copied_meta {
+                    Some(digests) => digests,
+                    None => compute_tree_metadata_integrities(&objects_tmp)?,
+                };
+                StagedTreeDigests {
+                    integrities: TreeIntegrities {
+                        content: staged.integrities.content,
+                        metadata: meta.metadata,
+                        metadata_no_ctime: meta.metadata_no_ctime,
+                        stats: staged.integrities.stats,
+                        content_schema: staged.integrities.content_schema,
+                    },
+                    clone_preserved: None,
+                }
+            };
+            drop(adopt_process_lock);
+            drop(move_write_guard);
+            drop(entry_lock);
+            let (object, stage_timings) = self.publish_staged_object(
+                &objects_tmp,
+                object_dir,
+                sri,
+                ObjectIntegrityPolicy::Source,
+                staged_for_publish,
+                prepared_cas,
+                stage_timings,
+            )?;
+            return Ok(FusedExtractResult {
+                object,
+                link_entry: None,
+                source_sri: sri.to_string(),
+                stage_timings,
+                integrity_ms,
+            });
+        }
+
+        // Scriptless Source-policy package: write `<sri>.json` ONCE already
+        // pointing at `links/<key>/node_modules/<pkg>`, create sibling symlinks
+        // + single combined `.lpm-link-meta.json`, and atomically publish
+        // `tmp_dir` → `final_dir`.
+        let _fused_materialize_span =
+            tracing::debug_span!(target: "lpm_install_timeline", "link_materialize").entered();
+        let populate_start = std::time::Instant::now();
+        let StagedTreeDigests {
+            integrities: streamed_integrities,
+            clone_preserved,
+        } = staged;
+        let stats = streamed_integrities.stats;
+        stage_timings.file_count = stats.file_count;
+        stage_timings.dir_count = stats.dir_count;
+        stage_timings.symlink_count = stats.symlink_count;
+        stage_timings.unpacked_bytes = stats.unpacked_bytes;
+
+        let object_identity = source_object_integrity(sri);
+        let mut adopted_record = ObjectRecord::new(
+            sri,
+            object_identity.clone(),
+            super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities)
+                .with_clone_preserved(clone_preserved.clone()),
+        );
+        adopted_record.adopted_link_pkg_dir = Some(format!(
+            "{LINKS_DIR}/{}/{LINK_NODE_MODULES}/{}",
+            spec.graph_key.dir_name(),
+            spec.graph_key.name()
+        ));
+        adopted_record.adopted_link_graph_key_digest = Some(spec.graph_key.digest_hex());
+        if let Some(parent) = object_dir.parent() {
+            ensure_store_tier_dir_locked_once(parent).map_err(|e| {
+                LpmError::Store(format!("failed to create virtual-store objects dir: {e}"))
+            })?;
+        }
+        let mut prepared_record = write_object_record_before_publish(&object_dir, &adopted_record)?;
+        let mut replaced_plain_record = None;
+        if !prepared_record.was_created()
+            && !super::integrity::is_real_directory(&object_dir)
+            && let Some(existing) =
+                read_object_record(&object_dir).filter(|r| r.adopted_link_pkg_dir.is_none())
+        {
+            // A concurrent non-fused publisher created a plain `<sri>.json`
+            // before its rename (or crashed) while we hold the exclusive adopt
+            // lock and no `objects/<sri>` directory exists yet. Claim adoption
+            // atomically so sibling keys for this SRI can always resolve it,
+            // saving the plain record so rollback restores it instead of
+            // leaving a blocked publisher without its pre-publish record.
+            prepared_record = replace_object_record_prepared(&object_dir, &adopted_record)?;
+            replaced_plain_record = Some(existing);
+        }
+        let did_adopt = prepared_record.was_created();
+
+        struct FusedAdoptedRecordGuard<'a> {
+            object_dir: &'a Path,
+            prepared: &'a super::object_record::PreparedObjectRecord,
+            replaced_plain_record: Option<ObjectRecord>,
+            armed: bool,
+        }
+        impl Drop for FusedAdoptedRecordGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed && !self.object_dir.exists() && self.prepared.created_record_intact()
+                {
+                    if let Some(original) = self.replaced_plain_record.as_ref() {
+                        let _ = replace_object_record(self.object_dir, original);
+                    } else {
+                        remove_object_record_best_effort(self.object_dir);
+                    }
+                }
+            }
+        }
+        let mut record_guard = FusedAdoptedRecordGuard {
+            object_dir: &object_dir,
+            prepared: &prepared_record,
+            replaced_plain_record,
+            armed: did_adopt,
+        };
+
+        let symlink_start = std::time::Instant::now();
+        let mut ensured_scopes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        #[cfg(unix)]
+        let open_node_modules_fd = if !spec.deps.is_empty() {
+            open_dir_nofollow_cloexec(&node_modules).ok()
+        } else {
+            None
+        };
+        for dep in &spec.deps {
+            #[cfg(unix)]
+            if let Some(ref dir_fd) = open_node_modules_fd {
+                create_sibling_symlink_at(
+                    dir_fd,
+                    &node_modules,
+                    dep,
+                    &spec.graph_key,
+                    &mut ensured_scopes,
+                )?;
+                continue;
+            }
+            create_sibling_symlink(&node_modules, dep, &spec.graph_key, &mut ensured_scopes)?;
+        }
+        #[cfg(unix)]
+        drop(open_node_modules_fd);
+        let symlink_ms = symlink_start.elapsed().as_millis();
+
+        let snapshot_start = std::time::Instant::now();
+        let populated_after_nanos =
+            (self.records_clone_change_times() && self.trusts_clone_guards() && did_adopt)
+                .then_some(clone_started_nanos);
+        let embedded_snapshot = build_link_tree_snapshot_with_fine_ctime(
+            &pkg_dir,
+            &TreeIntegrities {
+                content: object_identity.clone(),
+                metadata: streamed_integrities.metadata,
+                metadata_no_ctime: streamed_integrities.metadata_no_ctime,
+                stats: ObjectTreeStats::default(),
+                content_schema: TreeContentSchema::SequentialV1,
+            },
+            self.clone_trust().non_racy_guard,
+            populated_after_nanos,
+            did_adopt,
+        );
+        let snapshot_ms = snapshot_start.elapsed().as_millis();
+
+        let sidecar_dir_relpath = self.paths.relative_object_path(sri)?;
+        let mut deps_meta: Vec<LinkMetaDep> = Vec::with_capacity(spec.deps.len());
+        for dep in &spec.deps {
+            deps_meta.push(dep.clone().into_meta_dep());
+        }
+        let mut sidecar = LinkMeta::new(
+            &spec.graph_key,
+            sri,
+            &sidecar_dir_relpath,
+            deps_meta,
+            Arc::clone(&spec.platform),
+        )
+        .with_tree_snapshot(Some(embedded_snapshot));
+        let sidecar_start = std::time::Instant::now();
+        let snapshot_is_embedded = sidecar.write_to_with_snapshot_fallback(&tmp_dir, true)?;
+        let sidecar_ms = sidecar_start.elapsed().as_millis();
+
+        let rename_start = std::time::Instant::now();
+        rename_entry_with_retry(&tmp_dir, &final_dir, &[5, 15, 50, 150]).map_err(|e| {
+            LpmError::Store(format!(
+                "failed to atomically install fused virtual-store link entry at {}: {e}",
+                final_dir.display()
+            ))
+        })?;
+        let renamed = std::time::Instant::now();
+        let rename_ms = renamed.duration_since(rename_start).as_millis();
+        record_guard.armed = false;
+        drop(record_guard);
+
+        let mut adopted_record_ok = did_adopt;
+        let mut published_record_identity = did_adopt
+            .then(|| prepared_record.created_identity())
+            .flatten();
+        if did_adopt
+            && !super::integrity::is_real_directory(&object_dir)
+            && !prepared_record.created_record_intact()
+        {
+            match replace_object_record_with_identity(&object_dir, &adopted_record) {
+                Ok(id) => {
+                    published_record_identity = id;
+                }
+                Err(_) => {
+                    adopted_record_ok = false;
+                    published_record_identity = None;
+                }
+            }
+        }
+
+        // Capture publication stamps while still holding `entry_lock`,
+        // `move_write_guard`, and `adopt_process_lock` so the captured
+        // `object_record_stamp` and entry stamps reflect our verified state
+        // before any concurrent process can mutate or adopt `sri`.
+        self.queue_cold_warm_link_entry(
+            &spec.graph_key,
+            &final_dir,
+            sri,
+            &spec.deps,
+            true,
+            adopted_record_ok,
+            snapshot_is_embedded,
+        );
+        drop(adopt_process_lock);
+        drop(move_write_guard);
+        drop(entry_lock);
+
+        let object_integrity =
+            FreshObjectIntegrity::new(VerifiedObjectIntegrity::new_source(object_identity))
+                .with_clone_preserved(clone_preserved);
+        let object = ExtractedObject {
+            path: object_dir,
+            source_sri: sri.to_string(),
+            object_integrity,
+            published_record: adopted_record_ok.then(|| Arc::new(adopted_record)),
+            published_record_identity,
+        };
+        let link_entry = LinkEntry {
+            link_dir: final_dir,
+            freshly_populated: true,
+            sidecar: Some(sidecar),
+            timings: LinkEntryTimings {
+                total_ms: renamed.duration_since(total_link_start).as_millis(),
+                symlink_ms,
+                snapshot_ms,
+                sidecar_ms,
+                rename_ms,
+                build_lock_wait_ns,
+                populate_ns: nanos_between(populate_start, renamed),
+                adopted_preclone: did_adopt,
+                ..LinkEntryTimings::default()
+            },
+        };
+        Ok(FusedExtractResult {
+            object,
+            link_entry: Some(link_entry),
+            source_sri: sri.to_string(),
+            stage_timings,
+            integrity_ms,
+        })
     }
 
     fn extract_object_with_timings_and_policy(
@@ -5492,6 +6647,7 @@ impl Store {
                             false,
                             false,
                             adopted_precheck.as_ref(),
+                            lock_held,
                         );
                     }
                     return Ok(entry);
@@ -5543,6 +6699,7 @@ impl Store {
                                         false,
                                         false,
                                         None,
+                                        true,
                                     );
                                 }
                                 return Ok(entry);
@@ -5585,6 +6742,7 @@ impl Store {
                                     false,
                                     false,
                                     None,
+                                    true,
                                 );
                             }
                             return Ok(entry);
@@ -5827,7 +6985,7 @@ impl Store {
                 _adopted_source_read_lock = None;
                 None
             } else {
-                let Some((adopted_dir, _, adopted_key_digest)) =
+                let Some((adopted_dir, _, adopted_key_digest, _)) =
                     super::object_record::resolve_adopted_link_details(self.paths.root(), &record)
                 else {
                     if pre_acquired_digest.is_some() {
@@ -6107,7 +7265,15 @@ impl Store {
             &platform,
         );
 
-        let (sidecar, object_integrity, did_direct_rename, materialized_metadata) = match result {
+        let (
+            mut sidecar,
+            object_integrity,
+            did_direct_rename,
+            materialized_metadata,
+            has_layout_override,
+            has_snapshot,
+            mut snapshot_is_embedded,
+        ) = match result {
             Ok(populated) => {
                 populated.timings.record_into(&mut timings);
                 if let Some(guard) = rename_guard.as_mut() {
@@ -6122,6 +7288,9 @@ impl Store {
                     populated.object_integrity,
                     populated.did_direct_rename,
                     populated.materialized_metadata,
+                    populated.has_layout_override,
+                    populated.has_snapshot,
+                    populated.snapshot_is_embedded,
                 )
             }
             Err(e) => {
@@ -6143,11 +7312,17 @@ impl Store {
                 if hook(&staging_pkg_dir, pristine_for_hook)? {
                     post_stage_modified = true;
                     let actual_patched = compute_object_tree_integrities(&staging_pkg_dir)?;
-                    write_tree_snapshot_with_layout_content(
-                        &tmp_dir,
+                    sidecar.set_tree_snapshot(Some(build_tree_snapshot_with_layout_content(
                         &object_integrity,
                         &actual_patched,
-                    )?;
+                    )));
+                    snapshot_is_embedded =
+                        sidecar.write_to_with_snapshot_fallback(&tmp_dir, true)?;
+                    if snapshot_is_embedded {
+                        let _ = std::fs::remove_file(
+                            tmp_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME),
+                        );
+                    }
                 }
                 Ok(())
             })();
@@ -6218,6 +7393,7 @@ impl Store {
         timings.rename_ms = renamed.duration_since(rename_start).as_millis();
         match rename_result {
             Ok(()) => {
+                let mut adopted_record_ok = did_direct_rename;
                 if let Some(guard) = rename_guard.as_mut() {
                     guard.disarm();
                     // Post-publish verification under the exclusive per-SRI
@@ -6232,7 +7408,8 @@ impl Store {
                                 && read_object_record(&object_dir).as_ref()
                                     == Some(&guard.adopted_record));
                         if !record_intact {
-                            let _ = replace_object_record(&object_dir, &guard.adopted_record);
+                            adopted_record_ok =
+                                replace_object_record(&object_dir, &guard.adopted_record).is_ok();
                         }
                     }
                 } else if replacing
@@ -6248,23 +7425,26 @@ impl Store {
                         Some(new_meta.metadata_no_ctime);
                     let _ = replace_object_record(&object_dir, &self_record);
                 }
-                drop(adopt_process_lock);
-                drop(move_write_guard);
                 if !local_source
                     && !stale_entry
                     && !require_layout_snapshot
+                    && !post_stage_modified
+                    && !has_layout_override
+                    && has_snapshot
                     && policy == ObjectIntegrityPolicy::Source
                 {
-                    self.record_warm_link_entry(
+                    self.queue_cold_warm_link_entry(
                         &graph_key,
                         &final_dir,
                         &source_sri,
                         &deps,
-                        true,
                         known_scriptless,
-                        None,
+                        adopted_record_ok,
+                        snapshot_is_embedded,
                     );
                 }
+                drop(adopt_process_lock);
+                drop(move_write_guard);
                 Ok(LinkEntry {
                     link_dir: final_dir,
                     freshly_populated: true,
@@ -6625,7 +7805,7 @@ impl Store {
         if built.symlink_metadata().is_ok() || has_local_source_sentinel(&object_dir) {
             return Ok(None);
         }
-        let snapshot = read_tree_snapshot(link_dir);
+        let snapshot = read_link_tree_snapshot(link_dir);
         let self_adopted_record = if !super::integrity::is_real_directory(&object_dir) {
             read_object_record(&object_dir).filter(|record| {
                 record.source_sri == source_sri
@@ -6830,7 +8010,7 @@ impl Store {
         policy: ObjectIntegrityPolicy,
     ) -> Result<String, LpmError> {
         let link_dir = self.paths.link_dir(key);
-        if let Some(snapshot) = read_tree_snapshot(&link_dir) {
+        if let Some(snapshot) = read_link_tree_snapshot(&link_dir) {
             return Ok(snapshot.content_integrity);
         }
         if !is_complete_link_entry(&link_dir, key) {
@@ -6850,7 +8030,7 @@ impl Store {
             return Ok(source_object_integrity(&meta.source_sri));
         }
         let actual = compute_object_tree_integrities(&package_dir)?;
-        write_tree_snapshot_best_effort(&link_dir, &actual);
+        write_link_tree_snapshot_best_effort(&link_dir, &package_dir, &actual, false);
         Ok(actual.content)
     }
 
@@ -7831,6 +9011,9 @@ struct PopulateIntoResult {
     timings: PopulateIntoTimings,
     did_direct_rename: bool,
     materialized_metadata: Option<TreeMetadataDigests>,
+    has_layout_override: bool,
+    has_snapshot: bool,
+    snapshot_is_embedded: bool,
 }
 
 #[derive(Default)]
@@ -8000,14 +9183,14 @@ fn populate_into(
     let snapshot_start = std::time::Instant::now();
     let object_integrity = object_integrity.into_owned();
     let mut published_metadata: Option<TreeMetadataDigests> = None;
-    if package_tree_changed {
+    let embedded_snapshot = if package_tree_changed {
         let layout_integrities = compute_object_tree_integrities(&pkg_dir)?;
-        write_tree_snapshot_with_layout_content_unpublished(
-            tmp_dir,
+        Some(build_tree_snapshot_with_layout_content(
             &object_integrity,
             &layout_integrities,
-        )?;
+        ))
     } else {
+        let mut clone_snapshot = None;
         let package_metadata = match materialized_metadata_integrity {
             Some(integrity) => Some(integrity),
             None => match object
@@ -8022,17 +9205,19 @@ fn populate_into(
                 })
                 .flatten()
             {
-                Some(preserved)
-                    if write_clone_preserved_link_snapshot_unpublished(
-                        tmp_dir,
+                Some(preserved) => {
+                    if let Some(snap) = build_clone_preserved_link_snapshot(
                         &pkg_dir,
                         &object_integrity,
                         &preserved,
                         clone_started_nanos,
                         object.records_clone_guard,
-                    )? =>
-                {
-                    None
+                    ) {
+                        clone_snapshot = Some(snap);
+                        None
+                    } else {
+                        Some(compute_tree_metadata_integrities(&pkg_dir)?)
+                    }
                 }
                 _ => Some(compute_tree_metadata_integrities(&pkg_dir)?),
             },
@@ -8049,8 +9234,7 @@ fn populate_into(
                 && object.policy == ObjectIntegrityPolicy::Source
                 && (did_direct_rename || super::object_record::has_object_record(object.dir)))
             .then_some(clone_started_nanos);
-            write_link_tree_snapshot_unpublished_with_fine_ctime(
-                tmp_dir,
+            Some(build_link_tree_snapshot_with_fine_ctime(
                 &pkg_dir,
                 &TreeIntegrities {
                     content: object_integrity.clone(),
@@ -8062,31 +9246,41 @@ fn populate_into(
                 object.records_strict_guard,
                 populated_after_nanos,
                 did_direct_rename,
-            )?;
+            ))
+        } else {
+            clone_snapshot
         }
-    }
+    };
     timings.snapshot_ms = snapshot_start.elapsed().as_millis();
 
-    // Stage the sidecar BEFORE the rename so the published entry is
-    // never observable without its metadata.
+    // Stage the sidecar (with the embedded tree snapshot) BEFORE the rename so
+    // the published entry is never observable without its metadata and only a
+    // single JSON file is created per link entry.
     let mut deps_meta: Vec<LinkMetaDep> = Vec::with_capacity(deps.len());
     for dep in deps {
         deps_meta.push(dep.clone().into_meta_dep());
     }
-    let sidecar = LinkMeta::new(
+    let has_layout_override = package_tree_changed
+        || embedded_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.layout_content_integrity.is_some());
+    let has_snapshot = embedded_snapshot.is_some();
+    let mut sidecar = LinkMeta::new(
         graph_key,
         object.source_sri,
         object.sidecar_relpath,
         deps_meta,
         Arc::clone(platform),
     )
-    .with_tree_digest(object.tree_digest.map(str::to_owned));
+    .with_tree_digest(object.tree_digest.map(str::to_owned))
+    .with_tree_snapshot(embedded_snapshot);
     // `tmp_dir` is the unpublished staging dir; the outer rename in
     // `populate_link_entry` is the visibility boundary, so we can skip the
     // tmp+rename dance and write the sidecar straight in. See
-    // [`LinkMeta::write_to_unpublished`] for the atomicity contract.
+    // [`LinkMeta::write_to_with_snapshot_fallback`] for the atomicity & size
+    // cap contract.
     let sidecar_start = std::time::Instant::now();
-    sidecar.write_to_unpublished(tmp_dir)?;
+    let snapshot_is_embedded = sidecar.write_to_with_snapshot_fallback(tmp_dir, true)?;
     timings.sidecar_ms = sidecar_start.elapsed().as_millis();
 
     Ok(PopulateIntoResult {
@@ -8095,6 +9289,9 @@ fn populate_into(
         timings,
         did_direct_rename,
         materialized_metadata: published_metadata,
+        has_layout_override,
+        has_snapshot,
+        snapshot_is_embedded,
     })
 }
 
@@ -8631,7 +9828,7 @@ fn apply_deferred_link_snapshot_heal(
             // A write into the package that began after the unlocked walk
             // removed the snapshot that walk read, so the walk no longer
             // vouches for the tree: check again under the lock instead.
-            if read_tree_snapshot(dir).as_ref() != Some(snapshot.as_ref()) {
+            if read_link_tree_snapshot(dir).as_ref() != Some(snapshot.as_ref()) {
                 return Ok(None);
             }
             if read_shallow_package_guard(package_dir)
@@ -8658,7 +9855,7 @@ fn apply_deferred_link_snapshot_heal(
             }
         }
         DeferredLinkSnapshotHeal::DropGuard { snapshot } => {
-            if read_tree_snapshot(dir).as_ref() != Some(snapshot.as_ref())
+            if read_link_tree_snapshot(dir).as_ref() != Some(snapshot.as_ref())
                 || drop_link_snapshot_guard(dir, snapshot).is_err()
             {
                 return Ok(None);
@@ -8805,18 +10002,23 @@ fn link_entry_is_reusable(
     pkg_probe.push(LINK_BUILD_MARKER);
     let source_shallow_eligible = source_policy && pkg_probe.symlink_metadata().is_err();
     // Fast path for `first-warm` self-adopted entries: verify that the
-    // on-disk snapshot file stamp is unchanged since prevalidation and re-check
+    // embedded or on-disk snapshot is unchanged since prevalidation and re-check
     // the live shallow guard (reusing `prechecked_pkg_json_meta` — 1 `lstat`),
-    // avoiding re-reading and re-parsing `.lpm-tree-snapshot.json`.
+    // avoiding extra reads and parses.
     if source_shallow_eligible
         && !require_layout_snapshot
         && let Some(precheck) = adopted_precheck
         && precheck.snapshot.content_integrity == expected.as_ref()
         && precheck.snapshot.layout_content_integrity.is_none()
         && precheck.snapshot.metadata_basis == MetadataBasis::Strict
-        && super::warm_index::FileStamp::from_file_path(
-            &dir.join(super::integrity::TREE_SNAPSHOT_FILENAME),
-        ) == Some(precheck.snapshot_stamp)
+        && if precheck.snapshot_embedded {
+            sidecar.tree_snapshot.as_ref() == Some(&precheck.snapshot)
+        } else {
+            sidecar.tree_snapshot.is_none()
+                && super::warm_index::FileStamp::from_file_path(
+                    &dir.join(super::integrity::TREE_SNAPSHOT_FILENAME),
+                ) == Some(precheck.snapshot_stamp)
+        }
         && let Some(recorded) = precheck.snapshot.shallow_guard()
         && let Some(live_guard) = read_shallow_package_guard_with_pkg_json_meta(
             &package_dir,
@@ -8833,7 +10035,11 @@ fn link_entry_is_reusable(
     // policy, so restored-store ctime relaxation only applies when this entry's
     // effective policy is Source.
     let trust_restored = source_policy && trust_restored_store_enabled(policy);
-    let existing_snapshot = read_tree_snapshot(dir);
+    let existing_snapshot = sidecar
+        .tree_snapshot
+        .as_ref()
+        .cloned()
+        .or_else(|| read_tree_snapshot(dir));
     if let Some(snapshot) = existing_snapshot.as_ref()
         && snapshot.content_integrity == expected.as_ref()
         && (!require_layout_snapshot || snapshot.layout_content_integrity.is_some())

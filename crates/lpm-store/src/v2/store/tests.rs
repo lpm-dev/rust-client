@@ -730,17 +730,17 @@ fn populate_link_entry_refreshes_missing_tree_snapshot_on_reuse() {
     let first = store
         .populate_link_entry_inner(request(), None, None, ObjectIntegrityPolicy::Tree)
         .unwrap();
-    let snapshot_path = first.link_dir.join(TREE_SNAPSHOT_FILENAME);
-    assert!(snapshot_path.is_file());
+    assert!(read_link_tree_snapshot(&first.link_dir).is_some());
 
-    std::fs::remove_file(&snapshot_path).unwrap();
+    assert!(crate::v2::integrity::forget_link_tree_snapshot(&first.link_dir).unwrap());
+    assert!(read_link_tree_snapshot(&first.link_dir).is_none());
     let second = store
         .populate_link_entry_inner(request(), None, None, ObjectIntegrityPolicy::Tree)
         .unwrap();
 
     assert!(!second.freshly_populated);
     assert!(
-        snapshot_path.is_file(),
+        read_link_tree_snapshot(&first.link_dir).is_some(),
         "reusable link entries must refresh missing metadata snapshots"
     );
 }
@@ -770,8 +770,7 @@ fn link_entry_content_integrity_keys_a_link_without_a_snapshot_by_its_source_wit
         },
     )
     .unwrap();
-    let snapshot_path = entry.link_dir.join(TREE_SNAPSHOT_FILENAME);
-    std::fs::remove_file(&snapshot_path).unwrap();
+    assert!(crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir).unwrap());
 
     let integrity = store
         .link_entry_content_integrity_with_policy(&key, ObjectIntegrityPolicy::Source)
@@ -779,7 +778,7 @@ fn link_entry_content_integrity_keys_a_link_without_a_snapshot_by_its_source_wit
 
     assert_eq!(integrity, source_object_integrity(&sri));
     assert!(
-        !snapshot_path.exists(),
+        read_link_tree_snapshot(&entry.link_dir).is_none(),
         "keying must not vouch for a tree an in-place write may have left partway"
     );
 }
@@ -1380,7 +1379,7 @@ fn populate_link_entry_source_policy_keeps_local_source_tree_integrity() {
         .unwrap();
 
     assert_eq!(
-        read_tree_snapshot(&entry.link_dir)
+        read_link_tree_snapshot(&entry.link_dir)
             .unwrap()
             .content_integrity,
         tree_integrity
@@ -1690,7 +1689,7 @@ fn a_store_distrusting_clone_guards_records_no_guard_for_an_entry_that_takes_a_c
         .unwrap();
 
     assert!(entry.timings.adopted_preclone);
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     assert_eq!(snapshot.metadata_basis, MetadataBasis::Strict);
     assert!(snapshot.shallow_guard().is_none());
     store.finish_link_preclones();
@@ -1713,7 +1712,7 @@ fn a_store_trusting_clone_guards_records_a_guard_for_an_entry_that_takes_a_copy(
         .unwrap();
 
     assert!(entry.timings.adopted_preclone);
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     assert!(snapshot.shallow_guard().is_some());
     store.finish_link_preclones();
 }
@@ -4802,7 +4801,7 @@ fn registry_object_preserves_local_source_filename_under_source_policy() {
         b"registry package content\n"
     );
     assert_eq!(
-        read_tree_snapshot(&entry.link_dir)
+        read_link_tree_snapshot(&entry.link_dir)
             .unwrap()
             .content_integrity,
         source_object_integrity(&sri)
@@ -5851,7 +5850,7 @@ fn populate_link_entry_source_policy_uses_source_integrity_snapshot() {
         )
         .unwrap();
 
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     assert_eq!(snapshot.content_integrity, source_object_integrity(&sri));
     assert!(
         entry
@@ -5899,7 +5898,7 @@ fn populate_link_entry_source_policy_migrates_legacy_tree_object_before_snapshot
         source_object_integrity(&sri)
     );
     assert_eq!(
-        read_tree_snapshot(&entry.link_dir)
+        read_link_tree_snapshot(&entry.link_dir)
             .unwrap()
             .content_integrity,
         source_object_integrity(&sri)
@@ -5941,7 +5940,7 @@ fn populate_link_entry_tree_policy_migrates_source_object_before_snapshot() {
         source_object_integrity(&sri)
     );
     assert_eq!(
-        read_tree_snapshot(&entry.link_dir)
+        read_link_tree_snapshot(&entry.link_dir)
             .unwrap()
             .content_integrity,
         read_object_integrity(&object.path).unwrap()
@@ -5973,7 +5972,7 @@ fn populate_link_entry_source_policy_migrates_legacy_tree_snapshot_without_repop
     let first = store
         .populate_link_entry_inner(request(), None, None, ObjectIntegrityPolicy::Tree)
         .unwrap();
-    let legacy_snapshot = read_tree_snapshot(&first.link_dir).unwrap();
+    let legacy_snapshot = read_link_tree_snapshot(&first.link_dir).unwrap();
     assert_ne!(
         legacy_snapshot.content_integrity,
         source_object_integrity(&sri)
@@ -5989,7 +5988,7 @@ fn populate_link_entry_source_policy_migrates_legacy_tree_snapshot_without_repop
         "valid legacy tree-snapshot link entries should be migrated in place"
     );
     assert_eq!(
-        read_tree_snapshot(&second.link_dir)
+        read_link_tree_snapshot(&second.link_dir)
             .unwrap()
             .content_integrity,
         source_object_integrity(&sri)
@@ -8021,7 +8020,7 @@ fn source_policy_reuses_link_entry_via_shallow_guard_and_skips_fresh_touch() {
 
     let first = store.populate_link_entry(request()).unwrap();
     assert!(first.freshly_populated);
-    let snapshot = read_tree_snapshot(&first.link_dir).expect("tree snapshot");
+    let snapshot = read_link_tree_snapshot(&first.link_dir).expect("tree snapshot");
     assert!(
         snapshot.shallow_guard().is_some(),
         "fresh link snapshot must record shallow guard fields"
@@ -8307,7 +8306,7 @@ fn shallow_guard_refresh_skips_rewriting_snapshot_while_mtimes_are_racily_clean(
         .unwrap();
     let pkg_dir = link_entry_package_dir(&first.link_dir, &key);
     let snapshot_path = first.link_dir.join(TREE_SNAPSHOT_FILENAME);
-    let initial_snapshot = read_tree_snapshot(&first.link_dir).unwrap();
+    let initial_snapshot = read_link_tree_snapshot(&first.link_dir).unwrap();
     let initial_captured = initial_snapshot.snapshot_captured_at_nanos;
 
     let initial_metadata =
@@ -8322,7 +8321,7 @@ fn shallow_guard_refresh_skips_rewriting_snapshot_while_mtimes_are_racily_clean(
         Some(&initial_metadata.metadata_no_ctime),
     );
     assert_eq!(
-        read_tree_snapshot(&first.link_dir)
+        read_link_tree_snapshot(&first.link_dir)
             .unwrap()
             .snapshot_captured_at_nanos,
         initial_captured
@@ -8344,7 +8343,7 @@ fn shallow_guard_refresh_skips_rewriting_snapshot_while_mtimes_are_racily_clean(
         &aged_metadata.metadata,
         Some(&aged_metadata.metadata_no_ctime),
     );
-    let updated = read_tree_snapshot(&first.link_dir).unwrap();
+    let updated = read_link_tree_snapshot(&first.link_dir).unwrap();
     assert!(
         updated
             .shallow_guard()
@@ -8395,7 +8394,7 @@ fn link_entry_reuses_and_heals_snapshot_after_ctime_change_without_recreating_lo
         .unwrap();
     assert!(first.freshly_populated);
     let pkg_dir = link_entry_package_dir(&first.link_dir, &key);
-    let initial_snapshot = read_tree_snapshot(&first.link_dir).unwrap();
+    let initial_snapshot = read_link_tree_snapshot(&first.link_dir).unwrap();
     assert!(initial_snapshot.metadata_integrity_no_ctime.is_some());
 
     // Remove the build-entry lock file to simulate a restored cache without
@@ -8447,7 +8446,7 @@ fn link_entry_reuses_and_heals_snapshot_after_ctime_change_without_recreating_lo
         "snapshot healing after ctime drift must synchronize through {}",
         lock_path.display()
     );
-    let healed_snapshot = read_tree_snapshot(&first.link_dir).unwrap();
+    let healed_snapshot = read_link_tree_snapshot(&first.link_dir).unwrap();
     assert_eq!(
         healed_snapshot.metadata_integrity,
         compute_tree_metadata_integrity(&pkg_dir).unwrap(),
@@ -8493,7 +8492,7 @@ fn trust_restored_store_never_poisons_strict_metadata_and_is_ignored_under_tree_
     let pkg_dir = link_entry_package_dir(&first.link_dir, &key);
     let index_path = pkg_dir.join("index.js");
     let orig_mtime = std::fs::metadata(&index_path).unwrap().modified().unwrap();
-    let orig_snapshot = read_tree_snapshot(&first.link_dir).unwrap();
+    let orig_snapshot = read_link_tree_snapshot(&first.link_dir).unwrap();
 
     // Same-length tamper with preserved mtime (ctime changes), in a store
     // restored from an archive, which gives the package root new change
@@ -8521,7 +8520,7 @@ fn trust_restored_store_never_poisons_strict_metadata_and_is_ignored_under_tree_
             .unwrap();
         assert!(!trusted.freshly_populated);
         assert_eq!(
-            read_tree_snapshot(&first.link_dir)
+            read_link_tree_snapshot(&first.link_dir)
                 .unwrap()
                 .metadata_integrity,
             orig_snapshot.metadata_integrity,
@@ -8638,7 +8637,7 @@ fn trust_restored_store_matches_whole_second_tar_round_trip() {
         })
         .unwrap();
     let pkg_dir = link_entry_package_dir(&first.link_dir, &key);
-    let orig_snapshot = read_tree_snapshot(&first.link_dir).unwrap();
+    let orig_snapshot = read_link_tree_snapshot(&first.link_dir).unwrap();
 
     // Archive and extract with standard ustar/GNU tar (truncating subsecond mtimes
     // to whole seconds and creating fresh directory inodes + ctimes).
@@ -8814,16 +8813,10 @@ fn link_with_deferred_guard_heal() -> (
     .unwrap();
     std::fs::set_times(&pkg_dir, std::fs::FileTimes::new().set_modified(old)).unwrap();
     let aged_metadata = crate::v2::tree_hash::compute_tree_metadata_integrities(&pkg_dir).unwrap();
-    let mut snapshot = read_tree_snapshot(&first.link_dir).unwrap();
+    let mut snapshot = read_link_tree_snapshot(&first.link_dir).unwrap();
     snapshot.metadata_integrity = aged_metadata.metadata.clone();
     snapshot.metadata_integrity_no_ctime = Some(aged_metadata.metadata_no_ctime.clone());
-    std::fs::write(
-        first
-            .link_dir
-            .join(crate::v2::integrity::TREE_SNAPSHOT_FILENAME),
-        serde_json::to_vec(&snapshot).unwrap(),
-    )
-    .unwrap();
+    crate::v2::integrity::write_link_snapshot_value(&first.link_dir, &snapshot).unwrap();
     let observed_guard = crate::v2::integrity::read_shallow_package_guard(&pkg_dir).unwrap();
     assert!(observed_guard.is_non_racy());
     let heal = DeferredLinkSnapshotHeal::ShallowGuard {
@@ -8848,7 +8841,7 @@ fn deferred_shallow_guard_heal_stamps_observed_guard_and_rejects_mutation() {
             .unwrap()
             .is_some()
     );
-    let healed = read_tree_snapshot(&first.link_dir).unwrap();
+    let healed = read_link_tree_snapshot(&first.link_dir).unwrap();
     assert_eq!(healed.shallow_guard(), Some(observed_guard));
 
     // Mutating package.json invalidates the observed guard and falls back to full verification.
@@ -8879,7 +8872,7 @@ fn a_deferred_guard_heal_is_dropped_once_a_write_into_the_package_has_begun() {
 
     assert!(applied.is_none());
     assert!(
-        read_tree_snapshot(&first.link_dir).is_none(),
+        read_link_tree_snapshot(&first.link_dir).is_none(),
         "the heal must not put back a snapshot for a tree it no longer vouches for"
     );
 }
@@ -8926,7 +8919,9 @@ fn clone_preserved_fixture(
         .unwrap();
     if policy == ObjectIntegrityPolicy::Source {
         assert_eq!(
-            read_tree_snapshot(&entry.link_dir).unwrap().metadata_basis,
+            read_link_tree_snapshot(&entry.link_dir)
+                .unwrap()
+                .metadata_basis,
             MetadataBasis::ClonePreserved,
             "clone tests need the temporary directory on APFS"
         );
@@ -8958,7 +8953,7 @@ fn a_cloned_link_records_its_objects_clone_preserved_digests() {
     let (_dir, _store, object, _, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
 
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     let object_digests = read_object_tree_snapshot(&object.path)
         .unwrap()
         .clone_preserved
@@ -8994,7 +8989,7 @@ fn a_link_cloned_from_a_reused_object_records_the_digests_from_its_record() {
 
     let entry = repopulate(&fresh_process, &object, &sri, &other_key);
 
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     let recorded = read_object_record(&object.path)
         .unwrap()
         .tree_snapshot
@@ -9009,13 +9004,13 @@ fn a_link_cloned_from_a_reused_object_records_the_digests_from_its_record() {
 fn a_cloned_link_is_reused_while_unchanged_without_rewriting_its_snapshot() {
     let (_dir, store, object, sri, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
-    let before = read_tree_snapshot(&entry.link_dir).unwrap();
+    let before = read_link_tree_snapshot(&entry.link_dir).unwrap();
     assert_eq!(before.metadata_basis, MetadataBasis::ClonePreserved);
 
     let reused = repopulate(&store, &object, &sri, &key);
 
     assert!(!reused.freshly_populated);
-    assert_eq!(read_tree_snapshot(&entry.link_dir).unwrap(), before);
+    assert_eq!(read_link_tree_snapshot(&entry.link_dir).unwrap(), before);
 }
 
 #[cfg(unix)]
@@ -9035,7 +9030,7 @@ fn edit_keeping_size_and_mtime(path: &Path, bytes: &[u8]) {
 fn a_cloned_links_tree_check_catches_an_edit_kept_to_its_size_and_mtime() {
     let (_dir, _store, _object, _, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
     edit_keeping_size_and_mtime(
         &pkg_dir.join("lib/index.js"),
@@ -9068,7 +9063,7 @@ fn a_cloned_link_with_an_unchanged_package_root_is_reused_without_walking_its_tr
     let _trust = crate::v2::override_trust_restored_store_for_test(Some(false));
     let (_dir, store, object, sri, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
-    let before = read_tree_snapshot(&entry.link_dir).unwrap();
+    let before = read_link_tree_snapshot(&entry.link_dir).unwrap();
     let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
     // Only a walk of the tree sees this edit.
     edit_keeping_size_and_mtime(
@@ -9083,7 +9078,7 @@ fn a_cloned_link_with_an_unchanged_package_root_is_reused_without_walking_its_tr
         std::fs::read(pkg_dir.join("lib/index.js")).unwrap(),
         b"module.exports = 'disabled';\n"
     );
-    assert_eq!(read_tree_snapshot(&entry.link_dir).unwrap(), before);
+    assert_eq!(read_link_tree_snapshot(&entry.link_dir).unwrap(), before);
 }
 
 #[cfg(target_os = "macos")]
@@ -9173,12 +9168,12 @@ fn trusted_strict_link() -> (
     let metadata = crate::v2::tree_hash::compute_tree_metadata_integrities(&pkg_dir).unwrap();
     crate::v2::integrity::refresh_link_snapshot_shallow_guard_with_guard_best_effort(
         &entry.link_dir,
-        &read_tree_snapshot(&entry.link_dir).unwrap(),
+        &read_link_tree_snapshot(&entry.link_dir).unwrap(),
         &metadata.metadata,
         Some(&metadata.metadata_no_ctime),
         guard,
     );
-    let trusted = read_tree_snapshot(&entry.link_dir).unwrap();
+    let trusted = read_link_tree_snapshot(&entry.link_dir).unwrap();
     assert_eq!(trusted.metadata_basis, MetadataBasis::Strict);
     assert!(
         trusted
@@ -9278,7 +9273,9 @@ fn a_link_whose_snapshot_was_forgotten_is_kept_after_a_content_check_when_unchan
 
     assert!(!reused.freshly_populated);
     assert_eq!(
-        read_tree_snapshot(&entry.link_dir).unwrap().metadata_basis,
+        read_link_tree_snapshot(&entry.link_dir)
+            .unwrap()
+            .metadata_basis,
         MetadataBasis::Strict
     );
 }
@@ -9305,7 +9302,7 @@ fn forgetting_a_link_snapshot_removes_it_and_then_has_nothing_to_do() {
 
     assert!(crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir).unwrap());
 
-    assert!(read_tree_snapshot(&entry.link_dir).is_none());
+    assert!(read_link_tree_snapshot(&entry.link_dir).is_none());
     assert!(!crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir).unwrap());
 }
 
@@ -9360,7 +9357,9 @@ fn a_cloned_link_whose_package_directory_changed_after_the_capture_is_checked_by
 
     assert!(!reused.freshly_populated);
     assert_eq!(
-        read_tree_snapshot(&entry.link_dir).unwrap().metadata_basis,
+        read_link_tree_snapshot(&entry.link_dir)
+            .unwrap()
+            .metadata_basis,
         MetadataBasis::Strict,
         "the content check, not the clone's guard, accepted the link"
     );
@@ -9372,22 +9371,18 @@ fn a_cloned_link_snapshot_captured_after_now_is_checked_by_content() {
     let _trust = crate::v2::override_trust_restored_store_for_test(Some(false));
     let (_dir, store, object, sri, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
-    let mut snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let mut snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     snapshot.snapshot_captured_at_nanos =
         Some(crate::v2::integrity::now_nanos() + 3_600_000_000_000);
-    std::fs::write(
-        entry
-            .link_dir
-            .join(crate::v2::integrity::TREE_SNAPSHOT_FILENAME),
-        serde_json::to_vec(&snapshot).unwrap(),
-    )
-    .unwrap();
+    crate::v2::integrity::write_link_snapshot_value(&entry.link_dir, &snapshot).unwrap();
 
     let reused = repopulate(&store, &object, &sri, &key);
 
     assert!(!reused.freshly_populated);
     assert_eq!(
-        read_tree_snapshot(&entry.link_dir).unwrap().metadata_basis,
+        read_link_tree_snapshot(&entry.link_dir)
+            .unwrap()
+            .metadata_basis,
         MetadataBasis::Strict,
         "a clock set back since the capture would let later edits look older"
     );
@@ -9400,7 +9395,7 @@ fn a_cloned_link_whose_package_directory_changed_after_the_capture_is_not_truste
 
     let (_dir, _store, _object, _, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
     std::thread::sleep(std::time::Duration::from_millis(2));
     // Setting the same mode moves only the directory's own change time.
@@ -9433,7 +9428,7 @@ fn a_cloned_link_whose_package_directory_changed_after_the_capture_is_not_truste
 fn a_cloned_links_walk_refuses_a_change_time_equal_to_the_capture() {
     let (_dir, _store, _object, _, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
-    let mut snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let mut snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
     assert!(
         clone_preserved_link_reuse(
@@ -9475,7 +9470,7 @@ fn a_cloned_links_walk_refuses_a_change_time_equal_to_the_capture() {
 fn a_clone_snapshot_with_an_empty_clone_window_is_not_valid() {
     let (_dir, _store, _object, _, _, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
-    let mut snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let mut snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     assert!(snapshot.is_valid());
 
     snapshot.cloned_after_nanos = snapshot.snapshot_captured_at_nanos;
@@ -9506,7 +9501,7 @@ fn a_clone_walked_past_the_racy_window_by_a_store_distrusting_guards_is_walked_a
 
     assert!(!reused.freshly_populated);
     assert!(
-        read_tree_snapshot(&entry.link_dir)
+        read_link_tree_snapshot(&entry.link_dir)
             .unwrap()
             .shallow_guard()
             .is_none()
@@ -9538,7 +9533,7 @@ fn a_store_distrusting_clone_guards_records_no_guard_for_an_entry_it_checks_by_c
 
     assert!(!reused.freshly_populated);
     assert!(
-        read_tree_snapshot(&entry.link_dir)
+        read_link_tree_snapshot(&entry.link_dir)
             .unwrap()
             .shallow_guard()
             .is_none()
@@ -9577,7 +9572,7 @@ fn link_cloned_by_a_store_distrusting_clone_guards() -> (
 fn a_store_distrusting_clone_guards_records_clone_snapshots_without_a_guard() {
     let (_dir, _object, _, _, entry) = link_cloned_by_a_store_distrusting_clone_guards();
 
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
 
     assert_eq!(snapshot.metadata_basis, MetadataBasis::ClonePreserved);
     assert!(snapshot.shallow_guard().is_none());
@@ -9635,7 +9630,7 @@ fn a_link_re_cloned_over_an_edited_entry_records_no_guard() {
     };
 
     assert!(repaired.freshly_populated);
-    let snapshot = read_tree_snapshot(&repaired.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&repaired.link_dir).unwrap();
     assert_eq!(snapshot.metadata_basis, MetadataBasis::ClonePreserved);
     assert!(snapshot.shallow_guard().is_none());
 }
@@ -9647,7 +9642,7 @@ fn a_fresh_link_cloned_by_a_store_trusting_guards_records_a_guard() {
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
 
     assert!(
-        read_tree_snapshot(&entry.link_dir)
+        read_link_tree_snapshot(&entry.link_dir)
             .unwrap()
             .shallow_guard()
             .is_some()
@@ -9661,7 +9656,7 @@ fn a_cloned_link_whose_root_changed_is_refused_without_walking_its_tree() {
 
     let (_dir, _store, _object, _, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
     let permissions = std::fs::metadata(&pkg_dir).unwrap().permissions();
     std::fs::set_permissions(&pkg_dir, permissions).unwrap();
@@ -9703,7 +9698,7 @@ fn a_store_on_a_volume_with_coarse_change_times_checks_an_unchanged_clone_by_con
     };
 
     assert!(!reused.freshly_populated);
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     assert_eq!(
         snapshot.metadata_basis,
         MetadataBasis::Strict,
@@ -9741,7 +9736,7 @@ fn a_store_distrusting_clone_guards_drops_the_guard_of_a_clone_it_reuses_without
     let (dir, store, object, sri, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
     drop(store);
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
 
     let hit = clone_preserved_link_reuse(
@@ -9757,7 +9752,7 @@ fn a_store_distrusting_clone_guards_drops_the_guard_of_a_clone_it_reuses_without
     .unwrap();
 
     assert!(hit.is_some_and(|hit| hit.deferred_heal.is_none()));
-    let kept = read_tree_snapshot(&entry.link_dir).unwrap();
+    let kept = read_link_tree_snapshot(&entry.link_dir).unwrap();
     assert_eq!(kept.metadata_basis, MetadataBasis::ClonePreserved);
     assert!(kept.shallow_guard().is_none());
     // What the project's own script then does, before another project's
@@ -9784,7 +9779,7 @@ fn a_store_distrusting_clone_guards_drops_the_guard_of_a_clone_it_reuses_without
 fn a_store_distrusting_clone_guards_drops_a_guard_under_the_lock_when_it_walked_without_it() {
     let (_dir, _store, _object, sri, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
 
     let hit = clone_preserved_link_reuse(
@@ -9799,7 +9794,7 @@ fn a_store_distrusting_clone_guards_drops_a_guard_under_the_lock_when_it_walked_
     )
     .unwrap()
     .unwrap();
-    assert_eq!(read_tree_snapshot(&entry.link_dir).unwrap(), snapshot);
+    assert_eq!(read_link_tree_snapshot(&entry.link_dir).unwrap(), snapshot);
     let heal = *hit.deferred_heal.unwrap();
 
     assert!(
@@ -9808,7 +9803,7 @@ fn a_store_distrusting_clone_guards_drops_a_guard_under_the_lock_when_it_walked_
             .is_some()
     );
     assert!(
-        read_tree_snapshot(&entry.link_dir)
+        read_link_tree_snapshot(&entry.link_dir)
             .unwrap()
             .shallow_guard()
             .is_none()
@@ -9842,7 +9837,9 @@ fn a_store_on_a_volume_with_coarse_change_times_gives_cloned_links_strict_snapsh
     let entry = repopulate(&store, &object, &sri, &arc_key("coarse", "1.0.0"));
 
     assert_eq!(
-        read_tree_snapshot(&entry.link_dir).unwrap().metadata_basis,
+        read_link_tree_snapshot(&entry.link_dir)
+            .unwrap()
+            .metadata_basis,
         MetadataBasis::Strict
     );
 }
@@ -9882,7 +9879,7 @@ fn a_store_on_a_volume_with_coarse_change_times_walks_a_clone_snapshot_before_tr
 fn a_cloned_link_snapshot_captured_after_now_is_not_trusted() {
     let (_dir, _store, _object, _, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
-    let mut snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let mut snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
     snapshot.snapshot_captured_at_nanos =
         Some(crate::v2::integrity::now_nanos() + 3_600_000_000_000);
@@ -9999,7 +9996,7 @@ fn a_cloned_link_whose_package_directory_was_swapped_for_a_look_alike_is_repaire
     std::thread::sleep(std::time::Duration::from_millis(10));
     let key = arc_key("swapped", "1.0.0");
     let entry = repopulate(&store, &object, &sri, &key);
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
     std::fs::rename(&pkg_dir, dir.path().join("clone")).unwrap();
     std::fs::rename(&staged, &pkg_dir).unwrap();
@@ -10025,7 +10022,7 @@ fn a_cloned_link_whose_package_directory_was_swapped_for_a_look_alike_is_repaire
 fn a_cloned_link_past_the_racy_window_is_reused_on_its_guard_and_keeps_its_clone_snapshot() {
     let (_dir, store, object, sri, key, entry) =
         clone_preserved_fixture(ObjectIntegrityPolicy::Source);
-    let before = read_tree_snapshot(&entry.link_dir).unwrap();
+    let before = read_link_tree_snapshot(&entry.link_dir).unwrap();
     std::thread::sleep(std::time::Duration::from_nanos(
         crate::v2::integrity::SHALLOW_GUARD_RACILY_CLEAN_WINDOW_NANOS as u64 + 200_000_000,
     ));
@@ -10036,7 +10033,7 @@ fn a_cloned_link_past_the_racy_window_is_reused_on_its_guard_and_keeps_its_clone
     };
 
     assert!(!reused.freshly_populated);
-    assert_eq!(read_tree_snapshot(&entry.link_dir).unwrap(), before);
+    assert_eq!(read_link_tree_snapshot(&entry.link_dir).unwrap(), before);
 }
 
 #[cfg(target_os = "macos")]
@@ -10089,18 +10086,17 @@ fn a_clone_snapshot_is_not_written_when_its_clone_started_after_the_guard_was_ta
     };
     let after_the_guard = crate::v2::integrity::now_nanos() + 3_600_000_000_000;
 
-    let written = write_clone_preserved_link_snapshot_unpublished(
-        &link_dir,
+    let written = build_clone_preserved_link_snapshot(
         &package_dir,
         "sha256-content",
         &preserved,
         after_the_guard,
         true,
     )
-    .unwrap();
+    .is_some();
 
     assert!(!written);
-    assert!(read_tree_snapshot(&link_dir).is_none());
+    assert!(read_link_tree_snapshot(&link_dir).is_none());
 }
 
 #[cfg(target_os = "macos")]
@@ -10108,7 +10104,7 @@ fn a_clone_snapshot_is_not_written_when_its_clone_started_after_the_guard_was_ta
 fn tree_policy_links_keep_walking_their_own_metadata() {
     let (_dir, _store, _object, _, _, entry) = clone_preserved_fixture(ObjectIntegrityPolicy::Tree);
 
-    let snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
 
     assert_eq!(snapshot.metadata_basis, MetadataBasis::Strict);
 }
@@ -10233,7 +10229,7 @@ fn deferred_link_snapshot_heal_rejects_sidecar_and_sibling_link_mutations() {
         .unwrap();
     let pkg_dir = link_entry_package_dir(&first.link_dir, &root_key);
     let expected_meta = compute_tree_metadata_integrity(&pkg_dir).unwrap();
-    let snapshot = read_tree_snapshot(&first.link_dir).unwrap();
+    let snapshot = read_link_tree_snapshot(&first.link_dir).unwrap();
     let observed_guard = crate::v2::integrity::read_shallow_package_guard(&pkg_dir).unwrap();
     let heal = DeferredLinkSnapshotHeal::ShallowGuard {
         snapshot: Box::new(snapshot),
@@ -11433,15 +11429,33 @@ fn warm_link_index_hits_after_settled_reuse_and_misses_on_tampering_or_policy() 
     }
     store.flush_warm_link_index();
 
-    // Freshly populated entries are inside the 2s racily-clean capture window,
-    // so they are not persisted into the warm index until a settled reuse pass.
+    // On fine-ctime volumes (APFS / Linux 6.13+ FS_MGTIME), cold flush records
+    // `FLAG_FINE_CTIME_CAPTURED` so first-warm hits immediately while distrusted
+    // stores still refuse; on coarse-ctime volumes, entries stay out of the warm
+    // index until settled past the 2s racily-clean window.
     let early = new_store();
-    assert!(
-        early
-            .try_warm_link_hit(&entries[0].0, &entries[0].1, &deps)
-            .is_none(),
-        "freshly populated entry must not warm-hit before settled capture"
-    );
+    if early.clone_trust().guard {
+        assert!(
+            early
+                .try_warm_link_hit(&entries[0].0, &entries[0].1, &deps)
+                .is_some(),
+            "fine-ctime volume should warm-hit immediately after cold flush"
+        );
+        let distrusted_early = new_store().distrusting_clone_guards();
+        assert!(
+            distrusted_early
+                .try_warm_link_hit(&entries[0].0, &entries[0].1, &deps)
+                .is_none(),
+            "distrusted store must reject FLAG_FINE_CTIME_CAPTURED warm entries"
+        );
+    } else {
+        assert!(
+            early
+                .try_warm_link_hit(&entries[0].0, &entries[0].1, &deps)
+                .is_none(),
+            "coarse-ctime freshly populated entry must not warm-hit before settled capture"
+        );
+    }
 
     std::thread::sleep(std::time::Duration::from_millis(2100));
 
@@ -11744,7 +11758,7 @@ fn warm_link_index_excludes_layout_override_and_restored_store_ctime_free_matche
         })
         .unwrap();
     assert!(
-        read_tree_snapshot(&self_entry.link_dir)
+        read_link_tree_snapshot(&self_entry.link_dir)
             .unwrap()
             .layout_content_integrity
             .is_some(),
@@ -11787,6 +11801,22 @@ fn warm_link_index_excludes_layout_override_and_restored_store_ctime_free_matche
     move_package_root_change_times(&restored_pkg_dir);
 
     std::thread::sleep(std::time::Duration::from_millis(2100));
+    // Flushing the cold store must also reject the layout-override entry (and
+    // the mutated `restored_entry` whose publication stamps changed).
+    s1.flush_warm_link_index();
+    let s1_after_cold = new_store();
+    assert!(
+        s1_after_cold
+            .try_warm_link_hit(&self_key, &self_sri, &self_deps)
+            .is_none(),
+        "cold flush must never persist a layout-override entry into warm link index"
+    );
+    assert!(
+        s1_after_cold
+            .try_warm_link_hit(&restored_key, &restored_sri, &[])
+            .is_none(),
+        "cold flush must reject entries mutated between publication and flush"
+    );
 
     let s2 = new_store();
     let self_reused = s2
@@ -12237,7 +12267,7 @@ fn ext4_fine_ctime_strict_snapshot_reuses_immediately_and_detects_immediate_tamp
         })
         .unwrap();
     assert!(first.freshly_populated);
-    let snap = read_tree_snapshot(&first.link_dir).unwrap();
+    let snap = read_link_tree_snapshot(&first.link_dir).unwrap();
     assert_eq!(snap.metadata_basis, MetadataBasis::Strict);
     assert!(
         snap.cloned_after_nanos.is_some(),
@@ -12429,12 +12459,7 @@ fn ext4_direct_link_rename_replacing_stale_adopted_link_updates_object_record() 
     assert!(!canonical_object_dir.exists());
 
     // Make key1 stale by removing its tree snapshot while pkg_dir stays intact.
-    std::fs::remove_file(
-        entry1
-            .link_dir
-            .join(super::super::integrity::TREE_SNAPSHOT_FILENAME),
-    )
-    .unwrap();
+    assert!(crate::v2::integrity::forget_link_tree_snapshot(&entry1.link_dir).unwrap());
 
     // Repopulating key1 replaces final_dir with freshly copied inodes AND must
     // update ObjectRecord.tree_snapshot.metadata_integrity to match.
@@ -12556,7 +12581,7 @@ fn strict_non_racy_shallow_guard_reuses_without_fine_ctime_volume_and_does_not_d
     // genuinely settled before `captured_at_nanos <= observed_at`.
     std::thread::sleep(std::time::Duration::from_millis(2100));
     let actual = compute_object_tree_integrities(&pkg_dir).unwrap();
-    let mut snapshot = read_tree_snapshot(&entry.link_dir).unwrap();
+    let mut snapshot = read_link_tree_snapshot(&entry.link_dir).unwrap();
     snapshot.content_integrity = source_object_integrity(&sri);
     snapshot.layout_content_integrity = None;
     snapshot.metadata_integrity = actual.metadata;
@@ -12575,13 +12600,7 @@ fn strict_non_racy_shallow_guard_reuses_without_fine_ctime_volume_and_does_not_d
     snapshot.package_json_ctime_nanos = guard.package_json_ctime_nanos;
     snapshot.package_dir_entry_count = guard.package_dir_entry_count;
     snapshot.snapshot_captured_at_nanos = guard.captured_at_nanos;
-    std::fs::write(
-        entry
-            .link_dir
-            .join(super::super::integrity::TREE_SNAPSHOT_FILENAME),
-        serde_json::to_vec(&snapshot).unwrap(),
-    )
-    .unwrap();
+    super::super::integrity::write_link_snapshot_value(&entry.link_dir, &snapshot).unwrap();
 
     // Simulate Linux < 6.13 / non-FS_MGTIME volume: `volume == false`,
     // `guard == false`, but `non_racy_guard == true` (process has not distrusted).
@@ -12610,7 +12629,7 @@ fn strict_non_racy_shallow_guard_reuses_without_fine_ctime_volume_and_does_not_d
         hit.is_some(),
         "non-racy strict shallow guard must hit on coarse volume"
     );
-    let after = read_tree_snapshot(&entry.link_dir).unwrap();
+    let after = read_link_tree_snapshot(&entry.link_dir).unwrap();
     assert!(
         after.shallow_guard().is_some(),
         "coarse volume must not destructively drop shallow guard when guards are not distrusted"
@@ -12640,7 +12659,7 @@ fn strict_non_racy_shallow_guard_reuses_without_fine_ctime_volume_and_does_not_d
     )
     .unwrap();
     assert!(hit.is_some());
-    let after_distrusted = read_tree_snapshot(&entry.link_dir).unwrap();
+    let after_distrusted = read_link_tree_snapshot(&entry.link_dir).unwrap();
     assert!(
         after_distrusted.shallow_guard().is_none(),
         "distrusted process must still drop shallow guard"
@@ -13118,4 +13137,542 @@ fn adopted_object_strips_os_junk_for_second_key_copy_and_prune_promotion() {
     );
     assert!(object.path.join("index.js").is_file());
     assert!(!object.path.join(".DS_Store").exists());
+}
+
+#[test]
+fn fused_cold_extract_populates_scriptless_link_directly_with_embedded_snapshot_and_warm_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+
+    let dep_key = arc_key("fused-dep", "1.0.0");
+    let key = arc_key("fused-pkg", "1.0.0");
+    let deps = vec![DepLink {
+        local: "fused-dep".to_owned(),
+        target: Arc::clone(&dep_key),
+    }];
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"fused-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 'fused';\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let spec = FusedLinkSpec {
+        graph_key: Arc::clone(&key),
+        deps: deps.clone(),
+        platform: Arc::new(sample_meta_platform()),
+    };
+
+    let res = store
+        .extract_and_populate_link_from_owned_bytes_timed(tarball, &sri, Some(&sri), &spec)
+        .unwrap();
+    let link_entry = res
+        .link_entry
+        .expect("scriptless Source-policy package must fuse directly into links/");
+    assert!(link_entry.freshly_populated);
+    assert_eq!(res.source_sri, sri);
+    assert!(
+        !res.object.path.exists(),
+        "objects/<sri> must not be created"
+    );
+    assert!(
+        !link_entry.link_dir.join(TREE_SNAPSHOT_FILENAME).exists(),
+        "snapshot must be embedded inside .lpm-link-meta.json"
+    );
+    let sidecar = LinkMeta::read_from(&link_entry.link_dir).unwrap();
+    assert!(sidecar.tree_snapshot.is_some());
+    assert!(
+        link_entry
+            .link_dir
+            .join(LINK_NODE_MODULES)
+            .join("fused-dep")
+            .symlink_metadata()
+            .is_ok()
+    );
+    let pkg_dir = link_entry_package_dir(&link_entry.link_dir, &key);
+    assert_eq!(
+        std::fs::read_to_string(pkg_dir.join("index.js")).unwrap(),
+        "module.exports = 'fused';\n"
+    );
+
+    // Object record points directly at the fused link dir; a second peer context
+    // copies cleanly from it.
+    let key2 = Arc::new(GraphKey::from_recorded("fused-pkg", "1.0.0", [0x55; 32]));
+    let entry2 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key2),
+            source_sri: sri.clone(),
+            object_dir: res.object.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(entry2.freshly_populated);
+    assert_eq!(
+        std::fs::read_to_string(link_entry_package_dir(&entry2.link_dir, &key2).join("index.js"))
+            .unwrap(),
+        "module.exports = 'fused';\n"
+    );
+
+    // End-of-install flush populates WarmLinkIndex on fine-ctime volumes.
+    store.flush_warm_link_index();
+    let reopened = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if reopened.clone_trust().guard {
+        let hit = reopened
+            .try_warm_link_hit(&key, &sri, &deps)
+            .expect("fine-ctime fused entry must warm-hit immediately after cold flush");
+        assert_eq!(hit.0, link_entry.link_dir);
+    }
+}
+
+#[test]
+fn fused_cold_extract_falls_back_cleanly_for_scripted_and_preexisting_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+
+    // 1. Scripted package falls back to canonical objects/<sri> without link_entry.
+    let scripted_tar = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"scripted-pkg","version":"1.0.0","scripts":{"postinstall":"echo hi"}}"#,
+        ),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let scripted_sri = crate::compute_sri_hash(&scripted_tar);
+    let scripted_key = arc_key("scripted-pkg", "1.0.0");
+    let scripted_spec = FusedLinkSpec {
+        graph_key: Arc::clone(&scripted_key),
+        deps: vec![],
+        platform: Arc::new(sample_meta_platform()),
+    };
+    let scripted_res = store
+        .extract_and_populate_link_from_owned_bytes_timed(
+            scripted_tar,
+            &scripted_sri,
+            Some(&scripted_sri),
+            &scripted_spec,
+        )
+        .unwrap();
+    assert!(
+        scripted_res.link_entry.is_none(),
+        "scripted package must not be direct-adopted in fused path"
+    );
+    assert!(
+        scripted_res.object.path.is_dir(),
+        "scripted fallback must publish canonical objects/<sri>"
+    );
+    let populated = store
+        .populate_link_entry_with_fresh_object(
+            LinkEntryRequest {
+                graph_key: Arc::clone(&scripted_key),
+                source_sri: scripted_sri,
+                object_dir: scripted_res.object.path.clone(),
+                deps: vec![],
+                platform: Arc::new(sample_meta_platform()),
+            },
+            &scripted_res.object,
+        )
+        .unwrap();
+    assert!(populated.freshly_populated);
+
+    // 2. Pre-existing object falls back cleanly without overwriting objects/<sri>.
+    let existing_tar = build_test_tarball(&[
+        ("package.json", br#"{"name":"pre-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 2;\n"),
+    ]);
+    let existing_sri = crate::compute_sri_hash(&existing_tar);
+    let (existing_obj, _, _, _) = store
+        .extract_object_from_owned_bytes_with_fresh_integrity_timed(
+            existing_tar.clone(),
+            &existing_sri,
+            Some(&existing_sri),
+        )
+        .unwrap();
+    assert!(existing_obj.path.is_dir());
+    let existing_key = arc_key("pre-pkg", "1.0.0");
+    let existing_spec = FusedLinkSpec {
+        graph_key: Arc::clone(&existing_key),
+        deps: vec![],
+        platform: Arc::new(sample_meta_platform()),
+    };
+    let res2 = store
+        .extract_and_populate_link_from_owned_bytes_timed(
+            existing_tar,
+            &existing_sri,
+            Some(&existing_sri),
+            &existing_spec,
+        )
+        .unwrap();
+    assert!(res2.link_entry.is_none());
+    assert!(existing_obj.path.is_dir());
+}
+
+#[test]
+fn cold_flush_rejects_link_entry_invalidated_between_publish_and_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let new_store = || {
+        Store::at_with_policies(
+            dir.path(),
+            ObjectIntegrityPolicy::Source,
+            SecurityAnalysisPolicy::Disabled,
+        )
+    };
+    let s1 = new_store();
+    let tar = build_test_tarball(&[
+        ("package.json", br#"{"name":"mut-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 'v1';\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tar);
+    let key = arc_key("mut-pkg", "1.0.0");
+    let spec = FusedLinkSpec {
+        graph_key: Arc::clone(&key),
+        deps: vec![],
+        platform: Arc::new(sample_meta_platform()),
+    };
+    let link_dir = if s1.can_fuse_cold_extract(&spec) {
+        s1.extract_and_populate_link_from_owned_bytes_timed(tar, &sri, Some(&sri), &spec)
+            .unwrap()
+            .link_entry
+            .unwrap()
+            .link_dir
+    } else {
+        let (obj, _, _, _) = s1
+            .extract_object_from_owned_bytes_with_fresh_integrity_timed(tar, &sri, Some(&sri))
+            .unwrap();
+        s1.populate_link_entry_with_fresh_object(
+            LinkEntryRequest {
+                graph_key: Arc::clone(&key),
+                source_sri: sri.clone(),
+                object_dir: obj.path.clone(),
+                deps: vec![],
+                platform: Arc::new(sample_meta_platform()),
+            },
+            &obj,
+        )
+        .unwrap()
+        .link_dir
+    };
+
+    // Simulate another process dropping the snapshot before `s1` flushes.
+    assert!(super::super::integrity::forget_link_tree_snapshot(&link_dir).unwrap());
+    s1.flush_warm_link_index();
+
+    let s2 = new_store();
+    assert!(
+        s2.try_warm_link_hit(&key, &sri, &[]).is_none(),
+        "cold flush must never certify an entry whose sidecar/snapshot changed after publication"
+    );
+}
+
+#[test]
+fn link_meta_oversized_embedded_snapshot_falls_back_to_standalone_and_stays_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = arc_key("huge-deps-pkg", "1.0.0");
+    let snapshot = super::super::integrity::TreeSnapshot::for_object_tree(
+        super::super::tree_hash::TreeContentSchema::SequentialV1,
+        &format!("sha256-{}", "b".repeat(64)),
+        &format!("sha256-{}", "c".repeat(64)),
+        &format!("sha256-{}", "d".repeat(64)),
+    );
+    let mut deps = Vec::new();
+    let target_hex = "a".repeat(64);
+    let mut sidecar = LinkMeta::new(
+        &key,
+        format!("sha512-{}", "e".repeat(86)),
+        "objects/sha512-e",
+        Vec::new(),
+        Arc::new(sample_meta_platform()),
+    );
+    // Grow `deps` so `LinkMeta` alone fits under `LINK_META_MAX_BYTES`, while
+    // embedding `TreeSnapshot` pushes the combined payload over the cap.
+    for i in 0..2000 {
+        deps.push(LinkMetaDep {
+            local: format!("@very-long-scope-name/dep-{i:04}"),
+            target_graph_key: target_hex.clone(),
+            target_name: format!("@very-long-scope-name/dep-{i:04}"),
+            target_version: "1.0.0".to_string(),
+        });
+        sidecar.deps = deps.clone();
+        let plain_len = serde_json::to_vec(&sidecar).unwrap().len() as u64;
+        if plain_len + 300 >= super::super::link_meta::LINK_META_MAX_BYTES
+            && plain_len <= super::super::link_meta::LINK_META_MAX_BYTES
+        {
+            break;
+        }
+    }
+    let plain_len = serde_json::to_vec(&sidecar).unwrap().len() as u64;
+    assert!(
+        plain_len <= super::super::link_meta::LINK_META_MAX_BYTES,
+        "plain sidecar without snapshot must stay within LINK_META_MAX_BYTES (got {plain_len})"
+    );
+    sidecar.set_tree_snapshot(Some(snapshot.clone()));
+    let raw_len = serde_json::to_vec(&sidecar).unwrap().len() as u64;
+    assert!(
+        raw_len > super::super::link_meta::LINK_META_MAX_BYTES,
+        "test setup must exceed LINK_META_MAX_BYTES when embedded (got {raw_len})"
+    );
+    let embedded = sidecar
+        .write_to_with_snapshot_fallback(dir.path(), true)
+        .unwrap();
+    assert!(
+        !embedded,
+        "oversized sidecar must fall back to standalone snapshot"
+    );
+    assert!(
+        dir.path()
+            .join(super::super::integrity::TREE_SNAPSHOT_FILENAME)
+            .exists(),
+        "standalone snapshot must be written on size-cap fallback"
+    );
+    let read_meta = LinkMeta::read_from(dir.path()).unwrap();
+    assert_eq!(
+        read_meta.schema,
+        super::super::link_meta::LINK_META_SCHEMA_VERSION
+    );
+    assert!(read_meta.tree_snapshot.is_none());
+    let read_snap = super::super::integrity::read_link_tree_snapshot(dir.path()).unwrap();
+    assert_eq!(read_snap.content_integrity, snapshot.content_integrity);
+}
+
+#[test]
+fn read_object_tree_snapshot_ignores_untrusted_link_meta_inside_object_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = arc_key("spoof-meta", "1.0.0");
+    let forged_snapshot = super::super::integrity::TreeSnapshot::for_object_tree(
+        super::super::tree_hash::TreeContentSchema::SequentialV1,
+        &format!("sha256-{}", "f".repeat(64)),
+        &format!("sha256-{}", "e".repeat(64)),
+        &format!("sha256-{}", "d".repeat(64)),
+    );
+    let forged_sidecar = LinkMeta::new(
+        &key,
+        format!("sha512-{}", "a".repeat(86)),
+        "objects/sha512-a",
+        Vec::new(),
+        Arc::new(sample_meta_platform()),
+    )
+    .with_tree_snapshot(Some(forged_snapshot));
+    forged_sidecar.write_to(dir.path()).unwrap();
+
+    // `read_tree_snapshot` (used by `read_object_tree_snapshot`) must ONLY read
+    // `.lpm-tree-snapshot.json`, never `.lpm-link-meta.json` from an object tree.
+    assert!(
+        read_tree_snapshot(dir.path()).is_none(),
+        "read_tree_snapshot must ignore .lpm-link-meta.json"
+    );
+    assert!(
+        super::super::integrity::read_object_tree_snapshot(dir.path()).is_none(),
+        "read_object_tree_snapshot must ignore .lpm-link-meta.json"
+    );
+}
+
+#[test]
+fn link_meta_schema_1_with_embedded_snapshot_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = arc_key("schema-mismatch", "1.0.0");
+    let snapshot = super::super::integrity::TreeSnapshot::for_object_tree(
+        super::super::tree_hash::TreeContentSchema::SequentialV1,
+        &format!("sha256-{}", "1".repeat(64)),
+        &format!("sha256-{}", "2".repeat(64)),
+        &format!("sha256-{}", "3".repeat(64)),
+    );
+    let sidecar = LinkMeta::new(
+        &key,
+        format!("sha512-{}", "a".repeat(86)),
+        "objects/sha512-a",
+        Vec::new(),
+        Arc::new(sample_meta_platform()),
+    )
+    .with_tree_snapshot(Some(snapshot));
+    let mut val = serde_json::to_value(&sidecar).unwrap();
+    val["schema"] = serde_json::json!(1);
+    std::fs::write(
+        dir.path().join(LINK_META_FILENAME),
+        serde_json::to_vec(&val).unwrap(),
+    )
+    .unwrap();
+
+    assert!(
+        LinkMeta::read_from(dir.path()).is_err(),
+        "LinkMeta::read_from must reject schema 1 with embedded tree_snapshot"
+    );
+    assert!(
+        super::super::link_meta::LinkMetaHeader::read_from(dir.path()).is_err(),
+        "LinkMetaHeader::read_from must reject schema 1 with embedded tree_snapshot"
+    );
+}
+
+#[test]
+fn fused_cold_extract_falls_back_for_skills_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+
+    let skills_tar = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"skills-pkg","version":"1.0.0"}"#,
+        ),
+        ("skills/demo/SKILL.md", b"# Demo skill\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&skills_tar);
+    let key = arc_key("skills-pkg", "1.0.0");
+    let spec = FusedLinkSpec {
+        graph_key: Arc::clone(&key),
+        deps: vec![],
+        platform: Arc::new(sample_meta_platform()),
+    };
+    let res = store
+        .extract_and_populate_link_from_owned_bytes_timed(skills_tar, &sri, Some(&sri), &spec)
+        .unwrap();
+    assert!(
+        res.link_entry.is_none(),
+        "package with skills/ directory must fall back to canonical objects/<sri>"
+    );
+    assert!(
+        res.object.path.join("skills/demo/SKILL.md").is_file(),
+        "fallback object must contain extracted skills/ files"
+    );
+}
+
+#[test]
+fn write_object_record_before_publish_reports_created_after_replacing_torn_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let sri = crate::compute_sri_hash(b"torn-record-test");
+    let object_dir = store.paths().object_dir(&sri).unwrap();
+    let record_path = super::super::object_record::object_record_path(&object_dir).unwrap();
+    std::fs::create_dir_all(record_path.parent().unwrap()).unwrap();
+    // Simulate a torn/truncated record file left by an interrupted writer.
+    std::fs::write(&record_path, b"").unwrap();
+
+    let snapshot = super::super::integrity::TreeSnapshot::for_object_tree(
+        super::super::tree_hash::TreeContentSchema::SequentialV1,
+        &format!("sha256-{}", "1".repeat(64)),
+        &format!("sha256-{}", "2".repeat(64)),
+        &format!("sha256-{}", "3".repeat(64)),
+    );
+    let record = ObjectRecord::new(&sri, source_object_integrity(&sri), snapshot);
+    let prepared = write_object_record_before_publish(&object_dir, &record).unwrap();
+    assert!(
+        prepared.was_created(),
+        "replacing a torn <sri>.json must report created=true so fused rollback and adoption stay armed"
+    );
+    assert!(
+        !prepared.has_exclusive_identity(),
+        "torn-file replacement keeps created_identity=None so non-fused publish stays conservative"
+    );
+    assert!(prepared.created_record_intact());
+}
+
+#[test]
+fn record_warm_link_entry_prefers_embedded_snapshot_over_stale_standalone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tar = build_test_tarball(&[
+        ("package.json", br#"{"name":"prec-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 'prec';\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tar);
+    let key = arc_key("prec-pkg", "1.0.0");
+    let (obj, _, _, _) = store
+        .extract_object_from_owned_bytes_with_fresh_integrity_timed(tar, &sri, Some(&sri))
+        .unwrap();
+    let entry = store
+        .populate_link_entry_with_fresh_object(
+            LinkEntryRequest {
+                graph_key: Arc::clone(&key),
+                source_sri: sri.clone(),
+                object_dir: obj.path.clone(),
+                deps: vec![],
+                platform: Arc::new(sample_meta_platform()),
+            },
+            &obj,
+        )
+        .unwrap();
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    assert!(pkg_dir.join("package.json").is_file());
+
+    // Write a guarded standalone `.lpm-tree-snapshot.json` while replacing the
+    // authoritative embedded snapshot inside `.lpm-link-meta.json` with an
+    // unguarded snapshot (`shallow_guard == None`), simulating a partial
+    // `drop_link_snapshot_guard` where standalone removal failed.
+    let orig_snap = read_link_tree_snapshot(&entry.link_dir).unwrap();
+    assert!(orig_snap.shallow_guard().is_some());
+    super::super::integrity::drop_link_snapshot_guard(&entry.link_dir, &orig_snap).unwrap();
+    super::super::integrity::write_tree_snapshot_value(&entry.link_dir, &orig_snap, false).unwrap();
+    assert!(
+        LinkMeta::read_from(&entry.link_dir)
+            .unwrap()
+            .tree_snapshot
+            .is_some_and(|snap| snap.shallow_guard().is_none())
+    );
+
+    // Wait past the 2s racily-clean window so `record_warm_link_entry` reaches
+    // the snapshot eligibility check rather than returning early on timestamps.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    let recorder = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    recorder.record_warm_link_entry(&key, &entry.link_dir, &sri, &[], false, false, None, true);
+    recorder.flush_warm_link_index();
+    let reopened = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    assert!(
+        reopened.try_warm_link_hit(&key, &sri, &[]).is_none(),
+        "stale guarded standalone snapshot must never override an unguarded embedded snapshot"
+    );
+
+    // Positive control: once the embedded snapshot is removed (leaving only the
+    // guarded standalone snapshot), `record_warm_link_entry` certifies it.
+    let mut sidecar = LinkMeta::read_from(&entry.link_dir).unwrap();
+    sidecar.set_tree_snapshot(None);
+    sidecar.write_to(&entry.link_dir).unwrap();
+    recorder.record_warm_link_entry(&key, &entry.link_dir, &sri, &[], false, false, None, true);
+    recorder.flush_warm_link_index();
+    let reopened2 = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    assert!(
+        reopened2.try_warm_link_hit(&key, &sri, &[]).is_some(),
+        "guarded standalone snapshot should certify when no embedded snapshot is present"
+    );
 }

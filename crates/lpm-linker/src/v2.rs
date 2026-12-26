@@ -171,6 +171,33 @@ impl LinkPlanV2 {
         })
     }
 
+    /// Build a [`lpm_store::v2::FusedLinkSpec`] for `target` when eligible for
+    /// fused cold extraction straight into `links/<graph-key>/`.
+    pub fn fused_link_spec_for(
+        &self,
+        target: &V2Target,
+        store: &Store,
+    ) -> Result<Option<lpm_store::v2::FusedLinkSpec>, LpmError> {
+        if target.target.materialization != Materialization::CasBacked
+            || target.target.patch_fingerprint.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(graph_key) = self.key_map.get_for(target) else {
+            return Ok(None);
+        };
+        let deps = collect_dep_links(target, &self.key_map)?;
+        let spec = lpm_store::v2::FusedLinkSpec {
+            graph_key: Arc::clone(graph_key),
+            deps,
+            platform: Arc::clone(&self.meta_platform),
+        };
+        if !store.can_fuse_cold_extract(&spec) {
+            return Ok(None);
+        }
+        Ok(Some(spec))
+    }
+
     /// Are all targets ready for the event-driven path? True iff every
     /// `LinkTarget.peers` is already populated (resolver-threaded
     /// greedy-fusion path) and `ensure_peer_context` made no
