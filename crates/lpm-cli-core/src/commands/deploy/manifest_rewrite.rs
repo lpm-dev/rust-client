@@ -614,10 +614,11 @@ fn rewrite_workspace_specs_to_file_paths(
             let Some(raw_spec) = section_obj.get(&name).and_then(|value| value.as_str()) else {
                 continue;
             };
-            if !raw_spec.starts_with("workspace:") {
+            let Some((target_name, _)) = lpm_workspace::parse_workspace_protocol(&name, raw_spec)
+            else {
                 continue;
-            }
-            let Some(destination) = destination_by_name.get(&name) else {
+            };
+            let Some(destination) = destination_by_name.get(target_name) else {
                 continue;
             };
             let relative = pathdiff::diff_paths(destination, manifest_dir).ok_or_else(|| {
@@ -637,4 +638,37 @@ fn rewrite_workspace_specs_to_file_paths(
     }
 
     Ok(rewritten)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_workspace_specs_rewrites_aliased_workspace_protocol_to_file_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_dir = temp.path().join("deploy/app");
+        let ui_dir = temp.path().join("deploy/providers/ui");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        let manifest_path = app_dir.join("package.json");
+        std::fs::write(
+            &manifest_path,
+            r#"{"name":"app","version":"1.0.0","dependencies":{"ui-alias":"workspace:@acme/ui@^1.0.0"}}"#,
+        )
+        .unwrap();
+
+        let destinations = HashMap::from([("@acme/ui".to_string(), ui_dir)]);
+        let rewritten =
+            rewrite_workspace_specs_to_file_paths(&manifest_path, &destinations, &HashMap::new())
+                .expect("aliased workspace spec rewrites");
+        assert_eq!(rewritten, 1);
+
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(
+            updated["dependencies"]["ui-alias"].as_str(),
+            Some("file:../providers/ui")
+        );
+    }
 }

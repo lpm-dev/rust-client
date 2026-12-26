@@ -94,22 +94,22 @@ impl WorkspaceGraph {
         for (idx, member) in workspace.members.iter().enumerate() {
             edge_builder.push_edges(
                 idx,
-                member.package.dependencies.keys(),
+                member.package.dependencies.iter(),
                 DependencyKind::Dependency,
             );
             edge_builder.push_edges(
                 idx,
-                member.package.dev_dependencies.keys(),
+                member.package.dev_dependencies.iter(),
                 DependencyKind::DevDependency,
             );
             edge_builder.push_edges(
                 idx,
-                member.package.optional_dependencies.keys(),
+                member.package.optional_dependencies.iter(),
                 DependencyKind::OptionalDependency,
             );
             edge_builder.push_edges(
                 idx,
-                member.package.peer_dependencies.keys(),
+                member.package.peer_dependencies.iter(),
                 DependencyKind::PeerDependency,
             );
         }
@@ -444,14 +444,16 @@ impl<'a> WorkspaceEdgeBuilder<'a> {
     fn push_edges<'dep>(
         &mut self,
         from_idx: usize,
-        dep_names: impl Iterator<Item = &'dep String>,
+        deps: impl Iterator<Item = (&'dep String, &'dep String)>,
         kind: DependencyKind,
     ) {
-        for dep_name in dep_names {
-            if self.duplicate_names.contains(dep_name) {
+        for (dep_name, dep_spec) in deps {
+            let target_name = lpm_workspace::parse_workspace_protocol(dep_name, dep_spec)
+                .map_or(dep_name.as_str(), |(target, _)| target);
+            if self.duplicate_names.contains(target_name) {
                 continue;
             }
-            if let Some(&dep_idx) = self.name_to_idx.get(dep_name)
+            if let Some(&dep_idx) = self.name_to_idx.get(target_name)
                 && dep_idx != from_idx
             {
                 self.edges[from_idx].push(dep_idx);
@@ -805,5 +807,26 @@ mod tests {
             level_of("cyc-b"),
             "cycle members share one SCC level"
         );
+    }
+
+    #[test]
+    fn aliased_workspace_protocol_dependency_adds_graph_edge() {
+        let mut app = make_member("app", &[]);
+        app.package.dependencies.insert(
+            "ui-alias".to_string(),
+            "workspace:@acme/ui@^1.0.0".to_string(),
+        );
+        let ws = make_workspace(vec![make_member("@acme/ui", &[]), app]);
+        let graph = WorkspaceGraph::from_workspace(&ws);
+        let sorted = graph.topological_sort().unwrap();
+        let pos_ui = sorted
+            .iter()
+            .position(|&idx| idx == graph.index_of("@acme/ui").unwrap())
+            .unwrap();
+        let pos_app = sorted
+            .iter()
+            .position(|&idx| idx == graph.index_of("app").unwrap())
+            .unwrap();
+        assert!(pos_ui < pos_app);
     }
 }

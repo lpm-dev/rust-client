@@ -78,7 +78,7 @@ fn is_valid_workspace_alias_segment(segment: &str) -> bool {
         && !segment.starts_with('.')
         && !segment.starts_with('_')
         && !segment.contains("..")
-        && !segment.contains(['\\', ':', '?', '#', '%'])
+        && !segment.contains(['\\', ':', '?', '#', '%', '@'])
         && !segment
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control())
@@ -153,7 +153,7 @@ pub fn resolve_workspace_protocol(
                 .collect();
             paths.sort_unstable();
             return Err(format!(
-                "workspace:{protocol} references ambiguous package '{target_name}' declared by multiple workspace members: {}",
+                "{range} references ambiguous package '{target_name}' declared by multiple workspace members: {}",
                 paths.join(", ")
             ));
         }

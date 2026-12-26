@@ -1930,18 +1930,21 @@ fn workspace_member_cache_info(
     ))
 }
 
-fn local_override_cache_info(
+fn local_override_manifest_version(
     target: &LocalOverrideTarget,
-) -> Option<lpm_resolver::CachedPackageInfo> {
+) -> Option<(lpm_resolver::NpmVersion, lpm_resolver::ManifestVersion)> {
     let version = lpm_resolver::NpmVersion::parse(&target.version).ok()?;
     let dependencies = target
         .dependencies
         .iter()
         .map(|(name, range, optional)| {
-            let alias = lpm_resolver::ranges::parse_npm_alias(range).map(|a| a.target);
+            let (effective_range, alias) = match lpm_resolver::ranges::parse_npm_alias(range) {
+                Some(parsed) => (parsed.range, Some(parsed.target)),
+                None => (range.clone(), None),
+            };
             lpm_resolver::ManifestDependency {
                 name: name.clone(),
-                range: range.clone(),
+                range: effective_range,
                 alias,
                 optional: *optional,
                 bundled: false,
@@ -1952,10 +1955,13 @@ fn local_override_cache_info(
         .peer_dependencies
         .iter()
         .map(|(name, range, optional)| {
-            let alias = lpm_resolver::ranges::parse_npm_alias(range).map(|a| a.target);
+            let (effective_range, alias) = match lpm_resolver::ranges::parse_npm_alias(range) {
+                Some(parsed) => (parsed.range, Some(parsed.target)),
+                None => (range.clone(), None),
+            };
             lpm_resolver::ManifestPeerDependency {
                 name: name.clone(),
-                range: range.clone(),
+                range: effective_range,
                 alias,
                 optional: *optional,
             }
@@ -1973,16 +1979,7 @@ fn local_override_cache_info(
             ..lpm_resolver::CachedDistInfo::default()
         },
     };
-    Some(lpm_resolver::CachedPackageInfo::from_manifest_versions(
-        Some("1970-01-01T00:00:00.000Z".to_string()),
-        true,
-        false,
-        HashSet::new(),
-        HashSet::from([version]),
-        true,
-        None,
-        vec![manifest],
-    ))
+    Some((version, manifest))
 }
 
 pub(super) fn seed_local_override_targets_into_cache(
@@ -1990,20 +1987,46 @@ pub(super) fn seed_local_override_targets_into_cache(
     targets: &[LocalOverrideTarget],
     override_set: &lpm_resolver::OverrideSet,
 ) {
+    let mut grouped: HashMap<&str, Vec<&LocalOverrideTarget>> = HashMap::new();
     for target in targets {
-        let Some(mut info) = local_override_cache_info(target) else {
+        grouped
+            .entry(target.name.as_str())
+            .or_default()
+            .push(target);
+    }
+    for (name, group) in grouped {
+        let mut versions = HashSet::new();
+        let mut manifests = Vec::new();
+        for target in group {
+            if let Some((ver, manifest)) = local_override_manifest_version(target)
+                && versions.insert(ver)
+            {
+                manifests.push(manifest);
+            }
+        }
+        if manifests.is_empty() {
             continue;
-        };
+        }
+        let mut info = lpm_resolver::CachedPackageInfo::from_manifest_versions(
+            Some("1970-01-01T00:00:00.000Z".to_string()),
+            true,
+            false,
+            HashSet::new(),
+            versions,
+            true,
+            None,
+            manifests,
+        );
         if override_set
-            .unconditional_workspace_override(&target.name)
+            .unconditional_workspace_override(name)
             .is_some_and(|version| info.workspace_versions.contains(version))
         {
             info.versions_complete = true;
             info.preserve_workspace_versions = true;
-        } else if override_set.has_workspace_override_for(&target.name) {
+        } else if override_set.has_workspace_override_for(name) {
             info.preserve_workspace_versions = true;
         }
-        let key = lpm_resolver::CanonicalKey::from_dep_name(&target.name);
+        let key = lpm_resolver::CanonicalKey::from_dep_name(name);
         shared_cache.insert(key, Arc::new(info));
     }
 }

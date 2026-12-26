@@ -44,6 +44,7 @@ pub(crate) use policy::{
     release_age_status_for_version_unprofiled, select_override_target,
     select_override_target_for_edge, trust_downgrade_violation,
     trust_downgrade_violation_unprofiled, version_allowed_by_policy,
+    version_allowed_by_policy_non_strict_fallback,
 };
 pub(crate) use pubgrub_impl::unusable_versions_of;
 pub(crate) use types::{LpmDependencyProvider, PubGrubSolution, UnusableVersions};

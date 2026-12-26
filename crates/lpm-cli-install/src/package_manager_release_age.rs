@@ -87,8 +87,12 @@ fn read_files(
         });
     let (pnpm_minutes, pnpm_exclude, pnpm_strict) = match workspace_file {
         Some(file) => (
-            Some(file.minutes),
-            file.exclude,
+            file.minutes.or_else(|| last(pnpm_minutes)),
+            if file.exclude.is_empty() {
+                pnpm_exclude.unwrap_or_default()
+            } else {
+                file.exclude
+            },
             file.strict.or(npmrc_strict).unwrap_or(true),
         ),
         None => (

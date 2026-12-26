@@ -92,12 +92,24 @@ impl LpmDependencyProvider {
 
         let is_exact_singleton = range.as_singleton().is_some();
         let prefer_non_deprecated = info.has_deprecated_versions() && !is_exact_singleton;
-        let pick_pass = |allow_deprecated: bool| -> Option<NpmVersion> {
+        let pick_pass = |allow_deprecated: bool, relax_age: bool| -> Option<NpmVersion> {
+            let allowed = |v: &NpmVersion| {
+                if relax_age {
+                    super::policy::version_allowed_by_policy_non_strict_fallback(
+                        &key,
+                        info,
+                        v,
+                        &self.policy,
+                    )
+                } else {
+                    version_allowed_by_policy(&key, info, v, &self.policy)
+                }
+            };
             if let Some(latest) = info.latest_version.as_ref()
                 && !preferred_locked.is_some_and(|list| list.contains(latest))
                 && (allow_deprecated || !info.is_version_deprecated(latest))
                 && range.contains(latest)
-                && version_allowed_by_policy(&key, info, latest, &self.policy)
+                && allowed(latest)
             {
                 return Some(latest.clone());
             }
@@ -115,7 +127,7 @@ impl LpmDependencyProvider {
                 if !range.contains(version) {
                     continue;
                 }
-                if !version_allowed_by_policy(&key, info, version, &self.policy) {
+                if !allowed(version) {
                     continue;
                 }
 
@@ -124,11 +136,24 @@ impl LpmDependencyProvider {
             None
         };
 
-        if prefer_non_deprecated {
-            pick_pass(false).or_else(|| pick_pass(true))
+        let age_passes: &[bool] = if self.policy.release_age_strict() {
+            &[false]
         } else {
-            pick_pass(true)
+            &[false, true]
+        };
+        for &relax_age in age_passes {
+            if prefer_non_deprecated {
+                if let Some(version) = pick_pass(false, relax_age) {
+                    return Some(version);
+                }
+                if let Some(version) = pick_pass(true, relax_age) {
+                    return Some(version);
+                }
+            } else if let Some(version) = pick_pass(true, relax_age) {
+                return Some(version);
+            }
         }
+        None
     }
 
     /// Apply an [`OverrideTarget`] to produce a final forced version.

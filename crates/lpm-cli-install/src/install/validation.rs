@@ -338,11 +338,18 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
     resolution_mode: lpm_resolver::ResolutionMode,
 ) -> Result<(), LpmError> {
     let mut catalog_resolutions = Vec::new();
+    let importer_dir = workspace.map(|ws| {
+        if importer == "." {
+            ws.root.clone()
+        } else {
+            ws.root.join(importer)
+        }
+    });
     let overrides = prepare_override_resolution_state(OverrideResolutionInput {
         package,
         workspace_root: Some(workspace_root),
         workspace,
-        project_dir: workspace.map(|ws| ws.root.as_path()),
+        project_dir: importer_dir.as_deref(),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
     let patches: HashMap<String, PatchedDependencyEntry> = package

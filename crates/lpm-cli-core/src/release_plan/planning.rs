@@ -176,8 +176,15 @@ pub(crate) fn validate_workspace_internal_ranges(
         ];
         for dependencies in dependency_sections {
             for (dependency, spec) in dependencies {
-                let resolved =
-                    resolve_release_spec(dependency, spec, &workspace.root_package.catalogs)?;
+                let resolved = match resolve_release_spec(
+                    dependency,
+                    spec,
+                    &workspace.root_package.catalogs,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(_) if !versions.contains_key(dependency.as_str()) => continue,
+                    Err(error) => return Err(error),
+                };
                 let target_name = lpm_workspace::parse_workspace_protocol(dependency, &resolved)
                     .map_or(dependency.as_str(), |(target, _)| target);
                 let Some(version) = versions.get(target_name) else {
@@ -325,7 +332,11 @@ pub(super) fn plan_dependency_updates(
                 let Some(old_spec) = spec_value.as_str() else {
                     continue;
                 };
-                let resolved = resolve_release_spec(dependency, old_spec, catalogs)?;
+                let resolved = match resolve_release_spec(dependency, old_spec, catalogs) {
+                    Ok(resolved) => resolved,
+                    Err(_) if !bumped_versions.contains_key(dependency.as_str()) => continue,
+                    Err(error) => return Err(error),
+                };
                 let target_name = lpm_workspace::parse_workspace_protocol(dependency, &resolved)
                     .map_or(dependency.as_str(), |(target, _)| target);
                 let Some((old_version, new_version)) = bumped_versions.get(target_name) else {

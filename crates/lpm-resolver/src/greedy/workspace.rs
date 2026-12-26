@@ -1582,25 +1582,6 @@ fn project_peer_context(
                     edge.final_binding = true;
                     bound_any = true;
                 }
-                if (!context.auto_install_peers
-                    || !edge_indices
-                        .iter()
-                        .any(|&edge_idx| open(&edges[edge_idx]) && !edges[edge_idx].optional))
-                    && let Some(fallback) = newest_included_compatible_provider(
-                        subset,
-                        context.packages_by_canonical,
-                        &union.packages,
-                        &canonical,
-                    )
-                {
-                    for &edge_idx in edge_indices {
-                        if open(&edges[edge_idx]) {
-                            edges[edge_idx].bound_target = Some(fallback.clone());
-                            edges[edge_idx].final_binding = true;
-                            bound_any = true;
-                        }
-                    }
-                }
                 if bound_any && edge_indices.iter().all(|&edge_idx| !open(&edges[edge_idx])) {
                     unbound_targets.remove(&canonical);
                 }
@@ -1870,28 +1851,6 @@ fn apply_projected_peer_override(
     Ok(Some((forced_range, true)))
 }
 
-fn newest_included_compatible_provider(
-    subset: &PackageSubset,
-    packages_by_canonical: &HashMap<String, Vec<usize>>,
-    packages: &[ResolvedPackage],
-    canonical: &str,
-) -> Option<(String, ResolutionNodeId)> {
-    let candidates = packages_by_canonical.get(canonical)?;
-    for &index in candidates {
-        let package = &packages[index];
-        if !subset.contains(index)
-            || package
-                .platform
-                .as_ref()
-                .is_some_and(|platform| !crate::provider::is_platform_compatible(platform))
-        {
-            continue;
-        }
-        return Some((package.version.to_string(), package.resolution_id));
-    }
-    None
-}
-
 fn newest_included_provider(
     subset: &PackageSubset,
     packages_by_canonical: &HashMap<String, Vec<usize>>,
@@ -1975,7 +1934,13 @@ fn select_union_peer_candidate<'a>(
         .collect::<Vec<_>>();
     let usable = |version: &crate::NpmVersion| {
         !info.is_version_refused(version)
-            && version_allowed_by_policy(&canonical_key, info, version, policy)
+            && (version_allowed_by_policy(&canonical_key, info, version, policy)
+                || crate::provider::version_allowed_by_policy_non_strict_fallback(
+                    &canonical_key,
+                    info,
+                    version,
+                    policy,
+                ))
             && (!info.has_platform_metadata()
                 || info.platform_is_compatible_for(version).unwrap_or(true))
     };

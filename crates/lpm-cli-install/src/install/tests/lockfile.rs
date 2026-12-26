@@ -960,6 +960,120 @@ fn prepare_override_resolution_state_expands_link_and_file_local_overrides_and_e
         "pnpm-workspace.yaml override error must be LpmError::Workspace, got: {escape_err:?}"
     );
     assert!(escape_err.to_string().contains("escapes"), "{escape_err}");
+
+    // Root self-pointer `link:.` / `file:.` must be rejected.
+    let self_ptr_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([("root".to_string(), "link:.".to_string())]),
+        ..Default::default()
+    };
+    let mut empty = Vec::new();
+    let self_ptr_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &self_ptr_pkg,
+        workspace_root: None,
+        workspace: None,
+        project_dir: Some(&root),
+        catalog_resolutions: &mut empty,
+    })
+    .err()
+    .expect("root self-pointer override must fail");
+    assert!(
+        self_ptr_err.to_string().contains("project root itself"),
+        "{self_ptr_err}"
+    );
+
+    // Two distinct directories with the same name@version must error rather than silently collide.
+    let shim_a = root.join("shims/a");
+    let shim_b = root.join("shims/b");
+    std::fs::create_dir_all(&shim_a).unwrap();
+    std::fs::create_dir_all(&shim_b).unwrap();
+    std::fs::write(
+        shim_a.join("package.json"),
+        r#"{"name":"child","version":"2.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        shim_b.join("package.json"),
+        r#"{"name":"child","version":"2.0.0"}"#,
+    )
+    .unwrap();
+    let collision_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([
+            ("parent-a>child".to_string(), "file:./shims/a".to_string()),
+            ("parent-b>child".to_string(), "file:./shims/b".to_string()),
+        ]),
+        ..Default::default()
+    };
+    let mut empty = Vec::new();
+    let collision_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &collision_pkg,
+        workspace_root: None,
+        workspace: None,
+        project_dir: Some(&root),
+        catalog_resolutions: &mut empty,
+    })
+    .err()
+    .expect("conflicting local override directories must fail");
+    assert!(
+        collision_err
+            .to_string()
+            .contains("conflicting local overrides"),
+        "{collision_err}"
+    );
+
+    // Invalid local pnpm.overrides entry is skipped rather than failing install.
+    let pnpm_invalid_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+        r#"{"name":"root","version":"1.0.0","pnpm":{"overrides":{"ms":"link:./does-not-exist"}}}"#,
+    )
+    .unwrap();
+    let mut empty = Vec::new();
+    let pnpm_state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &pnpm_invalid_pkg,
+        workspace_root: None,
+        workspace: None,
+        project_dir: Some(&root),
+        catalog_resolutions: &mut empty,
+    })
+    .expect("invalid pnpm.overrides local path must be skipped gracefully");
+    assert!(pnpm_state.local_override_targets.is_empty());
+
+    // Transitive local override declared in package.json is authorized during lockfile prescan.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4"},"overrides":{"ms":"link:./shims/ms"}}"#,
+    )
+    .unwrap();
+    let mk_pkg = |name: &str, version: &str, source: &str, is_direct: bool| InstallPackage {
+        instance_id: None,
+        name: name.to_string(),
+        version: version.to_string(),
+        source: source.to_string(),
+        dependencies: Vec::new(),
+        dependency_targets: HashMap::new(),
+        aliases: HashMap::new(),
+        root_link_names: None,
+        is_direct,
+        is_lpm: false,
+        optional_dependencies: None,
+        peers: Vec::new(),
+        peer_targets: HashMap::new(),
+        integrity: None,
+        unpacked_size: None,
+        registry_signatures: Vec::new(),
+        registry_published_at: None,
+        platform: None,
+        node_engine: None,
+        optional: false,
+        tarball_url: None,
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint: None,
+    };
+    let mut debug_pkg = mk_pkg("debug", "4.3.4", DEFAULT_REGISTRY_SOURCE, true);
+    debug_pkg
+        .dependencies
+        .push(("ms".to_string(), "2.1.98".to_string()));
+    let ms_pkg = mk_pkg("ms", "2.1.98", "link:shims/ms", false);
+    enforce_block_exotic_subdeps_after_prescan(&[debug_pkg, ms_pkg], &root, &[])
+        .expect("root overrides authorize transitive link: subdep during lockfile replay");
 }
 
 #[test]

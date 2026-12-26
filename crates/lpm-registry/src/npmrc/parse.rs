@@ -729,6 +729,7 @@ const KNOWN_NPM_CONFIG_KEYS: &[&str] = &[
     "min-release-age-exclude",
     "minimum-release-age",
     "minimum-release-age-exclude",
+    "minimum-release-age-strict",
     "name",
     "network-concurrency",
     "node-gyp",

@@ -3507,7 +3507,6 @@ pub(super) fn source_dep_specs_from_value_with_bundled(
         .into_iter()
         .filter_map(|field| pkg_json.get(field).and_then(|value| value.as_object()))
         .flat_map(|deps| deps.keys().map(String::as_str))
-        .filter(|name| bundled_names.is_none_or(|bundled| !bundled.contains(*name)))
         .collect();
     let optional_peer_names = pkg_json
         .get("peerDependenciesMeta")
@@ -4905,10 +4904,16 @@ pub(super) fn local_source_peer_range(
         DepKind::Registry => lpm_resolver::ranges::parse_npm_alias(&spec.raw_spec)
             .map_or_else(|| spec.raw_spec.clone(), |alias| alias.range),
         DepKind::Workspace => {
-            let workspace_range = spec
-                .raw_spec
-                .strip_prefix("workspace:")
-                .unwrap_or(spec.raw_spec.as_str());
+            let workspace_range =
+                lpm_workspace::parse_workspace_protocol(&spec.local_name, &spec.raw_spec)
+                    .map_or_else(
+                        || {
+                            spec.raw_spec
+                                .strip_prefix("workspace:")
+                                .unwrap_or(spec.raw_spec.as_str())
+                        },
+                        |(_, range)| range,
+                    );
             if matches!(workspace_range, "" | "*" | "^" | "~") {
                 "*".to_string()
             } else {

@@ -215,6 +215,22 @@ pub(crate) fn version_allowed_by_policy(
         || trust_downgrade_violation(package, info, version, policy).is_none())
 }
 
+pub(crate) fn version_allowed_by_policy_non_strict_fallback(
+    package: &CanonicalKey,
+    info: &CachedPackageInfo,
+    version: &NpmVersion,
+    policy: &ResolverPolicy,
+) -> bool {
+    if policy.release_age_strict() {
+        return false;
+    }
+    matches!(
+        release_age_status_for_version(package, info, version, policy),
+        ReleaseTimeStatus::Allowed | ReleaseTimeStatus::TooNew { .. } | ReleaseTimeStatus::Missing
+    ) && (!policy.trust_policy().is_no_downgrade()
+        || trust_downgrade_violation(package, info, version, policy).is_none())
+}
+
 pub(crate) fn select_override_target(
     package: &CanonicalKey,
     info: &CachedPackageInfo,
@@ -231,7 +247,7 @@ pub(crate) fn select_override_target_for_edge(
     policy: &ResolverPolicy,
     prefer_lowest: bool,
 ) -> Result<NpmVersion, OverrideTargetRejection> {
-    let candidate_rejection = |version: &NpmVersion| {
+    let candidate_rejection = |version: &NpmVersion, relax_release_age: bool| {
         if let Some(failure) = info.refused_exact_version_failure(version) {
             return Some(OverrideTargetRejection::FirewallBlocked(Box::new(
                 failure.clone(),
@@ -240,7 +256,7 @@ pub(crate) fn select_override_target_for_edge(
         match release_age_status_for_version(package, info, version, policy) {
             ReleaseTimeStatus::Allowed => {}
             ReleaseTimeStatus::TooNew { .. } | ReleaseTimeStatus::Missing
-                if !policy.release_age_strict() => {}
+                if relax_release_age && !policy.release_age_strict() => {}
             ReleaseTimeStatus::TooNew { remaining_secs } => {
                 return Some(OverrideTargetRejection::ReleaseAge {
                     remaining_secs,
@@ -301,7 +317,7 @@ pub(crate) fn select_override_target_for_edge(
             if !info.contains_version(version) {
                 return Err(unmatched);
             }
-            if let Some(rejection) = candidate_rejection(version) {
+            if let Some(rejection) = candidate_rejection(version, true) {
                 return Err(rejection);
             }
             Ok(version.clone())
@@ -319,65 +335,72 @@ pub(crate) fn select_override_target_for_edge(
                 .then(|| policy.preferred_versions_for(package))
                 .flatten();
             let pick_lowest = prefer_lowest && target_range.inner().dist_tag().is_none();
-            if let Some(preferred) = preferred_locked {
-                let iter: Box<dyn Iterator<Item = &NpmVersion>> = if pick_lowest {
-                    Box::new(preferred.iter().rev())
-                } else {
-                    Box::new(preferred.iter())
-                };
-                for version in iter {
-                    if !info.contains_version(version) {
-                        continue;
-                    }
-                    if !target_range.satisfies_with_dist_tag(version, tagged_version)
-                        && (!version.is_prerelease()
-                            || target_range.has_strict()
-                            || !info.range_satisfies(target_range.inner(), version))
-                    {
-                        continue;
-                    }
-                    if let Some(rejection) = candidate_rejection(version) {
-                        first_rejection.get_or_insert(rejection);
-                        continue;
-                    }
-                    return Ok(version.clone());
-                }
-            }
-            if pick_lowest {
-                for version in info.versions.iter().rev() {
-                    if preferred_locked.is_some_and(|list| list.contains(version)) {
-                        continue;
-                    }
-                    if !target_range.satisfies_with_dist_tag(version, tagged_version)
-                        && (!version.is_prerelease()
-                            || target_range.has_strict()
-                            || !info.range_satisfies(target_range.inner(), version))
-                    {
-                        continue;
-                    }
-                    if let Some(rejection) = candidate_rejection(version) {
-                        first_rejection.get_or_insert(rejection);
-                        continue;
-                    }
-                    return Ok(version.clone());
-                }
+            let passes: &[bool] = if policy.release_age_strict() {
+                &[false]
             } else {
-                for version in info.versions.iter() {
-                    if preferred_locked.is_some_and(|list| list.contains(version)) {
-                        continue;
+                &[false, true]
+            };
+            for &relax_release_age in passes {
+                if let Some(preferred) = preferred_locked {
+                    let iter: Box<dyn Iterator<Item = &NpmVersion>> = if pick_lowest {
+                        Box::new(preferred.iter().rev())
+                    } else {
+                        Box::new(preferred.iter())
+                    };
+                    for version in iter {
+                        if !info.contains_version(version) {
+                            continue;
+                        }
+                        if !target_range.satisfies_with_dist_tag(version, tagged_version)
+                            && (!version.is_prerelease()
+                                || target_range.has_strict()
+                                || !info.range_satisfies(target_range.inner(), version))
+                        {
+                            continue;
+                        }
+                        if let Some(rejection) = candidate_rejection(version, relax_release_age) {
+                            first_rejection.get_or_insert(rejection);
+                            continue;
+                        }
+                        return Ok(version.clone());
                     }
-                    if !target_range.satisfies_with_dist_tag(version, tagged_version)
-                        && (!version.is_prerelease()
-                            || target_range.has_strict()
-                            || !info.range_satisfies(target_range.inner(), version))
-                    {
-                        continue;
+                }
+                if pick_lowest {
+                    for version in info.versions.iter().rev() {
+                        if preferred_locked.is_some_and(|list| list.contains(version)) {
+                            continue;
+                        }
+                        if !target_range.satisfies_with_dist_tag(version, tagged_version)
+                            && (!version.is_prerelease()
+                                || target_range.has_strict()
+                                || !info.range_satisfies(target_range.inner(), version))
+                        {
+                            continue;
+                        }
+                        if let Some(rejection) = candidate_rejection(version, relax_release_age) {
+                            first_rejection.get_or_insert(rejection);
+                            continue;
+                        }
+                        return Ok(version.clone());
                     }
-                    if let Some(rejection) = candidate_rejection(version) {
-                        first_rejection.get_or_insert(rejection);
-                        continue;
+                } else {
+                    for version in info.versions.iter() {
+                        if preferred_locked.is_some_and(|list| list.contains(version)) {
+                            continue;
+                        }
+                        if !target_range.satisfies_with_dist_tag(version, tagged_version)
+                            && (!version.is_prerelease()
+                                || target_range.has_strict()
+                                || !info.range_satisfies(target_range.inner(), version))
+                        {
+                            continue;
+                        }
+                        if let Some(rejection) = candidate_rejection(version, relax_release_age) {
+                            first_rejection.get_or_insert(rejection);
+                            continue;
+                        }
+                        return Ok(version.clone());
                     }
-                    return Ok(version.clone());
                 }
             }
             Err(first_rejection.unwrap_or(unmatched))

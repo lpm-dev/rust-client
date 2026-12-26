@@ -805,6 +805,9 @@ impl ResolverPolicy {
                 secs
             }
         });
+        if !self.release_age_strict {
+            return before_worker_unix;
+        }
         match (before_worker_unix, self.cutoff_unix) {
             (Some(before), Some(release_age))
                 if self.minimum_release_age_packages.is_none()
@@ -889,7 +892,10 @@ impl ResolverPolicy {
     /// where the age doesn't apply, where a version exclusion could admit a
     /// version younger than it, or where no time is left past the margin.
     pub fn cached_metadata_window(&self, package: &CanonicalKey) -> Option<Duration> {
-        if !self.cached_metadata_reuse || !self.release_age_applies_to_package(package) {
+        if !self.cached_metadata_reuse
+            || !self.release_age_strict
+            || !self.release_age_applies_to_package(package)
+        {
             return None;
         }
         let cutoff_unix = self.cutoff_unix?;

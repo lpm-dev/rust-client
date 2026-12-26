@@ -122,22 +122,36 @@ fn find_version_satisfying_all(
     policy: &ResolverPolicy,
     accept: &dyn Fn(&NpmVersion) -> bool,
 ) -> Option<NpmVersion> {
-    for v in peer_versions_by_policy_preference(canonical, info, reqs, policy) {
-        // Every requirement's range must accept this version.
-        if !reqs
-            .iter()
-            .all(|requirement| info.range_satisfies(&requirement.range, v))
-            || !version_allowed_by_policy(canonical, info, v, policy)
-            || !accept(v)
-        {
-            continue;
+    let passes: &[bool] = if policy.release_age_strict() {
+        &[false]
+    } else {
+        &[false, true]
+    };
+    for &relax_age in passes {
+        for v in peer_versions_by_policy_preference(canonical, info, reqs, policy) {
+            let allowed = if relax_age {
+                crate::provider::version_allowed_by_policy_non_strict_fallback(
+                    canonical, info, v, policy,
+                )
+            } else {
+                version_allowed_by_policy(canonical, info, v, policy)
+            };
+            // Every requirement's range must accept this version.
+            if !reqs
+                .iter()
+                .all(|requirement| info.range_satisfies(&requirement.range, v))
+                || !allowed
+                || !accept(v)
+            {
+                continue;
+            }
+            let platform_ok =
+                !info.has_platform_metadata() || info.platform_is_compatible_for(v).unwrap_or(true);
+            if !platform_ok {
+                continue;
+            }
+            return Some(v.clone());
         }
-        let platform_ok =
-            !info.has_platform_metadata() || info.platform_is_compatible_for(v).unwrap_or(true);
-        if !platform_ok {
-            continue;
-        }
-        return Some(v.clone());
     }
     None
 }
@@ -208,23 +222,40 @@ fn find_version_satisfying_most<'a>(
     }
 
     let has_platform = info.has_platform_metadata();
+    let passes: &[bool] = if policy.release_age_strict() {
+        &[false]
+    } else {
+        &[false, true]
+    };
     let mut best: Option<(&NpmVersion, usize)> = None;
-    for v in peer_versions_by_policy_preference(canonical, info, reqs, policy) {
-        let platform_ok = !has_platform || info.platform_is_compatible_for(v).unwrap_or(true);
-        if !platform_ok || !version_allowed_by_policy(canonical, info, v, policy) {
-            continue;
-        }
-        let mut hits = 0usize;
-        for &(range, count) in &unique_ranges {
-            if info.range_satisfies(range, v) {
-                hits += count;
+    for &relax_age in passes {
+        for v in peer_versions_by_policy_preference(canonical, info, reqs, policy) {
+            let allowed = if relax_age {
+                crate::provider::version_allowed_by_policy_non_strict_fallback(
+                    canonical, info, v, policy,
+                )
+            } else {
+                version_allowed_by_policy(canonical, info, v, policy)
+            };
+            let platform_ok = !has_platform || info.platform_is_compatible_for(v).unwrap_or(true);
+            if !platform_ok || !allowed {
+                continue;
+            }
+            let mut hits = 0usize;
+            for &(range, count) in &unique_ranges {
+                if info.range_satisfies(range, v) {
+                    hits += count;
+                }
+            }
+            if hits == 0 {
+                continue;
+            }
+            if best.is_none_or(|(_, prev_hits)| hits > prev_hits) {
+                best = Some((v, hits));
             }
         }
-        if hits == 0 {
-            continue;
-        }
-        if best.is_none_or(|(_, prev_hits)| hits > prev_hits) {
-            best = Some((v, hits));
+        if best.is_some() {
+            break;
         }
     }
     let (chosen, best_hits) = best?;
@@ -289,18 +320,6 @@ fn peer_versions_by_policy_preference<'a>(
     preferred_iter
         .chain(primary_candidates)
         .chain(deprecated_fallback)
-}
-
-fn newest_existing_compatible_version(
-    state: &ResolveState,
-    canonical: &CanonicalKey,
-) -> Option<(NpmVersion, NodeId)> {
-    let nodes = state.resolved.get(canonical)?;
-    nodes
-        .iter()
-        .filter(|(_, target)| state.nodes[*target as usize].self_platform_compatible)
-        .max_by(|(left, _), (right, _)| left.cmp(right))
-        .map(|(version, target)| (version.clone(), *target))
 }
 
 fn newest_existing_version_for_requirement(
@@ -866,12 +885,12 @@ where
         match outcome {
             PeerDrainOutcome::SkippedOptOut => {
                 if state.union_declarations.is_none() {
-                    let fallback = newest_existing_compatible_version(state, &canonical);
                     for requirement in &reqs {
-                        let chosen_target = declared_provider(state, &declared, requirement)
-                            .map(|target| (state.nodes[target as usize].version.clone(), target))
-                            .or_else(|| fallback.clone());
-                        if let Some((chosen, target)) = chosen_target {
+                        if requirement.range_overridden {
+                            continue;
+                        }
+                        if let Some(target) = declared_provider(state, &declared, requirement) {
+                            let chosen = state.nodes[target as usize].version.clone();
                             if state.nodes[requirement.consumer as usize].host_materializable {
                                 super::edge::promote_host_materializable_closure(state, target);
                             }

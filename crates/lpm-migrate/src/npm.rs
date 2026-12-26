@@ -321,7 +321,8 @@ pub fn registry_package_identity<'a>(
     if key.is_empty()
         || value.get("link").and_then(Value::as_bool).unwrap_or(false)
         || !key.contains("node_modules/")
-        || (!has_resolved && (in_bundle || !has_integrity))
+        || in_bundle
+        || (!has_resolved && !has_integrity)
     {
         return Ok(None);
     }
@@ -982,9 +983,8 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
                         Some(mut pkg)
                             if may_keep
                                 && !pkg.link
-                                && (pkg.resolved.is_some()
-                                    || (pkg.integrity.is_some()
-                                        && (self.allow_missing_resolved || !pkg.in_bundle))) =>
+                                && (self.allow_missing_resolved || !pkg.in_bundle)
+                                && (pkg.resolved.is_some() || pkg.integrity.is_some()) =>
                         {
                             validate_package_path(&key).map_err(de::Error::custom)?;
                             let name = extract_name_from_key(&key).ok_or_else(|| {
@@ -1594,10 +1594,10 @@ impl<'de> Visitor<'de> for V1PackageVisitor<'_> {
         }
 
         if let Some(version) = version
+            && (self.state.allow_missing_resolved || !bundled)
             && !version.starts_with("file:")
             && !version.starts_with("link:")
-            && (resolved.is_some()
-                || (integrity.is_some() && (self.state.allow_missing_resolved || !bundled)))
+            && (resolved.is_some() || integrity.is_some())
         {
             let (version, registry_name) = split_v1_alias(&version);
             self.state.entries.push(RawEntry {
@@ -1767,9 +1767,10 @@ fn collect_v1_entries(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if let Some(version) = value.get("version").and_then(Value::as_str)
+            && !bundled
             && !version.starts_with("file:")
             && !version.starts_with("link:")
-            && (resolved.is_some() || (!bundled && integrity.is_some()))
+            && (resolved.is_some() || integrity.is_some())
         {
             let mut dep_names: Vec<String> = value
                 .get("requires")
@@ -3104,6 +3105,7 @@ mod tests {
                 "node_modules/bundled-child": {
                     "version": "2.0.0",
                     "inBundle": true,
+                    "resolved": "https://registry.npmjs.org/bundled-child/-/bundled-child-2.0.0.tgz",
                     "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
                 }
             }
@@ -3119,6 +3121,9 @@ mod tests {
         let parsed_dom = parse_value(&json, 3).expect("v3 DOM parses");
         assert_eq!(parsed_dom.len(), 1);
         assert_eq!(parsed_dom[0].name, "missing-resolved");
+
+        let inventory = parse_snapshot_for_inventory(&raw).expect("v3 inventory parses");
+        assert_eq!(inventory.packages.len(), 2);
     }
 
     #[test]
