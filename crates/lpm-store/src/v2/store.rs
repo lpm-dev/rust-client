@@ -7965,6 +7965,9 @@ impl Store {
         for entry in read_dir {
             let entry = entry?;
             let name = entry.file_name();
+            if super::fs_util::is_staging_dir_name(&name) {
+                continue;
+            }
             let segment = name.to_string_lossy().to_string();
             if segment.starts_with('.') {
                 continue;
@@ -7976,7 +7979,9 @@ impl Store {
 
     /// Enumerate every non-temp `.json` metadata record in
     /// `objects/.lpm-object-meta/` whose canonical `objects/<segment>` path is
-    /// absent, without pre-filtering malformed records or broken adopted links.
+    /// absent, keeping corrupt/unreadable records, records with mismatched
+    /// `source_sri`, and records declaring `adopted_link_pkg_dir`, while
+    /// ignoring unpublished non-adopted orphan records left before publish.
     pub fn all_adopted_object_record_segments_for_verify(&self) -> Result<Vec<String>, LpmError> {
         let objects_root = self.paths.objects_root();
         let metadata_root = objects_root.join(super::integrity::OBJECT_METADATA_DIR);
@@ -8004,24 +8009,22 @@ impl Store {
             if lpm_common::atomic_write::is_atomic_temp_name(name_str) {
                 continue;
             }
-            if objects_root.join(segment).exists() {
+            let object_dir = objects_root.join(segment);
+            if object_dir.exists() {
+                continue;
+            }
+            // A valid, non-adopted record whose source_sri matches this segment
+            // is GC garbage from an interrupted publish before rename.
+            if let Some(record) = read_object_record(&object_dir)
+                && record.adopted_link_pkg_dir.is_none()
+                && self.paths.relative_object_path(&record.source_sri).ok()
+                    == Some(format!("objects/{segment}"))
+            {
                 continue;
             }
             segments.push(segment.to_owned());
         }
         Ok(segments)
-    }
-
-    /// Return the resolved adopted link package directory for `segment` when
-    /// its object metadata record is valid and points to an existing link.
-    pub fn adopted_link_pkg_dir_for_segment(&self, segment: &str) -> Option<PathBuf> {
-        let object_dir = self.paths.objects_root().join(segment);
-        let record = read_object_record(&object_dir)?;
-        if self.paths.relative_object_path(&record.source_sri).ok()? != format!("objects/{segment}")
-        {
-            return None;
-        }
-        resolve_adopted_link_pkg_dir(self.paths.root(), &record)
     }
 
     /// Deep-verify one extracted v2 object directory against its recorded

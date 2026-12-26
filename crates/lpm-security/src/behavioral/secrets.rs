@@ -839,8 +839,40 @@ pub fn is_documentation_path(path: &str) -> bool {
         Some((stem, ext)) => (stem, Some(ext)),
         None => (lower_name.as_str(), None),
     };
-    if matches!(ext, Some("md" | "mdx" | "rst" | "adoc")) {
+    if matches!(ext, Some("md" | "mdx" | "markdown" | "rst" | "adoc")) {
         return true;
+    }
+    if let Some(license_suffix) = lower_name.strip_prefix("license.") {
+        let base = license_suffix
+            .split(['-', '_', '.'])
+            .next()
+            .unwrap_or(license_suffix);
+        if matches!(
+            base,
+            "mit"
+                | "isc"
+                | "bsd"
+                | "0bsd"
+                | "apache"
+                | "gpl"
+                | "agpl"
+                | "lgpl"
+                | "mpl"
+                | "unlicense"
+                | "cc0"
+                | "wtfpl"
+                | "artistic"
+                | "epl"
+                | "zlib"
+                | "boost"
+                | "bsl"
+                | "cddl"
+                | "ofl"
+                | "eupl"
+                | "txt"
+        ) {
+            return true;
+        }
     }
     matches!(ext, None | Some("txt"))
         && matches!(
@@ -891,14 +923,24 @@ fn is_format_specifier_placeholder(trimmed: &str) -> bool {
     saw_specifier
 }
 
+fn is_single_wrapped_placeholder(trimmed: &str, open: &str, close: &str) -> bool {
+    let Some(inner) = trimmed
+        .strip_prefix(open)
+        .and_then(|s| s.strip_suffix(close))
+    else {
+        return false;
+    };
+    !inner.is_empty() && !inner.contains(close)
+}
+
 fn is_generic_password_placeholder(value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if (trimmed.starts_with("${") && trimmed.ends_with('}'))
-        || (trimmed.starts_with("{{") && trimmed.ends_with("}}"))
-        || (trimmed.starts_with('<') && trimmed.ends_with('>'))
+    if is_single_wrapped_placeholder(trimmed, "${", "}")
+        || is_single_wrapped_placeholder(trimmed, "{{", "}}")
+        || is_single_wrapped_placeholder(trimmed, "<", ">")
         || is_format_specifier_placeholder(trimmed)
         || trimmed.starts_with("...")
     {
@@ -2291,8 +2333,12 @@ mod tests {
     fn documentation_path_excludes_production_source_and_arbitrary_txt_files() {
         for doc in [
             "README.md",
+            "README.markdown",
             "README",
             "README.txt",
+            "LICENSE",
+            "LICENSE.MIT",
+            "LICENSE.APACHE-2.0",
             "SECURITY.md",
             "MIGRATION.txt",
             "docs/auth.js",
@@ -2305,6 +2351,8 @@ mod tests {
             "lib/migration.ts",
             "src/history.py",
             "src/license.js",
+            "license.ts",
+            "license.json",
             "secrets.txt",
             "config/passwords.txt",
         ] {
@@ -2336,6 +2384,9 @@ mod tests {
             "password = \"K%d93xQ!vzP2\"",
             "password = \"sample-Corp!Prod#2024\"",
             "password = \"realPass}}99\"",
+            "password = \"${A}realSecretHere99${B}\"",
+            "password = \"{{a}}realSecretHere99{{b}}\"",
+            "password = \"<a>realSecretHere99<b>\"",
         ] {
             assert!(
                 !scan_content(real_secret, "src/index.js").is_empty(),

@@ -2703,7 +2703,39 @@ fn build_query_dep_graph<'a>(
         .then(|| inv.discovery.retained_lpm_lockfile())
         .flatten();
     let mut dep_graph = if let Some(lf) = lockfile {
-        DepGraph::from_lpm_instances(&lf.packages, graph_keys, &lf.root_resolutions)
+        let mut graph =
+            DepGraph::from_lpm_instances(&lf.packages, graph_keys, &lf.root_resolutions);
+        if !inv.discovery.workspace_members.is_empty() {
+            let key_by_instance: HashMap<_, _> = lf
+                .packages
+                .iter()
+                .zip(graph_keys.iter().copied())
+                .filter_map(|(package, key)| package.instance_id.map(|id| (id, key)))
+                .collect();
+            let mut keys_by_coords: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+            for (package, key) in lf.packages.iter().zip(graph_keys.iter().copied()) {
+                keys_by_coords
+                    .entry((&package.name, &package.version))
+                    .or_default()
+                    .push(key);
+            }
+            for member in &inv.discovery.workspace_members {
+                for resolution in member.lockfile.root_resolutions.values() {
+                    let key = resolution
+                        .instance_id
+                        .and_then(|id| key_by_instance.get(&id).copied())
+                        .or_else(|| {
+                            keys_by_coords
+                                .get(&(resolution.package.as_str(), resolution.version.as_str()))
+                                .and_then(|keys| keys.first().copied())
+                        });
+                    if let Some(key) = key {
+                        graph.root_deps.insert(key);
+                    }
+                }
+            }
+        }
+        graph
     } else {
         let dep_graph_entries: Vec<DepGraphEntry<'a>> = inv
             .discovery
@@ -4163,6 +4195,34 @@ pub(crate) fn classify_foreign_root_membership<'a>(
     (definite, uncertain)
 }
 
+fn merge_lpm_package_scope(
+    existing: crate::commands::manifest_metadata::graph::LpmPackageScope,
+    incoming: crate::commands::manifest_metadata::graph::LpmPackageScope,
+) -> crate::commands::manifest_metadata::graph::LpmPackageScope {
+    let merge_or_true = |a: Option<bool>, b: Option<bool>| match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    };
+    let (is_prod, is_dev) = match (
+        existing.is_prod,
+        existing.is_dev,
+        incoming.is_prod,
+        incoming.is_dev,
+    ) {
+        (Some(true), _, _, _) | (_, _, Some(true), _) => (Some(true), Some(false)),
+        (_, Some(true), _, _) | (_, _, _, Some(true)) => (Some(false), Some(true)),
+        (a_prod, a_dev, b_prod, b_dev) => (a_prod.or(b_prod), a_dev.or(b_dev)),
+    };
+    crate::commands::manifest_metadata::graph::LpmPackageScope {
+        is_prod,
+        is_dev,
+        is_optional: existing.is_optional.or(incoming.is_optional),
+        is_peer: merge_or_true(existing.is_peer, incoming.is_peer),
+        is_direct: merge_or_true(existing.is_direct, incoming.is_direct),
+    }
+}
+
 fn build_scope_facts(
     inv: &PackageInventory,
     is_lpm_project: bool,
@@ -4228,6 +4288,59 @@ fn build_scope_facts(
                     ))
                 {
                     scopes[index] = ws_scope;
+                }
+            }
+        }
+        if !inv.discovery.workspace_members.is_empty() {
+            let index_by_instance: HashMap<_, _> = lockfile
+                .packages
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, lp)| lp.instance_id.map(|id| (id, idx)))
+                .collect();
+            let mut indices_by_fallback: HashMap<_, Vec<usize>> = HashMap::new();
+            for (idx, lp) in lockfile.packages.iter().enumerate() {
+                indices_by_fallback
+                    .entry((
+                        lp.name.as_str(),
+                        lp.version.as_str(),
+                        lp.integrity.as_deref(),
+                        lp.source.as_deref(),
+                        lp.dependencies.as_slice(),
+                    ))
+                    .or_default()
+                    .push(idx);
+            }
+            for member in &inv.discovery.workspace_members {
+                let member_scopes =
+                    crate::commands::manifest_metadata::graph::lpm_package_scopes_for(
+                        &member.lockfile,
+                        lpm_fields,
+                        || {
+                            crate::commands::manifest_metadata::read_json_file(
+                                &member.project_root.join("package.json"),
+                            )
+                            .ok()
+                        },
+                    );
+                for (member_lp, member_scope) in member.lockfile.packages.iter().zip(member_scopes)
+                {
+                    if let Some(&idx) = member_lp
+                        .instance_id
+                        .and_then(|id| index_by_instance.get(&id))
+                    {
+                        scopes[idx] = merge_lpm_package_scope(scopes[idx], member_scope);
+                    } else if let Some(indices) = indices_by_fallback.get(&(
+                        member_lp.name.as_str(),
+                        member_lp.version.as_str(),
+                        member_lp.integrity.as_deref(),
+                        member_lp.source.as_deref(),
+                        member_lp.dependencies.as_slice(),
+                    )) {
+                        for &idx in indices {
+                            scopes[idx] = merge_lpm_package_scope(scopes[idx], member_scope);
+                        }
+                    }
                 }
             }
         }
@@ -10008,5 +10121,243 @@ mod tests {
             "shared is newly added to packages/app and must not be masked by workspace-root baseline"
         );
         assert!(!member_res.passed);
+    }
+
+    #[tokio::test]
+    async fn workspace_root_audit_query_propagates_member_direct_prod_dev_peer_and_root_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path();
+        let app_dir = ws_root.join("packages/app");
+        let web_dir = ws_root.join("packages/web");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(
+            ws_root.join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_dir.join("package.json"),
+            r#"{
+                "name": "app",
+                "version": "1.0.0",
+                "dependencies": { "shared-name": "1.0.0" },
+                "devDependencies": { "app-dev": "1.0.0" },
+                "peerDependencies": { "app-peer": "1.0.0" }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            web_dir.join("package.json"),
+            r#"{
+                "name": "web",
+                "version": "1.0.0",
+                "devDependencies": { "shared-name": "2.0.0" }
+            }"#,
+        )
+        .unwrap();
+
+        let id_app_prod = lpm_common::PackageInstanceId::derive(
+            "shared-name",
+            "1.0.0",
+            "",
+            "node_modules/shared-name",
+        );
+        let id_app_trans = lpm_common::PackageInstanceId::derive(
+            "app-trans",
+            "1.0.0",
+            "",
+            "node_modules/app-trans",
+        );
+        let id_app_dev =
+            lpm_common::PackageInstanceId::derive("app-dev", "1.0.0", "", "node_modules/app-dev");
+        let id_app_peer =
+            lpm_common::PackageInstanceId::derive("app-peer", "1.0.0", "", "node_modules/app-peer");
+        let id_web_dev = lpm_common::PackageInstanceId::derive(
+            "shared-name",
+            "2.0.0",
+            "",
+            "node_modules/shared-name",
+        );
+
+        let mut app_lf = lpm_lockfile::Lockfile::default();
+        app_lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        app_lf.packages = vec![
+            lpm_lockfile::LockedPackage {
+                name: "shared-name".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id_app_prod),
+                integrity: Some(lpm_store::compute_sri_hash(b"shared-1")),
+                dependencies: vec!["app-trans@1.0.0".into()],
+                dependency_targets: std::collections::BTreeMap::from([(
+                    "app-trans".into(),
+                    id_app_trans,
+                )]),
+                peer_edges: vec![lpm_common::PeerEdge {
+                    local_name: "app-peer".into(),
+                    target_name: "app-peer".into(),
+                    target_version: "1.0.0".into(),
+                    target_wrapper_id: None,
+                    optional: false,
+                }],
+                peer_targets: std::collections::BTreeMap::from([("app-peer".into(), id_app_peer)]),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "app-trans".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id_app_trans),
+                integrity: Some(lpm_store::compute_sri_hash(b"app-trans")),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "app-dev".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id_app_dev),
+                integrity: Some(lpm_store::compute_sri_hash(b"app-dev")),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "app-peer".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id_app_peer),
+                integrity: Some(lpm_store::compute_sri_hash(b"app-peer")),
+                ..Default::default()
+            },
+        ];
+        app_lf.root_resolutions.insert(
+            "shared-name".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "shared-name".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id_app_prod),
+                source: None,
+            },
+        );
+        app_lf.root_resolutions.insert(
+            "app-dev".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "app-dev".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id_app_dev),
+                source: None,
+            },
+        );
+        app_lf.root_resolutions.insert(
+            "app-peer".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "app-peer".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id_app_peer),
+                source: None,
+            },
+        );
+        app_lf.ambient_peer_installs.push("app-peer".into());
+        let mut app_imp = lpm_lockfile::ImporterSnapshot::default();
+        app_imp
+            .dependencies
+            .insert("shared-name".into(), "1.0.0".into());
+        app_imp
+            .dev_dependencies
+            .insert("app-dev".into(), "1.0.0".into());
+        app_imp
+            .peer_dependencies
+            .insert("app-peer".into(), "1.0.0".into());
+        app_lf.importers.insert(".".into(), app_imp);
+
+        let mut web_lf = lpm_lockfile::Lockfile::default();
+        web_lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        web_lf.packages = vec![lpm_lockfile::LockedPackage {
+            name: "shared-name".into(),
+            version: "2.0.0".into(),
+            instance_id: Some(id_web_dev),
+            integrity: Some(lpm_store::compute_sri_hash(b"shared-2")),
+            ..Default::default()
+        }];
+        web_lf.root_resolutions.insert(
+            "shared-name".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "shared-name".into(),
+                version: "2.0.0".into(),
+                instance_id: Some(id_web_dev),
+                source: None,
+            },
+        );
+        let mut web_imp = lpm_lockfile::ImporterSnapshot::default();
+        web_imp
+            .dev_dependencies
+            .insert("shared-name".into(), "2.0.0".into());
+        web_lf.importers.insert(".".into(), web_imp);
+
+        let mut union_lf = lpm_lockfile::Lockfile::default();
+        union_lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        union_lf.absorb_importer("packages/app", app_lf).unwrap();
+        union_lf.absorb_importer("packages/web", web_lf).unwrap();
+        union_lf.write_all(&ws_root.join("lpm.lock")).unwrap();
+
+        let client = RegistryClient::new();
+        let eval_selector = |raw: &str| {
+            let client = client.clone_with_config();
+            let ws_root = ws_root.to_path_buf();
+            let raw = raw.to_string();
+            async move {
+                let selector = parse_query_selector(&raw).unwrap();
+                let res = evaluate_project_query_with_inventory(
+                    &client,
+                    &ws_root,
+                    &selector,
+                    QueryEvalOptions {
+                        keep_omitted_rows: true,
+                        populate_lpm_dependencies: true,
+                        include_workspace_members: true,
+                    },
+                )
+                .await
+                .unwrap();
+                let mut matched: Vec<String> = res
+                    .matched_indices
+                    .iter()
+                    .map(|&idx| {
+                        let p = &res.inventory.discovery.packages[idx];
+                        format!("{}@{}", p.name, p.version)
+                    })
+                    .collect();
+                matched.sort();
+                matched
+            }
+        };
+
+        assert_eq!(
+            eval_selector(":direct").await,
+            vec![
+                "app-dev@1.0.0",
+                "app-peer@1.0.0",
+                "shared-name@1.0.0",
+                "shared-name@2.0.0",
+            ]
+        );
+        assert_eq!(eval_selector(":transitive").await, vec!["app-trans@1.0.0"]);
+        assert_eq!(
+            eval_selector(":prod").await,
+            vec!["app-peer@1.0.0", "app-trans@1.0.0", "shared-name@1.0.0"]
+        );
+        assert_eq!(
+            eval_selector(":dev").await,
+            vec!["app-dev@1.0.0", "shared-name@2.0.0"]
+        );
+        assert_eq!(eval_selector(":peer").await, vec!["app-peer@1.0.0"]);
+        assert_eq!(
+            eval_selector(":root > *").await,
+            vec![
+                "app-dev@1.0.0",
+                "app-peer@1.0.0",
+                "shared-name@1.0.0",
+                "shared-name@2.0.0",
+            ]
+        );
+        assert_eq!(
+            eval_selector(":root > * > *").await,
+            vec!["app-peer@1.0.0", "app-trans@1.0.0"]
+        );
     }
 }

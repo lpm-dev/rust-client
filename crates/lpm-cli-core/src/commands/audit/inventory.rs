@@ -17,7 +17,10 @@ use std::sync::Arc;
 pub(crate) struct ProjectV2BaselineIndex {
     uses_virtual_store: bool,
     scoped: lpm_store::V2BaselineIndex,
-    by_path: HashMap<String, Arc<lpm_store::InstalledPackageBaseline>>,
+    by_member_instance: Vec<(
+        String,
+        HashMap<lpm_common::PackageInstanceId, Arc<lpm_store::InstalledPackageBaseline>>,
+    )>,
     by_instance: HashMap<lpm_common::PackageInstanceId, Arc<lpm_store::InstalledPackageBaseline>>,
     by_coordinates: HashMap<(String, String), Vec<Arc<lpm_store::InstalledPackageBaseline>>>,
     global: std::sync::OnceLock<lpm_store::V2BaselineIndex>,
@@ -44,7 +47,7 @@ pub(crate) fn build_project_v2_baseline_index(
         return ProjectV2BaselineIndex {
             uses_virtual_store: false,
             scoped: lpm_store::V2BaselineIndex::default(),
-            by_path: HashMap::new(),
+            by_member_instance: Vec::new(),
             by_instance: HashMap::new(),
             by_coordinates: HashMap::new(),
             global: std::sync::OnceLock::new(),
@@ -52,7 +55,7 @@ pub(crate) fn build_project_v2_baseline_index(
         };
     }
     let scoped = lpm_store::V2BaselineIndex::for_project(project_dir, lpm_root);
-    let mut by_path = HashMap::new();
+    let mut by_member_instance = Vec::new();
     let mut by_instance = lockfile.map_or_else(HashMap::new, |lockfile| {
         build_instance_baselines(project_dir, &scoped, lockfile)
     });
@@ -69,19 +72,21 @@ pub(crate) fn build_project_v2_baseline_index(
         let member_index = lpm_store::V2BaselineIndex::for_project(&member.project_root, lpm_root);
         let member_baselines =
             build_instance_baselines(&member.project_root, &member_index, &member.lockfile);
-        for (instance_id, prefixed_path) in &member.prefixed_paths_by_instance {
-            if let Some(baseline) = member_baselines.get(instance_id) {
-                by_path.insert(prefixed_path.clone(), Arc::clone(baseline));
-                by_instance
-                    .entry(*instance_id)
-                    .or_insert_with(|| Arc::clone(baseline));
-            }
+        if member_baselines.is_empty() {
+            continue;
         }
+        for (instance_id, baseline) in &member_baselines {
+            by_instance
+                .entry(*instance_id)
+                .or_insert_with(|| Arc::clone(baseline));
+        }
+        by_member_instance.push((member.importer.clone(), member_baselines));
     }
+    by_member_instance.sort_by_key(|(importer, _)| std::cmp::Reverse(importer.len()));
     ProjectV2BaselineIndex {
         uses_virtual_store: true,
         scoped,
-        by_path,
+        by_member_instance,
         by_instance,
         by_coordinates: HashMap::new(),
         global: std::sync::OnceLock::new(),
@@ -166,10 +171,16 @@ pub(crate) fn find_project_baseline_by_identity(
     lpm_root: &lpm_common::LpmRoot,
     package: &DiscoveredPackage,
 ) -> Option<Arc<lpm_store::InstalledPackageBaseline>> {
-    if let Some(baseline) = index.by_path.get(&package.path) {
-        return Some(Arc::clone(baseline));
-    }
     if let Some(instance_id) = package.instance_id {
+        if let Some((_, baselines)) = index.by_member_instance.iter().find(|(importer, _)| {
+            package
+                .path
+                .strip_prefix(importer.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        }) && let Some(baseline) = baselines.get(&instance_id)
+        {
+            return Some(Arc::clone(baseline));
+        }
         if let Some(baseline) = index.by_instance.get(&instance_id) {
             return Some(Arc::clone(baseline));
         }
@@ -1927,5 +1938,152 @@ mod tests {
                 .is_some(),
             "uncached sibling must be persisted under the shared fingerprint"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn member_v2_baselines_keyed_by_importer_and_instance_preserve_duplicate_fallback_paths() {
+        use lpm_store::v2::link_meta::LinkMeta;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(root.path().join("lpm"));
+        let ws_root = root.path().join("ws");
+        let member_root = ws_root.join("packages/app");
+        std::fs::create_dir_all(member_root.join("node_modules")).unwrap();
+
+        let store_v2 = lpm_store::v2::Store::from_lpm_root(&lpm_root);
+        let seed_link = |version: &str, digest_char: char, sri: &str| {
+            let graph_key = format!("foo@{version}+{}", digest_char.to_string().repeat(16));
+            let digest_hex = digest_char.to_string().repeat(64);
+            let object_path = store_v2.paths().relative_object_path(sri).unwrap();
+            let object_dir = store_v2.paths().resolved_object_dir(sri).unwrap();
+            std::fs::create_dir_all(&object_dir).unwrap();
+            std::fs::write(
+                object_dir.join("package.json"),
+                format!(r#"{{"name":"foo","version":"{version}"}}"#),
+            )
+            .unwrap();
+            let link_dir = store_v2.paths().links_root().join(&graph_key);
+            let pkg_dir = link_dir.join("node_modules/foo");
+            std::fs::create_dir_all(&pkg_dir).unwrap();
+            std::fs::write(
+                pkg_dir.join("package.json"),
+                format!(r#"{{"name":"foo","version":"{version}"}}"#),
+            )
+            .unwrap();
+            std::fs::write(
+                pkg_dir.join("index.js"),
+                format!("module.exports = '{version}';\n"),
+            )
+            .unwrap();
+            let now = lpm_common::Timestamp::now();
+            let meta: LinkMeta = serde_json::from_value(serde_json::json!({
+                "schema": 1,
+                "graph_key": graph_key,
+                "graph_key_digest_hex": digest_hex,
+                "name": "foo",
+                "version": version,
+                "source_sri": sri,
+                "object_path": object_path,
+                "deps": [],
+                "platform": { "os": "darwin", "cpu": "arm64", "libc": null },
+                "created_at": now,
+                "last_referenced_at": now,
+            }))
+            .unwrap();
+            meta.write_to(&link_dir).unwrap();
+            pkg_dir
+        };
+
+        let sri_v1 = lpm_store::compute_sri_hash(b"foo@1.0.0");
+        let sri_v2 = lpm_store::compute_sri_hash(b"foo@2.0.0");
+        let pkg_dir_v1 = seed_link("1.0.0", 'a', &sri_v1);
+        let pkg_dir_v2 = seed_link("2.0.0", 'b', &sri_v2);
+        symlink(&pkg_dir_v1, member_root.join("node_modules/foo-v1")).unwrap();
+        symlink(&pkg_dir_v2, member_root.join("node_modules/foo-v2")).unwrap();
+
+        let id_v1 =
+            lpm_common::PackageInstanceId::derive("foo", "1.0.0", "", "node_modules/foo-v1");
+        let id_v2 =
+            lpm_common::PackageInstanceId::derive("foo", "2.0.0", "", "node_modules/foo-v2");
+        let mut member_lf = lpm_lockfile::Lockfile::default();
+        member_lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        member_lf.packages = vec![
+            lpm_lockfile::LockedPackage {
+                name: "foo".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id_v1),
+                integrity: Some(sri_v1.clone()),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "foo".into(),
+                version: "2.0.0".into(),
+                instance_id: Some(id_v2),
+                integrity: Some(sri_v2.clone()),
+                ..Default::default()
+            },
+        ];
+        member_lf.root_resolutions.insert(
+            "foo-v1".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "foo".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id_v1),
+                source: None,
+            },
+        );
+        member_lf.root_resolutions.insert(
+            "foo-v2".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "foo".into(),
+                version: "2.0.0".into(),
+                instance_id: Some(id_v2),
+                source: None,
+            },
+        );
+
+        let member = super::super::discovery::WorkspaceMemberDiscovery {
+            importer: "packages/app".into(),
+            project_root: member_root,
+            lockfile: Arc::new(member_lf),
+        };
+        let index = build_project_v2_baseline_index(
+            &ws_root,
+            &lpm_root,
+            lpm_store::StoreVersion::V2,
+            None,
+            None,
+            &[member],
+        );
+
+        // Both versions share the exact same fallback path because their symlinks
+        // resolve outside `packages/app`.
+        let pkg_v1 = DiscoveredPackage {
+            name: "foo".into(),
+            version: "1.0.0".into(),
+            instance_id: Some(id_v1),
+            path: "packages/app/node_modules/foo".into(),
+            integrity: Some(sri_v1.clone()),
+            ..discovered_package(Some(&sri_v1), None)
+        };
+        let pkg_v2 = DiscoveredPackage {
+            name: "foo".into(),
+            version: "2.0.0".into(),
+            instance_id: Some(id_v2),
+            path: "packages/app/node_modules/foo".into(),
+            integrity: Some(sri_v2.clone()),
+            ..discovered_package(Some(&sri_v2), None)
+        };
+
+        let found_v1 = find_project_baseline_by_identity(&index, &lpm_root, &pkg_v1)
+            .expect("baseline for foo@1.0.0 must be found");
+        let found_v2 = find_project_baseline_by_identity(&index, &lpm_root, &pkg_v2)
+            .expect("baseline for foo@2.0.0 must be found");
+        assert_eq!(found_v1.integrity, sri_v1);
+        assert_eq!(found_v2.integrity, sri_v2);
+        assert_eq!(found_v1.package_dir, pkg_dir_v1);
+        assert_eq!(found_v2.package_dir, pkg_dir_v2);
     }
 }

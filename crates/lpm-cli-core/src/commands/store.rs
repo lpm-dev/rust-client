@@ -510,7 +510,9 @@ fn run_verify(
     let has_v2_deep_targets = !v2_object_entries.is_empty() || !v2_adopted_segments.is_empty();
     let verify_counts = StoreVerifyCounts {
         links: virtual_link_count,
-        objects: virtual_object_paths.len().max(v2_object_entries.len()),
+        objects: virtual_object_paths
+            .len()
+            .max(v2_object_entries.len() + v2_adopted_segments.len()),
         sources: cas_verification.sources,
         trees: cas_verification.trees,
         blobs: cas_verification.blobs,
@@ -557,7 +559,6 @@ fn run_verify(
     let mut referenced_objects_ok = true;
     let v2_paths = lpm_store::v2::StoreV2Paths::from_lpm_root(lpm_root);
     let v3_paths = lpm_store::v2::StoreV2Paths::from_lpm_root_v3(lpm_root);
-    let mut verified_v2_link_pkg_dirs: HashSet<std::path::PathBuf> = HashSet::new();
 
     struct EntryStageOneOutcome {
         entry_index: usize,
@@ -1084,9 +1085,6 @@ fn run_verify(
             }
         };
         compared_links += u32::from(linked_files.is_some());
-        if linked_files.is_some() {
-            verified_v2_link_pkg_dirs.insert(packages[outcome.entry_index].dir.clone());
-        }
         let files_changed = linked_files == Some(LinkEntryFiles::Changed);
         if files_changed {
             corrupted.push(format!(
@@ -1173,14 +1171,14 @@ fn run_verify(
             .into_iter()
             .map(|(dir, segment)| V2ObjectVerifyTarget::Dir(dir, segment))
             .collect();
-        for segment in v2_adopted_segments {
-            let covered_by_link_check = v2_store
-                .adopted_link_pkg_dir_for_segment(&segment)
-                .is_some_and(|pkg_dir| verified_v2_link_pkg_dirs.contains(&pkg_dir));
-            if !covered_by_link_check {
-                object_targets.push(V2ObjectVerifyTarget::Adopted(segment));
-            }
-        }
+        // Always deep-verify adopted objects: link comparison only checks
+        // metadata and cannot catch same-size/same-mtime tampering or a
+        // redirected link sidecar.
+        object_targets.extend(
+            v2_adopted_segments
+                .into_iter()
+                .map(V2ObjectVerifyTarget::Adopted),
+        );
         let verify_one = |target: &V2ObjectVerifyTarget| match target {
             V2ObjectVerifyTarget::Dir(dir, segment) => {
                 v2_store.verify_object_dir_deep(dir, segment)
@@ -2546,5 +2544,187 @@ mod tests {
         assert!(
             serde_json::from_str::<PackageIdentityParseResult>(r#"{"name":"a", bad}"#).is_err()
         );
+    }
+
+    fn test_tarball_with_index(name: &str, version: &str) -> Vec<u8> {
+        use std::io::Write;
+
+        let mut tar_data = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_data);
+            let pkg_json = format!(r#"{{"name":"{name}","version":"{version}"}}"#);
+            for (entry_path, content) in [
+                ("package/package.json", pkg_json.as_bytes()),
+                ("package/index.js", b"module.exports = 'original';\n"),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, entry_path, content)
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&tar_data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn seed_self_adopted_v2_entry(
+        lpm_root: &LpmRoot,
+        name: &str,
+        version: &str,
+        link_key: &str,
+        digest_hex: &str,
+    ) -> (String, String, std::path::PathBuf, std::path::PathBuf) {
+        use lpm_store::v2::link_meta::LinkMeta;
+
+        let store_v2 = lpm_store::v2::Store::from_lpm_root_with_object_integrity_policy(
+            lpm_root,
+            lpm_store::v2::ObjectIntegrityPolicy::Tree,
+        );
+        let tarball = test_tarball_with_index(name, version);
+        let sri = lpm_store::compute_sri_hash(&tarball);
+        let object_path = store_v2.paths().relative_object_path(&sri).unwrap();
+        let segment = object_path.strip_prefix("objects/").unwrap().to_string();
+        let object_dir = store_v2.paths().objects_root().join(&segment);
+        store_v2.extract_object(&sri, &tarball).unwrap();
+
+        let link_dir = store_v2.paths().links_root().join(link_key);
+        let pkg_dir = link_dir.join("node_modules").join(name);
+        std::fs::create_dir_all(pkg_dir.parent().unwrap()).unwrap();
+        std::fs::rename(&object_dir, &pkg_dir).unwrap();
+
+        let rel_pkg_dir = format!("links/{link_key}/node_modules/{name}");
+        let record_path = store_v2
+            .paths()
+            .objects_root()
+            .join(".lpm-object-meta")
+            .join(format!("{segment}.json"));
+        let mut record_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        record_json["adopted_link_pkg_dir"] = serde_json::json!(rel_pkg_dir);
+        record_json["adopted_link_graph_key_digest"] = serde_json::json!(digest_hex);
+        std::fs::write(&record_path, serde_json::to_vec(&record_json).unwrap()).unwrap();
+
+        let now = lpm_common::Timestamp::now();
+        let meta: LinkMeta = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "graph_key": link_key,
+            "graph_key_digest_hex": digest_hex,
+            "name": name,
+            "version": version,
+            "source_sri": sri,
+            "object_path": object_path,
+            "deps": [],
+            "platform": { "os": "darwin", "cpu": "arm64", "libc": null },
+            "created_at": now,
+            "last_referenced_at": now,
+        }))
+        .unwrap();
+        meta.write_to(&link_dir).unwrap();
+
+        (sri, segment, link_dir, pkg_dir)
+    }
+
+    #[test]
+    fn store_verify_deep_detects_same_size_same_mtime_tampering_in_self_adopted_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_root = LpmRoot::from_dir(tmp.path());
+        let store = PackageStore::from_root(&lpm_root);
+        let digest_hex = "a".repeat(64);
+        let link_key = "adopted-pkg@1.0.0+aaaaaaaaaaaaaaaa";
+        let (sri, segment, link_dir, pkg_dir) =
+            seed_self_adopted_v2_entry(&lpm_root, "adopted-pkg", "1.0.0", link_key, &digest_hex);
+
+        // Untampered self-adopted object passes both link check and content-rehashed deep verify.
+        let store_v2 = lpm_store::v2::Store::from_lpm_root(&lpm_root);
+        assert_eq!(
+            store_v2
+                .link_entry_files(&link_dir, "adopted-pkg", &sri)
+                .unwrap(),
+            Some(lpm_store::v2::LinkEntryFiles::Kept)
+        );
+        let clean = store_v2.verify_adopted_object_deep(&segment).unwrap();
+        assert!(clean.content_rehashed);
+        assert!(clean.issue.is_none());
+        run_verify(&lpm_root, &store, true, false, true)
+            .expect("untampered self-adopted object must pass deep verify");
+
+        let index_path = pkg_dir.join("index.js");
+        let original = std::fs::read(&index_path).unwrap();
+        let orig_mtime = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+        let mut tampered = vec![b'X'; original.len()];
+        if tampered == original {
+            tampered[0] = b'Y';
+        }
+        std::fs::write(&index_path, &tampered).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&index_path)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+
+        let tampered_outcome = store_v2.verify_adopted_object_deep(&segment).unwrap();
+        assert!(tampered_outcome.content_rehashed);
+        assert!(
+            tampered_outcome
+                .issue
+                .as_deref()
+                .is_some_and(|issue| issue.contains("differ from recorded tree digest")),
+            "verify_adopted_object_deep must re-hash file bytes and catch tampering: {tampered_outcome:?}"
+        );
+
+        let err = run_verify(&lpm_root, &store, true, false, true).expect_err(
+            "store verify --deep must catch same-size/same-mtime tampering in self-adopted objects",
+        );
+        assert!(matches!(err, LpmError::ExitCode(1)));
+    }
+
+    #[test]
+    fn store_verify_deep_detects_redirected_link_sidecar_for_self_adopted_object() {
+        use lpm_store::v2::link_meta::LinkMeta;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_root = LpmRoot::from_dir(tmp.path());
+        let store = PackageStore::from_root(&lpm_root);
+        let store_v2 = lpm_store::v2::Store::from_lpm_root(&lpm_root);
+
+        let digest_hex = "b".repeat(64);
+        let link_key = "redir-pkg@1.0.0+bbbbbbbbbbbbbbbb";
+        let (_sri_a, _seg_a, link_dir, _pkg_dir) =
+            seed_self_adopted_v2_entry(&lpm_root, "redir-pkg", "1.0.0", link_key, &digest_hex);
+
+        // Extract a second valid object whose tree bytes match `redir-pkg@1.0.0`
+        // under a different `source_sri`, then redirect the link sidecar to it.
+        let alt_sri = lpm_store::compute_sri_hash(b"alternate-valid-object-sri");
+        let alt_object_path = store_v2.paths().relative_object_path(&alt_sri).unwrap();
+        store_v2
+            .extract_object(&alt_sri, &test_tarball_with_index("redir-pkg", "1.0.0"))
+            .unwrap();
+
+        let now = lpm_common::Timestamp::now();
+        let redirected_meta: LinkMeta = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "graph_key": link_key,
+            "graph_key_digest_hex": digest_hex,
+            "name": "redir-pkg",
+            "version": "1.0.0",
+            "source_sri": alt_sri,
+            "object_path": alt_object_path,
+            "deps": [],
+            "platform": { "os": "darwin", "cpu": "arm64", "libc": null },
+            "created_at": now,
+            "last_referenced_at": now,
+        }))
+        .unwrap();
+        redirected_meta.write_to(&link_dir).unwrap();
+
+        let err = run_verify(&lpm_root, &store, true, false, true)
+            .expect_err("store verify --deep must fail when an adopted link sidecar is redirected to another source_sri");
+        assert!(matches!(err, LpmError::ExitCode(1)));
     }
 }

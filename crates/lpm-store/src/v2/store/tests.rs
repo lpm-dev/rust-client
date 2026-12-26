@@ -13838,3 +13838,141 @@ fn record_warm_link_entry_prefers_embedded_snapshot_over_stale_standalone() {
         "guarded standalone snapshot should certify when no embedded snapshot is present"
     );
 }
+
+#[test]
+fn iter_all_object_entries_for_verify_skips_staging_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tar = build_test_tarball(&[
+        ("package.json", br#"{"name":"stage-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tar);
+    store.extract_object(&sri, &tar).unwrap();
+
+    let objects_root = store.paths().objects_root();
+    let expected_segment = store
+        .paths()
+        .relative_object_path(&sri)
+        .unwrap()
+        .strip_prefix("objects/")
+        .unwrap()
+        .to_string();
+    let staging_name = format!("{expected_segment}.tmp.0123456789abcdef");
+    std::fs::create_dir_all(objects_root.join(&staging_name)).unwrap();
+    std::fs::create_dir_all(objects_root.join("corrupt-entry")).unwrap();
+
+    let segments: Vec<String> = store
+        .iter_all_object_entries_for_verify()
+        .unwrap()
+        .into_iter()
+        .map(|(_, segment)| segment)
+        .collect();
+    assert!(
+        !segments.contains(&staging_name),
+        "active/leftover staging dir must not be flagged as a corrupt object entry: {segments:?}"
+    );
+    assert!(segments.contains(&expected_segment));
+    assert!(segments.contains(&"corrupt-entry".to_string()));
+}
+
+#[test]
+fn all_adopted_object_record_segments_for_verify_ignores_unpublished_orphan_but_flags_corrupt_and_adopted_records()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let objects_root = store.paths().objects_root();
+    let metadata_root = objects_root.join(super::super::integrity::OBJECT_METADATA_DIR);
+    std::fs::create_dir_all(&metadata_root).unwrap();
+
+    let snapshot = super::super::integrity::TreeSnapshot::for_object_tree(
+        super::super::tree_hash::TreeContentSchema::SequentialV1,
+        &format!("sha256-{}", "1".repeat(64)),
+        &format!("sha256-{}", "2".repeat(64)),
+        &format!("sha256-{}", "3".repeat(64)),
+    );
+
+    // 1. Valid unpublished non-adopted orphan record written before publish.
+    let orphan_sri = crate::compute_sri_hash(b"orphan-unpublished");
+    let orphan_dir = store.paths().object_dir(&orphan_sri).unwrap();
+    let orphan_segment = orphan_dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let orphan_record = ObjectRecord::new(
+        &orphan_sri,
+        source_object_integrity(&orphan_sri),
+        snapshot.clone(),
+    );
+    write_object_record_before_publish(&orphan_dir, &orphan_record).unwrap();
+
+    // 2. Corrupt/malformed record file.
+    std::fs::write(metadata_root.join("corrupt-seg.json"), b"{not valid json").unwrap();
+
+    // 3. Adopted record pointing to a missing link entry.
+    let adopted_sri = crate::compute_sri_hash(b"adopted-missing-link");
+    let adopted_dir = store.paths().object_dir(&adopted_sri).unwrap();
+    let adopted_segment = adopted_dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let mut adopted_record = ObjectRecord::new(
+        &adopted_sri,
+        source_object_integrity(&adopted_sri),
+        snapshot.clone(),
+    );
+    adopted_record.adopted_link_pkg_dir =
+        Some("links/missing-key/node_modules/missing-pkg".to_string());
+    write_object_record_before_publish(&adopted_dir, &adopted_record).unwrap();
+
+    // 4. Non-adopted record whose source_sri does not match its filename segment.
+    let mismatch_record =
+        ObjectRecord::new(&orphan_sri, source_object_integrity(&orphan_sri), snapshot);
+    let mismatch_dir = objects_root.join("wrong-segment-name");
+    write_object_record_before_publish(&mismatch_dir, &mismatch_record).unwrap();
+
+    let segments = store
+        .all_adopted_object_record_segments_for_verify()
+        .unwrap();
+    assert!(
+        !segments.contains(&orphan_segment),
+        "unpublished non-adopted orphan record is GC garbage and must not be flagged: {segments:?}"
+    );
+    assert!(segments.contains(&"corrupt-seg".to_string()));
+    assert!(segments.contains(&adopted_segment));
+    assert!(segments.contains(&"wrong-segment-name".to_string()));
+
+    assert!(
+        store
+            .verify_adopted_object_deep("corrupt-seg")
+            .unwrap()
+            .issue
+            .is_some()
+    );
+    assert!(
+        store
+            .verify_adopted_object_deep(&adopted_segment)
+            .unwrap()
+            .issue
+            .is_some()
+    );
+    assert!(
+        store
+            .verify_adopted_object_deep("wrong-segment-name")
+            .unwrap()
+            .issue
+            .is_some()
+    );
+}

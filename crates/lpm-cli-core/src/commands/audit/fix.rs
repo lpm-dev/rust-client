@@ -430,6 +430,11 @@ async fn run_fix_inner(
                     audit_fix_remove_optional_file(&lockfile_binary_path)?;
                 }
 
+                // Arm before install mutates `node_modules` and leave armed
+                // until `scope_workspace_mutation_if_present` finishes so both
+                // mid-install failures and workspace commit failures restore
+                // `node_modules` from the rolled-back lockfile.
+                needs_node_modules_restore = true;
                 let install =
                     crate::commands::install::run_silent_for_audit_fix(client, project_dir).await;
                 if !json_output {
@@ -452,7 +457,6 @@ async fn run_fix_inner(
                         return Err(error);
                     }
                 };
-                needs_node_modules_restore = true;
                 let firewall_bypassed = install.firewall_bypassed;
                 verify_audit_fixes(
                     client,
@@ -463,7 +467,6 @@ async fn run_fix_inner(
                     no_ignores,
                 )
                 .await?;
-                needs_node_modules_restore = false;
                 crate::commands::install::workspace_lockfile::commit_manifest_transaction(
                     transaction,
                 );
@@ -923,7 +926,6 @@ async fn choose_verified_audit_fix_target(
             }) {
                 continue;
             }
-            validate_audit_fix_candidate(package, candidate, metadata)?;
             batch.push(candidate.clone());
         }
         if batch.is_empty() {
@@ -959,6 +961,7 @@ async fn choose_verified_audit_fix_target(
                         && matches!(vuln.affects_version(candidate), Ok(true))
                 })
             {
+                validate_audit_fix_candidate(package, candidate, metadata)?;
                 return Ok(candidate.clone());
             }
         }
@@ -2043,5 +2046,296 @@ mod tests {
         )
         .expect("globally ignored unevaluable advisory must not block active fix");
         assert_eq!(picked, "1.0.1");
+    }
+
+    #[tokio::test]
+    async fn choose_verified_audit_fix_target_ignores_invalid_metadata_on_later_unused_batch_candidate()
+     {
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let osv_url = format!("{}/v1/querybatch", server.uri());
+        let _env = crate::test_env::ScopedEnv::set([("LPM_OSV_URL", osv_url.into())]);
+
+        // First single-candidate probe (`1.0.1`) is vulnerable so the second
+        // batched probe queries `[1.0.2, 1.0.3]` together.
+        Mock::given(method("POST"))
+            .and(path("/v1/querybatch"))
+            .and(body_json(serde_json::json!({
+                "queries": [{ "package": { "name": "batch-pkg", "ecosystem": "npm" }, "version": "1.0.1" }]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "vulns": [{
+                        "id": "GHSA-batch-101",
+                        "summary": "vuln in 1.0.1",
+                        "database_specific": { "severity": "HIGH" },
+                        "affected": [{
+                            "package": { "name": "batch-pkg", "ecosystem": "npm" },
+                            "ranges": [{
+                                "type": "SEMVER",
+                                "events": [{ "introduced": "1.0.1" }, { "fixed": "1.0.2" }]
+                            }]
+                        }]
+                    }]
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/querybatch"))
+            .and(body_json(serde_json::json!({
+                "queries": [
+                    { "package": { "name": "batch-pkg", "ecosystem": "npm" }, "version": "1.0.2" },
+                    { "package": { "name": "batch-pkg", "ecosystem": "npm" }, "version": "1.0.3" }
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{ "vulns": [] }, { "vulns": [] }]
+            })))
+            .mount(&server)
+            .await;
+
+        // `1.0.3` has corrupted registry metadata (`version` field mismatches its key),
+        // which must NOT abort selecting the earlier clean candidate `1.0.2`.
+        let metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "batch-pkg",
+            "dist-tags": { "latest": "1.0.3" },
+            "versions": {
+                "1.0.0": { "name": "batch-pkg", "version": "1.0.0" },
+                "1.0.1": { "name": "batch-pkg", "version": "1.0.1" },
+                "1.0.2": { "name": "batch-pkg", "version": "1.0.2" },
+                "1.0.3": { "name": "batch-pkg", "version": "9.9.9" }
+            }
+        }))
+        .unwrap();
+        let adv_100 =
+            OsvVulnerability::for_test("batch-pkg", "1.0.0", "GHSA-batch-100").fixed_in("1.0.1");
+        let empty_cfg = lpm_workspace::AuditConfig::default();
+        let matcher = super::super::ignore::IgnoreMatcher::new(&empty_cfg, 0, false);
+
+        let selected = choose_verified_audit_fix_target(
+            "batch-pkg",
+            "1.0.0",
+            &metadata,
+            &[&adv_100],
+            &empty_cfg,
+            0,
+            false,
+            &matcher,
+            true,
+        )
+        .await
+        .expect("invalid metadata on unused later batch candidate 1.0.3 must not block 1.0.2");
+        assert_eq!(selected, "1.0.2");
+
+        // When the selected clean candidate itself has invalid metadata, validation must still fail.
+        let bad_selected_metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "batch-pkg",
+            "dist-tags": { "latest": "1.0.3" },
+            "versions": {
+                "1.0.0": { "name": "batch-pkg", "version": "1.0.0" },
+                "1.0.1": { "name": "batch-pkg", "version": "1.0.1" },
+                "1.0.2": { "name": "batch-pkg", "version": "9.9.9" },
+                "1.0.3": { "name": "batch-pkg", "version": "1.0.3" }
+            }
+        }))
+        .unwrap();
+        let err = choose_verified_audit_fix_target(
+            "batch-pkg",
+            "1.0.0",
+            &bad_selected_metadata,
+            &[&adv_100],
+            &empty_cfg,
+            0,
+            false,
+            &matcher,
+            true,
+        )
+        .await
+        .expect_err("invalid metadata on the selected clean candidate must still be rejected");
+        assert!(
+            err.contains("1.0.2") || err.contains("9.9.9"),
+            "unexpected validation error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_fix_restores_node_modules_when_install_fails_mid_flight() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let make_tarball = |name: &str, version: &str, body: &str| {
+            let mut tar_bytes = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut tar_bytes);
+                let pkg_json =
+                    format!(r#"{{"name":"{name}","version":"{version}","main":"index.js"}}"#);
+                for (entry_path, content) in [
+                    ("package/package.json", pkg_json.as_bytes()),
+                    ("package/index.js", body.as_bytes()),
+                ] {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(content.len() as u64);
+                    header.set_mode(0o644);
+                    header.set_cksum();
+                    builder
+                        .append_data(&mut header, entry_path, content)
+                        .unwrap();
+                }
+                builder.finish().unwrap();
+            }
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            std::io::Write::write_all(&mut gz, &tar_bytes).unwrap();
+            gz.finish().unwrap()
+        };
+
+        let lpm_home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let osv_url = format!("{}/v1/querybatch", server.uri());
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", lpm_home.path().as_os_str().to_owned()),
+            ("LPM_OSV_URL", osv_url.into()),
+        ]);
+
+        let t100 = make_tarball("midfail-pkg", "1.0.0", "module.exports = '1.0.0';\n");
+        let sri100 = lpm_store::compute_sri_hash(&t100);
+        let t101 = make_tarball("midfail-pkg", "1.0.1", "module.exports = '1.0.1';\n");
+        let sri101 = lpm_store::compute_sri_hash(&t101);
+
+        let pkg_metadata = serde_json::json!({
+            "name": "midfail-pkg",
+            "dist-tags": { "latest": "1.0.1" },
+            "versions": {
+                "1.0.0": {
+                    "name": "midfail-pkg",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{}/midfail-pkg/-/midfail-pkg-1.0.0.tgz", server.uri()),
+                        "integrity": sri100
+                    }
+                },
+                "1.0.1": {
+                    "name": "midfail-pkg",
+                    "version": "1.0.1",
+                    "dist": {
+                        "tarball": format!("{}/midfail-pkg/-/midfail-pkg-1.0.1.tgz", server.uri()),
+                        "integrity": sri101
+                    }
+                }
+            }
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/registry/midfail-pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pkg_metadata.clone()))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/midfail-pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pkg_metadata))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/midfail-pkg/-/midfail-pkg-1.0.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(t100))
+            .mount(&server)
+            .await;
+
+        // Upgrading to 1.0.1 fails mid-install when fetching its tarball.
+        Mock::given(method("GET"))
+            .and(path("/midfail-pkg/-/midfail-pkg-1.0.1.tgz"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/querybatch"))
+            .and(body_json(serde_json::json!({
+                "queries": [{ "package": { "name": "midfail-pkg", "ecosystem": "npm" }, "version": "1.0.0" }]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "vulns": [{
+                        "id": "GHSA-midfail-100",
+                        "summary": "vuln in 1.0.0",
+                        "database_specific": { "severity": "HIGH" },
+                        "affected": [{
+                            "package": { "name": "midfail-pkg", "ecosystem": "npm" },
+                            "ranges": [{
+                                "type": "SEMVER",
+                                "events": [{ "introduced": "0" }, { "fixed": "1.0.1" }]
+                            }]
+                        }]
+                    }]
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/querybatch"))
+            .and(body_json(serde_json::json!({
+                "queries": [{ "package": { "name": "midfail-pkg", "ecosystem": "npm" }, "version": "1.0.1" }]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{ "vulns": [] }]
+            })))
+            .mount(&server)
+            .await;
+
+        let pkg_json_path = project.path().join("package.json");
+        let original_pkg_json =
+            r#"{"name":"midfail-app","version":"1.0.0","dependencies":{"midfail-pkg":"1.0.0"}}"#;
+        std::fs::write(&pkg_json_path, original_pkg_json).unwrap();
+        std::fs::write(
+            project.path().join(".npmrc"),
+            format!("registry={}\n", server.uri()),
+        )
+        .unwrap();
+
+        let client = RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None);
+
+        crate::commands::install::run_silent_for_audit_fix(&client, project.path())
+            .await
+            .result
+            .expect("initial install of 1.0.0 must succeed")
+            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+            .expect("initial install completion must succeed");
+
+        let nm_index = project.path().join("node_modules/midfail-pkg/index.js");
+        assert_eq!(
+            std::fs::read_to_string(&nm_index).unwrap(),
+            "module.exports = '1.0.0';\n"
+        );
+        // Simulate partial/damaged `node_modules` state during install so we
+        // verify frozen restore actually runs on mid-install failure.
+        std::fs::remove_file(&nm_index).unwrap();
+        assert!(!nm_index.exists());
+
+        let result = run_fix(&client, project.path(), true, false, false).await;
+        assert!(
+            result.is_err(),
+            "audit fix must fail when the replacement install fails"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pkg_json_path).unwrap(),
+            original_pkg_json,
+            "package.json must be rolled back on mid-install failure"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&nm_index).unwrap(),
+            "module.exports = '1.0.0';\n",
+            "node_modules must be restored when audit fix fails during install"
+        );
     }
 }

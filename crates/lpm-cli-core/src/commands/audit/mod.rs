@@ -292,7 +292,24 @@ pub async fn run(
         }
     };
     let now_unix = lpm_common::Timestamp::now().unix_seconds();
-    let track_unused = osv_degraded_reason.is_none() && query_match_set.is_none();
+    let has_uncovered_workspace_members = discovery.manager == discovery::ManagerKind::Lpm
+        && !loaded_audit_config.workspace_member_roots.is_empty()
+        && loaded_audit_config
+            .workspace_member_roots
+            .iter()
+            .any(|member_root| {
+                !discovery.workspace_members.iter().any(|merged| {
+                    lpm_workspace::is_same_directory(&merged.project_root, member_root)
+                })
+            });
+    let track_unused = osv_degraded_reason.is_none()
+        && query_match_set.is_none()
+        && !has_uncovered_workspace_members;
+    let unused_ignore_skip_warning = unused_ignore_skip_warning(
+        osv_degraded_reason.is_some(),
+        query_match_set.is_some(),
+        has_uncovered_workspace_members,
+    );
     let mut ignore_eval = ignore::evaluate_audit_ignores(
         raw_osv_vulns,
         &loaded_audit_config.config,
@@ -335,10 +352,9 @@ pub async fn run(
             if ignore_options.strict_ignores
                 && !ignore_eval.unused_ignores_checked
                 && !ignore_eval.ignores_disabled
+                && let Some(warning) = unused_ignore_skip_warning
             {
-                install_ui::warn(
-                    "Unused audit ignore tracking was skipped for this scoped audit (--query or multi-member workspace root).",
-                );
+                install_ui::warn(warning);
             }
             if !ignore_eval.policy_failures.is_empty() {
                 install_ui::warn_untrusted(&format!(
@@ -380,10 +396,9 @@ pub async fn run(
         if ignore_options.strict_ignores
             && !ignore_eval.unused_ignores_checked
             && !ignore_eval.ignores_disabled
+            && let Some(warning) = unused_ignore_skip_warning
         {
-            install_ui::warn(
-                "Unused audit ignore tracking was skipped for this scoped audit (--query or multi-member workspace root).",
-            );
+            install_ui::warn(warning);
         }
 
         // Section 3: Suspicious behaviors (from behavioral analysis)
@@ -462,4 +477,35 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+fn unused_ignore_skip_warning(
+    osv_degraded: bool,
+    has_query: bool,
+    has_uncovered_workspace_members: bool,
+) -> Option<&'static str> {
+    match (osv_degraded, has_query, has_uncovered_workspace_members) {
+        (false, false, false) => None,
+        (true, false, false) => Some(
+            "Unused audit ignore tracking was skipped because OSV vulnerability lookup was degraded.",
+        ),
+        (false, true, false) => {
+            Some("Unused audit ignore tracking was skipped for this scoped audit (--query).")
+        }
+        (false, false, true) => Some(
+            "Unused audit ignore tracking was skipped because some workspace members were not covered by this audit.",
+        ),
+        (true, true, false) => Some(
+            "Unused audit ignore tracking was skipped (OSV lookup degraded; scoped --query audit).",
+        ),
+        (true, false, true) => Some(
+            "Unused audit ignore tracking was skipped (OSV lookup degraded; some workspace members were not covered).",
+        ),
+        (false, true, true) => Some(
+            "Unused audit ignore tracking was skipped (scoped --query audit; some workspace members were not covered).",
+        ),
+        (true, true, true) => Some(
+            "Unused audit ignore tracking was skipped (OSV lookup degraded; scoped --query audit; some workspace members were not covered).",
+        ),
+    }
 }
