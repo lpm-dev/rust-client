@@ -190,11 +190,12 @@ pub(super) fn probe_sandbox_backend_with_global(
                         "full outbound network denial via AppContainer + WFP \
                          (all socket families)"
                     } else {
-                        "outbound TCP denial (landlock V4: BindTcp + ConnectTcp) + \
-                         direct UDP / raw / AF_PACKET / AF_NETLINK denial \
-                         (seccomp-bpf, 1); AF_UNIX sockets stay reachable, including \
-                         local daemons such as the systemd user manager or Docker that \
-                         can start processes outside the sandbox"
+                        "outbound TCP denial (landlock V4+: BindTcp + ConnectTcp) + \
+                         direct UDP / raw / AF_PACKET / AF_NETLINK / AF_UNIX socket denial \
+                         (seccomp-bpf, preserving socketpair IPC) + broadcast kill(-1) denial; \
+                         Landlock V6+ adds cross-sandbox signal and abstract-socket scoping, \
+                         and V9+ restricts pathname Unix sockets to sandbox-private dirs; \
+                         note Linux Landlock does not mediate chmod/utimes metadata writes"
                     };
                     Check::pass(
                         &doctor_catalog::SANDBOX_AVAILABLE,

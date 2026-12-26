@@ -125,7 +125,7 @@ use crate::{
 };
 use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, Ruleset,
-    RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetError, RulesetStatus,
+    RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetError, RulesetStatus, Scope,
 };
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -185,11 +185,19 @@ enum BackendPosture {
 }
 
 impl BackendPosture {
-    /// Landlock ABI level the parent-side ruleset builder uses.
+    /// Highest Landlock ABI level the running kernel supports up to `ABI::V9`,
+    /// clamped to at least the minimum ABI required by this posture so strict
+    /// mode builds a ruleset matching the kernel and stays `FullyEnforced`.
     fn abi(&self) -> ABI {
-        match self {
+        let min_abi = match self {
             BackendPosture::Strict => TARGET_ABI_STRICT,
             BackendPosture::Default | BackendPosture::Degraded { .. } => TARGET_ABI_FALLBACK,
+        };
+        let detected = detected_landlock_abi().unwrap_or(min_abi);
+        if abi_rank(detected) >= abi_rank(min_abi) {
+            detected
+        } else {
+            min_abi
         }
     }
 
@@ -657,36 +665,52 @@ fn cached_landlock_probe_supported(abi: ABI, with_network: bool) -> bool {
 /// On success the probe is dropped (FD closes). On failure the
 /// caller decides which `SandboxError::KernelTooOld { required: …}`
 /// minimum to surface based on which probe was tried.
+fn abi_rank(abi: ABI) -> u8 {
+    match abi {
+        ABI::Unsupported => 0,
+        ABI::V1 => 1,
+        ABI::V2 => 2,
+        ABI::V3 => 3,
+        ABI::V4 => 4,
+        ABI::V5 => 5,
+        ABI::V6 => 6,
+        ABI::V7 => 7,
+        ABI::V8 => 8,
+        ABI::V9 => 9,
+        ABI::V10 => 10,
+        _ => u8::MAX,
+    }
+}
+
+pub(crate) fn detected_landlock_abi() -> Option<ABI> {
+    use std::sync::OnceLock;
+
+    static DETECTED: OnceLock<Option<ABI>> = OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        for candidate in [ABI::V9, ABI::V6, ABI::V4, ABI::V1] {
+            let with_network = abi_rank(candidate) >= abi_rank(ABI::V4);
+            if probe_landlock_at(candidate, with_network).is_ok() {
+                return Some(candidate);
+            }
+        }
+        None
+    })
+}
+
 fn probe_landlock_at(abi: ABI, with_network: bool) -> Result<(), RulesetError> {
     let mut builder = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(abi))?;
     if with_network {
-        // `AccessNet::from_all(V4)` is `BindTcp | ConnectTcp`. With
-        // HardRequirement set, calling handle_access on a kernel
-        // that doesn't expose the V4 network capabilities errors —
-        // exactly the signal we want from the probe.
         builder = builder.handle_access(AccessNet::from_all(abi))?;
+    }
+    if abi_rank(abi) >= abi_rank(ABI::V6) {
+        builder = builder.scope(Scope::AbstractUnixSocket | Scope::Signal)?;
     }
     let _ruleset = builder.create()?;
     Ok(())
 }
 
-/// Build the full landlock ruleset on the PARENT process, before
-/// fork. All heap allocation, PathFd opening, and add_rule calls
-/// happen here so the child's pre_exec body stays async-signal-safe.
-///
-/// Missing paths are skipped with a parent-side `tracing::debug!`
-/// advisory rather than failing the whole spawn — a partial rule
-/// set is a tighter security posture than no sandbox at all, and
-/// the escape hatch remains `--no-sandbox` if the user needs the
-/// missing rule's access.
-///
-/// when `posture` is [`BackendPosture::Strict`], the
-/// ruleset also declares `handle_access(AccessNet::from_all(V4))`
-/// (BindTcp + ConnectTcp) but installs no `NetPort` allow rules —
-/// landlock then default-denies every TCP bind / connect, which is
-/// the kernel-level outbound network denial ships.
 fn build_parent_side_ruleset(
     posture: &BackendPosture,
     rules: &[(std::path::PathBuf, RuleAccess)],
@@ -695,13 +719,10 @@ fn build_parent_side_ruleset(
     let rw = AccessFs::from_all(abi);
     let mut builder = Ruleset::default().handle_access(rw)?;
     if posture.enforces_network() {
-        // Strict V4 only: declare the network access classes so
-        // they participate in the deny-default. We deliberately add
-        // NO `NetPort` rules — landlock's contract is that a class
-        // declared via `handle_access` with no per-rule allows is
-        // default-denied. That gives us the "no outbound, no
-        // loopback exemption" posture the design note Q1 locks.
-        builder = builder.handle_access(AccessNet::from_all(abi))?;
+        builder = builder.handle_access(AccessNet::from_all(ABI::V4))?;
+    }
+    if abi_rank(abi) >= abi_rank(ABI::V6) {
+        builder = builder.scope(Scope::AbstractUnixSocket | Scope::Signal)?;
     }
     let mut ruleset = builder.create()?;
     for (path, access) in rules {
@@ -723,8 +744,6 @@ fn build_parent_side_ruleset(
         };
         let is_file = !metadata.is_dir();
         let access_bits = rule_access_bits(*access, abi, is_file);
-        // A listing rule on what is a file by now grants nothing, and the
-        // kernel refuses a rule without access.
         if access_bits.is_empty() {
             continue;
         }
@@ -741,7 +760,8 @@ fn rule_access_bits(access: RuleAccess, abi: ABI, is_file: bool) -> BitFlags<Acc
     };
     match access {
         RuleAccess::Read => valid & AccessFs::from_read(abi),
-        RuleAccess::ReadWrite => valid,
+        RuleAccess::ReadWrite => valid & !AccessFs::ResolveUnix,
+        RuleAccess::ReadWritePrivate => valid,
         RuleAccess::List => valid & AccessFs::ReadDir,
     }
 }

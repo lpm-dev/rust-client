@@ -872,7 +872,11 @@ fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
         Ok(file) => Ok(file),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = lock_path.parent() {
-                std::fs::create_dir_all(parent)?;
+                if let Ok(root) = LpmRoot::from_env() {
+                    crate::ensure_owner_only_state_dir(root.root(), parent)?;
+                } else {
+                    crate::ensure_owner_only_dir(parent)?;
+                }
             }
             open_lock_file_nofollow(lock_path)
         }

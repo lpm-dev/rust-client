@@ -57,10 +57,9 @@ fn spm_targets_with_program(
     program: &std::ffi::OsStr,
 ) -> Result<Vec<String>, LpmError> {
     let mut command = swift_command_for(program);
-    command
-        .args(["package", "dump-package"])
-        .current_dir(project_dir);
+    command.arg("package");
     paths::append_to(&mut command)?;
+    command.arg("dump-package").current_dir(project_dir);
     let output = run_bounded_swift_output(command, "swift package dump-package")?;
 
     if !output.status.success() {
@@ -1662,6 +1661,106 @@ fn find_direct_argument_label(
     None
 }
 
+fn find_first_direct_argument_label_other_than(
+    content: &str,
+    call_open: usize,
+    call_close: usize,
+    excluded_label: &str,
+) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let mut index = call_open + 1;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    while index < call_close {
+        if bytes[index] == b'"'
+            || (bytes[index] == b'/' && matches!(bytes.get(index + 1), Some(b'/' | b'*')))
+        {
+            index = skip_non_code(bytes, index);
+            continue;
+        }
+        if paren_depth == 0
+            && bracket_depth == 0
+            && brace_depth == 0
+            && (bytes[index].is_ascii_alphabetic() || bytes[index] == b'_')
+        {
+            let word_end = identifier_end(bytes, index, call_close);
+            let colon = skip_space_and_comments(content, word_end, call_close);
+            if bytes.get(colon) == Some(&b':') && &content[index..word_end] != excluded_label {
+                return Some(index);
+            }
+            index = word_end;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => paren_depth += 1,
+            b')' if paren_depth > 0 => paren_depth -= 1,
+            b'[' => bracket_depth += 1,
+            b']' if bracket_depth > 0 => bracket_depth -= 1,
+            b'{' => brace_depth += 1,
+            b'}' if brace_depth > 0 => brace_depth -= 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn plan_new_target_dependencies_insert(
+    content: &str,
+    target_open: usize,
+    target_close: usize,
+    entries: &[String],
+) -> (std::ops::Range<usize>, String) {
+    if let Some(kw_pos) =
+        find_first_direct_argument_label_other_than(content, target_open, target_close, "name")
+    {
+        let line_start = content[..kw_pos].rfind('\n').map_or(0, |i| i + 1);
+        let on_own_line = content[line_start..kw_pos].trim().is_empty();
+        if on_own_line {
+            let kw_indent = get_line_indent(content, kw_pos);
+            let entry_indent = indent_one_level_from_context(content, &kw_indent);
+            let mut new_deps = format!("{kw_indent}dependencies: [\n");
+            for entry in entries {
+                new_deps.push_str(&entry_indent);
+                new_deps.push_str(entry);
+                new_deps.push_str(",\n");
+            }
+            new_deps.push_str(&kw_indent);
+            new_deps.push_str("],\n");
+            return (line_start..line_start, new_deps);
+        }
+        let joined = entries.join(", ");
+        let new_deps = format!("dependencies: [{joined}], ");
+        return (kw_pos..kw_pos, new_deps);
+    }
+
+    let target_indent =
+        indent_one_level_from_context(content, &get_line_indent(content, target_open));
+    let entry_indent = indent_one_level_from_context(content, &target_indent);
+    let arguments = content[target_open + 1..target_close].trim_end();
+    let leading_comma = if arguments.is_empty() || arguments.ends_with(',') {
+        ""
+    } else {
+        ","
+    };
+    let mut new_deps = format!("{leading_comma}\n{target_indent}dependencies: [\n");
+    for entry in entries {
+        new_deps.push_str(&entry_indent);
+        new_deps.push_str(entry);
+        new_deps.push_str(",\n");
+    }
+    new_deps.push_str(&target_indent);
+    new_deps.push(']');
+    let trailing_whitespace_start = content[..target_close]
+        .rfind(|character: char| !character.is_whitespace())
+        .map_or(target_open + 1, |position| position + 1);
+    (
+        trailing_whitespace_start..trailing_whitespace_start,
+        new_deps,
+    )
+}
+
 #[cfg(test)]
 fn find_package_argument_array(content: &str, label: &str) -> Option<ArgumentArray> {
     let (open, close) = find_package_call(content)?;
@@ -2132,29 +2231,11 @@ pub fn reconcile_registry_dependencies(
         let target_edit = if let Some(array) = target_deps_array {
             plan_array_entries_insert(&content, array.open, array.close, &new_target_entries)
         } else {
-            let target_indent =
-                indent_one_level_from_context(&content, &get_line_indent(&content, target.open));
-            let entry_indent = indent_one_level_from_context(&content, &target_indent);
-            let arguments = content[target.open + 1..target.close].trim_end();
-            let leading_comma = if arguments.is_empty() || arguments.ends_with(',') {
-                ""
-            } else {
-                ","
-            };
-            let mut new_deps = format!("{leading_comma}\n{target_indent}dependencies: [\n");
-            for entry in &new_target_entries {
-                new_deps.push_str(&entry_indent);
-                new_deps.push_str(entry);
-                new_deps.push_str(",\n");
-            }
-            new_deps.push_str(&target_indent);
-            new_deps.push(']');
-            let trailing_whitespace_start = content[..target.close]
-                .rfind(|character: char| !character.is_whitespace())
-                .map_or(target.open + 1, |position| position + 1);
-            (
-                trailing_whitespace_start..trailing_whitespace_start,
-                new_deps,
+            plan_new_target_dependencies_insert(
+                &content,
+                target.open,
+                target.close,
+                &new_target_entries,
             )
         };
         byte_edits.push(target_edit);
@@ -2398,27 +2479,13 @@ fn insert_into_target_deps(
     {
         (array.open, array.close)
     } else {
-        let target_indent =
-            indent_one_level_from_context(content, &get_line_indent(content, target_call_open));
-        let entry_indent = indent_one_level_from_context(content, &target_indent);
-        let arguments = content[target_call_open + 1..target_call_close].trim_end();
-        let leading_comma = if arguments.is_empty() || arguments.ends_with(',') {
-            ""
-        } else {
-            ","
-        };
-        let new_deps = format!(
-            "{}\n{}dependencies: [\n{}{},\n{}]",
-            leading_comma, target_indent, entry_indent, entry, target_indent
+        let edit = plan_new_target_dependencies_insert(
+            content,
+            target_call_open,
+            target_call_close,
+            &[entry.to_string()],
         );
-        let mut new_content = String::with_capacity(content.len() + new_deps.len() + 10);
-        let trailing_whitespace_start = content[..target_call_close]
-            .rfind(|character: char| !character.is_whitespace())
-            .map_or(target_call_open + 1, |position| position + 1);
-        new_content.push_str(&content[..trailing_whitespace_start]);
-        new_content.push_str(&new_deps);
-        new_content.push_str(&content[trailing_whitespace_start..]);
-        return Ok(new_content);
+        return Ok(apply_byte_edits(content, vec![edit]));
     };
 
     let indent = detect_indent(content, bracket_start, close_pos);
@@ -2683,9 +2750,9 @@ pub(crate) fn run_swift_resolve_with_force_cancelable(
     }
     if force {
         let mut command = swift_command();
-        command.args(["package", "reset"]);
+        command.arg("package");
         paths::append_to(&mut command)?;
-        command.current_dir(project_dir);
+        command.arg("reset").current_dir(project_dir);
         let status = run_forwarding_output(command, cancel, "swift package reset")?;
         if !status.success() {
             return Err(LpmError::Swift(
@@ -2699,12 +2766,12 @@ pub(crate) fn run_swift_resolve_with_force_cancelable(
         ));
     }
     let mut command = swift_command();
-    command.args(["package", "resolve"]);
+    command.arg("package");
     paths::append_to(&mut command)?;
     if force {
         command.arg("--disable-dependency-cache");
     }
-    command.current_dir(project_dir);
+    command.arg("resolve").current_dir(project_dir);
     let status = run_forwarding_output(command, cancel, "swift package resolve")?;
 
     if !status.success() {
@@ -2739,10 +2806,11 @@ fn validate_swift_dependency_graph_with_program(
     program: &std::ffi::OsStr,
 ) -> Result<lpm_registry::ManagedInstallGraph, LpmError> {
     let mut command = swift_command_for(program);
-    command
-        .args(["package", "show-dependencies", "--format", "json"])
-        .current_dir(project_dir);
+    command.arg("package");
     paths::append_to(&mut command)?;
+    command
+        .args(["show-dependencies", "--format", "json"])
+        .current_dir(project_dir);
     let output = run_bounded_swift_output(command, "swift package show-dependencies")?;
     if !output.status.success() {
         return Err(LpmError::Swift(format!(
@@ -3209,6 +3277,107 @@ pub fn remove_wrapper_dependencies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_package_commands_place_config_and_security_paths_before_subcommand() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let _home = swiftpm_home(directory.path());
+        let program = directory.path().join("swift-strict-order");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+if [ "$1" != "package" ]; then
+  echo "expected 'package' first, got: $*" >&2
+  exit 2
+fi
+shift
+seen_config=0
+seen_security=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config-path) seen_config=1; shift 2 ;;
+    --security-path) seen_security=1; shift 2 ;;
+    dump-package)
+      if [ "$seen_config" -ne 1 ] || [ "$seen_security" -ne 1 ]; then
+        echo "error: Unknown option '--config-path' after dump-package" >&2
+        exit 64
+      fi
+      echo '{"targets":[{"name":"App","type":"executable"}]}'
+      exit 0
+      ;;
+    show-dependencies)
+      if [ "$seen_config" -ne 1 ] || [ "$seen_security" -ne 1 ]; then
+        echo "error: Unknown option '--config-path' after show-dependencies" >&2
+        exit 64
+      fi
+      echo '{"identity":"app","dependencies":[]}'
+      exit 0
+      ;;
+    *)
+      echo "unexpected argument before subcommand: $1 ($*)" >&2
+      exit 3
+      ;;
+  esac
+done
+exit 4
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let targets = spm_targets_with_program(directory.path(), program.as_os_str())
+            .expect("dump-package must place --config-path and --security-path before subcommand");
+        assert_eq!(targets, vec!["App".to_string()]);
+
+        let _graph = validate_swift_dependency_graph_with_program(
+            directory.path(),
+            program.as_os_str(),
+        )
+        .expect("show-dependencies must place --config-path and --security-path before subcommand");
+    }
+
+    #[test]
+    fn target_dependency_insert_places_dependencies_before_swift_settings() {
+        let input = r#"// swift-tools-version: 6.4
+import PackageDescription
+
+let package = Package(
+    name: "sw",
+    dependencies: [
+        .package(id: "lpmdev.acme_logger", from: "1.0.0"),
+    ],
+    targets: [
+        .executableTarget(
+            name: "sw",
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+    ]
+)
+"#;
+        let updated = insert_into_target_deps(
+            input,
+            "sw",
+            ".product(name: \"Logger\", package: \"lpmdev.acme_logger\")",
+        )
+        .expect("insert into Swift 6.4 executableTarget");
+        let target_start = updated.find(".executableTarget(").unwrap();
+        let target_body = &updated[target_start..];
+        let deps_pos = target_body
+            .find("dependencies:")
+            .expect("dependencies inserted");
+        let settings_pos = target_body
+            .find("swiftSettings:")
+            .expect("swiftSettings preserved");
+        assert!(
+            deps_pos < settings_pos,
+            "dependencies: must be inserted before swiftSettings: in Swift Package.swift:\n{updated}"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

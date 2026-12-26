@@ -1315,6 +1315,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::Script(reason) => {
             diagnostic_lines("Script error", Some(reason), error)
         }
+        lpm_common::LpmError::DependencyBuild(reason) => {
+            diagnostic_lines("Dependency build error", Some(reason), error)
+        }
         lpm_common::LpmError::Cert(reason) => {
             diagnostic_lines("Certificate error", Some(reason), error)
         }
