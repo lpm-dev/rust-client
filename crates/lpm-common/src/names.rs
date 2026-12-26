@@ -71,10 +71,10 @@ fn volume_type(path: &std::path::Path) -> Option<String> {
 }
 
 /// Whether the directory at `path` folds the names in it. `None` when
-/// `path` isn't a directory that opens; a filesystem without inode flags
-/// folds none.
+/// `path` isn't a directory that opens or the filesystem doesn't support
+/// `FS_IOC_GETFLAGS`.
 #[cfg(target_os = "linux")]
-fn casefolds(path: &std::path::Path) -> Option<bool> {
+pub(crate) fn dir_casefolds(path: &std::path::Path) -> Option<bool> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
@@ -87,7 +87,20 @@ fn casefolds(path: &std::path::Path) -> Option<bool> {
     // SAFETY: `directory` is an open descriptor and `flags` is the writable
     // `int` `FS_IOC_GETFLAGS` fills.
     let read = unsafe { libc::ioctl(directory.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
-    Some(read == 0 && flags & FS_CASEFOLD_FL != 0)
+    (read == 0).then_some(flags & FS_CASEFOLD_FL != 0)
+}
+
+#[cfg(target_os = "linux")]
+fn casefolds(path: &std::path::Path) -> Option<bool> {
+    // Open-only check for `names_ignore_marks` ancestor walk: a directory on a
+    // filesystem without `FS_IOC_GETFLAGS` folds none.
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let _directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    Some(dir_casefolds(path).unwrap_or(false))
 }
 
 /// `name` as a filesystem that sets case aside compares it, `ſ` for `s` and

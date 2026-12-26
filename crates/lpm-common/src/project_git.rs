@@ -1386,8 +1386,8 @@ pub fn directory_ignores_case(directory: &Path) -> bool {
         }
     }
     #[cfg(target_os = "linux")]
-    if crate::names::names_ignore_marks(directory) {
-        return true;
+    if let Some(casefold) = crate::names::dir_casefolds(directory) {
+        return casefold;
     }
     match ignores_case_in(directory) {
         Ok(Some(value)) => value,
@@ -1408,10 +1408,7 @@ fn canonical(name: &str) -> String {
 /// ignores case, none or another one that it doesn't. `None` when no name
 /// tells.
 fn ignores_case_in(directory: &Path) -> Result<Option<bool>, GitProbeError> {
-    let tells = |path: &Path| -> Result<Option<bool>, GitProbeError> {
-        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
-            return Ok(None);
-        };
+    let swap_ascii_case = |name: &str| -> Option<String> {
         let swapped: String = name
             .chars()
             .map(|character| {
@@ -1422,9 +1419,15 @@ fn ignores_case_in(directory: &Path) -> Result<Option<bool>, GitProbeError> {
                 }
             })
             .collect();
-        if swapped == name {
+        (swapped != name).then_some(swapped)
+    };
+    let tells = |path: &Path| -> Result<Option<bool>, GitProbeError> {
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
             return Ok(None);
-        }
+        };
+        let Some(swapped) = swap_ascii_case(name) else {
+            return Ok(None);
+        };
         let failed = |error: std::io::Error| {
             GitProbeError::Failed(format!(
                 "could not tell whether {} ignores case: {error}",
@@ -1441,8 +1444,24 @@ fn ignores_case_in(directory: &Path) -> Result<Option<bool>, GitProbeError> {
         }
     };
     if let Ok(entries) = std::fs::read_dir(directory) {
-        for entry in entries.flatten() {
-            if let Some(told) = tells(&entry.path())? {
+        let names: Vec<std::ffi::OsString> =
+            entries.flatten().map(|entry| entry.file_name()).collect();
+        let name_set: std::collections::HashSet<&std::ffi::OsStr> =
+            names.iter().map(std::ffi::OsString::as_os_str).collect();
+        for name in &names {
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(swapped) = swap_ascii_case(name_str) else {
+                continue;
+            };
+            // Two distinct directory entries differing only by ASCII case
+            // prove the directory is case-sensitive (even if they are hard
+            // links to the same inode).
+            if name_set.contains(std::ffi::OsStr::new(&swapped)) {
+                return Ok(Some(false));
+            }
+            if let Some(told) = tells(&directory.join(name))? {
                 return Ok(Some(told));
             }
         }
@@ -2773,6 +2792,15 @@ mod tests {
             std::os::unix::fs::symlink(dir.path().join("missing.tsx"), &dangling).unwrap();
             if directory_ignores_case(dir.path()) {
                 assert!(same_entry(&dangling, &dir.path().join("dangling.tsx")));
+            } else {
+                // Hard-linked case-toggled siblings on a case-sensitive volume
+                // must never cause `directory_ignores_case` to return true.
+                let hl_dir = tempfile::tempdir().unwrap();
+                let lower = hl_dir.path().join("alpha.txt");
+                let upper = hl_dir.path().join("ALPHA.TXT");
+                std::fs::write(&lower, b"hl").unwrap();
+                std::fs::hard_link(&lower, &upper).unwrap();
+                assert!(!directory_ignores_case(hl_dir.path()));
             }
         }
         assert!(missing_names_alias(
