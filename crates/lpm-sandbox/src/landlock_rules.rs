@@ -27,13 +27,30 @@ pub(crate) enum RuleAccess {
     /// open-for-read, stat, readdir, and readlink on symlinks under
     /// the path.
     Read,
-    /// Full access: read + create + remove + write. The full
-    /// `AccessFs::from_all(abi)` set for the negotiated ABI.
+    /// Full filesystem write access (read + create + remove + write), with
+    /// `AccessFs::ResolveUnix` masked off on Landlock ABI V9+ so scripts
+    /// cannot connect to host Unix sockets outside the sandbox domain while
+    /// preserving identical rights across caches and package dirs for `rename(2)`.
+    /// Sockets created inside the sandbox remain reachable without `ResolveUnix`.
     ReadWrite,
     /// Listing only: `ReadDir`, for a directory whose entries are granted
     /// one by one. Landlock applies it to every directory below, which
     /// shows names, never contents.
     List,
+    /// Pathname Unix-socket connection only (`AccessFs::ResolveUnix` on ABI V9+),
+    /// granted for approved `passEnv` sockets in default mode.
+    ResolveUnix,
+}
+
+impl RuleAccess {
+    /// Whether this rule grants any write capability on its target path.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn is_writable(self) -> bool {
+        match self {
+            Self::ReadWrite => true,
+            Self::Read | Self::List | Self::ResolveUnix => false,
+        }
+    }
 }
 
 /// Read-only system paths every reasonable Linux lifecycle script
@@ -166,6 +183,9 @@ pub(crate) fn describe_rules_with_isolation(
     //   would require either a per-tool allowlist or migrating those
     //   tools to LPM-controlled cache directories.
     rules.push((spec.package_dir.clone(), RuleAccess::ReadWrite));
+    for gyp_dir in crate::gyp_target_write_dirs(spec) {
+        rules.push((gyp_dir, RuleAccess::ReadWrite));
+    }
     if build_cache_isolation {
         rules.push((spec.home_dir.join(".node-gyp"), RuleAccess::Read));
     } else {
@@ -191,6 +211,10 @@ pub(crate) fn describe_rules_with_isolation(
     // literals and Read on everything else under `/dev`.
     rules.push((PathBuf::from("/dev/null"), RuleAccess::ReadWrite));
     rules.push((PathBuf::from("/dev/tty"), RuleAccess::ReadWrite));
+
+    for sock in &spec.unix_socket_connect_allow {
+        rules.push((sock.clone(), RuleAccess::ResolveUnix));
+    }
 
     // Per-project extras from `package.json > lpm > scripts >
     // sandboxWriteDirs`. Loader guarantees absolute paths.
@@ -495,6 +519,25 @@ mod tests {
             RuleAccess::ReadWrite
         ));
         assert!(!contains_rule(&rules, "/tmp", RuleAccess::ReadWrite));
+    }
+
+    #[test]
+    fn approved_unix_sockets_get_resolve_unix_rules_without_write_access() {
+        let mut s = spec();
+        s.unix_socket_connect_allow = vec![PathBuf::from("/tmp/ssh-agent/agent.sock")];
+        let rules = describe_rules(&s);
+        assert!(contains_rule(
+            &rules,
+            "/tmp/ssh-agent/agent.sock",
+            RuleAccess::ResolveUnix
+        ));
+        assert!(!contains_rule(
+            &rules,
+            "/tmp/ssh-agent/agent.sock",
+            RuleAccess::ReadWrite
+        ));
+        assert!(!RuleAccess::ResolveUnix.is_writable());
+        assert!(RuleAccess::ReadWrite.is_writable());
     }
 
     #[test]

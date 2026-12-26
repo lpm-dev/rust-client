@@ -981,9 +981,7 @@ pub fn new_for_platform_with_options(
     validate_spec(&spec)?;
     config::validate_project_state_boundary(&spec, options.build_cache_isolation)?;
     config::validate_lpm_home_outside_script_grants(&spec, options.build_cache_isolation)?;
-    if !options.build_cache_isolation {
-        prepare_package_write_dirs(&spec)?;
-    }
+    prepare_package_write_dirs(&spec, options.build_cache_isolation)?;
     platform_backend(spec, mode, options)
 }
 
@@ -1084,20 +1082,176 @@ pub(crate) fn hoisted_prisma_client_dir(
         .then(|| node_modules.join(PRISMA_GENERATED_DIR))
 }
 
+/// Package-scoped optional macOS tool cache directories under
+/// `~/Library/Caches` (Electron, Cypress, Playwright).
+///
+/// Only the matching package family receives write access, and if `Library`,
+/// `Library/Caches`, or the tool directory itself is a symlink (for example a
+/// CI runner redirecting `~/Library/Caches` to another volume), the grant is
+/// omitted instead of failing unrelated builds.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_tool_cache_dirs(spec: &SandboxSpec) -> Vec<PathBuf> {
+    let name = spec.package_name.as_str();
+    let rel_leaf = if name == "electron" || name.starts_with("@electron/") {
+        "electron"
+    } else if name == "cypress" || name.starts_with("@cypress/") {
+        "Cypress"
+    } else if name == "playwright" || name == "playwright-core" || name.starts_with("@playwright/")
+    {
+        "ms-playwright"
+    } else {
+        return Vec::new();
+    };
+    let library = spec.home_dir.join("Library");
+    let caches = library.join("Caches");
+    let leaf = caches.join(rel_leaf);
+    for candidate in [&library, &caches, &leaf] {
+        if let Ok(meta) = std::fs::symlink_metadata(candidate)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Vec::new();
+        }
+    }
+    vec![leaf]
+}
+
+/// Narrow per-dependency scratch directories that `node-gyp`'s `make`
+/// generator writes under `<links>/<pkg_key>/<dep_key>` when a package with
+/// `binding.gyp` depends on a sibling store package containing `*.gyp` files
+/// (such as `node-addon-api`). Grants write access only to those narrow
+/// scratch directories, never to `<links>/<pkg_key>` itself where
+/// `.lpm-link-meta.json` and `node_modules/` symlinks live.
+pub fn gyp_target_write_dirs(spec: &SandboxSpec) -> Vec<PathBuf> {
+    use std::collections::BTreeSet;
+    use std::path::Component;
+
+    if !spec.package_dir.join("binding.gyp").is_file() {
+        return Vec::new();
+    }
+    let Some((links_dir, pkg_key_dir, pkg_key_name)) =
+        ["v2", "v3"].into_iter().find_map(|version| {
+            let links_dir = spec.store_root.join(version).join("links");
+            package_links_root(&links_dir, &spec.package_dir)
+                .map(|(dir, key)| (links_dir, dir, key))
+        })
+    else {
+        return Vec::new();
+    };
+    let mut dep_keys = BTreeSet::new();
+    for dep_dir in &spec.dependency_read_dirs {
+        let Some((_, dep_key_name)) = package_links_root(&links_dir, dep_dir) else {
+            continue;
+        };
+        if dep_key_name == pkg_key_name {
+            continue;
+        }
+        if !matches!(
+            Path::new(&dep_key_name).components().next(),
+            Some(Component::Normal(_))
+        ) || dep_key_name == "node_modules"
+            || dep_key_name.starts_with('.')
+        {
+            continue;
+        }
+        if dir_contains_gyp_file(dep_dir) {
+            dep_keys.insert(dep_key_name);
+        }
+    }
+    let canonical_pkg_key_dir = std::fs::canonicalize(&pkg_key_dir).unwrap_or(pkg_key_dir);
+    dep_keys
+        .into_iter()
+        .map(|dep_key| canonical_pkg_key_dir.join(dep_key))
+        .collect()
+}
+
+fn package_links_root(links_dir: &Path, package_dir: &Path) -> Option<(PathBuf, String)> {
+    use std::path::Component;
+
+    let strip = |base: &Path, target: &Path| -> Option<(PathBuf, String)> {
+        let rest = target.strip_prefix(base).ok()?;
+        let mut comps = rest.components();
+        let Component::Normal(key) = comps.next()? else {
+            return None;
+        };
+        let Component::Normal(nm) = comps.next()? else {
+            return None;
+        };
+        if nm != "node_modules" {
+            return None;
+        }
+        let key_str = key.to_str()?.to_string();
+        Some((base.join(key), key_str))
+    };
+
+    if let Some(found) = strip(links_dir, package_dir) {
+        return Some(found);
+    }
+    let canon_links = std::fs::canonicalize(links_dir).ok()?;
+    let canon_pkg = std::fs::canonicalize(package_dir).ok()?;
+    strip(&canon_links, &canon_pkg)
+}
+
+fn dir_contains_gyp_file(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.extension().and_then(|ext| ext.to_str()) == Some("gyp") && path.is_file()
+    })
+}
+
 /// Creates the directories one package's sandbox grants that may not
 /// exist yet: landlock and the Windows DACLs grant only existing paths,
 /// and the script can't create them itself, as their parent stays
 /// read-only. A link in their place is refused, not followed.
-fn prepare_package_write_dirs(spec: &SandboxSpec) -> Result<(), SandboxError> {
-    let Some(dir) =
-        hoisted_prisma_client_dir(&spec.project_dir, &spec.package_dir, &spec.package_name)
-    else {
-        return Ok(());
-    };
-    let relative = Path::new("node_modules").join(PRISMA_GENERATED_DIR);
-    config::validate_project_write_dir(spec, &relative)?;
-    ensure_writable_dir_exists(&dir)?;
-    config::validate_project_write_dir(spec, &relative)
+fn prepare_package_write_dirs(
+    spec: &SandboxSpec,
+    build_cache_isolation: bool,
+) -> Result<(), SandboxError> {
+    if !build_cache_isolation {
+        if let Some(dir) =
+            hoisted_prisma_client_dir(&spec.project_dir, &spec.package_dir, &spec.package_name)
+        {
+            let relative = Path::new("node_modules").join(PRISMA_GENERATED_DIR);
+            config::validate_project_write_dir(spec, &relative)?;
+            ensure_writable_dir_exists(&dir)?;
+            config::validate_project_write_dir(spec, &relative)?;
+        }
+        #[cfg(target_os = "macos")]
+        if !macos_tool_cache_dirs(spec).is_empty() {
+            let caches_parent = spec.home_dir.join("Library").join("Caches");
+            ensure_writable_dir_exists(&caches_parent)?;
+        }
+    }
+    for dir in gyp_target_write_dirs(spec) {
+        if let Ok(meta) = std::fs::symlink_metadata(&dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(SandboxError::InvalidSpec {
+                reason: format!(
+                    "refusing gyp scratch directory that is not a real directory: {}",
+                    dir.display()
+                ),
+            });
+        }
+        ensure_writable_dir_exists(&dir)?;
+        let meta = std::fs::symlink_metadata(&dir).map_err(|e| SandboxError::InvalidSpec {
+            reason: format!(
+                "failed to verify gyp scratch directory {}: {e}",
+                dir.display()
+            ),
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(SandboxError::InvalidSpec {
+                reason: format!(
+                    "refusing gyp scratch directory that is not a real directory: {}",
+                    dir.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Ensure the "standard" writable subpaths referenced by the sandbox
@@ -2081,7 +2235,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let project = std::fs::canonicalize(tmp.path()).unwrap();
 
-        prepare_package_write_dirs(&hoisted_spec(&project, "@prisma/client")).unwrap();
+        prepare_package_write_dirs(&hoisted_spec(&project, "@prisma/client"), false).unwrap();
 
         assert!(project.join("node_modules").join(".prisma").is_dir());
     }
@@ -2091,7 +2245,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let project = std::fs::canonicalize(tmp.path()).unwrap();
 
-        prepare_package_write_dirs(&hoisted_spec(&project, "esbuild")).unwrap();
+        prepare_package_write_dirs(&hoisted_spec(&project, "esbuild"), false).unwrap();
 
         let entries: Vec<_> = std::fs::read_dir(project.join("node_modules"))
             .unwrap()
@@ -2110,7 +2264,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), project.join("node_modules").join(".prisma"))
             .unwrap();
 
-        assert!(prepare_package_write_dirs(&spec).is_err());
+        assert!(prepare_package_write_dirs(&spec, false).is_err());
     }
 
     #[test]

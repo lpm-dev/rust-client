@@ -652,6 +652,64 @@ pub fn prepare_node_runtime_for_engine_fallback<'fut>(
     })
 }
 
+/// Resolve already-installed managed runtimes for dependency lifecycle rebuilds
+/// without initiating outbound downloads or emitting UI noise. Safe under
+/// `--offline`, `--frozen-lockfile`, and `--json`, and falls back to the host
+/// `PATH` when no pinned runtime is installed locally.
+pub fn resolve_managed_runtimes_for_rebuild(project_dir: &Path) -> ManagedRuntimeHint {
+    let ws_root = find_parent_workspace_root(project_dir);
+    let Ok(detected) = detect_runtime_selectors_with_root(project_dir, ws_root.as_deref()) else {
+        return ManagedRuntimeHint::Absent;
+    };
+    let selectors: Vec<_> = detected
+        .into_iter()
+        .filter(|entry| entry.is_runtime_selector())
+        .collect();
+    if selectors.is_empty() {
+        return ManagedRuntimeHint::Absent;
+    }
+    let locked_runtimes = match load_locked_runtimes(project_dir) {
+        Ok(locked) => locked,
+        Err(_) => return ManagedRuntimeHint::Absent,
+    };
+    let options = lpm_runtime::RuntimeEnsureOptions {
+        allow_auto_download: false,
+        locked_runtimes,
+    };
+    let Some(statuses) =
+        lpm_runtime::try_ensure_detected_runtimes_sync_with_options(&selectors, &options)
+    else {
+        return ManagedRuntimeHint::Absent;
+    };
+    let bins: Vec<ManagedRuntimeBin> = statuses
+        .into_iter()
+        .filter_map(|status| match status {
+            lpm_runtime::RuntimeStatus::Installed {
+                runtime,
+                version,
+                bin_dir,
+                ..
+            }
+            | lpm_runtime::RuntimeStatus::Ready {
+                runtime,
+                version,
+                bin_dir,
+                ..
+            } => Some(ManagedRuntimeBin {
+                runtime,
+                version,
+                bin_dir,
+            }),
+            _ => None,
+        })
+        .collect();
+    if bins.is_empty() {
+        ManagedRuntimeHint::Absent
+    } else {
+        ManagedRuntimeHint::Resolved(bins)
+    }
+}
+
 /// Apply managed runtime selectors, then validate the selected runtimes against
 /// `package.json > engines.node` and `package.json > devEngines.runtime`.
 pub fn prepare_runtime<'fut>(

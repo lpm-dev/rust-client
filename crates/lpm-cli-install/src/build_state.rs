@@ -502,7 +502,7 @@ fn get_or_create_build_state_secret_at(
         return Ok(secret);
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        lpm_common::ensure_owner_only_state_dir_from_env(parent)?;
     }
     let lock_path = path.with_extension("lock");
     let _lock = lpm_common::acquire_single_file_exclusive_lock_from_file(

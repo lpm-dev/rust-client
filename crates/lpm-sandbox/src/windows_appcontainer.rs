@@ -1194,6 +1194,7 @@ fn process_is_running(pid: u32) -> bool {
 pub(crate) fn writable_allow_set(spec: &SandboxSpec) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(8 + spec.extra_write_dirs.len());
     out.push(spec.package_dir.clone());
+    out.extend(crate::gyp_target_write_dirs(spec));
     out.extend(crate::hoisted_prisma_client_dir(
         &spec.project_dir,
         &spec.package_dir,

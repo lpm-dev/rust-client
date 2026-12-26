@@ -136,7 +136,8 @@ pub use error::{
     SocketFirewallBlockedPackage, TyposquatErrorContext, TyposquatErrorFinding, UsageKind,
 };
 pub use global_fs::{
-    GlobalInstallDirectory, GlobalInstallsDirectory, GlobalStateDirectories, open_global_directory,
+    GlobalInstallDirectory, GlobalInstallsDirectory, GlobalStateDirectories, ensure_owner_only_dir,
+    ensure_owner_only_state_dir, ensure_owner_only_state_dir_from_env, open_global_directory,
     open_or_create_global_directory,
 };
 pub use integrity::{Integrity, IntegrityHasher, SriComparison, compare_sri};

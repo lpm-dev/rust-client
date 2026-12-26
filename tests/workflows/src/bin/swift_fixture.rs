@@ -12,12 +12,33 @@ fn main() {
         assert_eq!(args.next().as_deref(), Some("swift"));
     }
     let command = args.next();
-    let action = args.next();
+    let mut leading_flags = Vec::new();
+    let mut action = args.next();
+    if command.as_deref() == Some("package") {
+        while let Some(arg) = action.as_deref() {
+            if matches!(
+                arg,
+                "--config-path" | "--security-path" | "--scratch-path" | "--cache-path"
+            ) {
+                leading_flags.push(arg.to_string());
+                if let Some(val) = args.next() {
+                    leading_flags.push(val);
+                }
+                action = args.next();
+            } else if arg == "--disable-dependency-cache" {
+                leading_flags.push(arg.to_string());
+                action = args.next();
+            } else {
+                break;
+            }
+        }
+    }
     let command_name = match (command.as_deref(), action.as_deref()) {
         (Some(command), Some(action)) => format!("{command} {action}"),
         (Some(command), None) => command.to_string(),
         _ => String::new(),
     };
+    let args = leading_flags.into_iter().chain(args);
 
     if let Ok(path) = std::env::var("LPM_TEST_SWIFT_COMMAND_LOG") {
         use std::io::Write as _;

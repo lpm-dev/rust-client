@@ -3368,6 +3368,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::Forbidden(message)
         | LpmError::NotFound(message)
         | LpmError::Script(message)
+        | LpmError::DependencyBuild(message)
         | LpmError::Cert(message)
         | LpmError::LpmHome(message)
         | LpmError::Sandbox(message)

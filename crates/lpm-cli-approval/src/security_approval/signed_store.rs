@@ -115,7 +115,7 @@ fn read_file_signing_secret(path: &Path) -> Result<Vec<u8>, SigningSecretReadErr
 
 fn create_file_signing_secret(path: &Path) -> Result<Vec<u8>, LpmError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        lpm_common::ensure_owner_only_state_dir_from_env(parent)?;
     }
 
     let secret = random_signing_secret();

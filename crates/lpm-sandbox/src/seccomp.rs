@@ -245,6 +245,10 @@ fn build_socket_rules() -> Result<Vec<SeccompRule>, seccompiler::Error> {
         ])?,
         family_only(libc::AF_PACKET)?,
         family_only(libc::AF_NETLINK)?,
+        // Deny creating new AF_UNIX sockets in strict mode to block connecting
+        // to unsandboxed local daemons (Docker, systemd user bus, SSH agent).
+        // `socketpair(AF_UNIX, ...)` stays allowed for Node child_process IPC.
+        family_only(libc::AF_UNIX)?,
     ])
 }
 
@@ -261,11 +265,31 @@ pub fn build_socket_deny_filter() -> Result<BpfProgram, seccompiler::Error> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
 
     rules.insert(libc::SYS_socket, build_socket_rules()?);
+    // Deny `socketpair(AF_UNIX, SOCK_DGRAM, ...)` so scripts cannot use a
+    // datagram socketpair with `sendto()` to reach outside pathname sockets on
+    // kernels before Landlock V9, while keeping `SOCK_STREAM` for Node IPC.
+    rules.insert(
+        libc::SYS_socketpair,
+        vec![SeccompRule::new(vec![
+            SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                libc::AF_UNIX as u64,
+            )?,
+            SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::MaskedEq(TYPE_MASK),
+                libc::SOCK_DGRAM as u64,
+            )?,
+        ])?],
+    );
 
     let filter = SeccompFilter::new(
         rules,
         // Default: allow. `socket(2)` calls that don't match any
-        // rule (AF_UNIX, AF_INET/SOCK_STREAM, etc.) pass through.
+        // rule (for example `AF_INET/SOCK_STREAM`) pass through.
         // Every other syscall also passes through — landlock V4
         // is the canonical denial point for non-socket sinks.
         SeccompAction::Allow,
@@ -327,13 +351,13 @@ mod tests {
     #[test]
     fn socket_rule_matrix_covers_sctp_and_dccp_types() {
         let rules = build_socket_rules().expect("rule construction infallible");
-        // Family/type pairs (8) + 2 SCTP-over-stream rules + 2 family-only
-        // (AF_PACKET, AF_NETLINK) = 12 rules total.
+        // Family/type pairs (8) + 2 SCTP-over-stream rules + 3 family-only
+        // (AF_PACKET, AF_NETLINK, AF_UNIX) = 13 rules total.
         assert_eq!(
             rules.len(),
-            12,
-            "expected 12 socket deny rules (8 family/type + 2 SCTP-stream + 2 family-only); \
-             a regression that dropped SOCK_SEQPACKET, SOCK_DCCP, or IPPROTO_SCTP shape \
+            13,
+            "expected 13 socket deny rules (8 family/type + 2 SCTP-stream + 3 family-only); \
+             a regression that dropped SOCK_SEQPACKET, SOCK_DCCP, IPPROTO_SCTP, or AF_UNIX \
              surfaces here",
         );
     }
@@ -479,17 +503,43 @@ pub(crate) fn cached_containment_filters(
     .map_err(Clone::clone)
 }
 
+/// Deny broadcast `kill(-1, sig)` with `EPERM` on all kernels so a sandboxed
+/// script cannot signal every same-UID process at once, while preserving
+/// normal child-PID signaling for `make`/`node-gyp` and timeout cleanup.
+fn build_broadcast_kill_deny_filter() -> Result<BpfProgram, seccompiler::Error> {
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+    rules.insert(
+        libc::SYS_kill,
+        vec![SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            (-1_i32 as u32) as u64,
+        )?])?],
+    );
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EPERM as u32),
+        TARGET_ARCH,
+    )?;
+    let program: BpfProgram = filter.try_into()?;
+    Ok(program)
+}
+
 /// The seccomp filters every enforce posture installs, whatever its network
 /// policy, before any other: the x32 ABI deny (x86_64), the process-group
-/// lock, the `io_uring` deny and the terminal input-injection deny.
+/// lock, the `io_uring` deny, the broadcast `kill(-1)` deny, and the terminal
+/// input-injection deny.
 pub(crate) fn build_containment_filters(
     virtualize_self_process_group: bool,
 ) -> Result<Vec<BpfProgram>, seccompiler::Error> {
-    let mut filters = Vec::with_capacity(5);
+    let mut filters = Vec::with_capacity(6);
     #[cfg(target_arch = "x86_64")]
     filters.push(build_x32_abi_deny_filter());
     filters.extend(build_process_group_filters(virtualize_self_process_group)?);
     filters.push(build_io_uring_deny_filter()?);
+    filters.push(build_broadcast_kill_deny_filter()?);
     filters.push(build_terminal_injection_deny_filter()?);
     Ok(filters)
 }
@@ -546,6 +596,73 @@ mod containment_filter_tests {
             }
         });
         assert_eq!(status, 0, "1: a ring was created; 2: the wrong errno");
+    }
+
+    #[test]
+    fn strict_socket_filter_denies_af_unix_while_allowing_socketpair() {
+        let program = build_socket_deny_filter().unwrap();
+        let status = in_filtered_child(&program, || {
+            // SAFETY: testing raw socket and socketpair syscalls in isolated child.
+            let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+                return 1;
+            }
+            if errno() != libc::EACCES {
+                return 2;
+            }
+            let mut fds = [-1_i32; 2];
+            let dgram_rc =
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
+            if dgram_rc == 0 {
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return 4;
+            }
+            if errno() != libc::EACCES {
+                return 5;
+            }
+            let pair_rc =
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+            if pair_rc != 0 {
+                return 3;
+            }
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            0
+        });
+        assert_eq!(
+            status, 0,
+            "1: AF_UNIX socket succeeded; 2: wrong errno; 3: stream socketpair failed; 4: dgram socketpair succeeded; 5: dgram wrong errno"
+        );
+    }
+
+    #[test]
+    fn broadcast_kill_minus_one_reports_eperm_while_self_signal_probe_succeeds() {
+        let program = build_broadcast_kill_deny_filter().unwrap();
+        let status = in_filtered_child(&program, || {
+            // SAFETY: kill(-1, 0) is intercepted by seccomp; kill(getpid(), 0) checks own pid.
+            let broadcast = unsafe { libc::kill(-1, 0) };
+            if broadcast == 0 {
+                return 1;
+            }
+            if errno() != libc::EPERM {
+                return 2;
+            }
+            let own = unsafe { libc::kill(libc::getpid(), 0) };
+            if own != 0 {
+                return 3;
+            }
+            0
+        });
+        assert_eq!(
+            status, 0,
+            "1: kill(-1, 0) succeeded; 2: wrong errno; 3: kill(getpid(), 0) failed"
+        );
     }
 
     #[test]

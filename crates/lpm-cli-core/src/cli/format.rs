@@ -1315,6 +1315,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::Script(reason) => {
             diagnostic_lines("Script error", Some(reason), error)
         }
+        lpm_common::LpmError::DependencyBuild(reason) => {
+            diagnostic_lines("Dependency build error", Some(reason), error)
+        }
         lpm_common::LpmError::Cert(reason) => {
             diagnostic_lines("Certificate error", Some(reason), error)
         }
@@ -2638,6 +2641,25 @@ mod tests {
             plain.iter().all(|line| !line.contains("Error:")),
             "slim error rows must not include miette framing: {plain:?}"
         );
+    }
+
+    #[test]
+    fn dependency_build_error_uses_its_own_headline_code_and_help() {
+        let error = lpm_common::LpmError::DependencyBuild("1 package(s) failed to build".into());
+
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(plain[0], "Dependency build error");
+        assert_eq!(plain[1], "  reason 1 package(s) failed to build");
+        assert!(
+            plain
+                .iter()
+                .all(|line| !line.contains("package.json scripts")),
+            "dependency build error must not point to project scripts: {plain:?}"
+        );
+        assert_eq!(error.error_code(), "dependency_build");
     }
 
     #[test]

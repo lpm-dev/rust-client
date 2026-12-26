@@ -210,6 +210,15 @@ pub(super) struct PreparedPackageScripts {
     package_dir: PathBuf,
     base_envs: HashMap<OsString, OsString>,
     npm_context: lpm_runner::npm_context::NpmScriptContext,
+    gyp_scratch_dirs: Vec<PathBuf>,
+}
+
+impl Drop for PreparedPackageScripts {
+    fn drop(&mut self) {
+        for dir in &self.gyp_scratch_dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl PreparedPackageScripts {
@@ -227,6 +236,7 @@ impl PreparedPackageScripts {
         sandbox_options: &lpm_sandbox::SandboxOptions,
         extra_write_dirs: &[PathBuf],
         extra_secret_read_allow: &[PathBuf],
+        managed_runtime_read_roots: &[PathBuf],
         store_root: &Path,
         home_dir: &Path,
         tmpdir: &Path,
@@ -253,6 +263,12 @@ impl PreparedPackageScripts {
             package_dir,
             &std::env::current_dir().map_err(|e| e.to_string())?,
         );
+        let mut dependency_read_dirs = if sandbox_options.build_cache_isolation {
+            tools.isolated_build_read_dirs()
+        } else {
+            tools.sandbox_read_dirs()
+        };
+        dependency_read_dirs.extend(managed_runtime_read_roots.iter().cloned());
         let spec = SandboxSpec {
             package_dir: package_dir.to_path_buf(),
             project_dir: policy_project_dir.to_path_buf(),
@@ -263,11 +279,7 @@ impl PreparedPackageScripts {
             tmpdir: tmpdir.to_path_buf(),
             read_project_full,
             secret_read_allow: extra_secret_read_allow.to_vec(),
-            dependency_read_dirs: if sandbox_options.build_cache_isolation {
-                tools.isolated_build_read_dirs()
-            } else {
-                tools.sandbox_read_dirs()
-            },
+            dependency_read_dirs,
             dependency_links: tools.dependency_links.clone(),
             // A cached build's output may come only from what its key
             // covers, so what it reads is never widened.
@@ -281,6 +293,7 @@ impl PreparedPackageScripts {
             unix_socket_connect_allow: unix_socket_connect_allow.to_vec(),
             extra_write_dirs: extra_write_dirs.to_vec(),
         };
+        let gyp_scratch_dirs = lpm_sandbox::gyp_target_write_dirs(&spec);
         let options = lifecycle_sandbox_options(
             sandbox_options,
             base_envs
@@ -295,6 +308,7 @@ impl PreparedPackageScripts {
             package_dir: package_dir.to_path_buf(),
             base_envs,
             npm_context,
+            gyp_scratch_dirs,
         })
     }
 
@@ -435,6 +449,7 @@ pub(super) fn execute_script(
         sandbox_options,
         extra_write_dirs,
         extra_secret_read_allow,
+        &[],
         store_root,
         home_dir,
         tmpdir,
