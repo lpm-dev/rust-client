@@ -722,11 +722,30 @@ impl VersionMetadata {
     /// or `true`; `false`, `null`, and empty strings are treated as active).
     #[inline]
     pub fn is_deprecated(&self) -> bool {
+        self.deprecation_message().is_some()
+    }
+
+    /// Returns the deprecation reason if the registry marks this version deprecated.
+    #[inline]
+    pub fn deprecation_message(&self) -> Option<&str> {
         match self.deprecated.as_ref() {
-            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
-            Some(serde_json::Value::Bool(b)) => *b,
-            _ => false,
+            Some(serde_json::Value::String(s)) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+            Some(serde_json::Value::Bool(true)) => return Some("deprecated"),
+            _ => {}
         }
+        if self
+            .publication_status
+            .as_deref()
+            .is_some_and(|status| status.eq_ignore_ascii_case("deprecated"))
+        {
+            return Some("deprecated");
+        }
+        None
     }
 
     /// Whether this record may be a Linux native build whose `libc` an

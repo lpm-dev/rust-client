@@ -212,7 +212,16 @@ pub(super) enum LocalAction {
     Delete {
         #[command(flatten)]
         environment: Environment,
-        #[arg(required = true, num_args = 1..)]
+        /// Delete this project's synced cloud env vault (local values stay untouched).
+        #[arg(long, conflicts_with_all = ["env", "keys"])]
+        cloud: bool,
+        /// Skip confirmation prompt when deleting a cloud env vault.
+        #[arg(long, short = 'y', requires = "cloud")]
+        yes: bool,
+        /// Cloud vault ID to delete (defaults to this project's configured vault ID).
+        #[arg(long = "vault-id", value_name = "ID", requires = "cloud")]
+        vault_id: Option<String>,
+        #[arg(required_unless_present = "cloud", num_args = 1..)]
         keys: Vec<String>,
     },
     /// Store the values a .env file holds.
@@ -506,6 +515,14 @@ pub(super) fn is_local_sync_subcommand(args: &[&str]) -> bool {
     let Some(first) = args.first().copied() else {
         return false;
     };
+    if first == "delete"
+        && args
+            .iter()
+            .take_while(|&&arg| arg != "--")
+            .any(|&arg| arg == "--cloud")
+    {
+        return false;
+    }
     (cfg!(debug_assertions) && first == "debug-companion")
         || LOCAL_SYNC_SUBCOMMANDS.contains(&first)
 }
@@ -533,6 +550,11 @@ pub(super) fn parse(
     host: &dyn crate::EnvHost,
 ) -> Result<Option<LocalAction>, LpmError> {
     let is_local_action = is_local_sync_subcommand(args)
+        || (args.first().copied() == Some("delete")
+            && args
+                .iter()
+                .take_while(|&&arg| arg != "--")
+                .any(|&arg| arg == "--cloud"))
         || args
             .first()
             .copied()
@@ -660,5 +682,54 @@ mod tests {
         for name in lpm_vault::DebugCompanionState::NAMES {
             assert!(help.contains(name), "{name} is missing from: {help}");
         }
+    }
+
+    #[test]
+    fn delete_cloud_flags_route_async_and_reject_key_or_env_conflicts() {
+        assert!(!super::is_local_sync_subcommand(&[
+            "delete", "--cloud", "--yes"
+        ]));
+        assert!(super::is_local_sync_subcommand(&["delete", "API_KEY"]));
+        assert!(super::is_local_sync_subcommand(&[
+            "delete", "--", "--cloud"
+        ]));
+
+        use clap::Parser as _;
+        let parsed = super::LocalCommand::try_parse_from([
+            "lpm env",
+            "delete",
+            "--cloud",
+            "--yes",
+            "--vault-id",
+            "vault-123",
+        ])
+        .expect("cloud delete args must parse");
+        assert!(matches!(
+            parsed.action,
+            super::LocalAction::Delete {
+                cloud: true,
+                yes: true,
+                ref vault_id,
+                ref keys,
+                ..
+            } if vault_id.as_deref() == Some("vault-123") && keys.is_empty()
+        ));
+
+        assert!(
+            super::LocalCommand::try_parse_from(["lpm env", "delete", "--cloud", "API_KEY"])
+                .is_err(),
+            "cloud delete must reject local key names"
+        );
+        assert!(
+            super::LocalCommand::try_parse_from([
+                "lpm env",
+                "delete",
+                "--cloud",
+                "--env",
+                "production"
+            ])
+            .is_err(),
+            "cloud delete must reject --env"
+        );
     }
 }

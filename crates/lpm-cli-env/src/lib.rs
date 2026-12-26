@@ -71,10 +71,21 @@ pub trait EnvHost {
 /// project: pairing a browser, revoking every pairing, rotating the sharing
 /// key, and listing remote envs. They run anywhere, a project or not.
 pub fn is_account_action(extra: &[String]) -> bool {
-    matches!(
-        extra.first().map(String::as_str),
-        Some("pair" | "unpair" | "rotate-sharing-key" | "list-remote" | "ls-remote")
-    )
+    match extra.first().map(String::as_str) {
+        Some("pair" | "unpair" | "rotate-sharing-key" | "list-remote" | "ls-remote") => true,
+        Some("delete") => {
+            let flags: Vec<&str> = extra[1..]
+                .iter()
+                .map(String::as_str)
+                .take_while(|&arg| arg != "--")
+                .collect();
+            flags.contains(&"--cloud")
+                && flags
+                    .iter()
+                    .any(|&arg| arg == "--vault-id" || arg.starts_with("--vault-id="))
+        }
+        _ => false,
+    }
 }
 
 /// Handle `lpm env` subcommands.
@@ -231,8 +242,14 @@ fn run_local_sync_action(
             environment,
             reveal,
         } => local::env_list(environment.env.as_deref(), reveal, project_dir, json_output),
-        LocalAction::Delete { environment, keys } => {
-            local::env_delete(environment.env.as_deref(), &keys, project_dir, json_output)
+        LocalAction::Delete {
+            environment,
+            cloud: false,
+            keys,
+            ..
+        } => local::env_delete(environment.env.as_deref(), &keys, project_dir, json_output),
+        LocalAction::Delete { cloud: true, .. } => {
+            unreachable!("cloud vault deletion is handled by run_action")
         }
         LocalAction::Import {
             environment,
@@ -398,6 +415,23 @@ async fn run_action(
     if let Some(action) = arguments::parse(&args, json_output, host)? {
         use arguments::LocalAction;
         match action {
+            LocalAction::Delete {
+                cloud: true,
+                yes,
+                vault_id,
+                ..
+            } => {
+                return reported(
+                    remote::env_delete_cloud(
+                        client,
+                        vault_id.as_deref(),
+                        yes,
+                        project_dir,
+                        json_output,
+                    )
+                    .await,
+                );
+            }
             LocalAction::Log => {
                 if action.uses_project_values() {
                     links::ensure_folder_linked(project_dir, json_output)?;

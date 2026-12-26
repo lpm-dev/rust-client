@@ -1911,7 +1911,9 @@ fn check_recorded_install_state(
         };
     }
 
-    let up_to_date = if paths.enforce_node_modules_mtime {
+    let up_to_date = if store_version.uses_virtual_store() && first_package_symlink_is_broken(&nm) {
+        false
+    } else if paths.enforce_node_modules_mtime {
         // Shallow mtime check: if node_modules was touched after install-hash
         // (e.g. Vite writing node_modules/.vite), verify all LPM-owned root
         // entries are still present and no foreign manager took over before
@@ -1934,6 +1936,45 @@ fn check_recorded_install_state(
         up_to_date,
         hash: Some(current_hash),
     }
+}
+
+/// O(1) probe catching wiped global stores (`lpm store clean` in global
+/// virtual-store mode): checks whether the first non-dotfile package symlink
+/// in `node_modules` (including one level inside `@scope/`) is dangling.
+fn first_package_symlink_is_broken(nm: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(nm) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            return !path.exists();
+        }
+        if name_str.starts_with('@')
+            && meta.is_dir()
+            && let Ok(scoped_entries) = std::fs::read_dir(&path)
+        {
+            for scoped in scoped_entries.flatten() {
+                let sp = scoped.path();
+                if let Ok(smeta) = std::fs::symlink_metadata(&sp)
+                    && smeta.file_type().is_symlink()
+                {
+                    return !sp.exists();
+                }
+            }
+        }
+    }
+    false
 }
 
 fn node_modules_entries_intact_after_cache_write(
@@ -3200,6 +3241,9 @@ fn try_mtime_fast_path_with_options(
     } else {
         return None;
     };
+    if store_version.uses_virtual_store() && first_package_symlink_is_broken(&nm) {
+        return None;
+    }
     if enforce_node_modules_mtime {
         // External-modification check: if anything under node_modules was
         // touched more recently than the hash file (e.g. Vite creating
@@ -7688,5 +7732,27 @@ mod tests {
             !node_modules_entries_intact_after_cache_write(root, &nm, Some(older_hash_mtime)),
             "modified store_root (mtime > hash_mtime) must walk manifest.store_keys and catch missing keys"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_package_symlink_is_broken_catches_dangling_root_and_scoped_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let nm = temp.path().join("node_modules");
+        fs::create_dir_all(nm.join(".lpm")).unwrap();
+        let real_target = temp.path().join("store-entry");
+        fs::create_dir_all(&real_target).unwrap();
+
+        std::os::unix::fs::symlink(&real_target, nm.join("ok-pkg")).unwrap();
+        assert!(!first_package_symlink_is_broken(&nm));
+
+        fs::remove_dir_all(&real_target).unwrap();
+        assert!(first_package_symlink_is_broken(&nm));
+
+        fs::remove_file(nm.join("ok-pkg")).unwrap();
+        fs::create_dir_all(nm.join("@scope")).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("missing-target"), nm.join("@scope/pkg"))
+            .unwrap();
+        assert!(first_package_symlink_is_broken(&nm));
     }
 }

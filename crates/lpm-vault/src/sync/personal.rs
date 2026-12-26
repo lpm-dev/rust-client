@@ -965,6 +965,50 @@ pub fn pull_env_bound_to_principal<'fut>(
     })
 }
 
+/// Delete a personal cloud env vault and its synced dependents on LPM.dev.
+///
+/// Returns `Ok(true)` if the cloud vault was deleted, or `Ok(false)` if it was
+/// already absent on the server (404 `missing`).
+pub async fn delete_personal_vault(
+    registry_url: &str,
+    auth_token: &str,
+    vault_id: &str,
+) -> Result<bool, SyncError> {
+    let client = sync_http_client()?;
+    let url = format!(
+        "{registry_url}/api/vaults/{}/sync",
+        url_path_segment(vault_id)
+    );
+
+    match send_authenticated_sync_request(
+        client
+            .delete(&url)
+            .bearer_auth(auth_token)
+            .timeout(sync_request_timeout(std::time::Duration::from_secs(30))),
+        vault_id,
+        SyncScope::Personal,
+        SyncEnvelopePolicy::Delete,
+    )
+    .await?
+    {
+        SyncHttpResponse::Success(_) => Ok(true),
+        SyncHttpResponse::Error { status, .. } if status == 404 => Ok(false),
+        SyncHttpResponse::Error { status, response } => {
+            let message = response
+                .error
+                .unwrap_or_else(|| format!("server error: {status}"));
+            Err(SyncError::Http {
+                status: status.as_u16(),
+                code: response.code,
+                organization_id: None,
+                caller_user_id: response.caller_user_id,
+                server_version: response.server_version,
+                message,
+            })
+        }
+    }
+}
+
 fn validate_expected_principal(
     response: &super::envelope::AuthenticatedSyncResponse,
     expected_principal_id: Option<&str>,
@@ -2640,5 +2684,61 @@ mod tests {
         .await;
 
         assert!(result.is_err(), "client accepted a signed crypto downgrade");
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn delete_personal_vault_handles_committed_and_missing_signed_envelopes() {
+        let _guard = env_lock_guard();
+        let _isolated = IsolatedVaultKeyEnv::new();
+        let server = MockServer::start().await;
+
+        let binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "personal-test-principal",
+            "callerUserId": "personal-test-principal",
+            "vaultId": "vault-delete-ok",
+        });
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-ok/sync"))
+            .respond_with(signed_envelope_response(
+                200,
+                "vault.delete",
+                "committed",
+                binding,
+                serde_json::json!({ "retainedRevision": 5 }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let deleted = delete_personal_vault(&server.uri(), "auth-token", "vault-delete-ok")
+            .await
+            .expect("committed delete should succeed");
+        assert!(deleted);
+
+        let missing_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "personal-test-principal",
+            "callerUserId": "personal-test-principal",
+            "vaultId": "vault-delete-missing",
+        });
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-missing/sync"))
+            .respond_with(signed_envelope_response(
+                404,
+                "vault.delete",
+                "missing",
+                missing_binding,
+                serde_json::json!({ "retainedRevision": 5 }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let deleted = delete_personal_vault(&server.uri(), "auth-token", "vault-delete-missing")
+            .await
+            .expect("missing delete should return Ok(false)");
+        assert!(!deleted);
     }
 }

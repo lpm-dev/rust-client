@@ -1031,9 +1031,25 @@ case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *)
     SHELL_NAME="$(basename "$SHELL")"
+    RC_EXTRA=""
     case "$SHELL_NAME" in
       zsh)  RC="$HOME/.zshrc" ;;
-      bash) RC="$HOME/.bashrc" ;;
+      bash)
+        if [ "$OS" = "Darwin" ]; then
+          if [ -f "$HOME/.bash_profile" ]; then
+            RC="$HOME/.bash_profile"
+          elif [ -f "$HOME/.bash_login" ]; then
+            RC="$HOME/.bash_login"
+          else
+            RC="$HOME/.bash_profile"
+          fi
+          if [ -f "$HOME/.bashrc" ]; then
+            RC_EXTRA="$HOME/.bashrc"
+          fi
+        else
+          RC="$HOME/.bashrc"
+        fi
+        ;;
       fish) RC="$HOME/.config/fish/config.fish" ;;
       *)    RC="" ;;
     esac
@@ -1052,6 +1068,10 @@ case ":$PATH:" in
         echo "Added $INSTALL_DIR to PATH in $RC"
       else
         echo "PATH is already configured in $RC"
+      fi
+      if [ -n "$RC_EXTRA" ] && ! grep -Fqx -- "$PATH_LINE" "$RC_EXTRA"; then
+        printf '\n%s\n' "$PATH_LINE" >> "$RC_EXTRA"
+        echo "Added $INSTALL_DIR to PATH in $RC_EXTRA"
       fi
       echo "Open a new terminal to use lpm."
     else

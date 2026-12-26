@@ -358,6 +358,7 @@ pub(crate) fn run() -> Result<()> {
                             keep_state_ignored_at_exit_from(&cwd);
                             keep_state_ignored_at_exit();
                         }
+                        register_known_project_if_missing(&cwd);
                         let elapsed_ms =
                             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                         commands::install::sync_noop::emit_workspace_sync_noop_report(
@@ -386,6 +387,7 @@ pub(crate) fn run() -> Result<()> {
                             keep_state_ignored_at_exit_from(&cwd);
                             keep_state_ignored_at_exit();
                         }
+                        register_known_project_if_missing(&cwd);
                         let elapsed_ms = start.elapsed().as_millis();
                         if fast_lane.json {
                             let schema_version = crate::json_contract::INSTALL_JSON_SCHEMA_VERSION;
@@ -538,6 +540,39 @@ fn env_filter_from_rust_log(
         Some(filter)
     });
     parsed.unwrap_or_else(|| default_filter.into())
+}
+
+fn strip_first_double_dash_separator(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut stripped = false;
+    for arg in args {
+        if !stripped && arg == "--" {
+            stripped = true;
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+fn register_known_project_if_missing(project_dir: &std::path::Path) {
+    let Ok(lpm_root) = lpm_common::LpmRoot::from_env() else {
+        return;
+    };
+    let Ok(canonical) = std::fs::canonicalize(project_dir) else {
+        return;
+    };
+    let known_projects_path = lpm_root.known_projects();
+    let already_registered =
+        lpm_common::known_projects::try_load(&known_projects_path).is_ok_and(|registry| {
+            registry
+                .projects
+                .iter()
+                .any(|entry| entry.path == canonical)
+        });
+    if !already_registered {
+        let _ = lpm_common::known_projects::register(&known_projects_path, project_dir);
+    }
 }
 
 fn check_lpm_home_guard(command: &Commands, json: bool) {
@@ -3632,12 +3667,13 @@ async fn async_main(
                 Some(s) => Some(release_age_config::parse_duration(s)?),
                 None => None,
             };
+            let extra_args = strip_first_double_dash_separator(&args);
             commands::run::dlx(
                 client,
                 &cwd,
                 &package,
                 commands::run::DlxOptions {
-                    extra_args: &args,
+                    extra_args: &extra_args,
                     refresh,
                     allow_new,
                     strict_integrity: false,
@@ -5569,5 +5605,15 @@ mod update_check_dispatch_tests {
         assert!(super::needs_update_check(true, false, true));
         assert!(super::needs_update_check(false, false, false));
         assert!(!super::needs_update_check(false, true, false));
+    }
+
+    #[test]
+    fn strip_first_double_dash_separator_removes_only_first_marker() {
+        let input: Vec<String> = ["my-app", "--", "--template", "react", "--", "--extra"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let stripped = super::strip_first_double_dash_separator(&input);
+        assert_eq!(stripped, ["my-app", "--template", "react", "--", "--extra"]);
     }
 }

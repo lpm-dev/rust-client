@@ -186,6 +186,18 @@ fn a_values_write_succeeds_and_reports_why_when_history_is_damaged() {
     });
 }
 
+#[test]
+fn not_recorded_failed_display_unwraps_env_broker_error_sentinel() {
+    let broker_err = NotRecorded::Failed(format!(
+        "LPM_ENV_BROKER_ERROR:{}:0:Touch ID cancelled",
+        lpm_common::ENV_BROKER_APPROVAL_CANCELLED
+    ));
+    assert_eq!(broker_err.to_string(), "Touch ID cancelled");
+
+    let plain_err = NotRecorded::Failed("disk full".to_owned());
+    assert_eq!(plain_err.to_string(), "disk full");
+}
+
 mod api {
     use super::*;
     use crate::history::{

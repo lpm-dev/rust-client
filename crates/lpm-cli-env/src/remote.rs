@@ -56,6 +56,76 @@ pub(super) async fn env_log(
     Ok(())
 }
 
+pub(super) async fn env_delete_cloud(
+    client: &lpm_registry::RegistryClient,
+    vault_id_override: Option<&str>,
+    yes: bool,
+    project_dir: &std::path::Path,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let vault_id = if let Some(explicit) = vault_id_override {
+        let trimmed = explicit.trim();
+        if trimmed.is_empty() {
+            return Err(LpmError::Env("--vault-id cannot be empty".into()));
+        }
+        trimmed.to_owned()
+    } else {
+        let manifest = super::sync_payload::CloudManifestSnapshot::read(project_dir)?;
+        manifest.ensure_folder_linked(project_dir, json_output)?;
+        manifest
+            .vault
+            .vault_id()
+            .map_err(LpmError::Env)?
+            .map(str::to_owned)
+            .ok_or_else(|| LpmError::Env("no cloud vault configured for this project".into()))?
+    };
+
+    if !yes {
+        use lpm_cli_ui::prompt::PromptResultExt as _;
+        use std::io::IsTerminal;
+        if json_output || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return Err(LpmError::Env(format!(
+                "refusing to delete cloud env project `{vault_id}` without `--yes` in non-interactive mode"
+            )));
+        }
+        let confirmed = cliclack::confirm(format!(
+            "Delete synced cloud env project `{vault_id}` from LPM.dev? Local values on this machine will not be removed."
+        ))
+        .initial_value(false)
+        .interact()
+        .map_prompt_err(|error| LpmError::Env(format!("confirmation prompt failed: {error}")))?;
+        if !confirmed {
+            output::info("Cancelled — cloud env project was not deleted.");
+            return Ok(());
+        }
+    }
+
+    let deleted = super::auth::execute_sync_with_bearer(client, |registry_url, auth_token| {
+        let vault_id = vault_id.clone();
+        async move {
+            lpm_vault::sync::delete_personal_vault(&registry_url, &auth_token, &vault_id).await
+        }
+    })
+    .await?;
+
+    if json_output {
+        super::response::print_json_value(&serde_json::json!({
+            "success": true,
+            "vault_id": vault_id,
+            "deleted": deleted,
+        }));
+    } else if deleted {
+        install_ui::done_untrusted(&format!(
+            "Deleted cloud env project `{vault_id}` from LPM.dev (local values kept)"
+        ));
+    } else {
+        output::info(&format!(
+            "Cloud env project `{vault_id}` was not found on LPM.dev"
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn parse_org_slug_value<'a>(
     value: Option<&'a str>,
     error_message: &str,

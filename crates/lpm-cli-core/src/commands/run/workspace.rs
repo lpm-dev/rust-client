@@ -784,6 +784,23 @@ pub async fn run_workspace(
         .iter()
         .filter(|runnable| **runnable)
         .count();
+    if total == 0 {
+        let missing = if scripts.len() == 1 {
+            format!("script \"{}\"", scripts[0])
+        } else {
+            format!(
+                "any of scripts {}",
+                scripts
+                    .iter()
+                    .map(|s| format!("\"{s}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        return Err(LpmError::NotFound(format!(
+            "No matched workspace package defines {missing}"
+        )));
+    }
     let start = std::time::Instant::now();
     let succeeded = AtomicUsize::new(0);
     let failed_flag = AtomicBool::new(false);

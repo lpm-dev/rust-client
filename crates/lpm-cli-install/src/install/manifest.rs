@@ -134,6 +134,69 @@ mod tests {
             Some("3.0.0")
         );
     }
+
+    #[test]
+    fn stage_packages_updates_existing_dev_or_optional_dependency_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg_path = temp.path().join("package.json");
+        std::fs::write(
+            &pkg_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "in-place",
+                "version": "1.0.0",
+                "devDependencies": { "vitest": "^1.0.0" },
+                "optionalDependencies": { "fsevents": "^2.3.0" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let staged = stage_packages_to_manifest(
+            &pkg_path,
+            &["vitest@^2.0.0".into(), "fsevents@^2.3.3".into()],
+            false,
+            crate::save_spec::SaveFlags::default(),
+        )
+        .unwrap();
+
+        assert_eq!(staged.entries[0].dep_key, "devDependencies");
+        assert_eq!(staged.entries[1].dep_key, "optionalDependencies");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pkg_path).unwrap()).unwrap();
+        assert!(doc.get("dependencies").is_none());
+        assert_eq!(doc["devDependencies"]["vitest"], "^2.0.0");
+        assert_eq!(doc["optionalDependencies"]["fsevents"], "^2.3.3");
+    }
+
+    #[test]
+    fn stage_packages_save_dev_moves_dependency_out_of_dependencies_without_duplicating() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg_path = temp.path().join("package.json");
+        std::fs::write(
+            &pkg_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "move-dev",
+                "version": "1.0.0",
+                "dependencies": { "typescript": "^5.0.0" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let staged = stage_packages_to_manifest(
+            &pkg_path,
+            &["typescript".into()],
+            true,
+            crate::save_spec::SaveFlags::default(),
+        )
+        .unwrap();
+
+        assert_eq!(staged.entries[0].dep_key, "devDependencies");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pkg_path).unwrap()).unwrap();
+        assert!(doc["dependencies"].get("typescript").is_none());
+        assert_eq!(doc["devDependencies"]["typescript"], "^5.0.0");
+    }
 }
 
 pub(super) fn normalize_jsr_manifest_deps(
@@ -193,6 +256,7 @@ pub enum StagedKind {
 #[derive(Debug, Clone)]
 pub struct StagedEntry {
     pub name: String,
+    pub dep_key: &'static str,
     pub intent: crate::save_spec::UserSaveIntent,
     pub kind: StagedKind,
 }
@@ -202,7 +266,6 @@ pub struct StagedEntry {
 #[derive(Debug, Clone)]
 pub struct StagedManifest {
     pub pkg_json_path: PathBuf,
-    pub save_dev: bool,
     pub entries: Vec<StagedEntry>,
 }
 
@@ -262,6 +325,12 @@ pub fn stage_packages_to_manifest(
     )
 }
 
+fn ensure_dep_section_object(doc: &mut serde_json::Value, dep_key: &str) {
+    if !doc.get(dep_key).is_some_and(serde_json::Value::is_object) {
+        doc[dep_key] = serde_json::json!({});
+    }
+}
+
 fn stage_packages_with_catalog_policy(
     pkg_json_path: &Path,
     package_specs: &[String],
@@ -276,16 +345,6 @@ fn stage_packages_with_catalog_policy(
     let mut doc: serde_json::Value =
         serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
 
-    let dep_key = if save_dev {
-        "devDependencies"
-    } else {
-        "dependencies"
-    };
-
-    if doc.get(dep_key).is_none() {
-        doc[dep_key] = serde_json::json!({});
-    }
-
     let force_rewrite = flags.forces_rewrite();
     let mut entries: Vec<StagedEntry> = Vec::with_capacity(package_specs.len());
     // Track whether `doc` has been mutated. no-churn rule: when
@@ -298,6 +357,49 @@ fn stage_packages_with_catalog_policy(
     for spec in package_specs {
         let (name, intent) = parse_user_save_intent(spec)?;
 
+        // Determine target section and remove duplicates from sibling sections:
+        // - With `-D` (`save_dev`), move into `devDependencies` and remove from
+        //   `dependencies` and `optionalDependencies`.
+        // - Without `-D`, update in-place if the package already lives in
+        //   `devDependencies` or `optionalDependencies` (matching npm/pnpm),
+        //   otherwise target `dependencies`.
+        let dep_key: &'static str = if save_dev {
+            "devDependencies"
+        } else if doc.get("dependencies").and_then(|v| v.get(&name)).is_some() {
+            "dependencies"
+        } else if doc
+            .get("devDependencies")
+            .and_then(|v| v.get(&name))
+            .is_some()
+        {
+            "devDependencies"
+        } else if doc
+            .get("optionalDependencies")
+            .and_then(|v| v.get(&name))
+            .is_some()
+        {
+            "optionalDependencies"
+        } else {
+            "dependencies"
+        };
+
+        let mut moved_existing_spec: Option<String> = None;
+        for other_key in ["dependencies", "devDependencies", "optionalDependencies"] {
+            if other_key == dep_key {
+                continue;
+            }
+            if let Some(removed) = doc
+                .get_mut(other_key)
+                .and_then(serde_json::Value::as_object_mut)
+                .and_then(|map| map.remove(&name))
+            {
+                doc_mutated = true;
+                if moved_existing_spec.is_none() {
+                    moved_existing_spec = removed.as_str().map(str::to_owned);
+                }
+            }
+        }
+
         // Tier 1: explicit user input → write verbatim, mark Final.
         let explicit_literal: Option<String> = match &intent {
             UserSaveIntent::Wildcard => Some("*".to_string()),
@@ -308,14 +410,12 @@ fn stage_packages_with_catalog_policy(
         };
 
         if let Some(literal) = explicit_literal {
-            // No per-package "Adding X to dependencies" line — the
-            // user typed the package on the command line, and the
-            // `+ pkg@version` list in the Done block confirms what
-            // landed in the manifest. Redundant cliclack-style chatter.
+            ensure_dep_section_object(&mut doc, dep_key);
             doc[dep_key][&name] = serde_json::Value::String(literal);
             doc_mutated = true;
             entries.push(StagedEntry {
                 name,
+                dep_key,
                 intent,
                 kind: StagedKind::Final,
             });
@@ -323,10 +423,12 @@ fn stage_packages_with_catalog_policy(
         }
 
         if let UserSaveIntent::DistTag(tag) = &intent {
+            ensure_dep_section_object(&mut doc, dep_key);
             doc[dep_key][&name] = serde_json::Value::String(tag.clone());
             doc_mutated = true;
             entries.push(StagedEntry {
                 name,
+                dep_key,
                 intent,
                 kind: StagedKind::DistTag,
             });
@@ -334,15 +436,18 @@ fn stage_packages_with_catalog_policy(
         }
 
         // Tier 2: bare reinstall of an existing dep with no rewrite-forcing
-        // flag → skip (no-churn rule).
-        //
+        // flag → skip (no-churn rule), or preserve spec when moving sections.
         let is_bare_reinstall = matches!(intent, UserSaveIntent::Bare);
-        let existing_spec = doc
+        let existing_spec_in_target = doc
             .get(dep_key)
             .and_then(|v| v.get(&name))
-            .and_then(|v| v.as_str());
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let effective_existing = existing_spec_in_target
+            .as_deref()
+            .or(moved_existing_spec.as_deref());
         let preserve_source = if is_bare_reinstall && force_rewrite {
-            existing_spec
+            effective_existing
                 .map(|spec| {
                     let effective =
                         resolve_catalog_policy_manifest_spec(&name, spec, catalog_policy)?;
@@ -353,13 +458,18 @@ fn stage_packages_with_catalog_policy(
         } else {
             false
         };
-        if is_bare_reinstall && existing_spec.is_some() && (!force_rewrite || preserve_source) {
-            // Silent: no "Refreshing X in deps" line. The Done-block
-            // `+` list only fires when something actually changed —
-            // a bare reinstall that keeps the existing range produces
-            // no diff and therefore no list, which is the right signal.
+        if is_bare_reinstall
+            && let Some(kept_spec) = effective_existing
+            && (!force_rewrite || preserve_source)
+        {
+            if existing_spec_in_target.is_none() {
+                ensure_dep_section_object(&mut doc, dep_key);
+                doc[dep_key][&name] = serde_json::Value::String(kept_spec.to_string());
+                doc_mutated = true;
+            }
             entries.push(StagedEntry {
                 name,
+                dep_key,
                 intent,
                 kind: StagedKind::Skipped,
             });
@@ -369,12 +479,13 @@ fn stage_packages_with_catalog_policy(
         // Tier 3: bare install without an existing entry, OR an existing
         // entry that the user explicitly opted to rewrite via a flag.
         // Stage a placeholder; finalize will replace it after the resolver
-        // returns the concrete version. The Done-block `+` list confirms
-        // every staged package once the resolver lands a real version.
+        // returns the concrete version.
+        ensure_dep_section_object(&mut doc, dep_key);
         doc[dep_key][&name] = serde_json::Value::String(bare_placeholder.to_string());
         doc_mutated = true;
         entries.push(StagedEntry {
             name,
+            dep_key,
             intent,
             kind: StagedKind::Placeholder,
         });
@@ -393,7 +504,6 @@ fn stage_packages_with_catalog_policy(
 
     Ok(StagedManifest {
         pkg_json_path: pkg_json_path.to_path_buf(),
-        save_dev,
         entries,
     })
 }
@@ -679,14 +789,10 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
     let mut doc: serde_json::Value =
         serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
 
-    let dep_key = if staged.save_dev {
-        "devDependencies"
-    } else {
-        "dependencies"
-    };
     let mut doc_mutated = false;
 
     for entry in &staged.entries {
+        let dep_key = entry.dep_key;
         if catalog_policy.can_rewrite_manifest() {
             let manifest_spec = doc[dep_key][&entry.name].as_str().ok_or_else(|| {
                 LpmError::Internal(format!(
@@ -1067,11 +1173,6 @@ async fn preflight_catalog_policy_rejection_cached(
     let content = read_manifest_text(&staged.pkg_json_path)?;
     let doc: serde_json::Value =
         serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
-    let dep_key = if staged.save_dev {
-        "devDependencies"
-    } else {
-        "dependencies"
-    };
     let discovered_workspace = if preloaded_workspace.is_none() {
         crate::workspace_discovery_cache::discover_workspace(
             staged.pkg_json_path.parent().unwrap_or(Path::new(".")),
@@ -1082,6 +1183,7 @@ async fn preflight_catalog_policy_rejection_cached(
     };
     let workspace = preloaded_workspace.or(discovered_workspace.as_deref());
     for entry in &staged.entries {
+        let dep_key = entry.dep_key;
         let manifest_spec = doc
             .get(dep_key)
             .and_then(|deps| deps.get(&entry.name))
@@ -1199,12 +1301,12 @@ async fn pin_staged_dist_tags_for_resolution_cached(
     staged: &StagedManifest,
     dist_tag_cache: &mut HashMap<(String, String), String>,
 ) -> Result<(), LpmError> {
-    let dist_tag_entries: Vec<(&str, &str)> = staged
+    let dist_tag_entries: Vec<(&str, &'static str, &str)> = staged
         .entries
         .iter()
         .filter_map(|entry| match &entry.intent {
             crate::save_spec::UserSaveIntent::DistTag(tag) => {
-                Some((entry.name.as_str(), tag.as_str()))
+                Some((entry.name.as_str(), entry.dep_key, tag.as_str()))
             }
             _ => None,
         })
@@ -1218,13 +1320,7 @@ async fn pin_staged_dist_tags_for_resolution_cached(
     let mut doc: serde_json::Value =
         serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
 
-    let dep_key = if staged.save_dev {
-        "devDependencies"
-    } else {
-        "dependencies"
-    };
-
-    for (name, tag) in dist_tag_entries {
+    for (name, dep_key, tag) in dist_tag_entries {
         let cache_key = (name.to_string(), tag.to_string());
         let resolved_version = if let Some(cached) = dist_tag_cache.get(&cache_key) {
             cached.clone()
@@ -1522,15 +1618,23 @@ fn preserved_source_targets(
                     workspace.as_ref().map_or(&package, |ws| &ws.root_package),
                     None,
                 );
-                let dependencies = if save_dev {
-                    &package.dev_dependencies
-                } else {
-                    &package.dependencies
-                };
                 for (name, intent) in &scoped_requests {
                     let mut effective = intent_to_range_string(intent);
+                    let existing_spec = if save_dev {
+                        package
+                            .dev_dependencies
+                            .get(name)
+                            .or_else(|| package.dependencies.get(name))
+                            .or_else(|| package.optional_dependencies.get(name))
+                    } else {
+                        package
+                            .dependencies
+                            .get(name)
+                            .or_else(|| package.dev_dependencies.get(name))
+                            .or_else(|| package.optional_dependencies.get(name))
+                    };
                     if matches!(intent, UserSaveIntent::Bare)
-                        && let Some(spec) = dependencies.get(name)
+                        && let Some(spec) = existing_spec
                     {
                         effective = resolve_catalog_policy_manifest_spec(name, spec, &policy)?;
                         if manifest_spec_has_source(name, &effective)? {

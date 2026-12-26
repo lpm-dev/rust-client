@@ -21,10 +21,12 @@ use std::time::Duration;
 
 const NPM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const NPM_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
-/// npm serves a new package within seconds, but its CDN can lag.
-const PROOF_WAIT: Duration = Duration::from_secs(90);
+/// npm frequently holds brand-new packages for 3–5 minutes before serving them.
+const PROOF_WAIT: Duration = Duration::from_secs(10 * 60);
 /// The Registry allows 12 checks a minute per account.
 const PROOF_CHECK_INTERVAL: Duration = Duration::from_secs(6);
+const PROOF_SLOW_CHECK_INTERVAL: Duration = Duration::from_secs(12);
+const PROOF_HOLDING_NOTICE_AFTER: Duration = Duration::from_secs(45);
 /// Registry codes that mean npm hasn't served the package yet.
 const NOT_YET_CODES: [&str; 3] = ["PACKAGE_NOT_FOUND", "TOKEN_NOT_FOUND", "NPM_UNAVAILABLE"];
 /// Registry codes after which the published package can prove nothing, so
@@ -428,19 +430,28 @@ fn registry_code(error: &LpmError) -> Option<&str> {
 }
 
 /// Asks the Registry to check the proof until it finds the package or
-/// refuses for another reason. npm can take a few seconds to serve it.
+/// refuses for another reason. npm can hold brand-new packages for 3–5 minutes.
 async fn wait_for_proof(
     client: &RegistryClient,
     npm_username: &str,
     wait: Duration,
     interval: Duration,
 ) -> Result<NpmVerificationResult, LpmError> {
-    let deadline = tokio::time::Instant::now() + wait;
+    let started = tokio::time::Instant::now();
+    let deadline = started + wait;
+    let mut noticed_hold = false;
     loop {
         let error = match client.npm_verification_verify(npm_username).await {
             Ok(result) => return Ok(result),
             Err(error) => error,
         };
+        let elapsed = started.elapsed();
+        let current_interval = if elapsed >= PROOF_HOLDING_NOTICE_AFTER {
+            interval.max(PROOF_SLOW_CHECK_INTERVAL)
+        } else {
+            interval
+        };
+        let mut is_not_yet = false;
         let pause = match &error {
             LpmError::RateLimited { retry_after_secs } => Duration::from_secs(*retry_after_secs),
             LpmError::RegistryHttp(answer)
@@ -448,17 +459,24 @@ async fn wait_for_proof(
             {
                 answer
                     .retry_after_secs
-                    .map_or(interval, Duration::from_secs)
+                    .map_or(current_interval, Duration::from_secs)
             }
             other if registry_code(other).is_some_and(|code| NOT_YET_CODES.contains(&code)) => {
-                interval
+                is_not_yet = true;
+                current_interval
             }
-            LpmError::Network(_) => interval,
+            LpmError::Network(_) => current_interval,
             LpmError::RegistryHttp(answer) if answer.code.is_none() && answer.status >= 500 => {
-                interval
+                current_interval
             }
             _ => return Err(error),
         };
+        if is_not_yet && !noticed_hold && elapsed >= PROOF_HOLDING_NOTICE_AFTER {
+            noticed_hold = true;
+            install_ui::detail(
+                "npm often holds brand-new packages for 3–5 minutes before serving them; continuing to check (up to 10 minutes, Ctrl-C to cancel)",
+            );
+        }
         if tokio::time::Instant::now() + pause > deadline {
             return Err(error);
         }
@@ -821,7 +839,7 @@ fn cleanup_advice(
     match cleanup {
         Cleanup::Removed => format!("Removed {package_name}@{version} from npm."),
         Cleanup::Kept => format!(
-            "{package_name}@{version} stays on npm. Once you fix what stopped the proof, select \"Check npm\" under npm account in your LPM.dev settings with the npm username {npm_username} within 24 hours. Then run `{unpublish}`."
+            "{package_name}@{version} stays on npm. Once you fix what stopped the proof, open Settings → npm account → \"Prove npm account\" → manual steps → step 4 \"Check npm\" on LPM.dev with the npm username {npm_username} within 24 hours. Then run `{unpublish}`."
         ),
         Cleanup::Failed(error) => format!(
             "Could not remove {package_name}@{version} from npm ({error}). Run `{unpublish}` within 72 hours."

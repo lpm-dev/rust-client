@@ -26,6 +26,7 @@ pub(super) enum SyncEnvelopePolicy {
     Pull,
     Inspect,
     Write,
+    Delete,
 }
 
 impl SyncEnvelopePolicy {
@@ -34,6 +35,7 @@ impl SyncEnvelopePolicy {
             Self::Pull => "vault.pull",
             Self::Inspect => "vault.inspect",
             Self::Write => "vault.write",
+            Self::Delete => "vault.delete",
         }
     }
 }
@@ -818,12 +820,21 @@ pub(super) fn parse_vault_response(
             response.server_version = Some(data.revision);
             response.crypto_version = Some(data.crypto_version);
         }
-        (SyncEnvelopePolicy::Pull | SyncEnvelopePolicy::Inspect, "missing") => {
+        (
+            SyncEnvelopePolicy::Pull | SyncEnvelopePolicy::Inspect | SyncEnvelopePolicy::Delete,
+            "missing",
+        ) => {
             let data: MissingData = parse_data(envelope.data)?;
             validate_revision(data.retained_revision, true, "retained revision")?;
             response.code = Some("vault_missing".into());
             response.error = Some("Vault not found".into());
             response.server_version = Some(data.retained_revision);
+        }
+        (SyncEnvelopePolicy::Delete, "committed") => {
+            let data: MissingData = parse_data(envelope.data)?;
+            validate_revision(data.retained_revision, true, "retained revision")?;
+            response.server_version = Some(data.retained_revision);
+            response.status = Some("deleted".into());
         }
         (SyncEnvelopePolicy::Pull, "memberRewrapRequired") => {
             let data: MemberRewrapData = parse_data(envelope.data)?;
@@ -981,8 +992,12 @@ fn validate_vault_outcome_status(
     let valid = match (policy, outcome) {
         (SyncEnvelopePolicy::Pull, "current")
         | (SyncEnvelopePolicy::Inspect, "current")
-        | (SyncEnvelopePolicy::Write, "committed") => status == 200,
-        (SyncEnvelopePolicy::Pull | SyncEnvelopePolicy::Inspect, "missing") => status == 404,
+        | (SyncEnvelopePolicy::Write, "committed")
+        | (SyncEnvelopePolicy::Delete, "committed") => status == 200,
+        (
+            SyncEnvelopePolicy::Pull | SyncEnvelopePolicy::Inspect | SyncEnvelopePolicy::Delete,
+            "missing",
+        ) => status == 404,
         (SyncEnvelopePolicy::Pull, "memberRewrapRequired") => status == 403,
         (
             SyncEnvelopePolicy::Write,
@@ -998,7 +1013,7 @@ fn validate_vault_outcome_status(
         (SyncEnvelopePolicy::Pull, "rejected") | (SyncEnvelopePolicy::Inspect, "rejected") => {
             matches!(status, 400 | 402 | 403 | 404 | 413 | 426 | 500)
         }
-        (SyncEnvelopePolicy::Write, "rejected") => {
+        (SyncEnvelopePolicy::Write | SyncEnvelopePolicy::Delete, "rejected") => {
             matches!(status, 400 | 401 | 402 | 403 | 404 | 409 | 413 | 426 | 500)
         }
         _ => false,
