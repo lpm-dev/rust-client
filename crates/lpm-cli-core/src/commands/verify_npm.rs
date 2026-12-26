@@ -133,7 +133,14 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
     if !json_output {
         install_ui::phase("Waiting for LPM.dev to find it on npm");
     }
-    let proof = wait_for_proof(client, &npm_username, PROOF_WAIT, PROOF_CHECK_INTERVAL).await;
+    let proof = wait_for_proof_with_output(
+        client,
+        &npm_username,
+        PROOF_WAIT,
+        PROOF_CHECK_INTERVAL,
+        json_output,
+    )
+    .await;
 
     let removed = if proof.is_ok() || proof.as_ref().is_err_and(proof_is_final) {
         if !json_output {
@@ -431,11 +438,36 @@ fn registry_code(error: &LpmError) -> Option<&str> {
 
 /// Asks the Registry to check the proof until it finds the package or
 /// refuses for another reason. npm can hold brand-new packages for 3–5 minutes.
+#[cfg(test)]
 async fn wait_for_proof(
     client: &RegistryClient,
     npm_username: &str,
     wait: Duration,
     interval: Duration,
+) -> Result<NpmVerificationResult, LpmError> {
+    wait_for_proof_with_output(client, npm_username, wait, interval, true).await
+}
+
+fn format_wait_budget(wait: Duration) -> String {
+    let secs = wait.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        let mins = secs / 60;
+        if mins == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{mins} minutes")
+        }
+    } else {
+        format!("{secs} seconds")
+    }
+}
+
+async fn wait_for_proof_with_output(
+    client: &RegistryClient,
+    npm_username: &str,
+    wait: Duration,
+    interval: Duration,
+    json_output: bool,
 ) -> Result<NpmVerificationResult, LpmError> {
     let started = tokio::time::Instant::now();
     let deadline = started + wait;
@@ -471,14 +503,15 @@ async fn wait_for_proof(
             }
             _ => return Err(error),
         };
-        if is_not_yet && !noticed_hold && elapsed >= PROOF_HOLDING_NOTICE_AFTER {
-            noticed_hold = true;
-            install_ui::detail(
-                "npm often holds brand-new packages for 3–5 minutes before serving them; continuing to check (up to 10 minutes, Ctrl-C to cancel)",
-            );
-        }
         if tokio::time::Instant::now() + pause > deadline {
             return Err(error);
+        }
+        if !json_output && is_not_yet && !noticed_hold && elapsed >= PROOF_HOLDING_NOTICE_AFTER {
+            noticed_hold = true;
+            install_ui::detail_untrusted(&format!(
+                "npm often holds brand-new packages for 3–5 minutes before serving them; continuing to check (up to {}, Ctrl-C to cancel)",
+                format_wait_budget(wait)
+            ));
         }
         tokio::time::sleep(pause).await;
     }
@@ -1781,6 +1814,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(proof.claimed.as_deref(), Some("me"));
+    }
+
+    #[test]
+    fn format_wait_budget_formats_seconds_and_minutes() {
+        assert_eq!(format_wait_budget(Duration::from_secs(45)), "45 seconds");
+        assert_eq!(format_wait_budget(Duration::from_secs(360)), "6 minutes");
+        assert_eq!(format_wait_budget(Duration::from_secs(60)), "1 minute");
+        assert_eq!(format_wait_budget(Duration::from_secs(95)), "95 seconds");
     }
 
     #[test]

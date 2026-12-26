@@ -1263,3 +1263,90 @@ async fn run_install_filtered_add_no_match_for_glob_filter_does_not_emit_d2_hint
         "glob-only filter must NOT trigger the D2 hint, got: {err}"
     );
 }
+
+#[test]
+fn bare_reinstall_preserves_optional_dependency_without_mutating_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    let initial = "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"ms\": \"^2.0.0\"\n  },\n  \"optionalDependencies\": {\n    \"ms\": \"^2.1.3\"\n  }\n}\n";
+    std::fs::write(&pkg_path, initial).unwrap();
+
+    let staged = stage_packages_to_manifest(
+        &pkg_path,
+        &["ms".to_string()],
+        false,
+        crate::save_spec::SaveFlags::default(),
+    )
+    .unwrap();
+    assert_eq!(staged.entries.len(), 1);
+    assert_eq!(staged.entries[0].dep_key, "optionalDependencies");
+    assert!(matches!(staged.entries[0].kind, StagedKind::Skipped));
+    assert_eq!(
+        std::fs::read_to_string(&pkg_path).unwrap(),
+        initial,
+        "bare reinstall must not rewrite or drop the effective optionalDependencies entry"
+    );
+}
+
+#[test]
+fn prod_omit_dev_moves_existing_dev_dependency_into_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    write_manifest(
+        &pkg_path,
+        &serde_json::json!({
+            "name": "demo",
+            "devDependencies": {
+                "ms": "^2.1.2"
+            }
+        }),
+    );
+
+    let staged = super::super::manifest::stage_packages_to_manifest_with_omit(
+        &pkg_path,
+        &["ms".to_string()],
+        false,
+        crate::save_spec::SaveFlags::default(),
+        InstallOmitPolicy {
+            dev: true,
+            optional: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(staged.entries.len(), 1);
+    assert_eq!(staged.entries[0].dep_key, "dependencies");
+    assert!(matches!(staged.entries[0].kind, StagedKind::Skipped));
+
+    let updated: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg_path).unwrap()).unwrap();
+    assert_eq!(updated["dependencies"]["ms"], "^2.1.2");
+    assert!(
+        updated.get("devDependencies").is_none(),
+        "emptied devDependencies table should be pruned when moving package to dependencies"
+    );
+}
+
+#[test]
+fn staging_rejects_non_object_dependency_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    write_manifest(
+        &pkg_path,
+        &serde_json::json!({
+            "name": "demo",
+            "dependencies": ["ms"]
+        }),
+    );
+
+    let err = stage_packages_to_manifest(
+        &pkg_path,
+        &["ms@2.1.3".to_string()],
+        false,
+        crate::save_spec::SaveFlags::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("must be a JSON object"),
+        "expected malformed dependency section error, got: {err}"
+    );
+}

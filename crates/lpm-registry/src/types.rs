@@ -722,7 +722,11 @@ impl VersionMetadata {
     /// or `true`; `false`, `null`, and empty strings are treated as active).
     #[inline]
     pub fn is_deprecated(&self) -> bool {
-        self.deprecation_message().is_some()
+        match self.deprecated.as_ref() {
+            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+            Some(serde_json::Value::Bool(b)) => *b,
+            _ => false,
+        }
     }
 
     /// Returns the deprecation reason if the registry marks this version deprecated.
@@ -3330,5 +3334,33 @@ mod tests {
             }
             other => panic!("expected LpmError::Registry, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn is_deprecated_ignores_publication_status_while_deprecation_message_reports_it() {
+        let status_only: VersionMetadata = serde_json::from_str(
+            r#"{
+                "name": "demo",
+                "version": "1.0.0",
+                "publicationStatus": "deprecated"
+            }"#,
+        )
+        .unwrap();
+        assert!(
+            !status_only.is_deprecated(),
+            "is_deprecated must stay scoped to npm deprecated field so resolver behavior is unchanged"
+        );
+        assert_eq!(status_only.deprecation_message(), Some("deprecated"));
+
+        let with_reason: VersionMetadata = serde_json::from_str(
+            r#"{
+                "name": "demo",
+                "version": "1.0.0",
+                "deprecated": "use v2 instead"
+            }"#,
+        )
+        .unwrap();
+        assert!(with_reason.is_deprecated());
+        assert_eq!(with_reason.deprecation_message(), Some("use v2 instead"));
     }
 }

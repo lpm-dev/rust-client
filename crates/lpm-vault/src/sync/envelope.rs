@@ -832,7 +832,7 @@ pub(super) fn parse_vault_response(
         }
         (SyncEnvelopePolicy::Delete, "committed") => {
             let data: MissingData = parse_data(envelope.data)?;
-            validate_revision(data.retained_revision, true, "retained revision")?;
+            validate_revision(data.retained_revision, false, "retained revision")?;
             response.server_version = Some(data.retained_revision);
             response.status = Some("deleted".into());
         }
@@ -1013,8 +1013,11 @@ fn validate_vault_outcome_status(
         (SyncEnvelopePolicy::Pull, "rejected") | (SyncEnvelopePolicy::Inspect, "rejected") => {
             matches!(status, 400 | 402 | 403 | 404 | 413 | 426 | 500)
         }
-        (SyncEnvelopePolicy::Write | SyncEnvelopePolicy::Delete, "rejected") => {
+        (SyncEnvelopePolicy::Write, "rejected") => {
             matches!(status, 400 | 401 | 402 | 403 | 404 | 409 | 413 | 426 | 500)
+        }
+        (SyncEnvelopePolicy::Delete, "rejected") => {
+            matches!(status, 401 | 403 | 404 | 500)
         }
         _ => false,
     };

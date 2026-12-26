@@ -784,7 +784,8 @@ pub async fn run_workspace(
         .iter()
         .filter(|runnable| **runnable)
         .count();
-    if total == 0 {
+    let unfiltered_workspace_run = !affected && filters.is_empty() && filter_prod.is_empty();
+    if total == 0 && (unfiltered_workspace_run || fail_if_no_match) {
         let missing = if scripts.len() == 1 {
             format!("script \"{}\"", scripts[0])
         } else {

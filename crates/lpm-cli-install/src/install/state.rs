@@ -1026,10 +1026,14 @@ pub(super) async fn run_install_freshness_phase(
         let elapsed = input.start.elapsed();
         let total_ms = elapsed.as_millis();
         if crate::install::workspace_materialization::current().is_none()
-            && let Ok(lpm_root) = lpm_common::LpmRoot::from_env()
+            && let Ok(canonical) = std::fs::canonicalize(input.project_dir)
         {
-            let _ =
-                lpm_common::known_projects::register(&lpm_root.known_projects(), input.project_dir);
+            let known_path = input.lpm_root.known_projects();
+            let already_registered = lpm_common::known_projects::try_load(&known_path)
+                .is_ok_and(|reg| reg.projects.iter().any(|entry| entry.path == canonical));
+            if !already_registered {
+                let _ = lpm_common::known_projects::register(&known_path, input.project_dir);
+            }
         }
         if input.emit_install_report && attribution.completion.is_confirmed() {
             if input.json_output {

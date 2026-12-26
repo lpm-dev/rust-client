@@ -315,6 +315,23 @@ pub fn stage_packages_to_manifest(
     save_dev: bool,
     flags: crate::save_spec::SaveFlags,
 ) -> Result<StagedManifest, LpmError> {
+    stage_packages_to_manifest_with_omit(
+        pkg_json_path,
+        package_specs,
+        save_dev,
+        flags,
+        InstallOmitPolicy::default(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn stage_packages_to_manifest_with_omit(
+    pkg_json_path: &Path,
+    package_specs: &[String],
+    save_dev: bool,
+    flags: crate::save_spec::SaveFlags,
+    omit_policy: InstallOmitPolicy,
+) -> Result<StagedManifest, LpmError> {
     stage_packages_with_catalog_policy(
         pkg_json_path,
         package_specs,
@@ -322,12 +339,23 @@ pub fn stage_packages_to_manifest(
         flags,
         &CatalogSavePolicy::manual(),
         STAGE_PLACEHOLDER,
+        omit_policy,
     )
 }
 
-fn ensure_dep_section_object(doc: &mut serde_json::Value, dep_key: &str) {
-    if !doc.get(dep_key).is_some_and(serde_json::Value::is_object) {
-        doc[dep_key] = serde_json::json!({});
+fn ensure_dep_section_object(doc: &mut serde_json::Value, dep_key: &str) -> Result<(), LpmError> {
+    match doc.get(dep_key) {
+        Some(serde_json::Value::Object(_)) => Ok(()),
+        None | Some(serde_json::Value::Null) => {
+            let root = doc.as_object_mut().ok_or_else(|| {
+                LpmError::PackageJson("package.json root must be a JSON object".into())
+            })?;
+            root.insert(dep_key.to_string(), serde_json::json!({}));
+            Ok(())
+        }
+        Some(_) => Err(LpmError::PackageJson(format!(
+            "package.json `{dep_key}` must be a JSON object"
+        ))),
     }
 }
 
@@ -338,6 +366,7 @@ fn stage_packages_with_catalog_policy(
     flags: crate::save_spec::SaveFlags,
     catalog_policy: &CatalogSavePolicy,
     bare_placeholder: &str,
+    omit_policy: InstallOmitPolicy,
 ) -> Result<StagedManifest, LpmError> {
     use crate::save_spec::{UserSaveIntent, parse_user_save_intent};
 
@@ -356,47 +385,78 @@ fn stage_packages_with_catalog_policy(
 
     for spec in package_specs {
         let (name, intent) = parse_user_save_intent(spec)?;
+        let is_bare_reinstall = matches!(intent, UserSaveIntent::Bare);
 
-        // Determine target section and remove duplicates from sibling sections:
-        // - With `-D` (`save_dev`), move into `devDependencies` and remove from
-        //   `dependencies` and `optionalDependencies`.
-        // - Without `-D`, update in-place if the package already lives in
-        //   `devDependencies` or `optionalDependencies` (matching npm/pnpm),
-        //   otherwise target `dependencies`.
+        // Determine target section matching `manifest_install_deps` effective
+        // precedence (`optionalDependencies` > `dependencies` > `devDependencies`)
+        // while respecting `--prod` / `--omit` so an active omit never leaves a
+        // requested package in an omitted section.
+        let in_optional = doc
+            .get("optionalDependencies")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|m| m.contains_key(&name));
+        let in_deps = doc
+            .get("dependencies")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|m| m.contains_key(&name));
+        let in_dev = doc
+            .get("devDependencies")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|m| m.contains_key(&name));
+
         let dep_key: &'static str = if save_dev {
             "devDependencies"
-        } else if doc.get("dependencies").and_then(|v| v.get(&name)).is_some() {
-            "dependencies"
-        } else if doc
-            .get("devDependencies")
-            .and_then(|v| v.get(&name))
-            .is_some()
-        {
-            "devDependencies"
-        } else if doc
-            .get("optionalDependencies")
-            .and_then(|v| v.get(&name))
-            .is_some()
-        {
+        } else if in_optional && !omit_policy.optional {
             "optionalDependencies"
+        } else if in_deps {
+            "dependencies"
+        } else if in_dev && !omit_policy.dev {
+            "devDependencies"
         } else {
             "dependencies"
         };
 
+        // On a no-churn bare reinstall where the package already lives in its
+        // effective section, do NOT touch sibling sections or rewrite the file.
+        let existing_spec_in_target = doc
+            .get(dep_key)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|m| m.get(&name))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        if is_bare_reinstall && !force_rewrite && existing_spec_in_target.is_some() {
+            entries.push(StagedEntry {
+                name,
+                dep_key,
+                intent,
+                kind: StagedKind::Skipped,
+            });
+            continue;
+        }
+
+        // Remove duplicates from sibling sections when moving (`-D`, `--prod`,
+        // `--omit`) or rewriting an explicit version/range/tag.
         let mut moved_existing_spec: Option<String> = None;
         for other_key in ["dependencies", "devDependencies", "optionalDependencies"] {
             if other_key == dep_key {
                 continue;
             }
-            if let Some(removed) = doc
+            let mut emptied = false;
+            if let Some(map) = doc
                 .get_mut(other_key)
                 .and_then(serde_json::Value::as_object_mut)
-                .and_then(|map| map.remove(&name))
+                && let Some(removed) = map.shift_remove(&name)
             {
                 doc_mutated = true;
                 if moved_existing_spec.is_none() {
                     moved_existing_spec = removed.as_str().map(str::to_owned);
                 }
+                if map.is_empty() {
+                    emptied = true;
+                }
+            }
+            if emptied && let Some(root) = doc.as_object_mut() {
+                root.shift_remove(other_key);
             }
         }
 
@@ -410,7 +470,7 @@ fn stage_packages_with_catalog_policy(
         };
 
         if let Some(literal) = explicit_literal {
-            ensure_dep_section_object(&mut doc, dep_key);
+            ensure_dep_section_object(&mut doc, dep_key)?;
             doc[dep_key][&name] = serde_json::Value::String(literal);
             doc_mutated = true;
             entries.push(StagedEntry {
@@ -423,7 +483,7 @@ fn stage_packages_with_catalog_policy(
         }
 
         if let UserSaveIntent::DistTag(tag) = &intent {
-            ensure_dep_section_object(&mut doc, dep_key);
+            ensure_dep_section_object(&mut doc, dep_key)?;
             doc[dep_key][&name] = serde_json::Value::String(tag.clone());
             doc_mutated = true;
             entries.push(StagedEntry {
@@ -435,14 +495,7 @@ fn stage_packages_with_catalog_policy(
             continue;
         }
 
-        // Tier 2: bare reinstall of an existing dep with no rewrite-forcing
-        // flag → skip (no-churn rule), or preserve spec when moving sections.
-        let is_bare_reinstall = matches!(intent, UserSaveIntent::Bare);
-        let existing_spec_in_target = doc
-            .get(dep_key)
-            .and_then(|v| v.get(&name))
-            .and_then(|v| v.as_str())
-            .map(str::to_owned);
+        // Tier 2: bare reinstall moving sections or preserving source specs.
         let effective_existing = existing_spec_in_target
             .as_deref()
             .or(moved_existing_spec.as_deref());
@@ -463,7 +516,7 @@ fn stage_packages_with_catalog_policy(
             && (!force_rewrite || preserve_source)
         {
             if existing_spec_in_target.is_none() {
-                ensure_dep_section_object(&mut doc, dep_key);
+                ensure_dep_section_object(&mut doc, dep_key)?;
                 doc[dep_key][&name] = serde_json::Value::String(kept_spec.to_string());
                 doc_mutated = true;
             }
@@ -480,7 +533,7 @@ fn stage_packages_with_catalog_policy(
         // entry that the user explicitly opted to rewrite via a flag.
         // Stage a placeholder; finalize will replace it after the resolver
         // returns the concrete version.
-        ensure_dep_section_object(&mut doc, dep_key);
+        ensure_dep_section_object(&mut doc, dep_key)?;
         doc[dep_key][&name] = serde_json::Value::String(bare_placeholder.to_string());
         doc_mutated = true;
         entries.push(StagedEntry {
@@ -1959,6 +2012,7 @@ pub fn run_add_packages<'fut>(
                     save_flags,
                     &catalog_policy,
                     bare_placeholder,
+                    omit_policy,
                 )?;
                 let route_table = load_install_route_table(project_dir, client)?;
                 pin_staged_dist_tags_for_resolution(client, &route_table, &staged).await?;
@@ -2538,6 +2592,7 @@ pub fn run_install_filtered_add<'fut>(
                     save_flags,
                     &catalog_policy,
                     bare_placeholder,
+                    omit_policy,
                 ) {
                     Ok(s) => s,
                     Err(e) => {

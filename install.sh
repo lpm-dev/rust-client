@@ -1040,6 +1040,8 @@ case ":$PATH:" in
             RC="$HOME/.bash_profile"
           elif [ -f "$HOME/.bash_login" ]; then
             RC="$HOME/.bash_login"
+          elif [ -f "$HOME/.profile" ]; then
+            RC="$HOME/.profile"
           else
             RC="$HOME/.bash_profile"
           fi

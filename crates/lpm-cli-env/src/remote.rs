@@ -63,33 +63,57 @@ pub(super) async fn env_delete_cloud(
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let vault_id = if let Some(explicit) = vault_id_override {
-        let trimmed = explicit.trim();
-        if trimmed.is_empty() {
-            return Err(LpmError::Env("--vault-id cannot be empty".into()));
+    let (vault_id, expected_principal_id) = if let Some(explicit) = vault_id_override {
+        if !lpm_vault::vault_id::is_safe_vault_id(explicit) {
+            return Err(LpmError::Env(format!(
+                "invalid --vault-id `{}`",
+                lpm_common::sanitize_terminal_inline(explicit)
+            )));
         }
-        trimmed.to_owned()
+        (explicit.to_owned(), None)
     } else {
         let manifest = super::sync_payload::CloudManifestSnapshot::read(project_dir)?;
         manifest.ensure_folder_linked(project_dir, json_output)?;
-        manifest
+        if let Some(sync) = manifest.vault.sync_state().and_then(|v| {
+            serde_json::from_value::<lpm_runner::lpm_json::VaultSyncConfig>(v.clone()).ok()
+        }) && sync.personal_version.is_none()
+            && sync.personal_synced_at.is_none()
+            && (!sync.org_versions.is_empty() || !sync.org_synced_at.is_empty())
+        {
+            return Err(LpmError::Env(
+                "this project is linked to an organization env vault; personal cloud delete only removes personal cloud env projects".into(),
+            ));
+        }
+        let vault_id = manifest
             .vault
             .vault_id()
             .map_err(LpmError::Env)?
             .map(str::to_owned)
-            .ok_or_else(|| LpmError::Env("no cloud vault configured for this project".into()))?
+            .ok_or_else(|| LpmError::Env("no cloud vault configured for this project".into()))?;
+        let expected_principal = manifest
+            .vault
+            .personal_expected_principal_for_registry(client.base_url())
+            .map_err(LpmError::Env)?;
+        (vault_id, expected_principal)
     };
+
+    let safe_vault_id = lpm_common::sanitize_terminal_inline(&vault_id);
 
     if !yes {
         use lpm_cli_ui::prompt::PromptResultExt as _;
         use std::io::IsTerminal;
-        if json_output || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-            return Err(LpmError::Env(format!(
-                "refusing to delete cloud env project `{vault_id}` without `--yes` in non-interactive mode"
-            )));
+        if json_output || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+            return Err(LpmError::ConfirmationRequired {
+                command: "lpm env delete --cloud",
+                change: format!(
+                    "Delete synced personal cloud env project `{safe_vault_id}` from LPM.dev, \
+                     including its platform connections and OIDC policies (local values on this machine will be kept)"
+                ),
+                help: "Re-run with `--yes` to confirm deletion.",
+            });
         }
         let confirmed = cliclack::confirm(format!(
-            "Delete synced cloud env project `{vault_id}` from LPM.dev? Local values on this machine will not be removed."
+            "Delete synced cloud env project `{safe_vault_id}` (including platform connections and OIDC policies) from LPM.dev? Local values on this machine will not be removed."
         ))
         .initial_value(false)
         .interact()
@@ -102,8 +126,15 @@ pub(super) async fn env_delete_cloud(
 
     let deleted = super::auth::execute_sync_with_bearer(client, |registry_url, auth_token| {
         let vault_id = vault_id.clone();
+        let expected_principal_id = expected_principal_id.clone();
         async move {
-            lpm_vault::sync::delete_personal_vault(&registry_url, &auth_token, &vault_id).await
+            lpm_vault::sync::delete_personal_vault_bound_to_principal(
+                &registry_url,
+                &auth_token,
+                &vault_id,
+                expected_principal_id.as_deref(),
+            )
+            .await
         }
     })
     .await?;
@@ -116,11 +147,11 @@ pub(super) async fn env_delete_cloud(
         }));
     } else if deleted {
         install_ui::done_untrusted(&format!(
-            "Deleted cloud env project `{vault_id}` from LPM.dev (local values kept)"
+            "Deleted cloud env project `{safe_vault_id}` from LPM.dev (local values kept)"
         ));
     } else {
         output::info(&format!(
-            "Cloud env project `{vault_id}` was not found on LPM.dev"
+            "Cloud env project `{safe_vault_id}` was not found on LPM.dev"
         ));
     }
     Ok(())

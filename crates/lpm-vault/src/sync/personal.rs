@@ -974,6 +974,18 @@ pub async fn delete_personal_vault(
     auth_token: &str,
     vault_id: &str,
 ) -> Result<bool, SyncError> {
+    delete_personal_vault_bound_to_principal(registry_url, auth_token, vault_id, None).await
+}
+
+/// Delete a personal cloud vault, verifying the server's authenticated
+/// principal matches `expected_principal_id` when the checkout is bound to an
+/// account.
+pub async fn delete_personal_vault_bound_to_principal(
+    registry_url: &str,
+    auth_token: &str,
+    vault_id: &str,
+    expected_principal_id: Option<&str>,
+) -> Result<bool, SyncError> {
     let client = sync_http_client()?;
     let url = format!(
         "{registry_url}/api/vaults/{}/sync",
@@ -991,8 +1003,16 @@ pub async fn delete_personal_vault(
     )
     .await?
     {
-        SyncHttpResponse::Success(_) => Ok(true),
-        SyncHttpResponse::Error { status, .. } if status == 404 => Ok(false),
+        SyncHttpResponse::Success(response) => {
+            validate_expected_principal(&response, expected_principal_id)?;
+            Ok(true)
+        }
+        SyncHttpResponse::Error { status, response }
+            if status == 404 && response.outcome == "missing" =>
+        {
+            validate_expected_principal(&response, expected_principal_id)?;
+            Ok(false)
+        }
         SyncHttpResponse::Error { status, response } => {
             let message = response
                 .error
@@ -2740,5 +2760,74 @@ mod tests {
             .await
             .expect("missing delete should return Ok(false)");
         assert!(!deleted);
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn delete_personal_vault_rejects_signed_404_rejected_and_principal_mismatch() {
+        let _guard = env_lock_guard();
+        let _isolated = IsolatedVaultKeyEnv::new();
+        let server = MockServer::start().await;
+
+        let rejected_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "personal-test-principal",
+            "callerUserId": "personal-test-principal",
+            "vaultId": "vault-delete-rejected-404",
+        });
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-rejected-404/sync"))
+            .respond_with(signed_envelope_response(
+                404,
+                "vault.delete",
+                "rejected",
+                rejected_binding,
+                serde_json::json!({ "code": "VAULT_NOT_FOUND", "message": "account does not own vault" }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = delete_personal_vault(&server.uri(), "auth-token", "vault-delete-rejected-404")
+            .await
+            .expect_err(
+                "signed 404 rejected envelope must fail closed instead of returning Ok(false)",
+            );
+        assert!(
+            matches!(err, SyncError::Http { status, .. } if status == reqwest::StatusCode::NOT_FOUND),
+            "expected 404 Http error, got: {err:?}"
+        );
+
+        let wrong_principal_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "other-principal",
+            "callerUserId": "other-principal",
+            "vaultId": "vault-delete-wrong-principal",
+        });
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-wrong-principal/sync"))
+            .respond_with(signed_envelope_response(
+                200,
+                "vault.delete",
+                "committed",
+                wrong_principal_binding,
+                serde_json::json!({ "retainedRevision": 2 }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = delete_personal_vault_bound_to_principal(
+            &server.uri(),
+            "auth-token",
+            "vault-delete-wrong-principal",
+            Some("expected-principal"),
+        )
+        .await
+        .expect_err("mismatched principal on delete must fail closed");
+        assert!(
+            err.to_string().contains("bound to a different account"),
+            "unexpected principal mismatch error: {err}"
+        );
     }
 }

@@ -73,7 +73,7 @@ pub async fn run(
         print_field("version", &ver.version);
 
         if let Some(reason) = ver.deprecation_message() {
-            print_field("deprecated", &install_ui::yellow(reason));
+            print_field_value("deprecated", install_ui::yellow(reason));
         }
 
         if let Some(eco) = &ver.ecosystem {
@@ -206,6 +206,10 @@ fn cache_diagnostics_text(timings: PackageMetadataFetchTimings) -> String {
 }
 
 fn print_field(label: &'static str, value: &str) {
+    print_field_value(label, value);
+}
+
+fn print_field_value<V: install_ui::TerminalValue>(label: &'static str, value: V) {
     println!(
         "{}",
         crate::install_ui::terminal_line!(

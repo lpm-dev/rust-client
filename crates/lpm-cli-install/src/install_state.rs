@@ -1911,7 +1911,9 @@ fn check_recorded_install_state(
         };
     }
 
-    let up_to_date = if store_version.uses_virtual_store() && first_package_symlink_is_broken(&nm) {
+    let up_to_date = if store_version.uses_virtual_store()
+        && owned_package_symlinks_broken(paths.project_dir, &nm)
+    {
         false
     } else if paths.enforce_node_modules_mtime {
         // Shallow mtime check: if node_modules was touched after install-hash
@@ -1938,10 +1940,35 @@ fn check_recorded_install_state(
     }
 }
 
-/// O(1) probe catching wiped global stores (`lpm store clean` in global
-/// virtual-store mode): checks whether the first non-dotfile package symlink
-/// in `node_modules` (including one level inside `@scope/`) is dangling.
-fn first_package_symlink_is_broken(nm: &Path) -> bool {
+/// Return `true` if any owned dependency link inside `nm` (or any top-level /
+/// scoped symlink or Windows junction in legacy layouts without an ownership
+/// manifest) is dangling. Checks every owned entry rather than stopping on the
+/// first intact link so self-ref or local workspace links cannot mask broken
+/// dependency links after `lpm store clean`.
+pub(crate) fn owned_package_symlinks_broken(project_dir: &Path, nm: &Path) -> bool {
+    if let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir) {
+        if !manifest.root_entries.is_empty() || !manifest.store_keys.is_empty() {
+            let local_lpm = nm.join(".lpm");
+            let store_root = match manifest.virtual_store_rel.as_deref() {
+                None | Some(".") => local_lpm,
+                Some(rel) => local_lpm.join(rel),
+            };
+            if !store_root.is_dir() {
+                return true;
+            }
+        }
+        for entry in &manifest.root_entries {
+            let entry_path = nm.join(entry);
+            let Ok(lmeta) = std::fs::symlink_metadata(&entry_path) else {
+                return true;
+            };
+            if lpm_common::is_symlink_or_junction(&lmeta) && !entry_path.exists() {
+                return true;
+            }
+        }
+        return false;
+    }
+
     let Ok(entries) = std::fs::read_dir(nm) else {
         return false;
     };
@@ -1957,8 +1984,11 @@ fn first_package_symlink_is_broken(nm: &Path) -> bool {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            return !path.exists();
+        if lpm_common::is_symlink_or_junction(&meta) {
+            if !path.exists() {
+                return true;
+            }
+            continue;
         }
         if name_str.starts_with('@')
             && meta.is_dir()
@@ -1967,9 +1997,10 @@ fn first_package_symlink_is_broken(nm: &Path) -> bool {
             for scoped in scoped_entries.flatten() {
                 let sp = scoped.path();
                 if let Ok(smeta) = std::fs::symlink_metadata(&sp)
-                    && smeta.file_type().is_symlink()
+                    && lpm_common::is_symlink_or_junction(&smeta)
+                    && !sp.exists()
                 {
-                    return !sp.exists();
+                    return true;
                 }
             }
         }
@@ -3241,7 +3272,7 @@ fn try_mtime_fast_path_with_options(
     } else {
         return None;
     };
-    if store_version.uses_virtual_store() && first_package_symlink_is_broken(&nm) {
+    if store_version.uses_virtual_store() && owned_package_symlinks_broken(project_dir, &nm) {
         return None;
     }
     if enforce_node_modules_mtime {
@@ -7736,23 +7767,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn first_package_symlink_is_broken_catches_dangling_root_and_scoped_symlinks() {
+    fn owned_package_symlinks_broken_catches_dangling_dependency_even_when_self_ref_is_intact() {
         let temp = tempfile::tempdir().unwrap();
-        let nm = temp.path().join("node_modules");
+        let root = temp.path();
+        let nm = root.join("node_modules");
         fs::create_dir_all(nm.join(".lpm")).unwrap();
-        let real_target = temp.path().join("store-entry");
+        let real_target = root.join("store-entry");
         fs::create_dir_all(&real_target).unwrap();
 
+        // Intact self-ref symlink alongside a dependency symlink.
+        std::os::unix::fs::symlink(root, nm.join("aaa-self")).unwrap();
         std::os::unix::fs::symlink(&real_target, nm.join("ok-pkg")).unwrap();
-        assert!(!first_package_symlink_is_broken(&nm));
+        assert!(!owned_package_symlinks_broken(root, &nm));
 
         fs::remove_dir_all(&real_target).unwrap();
-        assert!(first_package_symlink_is_broken(&nm));
+        assert!(
+            owned_package_symlinks_broken(root, &nm),
+            "intact self-ref symlink must not hide a dangling dependency symlink"
+        );
 
         fs::remove_file(nm.join("ok-pkg")).unwrap();
         fs::create_dir_all(nm.join("@scope")).unwrap();
-        std::os::unix::fs::symlink(temp.path().join("missing-target"), nm.join("@scope/pkg"))
-            .unwrap();
-        assert!(first_package_symlink_is_broken(&nm));
+        std::os::unix::fs::symlink(root.join("missing-target"), nm.join("@scope/pkg")).unwrap();
+        assert!(owned_package_symlinks_broken(root, &nm));
     }
 }

@@ -2302,7 +2302,12 @@ pub fn try_workspace_up_to_date(
         if FileStamp::from_path(&target_dir.join("package.json")) != Some(target.pkg_stamp)
             || crate::install_recovery::pending(&target_dir)
             || target_dir.join("Package.swift").exists()
-            || (target.has_node_modules && !target_dir.join("node_modules").is_dir())
+            || (target.has_node_modules
+                && (!target_dir.join("node_modules").is_dir()
+                    || crate::install_state::owned_package_symlinks_broken(
+                        &target_dir,
+                        &target_dir.join("node_modules"),
+                    )))
             || (target.rel_path != "."
                 && target.local_virtual_store_id.is_some()
                 && lpm_linker::v2::read_virtual_store_id(

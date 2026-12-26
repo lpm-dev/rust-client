@@ -358,9 +358,20 @@ pub(crate) fn run() -> Result<()> {
                             keep_state_ignored_at_exit_from(&cwd);
                             keep_state_ignored_at_exit();
                         }
-                        register_known_project_if_missing(&cwd);
                         let elapsed_ms =
                             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let workspace_paths: Vec<std::path::PathBuf> = hit
+                            .targets
+                            .iter()
+                            .map(|target| {
+                                if target.rel_path == "." {
+                                    cwd.clone()
+                                } else {
+                                    cwd.join(&target.rel_path)
+                                }
+                            })
+                            .collect();
+                        register_known_projects_if_missing(&workspace_paths);
                         commands::install::sync_noop::emit_workspace_sync_noop_report(
                             &cwd, &hit, &fast_lane, elapsed_ms,
                         );
@@ -387,8 +398,8 @@ pub(crate) fn run() -> Result<()> {
                             keep_state_ignored_at_exit_from(&cwd);
                             keep_state_ignored_at_exit();
                         }
-                        register_known_project_if_missing(&cwd);
                         let elapsed_ms = start.elapsed().as_millis();
+                        register_known_project_if_missing(&cwd);
                         if fast_lane.json {
                             let schema_version = crate::json_contract::INSTALL_JSON_SCHEMA_VERSION;
                             let timing_requested =
@@ -542,7 +553,17 @@ fn env_filter_from_rust_log(
     parsed.unwrap_or_else(|| default_filter.into())
 }
 
-fn strip_first_double_dash_separator(args: &[String]) -> Vec<String> {
+fn strip_first_double_dash_separator_if_unconsumed(
+    args: &[String],
+    raw_argv: &[std::ffi::OsString],
+) -> Vec<String> {
+    let raw_double_dashes = raw_argv.iter().filter(|a| *a == "--").count();
+    let parsed_double_dashes = args.iter().filter(|a| a.as_str() == "--").count();
+    // If clap already consumed an earlier `--` separator (raw count > parsed count),
+    // any remaining `--` in `args` was intentionally passed through for the initializer.
+    if raw_double_dashes > parsed_double_dashes {
+        return args.to_vec();
+    }
     let mut out = Vec::with_capacity(args.len());
     let mut stripped = false;
     for arg in args {
@@ -556,22 +577,37 @@ fn strip_first_double_dash_separator(args: &[String]) -> Vec<String> {
 }
 
 fn register_known_project_if_missing(project_dir: &std::path::Path) {
+    register_known_projects_if_missing(&[project_dir.to_path_buf()]);
+}
+
+fn register_known_projects_if_missing(project_dirs: &[std::path::PathBuf]) {
     let Ok(lpm_root) = lpm_common::LpmRoot::from_env() else {
         return;
     };
-    let Ok(canonical) = std::fs::canonicalize(project_dir) else {
+    let canonicals: Vec<std::path::PathBuf> = project_dirs
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .collect();
+    if canonicals.is_empty() {
         return;
-    };
+    }
     let known_projects_path = lpm_root.known_projects();
-    let already_registered =
-        lpm_common::known_projects::try_load(&known_projects_path).is_ok_and(|registry| {
-            registry
-                .projects
+    let missing: Vec<&std::path::Path> =
+        match lpm_common::known_projects::try_load(&known_projects_path) {
+            Ok(registry) => canonicals
                 .iter()
-                .any(|entry| entry.path == canonical)
-        });
-    if !already_registered {
-        let _ = lpm_common::known_projects::register(&known_projects_path, project_dir);
+                .filter(|canonical| {
+                    !registry
+                        .projects
+                        .iter()
+                        .any(|entry| &entry.path == *canonical)
+                })
+                .map(std::path::PathBuf::as_path)
+                .collect(),
+            Err(_) => canonicals.iter().map(std::path::PathBuf::as_path).collect(),
+        };
+    if !missing.is_empty() {
+        let _ = lpm_common::known_projects::register_many(&known_projects_path, &missing);
     }
 }
 
@@ -3667,7 +3703,8 @@ async fn async_main(
                 Some(s) => Some(release_age_config::parse_duration(s)?),
                 None => None,
             };
-            let extra_args = strip_first_double_dash_separator(&args);
+            let raw_argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            let extra_args = strip_first_double_dash_separator_if_unconsumed(&args, &raw_argv);
             commands::run::dlx(
                 client,
                 &cwd,
@@ -5608,12 +5645,46 @@ mod update_check_dispatch_tests {
     }
 
     #[test]
-    fn strip_first_double_dash_separator_removes_only_first_marker() {
-        let input: Vec<String> = ["my-app", "--", "--template", "react", "--", "--extra"]
+    fn strip_first_double_dash_separator_preserves_second_when_clap_consumed_first() {
+        let raw_unconsumed: Vec<std::ffi::OsString> = [
+            "lpm",
+            "create",
+            "vite",
+            "my-app",
+            "--",
+            "--template",
+            "react",
+            "--",
+            "--extra",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        let parsed_unconsumed: Vec<String> =
+            ["my-app", "--", "--template", "react", "--", "--extra"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        assert_eq!(
+            super::strip_first_double_dash_separator_if_unconsumed(
+                &parsed_unconsumed,
+                &raw_unconsumed,
+            ),
+            ["my-app", "--template", "react", "--", "--extra"]
+        );
+
+        let raw_consumed: Vec<std::ffi::OsString> =
+            ["lpm", "create", "vite", "--", "my-app", "--", "--example"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect();
+        let parsed_consumed: Vec<String> = ["my-app", "--", "--example"]
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let stripped = super::strip_first_double_dash_separator(&input);
-        assert_eq!(stripped, ["my-app", "--template", "react", "--", "--extra"]);
+        assert_eq!(
+            super::strip_first_double_dash_separator_if_unconsumed(&parsed_consumed, &raw_consumed,),
+            ["my-app", "--", "--example"]
+        );
     }
 }
