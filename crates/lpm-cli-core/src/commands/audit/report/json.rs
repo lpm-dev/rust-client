@@ -4,6 +4,7 @@ use crate::commands::audit::osv::OsvVulnerability;
 use crate::commands::audit::types::{AuditResult, summarize_findings};
 
 /// Print JSON output for machine consumption.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::commands::audit) fn print_json_report(
     results: &[AuditResult],
     osv_vulns: &[OsvVulnerability],
@@ -12,11 +13,13 @@ pub(in crate::commands::audit) fn print_json_report(
     checked_lpm: usize,
     behavioral: &super::super::behavior::BehavioralSummary,
     ignore_eval: &AuditIgnoreEvaluation,
+    require_behavioral_coverage: bool,
 ) {
     let (counts, _) = summarize_findings(results, osv_vulns);
 
     let mut json = serde_json::json!({
-        "success": osv_degraded_reason.is_none() && behavioral.coverage.complete,
+        "success": osv_degraded_reason.is_none()
+            && (!require_behavioral_coverage || behavioral.coverage.complete),
         "behavioral_coverage": behavioral.coverage,
         "manager": discovery.manager.to_string(),
         "degraded": discovery.is_degraded,

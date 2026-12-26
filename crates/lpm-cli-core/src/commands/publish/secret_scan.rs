@@ -1,6 +1,7 @@
 use crate::install_ui;
 use lpm_common::LpmError;
-use lpm_security::behavioral::secrets::SecretScanResult;
+use lpm_security::behavioral::roles::is_test_path;
+use lpm_security::behavioral::secrets::{SecretMatch, SecretScanResult, is_documentation_path};
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum SecretScanLine {
@@ -9,8 +10,134 @@ pub(super) enum SecretScanLine {
     Detail(install_ui::TerminalLine),
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(super) struct SecretScanAllowRule {
+    pub(super) path: String,
+    pub(super) pattern: String,
+}
+
+fn normalize_package_relative_path(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_start_matches("./");
+    trimmed.strip_prefix("package/").unwrap_or(trimmed)
+}
+
+pub(super) fn parse_secret_scan_allowlist(
+    pkg_json: &serde_json::Value,
+) -> Result<Vec<SecretScanAllowRule>, LpmError> {
+    let Some(lpm_section) = pkg_json.get("lpm") else {
+        return Ok(Vec::new());
+    };
+    let Some(allow_value) = lpm_section.get("secretScanAllow") else {
+        return Ok(Vec::new());
+    };
+    let items = allow_value.as_array().ok_or_else(|| {
+        LpmError::ProjectFile(
+            "`lpm.secretScanAllow` in package.json must be an array of { \"path\", \"pattern\" } objects"
+                .into(),
+        )
+    })?;
+
+    let mut rules = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| {
+            LpmError::ProjectFile(format!(
+                "`lpm.secretScanAllow[{idx}]` must be an object with `path` and `pattern` fields"
+            ))
+        })?;
+        let raw_path = obj
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                LpmError::ProjectFile(format!(
+                    "`lpm.secretScanAllow[{idx}].path` must be a non-empty relative file path"
+                ))
+            })?;
+        let raw_pattern = obj
+            .get("pattern")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                LpmError::ProjectFile(format!(
+                    "`lpm.secretScanAllow[{idx}].pattern` must be an exact secret pattern name"
+                ))
+            })?;
+        if let Some(reason) = obj.get("reason")
+            && !reason.is_string()
+        {
+            return Err(LpmError::ProjectFile(format!(
+                "`lpm.secretScanAllow[{idx}].reason` must be a string"
+            )));
+        }
+
+        let path = normalize_package_relative_path(raw_path);
+        if path.is_empty()
+            || path.starts_with('/')
+            || path.contains('\\')
+            || path.contains('*')
+            || path.contains('?')
+            || path.contains('[')
+            || path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(LpmError::ProjectFile(format!(
+                "`lpm.secretScanAllow[{idx}].path` must be an exact package-relative path without wildcards or traversal"
+            )));
+        }
+
+        let pattern = raw_pattern.trim();
+        if pattern.is_empty()
+            || pattern.contains('*')
+            || pattern.contains('?')
+            || !pattern
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(LpmError::ProjectFile(format!(
+                "`lpm.secretScanAllow[{idx}].pattern` must be an exact pattern name without wildcards"
+            )));
+        }
+
+        rules.push(SecretScanAllowRule {
+            path: path.to_string(),
+            pattern: pattern.to_string(),
+        });
+    }
+    Ok(rules)
+}
+
+fn is_downgraded_doc_or_test_match(secret_match: &SecretMatch) -> bool {
+    if secret_match.pattern_name != "generic_password" {
+        return false;
+    }
+    let Some(path) = secret_match
+        .file_path
+        .as_deref()
+        .map(normalize_package_relative_path)
+    else {
+        return false;
+    };
+    is_documentation_path(path) || is_test_path(path)
+}
+
+fn is_allowlisted_match(secret_match: &SecretMatch, allowlist: &[SecretScanAllowRule]) -> bool {
+    if allowlist.is_empty() {
+        return false;
+    }
+    let Some(path) = secret_match
+        .file_path
+        .as_deref()
+        .map(normalize_package_relative_path)
+    else {
+        return false;
+    };
+    allowlist
+        .iter()
+        .any(|rule| rule.path == path && rule.pattern == secret_match.pattern_name)
+}
+
 pub(crate) fn run_publish_secret_scan<'a>(
     secret_scans: impl IntoIterator<Item = &'a SecretScanResult>,
+    pkg_json: &serde_json::Value,
     json_output: bool,
     allow_secrets: bool,
 ) -> Result<(), LpmError> {
@@ -18,21 +145,30 @@ pub(crate) fn run_publish_secret_scan<'a>(
         return Ok(());
     }
 
+    let allowlist = parse_secret_scan_allowlist(pkg_json)?;
+
     let mut scanned_artifact = false;
+    let mut blocking_matches = Vec::new();
+    let mut warning_matches = Vec::new();
+    let mut files_scanned = 0usize;
+
     for secret_scan in secret_scans {
         scanned_artifact = true;
+        files_scanned += secret_scan.files_scanned;
         if let Some(limit) = secret_scan.limit_exceeded {
             return Err(LpmError::Publish(format!(
                 "publish secret scan stopped at the {limit} limit; the artifact was not published"
             )));
         }
-        if secret_scan.has_secrets() {
-            if json_output {
-                println!("{}", secret_scan_json(secret_scan));
-            } else {
-                emit_secret_scan_human(secret_scan);
+        for secret_match in &secret_scan.matches {
+            if is_allowlisted_match(secret_match, &allowlist) {
+                continue;
             }
-            return Err(LpmError::ExitCode(1));
+            if is_downgraded_doc_or_test_match(secret_match) {
+                warning_matches.push(secret_match.clone());
+            } else {
+                blocking_matches.push(secret_match.clone());
+            }
         }
     }
     if !scanned_artifact {
@@ -40,7 +176,37 @@ pub(crate) fn run_publish_secret_scan<'a>(
             "publish artifact was prepared without a secret scan".into(),
         ));
     }
+
+    if !blocking_matches.is_empty() {
+        let blocking_scan = SecretScanResult {
+            matches: blocking_matches,
+            files_scanned,
+            limit_exceeded: None,
+            incomplete_reason: None,
+        };
+        if json_output {
+            println!("{}", secret_scan_json(&blocking_scan));
+        } else {
+            emit_secret_scan_human(&blocking_scan);
+        }
+        return Err(LpmError::ExitCode(1));
+    }
+
     if !json_output {
+        if !warning_matches.is_empty() {
+            install_ui::warn_line(crate::install_ui::terminal_line!(
+                "Secret scan found {} non-blocking {} in docs/tests",
+                install_ui::status_ok(&warning_matches.len().to_string()),
+                if warning_matches.len() == 1 {
+                    "warning"
+                } else {
+                    "warnings"
+                }
+            ));
+            for secret_match in &warning_matches {
+                install_ui::detail_line(format_secret_match(secret_match));
+            }
+        }
         install_ui::done("Secret scan passed");
     }
     Ok(())
@@ -64,7 +230,7 @@ pub(super) fn secret_scan_json(scan: &SecretScanResult) -> serde_json::Value {
         "success": false,
         "error": "secret_scan_failed",
         "matches": matches_json,
-        "hint": "Use --allow-secrets to bypass (not recommended)",
+        "hint": "Add a scoped entry under `lpm.secretScanAllow` in package.json or use --allow-secrets to bypass (not recommended)",
     })
 }
 
@@ -98,8 +264,9 @@ pub(super) fn format_secret_scan_human(scan: &SecretScanResult) -> Vec<SecretSca
         "Publish blocked. Remove secrets before publishing.",
     )));
     lines.push(SecretScanLine::Detail(crate::install_ui::terminal_line!(
-        "  {} If these are false positives, use {}.",
+        "  {} If these are false positives, add them to {} in package.json or use {}.",
         install_ui::dim("hint"),
+        install_ui::cyan("lpm.secretScanAllow"),
         install_ui::yellow("--allow-secrets")
     )));
     lines

@@ -2831,7 +2831,8 @@ fn publish_secret_scan_human_failure_uses_stderr_only() {
     assert!(
         stderr.contains("! Secret scan found")
             && stderr.contains("✗ Publish blocked. Remove secrets before publishing.")
-            && stderr.contains("hint If these are false positives, use --allow-secrets."),
+            && stderr.contains("lpm.secretScanAllow")
+            && stderr.contains("--allow-secrets"),
         "expected slim stderr secret-scan failure, got:\n{stderr}"
     );
     assert!(
@@ -8760,4 +8761,121 @@ async fn npm_publish_rejects_body_preserving_encoded_path_traversal_redirect() {
         requests.iter().map(|r| r.url.as_str()).collect::<Vec<_>>()
     );
     server.verify().await;
+}
+
+#[test]
+fn publish_downgrades_generic_password_in_docs_and_tests_and_honors_secret_scan_allowlist() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "doc-secret-example",
+            "version": "1.0.0",
+            "description": "Docs and test examples",
+            "main": "index.js",
+            "license": "MIT",
+            "files": ["index.js", "README.md", "test/auth.test.js"]
+        }"#,
+    );
+    project.write_file("index.js", "module.exports = {};\n");
+    project.write_file(
+        "README.md",
+        "# Usage\n```js\nconst password = \"super-duper-example-99\";\n```\n",
+    );
+    project.write_file(
+        "test/auth.test.js",
+        "const password = \"fixture-secret-value-1\";\n",
+    );
+
+    let doc_out = lpm(&project)
+        .args(["publish", "--check", "--npm"])
+        .output()
+        .expect("run publish with doc/test generic_password");
+    assert!(
+        doc_out.status.success(),
+        "generic_password in docs and tests must warn instead of blocking publish:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&doc_out.stdout),
+        String::from_utf8_lossy(&doc_out.stderr),
+    );
+    let doc_stderr = String::from_utf8_lossy(&doc_out.stderr);
+    assert!(
+        doc_stderr.contains("generic_password"),
+        "downgraded doc/test generic_password must still surface as a warning:\n{doc_stderr}"
+    );
+
+    // High-confidence provider token in README.md must STILL block publish.
+    project.write_file(
+        "README.md",
+        &format!("# Usage\nconst key = \"sk_live_{}\";\n", "A".repeat(24)),
+    );
+    let high_conf_out = lpm(&project)
+        .args(["publish", "--check", "--npm"])
+        .output()
+        .expect("run publish with stripe key in README");
+    assert!(
+        !high_conf_out.status.success(),
+        "high-confidence secrets in docs must still block publish:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&high_conf_out.stdout),
+        String::from_utf8_lossy(&high_conf_out.stderr),
+    );
+
+    // Scoped lpm.secretScanAllow in package.json allows an explicit (path, pattern) pair.
+    project.write_file("README.md", "# Clean\n");
+    project.write_file(
+        "index.js",
+        "const password = \"fixture-value-in-source\";\n",
+    );
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "doc-secret-example",
+            "version": "1.0.0",
+            "description": "Scoped allowlist",
+            "main": "index.js",
+            "license": "MIT",
+            "files": ["index.js", "README.md"],
+            "lpm": {
+                "secretScanAllow": [
+                    {
+                        "path": "index.js",
+                        "pattern": "generic_password",
+                        "reason": "Intentional test constant"
+                    }
+                ]
+            }
+        }"#,
+    );
+    let allowed_out = lpm(&project)
+        .args(["publish", "--check", "--npm"])
+        .output()
+        .expect("run publish with scoped secretScanAllow");
+    assert!(
+        allowed_out.status.success(),
+        "scoped lpm.secretScanAllow entry must allow the matching path and pattern:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&allowed_out.stdout),
+        String::from_utf8_lossy(&allowed_out.stderr),
+    );
+
+    // Wildcards in lpm.secretScanAllow must be rejected.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "doc-secret-example",
+            "version": "1.0.0",
+            "main": "index.js",
+            "license": "MIT",
+            "files": ["index.js"],
+            "lpm": {
+                "secretScanAllow": [
+                    { "path": "*.js", "pattern": "generic_password" }
+                ]
+            }
+        }"#,
+    );
+    let wildcard_out = lpm(&project)
+        .args(["publish", "--check", "--npm"])
+        .output()
+        .expect("run publish with wildcard secretScanAllow");
+    assert!(
+        !wildcard_out.status.success(),
+        "wildcard in lpm.secretScanAllow must be rejected"
+    );
 }

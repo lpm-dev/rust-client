@@ -393,6 +393,18 @@ pub(super) fn discover_packages_retaining_lpm_lockfile(
     }
 }
 
+pub(super) fn discover_packages_for_audit(start_dir: &Path) -> Result<DiscoveryResult, LpmError> {
+    discover_packages_with_options(
+        start_dir,
+        DiscoveryOptions {
+            retain_lockfile: true,
+            include_workspace_members: true,
+            ..DiscoveryOptions::default()
+        },
+    )
+}
+
+#[allow(dead_code)]
 pub(super) fn discover_packages_retaining_parsed_lpm_lockfile(
     start_dir: &Path,
 ) -> Result<DiscoveryResult, LpmError> {
@@ -470,6 +482,7 @@ pub(super) fn discover_packages_within(
             lockfile_only: false,
             compute_lpm_scopes: false,
             include_workspace_root: true,
+            include_workspace_members: false,
             populate_lpm_dependencies: true,
         },
     )
@@ -489,6 +502,9 @@ struct DiscoveryOptions<'a> {
     /// a workspace member. Only needed when `:workspace-root` is queried or
     /// audit/skills need the workspace root baseline.
     include_workspace_root: bool,
+    /// Whether an audit invoked at a workspace root merges every member
+    /// importer from the union `lpm.lock` into the discovered inventory.
+    include_workspace_members: bool,
     /// Whether to populate `DiscoveredPackage.dependencies` for `lpm.lock`
     /// rows. `lpm query` reads LPM graph edges directly from `lpm_lockfile`
     /// and only needs `DiscoveredPackage.dependencies` for OSV vulnerability
@@ -505,6 +521,7 @@ impl Default for DiscoveryOptions<'_> {
             lockfile_only: false,
             compute_lpm_scopes: false,
             include_workspace_root: true,
+            include_workspace_members: false,
             populate_lpm_dependencies: true,
         }
     }
@@ -657,11 +674,13 @@ fn discover_from_lpm_lock(
         lockfile_only,
         compute_lpm_scopes,
         include_workspace_root,
+        include_workspace_members,
         populate_lpm_dependencies,
         ..
     } = options;
     let target_root = lpm_target_root(start_dir);
-    let (lockfile_path, lockfile, workspace_root) = if retain_lockfile && include_workspace_root {
+    let (lockfile_path, mut lockfile, workspace_root) = if retain_lockfile && include_workspace_root
+    {
         let project = read_retained_lpm_project(&target_root)?;
         (project.path, project.lockfile, project.workspace_root)
     } else if retain_lockfile {
@@ -688,7 +707,7 @@ fn discover_from_lpm_lock(
         )
     };
 
-    let packages = lpm_discovered_packages_with_options(
+    let mut packages = lpm_discovered_packages_with_options(
         &target_root,
         &lockfile,
         reachability,
@@ -696,6 +715,66 @@ fn discover_from_lpm_lock(
         compute_lpm_scopes,
         populate_lpm_dependencies,
     )?;
+
+    if include_workspace_members
+        && workspace_root.is_none()
+        && lockfile_path
+            .parent()
+            .is_some_and(|dir| lpm_workspace::is_same_directory(dir, &target_root))
+        && let Ok(full_lockfile) = lpm_lockfile::Lockfile::read_full_for_project(&target_root)
+        && full_lockfile.has_workspace_projections()
+        && full_lockfile.importers.keys().any(|key| key != ".")
+    {
+        let row_key = |package: &lpm_lockfile::LockedPackage| {
+            (
+                package.instance_id,
+                package.name.clone(),
+                package.version.clone(),
+                package.source.clone(),
+            )
+        };
+        let mut package_keys: HashSet<_> = packages
+            .iter()
+            .map(DiscoveredPackage::analysis_key)
+            .collect();
+        let mut row_keys: HashSet<_> = lockfile.packages.iter().map(row_key).collect();
+
+        for importer_key in full_lockfile.importers.keys().filter(|key| *key != ".") {
+            let member_lockfile = full_lockfile.project_importer(importer_key).map_err(|e| {
+                LpmError::Lockfile(format!(
+                    "failed to project workspace member `{importer_key}` from {}: {e}",
+                    lockfile_path.display()
+                ))
+            })?;
+            let member_dir = target_root.join(importer_key);
+            let member_packages = lpm_discovered_packages_with_options(
+                &member_dir,
+                &member_lockfile,
+                reachability,
+                lockfile_only,
+                compute_lpm_scopes,
+                populate_lpm_dependencies,
+            )?;
+            for (mut package, row) in member_packages.into_iter().zip(&member_lockfile.packages) {
+                package.path = format!("{importer_key}/{}", package.path);
+                let package_key = package.analysis_key();
+                let key = row_key(row);
+                if package_keys.contains(&package_key) || row_keys.contains(&key) {
+                    continue;
+                }
+                package_keys.insert(package_key);
+                row_keys.insert(key);
+                packages.push(package);
+                lockfile.packages.push(row.clone());
+            }
+            for (key, value) in &member_lockfile.provenance {
+                lockfile
+                    .provenance
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+    }
 
     let lpm_lockfile = retain_lockfile.then(|| Arc::new(lockfile));
     Ok(DiscoveryResult {

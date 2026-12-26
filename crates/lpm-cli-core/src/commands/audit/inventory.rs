@@ -60,6 +60,22 @@ pub(crate) fn build_project_v2_baseline_index(
             &workspace_index,
             &workspace.lockfile,
         ));
+    } else if lockfile.is_some()
+        && let Ok(full_lockfile) = lpm_lockfile::Lockfile::read_full_for_project(project_dir)
+        && full_lockfile.has_workspace_projections()
+        && full_lockfile.importers.keys().any(|key| key != ".")
+    {
+        for importer_key in full_lockfile.importers.keys().filter(|key| *key != ".") {
+            if let Ok(member_lockfile) = full_lockfile.project_importer(importer_key) {
+                let member_dir = project_dir.join(importer_key);
+                let member_index = lpm_store::V2BaselineIndex::for_project(&member_dir, lpm_root);
+                by_instance.extend(build_instance_baselines(
+                    &member_dir,
+                    &member_index,
+                    &member_lockfile,
+                ));
+            }
+        }
     }
     ProjectV2BaselineIndex {
         uses_virtual_store: true,

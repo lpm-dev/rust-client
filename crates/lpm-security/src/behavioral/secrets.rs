@@ -20,6 +20,9 @@ pub struct SecretMatch {
     pub pattern_name: String,
     /// Human-readable description (e.g., "Stripe live secret key").
     pub description: String,
+    /// Package-relative path of the scanned file when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
     /// Line number where the match was found (1-based).
     pub line: usize,
     /// Severity: "critical" (live keys), "high" (test keys), "medium" (generic patterns).
@@ -697,6 +700,10 @@ impl<'a> LineScan<'a> {
         let number = self.line;
         self.line += 1;
         for index in self.patterns.set.matches(line).into_iter() {
+            let (_, name, _, _) = SECRET_PATTERNS[self.patterns.patterns[index]];
+            if name == "generic_password" && !generic_password_has_non_placeholder_value(line) {
+                continue;
+            }
             self.record(index, number);
         }
     }
@@ -775,6 +782,7 @@ impl<'a> LineScan<'a> {
         self.matches.push(SecretMatch {
             pattern_name: name.to_string(),
             description: format!("{description} in {}", self.file_path),
+            file_path: Some(self.file_path.to_string()),
             line,
             severity: severity.to_string(),
         });
@@ -803,6 +811,158 @@ pub fn scan_content(content: &str, file_path: &str) -> Vec<SecretMatch> {
     let mut scan = LineScan::new(every_pattern(), file_path, SECRET_SCAN_MAX_FINDINGS);
     scan.scan_rest(content.as_bytes());
     scan.matches
+}
+
+/// Whether `path` points to documentation or example files where generic
+/// password snippets are expected to be illustrative rather than live secrets.
+pub fn is_documentation_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let trimmed = normalized
+        .trim_start_matches("./")
+        .strip_prefix("package/")
+        .unwrap_or_else(|| normalized.trim_start_matches("./"));
+    let (dirs, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+    if dirs.split('/').any(|segment| {
+        matches!(
+            segment.to_ascii_lowercase().as_str(),
+            "docs" | "doc" | "documentation" | "examples" | "example"
+        )
+    }) {
+        return true;
+    }
+    let lower_name = name.to_ascii_lowercase();
+    if let Some((_, ext)) = lower_name.rsplit_once('.')
+        && matches!(ext, "md" | "mdx" | "txt" | "rst" | "adoc")
+    {
+        return true;
+    }
+    matches!(
+        lower_name.split('.').next().unwrap_or(""),
+        "readme" | "changelog" | "history" | "contributing" | "migration" | "security" | "license"
+    )
+}
+
+fn generic_password_value_regex() -> &'static regex::bytes::Regex {
+    static RE: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::bytes::Regex::new(r#"(?:password|passwd|pwd)\s*[=:]\s*["']([^"']{8,})"#)
+            .expect("valid generic_password value regex")
+    })
+}
+
+fn is_generic_password_placeholder(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains("${")
+        || trimmed.contains("{{")
+        || trimmed.contains("}}")
+        || (trimmed.starts_with('<') && trimmed.ends_with('>'))
+        || trimmed.contains("%s")
+        || trimmed.contains("%d")
+        || trimmed.starts_with("...")
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.iter().all(|&b| b == bytes[0])
+        || trimmed
+            .chars()
+            .all(|c| matches!(c, '*' | 'x' | 'X' | '•' | '.' | '-' | '_' | '#'))
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "password"
+            | "password1"
+            | "password123"
+            | "password1234"
+            | "mypassword"
+            | "my-password"
+            | "my_password"
+            | "yourpassword"
+            | "your-password"
+            | "your_password"
+            | "your-secret-password"
+            | "new-password"
+            | "old-password"
+            | "test-password"
+            | "test_password"
+            | "dummy-password"
+            | "sample-password"
+            | "example-password"
+            | "example_password"
+            | "secret-password"
+            | "enter-password"
+            | "changeme"
+            | "change-me"
+            | "change_me"
+            | "replaceme"
+            | "replace-me"
+            | "replace_me"
+            | "placeholder"
+            | "12345678"
+            | "123456789"
+            | "1234567890"
+            | "abcdefgh"
+            | "supersecret"
+            | "super-secret"
+            | "super_secret"
+            | "mysecretpassword"
+            | "my-secret-password"
+            | "my_secret_password"
+            | "secret123"
+            | "secret1234"
+            | "letmein1"
+            | "qwerty123"
+            | "admin123"
+            | "redacted"
+            | "[redacted]"
+            | "***redacted***"
+    ) {
+        return true;
+    }
+    [
+        "your-",
+        "your_",
+        "example-",
+        "example_",
+        "placeholder-",
+        "placeholder_",
+        "dummy-",
+        "dummy_",
+        "sample-",
+        "sample_",
+        "enter-",
+        "enter_",
+        "insert-",
+        "insert_",
+        "<your",
+        "<pass",
+        "<secret",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn generic_password_has_non_placeholder_value(line: &[u8]) -> bool {
+    let mut saw_match = false;
+    for caps in generic_password_value_regex().captures_iter(line) {
+        saw_match = true;
+        let Some(matched) = caps.get(1) else {
+            return true;
+        };
+        let Ok(value) = std::str::from_utf8(matched.as_bytes()) else {
+            return true;
+        };
+        if !is_generic_password_placeholder(value) {
+            return true;
+        }
+    }
+    !saw_match
 }
 
 /// Whether a file, by its name and whatever its directory, holds credentials
@@ -910,6 +1070,7 @@ fn blocked_file_result(file_path: &str, budget: &mut SecretScanBudget) -> Secret
     result.matches.push(SecretMatch {
         pattern_name: "blocked_file".to_string(),
         description: format!("'{file_path}' should not be included in a published package"),
+        file_path: Some(file_path.to_string()),
         line: 0,
         severity: "critical".to_string(),
     });
@@ -1931,11 +2092,39 @@ mod tests {
     }
 
     #[test]
+    fn generic_password_ignores_obvious_documentation_placeholders_and_masks() {
+        let placeholders = [
+            r#"const password = "${DB_PASSWORD}";"#,
+            r#"const password = "{{db_password}}";"#,
+            r#"const password = "<your-password>";"#,
+            r#"const password = "your-password";"#,
+            r#"const password = "example-password";"#,
+            r#"const password = "changeme";"#,
+            r#"const password = "********";"#,
+            r#"const password = "xxxxxxxx";"#,
+            r#"const password = "12345678";"#,
+        ];
+        for sample in placeholders {
+            let matches = scan_content(sample, "config.js");
+            assert!(
+                matches.is_empty(),
+                "placeholder `{sample}` must not trigger generic_password: {matches:?}"
+            );
+        }
+
+        let real = r#"const password = "not-a-real-json-secret-fixture";"#;
+        let matches = scan_content(real, "index.js");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].pattern_name, "generic_password");
+    }
+
+    #[test]
     fn secret_scan_result_merge() {
         let mut a = SecretScanResult {
             matches: vec![SecretMatch {
                 pattern_name: "test".into(),
                 description: "test".into(),
+                file_path: None,
                 line: 1,
                 severity: "high".into(),
             }],
@@ -1947,6 +2136,7 @@ mod tests {
             matches: vec![SecretMatch {
                 pattern_name: "test2".into(),
                 description: "test2".into(),
+                file_path: None,
                 line: 5,
                 severity: "critical".into(),
             }],
