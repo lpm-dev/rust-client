@@ -98,26 +98,16 @@ pub fn fold_name(name: &str) -> Cow<'_, str> {
     if name.is_ascii() {
         return Cow::Borrowed(name);
     }
-    // Lowercasing first takes `ẞ` to `ß`, which uppercases to `SS`, while
-    // keeping Turkish dotless `ı` (`U+0131`) distinct because no filesystem
-    // folds it to ASCII `i`/`I`.
-    let mut folded = String::with_capacity(name.len());
-    for character in name
+    // Lowercasing first takes `ẞ` to `ß`, which uppercases to `SS`; a
+    // second lowercase turns it back into the same letters `fold_name`
+    // puts in for ASCII.
+    let folded: String = name
         .chars()
         .filter(|character| !is_ignored_in_names(*character))
-    {
-        if character == '\u{0131}' {
-            folded.push(character);
-        } else {
-            for lc in character.to_lowercase() {
-                for uc in lc.to_uppercase() {
-                    for flc in uc.to_lowercase() {
-                        folded.push(flc);
-                    }
-                }
-            }
-        }
-    }
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect();
     Cow::Owned(folded)
 }
 

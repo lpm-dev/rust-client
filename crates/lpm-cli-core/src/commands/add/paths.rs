@@ -433,10 +433,9 @@ pub(super) fn portable_destination_identity(path: &Path) -> String {
             identity.push('/');
         }
         let raw = component.as_os_str().to_string_lossy();
-        let nfc = lpm_common::names::composed(&raw);
-        let folded = lpm_common::names::fold_name(&nfc);
-        let lowered = folded.to_lowercase();
-        identity.push_str(&lpm_common::names::composed(&lowered));
+        identity.push_str(&lpm_common::project_git::folded_path_key(Path::new(
+            raw.as_ref(),
+        )));
     }
     identity
 }

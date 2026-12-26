@@ -1335,30 +1335,35 @@ pub fn missing_paths_alias(a: &Path, b: &Path) -> bool {
             return false;
         };
         missing_pairs.push((na, nb));
-        if pa == pb && std::fs::symlink_metadata(pa).is_ok() {
-            let ignores_case = directory_ignores_case(pa);
-            let ignore_marks = crate::names::names_ignore_marks(pa);
-            return missing_pairs
-                .iter()
-                .all(|&(ca, cb)| missing_names_alias(ca, cb, ignores_case, ignore_marks));
-        }
-        let pa_exists = std::fs::symlink_metadata(pa).is_ok();
-        let pb_exists = std::fs::symlink_metadata(pb).is_ok();
-        if pa_exists && pb_exists {
-            if pa != pb && !same_file(pa, pb) {
-                return false;
+        let pa_meta = std::fs::symlink_metadata(pa);
+        let pb_meta = std::fs::symlink_metadata(pb);
+        match (pa_meta, pb_meta) {
+            (Ok(ma), Ok(mb)) => {
+                if !ma.is_dir()
+                    || crate::is_symlink_or_junction(&ma)
+                    || !mb.is_dir()
+                    || crate::is_symlink_or_junction(&mb)
+                {
+                    return false;
+                }
+                if pa != pb && !same_entry(pa, pb) {
+                    return false;
+                }
+                let ignores_case = directory_ignores_case(pa);
+                let ignore_marks = crate::names::names_ignore_marks(pa);
+                return missing_pairs
+                    .iter()
+                    .all(|&(ca, cb)| missing_names_alias(ca, cb, ignores_case, ignore_marks));
             }
-            let ignores_case = directory_ignores_case(pa);
-            let ignore_marks = crate::names::names_ignore_marks(pa);
-            return missing_pairs
-                .iter()
-                .all(|&(ca, cb)| missing_names_alias(ca, cb, ignores_case, ignore_marks));
+            (Err(ea), Err(eb))
+                if ea.kind() == std::io::ErrorKind::NotFound
+                    && eb.kind() == std::io::ErrorKind::NotFound =>
+            {
+                cur_a = pa;
+                cur_b = pb;
+            }
+            _ => return false,
         }
-        if pa_exists != pb_exists {
-            return false;
-        }
-        cur_a = pa;
-        cur_b = pb;
     }
 }
 
@@ -1442,9 +1447,24 @@ fn ignores_case_in(directory: &Path) -> Result<Option<bool>, GitProbeError> {
             }
         }
     }
-    for ancestor in directory.ancestors() {
-        if let Some(told) = tells(ancestor)? {
-            return Ok(Some(told));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(dir_dev) = std::fs::metadata(directory).map(|m| m.dev()) {
+            for ancestor in directory.ancestors() {
+                let Some(parent) = ancestor.parent() else {
+                    break;
+                };
+                let same_mount = std::fs::symlink_metadata(ancestor)
+                    .is_ok_and(|m| m.dev() == dir_dev)
+                    && std::fs::metadata(parent).is_ok_and(|m| m.dev() == dir_dev);
+                if !same_mount {
+                    break;
+                }
+                if let Some(told) = tells(ancestor)? {
+                    return Ok(Some(told));
+                }
+            }
         }
     }
     Ok(None)
@@ -2732,8 +2752,8 @@ mod tests {
             folded_path_key(Path::new("src/ui/I.tsx"))
         );
         assert_ne!(
-            crate::names::fold_name("\u{0131}.tsx").as_ref(),
-            crate::names::fold_name("i.tsx").as_ref()
+            folded_path_key(Path::new("src/ui/\u{0131}.tsx")),
+            folded_path_key(Path::new("src/ui/i.tsx"))
         );
         assert!(!missing_names_alias(
             OsStr::new("\u{0131}.tsx"),
