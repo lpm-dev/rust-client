@@ -212,7 +212,7 @@ pub(crate) enum Commands {
 
     /// Publish a package to the LPM registry.
     #[command(visible_alias = "p")]
-    Publish(registry::PublishArgs),
+    Publish(Box<registry::PublishArgs>),
 
     /// Unpublish a version from the LPM registry.
     Unpublish(registry::UnpublishArgs),
@@ -230,7 +230,7 @@ pub(crate) enum Commands {
     Release(Box<release::ReleaseArgs>),
 
     /// Stage packages for npm publishing.
-    Stage(registry::StageArgs),
+    Stage(Box<registry::StageArgs>),
 
     /// Prove you own your npm account, to use your npm username on LPM.dev
     /// and show the npm account on your profile.

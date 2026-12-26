@@ -143,7 +143,7 @@ pub async fn run(
             output["turbo_warnings"] = serde_json::json!(turbo_warnings);
         }
         if !pm_field_warnings.is_empty() {
-            output["warnings"] = serde_json::json!(pm_field_warnings);
+            output["package_manager_warnings"] = serde_json::json!(pm_field_warnings);
         }
         if let Some((kept, changed)) = locked_retention {
             output["locked_versions_kept"] = serde_json::json!(kept);
@@ -187,7 +187,7 @@ fn foreign_package_manager_field_warnings(cwd: &Path) -> Vec<String> {
     {
         warnings.push(
             "package.json still declares `devEngines.packageManager` for another package manager; \
-             update or remove it (or run `lpm config set pm-on-fail ignore`) so `lpm run` isn't blocked"
+             update or remove it (or run `lpm config set pm-on-fail ignore`) to finish moving to LPM"
                 .to_string(),
         );
     }
@@ -455,6 +455,7 @@ async fn migrate_and_install(
 
     // Dry-run: stop here
     if dry_run {
+        let pm_field_warnings = foreign_package_manager_field_warnings(cwd);
         if json {
             let mut output = serde_json::json!({
                 "success": true,
@@ -464,7 +465,7 @@ async fn migrate_and_install(
                 "package_count": result.package_count,
                 "integrity_count": result.integrity_count,
                 "skipped_count": result.skipped.len(),
-                "warning_count": result.warnings.len() + turbo_plan.warnings.len(),
+                "warning_count": result.warnings.len() + turbo_plan.warnings.len() + pm_field_warnings.len(),
                 "workspace_members": result.workspace_members,
                 "registry_changes": registry_changes_json(&registry_changes),
                 "pnpm_overrides_to_translate": overrides_plan.to_apply.len(),
@@ -481,8 +482,14 @@ async fn migrate_and_install(
                     output["turbo_warnings"] = serde_json::json!(turbo_plan.warnings);
                 }
             }
+            if !pm_field_warnings.is_empty() {
+                output["package_manager_warnings"] = serde_json::json!(pm_field_warnings);
+            }
             println!("{}", serde_json::to_string_pretty(&output)?);
         } else {
+            for warning in &pm_field_warnings {
+                install_ui::warn_untrusted(warning);
+            }
             eprintln!();
             eprintln!(
                 "  {} {} packages would be migrated ({} with integrity)",

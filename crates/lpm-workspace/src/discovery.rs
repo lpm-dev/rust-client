@@ -3330,17 +3330,23 @@ fn merge_pnpm_workspace_patched_dependencies(
     let pnpm = package
         .pnpm
         .get_or_insert_with(crate::package_json::PnpmRaw::default);
-    if !pnpm.patched_dependencies.is_object() {
+    if pnpm.patched_dependencies.is_null() {
         pnpm.patched_dependencies = serde_json::Value::Object(serde_json::Map::new());
     }
     if let Some(map) = pnpm.patched_dependencies.as_object_mut() {
         for (key, path) in patched_dependencies {
+            package
+                .workspace_yaml_patched_dependency_keys
+                .insert(key.clone());
             if !map.contains_key(key) {
                 map.insert(key.clone(), serde_json::Value::String(path.clone()));
-                package
-                    .workspace_yaml_patched_dependency_keys
-                    .insert(key.clone());
             }
+        }
+    } else {
+        for key in patched_dependencies.keys() {
+            package
+                .workspace_yaml_patched_dependency_keys
+                .insert(key.clone());
         }
     }
 }
@@ -3487,8 +3493,9 @@ pub fn read_pnpm_workspace_patch_settings(
     })
 }
 
-/// Merge `packageExtensions` and `allowUnusedPatches` from `<dir>/pnpm-workspace.yaml`
-/// into `package` for a standalone (non-workspace) project.
+/// Merge `catalogs`, `overrides`, `patchedDependencies`, `packageExtensions`,
+/// and `allowUnusedPatches` from `<dir>/pnpm-workspace.yaml` into `package`
+/// for a standalone (non-workspace) project.
 ///
 /// Leaves other workspace-only YAML settings untouched on standalone projects, and
 /// skips all file I/O when `<dir>/pnpm-workspace.yaml` does not exist.
@@ -3503,6 +3510,17 @@ pub fn merge_standalone_pnpm_workspace_package_extensions(
     let Some(config) = read_pnpm_workspace(&yaml_path)? else {
         return Ok(());
     };
+    for (catalog_name, catalog) in &config.catalogs {
+        let target = package
+            .catalogs
+            .entry(catalog_name.clone())
+            .or_insert_with(|| HashMap::with_capacity(catalog.len()));
+        for (pkg_name, range) in catalog {
+            if !target.contains_key(pkg_name) {
+                target.insert(pkg_name.clone(), range.clone());
+            }
+        }
+    }
     merge_pnpm_workspace_overrides(package, &config);
     merge_pnpm_workspace_patched_dependencies(package, &config.patched_dependencies);
     if let Some(yaml_extensions) = &config.package_extensions {

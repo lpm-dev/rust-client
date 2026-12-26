@@ -2205,6 +2205,10 @@ impl PublishFilesMatcher {
         let mut traversal_roots = Vec::with_capacity(files.len());
         for raw in files.iter().filter_map(serde_json::Value::as_str) {
             let (include, pattern) = parse_publish_files_rule(raw);
+            let trimmed = pattern.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b == b'/' || b == b'\\') {
+                continue;
+            }
             let (normalized, anchored) = normalize_publish_files_pattern(pattern)?;
             let normalized = if normalized.is_empty() {
                 "**".to_string()
@@ -2467,22 +2471,50 @@ fn collect_required_manifest_path(
     if relative_path.as_os_str().is_empty() {
         return Ok(());
     }
-    if collect_exact_publish_path(source_dir, field, &relative_path, home, result, listings)? {
-        return Ok(());
-    }
-    if field == "main"
-        && !normalized.ends_with('/')
-        && let Some(file_name) = relative_path.file_name()
-    {
-        for ext in [".js", ".json", ".node"] {
-            let mut candidate_name = file_name.to_os_string();
-            candidate_name.push(ext);
-            let candidate = relative_path.with_file_name(candidate_name);
-            if collect_exact_publish_path(source_dir, field, &candidate, home, result, listings)? {
-                return Ok(());
+    if field == "main" && !normalized.ends_with('/') {
+        if collect_exact_publish_path(
+            source_dir,
+            field,
+            &relative_path,
+            true,
+            home,
+            result,
+            listings,
+        )? {
+            return Ok(());
+        }
+        if let Some(file_name) = relative_path.file_name() {
+            for ext in [".js", ".json", ".node"] {
+                let mut candidate_name = file_name.to_os_string();
+                candidate_name.push(ext);
+                let candidate = relative_path.with_file_name(candidate_name);
+                if collect_exact_publish_path(
+                    source_dir, field, &candidate, true, home, result, listings,
+                )? {
+                    return Ok(());
+                }
             }
         }
+        let _ = collect_exact_publish_path(
+            source_dir,
+            field,
+            &relative_path,
+            false,
+            home,
+            result,
+            listings,
+        )?;
+        return Ok(());
     }
+    let _ = collect_exact_publish_path(
+        source_dir,
+        field,
+        &relative_path,
+        false,
+        home,
+        result,
+        listings,
+    )?;
     Ok(())
 }
 
@@ -2588,10 +2620,8 @@ fn collect_all_files(
     result: &mut Vec<TarballFile>,
 ) -> Result<(), LpmError> {
     let ancestor_matchers = match canonical_root {
-        Some(root) if preferred_ignore_file(source_dir)? != Some(".npmignore") => {
-            load_ancestor_gitignores(root)?
-        }
-        _ => Vec::new(),
+        Some(root) => load_ancestor_gitignores(root),
+        None => Vec::new(),
     };
     let mut matchers = Vec::new();
     collect_implicit_directory(
@@ -2606,38 +2636,33 @@ fn collect_all_files(
     )
 }
 
-fn load_ancestor_gitignores(
-    canonical_root: &Path,
-) -> Result<Vec<ignore::gitignore::Gitignore>, LpmError> {
-    let ws_root = lpm_workspace::find_workspace_root(canonical_root)
-        .ok()
-        .flatten();
-    let git_root = canonical_root
-        .ancestors()
-        .skip(1)
-        .find(|dir| dir.join(".git").symlink_metadata().is_ok())
-        .map(Path::to_path_buf);
-
-    let boundary = match (ws_root, git_root) {
-        (Some(w), Some(g)) => {
-            if g.ancestors().any(|a| a == w) {
-                Some(w)
-            } else {
-                Some(g)
-            }
-        }
-        (Some(w), None) => Some(w),
-        (None, Some(g)) => Some(g),
-        (None, None) => None,
+fn load_ancestor_gitignores(canonical_root: &Path) -> Vec<ignore::gitignore::Gitignore> {
+    if canonical_root.join(".git").symlink_metadata().is_ok() {
+        return Vec::new();
+    }
+    let Ok(Some(location)) = lpm_workspace::find_workspace_location(canonical_root) else {
+        return Vec::new();
     };
-    let Some(boundary) = boundary else {
-        return Ok(Vec::new());
-    };
+    if location.undeclared_project.is_some()
+        || lpm_workspace::is_same_directory(&location.root, canonical_root)
+        || !location
+            .member
+            .is_some_and(|member| lpm_workspace::is_same_directory(member, canonical_root))
+    {
+        return Vec::new();
+    }
+    let boundary = location
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| location.root.clone());
+    if boundary == canonical_root || !canonical_root.starts_with(&boundary) {
+        return Vec::new();
+    }
 
     let mut ancestors = Vec::new();
     for dir in canonical_root.ancestors().skip(1) {
         ancestors.push(dir.to_path_buf());
-        if dir == boundary {
+        if dir == boundary || dir.join(".git").symlink_metadata().is_ok() {
             break;
         }
     }
@@ -2648,11 +2673,29 @@ fn load_ancestor_gitignores(
         let Ok(dir) = Dir::open_ambient_dir(&ancestor, cap_std::ambient_authority()) else {
             continue;
         };
-        if let Some(matcher) = load_cap_ignore(&dir, &ancestor, ".gitignore")? {
-            matchers.push(matcher);
+        let ignore_name = match preferred_ignore_file(&dir) {
+            Ok(Some(name)) => name,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    path = %ancestor.display(),
+                    "skipping unreadable ancestor ignore directory during publish: {error}"
+                );
+                continue;
+            }
+        };
+        match load_cap_ignore(&dir, &ancestor, ignore_name) {
+            Ok(Some(matcher)) => matchers.push(matcher),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    path = %ancestor.join(ignore_name).display(),
+                    "skipping malformed or unreadable ancestor ignore file during publish: {error}"
+                );
+            }
         }
     }
-    Ok(matchers)
+    matchers
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2804,7 +2847,7 @@ fn publish_path_is_ignored(
     {
         let full = root.join(relative);
         for matcher in ancestor_matchers {
-            match matcher.matched(&full, is_directory) {
+            match matcher.matched_path_or_any_parents(&full, is_directory) {
                 ignore::Match::Ignore(_) => ignored = true,
                 ignore::Match::Whitelist(_) => ignored = false,
                 ignore::Match::None => {}
@@ -2821,10 +2864,12 @@ fn publish_path_is_ignored(
     ignored
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_exact_publish_path(
     source_dir: &Dir,
     field: &str,
     relative: &Path,
+    file_only: bool,
     home: LpmHome,
     result: &mut Vec<TarballFile>,
     listings: &mut Listings,
@@ -2886,7 +2931,7 @@ fn collect_exact_publish_path(
                     )?;
                 }
                 return Ok(true);
-            } else if metadata.is_dir() {
+            } else if metadata.is_dir() && !file_only {
                 let child = open_cap_directory_entry(&directory, name, &current)?;
                 if !home.is(&metadata, &child)? {
                     collect_cap_directory(&child, &current, home, result)?;
@@ -9081,6 +9126,103 @@ mod tests {
             serde_json::to_value(&renamed_from_collector).unwrap(),
             serde_json::to_value(&rewritten_from_tarball).unwrap(),
             "renamed single-pass quality report must match rewritten tarball scan"
+        );
+    }
+
+    #[test]
+    fn ancestor_gitignore_applies_only_to_declared_workspace_members_and_ignores_excluded_ancestors()
+     {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join(".gitignore"),
+            "/packages/ignored/\n*.sqlite\n",
+        )
+        .unwrap();
+
+        // 1. Declared workspace member inherits root .gitignore (`*.sqlite`)
+        //    and respects root directory exclusions (`/packages/ignored/`).
+        let lib_dir = root.path().join("packages/lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let lib_pkg = serde_json::json!({"name": "lib", "version": "1.0.0"});
+        std::fs::write(lib_dir.join("package.json"), lib_pkg.to_string()).unwrap();
+        std::fs::write(lib_dir.join("index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(lib_dir.join("dev.sqlite"), "secret-db").unwrap();
+        let lib_canon = lib_dir.canonicalize().unwrap();
+        let lib_source = open_tarball_source_root(&lib_canon).unwrap();
+        let lib_files =
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).unwrap();
+        assert!(lib_files.iter().any(|f| f.path == "index.js"));
+        assert!(!lib_files.iter().any(|f| f.path == "dev.sqlite"));
+
+        let ignored_dir = root.path().join("packages/ignored");
+        std::fs::create_dir_all(&ignored_dir).unwrap();
+        let ignored_pkg = serde_json::json!({"name": "ignored", "version": "1.0.0"});
+        std::fs::write(ignored_dir.join("package.json"), ignored_pkg.to_string()).unwrap();
+        std::fs::write(ignored_dir.join("data.txt"), "should-not-ship").unwrap();
+        let ignored_canon = ignored_dir.canonicalize().unwrap();
+        let ignored_source = open_tarball_source_root(&ignored_canon).unwrap();
+        let ignored_files =
+            collect_package_files_with_root(&ignored_pkg, &ignored_source, Some(&ignored_canon))
+                .unwrap();
+        assert!(!ignored_files.iter().any(|f| f.path == "data.txt"));
+
+        // 2. publishConfig.directory inside a workspace member does NOT inherit
+        //    the member's `.gitignore` (`dist/*`).
+        std::fs::write(lib_dir.join(".gitignore"), "dist/\ndist/*\n").unwrap();
+        let dist_dir = lib_dir.join("dist");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        std::fs::write(dist_dir.join("package.json"), lib_pkg.to_string()).unwrap();
+        std::fs::write(dist_dir.join("bundle.js"), "export const b = 2;\n").unwrap();
+        let dist_canon = dist_dir.canonicalize().unwrap();
+        let dist_source = open_tarball_source_root(&dist_canon).unwrap();
+        let dist_files =
+            collect_package_files_with_root(&lib_pkg, &dist_source, Some(&dist_canon)).unwrap();
+        assert!(
+            dist_files.iter().any(|f| f.path == "bundle.js"),
+            "publishConfig.directory must not drop built files via parent .gitignore: {dist_files:?}"
+        );
+    }
+
+    #[test]
+    fn extensionless_main_prefers_file_with_extension_over_same_named_directory_and_ignores_slash_file_entry()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "ext-main",
+            "version": "1.0.0",
+            "main": "lib/entry",
+            "files": ["/"]
+        });
+        std::fs::create_dir_all(root.path().join("lib/entry")).unwrap();
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+        std::fs::write(
+            root.path().join("lib/entry.js"),
+            "module.exports = 'file';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("lib/entry/extra.js"),
+            "module.exports = 'dir';\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("unlisted.js"), "should not match slash").unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        let files = collect_package_files_with_root(&pkg, &source, None).unwrap();
+        assert!(files.iter().any(|f| f.path == "lib/entry.js"));
+        assert!(
+            !files.iter().any(|f| f.path == "lib/entry/extra.js"),
+            "extensionless main must prefer lib/entry.js over directory lib/entry/: {files:?}"
+        );
+        assert!(
+            !files.iter().any(|f| f.path == "unlisted.js"),
+            "files: [\"/\"] must not widen to matching every file: {files:?}"
         );
     }
 }

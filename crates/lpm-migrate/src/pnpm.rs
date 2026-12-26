@@ -19,6 +19,10 @@ use std::path::Path;
 struct PnpmLockfile {
     #[serde(default, rename = "lockfileVersion")]
     lockfile_version: Option<PnpmLockfileVersion>,
+    #[serde(default, rename = "packageManagerDependencies")]
+    package_manager_dependencies: Option<IgnoredAny>,
+    #[serde(default)]
+    importers: Option<IgnoredAny>,
     #[serde(default)]
     packages: BoundedMap<HashMap<String, PnpmPackage>, MAX_PACKAGES>,
     #[serde(default)]
@@ -286,9 +290,10 @@ pub fn parse(path: &Path, _version: u32) -> Result<Vec<MigratedPackage>, LpmErro
 /// `packageManager` is set: document 1 holds package-manager boot dependencies
 /// and the last non-empty document holds the project lockfile.
 pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
-    const MAX_YAML_DOCUMENTS: usize = 16;
+    const MAX_YAML_DOCUMENTS: usize = 4;
     let mut selected: Option<PnpmLockfile> = None;
     let mut doc_count = 0usize;
+    let mut cumulative_entries = 0usize;
     for document in serde_yaml::Deserializer::from_str(content) {
         doc_count += 1;
         if doc_count > MAX_YAML_DOCUMENTS {
@@ -298,9 +303,26 @@ pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
         }
         let parsed = Option::<PnpmLockfile>::deserialize(document)
             .map_err(|e| LpmError::Migrate(format!("failed to parse pnpm-lock.yaml: {e}")))?;
-        if let Some(lockfile) = parsed {
-            selected = Some(lockfile);
+        let Some(lockfile) = parsed else {
+            continue;
+        };
+        cumulative_entries = cumulative_entries
+            .saturating_add(lockfile.packages.len())
+            .saturating_add(lockfile.snapshots.len());
+        enforce_package_limit(cumulative_entries)?;
+        // pnpm 12 prefixes a bootstrap document (`packageManagerDependencies`
+        // without project `importers`) before the real project lockfile.
+        let is_bootstrap_doc =
+            lockfile.package_manager_dependencies.is_some() && lockfile.importers.is_none();
+        if is_bootstrap_doc {
+            continue;
         }
+        if selected.is_some() {
+            return Err(LpmError::Migrate(
+                "failed to parse pnpm-lock.yaml: multiple project lockfile documents".to_string(),
+            ));
+        }
+        selected = Some(lockfile);
     }
     let lockfile = selected.ok_or_else(|| {
         LpmError::Migrate("failed to parse pnpm-lock.yaml: empty lockfile".to_string())
@@ -507,11 +529,30 @@ fn parse_v9_key(key: &str) -> (String, String) {
     split_at_last_at(clean_pnpm_key(key))
 }
 
+/// Split a pnpm `<name>@<version>` (or `@scope/name@<version>`) key at the
+/// `@` separating package name from version. Uses the first `@` at index > 0
+/// so v6 `_peer@1.0.0` suffixes inside the version segment do not hijack the split.
+fn split_at_name_version_at(s: &str) -> (String, String) {
+    let at_pos = s
+        .char_indices()
+        .find(|&(i, c)| c == '@' && i > 0)
+        .map(|(i, _)| i);
+    match at_pos {
+        Some(pos) => (s[..pos].to_string(), s[pos + 1..].to_string()),
+        None => (s.to_string(), String::new()),
+    }
+}
+
 /// Parse v6 key: `/name@version` or `/@scope/name@version`.
 fn parse_v6_key(key: &str) -> (String, String) {
     let stripped = key.strip_prefix('/').unwrap_or(key);
-    let base = stripped.split(['_', '(']).next().unwrap_or(stripped);
-    split_at_last_at(base)
+    let without_parens = clean_pnpm_key(stripped);
+    let (name, raw_ver) = split_at_name_version_at(without_parens);
+    if raw_ver.is_empty() {
+        return (name, raw_ver);
+    }
+    let version = raw_ver.split('_').next().unwrap_or(&raw_ver);
+    (name, version.to_owned())
 }
 
 /// Parse v5/v6 key: `/name/version` or `/@scope/name/version`.
@@ -596,56 +637,109 @@ fn split_at_last_at(s: &str) -> (String, String) {
     }
 }
 
-/// Strip peer-dependency and patch-hash suffixes from a pnpm dependency value.
-///
-/// Examples:
-/// - `"1.1.7(react@19.3.1)"` -> `"1.1.7"`
-/// - `"2.1.1(patch_hash=abc123)"` -> `"2.1.1"`
-/// - `"1.1.7_react@19.3.1"` (v5/v6) -> `"1.1.7"`
-/// - `"wrap-ansi@7.0.0(peer@1.0.0)"` (aliased dep) -> `"7.0.0"` with real package name `"wrap-ansi"`
+fn is_non_registry_spec_or_url(value: &str) -> bool {
+    value.contains("://")
+        || value.starts_with("link:")
+        || value.starts_with("file:")
+        || value.starts_with("workspace:")
+        || value.starts_with("git+")
+        || value.starts_with("github:")
+        || value.starts_with("git:")
+}
+
+/// Strip peer-dependency and patch-hash suffixes from a pnpm dependency value,
+/// preserving local alias slot names via `"npm:<real>@<ver>"` when aliased.
 fn clean_pnpm_dep_entry(dep_name: &str, raw_version: &str, format: PnpmFormat) -> (String, String) {
-    if raw_version.starts_with("http://")
-        || raw_version.starts_with("https://")
-        || raw_version.starts_with("link:")
-        || raw_version.starts_with("file:")
-        || raw_version.starts_with("workspace:")
+    let trimmed_raw = raw_version.trim();
+    if trimmed_raw.starts_with("link:")
+        || trimmed_raw.starts_with("file:")
+        || trimmed_raw.starts_with("workspace:")
     {
-        return (dep_name.to_owned(), raw_version.to_owned());
+        return (dep_name.to_owned(), trimmed_raw.to_owned());
     }
-    let without_parens = clean_pnpm_key(raw_version);
-    let cleaned = match format {
-        PnpmFormat::V5 | PnpmFormat::V6 => {
-            without_parens.split('_').next().unwrap_or(without_parens)
-        }
-        PnpmFormat::V9 => without_parens,
-    };
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+    // Strip trailing pnpm parenthesized peer suffix even on tarball URLs
+    // (e.g. `https://example.com/pkg.tgz(react@19.0.0)`).
+    let without_parens = clean_pnpm_key(trimmed_raw).trim();
+    if without_parens.is_empty() {
         return (dep_name.to_owned(), String::new());
     }
+    if is_non_registry_spec_or_url(without_parens) {
+        // Handle aliased URL specs like `pkg@https://...` without splitting on URL `@`.
+        if let Some(proto_idx) = without_parens.find("://") {
+            let prefix = &without_parens[..proto_idx];
+            if let Some(at_pos) = prefix
+                .char_indices()
+                .rev()
+                .find(|&(i, c)| c == '@' && i > 0)
+                .map(|(i, _)| i)
+            {
+                let real_name = &without_parens[..at_pos];
+                let url_ver = &without_parens[at_pos + 1..];
+                if !real_name.is_empty() && !url_ver.is_empty() && real_name != dep_name {
+                    return (dep_name.to_owned(), format!("npm:{real_name}@{url_ver}"));
+                }
+                return (dep_name.to_owned(), url_ver.to_owned());
+            }
+        }
+        return (dep_name.to_owned(), without_parens.to_owned());
+    }
+
     // pnpm encodes aliased dependencies as `<real-name>@<version>(...)` or `/<real-name>@<version>`.
-    if trimmed.starts_with('/') {
+    if without_parens.starts_with('/') {
         let (real_name, real_ver) = match format {
-            PnpmFormat::V5 => parse_v5_key(trimmed),
-            PnpmFormat::V6 => parse_v6_key(trimmed),
-            PnpmFormat::V9 => parse_v9_key(trimmed.strip_prefix('/').unwrap_or(trimmed)),
+            PnpmFormat::V5 => parse_v5_key(without_parens),
+            PnpmFormat::V6 => parse_v6_key(without_parens),
+            PnpmFormat::V9 => {
+                parse_v9_key(without_parens.strip_prefix('/').unwrap_or(without_parens))
+            }
         };
         if !real_name.is_empty() && !real_ver.is_empty() {
-            return (real_name, real_ver);
+            if real_name != dep_name {
+                return (dep_name.to_owned(), format!("npm:{real_name}@{real_ver}"));
+            }
+            return (dep_name.to_owned(), real_ver);
         }
-    } else if let Some(at_pos) = trimmed
+    }
+
+    // Check for `<real-name>@<version>` alias (split at first `@` > 0 BEFORE
+    // stripping v5/v6 `_` suffixes so package names with `_` like `string_decoder`
+    // or `lodash_es` are preserved AND v6 `_peer@1.0.0` suffixes stay in the version).
+    let (maybe_real_name, raw_ver_part) = if let Some(at_pos) = without_parens
         .char_indices()
-        .rev()
         .find(|&(i, c)| c == '@' && i > 0)
         .map(|(i, _)| i)
     {
-        let real_name = &trimmed[..at_pos];
-        let real_ver = &trimmed[at_pos + 1..];
-        if !real_name.is_empty() && !real_ver.is_empty() {
-            return (real_name.to_owned(), real_ver.to_owned());
+        let candidate_name = &without_parens[..at_pos];
+        let candidate_ver = &without_parens[at_pos + 1..];
+        let looks_like_v6_version_prefix = candidate_name
+            .split('_')
+            .next()
+            .is_some_and(|prefix| lpm_semver::Version::parse(prefix).is_ok());
+        if !candidate_name.is_empty() && !candidate_ver.is_empty() && !looks_like_v6_version_prefix
+        {
+            (Some(candidate_name), candidate_ver)
+        } else {
+            (None, without_parens)
         }
+    } else {
+        (None, without_parens)
+    };
+
+    let cleaned_ver = match format {
+        PnpmFormat::V5 | PnpmFormat::V6 => raw_ver_part.split('_').next().unwrap_or(raw_ver_part),
+        PnpmFormat::V9 => raw_ver_part,
     }
-    (dep_name.to_owned(), trimmed.to_owned())
+    .trim();
+
+    if let Some(real_name) = maybe_real_name
+        && real_name != dep_name
+    {
+        return (
+            dep_name.to_owned(),
+            format!("npm:{real_name}@{cleaned_ver}"),
+        );
+    }
+    (dep_name.to_owned(), cleaned_ver.to_owned())
 }
 
 /// Extract dependency pairs from a pnpm dependency map.
@@ -1189,9 +1283,66 @@ snapshots:
             app.dependencies,
             vec![
                 ("patched".to_string(), "2.1.1".to_string()),
-                ("real-wrap".to_string(), "7.0.0".to_string()),
                 ("styled".to_string(), "1.1.7".to_string()),
+                ("wrap-alias".to_string(), "npm:real-wrap@7.0.0".to_string()),
             ]
+        );
+        let (lockfile, _) = crate::normalize::to_lockfile(packages).unwrap();
+        let locked_app = lockfile
+            .packages
+            .iter()
+            .find(|p| p.name == "app-lib")
+            .unwrap();
+        assert!(
+            locked_app
+                .dependencies
+                .contains(&"wrap-alias@7.0.0".to_string())
+        );
+        assert_eq!(
+            locked_app.alias_dependencies,
+            vec![["wrap-alias".to_string(), "real-wrap".to_string()]]
+        );
+    }
+
+    #[test]
+    fn parse_v6_preserves_underscores_in_package_names_and_strips_tarball_peer_suffixes() {
+        let yaml = r#"
+lockfileVersion: '6.0'
+packages:
+  /app@1.0.0:
+    resolution: {integrity: sha512-app}
+    dependencies:
+      string_decoder: 1.3.0_peer@1.0.0
+      cjs-width: string_width@4.2.3_peer@1.0.0
+      remote-dep: https://example.com/pkg.tgz(react@19.0.0)
+  /string_decoder@1.3.0_peer@1.0.0:
+    resolution: {integrity: sha512-sd}
+  /string_width@4.2.3_peer@1.0.0:
+    resolution: {integrity: sha512-sw}
+"#;
+        let packages = parse_str(yaml).unwrap();
+        assert!(
+            packages
+                .iter()
+                .any(|p| p.name == "string_decoder" && p.version == "1.3.0")
+        );
+        assert!(
+            packages
+                .iter()
+                .any(|p| p.name == "string_width" && p.version == "4.2.3")
+        );
+        let app = packages.iter().find(|p| p.name == "app").unwrap();
+        assert!(
+            app.dependencies
+                .contains(&("string_decoder".into(), "1.3.0".into()))
+        );
+        assert!(
+            app.dependencies
+                .contains(&("cjs-width".into(), "npm:string_width@4.2.3".into()))
+        );
+        assert!(
+            app.dependencies
+                .contains(&("remote-dep".into(), "https://example.com/pkg.tgz".into()))
         );
     }
 
@@ -1218,5 +1369,33 @@ snapshots:
         assert_eq!(packages.len(), 1);
         assert_eq!(packages[0].name, "ms");
         assert_eq!(packages[0].version, "2.1.3");
+    }
+
+    #[test]
+    fn parse_rejects_bootstrap_only_or_multiple_project_lockfile_documents() {
+        let bootstrap_only = r#"
+lockfileVersion: '9.0'
+packageManagerDependencies:
+  pnpm:
+    specifier: 12.0.0
+    version: 12.0.0
+packages:
+  '@pnpm/exe@12.0.0':
+    resolution: {integrity: sha512-pnpm-exe}
+"#;
+        assert!(parse_str(bootstrap_only).is_err());
+
+        let two_projects = r#"
+lockfileVersion: '9.0'
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-a}
+---
+lockfileVersion: '9.0'
+packages:
+  b@1.0.0:
+    resolution: {integrity: sha512-b}
+"#;
+        assert!(parse_str(two_projects).is_err());
     }
 }

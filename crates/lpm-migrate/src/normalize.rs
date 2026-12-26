@@ -163,6 +163,23 @@ pub fn to_lockfile_with_registries(
         let mut dependencies = Vec::with_capacity(pkg.dependencies.len());
         let mut alias_dependencies = Vec::new();
         for (dependency, version) in pkg.dependencies {
+            if let Some(aliased) = version.strip_prefix("npm:")
+                && let Some(at_pos) = aliased
+                    .char_indices()
+                    .rev()
+                    .find(|&(i, c)| c == '@' && i > 0)
+                    .map(|(i, _)| i)
+            {
+                let real_name = &aliased[..at_pos];
+                let real_ver = &aliased[at_pos + 1..];
+                if !real_name.is_empty() && !real_ver.is_empty() {
+                    dependencies.push(format!("{dependency}@{real_ver}"));
+                    if real_name != dependency {
+                        alias_dependencies.push([dependency, real_name.to_owned()]);
+                    }
+                    continue;
+                }
+            }
             dependencies.push(format!("{dependency}@{version}"));
             if alias_targets.is_empty() {
                 continue;

@@ -2364,7 +2364,7 @@ async fn async_main(
                 access,
                 no_provenance,
                 provenance_file,
-            } = args;
+            } = *args;
             // Token expiry warnings.
             if !cli.json {
                 for warning in auth::check_token_expiry_warnings() {
@@ -2506,7 +2506,7 @@ async fn async_main(
             }
         }
         Commands::Stage(args) => {
-            let registry_args::StageArgs { command } = args;
+            let registry_args::StageArgs { command } = *args;
             if argv_has_global_registry_flag(std::env::args_os()) {
                 return Err(lpm_common::LpmError::Usage {
                     kind: lpm_common::UsageKind::ArgumentConflict,

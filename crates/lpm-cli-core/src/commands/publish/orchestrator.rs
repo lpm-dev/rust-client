@@ -905,6 +905,12 @@ fn resolve_publish_targets(
             targets.len()
         )));
     }
+    if cli_access.is_some() && targets.iter().all(|t| matches!(t, PublishTarget::Lpm)) {
+        return Err(LpmError::Publish(
+            "`--access` applies only to npm-compatible registries (pass `--npm`, `--github`, `--gitlab`, or `--registry` alongside `--access`)"
+                .into(),
+        ));
+    }
     let target_names = resolve_target_names_with_access(manifest, &targets, cli_access)?;
     let mut destinations = HashMap::with_capacity(targets.len());
     for target in &targets {
