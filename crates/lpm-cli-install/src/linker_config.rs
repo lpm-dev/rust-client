@@ -405,12 +405,54 @@ pub fn member_strict_hoist_differs_from_workspace_root(
     member_strict_hoist != root_strict_hoist
 }
 
-/// Configure `strict_hoist`, mixed-workspace virtual store isolation, and
-/// local-store reuse trust on a prepared [`lpm_linker::v2::LinkPlanV2`].
+/// Whether an existing project-local virtual store can be trusted for warm reuse
+/// without comparing every file against the global CAS object.
+///
+/// Trust requires a live `.store-id` matching a previously recorded `vs:` line
+/// in `.lpm/install-hash` (either in `project_dir`, or in the owning workspace
+/// root when `is_shared_workspace_store` is true so adding a new workspace
+/// member does not wipe already-built shared packages).
+pub fn should_trust_existing_local_store(
+    project_dir: &Path,
+    virtual_store_root: &Path,
+    is_shared_workspace_store: bool,
+) -> bool {
+    let Some(current_id) = lpm_linker::v2::read_virtual_store_id(virtual_store_root) else {
+        return false;
+    };
+    let install_hash_matches_store_id = |dir: &Path| -> bool {
+        let Ok(content) = lpm_common::read_text_file_capped(
+            &dir.join(".lpm").join("install-hash"),
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+        ) else {
+            return false;
+        };
+        content
+            .lines()
+            .find_map(|line| line.strip_prefix("vs:"))
+            .and_then(|recorded| recorded.rsplit_once(':'))
+            .is_some_and(|(_, recorded_id)| recorded_id == current_id)
+    };
+    if install_hash_matches_store_id(project_dir) {
+        return true;
+    }
+    if is_shared_workspace_store
+        && let Some(ws_root) = virtual_store_root.parent().and_then(Path::parent)
+        && ws_root != project_dir
+        && install_hash_matches_store_id(ws_root)
+    {
+        return true;
+    }
+    false
+}
+
+/// Configure `strict_hoist`, mixed-workspace virtual store isolation,
+/// local-store reuse trust, and recursive deferred pruning on a prepared
+/// [`lpm_linker::v2::LinkPlanV2`].
 pub fn configure_link_plan_for_project(
     project_dir: &Path,
     mut plan: lpm_linker::v2::LinkPlanV2,
-    trust_existing_local_store: bool,
+    allow_trust_existing_local_store: bool,
 ) -> Result<lpm_linker::v2::LinkPlanV2, lpm_common::LpmError> {
     let cli_override = current_strict_hoist_override();
     let cfg = GlobalConfig::load();
@@ -429,9 +471,16 @@ pub fn configure_link_plan_for_project(
     {
         plan = plan.with_isolated_virtual_store()?;
     }
+    let trust_existing_local_store = allow_trust_existing_local_store
+        && should_trust_existing_local_store(
+            project_dir,
+            &plan.virtual_store_root,
+            plan.is_shared_workspace_store,
+        );
     Ok(plan
         .with_strict_hoist(strict_hoist)
-        .with_trust_existing_local_store(trust_existing_local_store))
+        .with_trust_existing_local_store(trust_existing_local_store)
+        .with_deferred_store_pruning(crate::commands::install::in_recursive_install()))
 }
 
 /// Reconcile a shared workspace virtual store when a standalone (non-recursive)

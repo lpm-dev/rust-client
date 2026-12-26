@@ -280,7 +280,7 @@ impl Walk {
                         let bin_dir = path.join(".bin");
                         if bin_dir
                             .symlink_metadata()
-                            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
                         {
                             parts.push(bin_dir);
                         }

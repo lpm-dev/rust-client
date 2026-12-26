@@ -92,9 +92,11 @@ pub use self::keymap::{GraphKeyCache, KeyMap};
 pub use self::project_store::{
     PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME, PROJECT_STORE_ID_FILENAME,
     PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest, detect_foreign_package_manager,
-    ensure_virtual_store_id, is_lpm_managed_symlink, link_dir_in, link_package_dir_in,
-    project_hidden_node_modules_dir, project_link_dir, project_link_package_dir,
-    project_manifest_path, project_virtual_store_root, read_virtual_store_id,
+    ensure_virtual_store_id, finalize_deferred_isolated_store, is_lpm_managed_symlink, link_dir_in,
+    link_package_dir_in, project_hidden_node_modules_dir, project_link_dir,
+    project_link_package_dir, project_manifest_path, project_virtual_store_root,
+    prune_orphaned_local_store_entries, prune_shared_workspace_virtual_store,
+    read_virtual_store_id, reconcile_shared_workspace_hidden_fallback,
     reconcile_shared_workspace_virtual_store, resolve_installed_virtual_store_root,
     resolve_virtual_store_root, restore_pristine_project_package_dir,
 };
@@ -183,6 +185,9 @@ pub struct LinkPlanV2 {
     /// Whether already-materialized entries inside `virtual_store_root` may be
     /// reused without restaging from `~/.lpm/store/v2/objects/<sri>/`.
     pub trust_existing_local_store: bool,
+    /// When `true` (active recursive workspace transaction), defer destructive
+    /// pruning of isolated stores until after the workspace transaction commits.
+    pub defer_store_pruning: bool,
 }
 
 impl LinkPlanV2 {
@@ -229,6 +234,13 @@ impl LinkPlanV2 {
     /// reused without restaging from the immutable global store.
     pub fn with_trust_existing_local_store(mut self, trust: bool) -> Self {
         self.trust_existing_local_store = trust;
+        self
+    }
+
+    /// Defer destructive pruning of isolated project-local virtual stores
+    /// until the caller commits its workspace transaction.
+    pub fn with_deferred_store_pruning(mut self, defer: bool) -> Self {
+        self.defer_store_pruning = defer;
         self
     }
 
@@ -663,6 +675,7 @@ fn link_v2_prepare_inner(
         strict_hoist: false,
         virtual_store_ready: std::sync::Mutex::new(false),
         trust_existing_local_store: true,
+        defer_store_pruning: false,
     })
 }
 
@@ -1014,7 +1027,7 @@ fn link_v2_finalize_inner(
             self_package_name,
         )?;
     }
-    if !plan.is_shared_workspace_store {
+    if !plan.is_shared_workspace_store && !plan.defer_store_pruning {
         let active_keys: HashSet<&str> = augmented_slice
             .iter()
             .filter_map(|v2t| plan.key_map.get_for(v2t).map(|k| k.dir_name()))
@@ -1032,7 +1045,23 @@ fn link_v2_finalize_inner(
             &plan.key_map,
             plan.linker_mode,
             plan.strict_hoist,
-            true,
+            !plan.defer_store_pruning,
+        )?
+    } else if !plan.strict_hoist {
+        // Additively populate missing hidden-fallback links under the shared
+        // store so dependency lifecycle scripts running before the final
+        // workspace reconcile can resolve undeclared transitive packages.
+        static SHARED_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SHARED_FALLBACK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        project_store::reconcile_hidden_fallback_node_modules(
+            &plan.virtual_store_root,
+            augmented_slice,
+            &plan.key_map,
+            plan.linker_mode,
+            false,
+            false,
         )?
     } else {
         0
@@ -1101,6 +1130,13 @@ fn link_v2_finalize_inner(
         plan.linker_mode,
         plan.strict_hoist,
     )?;
+
+    if plan.is_shared_workspace_store && !plan.defer_store_pruning {
+        let _ = project_store::prune_orphaned_local_store_entries(
+            project_dir,
+            &plan.virtual_store_root,
+        );
+    }
 
     Ok(LinkV2FinalizeResult {
         symlinked,

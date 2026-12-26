@@ -21,11 +21,14 @@ pub(crate) fn allowed_project_reads(spec: &SandboxSpec) -> Vec<PathBuf> {
 }
 
 fn has_project_local_virtual_store(project_dir: &Path) -> bool {
+    // Fail closed if `node_modules/.lpm` exists in any form (real dir, symlink,
+    // or Windows junction) so a planted symlink can never widen `node_modules/`
+    // reads recursively.
     project_dir
         .join("node_modules")
         .join(".lpm")
         .symlink_metadata()
-        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        .is_ok()
 }
 
 /// If `package_dir` lives inside `<root>/node_modules/.lpm/<key>/node_modules/<pkg>`
@@ -84,7 +87,10 @@ fn project_reads_with_capacity(
         // sibling packages in `node_modules/.lpm/<other-key>/`. Declared
         // dependencies come from `SandboxSpec::dependency_read_dirs`.
         let bin_dir = project_dir.join("node_modules").join(".bin");
-        if bin_dir.is_dir() {
+        if bin_dir
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
+        {
             paths.push(bin_dir);
         }
     } else {

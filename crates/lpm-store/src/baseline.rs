@@ -715,13 +715,57 @@ fn read_manifest_virtual_store_root(
     local_links_root: &Path,
     manifest_path: &Path,
 ) -> Option<PathBuf> {
+    let local_nm = local_links_root.parent()?;
+    let project_dir = local_nm.parent()?;
+    if !local_nm
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+        || !local_links_root
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+    {
+        return None;
+    }
     let text = lpm_common::read_text_file_capped_nofollow(manifest_path, 16 * 1024 * 1024).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let rel = value.get("virtual_store_rel")?.as_str()?;
     if rel.is_empty() || rel == "." {
         return Some(local_links_root.to_path_buf());
     }
-    Some(normalize_lexical_path(&local_links_root.join(rel)))
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::Prefix(_)))
+    {
+        return None;
+    }
+    let candidate = normalize_lexical_path(&local_links_root.join(rel_path));
+    if candidate.file_name().and_then(|n| n.to_str()) != Some(".lpm")
+        || candidate
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            != Some("node_modules")
+    {
+        return None;
+    }
+    let candidate_nm = candidate.parent()?;
+    let candidate_root = candidate_nm.parent()?;
+    if !candidate_nm
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+        || !candidate
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+    {
+        return None;
+    }
+    // Shared virtual store must belong to an ancestor directory of `project_dir`,
+    // never an unrelated sibling project reached via `../victim/node_modules/.lpm`.
+    let canon_project = project_dir.canonicalize().ok()?;
+    let canon_root = candidate_root.canonicalize().ok()?;
+    canon_project.starts_with(&canon_root).then_some(candidate)
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {

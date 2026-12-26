@@ -875,7 +875,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
     require_locked_applied: bool,
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
-    let trust_local_store = project_dir.join(".lpm").join("install-hash").is_file();
+    let allow_trust_local_store = true;
     if current_patches.is_empty()
         || !v2_targets
             .iter()
@@ -901,7 +901,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
         let plan = crate::linker_config::configure_link_plan_for_project(
             project_dir,
             base_plan,
-            trust_local_store,
+            allow_trust_local_store,
         )?;
         let is_shared = plan.is_shared_workspace_store;
         let link_result =
@@ -941,7 +941,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     let plan = crate::linker_config::configure_link_plan_for_project(
         project_dir,
         base_plan,
-        trust_local_store,
+        allow_trust_local_store,
     )?;
 
     let target_total = plan.augmented_targets.len();

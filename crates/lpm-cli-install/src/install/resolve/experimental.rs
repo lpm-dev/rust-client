@@ -663,11 +663,10 @@ pub(in crate::install) async fn run(
                     linker_mode,
                     compatibility_bin_names,
                 )?;
-            let trust_local_store = project_dir.join(".lpm").join("install-hash").is_file();
             let plan = crate::linker_config::configure_link_plan_for_project(
                 project_dir,
                 base_plan,
-                trust_local_store,
+                true,
             )?;
             stage_timings.v2_prepare_ms = v2_prepare_start.elapsed().as_millis();
             let v2_index_start = Instant::now();
