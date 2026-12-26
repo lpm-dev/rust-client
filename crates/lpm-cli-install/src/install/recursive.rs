@@ -1128,6 +1128,25 @@ async fn run_selected_workspace_install(
             },
         );
         let has_workspace_replay_prefetch = workspace_replay_prefetch.is_some();
+        let root_selected = targets.iter().any(|target| target.kind == "root");
+        let shared_virtual_store_created =
+            if root_selected && !workspace_root.join("node_modules/.lpm").exists() {
+                let root_had_node_modules = workspace_root.join("node_modules").exists();
+                std::fs::create_dir_all(workspace_root.join("node_modules/.lpm"))
+                    .ok()
+                    .map(|()| root_had_node_modules)
+            } else {
+                None
+            };
+        let cleanup_created_shared_store = || {
+            if let Some(root_had_node_modules) = shared_virtual_store_created {
+                if !root_had_node_modules {
+                    let _ = std::fs::remove_dir_all(workspace_root.join("node_modules"));
+                } else {
+                    let _ = std::fs::remove_dir_all(workspace_root.join("node_modules/.lpm"));
+                }
+            }
+        };
         let scheduler = async {
             if has_workspace_replay_prefetch {
                 // Let the deduplicated LPT prefetch task enqueue the largest tarballs
@@ -1439,10 +1458,12 @@ async fn run_selected_workspace_install(
                         coordinator.flush_shared_warm_link_indexes();
                     })
                     .await;
-                    return Err(rollback_workspace_project_state(
+                    let rolled_back = rollback_workspace_project_state(
                         &workspace_project_state_coordinator,
                         error,
-                    ));
+                    );
+                    cleanup_created_shared_store();
+                    return Err(rolled_back);
                 }
             };
         // The prefetch takes every package in the lockfile. When every
@@ -1504,10 +1525,12 @@ async fn run_selected_workspace_install(
             {
                 Ok(result) => result,
                 Err(error) => {
-                    return Err(rollback_workspace_project_state(
+                    let rolled_back = rollback_workspace_project_state(
                         &workspace_project_state_coordinator,
                         error,
-                    ));
+                    );
+                    cleanup_created_shared_store();
+                    return Err(rolled_back);
                 }
             }
         };
@@ -1826,6 +1849,7 @@ fn spawn_workspace_target_install(
     let trust_snapshot_scope = crate::trust_snapshot::capture_spawned_scope();
     let committed_approval_scope = crate::security_approval::current_committed_approval_scope();
     let target_platform_scope = lpm_common::platform::TargetPlatform::effective();
+    let strict_hoist_scope = crate::linker_config::current_strict_hoist_override();
     let recorded_resolution = resolution_task
         .as_ref()
         .map(|(coordinator, task_index)| (Arc::clone(coordinator), *task_index));
@@ -1849,8 +1873,9 @@ fn spawn_workspace_target_install(
                 any_script_ran,
                 shared_root_route_table,
             );
-            let install =
-                lpm_common::platform::scope_target_platform(target_platform_scope, async move {
+            let install = lpm_common::platform::scope_target_platform(
+                target_platform_scope,
+                crate::linker_config::scope_strict_hoist_override(strict_hoist_scope, async move {
                     if let Some(committed_scope) = committed_approval_scope {
                         crate::security_approval::scope_committed_approval_options(
                             committed_scope,
@@ -1860,7 +1885,8 @@ fn spawn_workspace_target_install(
                     } else {
                         install.await
                     }
-                });
+                }),
+            );
             let install = crate::trust_snapshot::with_spawned_scope(
                 trust_snapshot_scope,
                 crate::engine_check::scope_shared_node_versions(

@@ -1636,9 +1636,11 @@ pub(super) async fn run_online_fetch_phase(
         let compat_bins = compatibility_bin_names.to_vec();
         let coordinator_bg = workspace_coordinator.clone();
         let target_platform = lpm_common::platform::TargetPlatform::effective();
+        let strict_hoist =
+            crate::linker_config::resolve_effective_strict_hoist_for_project(&project_dir_buf);
         let plan = tokio::task::spawn_blocking(move || {
             lpm_common::platform::with_sync_target_platform(target_platform, || {
-                match (authoritative_peer_context, coordinator_bg.as_deref()) {
+                let plan = match (authoritative_peer_context, coordinator_bg.as_deref()) {
                     (true, Some(coordinator)) => lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names_and_graph_key_cache(
                             &project_dir_buf,
                             v2_targets_pre,
@@ -1669,7 +1671,8 @@ pub(super) async fn run_online_fetch_phase(
                             linker_mode,
                             &compat_bins,
                         ),
-                }
+                }?;
+                Ok::<_, LpmError>(plan.with_strict_hoist(strict_hoist))
             })
         })
         .await

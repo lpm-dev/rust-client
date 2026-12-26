@@ -399,3 +399,88 @@ fn block_write_to_user_preferences_macos() {
         &format!("echo '<plist/>' > {}", target.display()),
     );
 }
+
+// -------- Case 8: Project-local virtual store isolation (macOS Seatbelt + Linux Landlock) --------
+
+#[cfg(unix)]
+#[test]
+fn block_read_of_env_and_sibling_packages_in_project_local_virtual_store() {
+    if !sandbox_supported(SandboxMode::Enforce) {
+        return;
+    }
+    let mut fx = SandboxFixture::new("scripted", "1.0.0").with_private_tmpdir();
+    let project = fx.project_dir.canonicalize().expect("canonical project");
+    let lpm_dir = project.join("node_modules/.lpm");
+    let pkg_dir = lpm_dir.join("scripted@1.0.0+1111111111111111/node_modules/scripted");
+    let sibling_dir = lpm_dir.join("sibling@1.0.0+2222222222222222/node_modules/sibling");
+    let dep_dir = lpm_dir.join("declared-dep@1.0.0+3333333333333333/node_modules/declared-dep");
+    let hidden_nm = lpm_dir.join("node_modules");
+
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    std::fs::create_dir_all(&dep_dir).unwrap();
+    std::fs::create_dir_all(&hidden_nm).unwrap();
+    std::fs::write(lpm_dir.join(".manifest.json"), r#"{"schema_version":1}"#).unwrap();
+
+    let env_file = project.join(".env");
+    std::fs::write(&env_file, "PROD_SECRET=hunter2\n").unwrap();
+    std::fs::write(pkg_dir.join("index.js"), "module.exports = 'self';\n").unwrap();
+    let sibling_secret = sibling_dir.join("secret.txt");
+    std::fs::write(&sibling_secret, "SIBLING_PRIVATE_DATA\n").unwrap();
+    let dep_file = dep_dir.join("index.js");
+    std::fs::write(&dep_file, "module.exports = 'dep-ok';\n").unwrap();
+
+    let dep_link = pkg_dir.parent().unwrap().join("declared-dep");
+    std::os::unix::fs::symlink(
+        "../../declared-dep@1.0.0+3333333333333333/node_modules/declared-dep",
+        &dep_link,
+    )
+    .unwrap();
+    let hidden_sibling = hidden_nm.join("sibling");
+    std::os::unix::fs::symlink(
+        "../sibling@1.0.0+2222222222222222/node_modules/sibling",
+        &hidden_sibling,
+    )
+    .unwrap();
+
+    fx.pkg_dir = pkg_dir.clone();
+    fx.project_dir = project.clone();
+    fx.spec.project_dir = project;
+    fx.spec.package_dir = pkg_dir.clone();
+    fx.spec.dependency_read_dirs = vec![dep_dir];
+    lpm_sandbox::prepare_writable_dirs(&fx.spec).expect("prepare_writable_dirs");
+
+    // 1. `<project>/.env` must be blocked.
+    assert_sandbox_blocks_read(&fx, &env_file, &format!("cat {}", env_file.display()));
+
+    // 2. Sibling package under `.lpm/<other-key>/` must be blocked.
+    assert_sandbox_blocks_read(
+        &fx,
+        &sibling_secret,
+        &format!("cat {}", sibling_secret.display()),
+    );
+
+    // 3. Sibling package via hidden private fallback `.lpm/node_modules/sibling` must be blocked.
+    let hidden_sibling_secret = hidden_sibling.join("secret.txt");
+    assert_sandbox_blocks_read(
+        &fx,
+        &hidden_sibling_secret,
+        &format!("cat {}", hidden_sibling_secret.display()),
+    );
+
+    // 4. Positive check under Enforce: package can still read its own files and declared dep via relative symlink.
+    let enforce = try_build_sandbox(fx.spec, SandboxMode::Enforce).expect("enforce");
+    let status = run_script(
+        enforce.as_ref(),
+        &pkg_dir,
+        &format!(
+            "cat {} >/dev/null && cat {}/index.js >/dev/null",
+            pkg_dir.join("index.js").display(),
+            dep_link.display(),
+        ),
+    );
+    assert!(
+        status.success(),
+        "approved package must read its own files and declared dependency under Enforce: {status:?}"
+    );
+}

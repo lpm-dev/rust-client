@@ -1449,6 +1449,39 @@ fn add_install_entries(
         },
         GROUP_INSTALL,
     ));
+    let global_strict_hoist = read_optional_bool(global, "strict-hoist", global_path)?;
+    let npmrc_hoist = {
+        let home = lpm_common::npm_home_dir();
+        lpm_registry::NpmrcConfig::read_setting(project_dir_for_verify, home.as_deref(), "hoist")
+            .and_then(|raw| {
+                if raw.eq_ignore_ascii_case("false") {
+                    Some(true)
+                } else if raw.eq_ignore_ascii_case("true") {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+    };
+    let strict_hoist = lpm
+        .and_then(|lpm| lpm.strict_hoist)
+        .or(npmrc_hoist)
+        .or(global_strict_hoist)
+        .unwrap_or(false);
+    entries.push(EffectiveConfigEntry::new(
+        "strict-hoist",
+        strict_hoist,
+        if lpm.and_then(|lpm| lpm.strict_hoist).is_some() {
+            PACKAGE_JSON_SOURCE
+        } else if npmrc_hoist.is_some() {
+            ".npmrc"
+        } else if global_strict_hoist.is_some() {
+            user_source
+        } else {
+            DEFAULT_SOURCE
+        },
+        GROUP_INSTALL,
+    ));
     let global_auto_peers = read_optional_bool(global, "auto-install-peers", global_path)?;
     let auto_peers = lpm
         .and_then(|lpm| lpm.auto_install_peers)

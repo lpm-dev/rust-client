@@ -757,7 +757,7 @@ console.log('global-firewall-tool');
     );
     let store_root = project.home().join(".lpm/store");
     assert!(
-        store_root.join("v2/links").is_dir(),
+        store_root.join("v2/objects").is_dir(),
         "successful global installs must use the default v2 virtual store"
     );
     assert!(

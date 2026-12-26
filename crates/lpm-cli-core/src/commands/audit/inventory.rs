@@ -188,6 +188,18 @@ pub(crate) fn find_project_baseline_by_identity(
                         .as_deref()
                         .and_then(|integrity| global.lookup_shared_by_integrity(integrity))
                         .map(Arc::clone)
+                })
+                .or_else(|| {
+                    let integrity = package.integrity.as_deref()?;
+                    lpm_store::find_installed_package_baseline_by_identity(
+                        lpm_root,
+                        &package.name,
+                        &package.version,
+                        Some(integrity),
+                    )
+                    .ok()
+                    .flatten()
+                    .map(Arc::new)
                 });
         }
     }
@@ -206,6 +218,16 @@ pub(crate) fn find_project_baseline_by_identity(
         &package.version,
         package.integrity.as_deref(),
     )
+    .or_else(|| {
+        lpm_store::find_installed_package_baseline_by_identity(
+            lpm_root,
+            &package.name,
+            &package.version,
+            package.integrity.as_deref(),
+        )
+        .ok()
+        .flatten()
+    })
     .map(Arc::new)
 }
 

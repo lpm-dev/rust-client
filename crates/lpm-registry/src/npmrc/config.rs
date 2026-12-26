@@ -64,6 +64,9 @@ pub struct NpmrcConfig {
     pub project_engine_strict: Option<TaggedBool>,
     /// `engine-strict=true|false` parsed from non-project `.npmrc` layers (user / global).
     pub user_engine_strict: Option<TaggedBool>,
+    /// `hoist=true|false` parsed across merged `.npmrc` layers (`hoist=false` disables
+    /// the hidden private fallback `node_modules/.lpm/node_modules/`).
+    pub hoist: Option<TaggedBool>,
 
     /// Raw auth state across all merged layers, indexed by origin. Each
     /// `AuthBuffer` holds tagged subkeys (value + source label + line)
@@ -291,6 +294,9 @@ impl NpmrcConfig {
         }
         if other.user_engine_strict.is_some() {
             self.user_engine_strict = other.user_engine_strict;
+        }
+        if other.hoist.is_some() {
+            self.hoist = other.hoist;
         }
         let unknown_capacity =
             lpm_common::NPMRC_DIAGNOSTIC_LIMIT.saturating_sub(self.unknown_configs.len());

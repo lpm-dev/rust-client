@@ -193,9 +193,7 @@ impl V2BaselineIndex {
     pub fn for_project(project_dir: &Path, lpm_root: &lpm_common::LpmRoot) -> Self {
         PROJECT_INDEX_BUILDS.fetch_add(1, Ordering::Relaxed);
         let mut merged = Self::default();
-        for version in [crate::StoreVersion::V2, crate::StoreVersion::V3] {
-            let store = crate::v2::Store::from_lpm_root_for_version(lpm_root, version);
-            let partial = Self::for_project_store(project_dir, &store);
+        let mut merge_partial = |partial: Self| {
             for (key, baseline) in partial.by_coords {
                 merged.by_coords.entry(key).or_insert(baseline);
             }
@@ -223,15 +221,52 @@ impl V2BaselineIndex {
                     .entry(key)
                     .or_insert(graph_digest);
             }
+        };
+
+        let local_links_root = project_dir.join("node_modules").join(".lpm");
+        let manifest_path = local_links_root.join(".manifest.json");
+        if manifest_path.is_file() {
+            let resolved_links_root =
+                read_manifest_virtual_store_root(&local_links_root, &manifest_path)
+                    .unwrap_or_else(|| local_links_root.clone());
+            let active_version = crate::StoreVersion::from_env();
+            let store_versions: [crate::StoreVersion; 2] = match active_version {
+                crate::StoreVersion::V3 => [crate::StoreVersion::V3, crate::StoreVersion::V2],
+                _ => [crate::StoreVersion::V2, crate::StoreVersion::V3],
+            };
+            for version in store_versions {
+                let store = crate::v2::Store::from_lpm_root_for_version(lpm_root, version);
+                merge_partial(Self::for_project_links_root(
+                    project_dir,
+                    &resolved_links_root,
+                    &store,
+                    false,
+                ));
+            }
+        }
+
+        for version in [crate::StoreVersion::V2, crate::StoreVersion::V3] {
+            let store = crate::v2::Store::from_lpm_root_for_version(lpm_root, version);
+            let links_root = store.paths().links_root();
+            merge_partial(Self::for_project_links_root(
+                project_dir,
+                &links_root,
+                &store,
+                true,
+            ));
         }
         merged
     }
 
-    fn for_project_store(project_dir: &Path, store_v2: &crate::v2::Store) -> Self {
+    fn for_project_links_root(
+        project_dir: &Path,
+        links_root: &Path,
+        store_v2: &crate::v2::Store,
+        check_store_privacy: bool,
+    ) -> Self {
         use {HashSet, VecDeque};
 
-        let links_root = store_v2.paths().links_root();
-        if let Err(error) = keep_tiers_private(store_v2) {
+        if check_store_privacy && let Err(error) = keep_tiers_private(store_v2) {
             tracing::warn!(
                 "not reading installed packages from {}: {error}",
                 links_root.display()
@@ -262,7 +297,7 @@ impl V2BaselineIndex {
                 let symlink_path = entry.path();
                 seed_project_link_dir(
                     &symlink_path,
-                    &links_root,
+                    links_root,
                     canonical_links_root.as_deref(),
                     &compatibility_root,
                     canonical_compatibility_root.as_deref(),
@@ -291,7 +326,7 @@ impl V2BaselineIndex {
                     for scope_entry in scope_entries.flatten() {
                         seed_project_link_dir(
                             &scope_entry.path(),
-                            &links_root,
+                            links_root,
                             canonical_links_root.as_deref(),
                             &compatibility_root,
                             canonical_compatibility_root.as_deref(),
@@ -365,7 +400,7 @@ impl V2BaselineIndex {
             }
             let canonical_pkg_dir = canonicalize_under_links_root(
                 &baseline.package_dir,
-                &links_root,
+                links_root,
                 canonical_links_root.as_deref(),
             );
             if canonical_pkg_dir != baseline.package_dir {
@@ -644,10 +679,12 @@ fn seed_project_link_dir(
     let target = if target.is_absolute() {
         target
     } else {
-        symlink_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(target)
+        normalize_lexical_path(
+            &symlink_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(target),
+        )
     };
     let link_dir = link_dir_under_root(&target, links_root)
         .or_else(|| canonical_links_root.and_then(|root| link_dir_under_root(&target, root)))
@@ -671,6 +708,34 @@ fn seed_project_link_dir(
     {
         to_visit.push_back(link_dir);
     }
+}
+
+fn read_manifest_virtual_store_root(
+    local_links_root: &Path,
+    manifest_path: &Path,
+) -> Option<PathBuf> {
+    let text = lpm_common::read_text_file_capped_nofollow(manifest_path, 16 * 1024 * 1024).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let rel = value.get("virtual_store_rel")?.as_str()?;
+    if rel.is_empty() || rel == "." {
+        return Some(local_links_root.to_path_buf());
+    }
+    Some(normalize_lexical_path(&local_links_root.join(rel)))
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn link_dir_under_root(target: &Path, root: &Path) -> Option<PathBuf> {
@@ -859,9 +924,12 @@ fn find_installed_package_baseline_impl(
         let store_v2 = crate::v2::Store::from_lpm_root_for_version(lpm_root, store_version);
         keep_tiers_private(&store_v2).map_err(|error| LpmError::Store(error.to_string()))?;
         let links_root = store_v2.paths().links_root();
-        let read_dir = match std::fs::read_dir(&links_root) {
-            Ok(read_dir) => read_dir,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+        let mut selected: Option<InstalledPackageBaseline> = None;
+        let mut selected_link_dir: Option<PathBuf> = None;
+        let mut invalid_object: Option<PathBuf> = None;
+        let links_read_dir = match std::fs::read_dir(&links_root) {
+            Ok(read_dir) => Some(read_dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(LpmError::Store(format!(
                     "failed to enumerate virtual-store links root at {}: {error}",
@@ -869,69 +937,68 @@ fn find_installed_package_baseline_impl(
                 )));
             }
         };
-        let mut selected: Option<InstalledPackageBaseline> = None;
-        let mut selected_link_dir: Option<PathBuf> = None;
-        let mut invalid_object: Option<PathBuf> = None;
-        for entry in read_dir.flatten() {
-            let entry_name = entry.file_name();
-            let Some(entry_name) = entry_name.to_str() else {
-                continue;
-            };
-            if !entry_name.starts_with(&entry_prefix) {
-                continue;
-            }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() || !file_type.is_dir() {
-                continue;
-            }
-            let link_dir = entry.path();
-            let Ok(meta) = crate::v2::LinkMeta::read_from(&link_dir) else {
-                continue;
-            };
-            if meta.name != name
-                || meta.version != version
-                || expected_integrity.is_some_and(|expected| meta.source_sri != expected)
-            {
-                continue;
-            }
-            let package_dir = link_dir.join("node_modules").join(name);
-            if !is_real_directory(&package_dir) {
-                continue;
-            }
-            let pristine_dir = match store_v2.paths().resolved_object_dir(&meta.source_sri) {
-                Ok(path) if is_real_directory(&path) => path,
-                Ok(path) => {
-                    invalid_object.get_or_insert(path);
+        if let Some(read_dir) = links_read_dir {
+            for entry in read_dir.flatten() {
+                let entry_name = entry.file_name();
+                let Some(entry_name) = entry_name.to_str() else {
+                    continue;
+                };
+                if !entry_name.starts_with(&entry_prefix) {
                     continue;
                 }
-                Err(_) => {
-                    invalid_object
-                        .get_or_insert_with(|| store_v2.paths().root().join(&meta.object_path));
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() || !file_type.is_dir() {
                     continue;
                 }
-            };
-            if reject_ambiguous_identity
-                && selected
+                let link_dir = entry.path();
+                let Ok(meta) = crate::v2::LinkMeta::read_from(&link_dir) else {
+                    continue;
+                };
+                if meta.name != name
+                    || meta.version != version
+                    || expected_integrity.is_some_and(|expected| meta.source_sri != expected)
+                {
+                    continue;
+                }
+                let package_dir = link_dir.join("node_modules").join(name);
+                if !is_real_directory(&package_dir) {
+                    continue;
+                }
+                let pristine_dir = match store_v2.paths().resolved_object_dir(&meta.source_sri) {
+                    Ok(path) if is_real_directory(&path) => path,
+                    Ok(path) => {
+                        invalid_object.get_or_insert(path);
+                        continue;
+                    }
+                    Err(_) => {
+                        invalid_object
+                            .get_or_insert_with(|| store_v2.paths().root().join(&meta.object_path));
+                        continue;
+                    }
+                };
+                if reject_ambiguous_identity
+                    && selected
+                        .as_ref()
+                        .is_some_and(|current| current.integrity != meta.source_sri)
+                {
+                    return Err(ambiguous_identity_error());
+                }
+                if selected_link_dir
                     .as_ref()
-                    .is_some_and(|current| current.integrity != meta.source_sri)
-            {
-                return Err(ambiguous_identity_error());
+                    .is_some_and(|current| current <= &link_dir)
+                {
+                    continue;
+                }
+                selected_link_dir = Some(link_dir);
+                selected = Some(InstalledPackageBaseline {
+                    package_dir,
+                    pristine_dir,
+                    integrity: meta.source_sri,
+                    layout: PackageBaselineLayout::V2,
+                });
             }
-            if selected_link_dir
-                .as_ref()
-                .is_some_and(|current| current <= &link_dir)
-            {
-                continue;
-            }
-            selected_link_dir = Some(link_dir);
-            selected = Some(InstalledPackageBaseline {
-                package_dir,
-                pristine_dir,
-                integrity: meta.source_sri,
-                layout: PackageBaselineLayout::V2,
-            });
         }
         if let Some(selected) = selected {
             if !reject_ambiguous_identity {
@@ -952,6 +1019,83 @@ fn find_installed_package_baseline_impl(
                 "virtual-store baseline object is missing or unsafe at {}",
                 path.display()
             )));
+        }
+
+        // Under project-local virtual stores, packages live in `v2/objects/<sri>/`
+        // rather than a global `v2/links/` tier. Consult the immutable objects tier
+        // when no global link entry matched.
+        if let Some(expected_sri) = expected_integrity {
+            if let Ok(object_dir) = store_v2.paths().resolved_object_dir(expected_sri)
+                && is_real_directory(&object_dir)
+                && object_dir_matches_coords(&object_dir, name, version)
+            {
+                let candidate = InstalledPackageBaseline {
+                    package_dir: object_dir.clone(),
+                    pristine_dir: object_dir,
+                    integrity: expected_sri.to_string(),
+                    layout: PackageBaselineLayout::V2,
+                };
+                if !reject_ambiguous_identity {
+                    return Ok(Some(candidate));
+                }
+                if selected_across_stores
+                    .as_ref()
+                    .is_some_and(|current| current.integrity != candidate.integrity)
+                {
+                    return Err(ambiguous_identity_error());
+                }
+                selected_across_stores.get_or_insert(candidate);
+            }
+        } else if let Ok(object_entries) = std::fs::read_dir(store_v2.paths().objects_root()) {
+            let mut selected_object: Option<InstalledPackageBaseline> = None;
+            let mut selected_object_dir: Option<PathBuf> = None;
+            for entry in object_entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() || !file_type.is_dir() {
+                    continue;
+                }
+                let object_dir = entry.path();
+                let Some(integrity) = read_stored_integrity(&object_dir) else {
+                    continue;
+                };
+                if !object_dir_matches_coords(&object_dir, name, version) {
+                    continue;
+                }
+                if reject_ambiguous_identity
+                    && selected_object
+                        .as_ref()
+                        .is_some_and(|current| current.integrity != integrity)
+                {
+                    return Err(ambiguous_identity_error());
+                }
+                if selected_object_dir
+                    .as_ref()
+                    .is_some_and(|current| current <= &object_dir)
+                {
+                    continue;
+                }
+                selected_object_dir = Some(object_dir.clone());
+                selected_object = Some(InstalledPackageBaseline {
+                    package_dir: object_dir.clone(),
+                    pristine_dir: object_dir,
+                    integrity,
+                    layout: PackageBaselineLayout::V2,
+                });
+            }
+            if let Some(candidate) = selected_object {
+                if !reject_ambiguous_identity {
+                    return Ok(Some(candidate));
+                }
+                if selected_across_stores
+                    .as_ref()
+                    .is_some_and(|current| current.integrity != candidate.integrity)
+                {
+                    return Err(ambiguous_identity_error());
+                }
+                selected_across_stores.get_or_insert(candidate);
+            }
         }
     }
 
@@ -984,6 +1128,20 @@ fn find_installed_package_baseline_impl(
         }));
     }
     Ok(selected_across_stores)
+}
+
+fn object_dir_matches_coords(object_dir: &Path, name: &str, version: &str) -> bool {
+    let Ok(bytes) = lpm_common::read_file_capped(
+        &object_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value.get("name").and_then(|v| v.as_str()) == Some(name)
+        && value.get("version").and_then(|v| v.as_str()) == Some(version)
 }
 
 /// Resolve the virtual-store baseline for a single materialized package directory
@@ -1272,6 +1430,30 @@ fn link_entry_for_write(
             package_dir: entry.package_dir,
         }));
     }
+    if let Some(entry) = project_local_link_entry_for_package_dir(package_dir) {
+        for store_version in [crate::StoreVersion::V2, crate::StoreVersion::V3] {
+            let store = crate::v2::Store::from_lpm_root_for_version(lpm_root, store_version);
+            if store
+                .paths()
+                .resolved_object_dir(&entry.meta.source_sri)
+                .is_ok_and(|path| is_real_directory(&path))
+            {
+                return Ok(Some(LinkEntryForWrite {
+                    store,
+                    link_dir: entry.link_dir,
+                    meta: entry.meta,
+                    package_dir: entry.package_dir,
+                }));
+            }
+        }
+        let store = crate::v2::Store::from_lpm_root_for_version(lpm_root, crate::StoreVersion::V2);
+        return Ok(Some(LinkEntryForWrite {
+            store,
+            link_dir: entry.link_dir,
+            meta: entry.meta,
+            package_dir: entry.package_dir,
+        }));
+    }
     Ok(None)
 }
 
@@ -1280,7 +1462,37 @@ fn link_entry_for_package_dir(
     package_dir: &Path,
 ) -> Option<LinkEntryForPackage> {
     let links_root = store.paths().links_root();
-    let link_dir = link_dir_from_target(package_dir, &links_root)?;
+    if let Some(link_dir) = link_dir_from_target(package_dir, &links_root) {
+        return read_verified_link_entry(link_dir, package_dir);
+    }
+    project_local_link_entry_for_package_dir(package_dir)
+}
+
+fn project_local_link_entry_for_package_dir(package_dir: &Path) -> Option<LinkEntryForPackage> {
+    let link_dir = project_local_link_dir_from_target(package_dir)?;
+    read_verified_link_entry(link_dir, package_dir)
+}
+
+fn project_local_link_dir_from_target(package_dir: &Path) -> Option<PathBuf> {
+    for ancestor in package_dir.ancestors() {
+        let Some(parent) = ancestor.parent() else {
+            continue;
+        };
+        if parent.file_name() == Some(std::ffi::OsStr::new(".lpm"))
+            && parent.parent().and_then(Path::file_name)
+                == Some(std::ffi::OsStr::new("node_modules"))
+            && ancestor
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| !name.starts_with('.') && name != "node_modules")
+        {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+fn read_verified_link_entry(link_dir: PathBuf, package_dir: &Path) -> Option<LinkEntryForPackage> {
     let meta = crate::v2::LinkMeta::read_from(&link_dir).ok()?;
     let expected_package_dir = link_dir.join("node_modules").join(&meta.name);
     if !is_real_directory(&expected_package_dir) {

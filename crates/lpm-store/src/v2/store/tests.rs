@@ -13720,14 +13720,13 @@ fn force_reverify_atomically_replaces_tampered_object_and_rejects_corrupt_offlin
 
     // 1. Offline force_reverify without fresh extract must fail closed.
     let force_store = store
-        .clone()
         .with_warm_link_index_bypassed(true)
         .with_force_reverify(true);
     let offline_err = force_store
         .populate_link_entry(LinkEntryRequest {
             graph_key: Arc::clone(&key),
             source_sri: sri.clone(),
-            object_dir: obj_path.clone(),
+            object_dir: obj_path,
             deps: vec![],
             platform: Arc::new(sample_meta_platform()),
         })

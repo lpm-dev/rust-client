@@ -412,6 +412,14 @@ pub(crate) struct CiArgs {
     )]
     pub(crate) no_strict_peer_dependencies: bool,
 
+    /// Disable the hidden private fallback `node_modules/.lpm/node_modules/`.
+    #[arg(long, id = "ci_strict_hoist", conflicts_with = "ci_no_strict_hoist")]
+    pub(crate) strict_hoist: bool,
+
+    /// Keep the hidden private fallback `node_modules/.lpm/node_modules/` enabled.
+    #[arg(long, id = "ci_no_strict_hoist", conflicts_with = "ci_strict_hoist")]
+    pub(crate) no_strict_hoist: bool,
+
     /// Override the minimumReleaseAge cooldown for this install only.
     #[arg(long, value_name = "DUR")]
     pub(crate) min_release_age: Option<String>,

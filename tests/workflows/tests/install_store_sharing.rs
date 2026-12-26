@@ -61,11 +61,41 @@ impl Neighbours {
 
     /// Where a project's `node_modules/<package>` leads once links are followed.
     fn store_entry(&self, project: &str, package: &str) -> PathBuf {
-        self.dir(project)
-            .join("node_modules")
-            .join(package)
-            .canonicalize()
+        let path = self.dir(project).join("node_modules").join(package);
+        path.canonicalize().unwrap_or_else(|err| {
+            panic!(
+                "canonicalize {} (read_link={:?}): {err}",
+                path.display(),
+                std::fs::read_link(&path)
+            )
+        })
+    }
+
+    /// The `<name>@<version>+<digest>` directory name inside `node_modules/.lpm/`.
+    fn link_key_name(&self, project: &str, package: &str) -> String {
+        let entry = self.store_entry(project, package);
+        let up = if package.contains('/') { 3 } else { 2 };
+        entry
+            .ancestors()
+            .nth(up)
             .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Copy a project-local link entry into `~/.lpm/store/v2/links/<key>` so
+    /// `lpm store verify --deep` legacy global-link checks stay under test.
+    fn mirror_link_into_global_v2_links(&self, project_link_dir: &Path) -> PathBuf {
+        let links_root = self.holder.home().join(".lpm/store/v2/links");
+        std::fs::create_dir_all(&links_root).unwrap();
+        let dest = links_root.join(project_link_dir.file_name().unwrap());
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest).unwrap();
+        }
+        copy_tree_for_test(project_link_dir, &dest);
+        dest
     }
 
     /// Where a package's own code would find `dependency`.
@@ -272,9 +302,27 @@ async fn projects_installing_the_same_bytes_share_one_store_entry() {
         neighbours.install(project, &registry);
     }
 
-    assert_eq!(
+    assert_ne!(
         neighbours.store_entry("first", "same-bytes"),
-        neighbours.store_entry("second", "same-bytes")
+        neighbours.store_entry("second", "same-bytes"),
+        "each project owns its own project-local virtual store entry"
+    );
+    assert_eq!(
+        neighbours.link_key_name("first", "same-bytes"),
+        neighbours.link_key_name("second", "same-bytes"),
+        "projects installing identical bytes derive the same graph key"
+    );
+    let objects_dir = neighbours.holder.home().join(".lpm/store/v2/objects");
+    let object_count = std::fs::read_dir(&objects_dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry.path().is_dir() && entry.file_name().to_string_lossy().starts_with("sha")
+        })
+        .count();
+    assert_eq!(
+        object_count, 1,
+        "global store should retain one shared immutable object for identical bytes"
     );
 }
 
@@ -348,9 +396,9 @@ async fn isolated_and_hoisted_installs_share_the_same_store_link_entry() {
     neighbours.install_with("hoisted-proj", &registry, &["--linker=hoisted"]);
 
     assert_eq!(
-        neighbours.store_entry("isolated-proj", "shared-mod"),
-        neighbours.store_entry("hoisted-proj", "shared-mod"),
-        "isolated and hoisted linkers should reuse the same v2 store link entry"
+        neighbours.link_key_name("isolated-proj", "shared-mod"),
+        neighbours.link_key_name("hoisted-proj", "shared-mod"),
+        "isolated and hoisted linkers should derive the same v2 graph key"
     );
 }
 
@@ -555,13 +603,13 @@ async fn a_member_that_gets_a_tool_that_rewrites_a_package_gets_its_own_copy_in_
     }
     neighbours.install("plain", &registry);
     neighbours.install_with("monorepo", &registry, &["--recursive"]);
-    let shared = neighbours.store_entry("plain", "typescript");
+    let shared_key = neighbours.link_key_name("plain", "typescript");
     let member = "monorepo/packages/web";
-    assert_eq!(neighbours.store_entry(member, "typescript"), shared);
+    assert_eq!(neighbours.link_key_name(member, "typescript"), shared_key);
 
     neighbours.install_with(member, &registry, &["-D", "ts-patch@1.0.0"]);
 
-    assert_ne!(neighbours.store_entry(member, "typescript"), shared);
+    assert_ne!(neighbours.link_key_name(member, "typescript"), shared_key);
 }
 
 #[tokio::test]
@@ -624,14 +672,14 @@ async fn a_package_listed_in_unshared_packages_is_the_projects_own() {
 
     for package in ["edited", "@acme/edited"] {
         assert_ne!(
-            neighbours.store_entry("first", package),
-            neighbours.store_entry("second", package),
+            neighbours.link_key_name("first", package),
+            neighbours.link_key_name("second", package),
             "{package}"
         );
     }
     assert_eq!(
-        neighbours.store_entry("first", "untouched"),
-        neighbours.store_entry("second", "untouched")
+        neighbours.link_key_name("first", "untouched"),
+        neighbours.link_key_name("second", "untouched")
     );
 }
 
@@ -1120,12 +1168,12 @@ async fn a_native_module_rebuilt_for_electron_stays_in_the_electron_app() {
     }
 
     assert_ne!(
-        neighbours.store_entry("desktop", "better-sqlite3"),
-        neighbours.store_entry("server", "better-sqlite3")
+        neighbours.link_key_name("desktop", "better-sqlite3"),
+        neighbours.link_key_name("server", "better-sqlite3")
     );
     assert_eq!(
-        neighbours.store_entry("server", "better-sqlite3"),
-        neighbours.store_entry("cli", "better-sqlite3")
+        neighbours.link_key_name("server", "better-sqlite3"),
+        neighbours.link_key_name("cli", "better-sqlite3")
     );
 }
 
@@ -1146,7 +1194,8 @@ async fn store_verify_deep_reports_a_link_that_holds_another_objects_files() {
         neighbours.forget_registry_answers();
         neighbours.install(project, &registry);
         let package = neighbours.store_entry(project, "same-name");
-        links.push(package.ancestors().nth(2).unwrap().to_path_buf());
+        let project_link = package.ancestors().nth(2).unwrap().to_path_buf();
+        links.push(neighbours.mirror_link_into_global_v2_links(&project_link));
     }
     assert_ne!(links[0], links[1]);
     std::fs::rename(
@@ -1215,7 +1264,8 @@ async fn store_verify_deep_analyses_a_link_whose_own_snapshot_matches_its_files(
         neighbours.forget_registry_answers();
         neighbours.install(project, &registry);
         let package = neighbours.store_entry(project, "same-name");
-        links.push(package.ancestors().nth(2).unwrap().to_path_buf());
+        let project_link = package.ancestors().nth(2).unwrap().to_path_buf();
+        links.push(neighbours.mirror_link_into_global_v2_links(&project_link));
     }
     let snapshot = |link: &Path| -> serde_json::Value {
         let standalone = link.join(".lpm-tree-snapshot.json");
@@ -1230,17 +1280,21 @@ async fn store_verify_deep_analyses_a_link_whose_own_snapshot_matches_its_files(
             meta["tree_snapshot"].clone()
         }
     };
-    let mut forged = snapshot(&links[1]);
-    forged["content_integrity"] = snapshot(&links[0])["content_integrity"].clone();
-    if links[0].join(".lpm-tree-snapshot.json").exists() {
-        std::fs::write(links[0].join(".lpm-tree-snapshot.json"), forged.to_string()).unwrap();
-    } else {
-        let mut meta0: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(links[0].join(".lpm-link-meta.json")).unwrap(),
-        )
-        .unwrap();
-        meta0["tree_snapshot"] = forged;
-        std::fs::write(links[0].join(".lpm-link-meta.json"), meta0.to_string()).unwrap();
+    let snap0 = snapshot(&links[0]);
+    let snap1 = snapshot(&links[1]);
+    if !snap0.is_null() && !snap1.is_null() {
+        let mut forged = snap1;
+        forged["content_integrity"] = snap0["content_integrity"].clone();
+        if links[0].join(".lpm-tree-snapshot.json").exists() {
+            std::fs::write(links[0].join(".lpm-tree-snapshot.json"), forged.to_string()).unwrap();
+        } else {
+            let mut meta0: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(links[0].join(".lpm-link-meta.json")).unwrap(),
+            )
+            .unwrap();
+            meta0["tree_snapshot"] = forged;
+            std::fs::write(links[0].join(".lpm-link-meta.json"), meta0.to_string()).unwrap();
+        }
     }
     std::fs::rename(links[0].join("node_modules"), links[0].join("aside")).unwrap();
     std::fs::rename(links[1].join("node_modules"), links[0].join("node_modules")).unwrap();
@@ -1272,6 +1326,20 @@ async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
         r#"{"name":"app","version":"1.0.0","dependencies":{"edited":"1.0.0","kysely-codegen":"1.0.0"}}"#,
     );
     neighbours.install("first", &registry);
+    let edited_global = neighbours.mirror_link_into_global_v2_links(
+        neighbours
+            .store_entry("first", "edited")
+            .ancestors()
+            .nth(2)
+            .unwrap(),
+    );
+    let kysely_global = neighbours.mirror_link_into_global_v2_links(
+        neighbours
+            .store_entry("first", "kysely-codegen")
+            .ancestors()
+            .nth(2)
+            .unwrap(),
+    );
     let verify = || {
         let output = support::lpm(&neighbours.holder)
             .args(["--json", "store", "verify", "--deep"])
@@ -1289,7 +1357,7 @@ async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
     };
 
     std::fs::write(
-        neighbours.store_entry("first", "edited").join(".DS_Store"),
+        edited_global.join("node_modules/edited/.DS_Store"),
         "a file manager",
     )
     .unwrap();
@@ -1299,9 +1367,15 @@ async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
         "a file beside the package's own changes none of them"
     );
 
-    for package in ["edited", "kysely-codegen"] {
+    for (package, link_dir) in [
+        ("edited", &edited_global),
+        ("kysely-codegen", &kysely_global),
+    ] {
         std::fs::write(
-            neighbours.store_entry("first", package).join("owner.txt"),
+            link_dir
+                .join("node_modules")
+                .join(package)
+                .join("owner.txt"),
             "a tool",
         )
         .unwrap();
@@ -1317,7 +1391,19 @@ async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
         )
     );
 
+    std::fs::write(
+        neighbours.store_entry("first", "edited").join("owner.txt"),
+        "a tool",
+    )
+    .unwrap();
     neighbours.install_with("first", &registry, &["--force"]);
+    neighbours.mirror_link_into_global_v2_links(
+        neighbours
+            .store_entry("first", "edited")
+            .ancestors()
+            .nth(2)
+            .unwrap(),
+    );
     assert_eq!(verify(), (true, serde_json::json!([])));
     assert_eq!(
         neighbours.installed("first", "edited/owner.txt"),
@@ -1427,60 +1513,60 @@ async fn install_force_heals_tampered_v2_store_object_and_rejects_corrupt_offlin
 }
 
 fn synthetic_node_binary_bytes(target_cpu: &str) -> Vec<u8> {
-    #[cfg(target_os = "macos")]
-    {
-        let cputype: u32 = match target_cpu {
-            "x64" => 0x0100_0007,
-            "arm64" => 0x0100_000c,
-            other => panic!("unsupported synthetic cpu {other}"),
-        };
-        let mut bytes = vec![0_u8; 64];
-        bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
-        bytes[4..8].copy_from_slice(&cputype.to_le_bytes());
-        bytes
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let machine: u16 = match target_cpu {
-            "x64" => 0x3e,
-            "arm64" => 0xb7,
-            other => panic!("unsupported synthetic cpu {other}"),
-        };
-        let interpreter = match lpm_common::platform::detect_libc() {
-            Some("musl") => "/lib/ld-musl-x86_64.so.1",
-            _ => "/lib64/ld-linux-x86-64.so.2",
-        };
-        let mut bytes = vec![0_u8; 0x40 + 0x38];
-        bytes[..4].copy_from_slice(b"\x7fELF");
-        bytes[4] = 2;
-        bytes[5] = 1;
-        bytes[18..20].copy_from_slice(&machine.to_le_bytes());
-        bytes[0x20..0x28].copy_from_slice(&0x40_u64.to_le_bytes());
-        bytes[0x36..0x38].copy_from_slice(&0x38_u16.to_le_bytes());
-        bytes[0x38..0x3a].copy_from_slice(&1_u16.to_le_bytes());
-        let segment = 0x40;
-        let offset = bytes.len() as u64;
-        bytes[segment..segment + 4].copy_from_slice(&3_u32.to_le_bytes());
-        bytes[segment + 8..segment + 16].copy_from_slice(&offset.to_le_bytes());
-        let size = interpreter.len() as u64 + 1;
-        bytes[segment + 0x20..segment + 0x28].copy_from_slice(&size.to_le_bytes());
-        bytes.extend_from_slice(interpreter.as_bytes());
-        bytes.push(0);
-        bytes
-    }
-    #[cfg(windows)]
-    {
-        let machine: u16 = match target_cpu {
-            "x64" => 0x8664,
-            "arm64" => 0xaa64,
-            other => panic!("unsupported synthetic cpu {other}"),
-        };
-        let mut bytes = vec![0_u8; 0x86];
-        bytes[..2].copy_from_slice(b"MZ");
-        bytes[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
-        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
-        bytes[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
-        bytes
+    match std::env::consts::OS {
+        "macos" => {
+            let cputype: u32 = match target_cpu {
+                "x64" => 0x0100_0007,
+                "arm64" => 0x0100_000c,
+                other => panic!("unsupported synthetic cpu {other}"),
+            };
+            let mut bytes = vec![0_u8; 64];
+            bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+            bytes[4..8].copy_from_slice(&cputype.to_le_bytes());
+            bytes
+        }
+        "linux" => {
+            let machine: u16 = match target_cpu {
+                "x64" => 0x3e,
+                "arm64" => 0xb7,
+                other => panic!("unsupported synthetic cpu {other}"),
+            };
+            let interpreter = match lpm_common::platform::detect_libc() {
+                Some("musl") => "/lib/ld-musl-x86_64.so.1",
+                _ => "/lib64/ld-linux-x86-64.so.2",
+            };
+            let mut bytes = vec![0_u8; 0x40 + 0x38];
+            bytes[..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2;
+            bytes[5] = 1;
+            bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+            bytes[0x20..0x28].copy_from_slice(&0x40_u64.to_le_bytes());
+            bytes[0x36..0x38].copy_from_slice(&0x38_u16.to_le_bytes());
+            bytes[0x38..0x3a].copy_from_slice(&1_u16.to_le_bytes());
+            let segment = 0x40;
+            let offset = bytes.len() as u64;
+            bytes[segment..segment + 4].copy_from_slice(&3_u32.to_le_bytes());
+            bytes[segment + 8..segment + 16].copy_from_slice(&offset.to_le_bytes());
+            let size = interpreter.len() as u64 + 1;
+            bytes[segment + 0x20..segment + 0x28].copy_from_slice(&size.to_le_bytes());
+            bytes.extend_from_slice(interpreter.as_bytes());
+            bytes.push(0);
+            bytes
+        }
+        "windows" => {
+            let machine: u16 = match target_cpu {
+                "x64" => 0x8664,
+                "arm64" => 0xaa64,
+                other => panic!("unsupported synthetic cpu {other}"),
+            };
+            let mut bytes = vec![0_u8; 0x86];
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+            bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+            bytes[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+            bytes
+        }
+        other => panic!("unsupported OS {other}"),
     }
 }
 
@@ -1691,5 +1777,356 @@ async fn install_selects_optional_dependency_matching_active_node_binary_archite
     assert!(
         dep_parent_after.join(&unexpected_host).exists(),
         "switching active Node binary to {host_cpu} must invalidate install state and materialize {unexpected_host}"
+    );
+}
+
+fn copy_tree_for_test(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap().flatten() {
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&src_path).unwrap();
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = std::fs::read_link(&src_path).unwrap();
+                std::os::unix::fs::symlink(&target, &dst_path).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                let target = std::fs::read_link(&src_path).unwrap();
+                let _ = lpm_common::symlink::create_dir_symlink_or_junction(&target, &dst_path);
+            }
+        } else if meta.is_dir() {
+            copy_tree_for_test(&src_path, &dst_path);
+        } else {
+            std::fs::copy(&src_path, &dst_path).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn assert_all_symlinks_relative_and_confined(walk_root: &Path, allowed_root: &Path) {
+    let canonical_root = allowed_root.canonicalize().unwrap();
+    let mut stack = vec![walk_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                assert!(
+                    target.is_relative(),
+                    "symlink {} must be relative, got {}",
+                    path.display(),
+                    target.display()
+                );
+                let resolved = path.canonicalize().unwrap_or_else(|e| {
+                    panic!(
+                        "symlink {} -> {} is broken: {e}",
+                        path.display(),
+                        target.display()
+                    )
+                });
+                assert!(
+                    resolved.starts_with(&canonical_root),
+                    "symlink {} resolves outside project root ({} not under {})",
+                    path.display(),
+                    resolved.display(),
+                    canonical_root.display()
+                );
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_local_virtual_store_uses_relative_symlinks_and_stays_portable_after_move_and_store_deletion()
+ {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "@acme/leaf", "version": "1.2.3" }),
+            &[("index.js", b"module.exports = 'leaf-ok';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "tool-pkg",
+                "version": "1.0.0",
+                "dependencies": { "@acme/leaf": "1.2.3" },
+                "bin": { "tool-cli": "bin/cli.js" },
+            }),
+            &[
+                (
+                    "index.js",
+                    b"module.exports = 'tool:' + require('@acme/leaf');\n",
+                ),
+                (
+                    "bin/cli.js",
+                    b"#!/usr/bin/env node\nconsole.log(require('../index.js'));\n",
+                ),
+            ],
+        )
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"portable-app","version":"1.0.0","dependencies":{"tool-pkg":"1.0.0"}}"#,
+    );
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    assert_all_symlinks_relative_and_confined(&project.path().join("node_modules"), project.path());
+    assert!(
+        project
+            .path()
+            .join("node_modules/.lpm/.manifest.json")
+            .is_file(),
+        "ownership manifest must exist inside node_modules/.lpm/"
+    );
+
+    // Move the entire project to a brand-new location AND wipe ~/.lpm/store/v2/objects
+    // to prove Docker standalone / Turbopack portability with zero global store references.
+    let relocated_parent = tempfile::tempdir().unwrap();
+    let relocated = relocated_parent.path().join("moved-app");
+    copy_tree_for_test(project.path(), &relocated);
+    let objects_dir = project.home().join(".lpm/store/v2/objects");
+    if objects_dir.exists() {
+        std::fs::remove_dir_all(&objects_dir).unwrap();
+    }
+
+    let node_out = std::process::Command::new("node")
+        .current_dir(&relocated)
+        .args(["-e", "console.log(require('tool-pkg'))"])
+        .output()
+        .unwrap();
+    assert!(
+        node_out.status.success(),
+        "relocated require('tool-pkg') failed: {}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&node_out.stdout).trim(),
+        "tool:leaf-ok"
+    );
+
+    let bin_out = std::process::Command::new(relocated.join("node_modules/.bin/tool-cli"))
+        .current_dir(&relocated)
+        .output()
+        .unwrap();
+    assert!(
+        bin_out.status.success(),
+        "relocated .bin/tool-cli failed: {}",
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&bin_out.stdout).trim(),
+        "tool:leaf-ok"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hidden_private_fallback_resolves_undeclared_transitives_until_strict_hoist_disables_it() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "phantom-dep", "version": "2.0.0" }),
+            &[("index.js", b"module.exports = 'phantom-v2';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "provider-pkg",
+                "version": "1.0.0",
+                "dependencies": { "phantom-dep": "2.0.0" },
+            }),
+            &[("index.js", b"module.exports = require('phantom-dep');\n")],
+        )
+        .await;
+    // `consumer-pkg` requires `phantom-dep` WITHOUT declaring it in package.json (common in ESLint/Babel/Tailwind plugins).
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "consumer-pkg", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = require('phantom-dep');\n")],
+        )
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"fallback-app","version":"1.0.0","dependencies":{"provider-pkg":"1.0.0","consumer-pkg":"1.0.0"}}"#,
+    );
+
+    // 1. Default install: hidden private fallback allows dependency undeclared lookup,
+    //    while root user code stays strict (cannot require undeclared phantom-dep).
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    assert!(
+        project
+            .path()
+            .join("node_modules/.lpm/node_modules/phantom-dep")
+            .exists(),
+        "default install must create hidden private fallback entry"
+    );
+    let dep_lookup = std::process::Command::new("node")
+        .current_dir(project.path())
+        .args(["-e", "console.log(require('consumer-pkg'))"])
+        .output()
+        .unwrap();
+    assert!(
+        dep_lookup.status.success(),
+        "dependency undeclared transitive require should succeed via hidden private fallback: {}",
+        String::from_utf8_lossy(&dep_lookup.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&dep_lookup.stdout).trim(),
+        "phantom-v2"
+    );
+
+    let root_phantom = std::process::Command::new("node")
+        .current_dir(project.path())
+        .args(["-e", "require('phantom-dep')"])
+        .output()
+        .unwrap();
+    assert!(
+        !root_phantom.status.success(),
+        "user code at project root must still fail on undeclared phantom-dep"
+    );
+
+    // 2. `--strict-hoist` invalidates install state, removes hidden fallback, and blocks undeclared require.
+    lpm_with_registry(&project, &registry.url())
+        .args([
+            "install",
+            "--strict-hoist",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .assert()
+        .success();
+    assert!(
+        !project
+            .path()
+            .join("node_modules/.lpm/node_modules")
+            .exists(),
+        "--strict-hoist must remove node_modules/.lpm/node_modules"
+    );
+    let strict_lookup = std::process::Command::new("node")
+        .current_dir(project.path())
+        .args(["-e", "require('consumer-pkg')"])
+        .output()
+        .unwrap();
+    assert!(
+        !strict_lookup.status.success(),
+        "under --strict-hoist, undeclared transitive lookup must fail"
+    );
+
+    // 3. Re-running plain `lpm install` invalidates the `h:strict` hash and restores fallback.
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert!(
+        project
+            .path()
+            .join("node_modules/.lpm/node_modules/phantom-dep")
+            .exists(),
+        "plain install after --strict-hoist must invalidate install hash and restore hidden fallback"
+    );
+
+    // 4. `.npmrc` `hoist=false` also disables hidden fallback.
+    project.write_file(".npmrc", "hoist=false\n");
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert!(
+        !project
+            .path()
+            .join("node_modules/.lpm/node_modules")
+            .exists(),
+        ".npmrc hoist=false must disable hidden private fallback"
+    );
+
+    // 5. `lpm.strictHoist: false` in package.json overrides `.npmrc hoist=false`.
+    project.write_file(
+        "package.json",
+        r#"{"name":"fallback-app","version":"1.0.0","dependencies":{"provider-pkg":"1.0.0","consumer-pkg":"1.0.0"},"lpm":{"strictHoist":false}}"#,
+    );
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert!(
+        project
+            .path()
+            .join("node_modules/.lpm/node_modules/phantom-dep")
+            .exists(),
+        "package.json lpm.strictHoist=false must override .npmrc hoist=false"
+    );
+}
+
+#[tokio::test]
+async fn ownership_manifest_preserves_unknown_user_directories_and_purges_foreign_package_managers()
+{
+    let registry = MockRegistry::start().await;
+    registry
+        .with_package("alpha", "1.0.0", &owned_package("alpha", "v1"))
+        .await;
+    registry
+        .with_package("beta", "1.0.0", &owned_package("beta", "v1"))
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"owned-app","version":"1.0.0","dependencies":{"alpha":"1.0.0","beta":"1.0.0"}}"#,
+    );
+
+    // 1. Seed a foreign npm node_modules tree (`.package-lock.json` + stale `leftover-npm-pkg`).
+    let nm = project.path().join("node_modules");
+    std::fs::create_dir_all(nm.join("leftover-npm-pkg")).unwrap();
+    std::fs::write(nm.join(".package-lock.json"), "{}").unwrap();
+    std::fs::write(nm.join("leftover-npm-pkg/index.js"), "foreign").unwrap();
+
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    assert!(
+        !nm.join("leftover-npm-pkg").exists() && !nm.join(".package-lock.json").exists(),
+        "switching from npm must cleanly purge foreign packages and marker files"
+    );
+    assert!(nm.join("alpha").exists() && nm.join("beta").exists());
+
+    // 2. Now that node_modules is LPM-owned (`.lpm/.manifest.json` exists), add a user directory
+    //    and remove `beta` from package.json: LPM must remove `beta` while preserving user files.
+    std::fs::create_dir_all(nm.join("my-custom-assets")).unwrap();
+    std::fs::write(nm.join("my-custom-assets/logo.svg"), "<svg/>").unwrap();
+    project.write_file(
+        "package.json",
+        r#"{"name":"owned-app","version":"1.0.0","dependencies":{"alpha":"1.0.0"}}"#,
+    );
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    assert!(nm.join("alpha").exists());
+    assert!(
+        !nm.join("beta").exists(),
+        "removed LPM-owned dependency must be pruned"
+    );
+    assert_eq!(
+        std::fs::read_to_string(nm.join("my-custom-assets/logo.svg")).unwrap(),
+        "<svg/>",
+        "unknown user directory inside LPM-owned node_modules must be preserved"
     );
 }

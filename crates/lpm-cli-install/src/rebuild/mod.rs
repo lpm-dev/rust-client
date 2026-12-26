@@ -131,6 +131,7 @@ fn name_matches_specific_request(name: &str, requests: &[String]) -> bool {
 
 fn rebuild_store_version(
     package_path: &Path,
+    project_dir: &Path,
     v3_root: &Path,
     v2_root: &Path,
     graph_key_digest: Option<&str>,
@@ -140,6 +141,19 @@ fn rebuild_store_version(
     }
     if package_path.starts_with(v2_root) {
         return Ok(lpm_store::StoreVersion::V2);
+    }
+    let (project_links, _) = lpm_linker::v2::resolve_virtual_store_root(project_dir);
+    let in_project_links = package_path.starts_with(&project_links)
+        || project_links
+            .canonicalize()
+            .ok()
+            .zip(package_path.canonicalize().ok())
+            .is_some_and(|(links, pkg)| pkg.starts_with(links));
+    if in_project_links {
+        return Ok(match lpm_store::StoreVersion::from_env() {
+            lpm_store::StoreVersion::V3 => lpm_store::StoreVersion::V3,
+            _ => lpm_store::StoreVersion::V2,
+        });
     }
     if graph_key_digest.is_some() {
         return Err(LpmError::Store(
@@ -1506,6 +1520,7 @@ async fn run_under_store_lock(
 
         let package_store_version = match rebuild_store_version(
             &pkg.store_path,
+            project_dir,
             &v3_store_root,
             &v2_store_root,
             pkg.graph_key_digest.as_deref(),
@@ -1585,7 +1600,18 @@ async fn run_under_store_lock(
             } else {
                 lifecycle_tools::ToolScope::Dependencies
             };
-            lifecycle_tools::LifecycleTools::prepare(&live_pkg_dir, pkg.graph_key_digest.as_deref(), &virtual_store.paths().links_root(), scratch_path, scope, Some(&host_tools), &workspace_folders)
+            let (project_links_root, _) = lpm_linker::v2::resolve_virtual_store_root(project_dir);
+            let active_links_root = if live_pkg_dir
+                .canonicalize()
+                .ok()
+                .zip(project_links_root.canonicalize().ok())
+                .is_some_and(|(live, root)| live.starts_with(root))
+            {
+                project_links_root
+            } else {
+                virtual_store.paths().links_root()
+            };
+            lifecycle_tools::LifecycleTools::prepare(&live_pkg_dir, pkg.graph_key_digest.as_deref(), &active_links_root, scratch_path, scope, Some(&host_tools), &workspace_folders)
         }) {
             Ok(tools) => tools,
             Err(error) => { result.failures.push(failed.package(pkg, &error)); return result; }

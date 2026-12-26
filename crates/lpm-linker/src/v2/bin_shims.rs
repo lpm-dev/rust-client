@@ -8,7 +8,7 @@ use lpm_common::LpmError;
 use lpm_store::v2::Store;
 
 use super::V2Target;
-use super::compat_island::{CompatibilityLinks, manifest_needs_bin_compatibility};
+use super::compat_island::CompatibilityLinks;
 use super::keymap::KeyMap;
 #[cfg(windows)]
 use super::reconcile::root_link_names;
@@ -149,6 +149,7 @@ fn reconcile_bin_dir(bin_dir: &Path, desired: &HashSet<String>) -> Result<(), Lp
 /// hoisted-mode v1 only emits direct-dep shims either.
 pub(super) fn create_bin_links_v2(
     project_dir: &Path,
+    virtual_store_root: &Path,
     targets: &[Arc<V2Target>],
     store: &Store,
     key_map: &KeyMap,
@@ -186,9 +187,9 @@ pub(super) fn create_bin_links_v2(
                 Some(k) => k,
                 None => continue,
             };
-            let compatibility_pkg_dir = compatibility_links.package_dir_for_key(key);
-            let pkg_dir = compatibility_pkg_dir
-                .map_or_else(|| store.paths().link_package_dir(key), Path::to_path_buf);
+            let _ = compatibility_links;
+            let _ = store;
+            let pkg_dir = super::project_store::link_package_dir_in(virtual_store_root, key);
             pkg_json_path.clear();
             pkg_json_path.push(&pkg_dir);
             pkg_json_path.push("package.json");
@@ -222,8 +223,12 @@ pub(super) fn create_bin_links_v2(
             if entries.is_empty() {
                 continue;
             }
-            let needs_project_node_path =
-                compatibility_pkg_dir.is_none() && manifest_needs_bin_compatibility(&content);
+            #[cfg(windows)]
+            let needs_project_node_path = !v2t.target.dependencies.is_empty()
+                || !v2t.target.peers.is_empty()
+                || !virtual_store_root.starts_with(&project_node_modules);
+            #[cfg(not(windows))]
+            let needs_project_node_path = !virtual_store_root.starts_with(&project_node_modules);
 
             for (cmd_name, bin_rel_path) in entries {
                 // Reject bin entries whose key would write outside `.bin/`
@@ -284,14 +289,10 @@ pub(super) fn create_bin_links_v2(
                         continue;
                     }
                 };
-                // The project's root link leads to the same package directory,
-                // except for a compatibility copy, which lives in the project.
                 #[cfg(windows)]
-                let target = match (compatibility_pkg_dir, root_link_names(&v2t.target).first()) {
-                    (None, Some(root_name)) => {
-                        project_node_modules.join(root_name).join(&bin_rel_path)
-                    }
-                    _ => bin_target.clone(),
+                let target = match root_link_names(&v2t.target).first() {
+                    Some(root_name) => project_node_modules.join(root_name).join(&bin_rel_path),
+                    None => bin_target.clone(),
                 };
                 #[cfg(unix)]
                 let target = bin_target.clone();
@@ -1448,7 +1449,8 @@ fn write_unix_bin_wrapper(
     invocation: &UnixBinInvocation,
     fresh_bin_dir: bool,
 ) -> Result<(), LpmError> {
-    let content = unix_bin_wrapper_content(target, project_node_modules, invocation);
+    let bin_dir = link_path.parent();
+    let content = unix_bin_wrapper_content(bin_dir, target, project_node_modules, invocation);
     if fresh_bin_dir {
         match create_unix_bin_wrapper_exclusive(link_path, content.as_bytes()) {
             Ok(()) => return Ok(()),
@@ -1573,20 +1575,42 @@ fn set_unix_bin_shim_executable(link_path: &Path) -> Result<(), LpmError> {
 
 #[cfg(unix)]
 fn unix_bin_wrapper_content(
+    bin_dir: Option<&Path>,
     target: &Path,
     project_node_modules: Option<&Path>,
     invocation: &UnixBinInvocation,
 ) -> String {
-    let mut content = String::with_capacity(target.as_os_str().len() + 96);
+    let relative_target = bin_dir
+        .and_then(|dir| pathdiff::diff_paths(target, dir))
+        .filter(|rel| {
+            // Keep wrapper relative when the script lives inside the project's
+            // own `node_modules/` tree or a shared workspace `node_modules/.lpm/`.
+            let text = rel.to_string_lossy();
+            (text.starts_with("../") && !text.starts_with("../../"))
+                || text.contains("/node_modules/.lpm/")
+        });
+    let mut content = String::with_capacity(target.as_os_str().len() + 128);
     content.push_str("#!/bin/sh\n");
-    if let Some(project_node_modules) = project_node_modules {
-        content.push_str("NODE_PATH=");
-        content.push_str(&shell_quote_path(project_node_modules));
-        content.push_str("${NODE_PATH:+:$NODE_PATH}\nexport NODE_PATH\n");
+    if relative_target.is_some() {
+        content.push_str("basedir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n");
     }
+    if let Some(project_node_modules) = project_node_modules {
+        if relative_target.is_some() {
+            content
+                .push_str("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"\nexport NODE_PATH\n");
+        } else {
+            content.push_str("NODE_PATH=");
+            content.push_str(&shell_quote_path(project_node_modules));
+            content.push_str("${NODE_PATH:+:$NODE_PATH}\nexport NODE_PATH\n");
+        }
+    }
+    let target_expr = match relative_target {
+        Some(rel) => format!("\"$basedir\"/{}", shell_quote_path(&rel)),
+        None => shell_quote_path(target),
+    };
     content.push_str("exec ");
     match invocation {
-        UnixBinInvocation::Direct => content.push_str(&shell_quote_path(target)),
+        UnixBinInvocation::Direct => content.push_str(&target_expr),
         UnixBinInvocation::Shebang(shebang) => {
             content.push_str(&shell_quote(&shebang.interpreter));
             if let Some(arg) = &shebang.arg {
@@ -1594,7 +1618,7 @@ fn unix_bin_wrapper_content(
                 content.push_str(&shell_quote(arg));
             }
             content.push(' ');
-            content.push_str(&shell_quote_path(target));
+            content.push_str(&target_expr);
         }
     }
     content.push_str(" \"$@\"\n");
