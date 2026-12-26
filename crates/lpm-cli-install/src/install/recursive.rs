@@ -3280,6 +3280,7 @@ fn target_lockfile_is_replay_ready(
         package,
         workspace_root: Some(&workspace.root_package),
         workspace: Some(workspace),
+        project_dir: Some(project_dir),
         catalog_resolutions: &mut catalog_resolutions,
     }) else {
         return false;

@@ -2863,6 +2863,8 @@ struct PnpmWorkspaceManifest {
     minimum_release_age: Option<serde_yaml::Value>,
     #[serde(default, rename = "minimumReleaseAgeExclude")]
     minimum_release_age_exclude: Option<serde_yaml::Value>,
+    #[serde(default, rename = "minimumReleaseAgeStrict")]
+    minimum_release_age_strict: Option<serde_yaml::Value>,
 }
 
 fn deserialize_present_yaml_value<'de, D>(
@@ -2902,13 +2904,14 @@ struct PnpmWorkspaceConfig {
     release_age: Option<PnpmReleaseAge>,
 }
 
-/// `minimumReleaseAge` and `minimumReleaseAgeExclude` in
-/// `pnpm-workspace.yaml`, as written.
+/// `minimumReleaseAge`, `minimumReleaseAgeExclude`, and
+/// `minimumReleaseAgeStrict` in `pnpm-workspace.yaml`, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PnpmReleaseAge {
     /// Minutes, unless the file gives something else.
     pub minutes: String,
     pub exclude: Vec<String>,
+    pub strict: Option<bool>,
 }
 
 fn yaml_scalar_text(value: &serde_yaml::Value) -> Option<String> {
@@ -2974,6 +2977,18 @@ impl PnpmWorkspaceManifest {
             }
         };
 
+        let strict = self
+            .minimum_release_age_strict
+            .as_ref()
+            .and_then(|v| match v {
+                serde_yaml::Value::Bool(b) => Some(*b),
+                serde_yaml::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            });
         let release_age = self
             .minimum_release_age
             .as_ref()
@@ -2986,6 +3001,7 @@ impl PnpmWorkspaceManifest {
                     }
                     _ => Vec::new(),
                 },
+                strict,
             });
 
         PnpmWorkspaceConfig {

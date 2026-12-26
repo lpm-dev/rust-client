@@ -22,6 +22,7 @@ pub(in crate::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::install) promoted_workspace_registry_roots: &'a HashSet<String>,
     pub(in crate::install) workspace_member_deps: &'a mut Vec<WorkspaceMemberLink>,
     pub(in crate::install) all_workspace_members: &'a [WorkspaceMemberLink],
+    pub(in crate::install) local_override_targets: &'a [LocalOverrideTarget],
     pub(in crate::install) store: PackageStore,
     pub(in crate::install) store_v2_handle: Option<Arc<lpm_store::v2::Store>>,
     pub(in crate::install) fetch_semaphore: Arc<Semaphore>,
@@ -148,6 +149,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         promoted_workspace_registry_roots,
         workspace_member_deps,
         all_workspace_members,
+        local_override_targets,
         store,
         store_v2_handle,
         fetch_semaphore,
@@ -927,6 +929,13 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                             &override_set,
                                         );
                                     }
+                                    if !local_override_targets.is_empty() {
+                                        seed_local_override_targets_into_cache(
+                                            &cache,
+                                            local_override_targets,
+                                            &override_set,
+                                        );
+                                    }
                                     Some(cache)
                                 };
                             let (spec_tx, spawned_speculation) = if speculation_enabled {
@@ -1158,6 +1167,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                     npm_fanout,
                                     shared_cache: shared_cache.clone(),
                                     workspace_members: workspace_members_index.clone(),
+                                    local_override_targets: local_override_targets.to_vec(),
                                     auto_install_peers,
                                     include_optional_dependencies: true,
                                     policy: resolver_policy.clone(),
@@ -1195,6 +1205,13 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                             seed_workspace_resolver_cache(
                                                 &cache,
                                                 all_workspace_members,
+                                                &override_set,
+                                            );
+                                        }
+                                        if !local_override_targets.is_empty() {
+                                            seed_local_override_targets_into_cache(
+                                                &cache,
+                                                local_override_targets,
                                                 &override_set,
                                             );
                                         }
@@ -1271,6 +1288,13 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                 all_workspace_members,
                                 &override_set,
                             );
+                            if !local_override_targets.is_empty() {
+                                seed_local_override_targets_into_cache(
+                                    &shared_cache,
+                                    local_override_targets,
+                                    &override_set,
+                                );
+                            }
                             let notify_map: NotifyMap = Arc::new(dashmap::DashMap::new());
                             let walker_done: WalkerDone =
                                 Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1440,6 +1464,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
                             &resolve_result.cache,
                             RegistrySourceContext::new(&route_table, arc_client.as_ref()),
                             all_workspace_members,
+                            local_override_targets,
                             project_dir,
                         )?;
                         if !resolve_result.removed_peers.is_empty() {

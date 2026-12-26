@@ -825,6 +825,7 @@ pub(super) async fn run_install_freshness_phase(
                             input.package,
                             workspace_root,
                             effective_workspace,
+                            Some(input.project_dir),
                             &mut lockfile_deps,
                         )?;
                         try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {

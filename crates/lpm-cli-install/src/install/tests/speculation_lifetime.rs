@@ -628,6 +628,7 @@ async fn assert_online_phase_cancellation(pubgrub_opt_out: bool) {
         promoted_workspace_registry_roots: &no_names,
         workspace_member_deps: &mut workspace_dependencies,
         all_workspace_members: &[],
+        local_override_targets: &[],
         store: PackageStore::at(root.path()),
         store_v2_handle: Some(Arc::new(lpm_store::v2::Store::at(
             root.path().join("objects"),

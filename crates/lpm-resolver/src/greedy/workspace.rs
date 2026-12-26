@@ -1048,6 +1048,11 @@ fn projection_satisfies_release_age_policy(
             }
         };
         matches!(status, crate::ReleaseTimeStatus::Allowed)
+            || (!policy.release_age_strict()
+                && matches!(
+                    status,
+                    crate::ReleaseTimeStatus::TooNew { .. } | crate::ReleaseTimeStatus::Missing
+                ))
     })
 }
 
@@ -1549,6 +1554,59 @@ fn project_peer_context(
             bindings
         };
 
+        if !unbound_targets.is_empty() {
+            let mut pre_targets = unbound_targets.iter().cloned().collect::<Vec<_>>();
+            pre_targets.sort();
+            for canonical in pre_targets {
+                let Some(edge_indices) = edges_by_target.get(&canonical) else {
+                    continue;
+                };
+                let open = |edge: &EvaluatedPeerEdge| edge.bound_target.is_none() && !edge.settled;
+                let declared_root = |edge: &EvaluatedPeerEdge| {
+                    (!edge.overridden)
+                        .then(|| importer_roots.get(edge.peer_name.as_str()))
+                        .flatten()
+                        .filter(|root| root.package == edge.target)
+                };
+                let mut bound_any = false;
+                for &edge_idx in edge_indices {
+                    if !open(&edges[edge_idx]) {
+                        continue;
+                    }
+                    let Some(root) = declared_root(&edges[edge_idx]) else {
+                        continue;
+                    };
+                    let root = &union.packages[root.index];
+                    let edge = &mut edges[edge_idx];
+                    edge.bound_target = Some((root.version.to_string(), root.resolution_id));
+                    edge.final_binding = true;
+                    bound_any = true;
+                }
+                if (!context.auto_install_peers
+                    || !edge_indices
+                        .iter()
+                        .any(|&edge_idx| open(&edges[edge_idx]) && !edges[edge_idx].optional))
+                    && let Some(fallback) = newest_included_compatible_provider(
+                        subset,
+                        context.packages_by_canonical,
+                        &union.packages,
+                        &canonical,
+                    )
+                {
+                    for &edge_idx in edge_indices {
+                        if open(&edges[edge_idx]) {
+                            edges[edge_idx].bound_target = Some(fallback.clone());
+                            edges[edge_idx].final_binding = true;
+                            bound_any = true;
+                        }
+                    }
+                }
+                if bound_any && edge_indices.iter().all(|&edge_idx| !open(&edges[edge_idx])) {
+                    unbound_targets.remove(&canonical);
+                }
+            }
+        }
+
         if !context.auto_install_peers || unbound_targets.is_empty() {
             let bindings = build_bindings(&edges);
             conflicts.sort_by(|left, right| left.canonical.cmp(&right.canonical));
@@ -1583,34 +1641,6 @@ fn project_peer_context(
                 if settled_any && edge_indices.iter().all(|&edge_idx| !open(&edges[edge_idx])) {
                     unbound_targets.remove(&canonical);
                     continue;
-                }
-            }
-            let declared_root = |edge: &EvaluatedPeerEdge| {
-                (!edge.overridden)
-                    .then(|| importer_roots.get(edge.peer_name.as_str()))
-                    .flatten()
-                    .filter(|root| root.package == edge.target)
-            };
-            // The importer declares the peer's package itself, so its peer
-            // consumers use that copy, as pnpm and Bun bind a peer to the
-            // provider in scope; one out of range is the unmet-peer check's
-            // to report, not a second copy to install. It decides when a
-            // required consumer binds to it.
-            if edge_indices.iter().any(|&edge_idx| {
-                let edge = &edges[edge_idx];
-                open(edge) && !edge.optional && declared_root(edge).is_some()
-            }) {
-                for &edge_idx in edge_indices {
-                    if !open(&edges[edge_idx]) {
-                        continue;
-                    }
-                    let Some(root) = declared_root(&edges[edge_idx]) else {
-                        continue;
-                    };
-                    let root = &union.packages[root.index];
-                    let edge = &mut edges[edge_idx];
-                    edge.bound_target = Some((root.version.to_string(), root.resolution_id));
-                    edge.final_binding = true;
                 }
             }
             let mut group = edge_indices
@@ -1838,6 +1868,28 @@ fn apply_projected_peer_override(
         overrides.record_hit(hit.with_parent_version(Some(&consumer.version)));
     }
     Ok(Some((forced_range, true)))
+}
+
+fn newest_included_compatible_provider(
+    subset: &PackageSubset,
+    packages_by_canonical: &HashMap<String, Vec<usize>>,
+    packages: &[ResolvedPackage],
+    canonical: &str,
+) -> Option<(String, ResolutionNodeId)> {
+    let candidates = packages_by_canonical.get(canonical)?;
+    for &index in candidates {
+        let package = &packages[index];
+        if !subset.contains(index)
+            || package
+                .platform
+                .as_ref()
+                .is_some_and(|platform| !crate::provider::is_platform_compatible(platform))
+        {
+            continue;
+        }
+        return Some((package.version.to_string(), package.resolution_id));
+    }
+    None
 }
 
 fn newest_included_provider(
@@ -2944,7 +2996,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn union_projection_leaves_an_optional_peer_outside_the_importers_root_range_unbound() {
+    async fn union_projection_binds_an_optional_peer_outside_the_importers_root_range_to_installed_root()
+     {
         let roots = vec![
             RootDependencies::required(HashMap::from([
                 ("consumer".to_string(), "1.0.0".to_string()),
@@ -2971,9 +3024,9 @@ mod tests {
         .await;
 
         assert_eq!(
-            peer_target_version(&results[0], "consumer", "runtime"),
-            None,
-            "an optional peer the importer's root doesn't satisfy stays unbound, as in an importer's own resolution"
+            peer_target_version(&results[0], "consumer", "runtime").as_deref(),
+            Some("1.0.0"),
+            "an optional peer outside range still binds to the installed root copy without synthesizing a second copy"
         );
         assert_eq!(package_versions(&results[0], "runtime"), vec!["1.0.0"]);
     }

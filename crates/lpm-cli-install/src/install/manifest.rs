@@ -3875,6 +3875,7 @@ fn finalized_importer_snapshot(
         package,
         workspace_root: workspace_root_for_overrides.as_deref(),
         workspace,
+        project_dir: Some(project_dir),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
     let current_patches = package

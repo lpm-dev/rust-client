@@ -4423,6 +4423,36 @@ fn apply_post_resolve_fixup_skips_missing_registry_deps() {
     assert!(packages[0].dependencies.is_empty());
 }
 
+#[test]
+fn directory_dep_in_both_dependencies_and_peer_dependencies_shadows_peer_edge() {
+    let manifest = serde_json::json!({
+        "name": "consumer",
+        "version": "1.0.0",
+        "dependencies": {
+            "shared": "^1.0.0"
+        },
+        "peerDependencies": {
+            "shared": "^1.0.0",
+            "other-peer": "^2.0.0"
+        }
+    });
+    let specs = source_dep_specs_from_value_with_bundled(Path::new("."), &manifest, None)
+        .expect("manifest specs should parse");
+    let shared_specs: Vec<_> = specs.iter().filter(|s| s.local_name == "shared").collect();
+    assert_eq!(
+        shared_specs.len(),
+        1,
+        "dependencies must shadow same-name peerDependencies so deploy/injected graphs never carry both"
+    );
+    assert_eq!(shared_specs[0].role, SourceDepRole::Dependency);
+    assert!(
+        specs
+            .iter()
+            .any(|s| s.local_name == "other-peer" && s.role == SourceDepRole::Peer),
+        "non-shadowed peerDependencies must remain"
+    );
+}
+
 // ── ( + ): workspace overlap + node_modules dedupe ─
 
 fn make_workspace_member(parent: &Path, name: &str, version: &str) -> WorkspaceMemberLink {

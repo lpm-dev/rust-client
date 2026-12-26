@@ -651,9 +651,13 @@ fn lockfile_roots_and_routes_match(
         return false;
     }
     let mut manifest_deps = std::borrow::Cow::Owned(manifest_deps);
-    let Some(catalog_resolutions) =
-        super::lockfile::current_catalog_resolutions(package, None, None, &mut manifest_deps)
-    else {
+    let Some(catalog_resolutions) = super::lockfile::current_catalog_resolutions(
+        package,
+        None,
+        None,
+        Some(project_dir),
+        &mut manifest_deps,
+    ) else {
         return false;
     };
     let locked_ext = lockfile

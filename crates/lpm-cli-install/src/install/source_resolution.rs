@@ -1372,14 +1372,19 @@ pub(super) fn copies_missing_member_edges(
                     .any(|peer| peer.local_name == local_name)
         };
         let needs_member = |spec: &SourceDep| match spec.kind {
-            DepKind::Workspace => index.get_by_name(&spec.local_name).is_some_and(|member| {
-                lpm_workspace::validate_workspace_protocol_version(
-                    &spec.local_name,
-                    &spec.raw_spec,
-                    &member.version,
-                )
-                .is_ok()
-            }),
+            DepKind::Workspace => {
+                let target_name =
+                    lpm_workspace::parse_workspace_protocol(&spec.local_name, &spec.raw_spec)
+                        .map_or(spec.local_name.as_str(), |(target, _)| target);
+                index.get_by_name(target_name).is_some_and(|member| {
+                    lpm_workspace::validate_workspace_protocol_version(
+                        target_name,
+                        &spec.raw_spec,
+                        &member.version,
+                    )
+                    .is_ok()
+                })
+            }
             DepKind::FileDir | DepKind::Link => spec
                 .raw_spec
                 .strip_prefix("file:")
@@ -3441,7 +3446,7 @@ pub(super) fn source_dep_specs_from_value(
     source_dep_specs_from_value_with_bundled(source_dir, pkg_json, None)
 }
 
-fn source_dep_specs_from_value_with_bundled(
+pub(super) fn source_dep_specs_from_value_with_bundled(
     source_dir: &Path,
     pkg_json: &serde_json::Value,
     bundled_names: Option<&HashSet<&str>>,
@@ -3494,6 +3499,16 @@ fn source_dep_specs_from_value_with_bundled(
         .and_then(|value| value.as_object())
         .map(|deps| deps.keys().map(String::as_str).collect::<HashSet<_>>())
         .unwrap_or_default();
+    // Mirror `CachedPackageInfo`'s peer-shadowing rule: when a package declares
+    // the same slot in `dependencies` or `optionalDependencies` AND in
+    // `peerDependencies`, the direct dependency shadows the peer so lockfile
+    // validation never sees a dual dependency+peer slot.
+    let dependency_slot_names: HashSet<&str> = ["dependencies", "optionalDependencies"]
+        .into_iter()
+        .filter_map(|field| pkg_json.get(field).and_then(|value| value.as_object()))
+        .flat_map(|deps| deps.keys().map(String::as_str))
+        .filter(|name| bundled_names.is_none_or(|bundled| !bundled.contains(*name)))
+        .collect();
     let optional_peer_names = pkg_json
         .get("peerDependenciesMeta")
         .and_then(|value| value.as_object())
@@ -3544,6 +3559,9 @@ fn source_dep_specs_from_value_with_bundled(
         }
         for local_name in deps.keys() {
             if field == "dependencies" && optional_names.contains(local_name.as_str()) {
+                continue;
+            }
+            if field == "peerDependencies" && dependency_slot_names.contains(local_name.as_str()) {
                 continue;
             }
             if field != "peerDependencies"
@@ -4470,13 +4488,16 @@ fn recurse_local_source_deps_with_index(
                 }
             }
             DepKind::Workspace => {
-                let matched_member = workspace_index.get_by_name(&spec.local_name);
+                let target_name =
+                    lpm_workspace::parse_workspace_protocol(&spec.local_name, &spec.raw_spec)
+                        .map_or(spec.local_name.as_str(), |(target, _)| target);
+                let matched_member = workspace_index.get_by_name(target_name);
                 // A peer no member satisfies is an unmet peer, which the
                 // declaring member's own install reports.
                 if matches!(spec.role, SourceDepRole::Peer)
                     && matched_member.is_none_or(|member| {
                         lpm_workspace::validate_workspace_protocol_version(
-                            &spec.local_name,
+                            target_name,
                             &spec.raw_spec,
                             &member.version,
                         )
@@ -4499,19 +4520,18 @@ fn recurse_local_source_deps_with_index(
                     };
                     return Err(LpmError::Workspace(format!(
                         "transitive `workspace:` dep `{}` (\"{}\") declared in {} \
-                         references package `{}` which is not a workspace member. \
+                         references package `{target_name}` which is not a workspace member. \
                          Available members: {}. Workspace transitives only resolve \
                          when the consumer's project is a workspace AND the named \
                          package is a member.",
                         spec.local_name,
                         spec.raw_spec,
                         source_dir.display(),
-                        spec.local_name,
                         available_str,
                     )));
                 };
                 lpm_workspace::validate_workspace_protocol_version(
-                    &spec.local_name,
+                    target_name,
                     &spec.raw_spec,
                     &matched_member.version,
                 )
@@ -5563,6 +5583,8 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
             .map(|spec| spec.local_name.clone())
             .collect();
         optional_dependencies.sort_unstable();
+        peers_out.retain(|edge| !dependency_targets_out.contains_key(&edge.local_name));
+        peer_targets_out.retain(|local_name, _| !dependency_targets_out.contains_key(local_name));
         p.dependencies = deps_out;
         p.dependency_targets = dependency_targets_out;
         p.peers = peers_out;

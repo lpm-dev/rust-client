@@ -2444,6 +2444,7 @@ async fn run_with_options_under_store_lock(
         effective_min_age_secs,
         resolver_min_age_secs,
         release_age_policy,
+        release_age_strict,
         release_age_checks_locked_versions,
         release_age_setting,
         resolver_trust_policy,
@@ -2761,10 +2762,12 @@ async fn run_with_options_under_store_lock(
         mut dependency_catalog_resolution_count,
         mut override_set,
         package_extensions,
+        local_override_targets,
     } = prepare_override_resolution_state(OverrideResolutionInput {
         package: &pkg,
         workspace_root: workspace_root_for_overrides.as_deref(),
         workspace: workspace.as_deref(),
+        project_dir: Some(project_dir),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
 
@@ -3076,6 +3079,7 @@ async fn run_with_options_under_store_lock(
             ),
         }
     }
+    .with_release_age_strict(release_age_strict)
     .with_trust_policy_excludes(trust_policy_exclude)
     .with_trust_policy_ignore_after_secs(trust_policy_ignore_after_secs, release_age_reference_unix)
     .with_block_exotic_subdeps(block_exotic_subdeps)
@@ -3593,6 +3597,7 @@ async fn run_with_options_under_store_lock(
         promoted_workspace_registry_roots: &promoted_workspace_registry_roots,
         workspace_member_deps: &mut workspace_member_deps,
         all_workspace_members,
+        local_override_targets: &local_override_targets,
         store: store.clone(),
         store_v2_handle: store_v2_handle.clone(),
         fetch_semaphore: fetch_semaphore.clone(),
@@ -4139,6 +4144,7 @@ async fn run_with_options_under_store_lock(
         allow_new,
         effective_min_age_secs,
         release_age_policy,
+        release_age_strict,
         release_age_checks_locked_versions,
         release_age_setting,
         minimum_release_age_exclude: &minimum_release_age_exclude,

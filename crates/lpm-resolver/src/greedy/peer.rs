@@ -291,6 +291,18 @@ fn peer_versions_by_policy_preference<'a>(
         .chain(deprecated_fallback)
 }
 
+fn newest_existing_compatible_version(
+    state: &ResolveState,
+    canonical: &CanonicalKey,
+) -> Option<(NpmVersion, NodeId)> {
+    let nodes = state.resolved.get(canonical)?;
+    nodes
+        .iter()
+        .filter(|(_, target)| state.nodes[*target as usize].self_platform_compatible)
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(version, target)| (version.clone(), *target))
+}
+
 fn newest_existing_version_for_requirement(
     state: &ResolveState,
     canonical: &CanonicalKey,
@@ -787,17 +799,17 @@ where
         // The project declares the peer's package itself, so its consumers use
         // that copy, as pnpm and Bun bind a peer to the provider in scope; one
         // out of range is the unmet-peer check's to report, not a second copy
-        // to install. It decides when a required consumer binds to it.
-        if auto_install_peers && !declared.is_empty() {
+        // to install.
+        if !declared.is_empty() {
             let providers = reqs
                 .iter()
-                .map(|requirement| declared_provider(state, &declared, requirement))
+                .map(|requirement| {
+                    (!requirement.optional)
+                        .then(|| declared_provider(state, &declared, requirement))
+                        .flatten()
+                })
                 .collect::<Vec<_>>();
-            if reqs
-                .iter()
-                .zip(&providers)
-                .any(|(requirement, provider)| !requirement.optional && provider.is_some())
-            {
+            if providers.iter().any(Option::is_some) {
                 let mut remaining = Vec::with_capacity(reqs.len());
                 for (requirement, provider) in reqs.into_iter().zip(providers) {
                     let Some(target) = provider else {
@@ -853,6 +865,20 @@ where
 
         match outcome {
             PeerDrainOutcome::SkippedOptOut => {
+                if state.union_declarations.is_none() {
+                    let fallback = newest_existing_compatible_version(state, &canonical);
+                    for requirement in &reqs {
+                        let chosen_target = declared_provider(state, &declared, requirement)
+                            .map(|target| (state.nodes[target as usize].version.clone(), target))
+                            .or_else(|| fallback.clone());
+                        if let Some((chosen, target)) = chosen_target {
+                            if state.nodes[requirement.consumer as usize].host_materializable {
+                                super::edge::promote_host_materializable_closure(state, target);
+                            }
+                            record_peer_bindings(state, &[requirement], &chosen, Some(target));
+                        }
+                    }
+                }
                 state.peer_work_stats.record_skipped_opt_out_group();
                 continue;
             }

@@ -154,8 +154,10 @@ fn select_version_from_candidates<'a>(
 ) -> VersionPick {
     let mut first_policy_block: Option<VersionPick> = None;
     let mut first_firewall_block: Option<&crate::RegistryFetchFailure> = None;
+    let mut first_immature_fallback: Option<NpmVersion> = None;
     let check_time_cutoff = policy.time_cutoff_applies_to_package(canonical);
     let check_trust = !info.trust_is_empty() && policy.trust_policy_applies_to_package(canonical);
+    let allow_immature_fallback = !policy.release_age_strict();
     for v in candidates {
         if let Some(failure) = info.refused_exact_version_failure(v) {
             if first_firewall_block.is_none() {
@@ -163,6 +165,7 @@ fn select_version_from_candidates<'a>(
             }
             continue;
         }
+        let mut immature_candidate = false;
         if check_time_cutoff {
             let release_age_status = if record_policy_profile {
                 release_age_status_for_version(canonical, info, v, policy)
@@ -172,21 +175,29 @@ fn select_version_from_candidates<'a>(
             match release_age_status {
                 ReleaseTimeStatus::Allowed => {}
                 ReleaseTimeStatus::Missing => {
-                    return VersionPick::BlockedByReleaseAge {
-                        version: v.clone(),
-                        remaining_secs: policy.minimum_release_age_secs(),
-                        minimum_secs: policy.minimum_release_age_secs(),
-                    };
+                    if allow_immature_fallback {
+                        immature_candidate = true;
+                    } else {
+                        return VersionPick::BlockedByReleaseAge {
+                            version: v.clone(),
+                            remaining_secs: policy.minimum_release_age_secs(),
+                            minimum_secs: policy.minimum_release_age_secs(),
+                        };
+                    }
                 }
                 ReleaseTimeStatus::TooNew { remaining_secs } => {
-                    if first_policy_block.is_none() {
-                        first_policy_block = Some(VersionPick::BlockedByReleaseAge {
-                            version: v.clone(),
-                            remaining_secs,
-                            minimum_secs: policy.minimum_release_age_secs(),
-                        });
+                    if allow_immature_fallback {
+                        immature_candidate = true;
+                    } else {
+                        if first_policy_block.is_none() {
+                            first_policy_block = Some(VersionPick::BlockedByReleaseAge {
+                                version: v.clone(),
+                                remaining_secs,
+                                minimum_secs: policy.minimum_release_age_secs(),
+                            });
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 ReleaseTimeStatus::BeforeMissingTime => {
                     if first_policy_block.is_none() {
@@ -223,7 +234,16 @@ fn select_version_from_candidates<'a>(
             }
             continue;
         }
+        if immature_candidate {
+            if first_immature_fallback.is_none() {
+                first_immature_fallback = Some(v.clone());
+            }
+            continue;
+        }
         return VersionPick::Picked(v.clone());
+    }
+    if let Some(fallback) = first_immature_fallback {
+        return VersionPick::Picked(fallback);
     }
     if let Some(policy_block) = first_policy_block {
         return policy_block;

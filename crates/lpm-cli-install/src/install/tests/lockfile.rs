@@ -403,6 +403,7 @@ fn prepare_override_resolution_state_resolves_catalog_backed_override_maps() {
         package: &package,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut catalog_resolutions,
     })
     .expect("catalog-backed overrides should resolve");
@@ -465,6 +466,7 @@ fn prepare_override_resolution_state_inherits_root_maps_with_member_precedence()
         package: &member_package,
         workspace_root: Some(&workspace.root_package),
         workspace: Some(&workspace),
+        project_dir: None,
         catalog_resolutions: &mut catalog_resolutions,
     })
     .expect("workspace override maps should merge");
@@ -527,6 +529,7 @@ fn prepare_override_resolution_state_honors_pnpm_overrides_and_package_extension
         package: &root_package,
         workspace_root: Some(&root_package),
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut catalog_resolutions,
     })
     .expect("pnpm.overrides and pnpm.packageExtensions should resolve");
@@ -614,6 +617,7 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
         package: &root_package,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut catalog_resolutions,
     })
     .expect("$pkg override refs should expand");
@@ -659,6 +663,7 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
         package: &missing,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
@@ -679,6 +684,7 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
             package: &recursive,
             workspace_root: None,
             workspace: None,
+            project_dir: None,
             catalog_resolutions: &mut empty_cats,
         })
         .is_err()
@@ -692,6 +698,7 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
         package: &recursive,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
@@ -749,6 +756,7 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
         package: &root_pkg,
         workspace_root: Some(&root_pkg),
         workspace: Some(&workspace),
+        project_dir: None,
         catalog_resolutions: &mut catalogs,
     })
     .expect("workspace:* overrides must expand against workspace members");
@@ -785,6 +793,7 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
         package: &escape_pkg,
         workspace_root: Some(&escape_pkg),
         workspace: Some(&workspace),
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
@@ -800,6 +809,7 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
         package: &unknown_pkg,
         workspace_root: Some(&unknown_pkg),
         workspace: Some(&workspace),
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
@@ -818,6 +828,7 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
         package: &spoof_pkg,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
@@ -834,11 +845,158 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
         package: &standalone_res_pkg,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .expect("standalone Yarn resolutions with workspace: must filter cleanly");
     assert!(!standalone_state.override_set.has_workspace_targets());
     assert!(standalone_state.resolutions.is_empty());
+}
+
+#[test]
+fn prepare_override_resolution_state_expands_link_and_file_local_overrides_and_enforces_containment()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let shim_dir = root.join("shims/ms");
+    let copy_dir = root.join("shims/copy-lib");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    std::fs::create_dir_all(&copy_dir).unwrap();
+    std::fs::write(
+        shim_dir.join("package.json"),
+        r#"{"name":"ms","version":"2.1.98","main":"index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        copy_dir.join("package.json"),
+        r#"{"name":"copy-lib","version":"1.2.3","dependencies":{"is-number":"^7.0.0"}}"#,
+    )
+    .unwrap();
+
+    let mut root_pkg = lpm_workspace::PackageJson {
+        name: Some("root".to_string()),
+        version: Some("1.0.0".to_string()),
+        lpm: Some(lpm_workspace::LpmConfig {
+            overrides: HashMap::from([
+                ("ms".to_string(), "link:./shims/ms".to_string()),
+                ("copy-lib".to_string(), "file:./shims/copy-lib".to_string()),
+            ]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    root_pkg
+        .workspace_yaml_override_keys
+        .insert("ms".to_string());
+    root_pkg
+        .workspace_yaml_override_keys
+        .insert("copy-lib".to_string());
+
+    let workspace = lpm_workspace::Workspace {
+        root: root.clone(),
+        root_package: root_pkg.clone(),
+        members: Vec::new(),
+    };
+    let mut catalogs = Vec::new();
+    let state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &root_pkg,
+        workspace_root: Some(&root_pkg),
+        workspace: Some(&workspace),
+        project_dir: Some(&root),
+        catalog_resolutions: &mut catalogs,
+    })
+    .expect("link: and file: local overrides must expand cleanly");
+
+    assert_eq!(
+        state.lpm_overrides.get("ms").map(String::as_str),
+        Some("workspace:2.1.98")
+    );
+    assert_eq!(
+        state.lpm_overrides.get("copy-lib").map(String::as_str),
+        Some("workspace:1.2.3")
+    );
+    let link_target = state
+        .local_override_targets
+        .iter()
+        .find(|t| t.name == "ms")
+        .expect("ms link target recorded");
+    assert!(link_target.is_link);
+    assert!(link_target.dependencies.is_empty());
+
+    let file_target = state
+        .local_override_targets
+        .iter()
+        .find(|t| t.name == "copy-lib")
+        .expect("copy-lib file target recorded");
+    assert!(!file_target.is_link);
+    assert_eq!(
+        file_target.dependencies,
+        vec![("is-number".to_string(), "^7.0.0".to_string(), false)]
+    );
+
+    // Escaping path in pnpm-workspace.yaml must return LpmError::Workspace (not PackageJson).
+    let mut escape_pkg = lpm_workspace::PackageJson {
+        lpm: Some(lpm_workspace::LpmConfig {
+            overrides: HashMap::from([("ms".to_string(), "link:../outside".to_string())]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    escape_pkg
+        .workspace_yaml_override_keys
+        .insert("ms".to_string());
+    let mut empty = Vec::new();
+    let escape_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &escape_pkg,
+        workspace_root: Some(&escape_pkg),
+        workspace: Some(&workspace),
+        project_dir: Some(&root),
+        catalog_resolutions: &mut empty,
+    })
+    .err()
+    .expect("escaping link: override must fail closed");
+    assert!(
+        matches!(escape_err, LpmError::Workspace(_)),
+        "pnpm-workspace.yaml override error must be LpmError::Workspace, got: {escape_err:?}"
+    );
+    assert!(escape_err.to_string().contains("escapes"), "{escape_err}");
+}
+
+#[test]
+fn prepare_override_resolution_state_expands_workspace_alias_override_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let ui_dir = root.join("packages/ui");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    let root_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([("legacy-ui".to_string(), "workspace:@acme/ui@*".to_string())]),
+        ..Default::default()
+    };
+    let workspace = lpm_workspace::Workspace {
+        root: root.clone(),
+        root_package: root_pkg.clone(),
+        members: vec![lpm_workspace::WorkspaceMember {
+            path: ui_dir,
+            package: lpm_workspace::PackageJson {
+                name: Some("@acme/ui".to_string()),
+                version: Some("3.1.0".to_string()),
+                ..Default::default()
+            },
+        }],
+    };
+    let mut catalogs = Vec::new();
+    let state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &root_pkg,
+        workspace_root: Some(&root_pkg),
+        workspace: Some(&workspace),
+        project_dir: Some(&root),
+        catalog_resolutions: &mut catalogs,
+    })
+    .expect("workspace alias override must expand");
+    assert_eq!(
+        state.overrides.get("legacy-ui").map(String::as_str),
+        Some("npm:@acme/ui@workspace:3.1.0")
+    );
 }
 
 fn catalog_resolution(

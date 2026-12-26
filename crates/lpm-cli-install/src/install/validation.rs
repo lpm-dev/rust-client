@@ -299,6 +299,7 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
         package,
         workspace_root: workspace.map(|workspace| &workspace.root_package),
         workspace,
+        project_dir: Some(project_dir),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
     let current = current_importer_state(
@@ -341,6 +342,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
         package,
         workspace_root: Some(workspace_root),
         workspace,
+        project_dir: workspace.map(|ws| ws.root.as_path()),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
     let patches: HashMap<String, PatchedDependencyEntry> = package

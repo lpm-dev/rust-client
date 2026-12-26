@@ -239,6 +239,8 @@ pub(crate) fn select_override_target_for_edge(
         }
         match release_age_status_for_version(package, info, version, policy) {
             ReleaseTimeStatus::Allowed => {}
+            ReleaseTimeStatus::TooNew { .. } | ReleaseTimeStatus::Missing
+                if !policy.release_age_strict() => {}
             ReleaseTimeStatus::TooNew { remaining_secs } => {
                 return Some(OverrideTargetRejection::ReleaseAge {
                     remaining_secs,

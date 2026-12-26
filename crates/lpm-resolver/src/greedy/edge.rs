@@ -675,6 +675,8 @@ fn process_edge_inner(
         match release_age_status_for_version(&edge.canonical, info, &target_version, &state.policy)
         {
             ReleaseTimeStatus::Allowed => {}
+            ReleaseTimeStatus::Missing if !state.policy.release_age_strict() => {}
+            ReleaseTimeStatus::TooNew { .. } if !state.policy.release_age_strict() => {}
             ReleaseTimeStatus::Missing => {
                 return handle_policy_blocked(
                     edge,

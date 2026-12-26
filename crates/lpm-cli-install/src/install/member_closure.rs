@@ -580,6 +580,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             package: self.package(id),
             workspace_root: Some(&self.workspace.root_package),
             workspace: Some(self.workspace),
+            project_dir: Some(self.path(id)),
             catalog_resolutions: &mut catalog_resolutions,
         })
         .ok()?;

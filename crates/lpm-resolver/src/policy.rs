@@ -306,6 +306,7 @@ impl PreferredVersionSet {
 #[derive(Debug, Clone)]
 pub struct ResolverPolicy {
     minimum_release_age_secs: u64,
+    release_age_strict: bool,
     cutoff_unix: Option<i64>,
     before_cutoff_nanos: Option<i128>,
     before_cutoff_secs: Option<i64>,
@@ -336,6 +337,7 @@ impl Default for ResolverPolicy {
     fn default() -> Self {
         Self {
             minimum_release_age_secs: 0,
+            release_age_strict: true,
             cutoff_unix: None,
             before_cutoff_nanos: None,
             before_cutoff_secs: None,
@@ -389,8 +391,9 @@ impl ResolverPolicy {
             .as_deref()
             .map_or("", PreferredVersionSet::fingerprint);
         format!(
-            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{kept_versions_key}",
+            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{kept_versions_key}",
             self.minimum_release_age_secs,
+            self.release_age_strict,
             self.cutoff_unix,
             self.before_cutoff_nanos,
             self.trust_policy,
@@ -524,6 +527,7 @@ impl ResolverPolicy {
             release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
+            release_age_strict: true,
             trust_policy,
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
@@ -535,6 +539,17 @@ impl ResolverPolicy {
             preferred_versions: None,
             resolution_mode: ResolutionMode::Highest,
         }
+    }
+
+    #[must_use]
+    pub fn with_release_age_strict(mut self, strict: bool) -> Self {
+        self.release_age_strict = strict;
+        self
+    }
+
+    #[inline]
+    pub const fn release_age_strict(&self) -> bool {
+        self.release_age_strict
     }
 
     #[must_use]
@@ -673,6 +688,7 @@ impl ResolverPolicy {
             release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
+            release_age_strict: true,
             trust_policy,
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
@@ -703,6 +719,7 @@ impl ResolverPolicy {
             release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
+            release_age_strict: true,
             trust_policy,
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
@@ -733,6 +750,7 @@ impl ResolverPolicy {
             release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
+            release_age_strict: true,
             trust_policy,
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,

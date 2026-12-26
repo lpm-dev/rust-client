@@ -998,6 +998,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) allow_new: bool,
     pub(super) effective_min_age_secs: u64,
     pub(super) release_age_policy: crate::release_age_config::ReleaseAgePolicy,
+    pub(super) release_age_strict: bool,
     pub(super) release_age_checks_locked_versions: bool,
     pub(super) release_age_setting: Option<&'static str>,
     pub(super) minimum_release_age_exclude: &'a HashSet<lpm_resolver::ReleaseAgeExclusion>,
@@ -1265,6 +1266,7 @@ pub(super) async fn run_online_fetch_phase(
         allow_new,
         effective_min_age_secs,
         release_age_policy,
+        release_age_strict,
         release_age_checks_locked_versions,
         release_age_setting,
         minimum_release_age_exclude,
@@ -2484,6 +2486,7 @@ pub(super) async fn run_online_fetch_phase(
     // The default policy checks direct packages on fresh resolution only; LPM's strict
     // policy also revalidates lockfile replay from stored registry-published-at timestamps.
     if !allow_new
+        && release_age_strict
         && cooldown_policy.minimum_release_age_secs > 0
         && (!used_lockfile || release_age_checks_locked_versions)
     {

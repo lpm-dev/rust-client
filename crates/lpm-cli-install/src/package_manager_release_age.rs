@@ -18,6 +18,9 @@ const SECS_PER_MINUTE: f64 = 60.0;
 pub struct PackageManagerReleaseAge {
     pub secs: u64,
     pub exclude: Vec<String>,
+    /// Whether packages with no mature version in range fail install (`true`,
+    /// the default) or fall back to an immature version (`minimumReleaseAgeStrict: false`).
+    pub strict: bool,
     /// The setting, as a message names it.
     pub setting: &'static str,
 }
@@ -56,23 +59,43 @@ fn read_files(
     json_output: bool,
 ) -> Option<PackageManagerReleaseAge> {
     let warn = |message: String| warn_once(message, json_output);
-    let [npm_days, npm_exclude, pnpm_minutes, pnpm_exclude] =
-        lpm_registry::NpmrcConfig::read_settings(
-            project_dir,
-            lpm_common::npm_home_dir().as_deref(),
-            [
-                "min-release-age",
-                "min-release-age-exclude",
-                "minimum-release-age",
-                "minimum-release-age-exclude",
-            ],
-        );
+    let [
+        npm_days,
+        npm_exclude,
+        pnpm_minutes,
+        pnpm_exclude,
+        pnpm_strict_npmrc,
+    ] = lpm_registry::NpmrcConfig::read_settings(
+        project_dir,
+        lpm_common::npm_home_dir().as_deref(),
+        [
+            "min-release-age",
+            "min-release-age-exclude",
+            "minimum-release-age",
+            "minimum-release-age-exclude",
+            "minimum-release-age-strict",
+        ],
+    );
     let workspace_file =
         lpm_workspace::read_pnpm_workspace_release_age(workspace_root.unwrap_or(project_dir));
     let last = |values: Option<Vec<String>>| values.and_then(|mut values| values.pop());
-    let (pnpm_minutes, pnpm_exclude) = match workspace_file {
-        Some(file) => (Some(file.minutes), file.exclude),
-        None => (last(pnpm_minutes), pnpm_exclude.unwrap_or_default()),
+    let npmrc_strict =
+        last(pnpm_strict_npmrc).and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        });
+    let (pnpm_minutes, pnpm_exclude, pnpm_strict) = match workspace_file {
+        Some(file) => (
+            Some(file.minutes),
+            file.exclude,
+            file.strict.or(npmrc_strict).unwrap_or(true),
+        ),
+        None => (
+            last(pnpm_minutes),
+            pnpm_exclude.unwrap_or_default(),
+            npmrc_strict.unwrap_or(true),
+        ),
     };
     [
         (
@@ -81,6 +104,7 @@ fn read_files(
             SECS_PER_DAY,
             last(npm_days),
             npm_exclude.unwrap_or_default(),
+            true,
         ),
         (
             "pnpm's minimumReleaseAge",
@@ -88,10 +112,11 @@ fn read_files(
             SECS_PER_MINUTE,
             pnpm_minutes,
             pnpm_exclude,
+            pnpm_strict,
         ),
     ]
     .into_iter()
-    .filter_map(|(setting, unit, unit_secs, value, exclude)| {
+    .filter_map(|(setting, unit, unit_secs, value, exclude, strict)| {
         let Some(secs) = parse_age(&value?, unit_secs) else {
             warn(format!(
                 "{setting} is not a number of {unit}, so it is ignored"
@@ -110,13 +135,19 @@ fn read_files(
         Some(PackageManagerReleaseAge {
             secs,
             exclude,
+            strict,
             setting,
         })
     })
     .reduce(|one, other| {
         let exclude = excluded_by_both(&one.exclude, &other.exclude);
+        let strict = one.strict || other.strict;
         let longer = if other.secs > one.secs { other } else { one };
-        PackageManagerReleaseAge { exclude, ..longer }
+        PackageManagerReleaseAge {
+            exclude,
+            strict,
+            ..longer
+        }
     })
 }
 
@@ -272,5 +303,32 @@ mod tests {
             );
         }
         assert!(excluded_by_both(&npm, &[]).is_empty());
+    }
+
+    #[test]
+    fn pnpm_workspace_yaml_minimum_release_age_strict_false_is_propagated() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nminimumReleaseAge: 1440\nminimumReleaseAgeStrict: false\n",
+        )
+        .unwrap();
+        let resolved = read(dir.path(), None, false).expect("pnpm release age should parse");
+        assert_eq!(resolved.secs, 1440 * 60);
+        assert!(!resolved.strict);
+    }
+
+    #[test]
+    fn npmrc_minimum_release_age_strict_false_is_propagated() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            dir.path().join(".npmrc"),
+            "minimum-release-age=1440\nminimum-release-age-strict=false\n",
+        )
+        .unwrap();
+        let resolved = read(dir.path(), None, false).expect("npmrc release age should parse");
+        assert_eq!(resolved.secs, 1440 * 60);
+        assert!(!resolved.strict);
     }
 }

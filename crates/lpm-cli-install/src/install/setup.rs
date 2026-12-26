@@ -39,6 +39,7 @@ pub(super) struct InstallSetupContext {
     pub(super) effective_min_age_secs: u64,
     pub(super) resolver_min_age_secs: u64,
     pub(super) release_age_policy: crate::release_age_config::ReleaseAgePolicy,
+    pub(super) release_age_strict: bool,
     /// See [`crate::release_age_config::ReleaseAgeConfig`].
     pub(super) release_age_checks_locked_versions: bool,
     pub(super) release_age_setting: Option<&'static str>,
@@ -223,6 +224,7 @@ pub(super) fn prepare_install_setup_context(
         effective_min_age_secs
     };
     let release_age_policy = release_age_config.minimum_release_age_policy;
+    let release_age_strict = release_age_config.release_age_strict;
     let release_age_checks_locked_versions = release_age_config.checks_locked_versions;
     let release_age_setting = release_age_config.package_manager_setting;
     let effective_posture = crate::security_approval::load_effective_authorized_posture()?;
@@ -333,6 +335,7 @@ pub(super) fn prepare_install_setup_context(
         effective_min_age_secs,
         resolver_min_age_secs,
         release_age_policy,
+        release_age_strict,
         release_age_checks_locked_versions,
         release_age_setting,
         resolver_trust_policy,

@@ -451,18 +451,20 @@ pub(in crate::commands::deploy) fn plan_workspace_dependency_closure(
             no_optional,
             &workspace.root_package.catalogs,
         )? {
-            let (provider, _) = members_by_name.get(dependency.as_str()).ok_or_else(|| {
+            let target_name = lpm_workspace::parse_workspace_protocol(&dependency, &spec)
+                .map_or(dependency.as_str(), |(target, _)| target);
+            let (provider, _) = members_by_name.get(target_name).ok_or_else(|| {
                 LpmError::Workspace(format!(
-                    "deploy: {name:?} requires missing workspace provider {dependency:?}"
+                    "deploy: {name:?} requires missing workspace provider {target_name:?}"
                 ))
             })?;
             lpm_workspace::validate_workspace_protocol_version(
-                &dependency,
+                target_name,
                 &spec,
                 provider.version.as_deref().unwrap_or("0.0.0"),
             )
             .map_err(|error| LpmError::Workspace(format!("deploy: {error}")))?;
-            if !visited.contains(dependency.as_str()) {
+            if !visited.contains(target_name) {
                 let provider_name = provider
                     .name
                     .as_deref()

@@ -226,6 +226,29 @@ pub fn to_lockfile_with_registries(
         });
     }
 
+    // Lockfile schema requires every `tarball+` entry to pin an SRI integrity
+    // hash (Yarn Berry's `checksum:` is a ZIP-content hash, not a tarball SRI).
+    // Skip unverified tarball URL rows cleanly so migration succeeds and
+    // `lpm install` fetches and pins their SRI from package.json.
+    locked_packages.retain(|pkg| {
+        if pkg
+            .source
+            .as_deref()
+            .is_some_and(|s| s.starts_with("tarball+"))
+            && pkg.integrity.is_none()
+        {
+            skipped.push(SkippedPackage {
+                name: pkg.name.clone(),
+                reason:
+                    "tarball URL has no SRI integrity hash; `lpm install` will fetch and pin it"
+                        .to_string(),
+            });
+            false
+        } else {
+            true
+        }
+    });
+
     // Sort by name, then version for deterministic output
     // The lockfile orders packages by name, version, then source identity,
     // which only a version taken from both a registry and a tarball URL needs.
@@ -1264,5 +1287,22 @@ mod tests {
                 ["scoped-tarball".to_string(), "@scope/pkg".to_string()],
             ]
         );
+    }
+
+    #[test]
+    fn tarball_url_entry_without_sri_integrity_is_skipped_instead_of_aborting_migration() {
+        let mut pkg = make_pkg(
+            "custom-tarball",
+            "1.0.0",
+            Some("https://example.com/custom-tarball-1.0.0.tgz"),
+        );
+        pkg.integrity = None;
+        pkg.fetched_from = FetchedFrom::DependencySpec;
+
+        let (lockfile, skipped) = to_lockfile(vec![pkg]).expect("migration must not abort");
+        assert!(lockfile.packages.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].name, "custom-tarball");
+        assert!(skipped[0].reason.contains("SRI"), "{}", skipped[0].reason);
     }
 }

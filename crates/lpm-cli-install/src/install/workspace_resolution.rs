@@ -424,6 +424,7 @@ pub(super) struct WorkspaceUnionRequest {
     pub(super) npm_fanout: usize,
     pub(super) shared_cache: Option<lpm_resolver::SharedCache>,
     pub(super) workspace_members: Option<Arc<super::workspace::WorkspaceMemberIndex>>,
+    pub(super) local_override_targets: Vec<super::lockfile::LocalOverrideTarget>,
     pub(super) auto_install_peers: bool,
     pub(super) include_optional_dependencies: bool,
     pub(super) policy: lpm_resolver::ResolverPolicy,
@@ -1130,6 +1131,13 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
             let cache = Arc::new(dashmap::DashMap::new());
             if let Some(index) = first.workspace_members.as_ref() {
                 index.seed_resolver_cache(&cache, &first.overrides);
+            }
+            if !first.local_override_targets.is_empty() {
+                super::workspace::seed_local_override_targets_into_cache(
+                    &cache,
+                    &first.local_override_targets,
+                    &first.overrides,
+                );
             }
             cache
         });
@@ -2454,6 +2462,7 @@ mod tests {
             npm_fanout: 8,
             shared_cache: Some(Arc::new(dashmap::DashMap::new())),
             workspace_members: None,
+            local_override_targets: Vec::new(),
             auto_install_peers: true,
             include_optional_dependencies: true,
             policy: lpm_resolver::ResolverPolicy::default(),

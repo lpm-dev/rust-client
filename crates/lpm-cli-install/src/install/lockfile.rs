@@ -2883,9 +2883,20 @@ pub(super) fn catalog_protocol_error_to_lpm(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LocalOverrideTarget {
+    pub(super) name: String,
+    pub(super) version: String,
+    pub(super) dir: PathBuf,
+    pub(super) is_link: bool,
+    pub(super) dependencies: Vec<(String, String, bool)>,
+    pub(super) peer_dependencies: Vec<(String, String, bool)>,
+}
+
 pub(super) type OverrideCatalogResolution<'a> = (
     Cow<'a, HashMap<String, String>>,
     Vec<lpm_workspace::CatalogProtocolResolution>,
+    Vec<LocalOverrideTarget>,
 );
 
 pub(super) struct OverrideResolutionInput<'a> {
@@ -2896,6 +2907,9 @@ pub(super) struct OverrideResolutionInput<'a> {
     /// The discovered workspace when available, used to resolve `workspace:`
     /// override targets against workspace members.
     pub(super) workspace: Option<&'a lpm_workspace::Workspace>,
+    /// The directory of `package`, used as the containment root for local
+    /// `link:`/`file:` overrides declared directly on `package`.
+    pub(super) project_dir: Option<&'a Path>,
     pub(super) catalog_resolutions: &'a mut Vec<lpm_workspace::CatalogProtocolResolution>,
 }
 
@@ -2909,6 +2923,7 @@ pub(super) struct OverrideResolutionState<'a> {
     pub(super) dependency_catalog_resolution_count: usize,
     pub(super) override_set: OverrideSet,
     pub(super) package_extensions: Arc<lpm_resolver::PackageExtensionSet>,
+    pub(super) local_override_targets: Vec<LocalOverrideTarget>,
 }
 
 /// Every catalog resolution an install compares with the lockfile's catalog
@@ -2942,6 +2957,7 @@ pub(super) fn current_catalog_resolutions(
     package: &lpm_workspace::PackageJson,
     workspace_root: Option<&lpm_workspace::PackageJson>,
     workspace: Option<&lpm_workspace::Workspace>,
+    project_dir: Option<&Path>,
     deps: &mut Cow<'_, HashMap<String, String>>,
 ) -> Option<CurrentCatalogResolutions> {
     let catalogs = workspace_root.map_or(&package.catalogs, |root| &root.catalogs);
@@ -2956,6 +2972,7 @@ pub(super) fn current_catalog_resolutions(
             package,
             workspace_root,
             workspace,
+            project_dir,
             catalog_resolutions: &mut catalog_resolutions,
         })
         .ok()?;
@@ -2989,6 +3006,17 @@ fn is_unsupported_pnpm_override_protocol_for_context(
         || t.strip_prefix("workspace:").is_some_and(|rest| {
             !allow_expanded_workspace || lpm_resolver::NpmVersion::parse(rest.trim()).is_err()
         })
+        || lpm_resolver::ranges::parse_npm_alias(t)
+            .and_then(|alias| {
+                alias
+                    .range
+                    .trim()
+                    .strip_prefix("workspace:")
+                    .map(str::to_owned)
+            })
+            .is_some_and(|rest| {
+                !allow_expanded_workspace || lpm_resolver::NpmVersion::parse(rest.trim()).is_err()
+            })
 }
 
 pub fn filter_unsupported_pnpm_overrides_for_context(
@@ -3151,6 +3179,7 @@ struct MemoizedRootOverrideState {
     override_catalog_resolutions: Vec<lpm_workspace::CatalogProtocolResolution>,
     override_set: OverrideSet,
     package_extensions: Arc<lpm_resolver::PackageExtensionSet>,
+    local_override_targets: Vec<LocalOverrideTarget>,
 }
 
 struct WorkspaceOverridePackageIndex {
@@ -3273,6 +3302,7 @@ pub(super) fn prepare_override_resolution_state<'a>(
                     package: &active_ws.root_package,
                     workspace_root: Some(&active_ws.root_package),
                     workspace: Some(active_ws.as_ref()),
+                    project_dir: Some(&active_ws.root),
                     catalog_resolutions: &mut root_catalog_resolutions,
                 },
                 false,
@@ -3297,6 +3327,7 @@ pub(super) fn prepare_override_resolution_state<'a>(
                 override_catalog_resolutions: state.override_catalog_resolutions,
                 override_set: state.override_set,
                 package_extensions: state.package_extensions,
+                local_override_targets: state.local_override_targets,
             })
         })?;
         validate_direct_dependency_removals(input.package, &memo.override_set)?;
@@ -3325,6 +3356,7 @@ pub(super) fn prepare_override_resolution_state<'a>(
             dependency_catalog_resolution_count,
             override_set: memo.override_set.clone(),
             package_extensions: Arc::clone(&memo.package_extensions),
+            local_override_targets: memo.local_override_targets.clone(),
         });
     }
     prepare_override_resolution_state_uncached(input, true)
@@ -3349,47 +3381,77 @@ fn prepare_override_resolution_state_uncached<'a>(
     let override_catalogs = input
         .workspace_root
         .map_or(&input.package.catalogs, |root| &root.catalogs);
-    let (lpm_overrides_map, lpm_override_catalog_resolutions) = resolve_effective_override_map(
-        package_lpm_overrides,
-        root_lpm_overrides,
-        root_manifest,
-        override_catalogs,
-        input.workspace,
-        false,
-    )?;
-    let (overrides_map, npm_override_catalog_resolutions) = resolve_effective_override_map(
-        &input.package.overrides,
-        input.workspace_root.map(|root| &root.overrides),
-        root_manifest,
-        override_catalogs,
-        input.workspace,
-        false,
-    )?;
-    let (resolutions_map, resolution_catalog_resolutions) = resolve_effective_override_map(
-        &input.package.resolutions,
-        input.workspace_root.map(|root| &root.resolutions),
-        root_manifest,
-        override_catalogs,
-        input.workspace,
-        input.workspace.is_none(),
-    )?;
+    let root_base_dir = input
+        .workspace
+        .map(|ws| ws.root.as_path())
+        .or(input.project_dir);
+    let pkg_base_dir = input.project_dir.or(root_base_dir);
+    let pkg_yaml_keys = Some(&input.package.workspace_yaml_override_keys);
+    let root_yaml_keys = input
+        .workspace_root
+        .map(|root| &root.workspace_yaml_override_keys);
+    let (lpm_overrides_map, lpm_override_catalog_resolutions, lpm_local_targets) =
+        resolve_effective_override_map(
+            package_lpm_overrides,
+            root_lpm_overrides,
+            root_manifest,
+            override_catalogs,
+            input.workspace,
+            pkg_base_dir,
+            root_base_dir,
+            pkg_yaml_keys,
+            root_yaml_keys,
+            false,
+        )?;
+    let (overrides_map, npm_override_catalog_resolutions, npm_local_targets) =
+        resolve_effective_override_map(
+            &input.package.overrides,
+            input.workspace_root.map(|root| &root.overrides),
+            root_manifest,
+            override_catalogs,
+            input.workspace,
+            pkg_base_dir,
+            root_base_dir,
+            None,
+            None,
+            false,
+        )?;
+    let (resolutions_map, resolution_catalog_resolutions, resolution_local_targets) =
+        resolve_effective_override_map(
+            &input.package.resolutions,
+            input.workspace_root.map(|root| &root.resolutions),
+            root_manifest,
+            override_catalogs,
+            input.workspace,
+            pkg_base_dir,
+            root_base_dir,
+            None,
+            None,
+            input.workspace.is_none(),
+        )?;
     let package_pnpm_overrides = input.package.pnpm_overrides_map();
     let root_pnpm_overrides = input
         .workspace_root
         .map(lpm_workspace::PackageJson::pnpm_overrides_map);
-    let (pnpm_overrides_map, pnpm_override_catalog_resolutions) = resolve_effective_override_map(
-        package_pnpm_overrides,
-        root_pnpm_overrides,
-        root_manifest,
-        override_catalogs,
-        input.workspace,
-        false,
-    )?;
+    let (pnpm_overrides_map, pnpm_override_catalog_resolutions, pnpm_local_targets) =
+        resolve_effective_override_map(
+            package_pnpm_overrides,
+            root_pnpm_overrides,
+            root_manifest,
+            override_catalogs,
+            input.workspace,
+            pkg_base_dir,
+            root_base_dir,
+            None,
+            None,
+            false,
+        )?;
+    let allow_expanded_local = input.workspace.is_some() || pkg_base_dir.is_some();
     let resolutions_map: Cow<'_, HashMap<String, String>> =
         match filter_unsupported_yarn_resolutions_for_context(
             resolutions_map.as_ref(),
             true,
-            input.workspace.is_some(),
+            allow_expanded_local,
         ) {
             Some(filtered) => Cow::Owned(filtered),
             None => resolutions_map,
@@ -3398,11 +3460,32 @@ fn prepare_override_resolution_state_uncached<'a>(
         match filter_unsupported_pnpm_overrides_for_context(
             pnpm_overrides_map.as_ref(),
             true,
-            input.workspace.is_some(),
+            allow_expanded_local,
         ) {
             Some(filtered) => Cow::Owned(filtered),
             None => pnpm_overrides_map,
         };
+    let mut local_override_targets = Vec::new();
+    for target in pnpm_local_targets
+        .into_iter()
+        .chain(resolution_local_targets)
+        .chain(npm_local_targets)
+        .chain(lpm_local_targets)
+    {
+        // Higher-precedence override sources (lpm.overrides > overrides > resolutions > pnpm.overrides)
+        // win when two entries point at the same `(name, version)`.
+        if let Some(existing) =
+            local_override_targets
+                .iter_mut()
+                .find(|item: &&mut LocalOverrideTarget| {
+                    item.name == target.name && item.version == target.version
+                })
+        {
+            *existing = target;
+        } else {
+            local_override_targets.push(target);
+        }
+    }
     let effective_resolutions: &HashMap<String, String> = resolutions_map.as_ref();
     let mut override_catalog_resolutions = Vec::new();
     extend_catalog_resolutions(
@@ -3446,12 +3529,11 @@ fn prepare_override_resolution_state_uncached<'a>(
                     .workspace_root
                     .is_some_and(|root| root.workspace_yaml_override_keys.contains(key))
         });
-        let source_label = if from_yaml {
-            "pnpm-workspace.yaml"
+        if from_yaml {
+            LpmError::Workspace(format!("invalid override in pnpm-workspace.yaml: {error}"))
         } else {
-            "package.json"
-        };
-        LpmError::PackageJson(format!("invalid override in {source_label}: {error}"))
+            LpmError::PackageJson(format!("invalid override in package.json: {error}"))
+        }
     })?;
 
     if validate_removals {
@@ -3474,6 +3556,7 @@ fn prepare_override_resolution_state_uncached<'a>(
         dependency_catalog_resolution_count,
         override_set,
         package_extensions,
+        local_override_targets,
     })
 }
 
@@ -3653,12 +3736,17 @@ pub fn compile_package_extensions(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_effective_override_map<'a>(
     package_overrides: &'a HashMap<String, String>,
     root_overrides: Option<&'a HashMap<String, String>>,
     root_manifest: &lpm_workspace::PackageJson,
     catalogs: &HashMap<String, HashMap<String, String>>,
     workspace: Option<&lpm_workspace::Workspace>,
+    package_base_dir: Option<&Path>,
+    root_base_dir: Option<&Path>,
+    package_yaml_keys: Option<&HashSet<String>>,
+    root_yaml_keys: Option<&HashSet<String>>,
     allow_unexpanded_workspace: bool,
 ) -> Result<OverrideCatalogResolution<'a>, LpmError> {
     let Some(root_overrides) = root_overrides.filter(|root| !root.is_empty()) else {
@@ -3667,6 +3755,8 @@ fn resolve_effective_override_map<'a>(
             root_manifest,
             catalogs,
             workspace,
+            package_base_dir,
+            package_yaml_keys,
             allow_unexpanded_workspace,
         );
     };
@@ -3676,6 +3766,8 @@ fn resolve_effective_override_map<'a>(
             root_manifest,
             catalogs,
             workspace,
+            root_base_dir,
+            root_yaml_keys,
             allow_unexpanded_workspace,
         );
     }
@@ -3685,29 +3777,54 @@ fn resolve_effective_override_map<'a>(
             root_manifest,
             catalogs,
             workspace,
+            package_base_dir.or(root_base_dir),
+            package_yaml_keys.or(root_yaml_keys),
             allow_unexpanded_workspace,
         );
     }
 
-    let mut effective = HashMap::with_capacity(root_overrides.len() + package_overrides.len());
-    effective.extend(
-        root_overrides
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
-    effective.extend(
-        package_overrides
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
-    let (resolved, catalog_resolutions) = resolve_override_targets_in_map(
-        &effective,
+    let (resolved_root, mut catalog_resolutions, mut local_targets) =
+        resolve_override_targets_in_map(
+            root_overrides,
+            root_manifest,
+            catalogs,
+            workspace,
+            root_base_dir,
+            root_yaml_keys,
+            allow_unexpanded_workspace,
+        )?;
+    let (resolved_pkg, pkg_catalogs, pkg_local_targets) = resolve_override_targets_in_map(
+        package_overrides,
         root_manifest,
         catalogs,
         workspace,
+        package_base_dir,
+        package_yaml_keys,
         allow_unexpanded_workspace,
     )?;
-    Ok((Cow::Owned(resolved.into_owned()), catalog_resolutions))
+    let mut effective = HashMap::with_capacity(resolved_root.len() + resolved_pkg.len());
+    effective.extend(
+        resolved_root
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    effective.extend(
+        resolved_pkg
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    extend_catalog_resolutions(&mut catalog_resolutions, pkg_catalogs);
+    for target in pkg_local_targets {
+        if let Some(existing) = local_targets
+            .iter_mut()
+            .find(|item| item.name == target.name && item.version == target.version)
+        {
+            *existing = target;
+        } else {
+            local_targets.push(target);
+        }
+    }
+    Ok((Cow::Owned(effective), catalog_resolutions, local_targets))
 }
 
 pub fn expand_override_map_references<'a>(
@@ -3716,8 +3833,16 @@ pub fn expand_override_map_references<'a>(
     catalogs: &HashMap<String, HashMap<String, String>>,
     workspace: Option<&lpm_workspace::Workspace>,
 ) -> Result<Cow<'a, HashMap<String, String>>, LpmError> {
-    let (expanded, _) =
-        resolve_override_targets_in_map(overrides, root_manifest, catalogs, workspace, false)?;
+    let base_dir = workspace.map(|ws| ws.root.as_path());
+    let (expanded, _, _) = resolve_override_targets_in_map(
+        overrides,
+        root_manifest,
+        catalogs,
+        workspace,
+        base_dir,
+        Some(&root_manifest.workspace_yaml_override_keys),
+        false,
+    )?;
     Ok(expanded)
 }
 
@@ -3727,11 +3852,14 @@ pub fn expand_resolution_map_references<'a>(
     catalogs: &HashMap<String, HashMap<String, String>>,
     workspace: Option<&lpm_workspace::Workspace>,
 ) -> Result<Cow<'a, HashMap<String, String>>, LpmError> {
-    let (expanded, _) = resolve_override_targets_in_map(
+    let base_dir = workspace.map(|ws| ws.root.as_path());
+    let (expanded, _, _) = resolve_override_targets_in_map(
         resolutions,
         root_manifest,
         catalogs,
         workspace,
+        base_dir,
+        None,
         workspace.is_none(),
     )?;
     Ok(expanded)
@@ -3772,38 +3900,57 @@ pub fn compute_importer_override_snapshots(
         .as_ref()
         .map_or(&empty_map, |lpm| &lpm.overrides);
     let root_lpm_overrides = root.lpm.as_ref().map(|lpm| &lpm.overrides);
-    let (lpm_overrides_map, _) = resolve_effective_override_map(
+    let root_dir = Some(workspace.root.as_path());
+    let root_yaml_keys = Some(&root.workspace_yaml_override_keys);
+    let pkg_yaml_keys = Some(&package.workspace_yaml_override_keys);
+    let (lpm_overrides_map, _, _) = resolve_effective_override_map(
         pkg_lpm_overrides,
         root_lpm_overrides,
         root,
         catalogs,
         Some(workspace),
+        root_dir,
+        root_dir,
+        pkg_yaml_keys,
+        root_yaml_keys,
         false,
     )?;
-    let (overrides_map, _) = resolve_effective_override_map(
+    let (overrides_map, _, _) = resolve_effective_override_map(
         &package.overrides,
         Some(&root.overrides),
         root,
         catalogs,
         Some(workspace),
+        root_dir,
+        root_dir,
+        None,
+        None,
         false,
     )?;
-    let (resolutions_map, _) = resolve_effective_override_map(
+    let (resolutions_map, _, _) = resolve_effective_override_map(
         &package.resolutions,
         Some(&root.resolutions),
         root,
         catalogs,
         Some(workspace),
+        root_dir,
+        root_dir,
+        None,
+        None,
         false,
     )?;
     let pkg_pnpm = package.pnpm_overrides_map();
     let root_pnpm = root.pnpm_overrides_map();
-    let (pnpm_overrides_map, _) = resolve_effective_override_map(
+    let (pnpm_overrides_map, _, _) = resolve_effective_override_map(
         pkg_pnpm,
         Some(root_pnpm),
         root,
         catalogs,
         Some(workspace),
+        root_dir,
+        root_dir,
+        None,
+        None,
         false,
     )?;
     let resolutions_filtered: Cow<'_, HashMap<String, String>> =
@@ -3957,32 +4104,35 @@ fn expand_workspace_override_target(
         };
     }
 
+    let member_name = lpm_workspace::parse_workspace_protocol(&target_name, trimmed)
+        .map_or(target_name.as_str(), |(target, _)| target);
+
     let first = if let Some(index) = memo_index.as_ref() {
-        match index.by_name.get(target_name.as_str()).map(Vec::as_slice) {
+        match index.by_name.get(member_name).map(Vec::as_slice) {
             None | Some([]) => {
                 return Err(LpmError::PackageJson(format!(
-                    "invalid override `{raw_key}`: workspace package `{target_name}` not found in workspace"
+                    "invalid override `{raw_key}`: workspace package `{member_name}` not found in workspace"
                 )));
             }
             Some([idx]) => WorkspaceOverridePackageIndex::package_at(workspace, *idx),
             Some(_) => {
                 return Err(LpmError::PackageJson(format!(
-                    "invalid override `{raw_key}`: workspace package `{target_name}` is ambiguous across multiple workspace members"
+                    "invalid override `{raw_key}`: workspace package `{member_name}` is ambiguous across multiple workspace members"
                 )));
             }
         }
     } else {
         let mut matches = std::iter::once(&workspace.root_package)
             .chain(workspace.members.iter().map(|member| &member.package))
-            .filter(|pkg| pkg.name.as_deref() == Some(target_name.as_str()));
+            .filter(|pkg| pkg.name.as_deref() == Some(member_name));
         let Some(first) = matches.next() else {
             return Err(LpmError::PackageJson(format!(
-                "invalid override `{raw_key}`: workspace package `{target_name}` not found in workspace"
+                "invalid override `{raw_key}`: workspace package `{member_name}` not found in workspace"
             )));
         };
         if matches.next().is_some() {
             return Err(LpmError::PackageJson(format!(
-                "invalid override `{raw_key}`: workspace package `{target_name}` is ambiguous across multiple workspace members"
+                "invalid override `{raw_key}`: workspace package `{member_name}` is ambiguous across multiple workspace members"
             )));
         }
         first
@@ -3990,16 +4140,171 @@ fn expand_workspace_override_target(
     let member_version_raw = first.version.as_deref().unwrap_or("0.0.0");
     let parsed_version = lpm_resolver::NpmVersion::parse(member_version_raw).map_err(|_| {
         LpmError::PackageJson(format!(
-            "invalid override `{raw_key}`: workspace member `{target_name}` has non-semver version `{member_version_raw}`"
+            "invalid override `{raw_key}`: workspace member `{member_name}` has non-semver version `{member_version_raw}`"
         ))
     })?;
-    lpm_workspace::validate_workspace_protocol_version(&target_name, trimmed, member_version_raw)
+    lpm_workspace::validate_workspace_protocol_version(member_name, trimmed, member_version_raw)
         .map_err(|error| {
             LpmError::PackageJson(format!(
-                "invalid override `{raw_key}`: workspace target `{trimmed}` does not match workspace member `{target_name}@{member_version_raw}`: {error}"
+                "invalid override `{raw_key}`: workspace target `{trimmed}` does not match workspace member `{member_name}@{member_version_raw}`: {error}"
             ))
         })?;
-    Ok(format!("workspace:{parsed_version}"))
+    if member_name == target_name {
+        Ok(format!("workspace:{parsed_version}"))
+    } else {
+        Ok(format!("npm:{member_name}@workspace:{parsed_version}"))
+    }
+}
+
+fn override_target_error(from_yaml: bool, msg: String) -> LpmError {
+    if from_yaml {
+        LpmError::Workspace(msg)
+    } else {
+        LpmError::PackageJson(msg)
+    }
+}
+
+fn expand_local_override_target(
+    raw_key: &str,
+    local_spec: &str,
+    base_dir: &Path,
+    from_yaml: bool,
+) -> Result<(String, LocalOverrideTarget), LpmError> {
+    let source_label = if from_yaml {
+        "pnpm-workspace.yaml"
+    } else {
+        "package.json"
+    };
+    let target_name = lpm_resolver::override_selector_target_name(raw_key).map_err(|error| {
+        override_target_error(
+            from_yaml,
+            format!("invalid override in {source_label}: {error}"),
+        )
+    })?;
+    let trimmed = local_spec.trim();
+    let (is_link, rel_path) = if let Some(rest) = trimmed.strip_prefix("link:") {
+        (true, rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix("file:") {
+        (false, rest.trim())
+    } else {
+        return Err(override_target_error(
+            from_yaml,
+            format!(
+                "invalid override `{raw_key}` in {source_label}: unsupported local target `{trimmed}`"
+            ),
+        ));
+    };
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return Err(override_target_error(
+            from_yaml,
+            format!(
+                "invalid override `{raw_key}` in {source_label}: local path `{trimmed}` is invalid"
+            ),
+        ));
+    }
+    let Some(candidate_lexical) = lexical_contained_path(base_dir, rel_path) else {
+        return Err(override_target_error(
+            from_yaml,
+            format!(
+                "invalid override `{raw_key}` in {source_label}: local path `{trimmed}` escapes project root"
+            ),
+        ));
+    };
+    let root_canonical =
+        crate::workspace_discovery_cache::canonicalize_cached(base_dir).map_err(|error| {
+            override_target_error(
+                from_yaml,
+                format!("invalid override `{raw_key}` in {source_label}: failed to resolve root directory: {error}"),
+            )
+        })?;
+    let candidate_canonical =
+        crate::workspace_discovery_cache::canonicalize_cached(&candidate_lexical).map_err(|_| {
+            override_target_error(
+                from_yaml,
+                format!("invalid override `{raw_key}` in {source_label}: local path `{trimmed}` does not exist"),
+            )
+        })?;
+    if !candidate_canonical.starts_with(&root_canonical) {
+        return Err(override_target_error(
+            from_yaml,
+            format!(
+                "invalid override `{raw_key}` in {source_label}: local path `{trimmed}` escapes project root"
+            ),
+        ));
+    }
+    if !candidate_canonical.is_dir() {
+        return Err(override_target_error(
+            from_yaml,
+            format!(
+                "invalid override `{raw_key}` in {source_label}: local target `{trimmed}` must be a directory"
+            ),
+        ));
+    }
+    let manifest_path = candidate_canonical.join("package.json");
+    let loaded_pkg = if manifest_path.is_file() {
+        Some(lpm_workspace::read_package_json(&manifest_path).map_err(|error| {
+            override_target_error(
+                from_yaml,
+                format!(
+                    "invalid override `{raw_key}` in {source_label}: failed to read `{trimmed}/package.json`: {error}"
+                ),
+            )
+        })?)
+    } else {
+        None
+    };
+    let pkg_name = loaded_pkg
+        .as_ref()
+        .and_then(|pkg| pkg.name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(target_name.as_str())
+        .to_string();
+    let version_raw = loaded_pkg
+        .as_ref()
+        .and_then(|pkg| pkg.version.as_deref())
+        .unwrap_or("0.0.0");
+    let parsed_version = lpm_resolver::NpmVersion::parse(version_raw).map_err(|_| {
+        override_target_error(
+            from_yaml,
+            format!(
+                "invalid override `{raw_key}` in {source_label}: local package `{pkg_name}` at `{trimmed}` has non-semver version `{version_raw}`"
+            ),
+        )
+    })?;
+    let mut dependencies = Vec::new();
+    let mut peer_dependencies = Vec::new();
+    if !is_link && let Some(pkg) = loaded_pkg.as_ref() {
+        for (dep_name, dep_range) in &pkg.dependencies {
+            dependencies.push((dep_name.clone(), dep_range.clone(), false));
+        }
+        for (dep_name, dep_range) in &pkg.optional_dependencies {
+            if !pkg.dependencies.contains_key(dep_name) {
+                dependencies.push((dep_name.clone(), dep_range.clone(), true));
+            }
+        }
+        for (peer_name, peer_range) in &pkg.peer_dependencies {
+            let optional = pkg
+                .peer_dependencies_meta
+                .get(peer_name)
+                .is_some_and(|meta| meta.optional);
+            peer_dependencies.push((peer_name.clone(), peer_range.clone(), optional));
+        }
+    }
+    let expanded = if pkg_name == target_name {
+        format!("workspace:{parsed_version}")
+    } else {
+        format!("npm:{pkg_name}@workspace:{parsed_version}")
+    };
+    let target = LocalOverrideTarget {
+        name: pkg_name,
+        version: parsed_version.to_string(),
+        dir: candidate_canonical,
+        is_link,
+        dependencies,
+        peer_dependencies,
+    };
+    Ok((expanded, target))
 }
 
 fn resolve_override_targets_in_map<'a>(
@@ -4007,6 +4312,8 @@ fn resolve_override_targets_in_map<'a>(
     root_manifest: &lpm_workspace::PackageJson,
     catalogs: &HashMap<String, HashMap<String, String>>,
     workspace: Option<&lpm_workspace::Workspace>,
+    base_dir: Option<&Path>,
+    yaml_override_keys: Option<&HashSet<String>>,
     allow_unexpanded_workspace: bool,
 ) -> Result<OverrideCatalogResolution<'a>, LpmError> {
     if !overrides.values().any(|target| {
@@ -4014,20 +4321,38 @@ fn resolve_override_targets_in_map<'a>(
         trimmed.starts_with("catalog:")
             || trimmed.starts_with('$')
             || trimmed.starts_with("workspace:")
+            || trimmed.starts_with("link:")
+            || trimmed.starts_with("file:")
             || is_raw_npm_workspace_alias(trimmed)
     }) {
-        return Ok((Cow::Borrowed(overrides), Vec::new()));
+        return Ok((Cow::Borrowed(overrides), Vec::new(), Vec::new()));
     }
 
     let mut resolved_overrides = HashMap::with_capacity(overrides.len());
     let mut catalog_resolutions = Vec::new();
+    let mut local_targets = Vec::new();
 
     for (raw_key, raw_target) in overrides {
+        let from_yaml = yaml_override_keys.is_some_and(|keys| keys.contains(raw_key));
         let trimmed = raw_target.trim();
         if is_raw_npm_workspace_alias(trimmed) {
-            return Err(LpmError::PackageJson(format!(
-                "invalid override `{raw_key}`: `{raw_target}` cannot combine `npm:` alias syntax with `workspace:`; use `workspace:./<path>` instead"
-            )));
+            return Err(override_target_error(
+                from_yaml,
+                format!(
+                    "invalid override `{raw_key}`: `{raw_target}` cannot combine `npm:` alias syntax with `workspace:`; use `workspace:./<path>` instead"
+                ),
+            ));
+        }
+        if trimmed.starts_with("link:") || trimmed.starts_with("file:") {
+            if let Some(dir) = base_dir {
+                let (expanded, local_target) =
+                    expand_local_override_target(raw_key, trimmed, dir, from_yaml)?;
+                resolved_overrides.insert(raw_key.clone(), expanded);
+                local_targets.push(local_target);
+            } else {
+                resolved_overrides.insert(raw_key.clone(), raw_target.clone());
+            }
+            continue;
         }
         if let Some(ref_name) = trimmed.strip_prefix('$') {
             if ref_name.is_empty() || ref_name.starts_with('$') {
@@ -4093,6 +4418,15 @@ fn resolve_override_targets_in_map<'a>(
                     lpm_resolver::spec_without_url_secrets(&expanded)
                 )));
             }
+            if (expanded.starts_with("link:") || expanded.starts_with("file:"))
+                && let Some(dir) = base_dir
+            {
+                let (expanded_local, local_target) =
+                    expand_local_override_target(raw_key, &expanded, dir, from_yaml)?;
+                resolved_overrides.insert(raw_key.clone(), expanded_local);
+                local_targets.push(local_target);
+                continue;
+            }
             if lpm_resolver::exotic_subdep_kind(&expanded).is_some() || expanded.starts_with("jsr:")
             {
                 return Err(LpmError::PackageJson(format!(
@@ -4149,6 +4483,14 @@ fn resolve_override_targets_in_map<'a>(
                     "invalid override `{raw_key}`: catalog reference `{trimmed}` resolves to workspace target `{resolved_target}` outside a workspace"
                 )));
             }
+        } else if (resolved_target.trim().starts_with("link:")
+            || resolved_target.trim().starts_with("file:"))
+            && let Some(dir) = base_dir
+        {
+            let (expanded_local, local_target) =
+                expand_local_override_target(raw_key, resolved_target.trim(), dir, from_yaml)?;
+            local_targets.push(local_target);
+            expanded_local
         } else {
             resolved_target
         };
@@ -4156,7 +4498,11 @@ fn resolve_override_targets_in_map<'a>(
         catalog_resolutions.extend(resolved);
     }
 
-    Ok((Cow::Owned(resolved_overrides), catalog_resolutions))
+    Ok((
+        Cow::Owned(resolved_overrides),
+        catalog_resolutions,
+        local_targets,
+    ))
 }
 
 pub(super) fn extend_catalog_resolutions(
@@ -6915,6 +7261,61 @@ impl<'a> LocalSourceReplayIndex<'a> {
                     direct.links.insert(target.into_path());
                 }
             }
+            // Local `link:`/`file:` overrides declared at the workspace root or project manifest
+            // are authorized local sources during lockfile replay too.
+            let mut register_local_overrides =
+                |base_dir: &Path, pkg: &lpm_workspace::PackageJson| {
+                    let empty = HashMap::new();
+                    let lpm_overrides = pkg.lpm.as_ref().map_or(&empty, |lpm| &lpm.overrides);
+                    let values = lpm_overrides
+                        .values()
+                        .chain(pkg.overrides.values())
+                        .chain(pkg.resolutions.values())
+                        .chain(pkg.pnpm_overrides_map().values());
+                    for raw in values {
+                        let trimmed = raw.trim();
+                        let (is_link, rel) = if let Some(rest) = trimmed.strip_prefix("link:") {
+                            (true, rest.trim())
+                        } else if let Some(rest) = trimmed.strip_prefix("file:") {
+                            (false, rest.trim())
+                        } else {
+                            continue;
+                        };
+                        if rel.is_empty() || rel.contains('\0') {
+                            continue;
+                        }
+                        let Some(lexical) = lexical_contained_path(base_dir, rel) else {
+                            continue;
+                        };
+                        let Ok(root_canon) =
+                            crate::workspace_discovery_cache::canonicalize_cached(base_dir)
+                        else {
+                            continue;
+                        };
+                        let Ok(target_canon) =
+                            crate::workspace_discovery_cache::canonicalize_cached(&lexical)
+                        else {
+                            continue;
+                        };
+                        if !target_canon.starts_with(&root_canon) || !target_canon.is_dir() {
+                            continue;
+                        }
+                        if is_link {
+                            direct.links.insert(target_canon);
+                        } else {
+                            direct.copies.insert(target_canon);
+                        }
+                    }
+                };
+            if let Some(ws) = self.workspace {
+                register_local_overrides(&ws.root, &ws.root_package);
+            }
+            let manifest_path = self.lockfile_dir.join("package.json");
+            if manifest_path.is_file()
+                && let Ok(pkg) = lpm_workspace::read_package_json(&manifest_path)
+            {
+                register_local_overrides(self.lockfile_dir, &pkg);
+            }
             self.direct_local_sources = Some(direct);
         }
         self.direct_local_sources
@@ -8086,6 +8487,7 @@ pub(super) fn resolved_to_install_packages_with_workspace_members(
     resolver_cache: &HashMap<CanonicalKey, Arc<CachedPackageInfo>>,
     registry_source: RegistrySourceContext<'_>,
     workspace_members: &[WorkspaceMemberLink],
+    local_override_targets: &[LocalOverrideTarget],
     project_dir: &Path,
 ) -> Result<Vec<InstallPackage>, LpmError> {
     let mut packages = resolved_to_unfinalized_install_packages(
@@ -8101,6 +8503,7 @@ pub(super) fn resolved_to_install_packages_with_workspace_members(
         &mut packages,
         resolver_cache,
         workspace_members,
+        local_override_targets,
         project_dir,
     )?;
     assign_resolved_instance_ids(resolved, root_resolutions, &mut packages).map_err(|detail| {

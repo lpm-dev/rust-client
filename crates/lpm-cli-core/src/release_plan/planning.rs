@@ -176,22 +176,24 @@ pub(crate) fn validate_workspace_internal_ranges(
         ];
         for dependencies in dependency_sections {
             for (dependency, spec) in dependencies {
-                let Some(version) = versions.get(dependency.as_str()) else {
+                let resolved =
+                    resolve_release_spec(dependency, spec, &workspace.root_package.catalogs)?;
+                let target_name = lpm_workspace::parse_workspace_protocol(dependency, &resolved)
+                    .map_or(dependency.as_str(), |(target, _)| target);
+                let Some(version) = versions.get(target_name) else {
                     continue;
                 };
                 let version = version.ok_or_else(|| LpmError::Workspace(format!(
-                    "workspace dependency `{dependency}` of `{name}` is missing a string `version` field"
+                    "workspace dependency `{target_name}` of `{name}` is missing a string `version` field"
                 )))?;
                 Version::parse(version)?;
-                let resolved =
-                    resolve_release_spec(dependency, spec, &workspace.root_package.catalogs)?;
                 if dynamic_workspace_spec(&resolved) {
                     continue;
                 }
-                let range = resolved.strip_prefix("workspace:").unwrap_or(&resolved);
+                let range = workspace_spec_range(dependency, &resolved);
                 if !range_satisfies_version(range, version) {
                     return Err(LpmError::Release(format!(
-                        "`{name}` depends on `{dependency}` as `{spec}` in {}, which does not accept current workspace version {version}",
+                        "`{name}` depends on `{target_name}` as `{spec}` in {}, which does not accept current workspace version {version}",
                         path.join("package.json").display(),
                     )));
                 }
@@ -320,11 +322,13 @@ pub(super) fn plan_dependency_updates(
                 continue;
             };
             for (dependency, spec_value) in deps {
-                let Some((old_version, new_version)) = bumped_versions.get(dependency.as_str())
-                else {
+                let Some(old_spec) = spec_value.as_str() else {
                     continue;
                 };
-                let Some(old_spec) = spec_value.as_str() else {
+                let resolved = resolve_release_spec(dependency, old_spec, catalogs)?;
+                let target_name = lpm_workspace::parse_workspace_protocol(dependency, &resolved)
+                    .map_or(dependency.as_str(), |(target, _)| target);
+                let Some((old_version, new_version)) = bumped_versions.get(target_name) else {
                     continue;
                 };
                 if let Some(new_spec) = updated_dependency_spec(old_spec, old_version, new_version)
@@ -341,16 +345,15 @@ pub(super) fn plan_dependency_updates(
                     }
                     continue;
                 }
-                let resolved = resolve_release_spec(dependency, old_spec, catalogs)?;
                 if dynamic_workspace_spec(&resolved) {
                     continue;
                 }
-                let validation_range = resolved.strip_prefix("workspace:").unwrap_or(&resolved);
+                let validation_range = workspace_spec_range(dependency, &resolved);
                 if !range_satisfies_version(validation_range, new_version) {
                     return Err(LpmError::Release(format!(
                         "`{}` depends on `{}` as `{}` in {}, which will not accept {}. Update the dependency range or its catalog entry.",
                         manifest.name,
-                        dependency,
+                        target_name,
                         old_spec,
                         manifest.manifest_path.display(),
                         new_version
@@ -362,8 +365,15 @@ pub(super) fn plan_dependency_updates(
     Ok(updates)
 }
 
+fn workspace_spec_range<'a>(dependency: &'a str, spec: &'a str) -> &'a str {
+    lpm_workspace::parse_workspace_protocol(dependency, spec).map_or(spec, |(_, range)| range)
+}
+
 pub(super) fn dynamic_workspace_spec(spec: &str) -> bool {
-    matches!(spec.strip_prefix("workspace:"), Some("*" | "^" | "~"))
+    let Some((_, range)) = lpm_workspace::parse_workspace_protocol("", spec) else {
+        return false;
+    };
+    matches!(range, "*" | "^" | "~")
 }
 
 pub(super) fn updated_dependency_spec(
@@ -371,9 +381,16 @@ pub(super) fn updated_dependency_spec(
     old_version: &str,
     new_version: &str,
 ) -> Option<String> {
-    let (workspace_prefix, inner) = old_spec
-        .strip_prefix("workspace:")
-        .map_or(("", old_spec), |inner| ("workspace:", inner));
+    let (workspace_prefix, inner) =
+        if let Some((target, range)) = lpm_workspace::parse_workspace_protocol("", old_spec) {
+            if !target.is_empty() {
+                (format!("workspace:{target}@"), range)
+            } else {
+                ("workspace:".to_string(), range)
+            }
+        } else {
+            (String::new(), old_spec)
+        };
 
     match inner {
         "*" | "^" | "~" => return None,

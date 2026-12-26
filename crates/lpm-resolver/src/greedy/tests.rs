@@ -12983,3 +12983,136 @@ async fn required_promotion_reaches_dependencies_queued_through_an_optional_pare
         assert!(failure.to_string().contains("missing"), "{failure}");
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn non_strict_release_age_prefers_mature_version_and_falls_back_to_immature_when_needed() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    reject_selected_histories(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/fresh-only"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "fresh-only",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": version_document_json("fresh-only", "1.0.0", &[])
+            },
+            "time": {
+                "1.0.0": "2026-12-26T00:00:00.000Z"
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mixed-age"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "mixed-age",
+            "dist-tags": { "latest": "1.1.0" },
+            "versions": {
+                "1.0.0": version_document_json("mixed-age", "1.0.0", &[]),
+                "1.1.0": version_document_json("mixed-age", "1.1.0", &[])
+            },
+            "time": {
+                "1.0.0": "2025-01-01T00:00:00.000Z",
+                "1.1.0": "2026-12-26T00:00:00.000Z"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None),
+    );
+    let cutoff_unix = 1_760_000_000; // between 2025-01-01 and 2026-12-26
+    let strict_policy = ResolverPolicy::with_cutoff_unix(86_400, cutoff_unix, Default::default());
+    let non_strict_policy = strict_policy.clone().with_release_age_strict(false);
+
+    // Strict mode refuses `fresh-only` because its only matching version is immature.
+    let strict_err = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        HashMap::from([("fresh-only".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        4,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        strict_policy,
+    )
+    .await
+    .err()
+    .expect("strict release age must refuse immature-only package");
+    assert!(
+        strict_err.to_string().contains("fresh-only")
+            && (strict_err.to_string().contains("release")
+                || strict_err.to_string().contains("cooldown")
+                || strict_err.to_string().contains("age")
+                || strict_err.to_string().contains("recent")),
+        "expected release-age refusal, got: {strict_err}"
+    );
+
+    // Non-strict mode still prefers mature 1.0.0 for `mixed-age` AND falls back to immature
+    // 1.0.0 for `fresh-only` instead of aborting.
+    let non_strict = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        HashMap::from([
+            ("fresh-only".to_string(), "^1.0.0".to_string()),
+            ("mixed-age".to_string(), "^1.0.0".to_string()),
+        ]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        4,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        non_strict_policy,
+    )
+    .await
+    .expect("non-strict release age must fall back when no mature version exists");
+
+    let by_name: HashMap<String, String> = non_strict
+        .packages
+        .iter()
+        .map(|p| (p.package.canonical_name(), p.version.to_string()))
+        .collect();
+    assert_eq!(by_name.get("fresh-only").map(String::as_str), Some("1.0.0"));
+    assert_eq!(
+        by_name.get("mixed-age").map(String::as_str),
+        Some("1.0.0"),
+        "non-strict mode must still prefer mature versions when one satisfies the range"
+    );
+}
+
+#[tokio::test]
+async fn peer_drain_binds_out_of_range_optional_peer_to_installed_root_provider() {
+    let (mut state, declared, _required) = state_with_declared_react("*", OverrideSet::empty());
+    state.peer_requirements.clear();
+    let optional = push_node(&mut state, CanonicalKey::npm("optional-host"), "1.0.0");
+    state.peer_requirements.push(mk_peer_req(
+        optional,
+        "react",
+        CanonicalKey::npm("react"),
+        "^18.0.0",
+        true,
+    ));
+
+    let synthesized = drain_with_info(&mut state, mk_info_arc(&["19.1.4", "18.3.1"], &[])).await;
+    assert!(
+        synthesized.is_empty(),
+        "an out-of-range optional peer must not synthesize a second copy"
+    );
+    assert_eq!(
+        state
+            .peer_bindings
+            .get(&optional)
+            .and_then(|bindings| bindings.get("react")),
+        Some(&declared),
+        "an out-of-range optional peer must bind to the installed root provider"
+    );
+}

@@ -312,10 +312,16 @@ pub fn registry_package_identity<'a>(
     key: &str,
     value: &'a Value,
 ) -> Result<Option<(String, &'a str)>, LpmError> {
+    let in_bundle = value
+        .get("inBundle")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_resolved = value.get("resolved").and_then(Value::as_str).is_some();
+    let has_integrity = value.get("integrity").and_then(Value::as_str).is_some();
     if key.is_empty()
         || value.get("link").and_then(Value::as_bool).unwrap_or(false)
         || !key.contains("node_modules/")
-        || value.get("resolved").and_then(Value::as_str).is_none()
+        || (!has_resolved && (in_bundle || !has_integrity))
     {
         return Ok(None);
     }
@@ -791,6 +797,7 @@ struct V2PackageEntrySeed<'a> {
 
 struct V2PackageEntry {
     link: bool,
+    in_bundle: bool,
     version: Option<String>,
     name: Option<String>,
     resolved: Option<String>,
@@ -827,6 +834,7 @@ impl<'de> DeserializeSeed<'de> for V2PackageEntrySeed<'_> {
             {
                 let mut entry = V2PackageEntry {
                     link: false,
+                    in_bundle: false,
                     version: None,
                     name: None,
                     resolved: None,
@@ -840,6 +848,7 @@ impl<'de> DeserializeSeed<'de> for V2PackageEntrySeed<'_> {
                 while let Some(field) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                     match field.as_ref() {
                         "link" => entry.link = map.next_value::<OptBool>()?.0,
+                        "inBundle" => entry.in_bundle = map.next_value::<OptBool>()?.0,
                         "version" => entry.version = map.next_value::<OptString>()?.0,
                         "name" => entry.name = map.next_value::<OptString>()?.0,
                         "resolved" => entry.resolved = map.next_value::<OptString>()?.0,
@@ -974,8 +983,8 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
                             if may_keep
                                 && !pkg.link
                                 && (pkg.resolved.is_some()
-                                    || (self.allow_missing_resolved
-                                        && pkg.integrity.is_some())) =>
+                                    || (pkg.integrity.is_some()
+                                        && (self.allow_missing_resolved || !pkg.in_bundle))) =>
                         {
                             validate_package_path(&key).map_err(de::Error::custom)?;
                             let name = extract_name_from_key(&key).ok_or_else(|| {
@@ -1511,6 +1520,7 @@ impl<'de> Visitor<'de> for V1PackageVisitor<'_> {
         let mut version = None;
         let mut resolved = None;
         let mut integrity = None;
+        let mut bundled = false;
         let mut is_optional = false;
         let mut is_dev = false;
         let mut is_dev_optional = false;
@@ -1531,6 +1541,10 @@ impl<'de> Visitor<'de> for V1PackageVisitor<'_> {
                 "integrity" => {
                     let value = map.next_value::<Value>()?;
                     integrity = value.as_str().map(String::from);
+                }
+                "bundled" => {
+                    let value = map.next_value::<Value>()?;
+                    bundled = value.as_bool().unwrap_or(false);
                 }
                 "optional" => {
                     let value = map.next_value::<Value>()?;
@@ -1582,7 +1596,8 @@ impl<'de> Visitor<'de> for V1PackageVisitor<'_> {
         if let Some(version) = version
             && !version.starts_with("file:")
             && !version.starts_with("link:")
-            && (resolved.is_some() || (self.state.allow_missing_resolved && integrity.is_some()))
+            && (resolved.is_some()
+                || (integrity.is_some() && (self.state.allow_missing_resolved || !bundled)))
         {
             let (version, registry_name) = split_v1_alias(&version);
             self.state.entries.push(RawEntry {
@@ -1745,10 +1760,17 @@ fn collect_v1_entries(
         package_path.push_str(name);
         validate_package_path(package_path)?;
 
-        if let (Some(version), Some(resolved)) = (
-            value.get("version").and_then(Value::as_str),
-            value.get("resolved").and_then(Value::as_str),
-        ) {
+        let resolved = value.get("resolved").and_then(Value::as_str);
+        let integrity = value.get("integrity").and_then(Value::as_str);
+        let bundled = value
+            .get("bundled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(version) = value.get("version").and_then(Value::as_str)
+            && !version.starts_with("file:")
+            && !version.starts_with("link:")
+            && (resolved.is_some() || (!bundled && integrity.is_some()))
+        {
             let mut dep_names: Vec<String> = value
                 .get("requires")
                 .and_then(Value::as_object)
@@ -1777,11 +1799,8 @@ fn collect_v1_entries(
                 version,
                 registry_name,
                 fetched_from_spec: false,
-                resolved: Some(resolved.to_string()),
-                integrity: value
-                    .get("integrity")
-                    .and_then(Value::as_str)
-                    .map(String::from),
+                resolved: resolved.map(String::from),
+                integrity: integrity.map(String::from),
                 is_optional: value
                     .get("optional")
                     .and_then(Value::as_bool)
@@ -3070,5 +3089,58 @@ mod tests {
         let error = parse_snapshot(&lockfile).unwrap_err();
 
         assert!(error.to_string().contains("10,000 dependencies"));
+    }
+
+    #[test]
+    fn v3_package_without_resolved_but_with_integrity_is_migrated_while_bundled_is_skipped() {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "app", "version": "1.0.0" },
+                "node_modules/missing-resolved": {
+                    "version": "1.2.3",
+                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                },
+                "node_modules/bundled-child": {
+                    "version": "2.0.0",
+                    "inBundle": true,
+                    "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
+                }
+            }
+        });
+        let raw = serde_json::to_string(&json).unwrap();
+        let parsed = parse_snapshot(&raw).expect("v3 snapshot parses");
+        assert_eq!(parsed.packages.len(), 1);
+        assert_eq!(parsed.packages[0].name, "missing-resolved");
+        assert_eq!(parsed.packages[0].version, "1.2.3");
+        assert!(parsed.packages[0].resolved.is_none());
+        assert!(parsed.packages[0].integrity.is_some());
+
+        let parsed_dom = parse_value(&json, 3).expect("v3 DOM parses");
+        assert_eq!(parsed_dom.len(), 1);
+        assert_eq!(parsed_dom[0].name, "missing-resolved");
+    }
+
+    #[test]
+    fn v1_package_without_resolved_but_with_integrity_is_migrated_while_bundled_is_skipped() {
+        let json = serde_json::json!({
+            "lockfileVersion": 1,
+            "dependencies": {
+                "missing-resolved": {
+                    "version": "1.2.3",
+                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                },
+                "bundled-child": {
+                    "version": "2.0.0",
+                    "bundled": true,
+                    "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
+                }
+            }
+        });
+        let raw = serde_json::to_string(&json).unwrap();
+        let parsed = parse_snapshot(&raw).expect("v1 snapshot parses");
+        assert_eq!(parsed.packages.len(), 1);
+        assert_eq!(parsed.packages[0].name, "missing-resolved");
+        assert_eq!(parsed.packages[0].version, "1.2.3");
     }
 }
