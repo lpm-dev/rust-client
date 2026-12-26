@@ -1240,6 +1240,61 @@ pub fn folded_path_key(path: &Path) -> String {
 
 /// Whether two missing filename components in the same directory refer to the
 /// same filesystem entry under this platform's lookup rules.
+/// Canonical comparison key for a single missing path component under a
+/// directory's case-folding and mark-ignoring rules. Two components have equal
+/// keys iff [`missing_names_alias`] returns `true` for them.
+pub fn canonical_missing_name(
+    name: &std::ffi::OsStr,
+    ignores_case: bool,
+    ignore_marks: bool,
+) -> std::ffi::OsString {
+    let Some(s) = name.to_str() else {
+        return name.to_os_string();
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if ignores_case {
+            std::ffi::OsString::from(fold_unicode_name(s, ignore_marks))
+        } else {
+            use unicode_normalization::UnicodeNormalization as _;
+            let normalized: String = s
+                .chars()
+                .filter(|c| !ignore_marks || !crate::names::is_ignored_in_names(*c))
+                .nfc()
+                .collect();
+            std::ffi::OsString::from(normalized)
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = ignore_marks;
+        if !ignores_case {
+            return name.to_os_string();
+        }
+        let single_upper = |c: char| -> char {
+            // NTFS `$UpCase` operates on individual UTF-16 BMP code units and
+            // leaves supplementary surrogate pairs (> U+FFFF), dotless `ı`,
+            // and long `ſ` unmapped.
+            if c > '\u{FFFF}' || c == '\u{0131}' || c == '\u{017F}' {
+                return c;
+            }
+            let mut it = c.to_uppercase();
+            let Some(first) = it.next() else {
+                return c;
+            };
+            if it.next().is_none() { first } else { c }
+        };
+        std::ffi::OsString::from(s.chars().map(single_upper).collect::<String>())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        if !ignores_case {
+            return name.to_os_string();
+        }
+        std::ffi::OsString::from(fold_unicode_name(s, ignore_marks))
+    }
+}
+
 pub fn missing_names_alias(
     a: &std::ffi::OsStr,
     b: &std::ffi::OsStr,
@@ -1249,68 +1304,8 @@ pub fn missing_names_alias(
     if a == b {
         return true;
     }
-    let (Some(sa), Some(sb)) = (a.to_str(), b.to_str()) else {
-        return false;
-    };
-    #[cfg(target_os = "macos")]
-    {
-        if ignores_case {
-            fold_unicode_name(sa, ignore_marks) == fold_unicode_name(sb, ignore_marks)
-        } else {
-            use unicode_normalization::UnicodeNormalization as _;
-            let na: String = sa
-                .chars()
-                .filter(|c| !ignore_marks || !crate::names::is_ignored_in_names(*c))
-                .nfc()
-                .collect();
-            let nb: String = sb
-                .chars()
-                .filter(|c| !ignore_marks || !crate::names::is_ignored_in_names(*c))
-                .nfc()
-                .collect();
-            na == nb
-        }
-    }
-    #[cfg(windows)]
-    {
-        let _ = ignore_marks;
-        if !ignores_case {
-            return false;
-        }
-        let single_upper = |c: char| -> Option<char> {
-            // NTFS `$UpCase` operates on individual UTF-16 BMP code units and
-            // leaves supplementary surrogate pairs (> U+FFFF), dotless `ı`,
-            // and long `ſ` unmapped.
-            if c > '\u{FFFF}' || c == '\u{0131}' || c == '\u{017F}' {
-                return None;
-            }
-            let mut it = c.to_uppercase();
-            let first = it.next()?;
-            it.next().is_none().then_some(first)
-        };
-        let mut ia = sa.chars();
-        let mut ib = sb.chars();
-        loop {
-            match (ia.next(), ib.next()) {
-                (None, None) => return true,
-                (Some(ca), Some(cb)) => {
-                    if ca != cb
-                        && !(single_upper(ca).is_some() && single_upper(ca) == single_upper(cb))
-                    {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-        }
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        if !ignores_case {
-            return false;
-        }
-        fold_unicode_name(sa, ignore_marks) == fold_unicode_name(sb, ignore_marks)
-    }
+    canonical_missing_name(a, ignores_case, ignore_marks)
+        == canonical_missing_name(b, ignores_case, ignore_marks)
 }
 
 /// Whether two paths that are both currently absent from disk refer to the same

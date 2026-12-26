@@ -9759,26 +9759,183 @@ pub(crate) fn backfill_layers_for_touched_files(
         }
     };
 
+    #[cfg_attr(
+        unix,
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Windows file identity lookup is fallible"
+        )
+    )]
+    fn path_file_identity(
+        path: &Path,
+        meta: &std::fs::Metadata,
+    ) -> std::io::Result<lpm_common::FileIdentity> {
+        #[cfg(unix)]
+        {
+            let _ = path;
+            Ok(lpm_common::FileIdentity::from_unix_metadata(meta))
+        }
+        #[cfg(windows)]
+        {
+            let _ = meta;
+            let handle = same_file::Handle::from_path(path)?;
+            lpm_common::FileIdentity::from_open_file(handle.as_file())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (path, meta);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "file identity unavailable on this platform",
+            ))
+        }
+    }
+
+    let mut dir_props_cache: HashMap<lpm_common::FileIdentity, (bool, bool)> = HashMap::new();
+    let mut parent_entries_cache: HashMap<lpm_common::FileIdentity, HashSet<std::ffi::OsString>> =
+        HashMap::new();
+
     for (_id, entries) in by_id {
         // Partition entries sharing a folded identity into actual physical-file
-        // equivalence classes so distinct files on case-sensitive filesystems
-        // are layered independently.
-        let mut groups: Vec<Vec<EntryRef>> = Vec::new();
+        // equivalence classes in O(N) so distinct case-variant files on
+        // case-sensitive filesystems are layered independently without O(N^2)
+        // pairwise comparisons.
+        let mut exact_groups: HashMap<PathBuf, Vec<EntryRef>> = HashMap::new();
         for entry in entries {
-            let entry_path = get_path(&entry);
-            let mut placed = false;
-            for group in &mut groups {
-                let rep_path = get_path(&group[0]);
-                if same_physical_manifest_file(project_root_canonical, rep_path, entry_path)? {
-                    group.push(entry.clone());
-                    placed = true;
-                    break;
+            exact_groups
+                .entry(get_path(&entry).to_path_buf())
+                .or_default()
+                .push(entry);
+        }
+        let groups: Vec<Vec<EntryRef>> = if exact_groups.len() <= 1 {
+            exact_groups.into_values().collect()
+        } else {
+            let mut groups: Vec<Vec<EntryRef>> = Vec::new();
+            let mut existing_buckets: HashMap<
+                (lpm_common::FileIdentity, lpm_common::FileIdentity),
+                HashMap<std::ffi::OsString, Vec<EntryRef>>,
+            > = HashMap::new();
+            let mut existing_parent_paths: HashMap<lpm_common::FileIdentity, PathBuf> =
+                HashMap::new();
+            let mut missing_buckets: HashMap<
+                (lpm_common::FileIdentity, Vec<std::ffi::OsString>),
+                Vec<EntryRef>,
+            > = HashMap::new();
+
+            for (path, path_entries) in exact_groups {
+                let abs = project_root_canonical.join(&path);
+                match std::fs::symlink_metadata(&abs) {
+                    Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() => {
+                        if let (Ok(file_id), Some(parent_path), Some(file_name)) = (
+                            path_file_identity(&abs, &meta),
+                            abs.parent(),
+                            abs.file_name(),
+                        ) && let Ok(parent_meta) = std::fs::metadata(parent_path)
+                            && let Ok(parent_id) = path_file_identity(parent_path, &parent_meta)
+                        {
+                            existing_parent_paths
+                                .entry(parent_id)
+                                .or_insert_with(|| parent_path.to_path_buf());
+                            existing_buckets
+                                .entry((file_id, parent_id))
+                                .or_default()
+                                .entry(file_name.to_os_string())
+                                .or_default()
+                                .extend(path_entries);
+                        } else {
+                            groups.push(path_entries);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let mut cur = abs.as_path();
+                        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+                        let mut anc_key: Option<(lpm_common::FileIdentity, (bool, bool))> = None;
+                        while let (Some(name), Some(parent)) = (cur.file_name(), cur.parent()) {
+                            tail.push(name.to_os_string());
+                            match std::fs::symlink_metadata(parent) {
+                                Ok(pmeta)
+                                    if pmeta.is_dir()
+                                        && !lpm_common::is_symlink_or_junction(&pmeta) =>
+                                {
+                                    if let Ok(anc_id) = path_file_identity(parent, &pmeta) {
+                                        let props =
+                                            *dir_props_cache.entry(anc_id).or_insert_with(|| {
+                                                (
+                                                    lpm_common::project_git::directory_ignores_case(
+                                                        parent,
+                                                    ),
+                                                    lpm_common::names::names_ignore_marks(parent),
+                                                )
+                                            });
+                                        anc_key = Some((anc_id, props));
+                                    }
+                                    break;
+                                }
+                                Err(perr) if perr.kind() == std::io::ErrorKind::NotFound => {
+                                    cur = parent;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if let Some((anc_id, (ignores_case, ignore_marks))) = anc_key {
+                            let canonical_tail: Vec<std::ffi::OsString> = tail
+                                .into_iter()
+                                .rev()
+                                .map(|n| {
+                                    lpm_common::project_git::canonical_missing_name(
+                                        &n,
+                                        ignores_case,
+                                        ignore_marks,
+                                    )
+                                })
+                                .collect();
+                            missing_buckets
+                                .entry((anc_id, canonical_tail))
+                                .or_default()
+                                .extend(path_entries);
+                        } else {
+                            groups.push(path_entries);
+                        }
+                    }
+                    _ => groups.push(path_entries),
                 }
             }
-            if !placed {
-                groups.push(vec![entry]);
+
+            for ((_, parent_id), by_name) in existing_buckets {
+                if by_name.len() == 1 {
+                    groups.extend(by_name.into_values());
+                } else {
+                    let parent_entries = match parent_entries_cache.entry(parent_id) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let parent_path = &existing_parent_paths[&parent_id];
+                            let mut set = HashSet::new();
+                            for entry in std::fs::read_dir(parent_path).map_err(LpmError::Io)? {
+                                set.insert(entry.map_err(LpmError::Io)?.file_name());
+                            }
+                            e.insert(set)
+                        }
+                    };
+                    let exact_count = by_name
+                        .keys()
+                        .filter(|name| parent_entries.contains(name.as_os_str()))
+                        .count();
+                    if exact_count <= 1 {
+                        let mut merged = Vec::new();
+                        for v in by_name.into_values() {
+                            merged.extend(v);
+                        }
+                        groups.push(merged);
+                    } else {
+                        for (_, v) in by_name {
+                            groups.push(v);
+                        }
+                    }
+                }
             }
-        }
+            groups.extend(missing_buckets.into_values());
+            groups
+        };
 
         for mut group in groups {
             let needs_backfill = group.iter().any(|r| {
@@ -10573,10 +10730,16 @@ pub(crate) fn backfill_layers_for_touched_files(
                     let mut dead_standalone_groups: Vec<Vec<LayerUnit>> = Vec::new();
                     let mut live_standalone: Vec<LayerUnit> = Vec::new();
                     for (d, loops) in loops_map {
-                        let can_splice_before_fc = first_consumer
-                            .get(d)
-                            .copied()
-                            .filter(|&fc| first_producer.get(d).is_none_or(|&fp| fc < fp));
+                        let force_live_top = disk_digest.as_deref() == Some(d.as_str())
+                            && core_top_digest != Some(d.as_str());
+                        let can_splice_before_fc = (!force_live_top)
+                            .then(|| {
+                                first_consumer
+                                    .get(d)
+                                    .copied()
+                                    .filter(|&fc| first_producer.get(d).is_none_or(|&fp| fc < fp))
+                            })
+                            .flatten();
                         let (non_default_loops, remaining): (Vec<LayerUnit>, Vec<LayerUnit>) =
                             if can_splice_before_fc.is_some() {
                                 loops
@@ -10592,16 +10755,12 @@ pub(crate) fn backfill_layers_for_touched_files(
                             insert_before[fc].extend(non_default_loops);
                         }
                         if !remaining.is_empty() {
-                            if let Some(&pos) = last_producer.get(d) {
-                                insert_after[pos].extend(remaining);
-                            } else if disk_digest.as_deref() == Some(d.as_str())
-                                && core_top_digest != Some(d.as_str())
-                            {
+                            if force_live_top {
                                 live_standalone.extend(remaining);
+                            } else if let Some(&pos) = last_producer.get(d) {
+                                insert_after[pos].extend(remaining);
                             } else if let Some(&pos) = first_consumer.get(d) {
                                 insert_before[pos].extend(remaining);
-                            } else if disk_digest.as_deref() == Some(d.as_str()) {
-                                live_standalone.extend(remaining);
                             } else {
                                 dead_standalone_groups.push(remaining);
                             }
@@ -10683,47 +10842,49 @@ pub(crate) fn backfill_layers_for_touched_files(
                 };
                 #[derive(Default)]
                 struct BrokenGapQueues {
-                    has_default_gap: bool,
                     default_shadcn_ok: std::collections::VecDeque<usize>,
                     default_native_only: std::collections::VecDeque<usize>,
                     non_default_shadcn_ok: std::collections::VecDeque<usize>,
-                    non_default_native_only: std::collections::VecDeque<usize>,
                 }
                 impl BrokenGapQueues {
-                    fn push(&mut self, idx: usize, non_default: bool, shadcn_self_same: bool) {
-                        if !non_default {
-                            self.has_default_gap = true;
+                    fn is_empty_for(&self, is_native: bool) -> bool {
+                        if is_native {
+                            self.default_shadcn_ok.is_empty()
+                                && self.default_native_only.is_empty()
+                                && self.non_default_shadcn_ok.is_empty()
+                        } else {
+                            self.default_shadcn_ok.is_empty()
+                                && self.non_default_shadcn_ok.is_empty()
                         }
-                        match (non_default, shadcn_self_same) {
-                            (false, false) => self.default_shadcn_ok.push_back(idx),
-                            (false, true) => self.default_native_only.push_back(idx),
-                            (true, false) => self.non_default_shadcn_ok.push_back(idx),
-                            (true, true) => self.non_default_native_only.push_back(idx),
+                    }
+                    fn push(&mut self, idx: usize, non_default: bool, shadcn_self_same: bool) {
+                        if non_default {
+                            self.non_default_shadcn_ok.push_back(idx);
+                        } else if shadcn_self_same {
+                            self.default_native_only.push_back(idx);
+                        } else {
+                            self.default_shadcn_ok.push_back(idx);
                         }
                     }
                     fn pop_for(&mut self, is_native: bool) -> Option<usize> {
-                        let pop_pair = |a: &mut std::collections::VecDeque<usize>,
-                                        b: &mut std::collections::VecDeque<usize>| {
-                            if !is_native {
-                                return a.pop_front();
+                        if !is_native {
+                            return self
+                                .default_shadcn_ok
+                                .pop_front()
+                                .or_else(|| self.non_default_shadcn_ok.pop_front());
+                        }
+                        match (
+                            self.default_shadcn_ok.front(),
+                            self.default_native_only.front(),
+                        ) {
+                            (Some(&ia), Some(&ib)) if ia <= ib => {
+                                self.default_shadcn_ok.pop_front()
                             }
-                            match (a.front(), b.front()) {
-                                (Some(&ia), Some(&ib)) if ia <= ib => a.pop_front(),
-                                (Some(_), Some(_)) => b.pop_front(),
-                                (Some(_), None) => a.pop_front(),
-                                (None, Some(_)) => b.pop_front(),
-                                (None, None) => None,
-                            }
-                        };
-                        pop_pair(&mut self.default_shadcn_ok, &mut self.default_native_only)
-                            .or_else(|| {
-                                (!self.has_default_gap).then(|| {
-                                    pop_pair(
-                                        &mut self.non_default_shadcn_ok,
-                                        &mut self.non_default_native_only,
-                                    )
-                                })?
-                            })
+                            (Some(_), Some(_)) => self.default_native_only.pop_front(),
+                            (Some(_), None) => self.default_shadcn_ok.pop_front(),
+                            (None, Some(_)) => self.default_native_only.pop_front(),
+                            (None, None) => self.non_default_shadcn_ok.pop_front(),
+                        }
                     }
                 }
                 let mut broken_gaps_by_digest: HashMap<String, BrokenGapQueues> = HashMap::new();
@@ -10741,22 +10902,14 @@ pub(crate) fn backfill_layers_for_touched_files(
                             .push(idx, u.has_non_default_backup_mode, is_shadcn_self_same);
                     }
                 }
-                // Protect a non-default-mode bottom overwrite whenever a
-                // same-digest `Create` has another valid home (interior gap,
-                // self-loop, live top append, or existing producer in `seq`).
-                // When none exists, `Create(D)` must sit at Layer 1 below
-                // `Overwrite(D -> B, 0600)`.
-                let seq0_non_default_with_alt_home = seq.first().is_some_and(|first| {
-                    first.backup_digest.as_deref().is_some_and(|bd| {
-                        non_default_has_alt_home(first, bd)
-                            || (first.has_non_default_backup_mode
-                                && broken_gaps_by_digest.contains_key(bd))
-                    })
-                });
-                let bottom_gap_digest: Option<String> = seq
+                let seq0_is_non_default = seq
                     .first()
-                    .filter(|_| !seq0_non_default_with_alt_home)
-                    .and_then(|first| first.backup_digest.clone());
+                    .is_some_and(|first| first.has_non_default_backup_mode);
+                let seq0_backup_digest: Option<String> =
+                    seq.first().and_then(|first| first.backup_digest.clone());
+                let seq0_is_self_same = seq
+                    .first()
+                    .is_some_and(|first| first.backup_digest == first.installed_digest);
                 let mut bottom_gap_filled = false;
                 let update_best =
                     |map: &mut HashMap<Option<String>, ((u8, usize), CreateTarget)>,
@@ -10776,14 +10929,33 @@ pub(crate) fn backfill_layers_for_touched_files(
                     entries: vec![ce.entry.clone()],
                 };
                 for ce in creates {
+                    // Protect a non-default-mode bottom overwrite whenever this
+                    // `Create` has an alternate valid home: an open interior
+                    // gap, an unmatched live top, or (for shadcn co-owners
+                    // only) an existing producer/self-loop in `seq`. Native
+                    // `Create` records never co-own an overwrite, so a clean
+                    // `Create(A) -> Overwrite(A->..., 0600/0755)` cycle keeps
+                    // the native `Create` at Layer 1.
+                    let bottom_protected = seq0_is_non_default
+                        && ce.installed_digest.as_deref().is_some_and(|bd| {
+                            let has_live_top_home = disk_digest.as_deref() == Some(bd)
+                                && current_top_digest != disk_digest;
+                            let has_interior_gap = broken_gaps_by_digest
+                                .get(bd)
+                                .is_some_and(|q| !q.is_empty_for(ce.is_native));
+                            let has_coowner_home = !ce.is_native
+                                && (seq0_is_self_same || last_seq_producer.contains_key(bd));
+                            has_live_top_home || has_interior_gap || has_coowner_home
+                        });
                     let is_shadcn_self_same_bottom = !ce.is_native
                         && seq.first().is_some_and(|u| {
                             !u.all_native && u.backup_digest == u.installed_digest
                         });
                     if !bottom_gap_filled
+                        && !bottom_protected
                         && !is_shadcn_self_same_bottom
-                        && bottom_gap_digest.is_some()
-                        && bottom_gap_digest == ce.installed_digest
+                        && seq0_backup_digest.is_some()
+                        && seq0_backup_digest == ce.installed_digest
                     {
                         bottom_gap_filled = true;
                         let vi = insert_before[0].len();
@@ -13167,6 +13339,197 @@ mod tests {
                 "dead_comps sort took {:?}",
                 start.elapsed()
             );
+
+            // 6i: Clean unbroken native `Create(A)` followed by `0755`/`0600` self-loop
+            // or cycle revisiting `A` preserves Layer-1 `Create(A)` with zero broken links.
+            {
+                std::fs::write(&abs, "// A\n").unwrap();
+                let mut pkgs = BTreeMap::new();
+                pkgs.insert("c1".into(), make_rec("c1", false, None, "A", None, 0o644));
+                pkgs.insert(
+                    "p1".into(),
+                    make_rec("p1", false, Some("A"), "A", None, 0o755),
+                );
+                backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut [])
+                    .unwrap();
+                assert_eq!(pkgs["c1"].files[&rel].layer, Some(1));
+                assert_eq!(pkgs["p1"].files[&rel].layer, Some(2));
+            }
+            {
+                std::fs::write(&abs, "// A\n").unwrap();
+                let mut pkgs = BTreeMap::new();
+                pkgs.insert("c1".into(), make_rec("c1", false, None, "A", None, 0o644));
+                pkgs.insert(
+                    "p1".into(),
+                    make_rec("p1", false, Some("A"), "B", None, 0o755),
+                );
+                pkgs.insert(
+                    "p2".into(),
+                    make_rec("p2", false, Some("B"), "A", None, 0o644),
+                );
+                backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut [])
+                    .unwrap();
+                assert_eq!(pkgs["c1"].files[&rel].layer, Some(1));
+                assert_eq!(pkgs["p1"].files[&rel].layer, Some(2));
+                assert_eq!(pkgs["p2"].files[&rel].layer, Some(3));
+            }
+            {
+                std::fs::write(&abs, "// C\n").unwrap();
+                let mut pkgs = BTreeMap::new();
+                pkgs.insert("c1".into(), make_rec("c1", false, None, "A", None, 0o644));
+                pkgs.insert(
+                    "p1".into(),
+                    make_rec("p1", false, Some("A"), "B", None, 0o600),
+                );
+                pkgs.insert(
+                    "p2".into(),
+                    make_rec("p2", false, Some("B"), "A", None, 0o644),
+                );
+                pkgs.insert(
+                    "p3".into(),
+                    make_rec("p3", false, Some("A"), "C", None, 0o644),
+                );
+                backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut [])
+                    .unwrap();
+                assert_eq!(pkgs["c1"].files[&rel].layer, Some(1));
+                assert_eq!(pkgs["p1"].files[&rel].layer, Some(2));
+                assert_eq!(pkgs["p2"].files[&rel].layer, Some(3));
+                assert_eq!(pkgs["p3"].files[&rel].layer, Some(4));
+            }
+
+            // 6j: `BrokenGapQueues` drains default-mode gaps first and then fills
+            // remaining non-default-mode gaps when spare `Create`s exist.
+            {
+                std::fs::write(&abs, "// C\n").unwrap();
+                let mut pkgs = BTreeMap::new();
+                pkgs.insert(
+                    "dead".into(),
+                    make_rec("dead", false, Some("X"), "Y", None, 0o644),
+                );
+                pkgs.insert(
+                    "p1".into(),
+                    make_rec("p1", false, Some("A"), "B", None, 0o600),
+                );
+                pkgs.insert(
+                    "p2".into(),
+                    make_rec("p2", false, Some("A"), "C", None, 0o644),
+                );
+                pkgs.insert("c1".into(), make_rec("c1", false, None, "A", None, 0o644));
+                pkgs.insert("c2".into(), make_rec("c2", false, None, "A", None, 0o644));
+                backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut [])
+                    .unwrap();
+                assert_eq!(pkgs["dead"].files[&rel].layer, Some(1));
+                assert_eq!(pkgs["c2"].files[&rel].layer, Some(2));
+                assert_eq!(pkgs["p1"].files[&rel].layer, Some(3));
+                assert_eq!(pkgs["c1"].files[&rel].layer, Some(4));
+                assert_eq!(pkgs["p2"].files[&rel].layer, Some(5));
+            }
+
+            // 6k: `splice_self_loops` routes disk-matching self-loops to the top
+            // whenever `ordered_core` does not end at `disk_digest`.
+            {
+                std::fs::write(&abs, "// A\n").unwrap();
+                let mut pkgs = BTreeMap::new();
+                pkgs.insert(
+                    "p1".into(),
+                    make_rec("p1", false, Some("X"), "A", None, 0o644),
+                );
+                pkgs.insert(
+                    "p2".into(),
+                    make_rec("p2", false, Some("A"), "B", None, 0o644),
+                );
+                pkgs.insert(
+                    "p3".into(),
+                    make_rec("p3", false, Some("B"), "C", None, 0o644),
+                );
+                pkgs.insert(
+                    "p4".into(),
+                    make_rec("p4", false, Some("A"), "A", None, 0o644),
+                );
+                backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut [])
+                    .unwrap();
+                assert_eq!(pkgs["p4"].files[&rel].layer, Some(4));
+            }
+            {
+                std::fs::write(&abs, "// A\n").unwrap();
+                let mut pkgs = BTreeMap::new();
+                pkgs.insert(
+                    "p1".into(),
+                    make_rec("p1", false, Some("A"), "B", None, 0o644),
+                );
+                pkgs.insert(
+                    "p2".into(),
+                    make_rec("p2", false, Some("A"), "A", None, 0o600),
+                );
+                backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut [])
+                    .unwrap();
+                assert_eq!(pkgs["p1"].files[&rel].layer, Some(1));
+                assert_eq!(pkgs["p2"].files[&rel].layer, Some(2));
+            }
+
+            // 6l: Physical-file partitioning across 512 distinct case-variant paths
+            // sharing one folded identity completes in O(N) time.
+            {
+                let mut variant_pkgs = BTreeMap::new();
+                let mut variant_touched = HashSet::new();
+                let base_chars: Vec<char> = "abcdefghi".chars().collect();
+                for mask in 0..512usize {
+                    let mut name = String::with_capacity(base_chars.len() + 4);
+                    for (bit, &ch) in base_chars.iter().enumerate() {
+                        if (mask & (1 << bit)) != 0 {
+                            name.push(ch.to_ascii_uppercase());
+                        } else {
+                            name.push(ch);
+                        }
+                    }
+                    name.push_str(".tsx");
+                    let vrel = PathBuf::from("src/components/ui").join(&name);
+                    variant_touched.insert(
+                        crate::commands::add::paths::portable_destination_identity(&vrel),
+                    );
+                    let pkg_name = format!("v-{mask:04}");
+                    let mut files = BTreeMap::new();
+                    files.insert(
+                        vrel,
+                        AddedSourceFile {
+                            source: Some(PathBuf::from("v.tsx")),
+                            installed_digest: Some(digest_of("V")),
+                            action: Some(AddedSourceFileAction::Create),
+                            backup_path: None,
+                            backup_digest: None,
+                            backup_mode: None,
+                            layer: None,
+                        },
+                    );
+                    variant_pkgs.insert(
+                        pkg_name,
+                        AddedSourceRecord {
+                            version: Some("1.0.0".to_string()),
+                            files,
+                            ..Default::default()
+                        },
+                    );
+                }
+                let start = std::time::Instant::now();
+                backfill_layers_for_touched_files(
+                    &root,
+                    &variant_touched,
+                    &mut variant_pkgs,
+                    &[],
+                    &mut [],
+                )
+                .unwrap();
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(2),
+                    "512 case-variant physical-file partition took {:?}",
+                    start.elapsed()
+                );
+                for rec in variant_pkgs.values() {
+                    for f in rec.files.values() {
+                        assert!(f.layer.is_some());
+                    }
+                }
+            }
         }
     }
 }

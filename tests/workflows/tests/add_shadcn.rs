@@ -23490,8 +23490,8 @@ async fn backfill_protects_original_mode_pure_pinned_loops_interior_gaps_bom_man
         }
     }
 
-    // 1b: Unlayered 0600 overwrite u1(A->B) + p2@2(B->A) + native Create(A) keeps u1 at L1
-    // and restores A at 0600 on full removal.
+    // 1b: Clean native Create(A) + 0600/0755 overwrite u1(A->B) + p2(B->A) reconstructs
+    // the zero-broken-link chain nat@1, u1@2, p2@3 and removes the file cleanly on full removal.
     {
         let p = setup();
         p.write_file(mp, "// A\n");
@@ -23519,26 +23519,15 @@ async fn backfill_protects_original_mode_pure_pinned_loops_interior_gaps_bom_man
             .assert()
             .success();
         let st: serde_json::Value = serde_json::from_str(&p.read_file("lpm-sources.json")).unwrap();
-        assert_eq!(st["packages"]["u1"]["files"][mp]["layer"].as_u64(), Some(1));
-        assert_eq!(st["packages"]["p2"]["files"][mp]["layer"].as_u64(), Some(2));
         assert_eq!(
             st["packages"]["nat"]["files"][mp]["layer"].as_u64(),
-            Some(3)
+            Some(1)
         );
+        assert_eq!(st["packages"]["u1"]["files"][mp]["layer"].as_u64(), Some(2));
+        assert_eq!(st["packages"]["p2"]["files"][mp]["layer"].as_u64(), Some(3));
         remove_all_top_down(&p);
-        assert_eq!(p.read_file(mp), "// A\n");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            assert_eq!(
-                std::fs::metadata(p.path().join(mp))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
+        assert!(!p.path().join(mp).exists());
+        assert!(!p.path().join("lpm-sources.json").exists());
     }
 
     // 2: Pure-pinned + Layer-1 self-loop + shadcn co-owner Create evaluates
@@ -23657,7 +23646,10 @@ async fn backfill_protects_original_mode_pure_pinned_loops_interior_gaps_bom_man
             .success();
         let st: serde_json::Value = serde_json::from_str(&p.read_file("lpm-sources.json")).unwrap();
         assert_eq!(st["packages"]["p1"]["files"][mp]["layer"].as_u64(), Some(1));
-        assert_eq!(st["packages"]["p4"]["files"][mp]["layer"].as_u64(), Some(5));
+        assert_eq!(st["packages"]["p2"]["files"][mp]["layer"].as_u64(), Some(2));
+        assert_eq!(st["packages"]["p3"]["files"][mp]["layer"].as_u64(), Some(3));
+        assert_eq!(st["packages"]["p4"]["files"][mp]["layer"].as_u64(), Some(4));
+        assert_eq!(st["packages"]["p5"]["files"][mp]["layer"].as_u64(), Some(5));
         assert_eq!(
             st["packages"]["@t/top"]["files"][mp]["layer"].as_u64(),
             Some(6)
@@ -24083,7 +24075,8 @@ async fn backfill_preserves_create_before_non_default_mode_overwrite_and_multi_r
         assert!(!p.path().join("lpm-sources.json").exists());
     }
 
-    // 3: 0600 self-loop + cycle + native Create(A) keeps 0600 at L1 and restores A at 0600.
+    // 3: Clean native Create(A) + 0600/0755 self-loop + cycle reconstructs
+    // the zero-broken-link chain nat@1, loop-a@2, p2@3, p3@4 and removes cleanly.
     {
         let p = setup();
         p.write_file(mp, "// A\n");
@@ -24113,27 +24106,18 @@ async fn backfill_preserves_create_before_non_default_mode_overwrite_and_multi_r
             .success();
         let st: serde_json::Value = serde_json::from_str(&p.read_file("lpm-sources.json")).unwrap();
         assert_eq!(
-            st["packages"]["loop-a"]["files"][mp]["layer"].as_u64(),
+            st["packages"]["nat"]["files"][mp]["layer"].as_u64(),
             Some(1)
         );
-        assert_eq!(st["packages"]["p2"]["files"][mp]["layer"].as_u64(), Some(2));
-        assert_eq!(st["packages"]["p3"]["files"][mp]["layer"].as_u64(), Some(3));
         assert_eq!(
-            st["packages"]["nat"]["files"][mp]["layer"].as_u64(),
-            Some(4)
+            st["packages"]["loop-a"]["files"][mp]["layer"].as_u64(),
+            Some(2)
         );
+        assert_eq!(st["packages"]["p2"]["files"][mp]["layer"].as_u64(), Some(3));
+        assert_eq!(st["packages"]["p3"]["files"][mp]["layer"].as_u64(), Some(4));
         remove_all_top_down(&p);
-        assert_eq!(p.read_file(mp), "// A\n");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(p.path().join(mp))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600);
-        }
+        assert!(!p.path().join(mp).exists());
+        assert!(!p.path().join("lpm-sources.json").exists());
     }
 
     // 4: 0600 self-same overwrite co-owns shadcn Create(A) at L1, and 0600
@@ -24434,7 +24418,7 @@ async fn dry_run_matches_real_delivery_for_bom_missing_and_symlink_package_json(
     // 4: Symlinked package.json parity:
     // - write required (new dep or bare owned update) -> both fail with `package_json`
     // - no write required (stale dep absent, RetainExisting, or dangling symlink on dep-free add) -> both succeed
-    // - orphan pruning -> both fail closed on symlinked package.json and retain the orphan
+    // - orphan pruning -> retains transitive orphan owning a dep when package.json is a symlink (regular-file control prunes it)
     #[cfg(unix)]
     {
         // 4a: Symlink write required (new dep) -> both fail with matching `package_json` error_code.
@@ -24656,8 +24640,71 @@ async fn dry_run_matches_real_delivery_for_bom_missing_and_symlink_package_json(
         assert_eq!(dry_bare_json["error_code"].as_str(), Some("package_json"));
         assert_eq!(real_bare_json["error_code"].as_str(), Some("package_json"));
 
-        // 4f: Orphan pruning on symlinked package.json fails closed and retains the orphan
-        // in both dry-run and real delivery even when real-package.json no longer lists the dep.
+        // 4f: Orphan pruning retains a transitive orphan owning a dependency when
+        // package.json is a symlink (even when real-package.json no longer lists the dep),
+        // while a regular package.json control prunes the same orphan.
+        let seed_orphan_state = |p: &TempProject| {
+            p.write_file("src/components/ui/other.tsx", "// OLD\n");
+            p.write_file(
+                "lpm-sources.json",
+                &serde_json::to_string_pretty(&json!({
+                    "schemaVersion": 4,
+                    "packages": {
+                        "@t/orphan": {
+                            "source": {
+                                "kind": "shadcn",
+                                "url": format!("{}/r/orphan.json", shadcn_server.uri()),
+                                "itemDigest": "sha256:old",
+                                "itemName": "orphan",
+                            },
+                            "transitive": true,
+                            "requiredBy": ["@t/nodeps"],
+                            "files": {
+                                "src/components/ui/other.tsx": {
+                                    "source": "other.tsx",
+                                    "digest": sha("// OLD\n"),
+                                    "action": "create",
+                                    "layer": 1
+                                }
+                            },
+                            "dependencies": {
+                                "clsx": {
+                                    "section": "dependencies",
+                                    "spec": "^1.0.0",
+                                    "inserted": true
+                                }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+        };
+        let p_orph_ctrl = setup();
+        seed_orphan_state(&p_orph_ctrl);
+        let real_orph_ctrl = crate::support::lpm_with_registry(&p_orph_ctrl, &lpm_mock.url())
+            .args([
+                "add",
+                "@t/nodeps",
+                "--force",
+                "--json",
+                "--yes",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            real_orph_ctrl.status.success(),
+            "orphan regular package.json control failed: {}",
+            String::from_utf8_lossy(&real_orph_ctrl.stderr)
+        );
+        let st_orph_ctrl: serde_json::Value =
+            serde_json::from_str(&p_orph_ctrl.read_file("lpm-sources.json")).unwrap();
+        assert!(
+            st_orph_ctrl["packages"].get("@t/orphan").is_none(),
+            "control: regular package.json without clsx must prune @t/orphan"
+        );
+
         let p_orph = setup();
         std::fs::rename(
             p_orph.path().join("package.json"),
@@ -24669,38 +24716,7 @@ async fn dry_run_matches_real_delivery_for_bom_missing_and_symlink_package_json(
             p_orph.path().join("package.json"),
         )
         .unwrap();
-        p_orph.write_file(
-            "lpm-sources.json",
-            &serde_json::to_string_pretty(&json!({
-                "schemaVersion": 4,
-                "packages": {
-                    "@t/orphan": {
-                        "source": {
-                            "kind": "shadcn",
-                            "url": format!("{}/r/orphan.json", shadcn_server.uri()),
-                            "itemDigest": "sha256:old",
-                            "itemName": "orphan",
-                        },
-                        "files": {
-                            "src/components/ui/other.tsx": {
-                                "source": "other.tsx",
-                                "digest": sha("// OLD\n"),
-                                "action": "create",
-                                "layer": 1
-                            }
-                        },
-                        "dependencies": {
-                            "clsx": {
-                                "section": "dependencies",
-                                "spec": "^1.0.0",
-                                "inserted": true
-                            }
-                        }
-                    }
-                }
-            }))
-            .unwrap(),
-        );
+        seed_orphan_state(&p_orph);
         let dry_orph = crate::support::lpm_with_registry(&p_orph, &lpm_mock.url())
             .args([
                 "add",

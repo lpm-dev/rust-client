@@ -555,7 +555,8 @@ pub(super) async fn handle_dependencies(
         // symlink and an owned or new bare/dist-tag dependency requires
         // resolution, matching dry-run's offline symlink refusal.
         if needs_metadata_fetch
-            && std::fs::symlink_metadata(&pkg_json_path).is_ok_and(|m| m.file_type().is_symlink())
+            && std::fs::symlink_metadata(&pkg_json_path)
+                .is_ok_and(|m| lpm_common::is_symlink_or_junction(&m))
         {
             return Err(LpmError::PackageJson(
                 "refusing to write package.json through a symbolic link".to_string(),
