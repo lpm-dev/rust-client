@@ -1390,8 +1390,13 @@ async fn stream_release_time_metadata(
         }
         let parse_start = std::time::Instant::now();
         parser.feed(&chunk).map_err(|error| {
+            let hint = if error.contains("expected '{'") {
+                " (if the server returned an HTML page instead of JSON, a proxy, firewall, login page or mirror may have answered)"
+            } else {
+                ""
+            };
             ReleaseTimeStreamFailure::Answer(LpmError::Registry(format!(
-                "{context}: failed to parse JSON: {error}"
+                "{context}: failed to parse JSON: {error}{hint}"
             )))
         })?;
         parse_ns = parse_ns.saturating_add(parse_start.elapsed().as_nanos());
@@ -1399,8 +1404,13 @@ async fn stream_release_time_metadata(
 
     let finish_start = std::time::Instant::now();
     let metadata = parser.finish().map_err(|error| {
+        let hint = if error.contains("expected '{'") {
+            " (if the server returned an HTML page instead of JSON, a proxy, firewall, login page or mirror may have answered)"
+        } else {
+            ""
+        };
         ReleaseTimeStreamFailure::Answer(LpmError::Registry(format!(
-            "{context}: failed to parse JSON: {error}"
+            "{context}: failed to parse JSON: {error}{hint}"
         )))
     })?;
     parse_ns = parse_ns.saturating_add(finish_start.elapsed().as_nanos());

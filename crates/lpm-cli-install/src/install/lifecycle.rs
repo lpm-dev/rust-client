@@ -327,25 +327,33 @@ pub(super) fn collect_git_prepare_script_warnings(
     packages: &[InstallPackage],
     capture_packages: &[crate::build_state::BlockedCapturePackage],
 ) -> Vec<String> {
-    let dir_by_key: HashMap<(&str, &str), &Path> = capture_packages
-        .iter()
-        .map(|cp| {
-            (
-                (cp.name.as_str(), cp.version.as_str()),
-                cp.package_dir.as_path(),
-            )
-        })
-        .collect();
+    if !packages.iter().any(|p| p.source.starts_with("git+")) {
+        return Vec::new();
+    }
+    let mut dir_by_instance: HashMap<lpm_common::PackageInstanceId, &Path> = HashMap::new();
+    let mut dir_by_key: HashMap<(&str, &str), &Path> = HashMap::new();
+    for cp in capture_packages {
+        if let Some(instance_id) = cp.instance_id {
+            dir_by_instance.insert(instance_id, cp.package_dir.as_path());
+        }
+        dir_by_key
+            .entry((cp.name.as_str(), cp.version.as_str()))
+            .or_insert(cp.package_dir.as_path());
+    }
     let mut warnings = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for pkg in packages {
         let Ok(lpm_lockfile::Source::Git { url, .. }) = pkg.source_kind() else {
             continue;
         };
-        if !seen.insert((pkg.name.as_str(), pkg.version.as_str())) {
+        if !seen.insert((pkg.name.as_str(), pkg.version.as_str(), pkg.source.as_str())) {
             continue;
         }
-        let Some(&pkg_dir) = dir_by_key.get(&(pkg.name.as_str(), pkg.version.as_str())) else {
+        let Some(&pkg_dir) = pkg
+            .instance_id
+            .and_then(|id| dir_by_instance.get(&id))
+            .or_else(|| dir_by_key.get(&(pkg.name.as_str(), pkg.version.as_str())))
+        else {
             continue;
         };
         let Ok(content) = lpm_common::read_text_file_capped(

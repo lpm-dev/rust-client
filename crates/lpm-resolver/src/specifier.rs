@@ -221,8 +221,9 @@ impl Specifier {
         if s.starts_with("https://") || s.starts_with("http://") {
             let (url, fragment) = split_at_hash(s);
             if is_http_git_url(url, fragment.as_deref()) {
+                let normalized_url = url.trim_end_matches('/');
                 return Ok(Specifier::Git {
-                    url: format!("git+{url}"),
+                    url: format!("git+{normalized_url}"),
                     refspec: fragment,
                 });
             }
@@ -746,6 +747,15 @@ fn split_at_hash(s: &str) -> (&str, Option<String>) {
     }
 }
 
+fn is_valid_github_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn is_http_git_url(url: &str, fragment: Option<&str>) -> bool {
     if fragment.is_some_and(is_sri_fragment) {
         return false;
@@ -762,12 +772,27 @@ fn is_http_git_url(url: &str, fragment: Option<&str>) -> bool {
     let Some((authority, path)) = after_scheme.split_once('/') else {
         return false;
     };
-    if path.ends_with(".git") {
-        return true;
+    let trimmed_path = path.trim_end_matches('/');
+    if let Some(stem) = trimmed_path.strip_suffix(".git") {
+        let last = stem.rsplit('/').next().unwrap_or("");
+        return !last.is_empty() && last != "." && last != "..";
     }
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
     let host = host_port.split_once(':').map_or(host_port, |(h, _)| h);
-    host.eq_ignore_ascii_case("github.com") && is_user_repo_shape(path.trim_end_matches('/'))
+    if !host.eq_ignore_ascii_case("github.com") {
+        return false;
+    }
+    let Some((owner, repo)) = trimmed_path.split_once('/') else {
+        return false;
+    };
+    if repo.contains('/') {
+        return false;
+    }
+    let repo_lower = repo.to_ascii_lowercase();
+    if repo_lower.ends_with(".tgz") || repo_lower.ends_with(".tar.gz") {
+        return false;
+    }
+    is_valid_github_path_segment(owner) && is_valid_github_path_segment(repo)
 }
 
 fn is_sri_fragment(frag: &str) -> bool {
@@ -1766,6 +1791,35 @@ mod tests {
             Specifier::Git {
                 url: "git+https://gitlab.com/owner/repo.git".into(),
                 refspec: Some("main".into()),
+            }
+        );
+
+        assert_eq!(
+            parse("https://github.com/owner/repo/"),
+            Specifier::Git {
+                url: "git+https://github.com/owner/repo".into(),
+                refspec: None,
+            }
+        );
+        assert_eq!(
+            parse("https://github.com/12345/1.0"),
+            Specifier::Git {
+                url: "git+https://github.com/12345/1.0".into(),
+                refspec: None,
+            }
+        );
+        assert_eq!(
+            parse("https://github.com/owner/.git"),
+            Specifier::Tarball {
+                url: "https://github.com/owner/.git".into(),
+                integrity: None,
+            }
+        );
+        assert_eq!(
+            parse("https://github.com/owner/pkg.tgz"),
+            Specifier::Tarball {
+                url: "https://github.com/owner/pkg.tgz".into(),
+                integrity: None,
             }
         );
 

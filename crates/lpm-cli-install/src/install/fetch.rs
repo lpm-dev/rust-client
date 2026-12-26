@@ -6490,9 +6490,20 @@ fn tarball_fetch_error(error: LpmError, package: &InstallPackage) -> LpmError {
     error.with_registry_subject(format!("{}@{}", package.name, package.version))
 }
 
+fn is_decode_archive_error(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("gzip")
+        || lower.contains("invalid tar")
+        || lower.contains("corrupt")
+        || lower.contains("unexpected eof")
+        || lower.contains("unexpected end")
+        || lower.contains("failed to iterate")
+}
+
 /// Enrich tarball/archive decode errors with the package coordinate and safe
 /// server origin (stripping credentials and query params) while leaving real
-/// OS filesystem errors (`ENOSPC`, `EACCES`, etc.) as `LpmError::Io`.
+/// OS filesystem errors (`ENOSPC`, `EACCES`, etc.) and archive security/limit
+/// rejections untouched.
 pub(super) fn annotate_tarball_extraction_error(
     error: LpmError,
     package_label: &str,
@@ -6502,7 +6513,7 @@ pub(super) fn annotate_tarball_extraction_error(
     let safe_pkg = lpm_common::sanitize_terminal_inline(package_label);
     match error {
         LpmError::IntegrityMismatch { .. } => error.with_integrity_subject(safe_pkg.into_owned()),
-        LpmError::Archive(reason) => {
+        LpmError::Archive(reason) if html_content_type || is_decode_archive_error(&reason) => {
             let origin = lpm_common::safe_url_origin(url);
             let message = if html_content_type {
                 format!(
@@ -6525,6 +6536,7 @@ pub(super) fn annotate_tarball_extraction_error(
                     std::io::ErrorKind::InvalidInput
                         | std::io::ErrorKind::InvalidData
                         | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::Other
                 ) =>
         {
             let origin = lpm_common::safe_url_origin(url);
@@ -6577,8 +6589,24 @@ mod extraction_error_annotation_tests {
         assert!(msg.contains("HTML page"), "{msg}");
         assert!(!msg.contains("topsecret"), "{msg}");
 
-        let os_err = LpmError::Io(std::io::Error::from_raw_os_error(libc::EACCES));
+        #[cfg(unix)]
+        let raw_os_err = libc::EACCES;
+        #[cfg(windows)]
+        let raw_os_err = 5;
+        let os_err = LpmError::Io(std::io::Error::from_raw_os_error(raw_os_err));
         let preserved = annotate_tarball_extraction_error(os_err, "pkg@1.0.0", url, false);
+        assert!(
+            matches!(preserved, LpmError::Io(_)),
+            "OS I/O error must remain LpmError::Io: {preserved}"
+        );
+
+        let traversal_err = LpmError::Archive("path traversal detected in archive entry".into());
+        let preserved_security =
+            annotate_tarball_extraction_error(traversal_err, "pkg@1.0.0", url, false);
+        assert_eq!(
+            preserved_security.to_string(),
+            "archive error: path traversal detected in archive entry"
+        );
         assert!(
             matches!(preserved, LpmError::Io(_)),
             "real OS I/O error must remain LpmError::Io, got {preserved:?}"
@@ -7494,15 +7522,18 @@ async fn extract_v2_registry_response(
     let _ = cancellation_guard.disarm();
     let (result, key_guard) = joined?;
     let (object, computed_sri, stage) = result.map_err(|error| {
-        let annotated =
-            annotate_tarball_extraction_error(error, &package_label, url, html_content_type);
-        V2StreamFailure {
-            error: if body_interrupted.load(std::sync::atomic::Ordering::Acquire) {
-                TarballBodyError::Transport(annotated)
-            } else {
-                TarballBodyError::Fatal(annotated)
-            },
-            key_guard,
+        if body_interrupted.load(std::sync::atomic::Ordering::Acquire) {
+            V2StreamFailure {
+                error: TarballBodyError::Transport(error),
+                key_guard,
+            }
+        } else {
+            let annotated =
+                annotate_tarball_extraction_error(error, &package_label, url, html_content_type);
+            V2StreamFailure {
+                error: TarballBodyError::Fatal(annotated),
+                key_guard,
+            }
         }
     })?;
     let pipeline_wall_ms = pipeline_start.elapsed().as_millis();

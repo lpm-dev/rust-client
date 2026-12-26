@@ -524,6 +524,11 @@ pub fn classify_cli_source_spec(spec: &str) -> Result<Option<CliSourceSpec>, Lpm
                     integrity,
                 }));
             }
+            Ok(Specifier::Git { .. }) => {
+                return Err(usage(format!(
+                    "Git source '{sanitized}' is not supported; only public GitHub repositories are supported."
+                )));
+            }
             _ => {
                 return Err(usage(format!(
                     "URL source '{sanitized}' is not a valid tarball URL."
@@ -2176,15 +2181,16 @@ mod tests {
             })
         );
         assert_eq!(
-            classify_cli_source_spec("https://github.com:8443/owner/repo").unwrap(),
+            classify_cli_source_spec("https://github.com:8443/owner/pkg.tgz").unwrap(),
             Some(CliSourceSpec::RemoteTarball {
-                manifest_spec: "https://github.com:8443/owner/repo".into(),
-                url: "https://github.com:8443/owner/repo".into(),
+                manifest_spec: "https://github.com:8443/owner/pkg.tgz".into(),
+                url: "https://github.com:8443/owner/pkg.tgz".into(),
                 integrity: None,
             })
         );
 
         for rejected in [
+            "https://github.com:8443/owner/repo",
             "portal:../lib",
             "portal:user:pass@host/repo",
             "patch:foo@1.0.0",

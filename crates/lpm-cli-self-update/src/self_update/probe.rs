@@ -365,8 +365,11 @@ pub(super) fn sanitized_path_for_helpers(
             || resolved_excluded_root
                 .as_ref()
                 .is_some_and(|root| entry.starts_with(root))
-            || !trusted_search_directory(&entry, &account_home)
         {
+            continue;
+        }
+        if !trusted_search_directory(&entry, &account_home) {
+            rejected_directories.push((entry.clone(), entry));
             continue;
         }
         if let Err(offender) = trusted_search_executables(
@@ -594,19 +597,28 @@ impl ResolvedProgram {
                     {
                         ["exe", "cmd", "com", "bat"]
                             .iter()
-                            .any(|ext| dir.join(format!("{name}.{ext}")).exists())
+                            .any(|ext| dir.join(format!("{name}.{ext}")).symlink_metadata().is_ok())
                     }
                     #[cfg(not(windows))]
                     {
-                        dir.join(name).exists()
+                        dir.join(name).symlink_metadata().is_ok()
                     }
                 })
                 .map(|(dir, offender)| {
-                    format!(
-                        " (skipped PATH directory `{}` because helper `{}` failed trust checks)",
-                        dir.display(),
-                        offender.display()
-                    )
+                    let dir_str = dir.display().to_string();
+                    let safe_dir = lpm_common::sanitize_terminal_inline(&dir_str);
+                    if dir == offender {
+                        format!(
+                            " (skipped PATH directory `{safe_dir}` because directory permissions failed trust checks)"
+                        )
+                    } else {
+                        let offender_str = offender.display().to_string();
+                        let safe_offender =
+                            lpm_common::sanitize_terminal_inline(&offender_str);
+                        format!(
+                            " (skipped PATH directory `{safe_dir}` because helper `{safe_offender}` failed trust checks)"
+                        )
+                    }
                 })
                 .unwrap_or_default();
             LpmError::SelfUpdate(format!(
@@ -1022,12 +1034,14 @@ impl VersionProbe {
         .verify(version, "in the staged macOS app bundle", false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn bind_and_preflight(
         use_current_executable: bool,
         current_version: &str,
         current_executable: &Path,
         working_dir: &Path,
         sanitized_path: &OsStr,
+        rejected_directories: &[(PathBuf, PathBuf)],
         project_root: Option<&Path>,
         account_home: &Path,
     ) -> Result<Self, LpmError> {
@@ -1038,7 +1052,7 @@ impl VersionProbe {
             let path = environment.path.as_deref().ok_or_else(|| {
                 LpmError::SelfUpdate("launcher probe has no sanitized PATH".to_string())
             })?;
-            ResolvedProgram::on_path("lpm", path, project_root, &[])?
+            ResolvedProgram::on_path("lpm", path, project_root, rejected_directories)?
         };
         let launcher_dir = launcher_program
             .path
