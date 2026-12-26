@@ -217,9 +217,15 @@ impl Specifier {
             return Ok(spec);
         }
 
-        // https://, http:// → Tarball
+        // https://, http:// → Git (when `.git` or bare GitHub `owner/repo` URL) or Tarball
         if s.starts_with("https://") || s.starts_with("http://") {
             let (url, fragment) = split_at_hash(s);
+            if is_http_git_url(url, fragment.as_deref()) {
+                return Ok(Specifier::Git {
+                    url: format!("git+{url}"),
+                    refspec: fragment,
+                });
+            }
             // Treat fragment as integrity only when it matches a known
             // SRI algo prefix; otherwise leave it on the URL.
             let (final_url, integrity) = match fragment {
@@ -738,6 +744,30 @@ fn split_at_hash(s: &str) -> (&str, Option<String>) {
         Some((before, _empty)) => (before, None),
         None => (s, None),
     }
+}
+
+fn is_http_git_url(url: &str, fragment: Option<&str>) -> bool {
+    if fragment.is_some_and(is_sri_fragment) {
+        return false;
+    }
+    let Some(after_scheme) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if after_scheme.contains('?') {
+        return false;
+    }
+    let Some((authority, path)) = after_scheme.split_once('/') else {
+        return false;
+    };
+    if path.ends_with(".git") {
+        return true;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = host_port.split_once(':').map_or(host_port, |(h, _)| h);
+    host.eq_ignore_ascii_case("github.com") && is_user_repo_shape(path.trim_end_matches('/'))
 }
 
 fn is_sri_fragment(frag: &str) -> bool {
@@ -1706,6 +1736,54 @@ mod tests {
         assert_eq!(displayed, "git+https://github.com/foo/bar.git");
         let reparsed = parse(&displayed);
         assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn https_git_urls_parse_as_git_specifiers_not_tarballs() {
+        assert_eq!(
+            parse("https://github.com/owner/repo.git#v1.2.3"),
+            Specifier::Git {
+                url: "git+https://github.com/owner/repo.git".into(),
+                refspec: Some("v1.2.3".into()),
+            }
+        );
+        assert_eq!(
+            parse("https://github.com/owner/repo.git"),
+            Specifier::Git {
+                url: "git+https://github.com/owner/repo.git".into(),
+                refspec: None,
+            }
+        );
+        assert_eq!(
+            parse("https://github.com/owner/repo#main"),
+            Specifier::Git {
+                url: "git+https://github.com/owner/repo".into(),
+                refspec: Some("main".into()),
+            }
+        );
+        assert_eq!(
+            parse("https://gitlab.com/owner/repo.git#main"),
+            Specifier::Git {
+                url: "git+https://gitlab.com/owner/repo.git".into(),
+                refspec: Some("main".into()),
+            }
+        );
+
+        // Archive and tarball URLs remain tarballs.
+        assert_eq!(
+            parse("https://github.com/owner/repo/archive/refs/tags/v1.0.0.tar.gz"),
+            Specifier::Tarball {
+                url: "https://github.com/owner/repo/archive/refs/tags/v1.0.0.tar.gz".into(),
+                integrity: None,
+            }
+        );
+        assert_eq!(
+            parse("https://example.com/pkg.tgz?ref=a.git"),
+            Specifier::Tarball {
+                url: "https://example.com/pkg.tgz?ref=a.git".into(),
+                integrity: None,
+            }
+        );
     }
 
     #[test]

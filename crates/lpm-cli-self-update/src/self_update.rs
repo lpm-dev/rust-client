@@ -292,13 +292,14 @@ pub fn run(
         let bound_update_command = external_update_command
             .as_ref()
             .map(|command| {
-                let sanitized_path = sanitized_path.as_deref().ok_or_else(|| {
+                let sanitized = sanitized_path.as_ref().ok_or_else(|| {
                     LpmError::SelfUpdate("package-manager update has no sanitized PATH".to_string())
                 })?;
-                BoundUpdateCommand::bind(
+                BoundUpdateCommand::bind_with_diagnostics(
                     command.program,
                     &command.args,
-                    sanitized_path,
+                    &sanitized.path,
+                    &sanitized.rejected_directories,
                     project_root.as_deref(),
                     environment_exclusion_root.as_deref(),
                     &account_home,
@@ -314,9 +315,14 @@ pub fn run(
                 current,
                 &current_executable,
                 &working_dir,
-                sanitized_path.as_deref().ok_or_else(|| {
-                    LpmError::SelfUpdate("package-manager probe has no sanitized PATH".to_string())
-                })?,
+                sanitized_path
+                    .as_ref()
+                    .map(|s| s.path.as_os_str())
+                    .ok_or_else(|| {
+                        LpmError::SelfUpdate(
+                            "package-manager probe has no sanitized PATH".to_string(),
+                        )
+                    })?,
                 project_root.as_deref(),
                 &account_home,
             )?)
@@ -497,20 +503,222 @@ pub fn run(
     })
 }
 
+/// Helper executable names that a given package-manager update method may
+/// invoke from `PATH`. Unrelated tools sitting in the same directory (such as a
+/// symlinked `yarn` next to `npm` in official Node Docker images) are ignored.
+fn helper_names_for_method(method: &InstallMethod) -> &'static [&'static str] {
+    match method {
+        InstallMethod::Npm => &[
+            "npm",
+            "lpm",
+            "node",
+            "nodejs",
+            "env",
+            "sh",
+            "bash",
+            "dash",
+            "zsh",
+            "cmd",
+            "powershell",
+            "pwsh",
+            "git",
+            "tar",
+            "gzip",
+            "curl",
+            "python",
+            "python3",
+            "make",
+            "cc",
+            "c++",
+            "gcc",
+            "clang",
+            "ld",
+            "cygpath",
+        ],
+        InstallMethod::Pnpm => &[
+            "pnpm",
+            "lpm",
+            "node",
+            "nodejs",
+            "env",
+            "sh",
+            "bash",
+            "dash",
+            "zsh",
+            "cmd",
+            "powershell",
+            "pwsh",
+            "git",
+            "tar",
+            "gzip",
+            "curl",
+            "python",
+            "python3",
+            "make",
+            "cc",
+            "c++",
+            "gcc",
+            "clang",
+            "ld",
+            "cygpath",
+        ],
+        InstallMethod::Bun => &[
+            "bun",
+            "lpm",
+            "node",
+            "nodejs",
+            "env",
+            "sh",
+            "bash",
+            "dash",
+            "zsh",
+            "cmd",
+            "powershell",
+            "pwsh",
+            "git",
+            "tar",
+            "gzip",
+            "curl",
+            "cygpath",
+        ],
+        InstallMethod::Yarn => &[
+            "yarn",
+            "lpm",
+            "node",
+            "nodejs",
+            "env",
+            "sh",
+            "bash",
+            "dash",
+            "zsh",
+            "cmd",
+            "powershell",
+            "pwsh",
+            "git",
+            "tar",
+            "gzip",
+            "curl",
+            "python",
+            "python3",
+            "make",
+            "cc",
+            "c++",
+            "gcc",
+            "clang",
+            "ld",
+            "cygpath",
+        ],
+        InstallMethod::Volta => &[
+            "volta",
+            "lpm",
+            "node",
+            "nodejs",
+            "npm",
+            "env",
+            "sh",
+            "bash",
+            "dash",
+            "zsh",
+            "cmd",
+            "powershell",
+            "pwsh",
+            "git",
+            "tar",
+            "gzip",
+            "curl",
+            "cygpath",
+        ],
+        InstallMethod::Homebrew => &[
+            "brew",
+            "lpm",
+            "ruby",
+            "env",
+            "sh",
+            "bash",
+            "dash",
+            "zsh",
+            "git",
+            "tar",
+            "gzip",
+            "curl",
+            "find",
+            "xargs",
+            "mkdir",
+            "rm",
+            "cp",
+            "mv",
+            "ln",
+            "chmod",
+            "chown",
+            "readlink",
+            "dirname",
+            "basename",
+            "sed",
+            "awk",
+            "grep",
+            "cat",
+            "tr",
+            "cut",
+            "head",
+            "tail",
+            "uname",
+            "sysctl",
+            "sw_vers",
+            "xcode-select",
+            "xcrun",
+            "python3",
+        ],
+        InstallMethod::Cargo => &[
+            "cargo",
+            "rustc",
+            "rustup",
+            "lpm",
+            "env",
+            "sh",
+            "bash",
+            "dash",
+            "zsh",
+            "cmd",
+            "powershell",
+            "pwsh",
+            "git",
+            "cc",
+            "c++",
+            "gcc",
+            "clang",
+            "ld",
+            "ar",
+            "ranlib",
+            "pkg-config",
+            "make",
+            "cmake",
+            "curl",
+            "tar",
+            "gzip",
+        ],
+        InstallMethod::Standalone => &[],
+    }
+}
+
 /// The `PATH` value `path`, sanitized, that a package-manager update runs
 /// with; a standalone update runs none and needs no `PATH`.
 fn sanitized_path_for_method(
     method: &InstallMethod,
     environment_exclusion_root: Option<&Path>,
     path: Option<&std::ffi::OsStr>,
-) -> Result<Option<OsString>, LpmError> {
+) -> Result<Option<probe::SanitizedPathResult>, LpmError> {
     if method == &InstallMethod::Standalone {
         return Ok(None);
     }
     let path = path.ok_or_else(|| {
         LpmError::SelfUpdate("cannot verify self-update because PATH is unset".to_string())
     })?;
-    probe::sanitized_path(path, environment_exclusion_root).map(Some)
+    probe::sanitized_path_for_helpers(
+        path,
+        environment_exclusion_root,
+        helper_names_for_method(method),
+    )
+    .map(Some)
 }
 
 fn should_install_update(

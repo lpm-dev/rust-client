@@ -1695,6 +1695,13 @@ pub(super) async fn run_link_and_finish(
         &link_result.materialized,
         store_version.uses_virtual_store(),
     )?;
+    let git_prepare_warnings =
+        super::lifecycle::collect_git_prepare_script_warnings(&packages, &capture_packages);
+    if !json_output {
+        for warning in &git_prepare_warnings {
+            install_ui::warn_untrusted(warning);
+        }
+    }
     let mut blocked_capture = crate::build_state::capture_blocked_set_after_install_with_options(
         project_dir,
         &capture_packages,
@@ -1890,7 +1897,7 @@ pub(super) async fn run_link_and_finish(
                 "socket_firewall": socket_verdicts.to_json(),
                 "policy_extensions": policy_extension_stats.to_json(),
             },
-            "warnings": [],
+            "warnings": git_prepare_warnings,
             "errors": [],
         });
         attach_target_timing_semantics(&mut json["timing"]);

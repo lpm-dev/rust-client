@@ -319,6 +319,67 @@ pub(super) struct OnlineLifecyclePrepareInput<'a> {
     pub(super) blocked_set_prefetch: Option<&'a BlockedSetMetadataPrefetch>,
 }
 
+/// Detect installed Git dependencies whose materialized `package.json` declares
+/// a non-empty `scripts.prepare`. LPM intentionally blocks dependency `prepare`
+/// scripts (which expect devDependencies and arbitrary build toolchains), so
+/// surface a warning rather than silently leaving unbuilt packages behind.
+pub(super) fn collect_git_prepare_script_warnings(
+    packages: &[InstallPackage],
+    capture_packages: &[crate::build_state::BlockedCapturePackage],
+) -> Vec<String> {
+    let dir_by_key: HashMap<(&str, &str), &Path> = capture_packages
+        .iter()
+        .map(|cp| {
+            (
+                (cp.name.as_str(), cp.version.as_str()),
+                cp.package_dir.as_path(),
+            )
+        })
+        .collect();
+    let mut warnings = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for pkg in packages {
+        let Ok(lpm_lockfile::Source::Git { url, .. }) = pkg.source_kind() else {
+            continue;
+        };
+        if !seen.insert((pkg.name.as_str(), pkg.version.as_str())) {
+            continue;
+        }
+        let Some(&pkg_dir) = dir_by_key.get(&(pkg.name.as_str(), pkg.version.as_str())) else {
+            continue;
+        };
+        let Ok(content) = lpm_common::read_text_file_capped(
+            &pkg_dir.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) else {
+            continue;
+        };
+        let Ok(doc) =
+            serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&content))
+        else {
+            continue;
+        };
+        let has_prepare = doc
+            .get("scripts")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|scripts| scripts.get("prepare"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|script| !script.trim().is_empty());
+        if has_prepare {
+            let safe_name = lpm_common::sanitize_terminal_inline(&pkg.name);
+            let safe_ver = lpm_common::sanitize_terminal_inline(&pkg.version);
+            let redacted = lpm_resolver::spec_without_url_secrets(&url);
+            let safe_src = lpm_common::sanitize_terminal_inline(&redacted);
+            warnings.push(format!(
+                "Git dependency `{safe_name}@{safe_ver}` ({safe_src}) declares a `prepare` script, \
+                 which LPM does not run during install. If this package requires `prepare` to produce \
+                 build artifacts, depend on a published version instead."
+            ));
+        }
+    }
+    warnings
+}
+
 pub(super) struct OnlineLifecyclePrepareResult {
     pub(super) policy: lpm_security::SecurityPolicy,
     pub(super) capture_packages: Vec<crate::build_state::BlockedCapturePackage>,
@@ -1711,5 +1772,78 @@ mod metadata_projection_tests {
                 .active_tag_names()
                 .contains(&"network")
         );
+    }
+
+    #[test]
+    fn collect_git_prepare_script_warnings_warns_only_for_git_dependencies_with_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join("git-pkg");
+        let reg_dir = dir.path().join("reg-pkg");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::write(
+            git_dir.join("package.json"),
+            r#"{"name":"git-pkg","version":"1.0.0","scripts":{"prepare":"tsc"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            reg_dir.join("package.json"),
+            r#"{"name":"reg-pkg","version":"1.0.0","scripts":{"prepare":"husky"}}"#,
+        )
+        .unwrap();
+
+        let make_pkg = |name: &str, source: &str| crate::install::InstallPackage {
+            instance_id: None,
+            name: name.into(),
+            version: "1.0.0".into(),
+            source: source.into(),
+            dependencies: Vec::new(),
+            dependency_targets: Default::default(),
+            aliases: Default::default(),
+            optional_dependencies: None,
+            root_link_names: None,
+            is_direct: true,
+            is_lpm: false,
+            peers: Vec::new(),
+            peer_targets: Default::default(),
+            integrity: None,
+            unpacked_size: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            platform: None,
+            node_engine: None,
+            optional: false,
+            tarball_url: None,
+            metadata_checked_for_tarball: false,
+            manifest_fingerprint: None,
+        };
+        let packages = vec![
+            make_pkg(
+                "git-pkg",
+                "git+https://github.com/owner/git-pkg.git#779219540f66cecaa159da32b3b8936697ba10a7",
+            ),
+            make_pkg("reg-pkg", "registry+https://registry.npmjs.org"),
+        ];
+        let capture_packages = vec![
+            crate::build_state::BlockedCapturePackage {
+                instance_id: None,
+                name: "git-pkg".into(),
+                version: "1.0.0".into(),
+                package_dir: git_dir,
+                integrity: None,
+            },
+            crate::build_state::BlockedCapturePackage {
+                instance_id: None,
+                name: "reg-pkg".into(),
+                version: "1.0.0".into(),
+                package_dir: reg_dir,
+                integrity: None,
+            },
+        ];
+
+        let warnings = super::collect_git_prepare_script_warnings(&packages, &capture_packages);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("git-pkg@1.0.0"));
+        assert!(warnings[0].contains("prepare"));
     }
 }

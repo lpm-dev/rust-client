@@ -5084,6 +5084,8 @@ mod tests {
         let key_guard = Arc::clone(&key).lock_owned().await;
         let extraction = extract_v2_registry_response(V2StreamInput {
             response,
+            package_label: "test-pkg@1.0.0".into(),
+            url: "https://registry.npmjs.org/test-pkg/-/test-pkg-1.0.0.tgz",
             store_v2: &store,
             expected_integrity: None,
             unpacked_size: std::num::NonZeroU64::new(LARGE_V2_STREAMING_OBJECT_BYTES),
@@ -6032,6 +6034,8 @@ pub(super) async fn speculative_download_and_store(
                 tracing::debug!(package = name, version, "streaming speculative tarball");
                 let (_, timings, _) = extract_v2_registry_response(V2StreamInput {
                     response,
+                    package_label: format!("{name}@{version}"),
+                    url,
                     store_v2: v2,
                     expected_integrity: integrity,
                     unpacked_size,
@@ -6486,6 +6490,102 @@ fn tarball_fetch_error(error: LpmError, package: &InstallPackage) -> LpmError {
     error.with_registry_subject(format!("{}@{}", package.name, package.version))
 }
 
+/// Enrich tarball/archive decode errors with the package coordinate and safe
+/// server origin (stripping credentials and query params) while leaving real
+/// OS filesystem errors (`ENOSPC`, `EACCES`, etc.) as `LpmError::Io`.
+pub(super) fn annotate_tarball_extraction_error(
+    error: LpmError,
+    package_label: &str,
+    url: &str,
+    html_content_type: bool,
+) -> LpmError {
+    let safe_pkg = lpm_common::sanitize_terminal_inline(package_label);
+    match error {
+        LpmError::IntegrityMismatch { .. } => error.with_integrity_subject(safe_pkg.into_owned()),
+        LpmError::Archive(reason) => {
+            let origin = lpm_common::safe_url_origin(url);
+            let message = if html_content_type {
+                format!(
+                    "{origin} returned an HTML page instead of a tarball for {safe_pkg} ({reason}); \
+                     a proxy, firewall, login page or CDN may have answered instead of the registry"
+                )
+            } else {
+                format!(
+                    "damaged or invalid tarball for {safe_pkg} from {origin}: {reason} \
+                     (if the server returned an HTML page instead of a gzip archive, \
+                     a proxy, firewall, login page or mirror may have answered)"
+                )
+            };
+            LpmError::Archive(message)
+        }
+        LpmError::Io(io_err)
+            if io_err.raw_os_error().is_none()
+                && matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+        {
+            let origin = lpm_common::safe_url_origin(url);
+            let message = if html_content_type {
+                format!(
+                    "{origin} returned an HTML page instead of a tarball for {safe_pkg} ({io_err}); \
+                     a proxy, firewall, login page or CDN may have answered instead of the registry"
+                )
+            } else {
+                format!(
+                    "damaged or invalid tarball for {safe_pkg} from {origin}: {io_err} \
+                     (if the server returned an HTML page instead of a gzip archive, \
+                     a proxy, firewall, login page or mirror may have answered)"
+                )
+            };
+            LpmError::Archive(message)
+        }
+        other => other,
+    }
+}
+
+fn response_is_html(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("text/html") || lower.contains("application/xhtml")
+        })
+}
+
+#[cfg(test)]
+mod extraction_error_annotation_tests {
+    use super::annotate_tarball_extraction_error;
+    use lpm_common::LpmError;
+
+    #[test]
+    fn annotate_tarball_extraction_error_names_package_and_origin_and_preserves_os_io() {
+        let url = "https://registry.example.com/pkg/-/pkg-1.0.0.tgz?token=topsecret";
+        let gzip_err = LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid gzip header",
+        ));
+        let annotated = annotate_tarball_extraction_error(gzip_err, "pkg@1.0.0", url, true);
+        let msg = annotated.to_string();
+        assert!(matches!(annotated, LpmError::Archive(_)));
+        assert!(msg.contains("pkg@1.0.0"), "{msg}");
+        assert!(msg.contains("https://registry.example.com"), "{msg}");
+        assert!(msg.contains("HTML page"), "{msg}");
+        assert!(!msg.contains("topsecret"), "{msg}");
+
+        let os_err = LpmError::Io(std::io::Error::from_raw_os_error(libc::EACCES));
+        let preserved = annotate_tarball_extraction_error(os_err, "pkg@1.0.0", url, false);
+        assert!(
+            matches!(preserved, LpmError::Io(_)),
+            "real OS I/O error must remain LpmError::Io, got {preserved:?}"
+        );
+    }
+}
+
 /// A failed fetch of `package`, naming it in an integrity mismatch: the
 /// two hashes alone don't say which of an install's packages they were for.
 pub(super) fn package_fetch_error(error: LpmError, package: &InstallPackage) -> LpmError {
@@ -6632,7 +6732,15 @@ async fn store_downloaded_registry_tarball(
             )?;
             Ok::<_, LpmError>(((stage, None, None, computed_sri), integrity_ms))
         })
-        .await?;
+        .await
+        .map_err(|error| {
+            annotate_tarball_extraction_error(
+                error,
+                &format!("{}@{}", p.name, p.version),
+                &final_url,
+                false,
+            )
+        })?;
 
     let mut timings = TaskTimings::from_stage(
         queue_wait_ms,
@@ -7130,7 +7238,10 @@ pub(super) async fn fetch_and_store_tarball_url(
             }
         },
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        annotate_tarball_extraction_error(error, &format!("{}@{}", p.name, p.version), url, false)
+    })?;
 
     let timings = TaskTimings::from_stage(
         queue_wait_ms,
@@ -7146,6 +7257,8 @@ pub(super) async fn fetch_and_store_tarball_url(
 
 struct V2StreamInput<'a> {
     response: reqwest::Response,
+    package_label: String,
+    url: &'a str,
     store_v2: &'a lpm_store::v2::Store,
     expected_integrity: Option<&'a str>,
     unpacked_size: Option<std::num::NonZeroU64>,
@@ -7233,6 +7346,8 @@ async fn extract_v2_registry_response(
 
     let V2StreamInput {
         response,
+        package_label,
+        url,
         store_v2,
         expected_integrity,
         unpacked_size,
@@ -7243,6 +7358,7 @@ async fn extract_v2_registry_response(
         url_lookup_ms,
         download_headers_ms,
     } = input;
+    let html_content_type = response_is_html(&response);
     tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
     let fatal = |error: LpmError| V2StreamFailure {
         error: TarballBodyError::Fatal(error),
@@ -7377,13 +7493,17 @@ async fn extract_v2_registry_response(
     });
     let _ = cancellation_guard.disarm();
     let (result, key_guard) = joined?;
-    let (object, computed_sri, stage) = result.map_err(|error| V2StreamFailure {
-        error: if body_interrupted.load(std::sync::atomic::Ordering::Acquire) {
-            TarballBodyError::Transport(error)
-        } else {
-            TarballBodyError::Fatal(error)
-        },
-        key_guard,
+    let (object, computed_sri, stage) = result.map_err(|error| {
+        let annotated =
+            annotate_tarball_extraction_error(error, &package_label, url, html_content_type);
+        V2StreamFailure {
+            error: if body_interrupted.load(std::sync::atomic::Ordering::Acquire) {
+                TarballBodyError::Transport(annotated)
+            } else {
+                TarballBodyError::Fatal(annotated)
+            },
+            key_guard,
+        }
     })?;
     let pipeline_wall_ms = pipeline_start.elapsed().as_millis();
     let stream_body_wall_ms =
@@ -7760,6 +7880,8 @@ async fn fetch_and_store_streaming_inner(
         };
         let outcome = extract_v2_registry_response(V2StreamInput {
             response,
+            package_label: format!("{}@{}", p.name, p.version),
+            url: &final_url,
             store_v2,
             expected_integrity: p.integrity.as_deref(),
             unpacked_size: p.unpacked_size,
@@ -7808,6 +7930,7 @@ async fn fetch_and_store_streaming_inner(
     // handing the download slot to the next request. This keeps downloaded
     // bodies waiting for extraction bounded by the download pool instead of
     // allowing the entire install graph to queue compressed tarballs.
+    let html_content_type = response_is_html(&response);
     let download_start = std::time::Instant::now();
     let body = request.read_buffered_body(response).await?;
     let download_ms = download_start.elapsed().as_millis();
@@ -7847,7 +7970,15 @@ async fn fetch_and_store_streaming_inner(
                 .map(|(_path, sri, timings)| (sri, timings))
         },
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        annotate_tarball_extraction_error(
+            error,
+            &format!("{}@{}", p.name, p.version),
+            &final_url,
+            html_content_type,
+        )
+    })?;
     let pipeline_ms = extract_start.elapsed().as_millis();
 
     // `pipeline_ms` is the spawn_blocking wall-clock; we prefer the

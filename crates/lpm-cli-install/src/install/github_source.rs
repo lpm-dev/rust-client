@@ -7,8 +7,10 @@ use std::time::Duration;
 
 const GITHUB_API_BASE: &str = "https://api.github.com/";
 const GITHUB_CODELOAD_BASE: &str = "https://codeload.github.com/";
+const GITHUB_GIT_BASE: &str = "https://github.com/";
 const MAX_GITHUB_API_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_GITHUB_ARCHIVE_BYTES: u64 = lpm_registry::MAX_COMPRESSED_TARBALL_SIZE;
+const MAX_GITHUB_REDIRECTS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GitHubRepository {
@@ -28,6 +30,7 @@ pub(super) struct ResolvedGitHubSource {
 struct GitHubEndpoints {
     api: Url,
     codeload: Url,
+    git: Option<Url>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,7 +174,7 @@ pub fn download_github_archive_to_file<'fut>(
         let client = github_http_client()?;
         let mut body_retry = lpm_registry::TarballBodyRetry::default();
         let spooled = loop {
-            match spool_github_archive(&client, &url, expected.as_ref()).await {
+            match spool_github_archive(&client, &url, &endpoints, expected.as_ref()).await {
                 Ok(spooled) => break spooled,
                 Err(error) => body_retry.before_retry(error).await?,
             }
@@ -217,33 +220,69 @@ struct SpooledGitHubArchive {
 }
 
 /// One request for a GitHub archive. Connection failures, server errors, and
-/// interrupted bodies are transient; everything else is final.
+/// interrupted bodies are transient; everything else is final. Follows bounded
+/// same-origin codeload redirects (e.g. renamed repositories) only when the
+/// commit SHA is unchanged.
 async fn spool_github_archive(
     client: &reqwest::Client,
     url: &Url,
+    endpoints: &GitHubEndpoints,
     expected_integrity: Option<&Integrity>,
 ) -> Result<SpooledGitHubArchive, lpm_registry::TarballBodyError> {
     use lpm_registry::TarballBodyError;
 
-    let mut response = client
-        .get(url.clone())
-        .header(reqwest::header::USER_AGENT, "lpm-rs")
-        .send()
-        .await
-        .map_err(|error| {
-            TarballBodyError::Transport(LpmError::Network(format!(
-                "GitHub archive request failed: {}",
-                lpm_http::display_error(&error)
-            )))
-        })?;
-    let status = response.status();
-    if let Err(error) = ensure_success_status(status, "GitHub archive") {
-        return Err(if status.is_server_error() {
-            TarballBodyError::Transport(error)
-        } else {
-            TarballBodyError::Fatal(error)
-        });
-    }
+    let expected_commit = codeload_archive_commit(endpoints, url).map(str::to_owned);
+    let subject = lpm_common::safe_url_origin(url.as_str());
+    let mut current_url = url.clone();
+    let mut response = {
+        let mut hops = 0usize;
+        loop {
+            let resp = client
+                .get(current_url.clone())
+                .header(reqwest::header::USER_AGENT, "lpm-rs")
+                .send()
+                .await
+                .map_err(|error| {
+                    TarballBodyError::Transport(LpmError::Network(format!(
+                        "GitHub archive request for {subject} failed: {}",
+                        lpm_http::display_error(&error)
+                    )))
+                })?;
+            let status = resp.status();
+            if status.is_redirection() {
+                let next_url = resolve_redirect_target(
+                    &resp,
+                    &current_url,
+                    status,
+                    "GitHub archive",
+                    &subject,
+                )
+                .map_err(TarballBodyError::Fatal)?;
+                if hops >= MAX_GITHUB_REDIRECTS
+                    || !allowed_codeload_redirect(endpoints, &next_url, expected_commit.as_deref())
+                {
+                    return Err(TarballBodyError::Fatal(LpmError::Http {
+                        status: status.as_u16(),
+                        message: format!(
+                            "GitHub archive for {subject} refused an unexpected redirect to {}",
+                            lpm_common::safe_url_origin(next_url.as_str())
+                        ),
+                    }));
+                }
+                current_url = next_url;
+                hops += 1;
+                continue;
+            }
+            if let Err(error) = github_http_error(&resp, "GitHub archive", &subject) {
+                return Err(if status.is_server_error() {
+                    TarballBodyError::Transport(error)
+                } else {
+                    TarballBodyError::Fatal(error)
+                });
+            }
+            break resp;
+        }
+    };
     if response
         .content_length()
         .is_some_and(|length| length > MAX_GITHUB_ARCHIVE_BYTES)
@@ -307,27 +346,88 @@ async fn spool_github_archive(
     })
 }
 
+fn github_api_auth_header() -> Option<reqwest::header::HeaderValue> {
+    let token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("GH_TOKEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })?;
+    let mut value =
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.trim())).ok()?;
+    value.set_sensitive(true);
+    Some(value)
+}
+
 async fn resolve_github_commit(
     repository: &GitHubRepository,
     reference: &str,
     endpoints: &GitHubEndpoints,
 ) -> Result<String, LpmError> {
-    let url = endpoints.commit_url(repository, reference)?;
+    let subject = format!("{}/{}", repository.owner, repository.repository);
+    let mut current_url = endpoints.commit_url(repository, reference)?;
     let client = github_http_client()?;
-    let mut response = client
-        .get(url)
-        .header(reqwest::header::USER_AGENT, "lpm-rs")
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .map_err(|error| {
+    let auth_header = github_api_auth_header();
+
+    let mut hops = 0usize;
+    let mut response = loop {
+        let mut request = client
+            .get(current_url.clone())
+            .header(reqwest::header::USER_AGENT, "lpm-rs")
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(auth) = auth_header.as_ref()
+            && same_origin(&endpoints.api, &current_url)
+        {
+            request = request.header(reqwest::header::AUTHORIZATION, auth.clone());
+        }
+        let resp = request.send().await.map_err(|error| {
             LpmError::Network(format!(
-                "GitHub commit resolution failed: {}",
+                "GitHub commit resolution for {subject} failed: {}",
                 lpm_http::display_error(&error)
             ))
         })?;
-    ensure_success_status(response.status(), "GitHub commit resolution")?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let next_url = resolve_redirect_target(
+                &resp,
+                &current_url,
+                status,
+                "GitHub commit resolution",
+                &subject,
+            )?;
+            if hops >= MAX_GITHUB_REDIRECTS
+                || !allowed_github_api_redirect(&endpoints.api, &next_url)
+            {
+                return Err(LpmError::Http {
+                    status: status.as_u16(),
+                    message: format!(
+                        "GitHub commit resolution for {subject} refused an unexpected redirect to {}",
+                        lpm_common::safe_url_origin(next_url.as_str())
+                    ),
+                });
+            }
+            current_url = next_url;
+            hops += 1;
+            continue;
+        }
+        if is_github_rate_limited(&resp) {
+            if let Some(git_base) = endpoints.git.as_ref()
+                && let Ok(Some(commit)) = resolve_github_commit_via_git_smart_http(
+                    &client, repository, reference, git_base,
+                )
+                .await
+            {
+                return Ok(commit);
+            }
+            return Err(github_rate_limit_error(&resp, &subject));
+        }
+        github_http_error(&resp, "GitHub commit resolution", &subject)?;
+        break resp;
+    };
+
     let body = read_response_body_limited(
         &mut response,
         MAX_GITHUB_API_RESPONSE_BYTES as u64,
@@ -335,14 +435,283 @@ async fn resolve_github_commit(
     )
     .await?;
     let response: GitHubCommitResponse = serde_json::from_slice(&body).map_err(|_| {
-        LpmError::DependencySource("GitHub commit response was not valid metadata".to_string())
+        LpmError::DependencySource(format!(
+            "GitHub commit response for {subject} was not valid metadata"
+        ))
     })?;
     if !is_full_commit(&response.sha) {
-        return Err(LpmError::DependencySource(
-            "GitHub commit response did not contain a full commit SHA".to_string(),
-        ));
+        return Err(LpmError::DependencySource(format!(
+            "GitHub commit response for {subject} did not contain a full commit SHA"
+        )));
     }
     Ok(response.sha.to_ascii_lowercase())
+}
+
+fn is_github_rate_limited(response: &reqwest::Response) -> bool {
+    let status = response.status();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return true;
+    }
+    if status == StatusCode::FORBIDDEN {
+        let remaining_zero = response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "0");
+        if remaining_zero
+            || response
+                .headers()
+                .contains_key(reqwest::header::RETRY_AFTER)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn github_rate_limit_error(response: &reqwest::Response, subject: &str) -> LpmError {
+    let wait_hint = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or_else(|| {
+            let reset = response
+                .headers()
+                .get("x-ratelimit-reset")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            reset.checked_sub(now)
+        })
+        .map(|secs| {
+            if secs >= 60 {
+                format!(" (resets in ~{} min)", secs.div_ceil(60))
+            } else {
+                format!(" (resets in ~{secs}s)")
+            }
+        })
+        .unwrap_or_default();
+    LpmError::Http {
+        status: response.status().as_u16(),
+        message: format!(
+            "GitHub API rate limit exceeded while resolving `{subject}`{wait_hint}. \
+             Set `GITHUB_TOKEN` or `GH_TOKEN` for a higher quota (5,000 req/hr), \
+             or pin a full 40-character commit SHA in package.json."
+        ),
+    }
+}
+
+async fn resolve_github_commit_via_git_smart_http(
+    client: &reqwest::Client,
+    repository: &GitHubRepository,
+    reference: &str,
+    git_base: &Url,
+) -> Result<Option<String>, LpmError> {
+    let mut current_url = git_base
+        .join(&format!(
+            "{}/{}.git/info/refs?service=git-upload-pack",
+            repository.owner, repository.repository
+        ))
+        .map_err(|_| LpmError::Internal("failed to build GitHub git refs URL".to_string()))?;
+
+    let mut hops = 0usize;
+    let mut response = loop {
+        let resp = client
+            .get(current_url.clone())
+            .header(reqwest::header::USER_AGENT, "lpm-rs")
+            .send()
+            .await
+            .map_err(|error| {
+                LpmError::Network(format!(
+                    "GitHub git refs lookup failed: {}",
+                    lpm_http::display_error(&error)
+                ))
+            })?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let Some(location) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(None);
+            };
+            let Ok(next_url) = current_url.join(location) else {
+                return Ok(None);
+            };
+            if hops >= MAX_GITHUB_REDIRECTS || !allowed_git_smart_http_redirect(git_base, &next_url)
+            {
+                return Ok(None);
+            }
+            current_url = next_url;
+            hops += 1;
+            continue;
+        }
+        if !status.is_success() {
+            return Ok(None);
+        }
+        break resp;
+    };
+
+    let body = read_response_body_limited(
+        &mut response,
+        MAX_GITHUB_API_RESPONSE_BYTES as u64,
+        "GitHub git refs",
+    )
+    .await?;
+    Ok(parse_git_smart_http_refs(&body, reference))
+}
+
+fn allowed_git_smart_http_redirect(git_base: &Url, next_url: &Url) -> bool {
+    if !same_origin(git_base, next_url)
+        || !next_url.username().is_empty()
+        || next_url.password().is_some()
+        || next_url.fragment().is_some()
+        || next_url.query() != Some("service=git-upload-pack")
+        || !next_url.path().starts_with(git_base.path())
+    {
+        return false;
+    }
+    let rel = &next_url.path()[git_base.path().len()..];
+    let segs: Vec<&str> = rel.split('/').collect();
+    matches!(segs.as_slice(), [owner, repo_git, "info", "refs"]
+        if is_github_component(owner)
+            && is_github_component(repo_git.strip_suffix(".git").unwrap_or(repo_git)))
+}
+
+fn parse_git_smart_http_refs(body: &[u8], reference: &str) -> Option<String> {
+    let mut refs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut offset = 0usize;
+    while offset < body.len() {
+        let len_end = offset.checked_add(4)?;
+        let header = body.get(offset..len_end)?;
+        let header_str = std::str::from_utf8(header).ok()?;
+        let pkt_len = usize::from_str_radix(header_str, 16).ok()?;
+        if pkt_len == 0 {
+            offset = len_end;
+            continue;
+        }
+        if pkt_len < 4 {
+            return None;
+        }
+        let pkt_end = offset.checked_add(pkt_len)?;
+        let payload = body.get(len_end..pkt_end)?;
+        offset = pkt_end;
+
+        if payload.starts_with(b"# service=") {
+            continue;
+        }
+        let line_bytes = payload.split(|&b| b == 0).next().unwrap_or(payload);
+        let line = std::str::from_utf8(line_bytes)
+            .ok()?
+            .trim_end_matches(['\r', '\n']);
+        let Some((sha, ref_name)) = line.split_once(' ') else {
+            continue;
+        };
+        if is_full_commit(sha) && !ref_name.is_empty() {
+            refs.insert(ref_name.to_string(), sha.to_ascii_lowercase());
+        }
+    }
+
+    if reference == "HEAD" {
+        return refs.get("HEAD").cloned();
+    }
+    if reference.starts_with("refs/") {
+        return refs
+            .get(&format!("{reference}^{{}}"))
+            .or_else(|| refs.get(reference))
+            .cloned();
+    }
+    refs.get(&format!("refs/tags/{reference}^{{}}"))
+        .or_else(|| refs.get(&format!("refs/tags/{reference}")))
+        .or_else(|| refs.get(&format!("refs/heads/{reference}")))
+        .cloned()
+}
+
+fn resolve_redirect_target(
+    response: &reqwest::Response,
+    current_url: &Url,
+    status: StatusCode,
+    operation: &str,
+    subject: &str,
+) -> Result<Url, LpmError> {
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| LpmError::Http {
+            status: status.as_u16(),
+            message: format!("{operation} for {subject} refused an unexpected redirect"),
+        })?;
+    current_url.join(location).map_err(|_| LpmError::Http {
+        status: status.as_u16(),
+        message: format!("{operation} for {subject} refused an unexpected redirect"),
+    })
+}
+
+fn allowed_github_api_redirect(api_base: &Url, next_url: &Url) -> bool {
+    if !same_origin(api_base, next_url)
+        || !next_url.username().is_empty()
+        || next_url.password().is_some()
+        || next_url.query().is_some()
+        || next_url.fragment().is_some()
+        || !next_url.path().starts_with(api_base.path())
+    {
+        return false;
+    }
+    let rel = &next_url.path()[api_base.path().len()..];
+    let segs: Vec<&str> = rel.split('/').collect();
+    match segs.as_slice() {
+        ["repos", owner, repo, "commits", reference] => {
+            is_github_component(owner) && is_github_component(repo) && !reference.is_empty()
+        }
+        ["repositories", id, "commits", reference] => {
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !reference.is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn codeload_archive_commit<'a>(endpoints: &GitHubEndpoints, url: &'a Url) -> Option<&'a str> {
+    if !endpoints.codeload_url_is_allowed(url) {
+        return None;
+    }
+    let rel = &url.path()[endpoints.codeload.path().len()..];
+    let segs: Vec<&str> = rel.split('/').collect();
+    match segs.as_slice() {
+        [owner, repo, "tar.gz", commit]
+            if is_github_component(owner)
+                && is_github_component(repo)
+                && is_full_commit(commit) =>
+        {
+            Some(commit)
+        }
+        _ => None,
+    }
+}
+
+fn allowed_codeload_redirect(
+    endpoints: &GitHubEndpoints,
+    next_url: &Url,
+    expected_commit: Option<&str>,
+) -> bool {
+    if !endpoints.codeload_url_is_allowed(next_url)
+        || !next_url.username().is_empty()
+        || next_url.password().is_some()
+        || next_url.query().is_some()
+        || next_url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(expected) = expected_commit else {
+        return false;
+    };
+    codeload_archive_commit(endpoints, next_url)
+        .is_some_and(|commit| commit.eq_ignore_ascii_case(expected))
 }
 
 async fn read_response_body_limited(
@@ -432,6 +801,34 @@ fn github_http_client() -> Result<reqwest::Client, LpmError> {
     Ok(client)
 }
 
+fn github_http_error(
+    response: &reqwest::Response,
+    operation: &str,
+    subject: &str,
+) -> Result<(), LpmError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    if status.is_redirection() {
+        return Err(LpmError::Http {
+            status: status.as_u16(),
+            message: format!("{operation} for {subject} refused an unexpected redirect"),
+        });
+    }
+    if is_github_rate_limited(response) {
+        return Err(github_rate_limit_error(response, subject));
+    }
+    Err(LpmError::Http {
+        status: status.as_u16(),
+        message: format!(
+            "{operation} for {subject} failed with HTTP status {}",
+            status.as_u16()
+        ),
+    })
+}
+
+#[cfg(test)]
 fn ensure_success_status(status: StatusCode, operation: &str) -> Result<(), LpmError> {
     if status.is_success() {
         return Ok(());
@@ -480,9 +877,20 @@ fn is_github_component(value: &str) -> bool {
 
 impl GitHubEndpoints {
     fn from_env() -> Result<Self, LpmError> {
+        let api_overridden = std::env::var_os("LPM_GITHUB_API_BASE_URL").is_some();
+        let git_overridden = std::env::var_os("LPM_GITHUB_GIT_BASE_URL").is_some();
+        let git = if git_overridden || !api_overridden {
+            Some(endpoint_from_env(
+                "LPM_GITHUB_GIT_BASE_URL",
+                GITHUB_GIT_BASE,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             api: endpoint_from_env("LPM_GITHUB_API_BASE_URL", GITHUB_API_BASE)?,
             codeload: endpoint_from_env("LPM_GITHUB_CODELOAD_BASE_URL", GITHUB_CODELOAD_BASE)?,
+            git,
         })
     }
 
@@ -784,5 +1192,164 @@ mod tests {
             repository.canonical_source,
             "git+https://github.com/rhashimoto/wa-sqlite.git"
         );
+    }
+
+    #[test]
+    fn parse_git_smart_http_refs_resolves_head_branches_and_peeled_tags() {
+        fn pkt(line: &str) -> Vec<u8> {
+            let len = line.len() + 4;
+            format!("{len:04x}{line}").into_bytes()
+        }
+        let head_sha = "1111111111111111111111111111111111111111";
+        let tag_obj_sha = "2222222222222222222222222222222222222222";
+        let tag_commit_sha = "3333333333333333333333333333333333333333";
+        let branch_sha = "4444444444444444444444444444444444444444";
+        let mut body = Vec::new();
+        body.extend(pkt("# service=git-upload-pack\n"));
+        body.extend(b"0000");
+        body.extend(pkt(&format!("{head_sha} HEAD\0multi_ack thin-pack\n")));
+        body.extend(pkt(&format!("{branch_sha} refs/heads/dev\n")));
+        body.extend(pkt(&format!("{tag_obj_sha} refs/tags/v1.0.0\n")));
+        body.extend(pkt(&format!("{tag_commit_sha} refs/tags/v1.0.0^{{}}\n")));
+        body.extend(b"0000");
+
+        assert_eq!(
+            parse_git_smart_http_refs(&body, "HEAD").as_deref(),
+            Some(head_sha)
+        );
+        assert_eq!(
+            parse_git_smart_http_refs(&body, "dev").as_deref(),
+            Some(branch_sha)
+        );
+        assert_eq!(
+            parse_git_smart_http_refs(&body, "v1.0.0").as_deref(),
+            Some(tag_commit_sha)
+        );
+        assert_eq!(parse_git_smart_http_refs(&body, "missing"), None);
+    }
+
+    #[test]
+    fn allowed_github_redirects_accept_renamed_repos_and_reject_unsafe_targets() {
+        let api = Url::parse("https://api.github.com/").unwrap();
+        let codeload = Url::parse("https://codeload.github.com/").unwrap();
+        let endpoints = GitHubEndpoints {
+            api: api.clone(),
+            codeload,
+            git: None,
+        };
+        let commit = "779219540f66cecaa159da32b3b8936697ba10a7";
+        let other_commit = "8888888888888888888888888888888888888888";
+
+        assert!(allowed_github_api_redirect(
+            &api,
+            &Url::parse("https://api.github.com/repositories/123456/commits/HEAD").unwrap()
+        ));
+        assert!(allowed_github_api_redirect(
+            &api,
+            &Url::parse("https://api.github.com/repos/new-owner/new-repo/commits/main").unwrap()
+        ));
+        assert!(!allowed_github_api_redirect(
+            &api,
+            &Url::parse("https://evil.example/repos/a/b/commits/HEAD").unwrap()
+        ));
+        assert!(!allowed_github_api_redirect(
+            &api,
+            &Url::parse("https://api.github.com/repositories/abc/commits/HEAD").unwrap()
+        ));
+
+        assert!(allowed_codeload_redirect(
+            &endpoints,
+            &Url::parse(&format!(
+                "https://codeload.github.com/new-owner/new-repo/tar.gz/{commit}"
+            ))
+            .unwrap(),
+            Some(commit)
+        ));
+        assert!(!allowed_codeload_redirect(
+            &endpoints,
+            &Url::parse(&format!(
+                "https://codeload.github.com/new-owner/new-repo/tar.gz/{other_commit}"
+            ))
+            .unwrap(),
+            Some(commit)
+        ));
+        assert!(!allowed_codeload_redirect(
+            &endpoints,
+            &Url::parse(&format!(
+                "https://evil.example/new-owner/new-repo/tar.gz/{commit}"
+            ))
+            .unwrap(),
+            Some(commit)
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_github_commit_follows_301_and_falls_back_on_rate_limit() {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let api_server = MockServer::start().await;
+        let git_server = MockServer::start().await;
+        let commit = "779219540f66cecaa159da32b3b8936697ba10a7";
+
+        // 1. Renamed repo: 301 -> /repositories/42/commits/HEAD with GITHUB_TOKEN sent.
+        Mock::given(method("GET"))
+            .and(path("/repos/old-owner/old-repo/commits/HEAD"))
+            .and(header("authorization", "Bearer ghp_test_token"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .insert_header("location", "/repositories/42/commits/HEAD"),
+            )
+            .expect(1)
+            .mount(&api_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repositories/42/commits/HEAD"))
+            .and(header("authorization", "Bearer ghp_test_token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sha": commit })),
+            )
+            .expect(1)
+            .mount(&api_server)
+            .await;
+
+        // 2. Rate-limited repo: 403 x-ratelimit-remaining: 0 -> falls back to Git Smart HTTP.
+        Mock::given(method("GET"))
+            .and(path("/repos/rate/limited/commits/HEAD"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .insert_header("retry-after", "120"),
+            )
+            .expect(1)
+            .mount(&api_server)
+            .await;
+        let head_line = format!("{commit} HEAD\0multi_ack\n");
+        let pkt_body = format!("{:04x}{head_line}0000", head_line.len() + 4);
+        Mock::given(method("GET"))
+            .and(path("/rate/limited.git/info/refs"))
+            .and(query_param("service", "git-upload-pack"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(pkt_body))
+            .expect(1)
+            .mount(&git_server)
+            .await;
+
+        let api_url = format!("{}/", api_server.uri());
+        let git_url = format!("{}/", git_server.uri());
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_GITHUB_API_BASE_URL", api_url.into()),
+            ("LPM_GITHUB_GIT_BASE_URL", git_url.into()),
+            ("GITHUB_TOKEN", "ghp_test_token".into()),
+        ]);
+
+        let renamed = resolve_github_source("git+https://github.com/old-owner/old-repo.git", None)
+            .await
+            .expect("renamed GitHub repo 301 must resolve");
+        assert_eq!(renamed.commit, commit);
+
+        let fallback = resolve_github_source("git+https://github.com/rate/limited.git", None)
+            .await
+            .expect("rate-limited GitHub repo must fall back to Git Smart HTTP");
+        assert_eq!(fallback.commit, commit);
     }
 }

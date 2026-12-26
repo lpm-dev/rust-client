@@ -2151,7 +2151,15 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                             .await
                             .map_err(|error| {
                                 LpmError::Internal(format!("GitHub extract task panicked: {error}"))
-                            })??;
+                            })?
+                            .map_err(|error| {
+                                super::fetch::annotate_tarball_extraction_error(
+                                    error,
+                                    &locked_source,
+                                    &archive_url,
+                                    false,
+                                )
+                            })?;
                         Ok((locked_source, Ok(extracted)))
                     }
                 },
@@ -2435,7 +2443,12 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                 LpmError::Internal(format!(
                                     "tarball extract task panicked: {error}"
                                 ))
-                            })?;
+                            })?
+                            .map_err(|error| {
+                                super::fetch::annotate_tarball_extraction_error(
+                                    error, &subject, url, false,
+                                )
+                            });
                         match extract_result {
                             Ok((cas_path, integrity)) => Ok((
                                 key,

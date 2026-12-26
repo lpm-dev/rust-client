@@ -4426,6 +4426,15 @@ async fn run_with_options_under_store_lock(
     .await?;
 
     // Step 7: LPM-Native Intelligence
+    let git_prepare_warnings =
+        lifecycle::collect_git_prepare_script_warnings(&packages, &capture_packages);
+    if !json_output {
+        for warning in &git_prepare_warnings {
+            install_ui::warn_untrusted(warning);
+        }
+    }
+    install_warnings.extend(git_prepare_warnings);
+
     // Read strictness from package.json "lpm" config
     let strict_deps = pkg
         .lpm
