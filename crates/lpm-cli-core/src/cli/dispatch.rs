@@ -9,8 +9,53 @@ pub(crate) use runtime::{
 use crate::{
     auth, auth_storage_notice, color_policy, commands, engine_check, install_state,
     lpm_skills_config, output, privilege, provenance_fetch, release_age_config, save_spec,
-    script_policy_config, tool_pin_validation, update_check,
+    script_policy_config, security_approval, tool_pin_validation, update_check,
 };
+
+fn build_committed_approval_scope(
+    project_dir: &std::path::Path,
+    trust_committed_approvals: bool,
+    trust_manifest_hash: Option<&str>,
+) -> Result<Option<security_approval::CommittedApprovalScope>, lpm_common::LpmError> {
+    let explicit_cli_opt_in = trust_committed_approvals || trust_manifest_hash.is_some();
+    let managed = security_approval::managed_policy_trusts_committed_approvals()?;
+    if managed == Some(false) && explicit_cli_opt_in {
+        return Err(lpm_common::LpmError::Config(
+            "managed security policy forbids `--trust-committed-approvals` (`trust-committed-approvals = false`)"
+                .to_string(),
+        ));
+    }
+    let managed_policy_allowed = managed == Some(true);
+    if !explicit_cli_opt_in && !managed_policy_allowed {
+        return Ok(None);
+    }
+
+    let expected_manifest_hash = trust_manifest_hash
+        .map(security_approval::normalize_manifest_hash)
+        .transpose()?;
+
+    let lockfile = lpm_lockfile::Lockfile::read_full_for_project(project_dir).map_err(|err| {
+        lpm_common::LpmError::NotFound(format!(
+            "`--trust-committed-approvals` requires a valid `lpm.lock` to verify package SRI integrity: {err}"
+        ))
+    })?;
+    let locked_integrities: std::collections::HashSet<(String, String, String)> = lockfile
+        .packages
+        .iter()
+        .filter_map(|pkg| {
+            pkg.integrity
+                .as_ref()
+                .map(|integrity| (pkg.name.clone(), pkg.version.clone(), integrity.clone()))
+        })
+        .collect();
+
+    Ok(Some(security_approval::CommittedApprovalScope {
+        explicit_cli_opt_in,
+        expected_manifest_hash,
+        managed_policy_allowed,
+        locked_integrities,
+    }))
+}
 
 use super::args::{
     Cli, Commands, DoctorAction, InitPackageTargetCli, LinkerCli, OutdatedRegistryScope,
@@ -3036,11 +3081,21 @@ async fn async_main(
                 paranoid,
                 sandbox_log,
                 no_engine_strict,
+                trust_committed_approvals,
+                trust_manifest_hash,
             } = args;
             let cwd = package_root_for(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
             );
+            let committed_scope = build_committed_approval_scope(
+                &cwd,
+                trust_committed_approvals,
+                trust_manifest_hash.as_deref(),
+            )?;
+            if let Some(scope) = committed_scope.as_ref() {
+                security_approval::validate_committed_approvals_for_scope(&cwd, scope)?;
+            }
             // engines.* enforcement: rebuild executes lifecycle scripts
             // under the project's engine constraints, so the gate runs
             // before any script is selected. Skip in --dry-run since no
@@ -3072,7 +3127,7 @@ async fn async_main(
                 effective.as_str()
             );
 
-            commands::install::workspace_lockfile::scope_member_project_mutation(&cwd, async {
+            let rebuild_future = commands::install::workspace_lockfile::scope_member_project_mutation(&cwd, async {
                     let (effective_deny_all, query_match_set) = match query.as_ref() {
                         Some(selector) => {
                             let project_config =
@@ -3129,8 +3184,12 @@ async fn async_main(
                     )
                     .await
                 },
-            )
-            .await
+            );
+            if let Some(scope) = committed_scope {
+                security_approval::scope_committed_approval_options(scope, rebuild_future).await
+            } else {
+                rebuild_future.await
+            }
         }
         Commands::Doctor(args) => match args.action {
             Some(DoctorAction::SandboxSetup { project, metadata_dirs, tool_dirs, user_sid, apply, remove }) => {
@@ -3544,8 +3603,23 @@ async fn async_main(
                 group,
                 dry_run,
                 query,
+                sync_committed,
+                trust_manifest_hash,
             } = args;
-            if global {
+            if sync_committed {
+                let cwd = package_root_for(
+                    &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
+                    cli.json,
+                );
+                commands::approve_scripts::run_sync_committed(
+                    &cwd,
+                    trust_manifest_hash.as_deref(),
+                    yes,
+                    dry_run,
+                    cli.json,
+                )
+                .await
+            } else if global {
                 // global-scoped approve-scripts reads the
                 // aggregate across every `lpm install -g` install root
                 // and writes approvals to
@@ -3980,6 +4054,8 @@ async fn async_main(
                 strict_sandbox,
                 paranoid,
                 no_sandbox,
+                trust_committed_approvals,
+                trust_manifest_hash,
             } = *args;
             let before_cutoff_nanos =
                 crate::before_config::resolve_before_cutoff_nanos(before.as_deref())?;
@@ -3999,6 +4075,11 @@ async fn async_main(
 
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let (cwd, _) = resolve_install_project_dir(&cwd, false, cli.json, |_| Ok(()))?;
+            let committed_scope = build_committed_approval_scope(
+                &cwd,
+                trust_committed_approvals,
+                trust_manifest_hash.as_deref(),
+            )?;
             let cfg = commands::config::GlobalConfig::load_checked()?;
             let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
                 &cwd,
@@ -4107,119 +4188,133 @@ async fn async_main(
                 }
             };
 
-            let installed = if recursive_install {
-                Box::pin(commands::install::run_recursive_workspace_install(
-                    client,
-                    &cwd,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    false,
-                    commands::install::RecursiveInstallOptions {
-                        json_output: cli.json,
-                        emit_summary: true,
-                        offline,
-                        frozen_lockfile: commands::install::FrozenLockfileMode::Always,
-                        force: false,
-                        allow_new: eff_allow_new,
-                        strict_integrity,
-                        no_engine_strict,
-                        strict_peer_dependencies_override: cli_strict_peer_dependencies,
-                        linker_override: cli_linker,
-                        lpm_skills_preference,
-                        no_security_summary: eff_no_sec,
-                        auto_build: eff_auto_build,
-                        script_policy_override: cli_script_policy_override,
-                        advisor_override: advisor.clone(),
-                        min_release_age_override,
-                        min_release_age_exclude,
-                        resolution_mode_override: resolution_mode,
-                        drift_ignore_policy,
-                        verify_policy,
-                        omit_policy,
-                        strict_sandbox: strict_sandbox || paranoid,
-                        no_sandbox,
-                        verbose: cli.verbose,
-                        audit_after_install: eff_audit_after_install,
-                        timing: false,
-                        workspace_concurrency: None,
-                        firewall_bypass_report: None,
-                        skip_root_lifecycle: false,
-                        dedupe_options: None,
-                        before_cutoff_nanos,
-                        respect_focus: false,
-                    },
-                ))
-                .await
-                .and_then(|completion| {
-                    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
-                })
-            } else {
-                // `lpm ci` never updates lpm.lock: a member it can't keep
-                // fails before pnpm:devPreinstall, as the root's run does.
-                let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?
-                    .with_no_engine_strict(no_engine_strict);
-                commands::install::validate_frozen_member_install(
-                    &cwd,
-                    commands::install::FrozenPreflight {
-                        frozen_lockfile: commands::install::FrozenLockfileMode::Always,
-                        omit_policy,
-                        force: false,
-                        dev_preinstall_follows: root_lifecycle.has_dev_preinstall(),
-                        resolution_mode_override: resolution_mode,
-                    },
-                )
-                .await?;
-                root_lifecycle.run_before_install(&cwd, cli.json)?;
-                if root_lifecycle.has_dev_preinstall() {
-                    // It may have changed the manifest: check again.
-                    commands::install::forget_frozen_member_preflight(&cwd);
-                }
+            if let Some(scope) = committed_scope.as_ref()
+                && !recursive_install
+            {
+                security_approval::validate_committed_approvals_for_scope(&cwd, scope)?;
+            }
 
-                commands::install::with_deferred_report(async {
-                    let completion = commands::install::run_with_options(
+            let ci_install_future = async {
+                if recursive_install {
+                    Box::pin(commands::install::run_recursive_workspace_install(
                         client,
                         &cwd,
-                        cli.json,
-                        offline,
-                        commands::install::FrozenLockfileMode::Always,
-                        false,
-                        eff_allow_new,
-                        strict_integrity,
-                        no_engine_strict,
-                        cli_strict_peer_dependencies,
-                        cli_linker,
-                        lpm_skills_preference,
-                        eff_no_sec,
-                        eff_auto_build,
-                        None,
-                        None,
-                        None,
-                        cli_script_policy_override,
-                        advisor.clone(),
-                        min_release_age_override,
-                        &min_release_age_exclude,
-                        drift_ignore_policy,
-                        verify_policy,
-                        omit_policy,
-                        strict_sandbox || paranoid,
-                        no_sandbox,
-                        cli.verbose,
-                        eff_audit_after_install,
-                        false,
                         &[],
-                        resolution_mode,
-                        before_cutoff_nanos,
+                        &[],
+                        &[],
+                        &[],
+                        false,
+                        commands::install::RecursiveInstallOptions {
+                            json_output: cli.json,
+                            emit_summary: true,
+                            offline,
+                            frozen_lockfile: commands::install::FrozenLockfileMode::Always,
+                            force: false,
+                            allow_new: eff_allow_new,
+                            strict_integrity,
+                            no_engine_strict,
+                            strict_peer_dependencies_override: cli_strict_peer_dependencies,
+                            linker_override: cli_linker,
+                            lpm_skills_preference,
+                            no_security_summary: eff_no_sec,
+                            auto_build: eff_auto_build,
+                            script_policy_override: cli_script_policy_override,
+                            advisor_override: advisor.clone(),
+                            min_release_age_override,
+                            min_release_age_exclude,
+                            resolution_mode_override: resolution_mode,
+                            drift_ignore_policy,
+                            verify_policy,
+                            omit_policy,
+                            strict_sandbox: strict_sandbox || paranoid,
+                            no_sandbox,
+                            verbose: cli.verbose,
+                            audit_after_install: eff_audit_after_install,
+                            timing: false,
+                            workspace_concurrency: None,
+                            firewall_bypass_report: None,
+                            skip_root_lifecycle: false,
+                            dedupe_options: None,
+                            before_cutoff_nanos,
+                            respect_focus: false,
+                        },
+                    ))
+                    .await
+                    .and_then(|completion| {
+                        completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+                    })
+                } else {
+                    // `lpm ci` never updates lpm.lock: a member it can't keep
+                    // fails before pnpm:devPreinstall, as the root's run does.
+                    let root_lifecycle =
+                        commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?
+                            .with_no_engine_strict(no_engine_strict);
+                    commands::install::validate_frozen_member_install(
+                        &cwd,
+                        commands::install::FrozenPreflight {
+                            frozen_lockfile: commands::install::FrozenLockfileMode::Always,
+                            omit_policy,
+                            force: false,
+                            dev_preinstall_follows: root_lifecycle.has_dev_preinstall(),
+                            resolution_mode_override: resolution_mode,
+                        },
                     )
                     .await?;
+                    root_lifecycle.run_before_install(&cwd, cli.json)?;
+                    if root_lifecycle.has_dev_preinstall() {
+                        // It may have changed the manifest: check again.
+                        commands::install::forget_frozen_member_preflight(&cwd);
+                    }
 
-                    commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?
-                        .with_no_engine_strict(no_engine_strict)
-                        .run_after_successful_install(&cwd, cli.json)?;
-                    Ok(completion)
-                })
-                .await
+                    commands::install::with_deferred_report(async {
+                        let completion = commands::install::run_with_options(
+                            client,
+                            &cwd,
+                            cli.json,
+                            offline,
+                            commands::install::FrozenLockfileMode::Always,
+                            false,
+                            eff_allow_new,
+                            strict_integrity,
+                            no_engine_strict,
+                            cli_strict_peer_dependencies,
+                            cli_linker,
+                            lpm_skills_preference,
+                            eff_no_sec,
+                            eff_auto_build,
+                            None,
+                            None,
+                            None,
+                            cli_script_policy_override,
+                            advisor.clone(),
+                            min_release_age_override,
+                            &min_release_age_exclude,
+                            drift_ignore_policy,
+                            verify_policy,
+                            omit_policy,
+                            strict_sandbox || paranoid,
+                            no_sandbox,
+                            cli.verbose,
+                            eff_audit_after_install,
+                            false,
+                            &[],
+                            resolution_mode,
+                            before_cutoff_nanos,
+                        )
+                        .await?;
+
+                        commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?
+                            .with_no_engine_strict(no_engine_strict)
+                            .run_after_successful_install(&cwd, cli.json)?;
+                        Ok(completion)
+                    })
+                    .await
+                }
+            };
+            let installed = if let Some(scope) = committed_scope {
+                security_approval::scope_committed_approval_options(scope, ci_install_future).await
+            } else {
+                ci_install_future.await
             };
             installed?;
             // Refreshes listed scripts run inside the install left to it.

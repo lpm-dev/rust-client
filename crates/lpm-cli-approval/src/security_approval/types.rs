@@ -545,6 +545,8 @@ pub(super) struct ManagedPolicy {
     pub(super) trust_policy_ignore_after_secs: Option<Option<u64>>,
     pub(super) block_exotic_subdeps: Option<bool>,
     pub(super) min_lpm_version: Option<lpm_semver::Version>,
+    pub(super) allow_file_key_storage: Option<bool>,
+    pub(super) trust_committed_approvals: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

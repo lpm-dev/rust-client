@@ -1039,6 +1039,7 @@ impl VaultStorageDirectory {
 pub(crate) fn with_vault_transaction<T>(
     operation: impl FnOnce(&VaultStorageDirectory) -> Result<T, String>,
 ) -> Result<T, String> {
+    let _ = crate::use_file_vault_backend_checked()?;
     with_directory_transaction(
         VaultStorageDirectory::open_lpm()?,
         None::<fn() -> Result<(), String>>,

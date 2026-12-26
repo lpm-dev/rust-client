@@ -1663,6 +1663,34 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
             Ok(parsed)
         })
         .transpose()?;
+    let allow_file_key_storage = table
+        .get(lpm_common::key_storage::ALLOW_FILE_KEY_STORAGE_POLICY_KEY)
+        .map(|value| {
+            value.as_bool().ok_or_else(|| {
+                managed_policy_error(
+                    &path,
+                    format!(
+                        "must set `{}` to a boolean",
+                        lpm_common::key_storage::ALLOW_FILE_KEY_STORAGE_POLICY_KEY
+                    ),
+                )
+            })
+        })
+        .transpose()?;
+    let trust_committed_approvals = table
+        .get(lpm_common::key_storage::TRUST_COMMITTED_APPROVALS_POLICY_KEY)
+        .map(|value| {
+            value.as_bool().ok_or_else(|| {
+                managed_policy_error(
+                    &path,
+                    format!(
+                        "must set `{}` to a boolean",
+                        lpm_common::key_storage::TRUST_COMMITTED_APPROVALS_POLICY_KEY
+                    ),
+                )
+            })
+        })
+        .transpose()?;
 
     let mut enforced_controls = Vec::new();
     if script_policy.is_some() {
@@ -1717,6 +1745,14 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
     if min_lpm_version.is_some() {
         enforced_controls.push(MIN_LPM_VERSION_POLICY_KEY.to_string());
     }
+    if allow_file_key_storage.is_some() {
+        enforced_controls
+            .push(lpm_common::key_storage::ALLOW_FILE_KEY_STORAGE_POLICY_KEY.to_string());
+    }
+    if trust_committed_approvals.is_some() {
+        enforced_controls
+            .push(lpm_common::key_storage::TRUST_COMMITTED_APPROVALS_POLICY_KEY.to_string());
+    }
 
     Ok(Some(ManagedPolicy {
         status: ManagedPolicyStatus {
@@ -1741,6 +1777,8 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         trust_policy_ignore_after_secs,
         block_exotic_subdeps,
         min_lpm_version,
+        allow_file_key_storage,
+        trust_committed_approvals,
     }))
 }
 

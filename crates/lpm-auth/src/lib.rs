@@ -113,9 +113,9 @@ impl std::fmt::Display for CredentialReadError {
             #[cfg(any(target_os = "macos", test))]
             Self::KeychainLocked => write!(
                 f,
-                "the macOS Keychain refused access because this Mac's session is locked \
+                "the macOS Data Protection Keychain refused access because this Mac's graphical login session is locked \
                  (OSStatus {ERR_SEC_INTERACTION_NOT_ALLOWED}, errSecInteractionNotAllowed); \
-                 unlock this Mac, then retry"
+                 unlock the macOS session and retry (`security unlock-keychain` does not unlock the Data Protection Keychain), or pass `LPM_TOKEN`"
             ),
             Self::Unavailable(detail) => f.write_str(detail),
         }
@@ -195,9 +195,11 @@ impl AuthStorageStatus {
     }
 
     pub fn from_backend(backend: AuthStorageBackend) -> Self {
+        let explicit_file = lpm_common::key_storage::explicit_file_mode_configured();
         Self {
             backend: Some(backend),
-            degraded: matches!(backend, AuthStorageBackend::EncryptedFileFallback),
+            degraded: matches!(backend, AuthStorageBackend::EncryptedFileFallback)
+                && !explicit_file,
         }
     }
 
@@ -337,6 +339,26 @@ fn force_file_auth() -> bool {
     lpm_common::acceptance::env_flag_enabled("LPM_FORCE_FILE_AUTH")
 }
 
+fn use_file_auth_backend() -> Result<bool, String> {
+    if force_file_auth() {
+        return Ok(true);
+    }
+    if lpm_common::key_storage::use_file_key_storage_checked()? {
+        if credential_authority::has_active_keychain_credentials()? {
+            return Err(
+                "refusing to switch to `key-storage = \"file\"` while OS keychain credentials are still active; run `lpm logout` first or keep `key-storage = \"keyring\"`"
+                    .to_owned(),
+            );
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub fn has_active_keychain_credentials() -> Result<bool, String> {
+    credential_authority::has_active_keychain_credentials()
+}
+
 #[cfg(feature = "acceptance-test-hooks")]
 fn acceptance_file_storage_enabled() -> bool {
     lpm_common::acceptance::acceptance_storage_isolated()
@@ -430,8 +452,32 @@ fn set_credential_with_keychain_writer_unlocked(
     token: &str,
     keychain_write: impl FnOnce() -> Result<(), String>,
 ) -> Result<AuthStorageBackend, String> {
+    let explicit_file_mode = if force_file_auth() {
+        false
+    } else {
+        use_file_auth_backend()?
+    };
     let file_key = kind.file_key(registry);
     let previous = credential_authority::read(registry, kind);
+
+    if explicit_file_mode {
+        prepare_lpm_home_for_secrets(&lpm_dir()?)?;
+        if let Ok(root) = lpm_common::LpmRoot::from_env() {
+            lpm_common::key_storage::record_sticky_mode(
+                &root,
+                lpm_common::key_storage::KeyStorageMode::File,
+            )?;
+        }
+        credential_authority::set(
+            registry,
+            kind,
+            CredentialAuthority::active(CredentialBackend::EncryptedFileFallback, token),
+        )
+        .map_err(|error| format!("failed to record encrypted-file authority: {error}"))?;
+        set_token_in_file(&file_key, token)?;
+        return Ok(AuthStorageBackend::EncryptedFileFallback);
+    }
+
     // Readers hold the same lock and require this digest to match, so a crash
     // before the backend write hides the predecessor instead of reviving it.
     credential_authority::set(
@@ -458,6 +504,15 @@ fn set_credential_with_keychain_writer_unlocked(
                     "keychain credential stored but cleanup completion could not be recorded: {error}"
                 )
             })?;
+            if !force_file_auth()
+                && let Ok(root) = lpm_common::LpmRoot::from_env()
+                && let Err(error) = lpm_common::key_storage::record_sticky_mode(
+                    &root,
+                    lpm_common::key_storage::KeyStorageMode::Keyring,
+                )
+            {
+                tracing::debug!("could not record keyring sticky marker: {error}");
+            }
             Ok(AuthStorageBackend::Keychain)
         }
         Err(keychain_error) => {
@@ -1265,15 +1320,15 @@ fn get_stored_credential_with_backend_unlocked(
         CredentialKind::Refresh => scoped_refresh_account(registry),
     };
 
+    let use_file = use_file_auth_backend()?;
+
     // Only the legacy file Keychain shows an approval sheet; the shared
     // data-protection items never do, so their reads announce nothing.
     #[cfg(target_os = "macos")]
     let authority = {
         let mut notice = Some(notice);
         let mut authority = authority;
-        if !force_file_auth()
-            && let Some(record) = &mut authority
-        {
+        if !use_file && let Some(record) = &mut authority {
             keychain_migration::prepare(registry, kind, &account, record, || {
                 if let Some(notice) = notice.take() {
                     notice();
@@ -1286,7 +1341,7 @@ fn get_stored_credential_with_backend_unlocked(
     let resolved = resolve_stored_credential_from_backends(
         authority.as_ref(),
         || {
-            if force_file_auth() {
+            if use_file {
                 return KeychainCredentialProbe::NotFound;
             }
             std::panic::catch_unwind(|| {
@@ -2656,7 +2711,7 @@ fn keychain_service() -> std::borrow::Cow<'static, str> {
 }
 
 fn read_keychain_credential_interactively(account: &str) -> KeychainCredentialProbe {
-    if force_file_auth() {
+    if use_file_auth_backend().unwrap_or(false) {
         return KeychainCredentialProbe::NotFound;
     }
 
@@ -2767,8 +2822,8 @@ fn probe_keychain_credential(service: &str, account: &str) -> KeychainCredential
 }
 
 fn set_password_in_keychain_account(account: &str, token: &str) -> Result<(), String> {
-    if force_file_auth() {
-        return Err("keychain disabled by LPM_FORCE_FILE_AUTH".to_string());
+    if use_file_auth_backend()? {
+        return Err("keychain disabled by key-storage=file".to_string());
     }
 
     let service = keychain_service();
@@ -2842,7 +2897,7 @@ fn clear_password_from_macos_keychain(service: &str, account: &str) -> Result<()
 }
 
 fn clear_password_from_keychain_account(account: &str) -> Result<(), String> {
-    if force_file_auth() {
+    if use_file_auth_backend().unwrap_or(false) {
         return Ok(());
     }
 
@@ -3106,7 +3161,8 @@ fn get_auth_key_material() -> Result<AuthKeyMaterial, String> {
 
     let key_path = lpm_dir()?.join(".key");
 
-    let keyring_probe = if force_file_auth() {
+    let use_file = use_file_auth_backend()?;
+    let keyring_probe = if use_file {
         Ok(None)
     } else {
         #[cfg(target_os = "macos")]
@@ -3156,7 +3212,7 @@ fn get_auth_key_material() -> Result<AuthKeyMaterial, String> {
     rand::rng().fill_bytes(&mut key);
     let value = encode_auth_key(&key);
 
-    let keyring_ok = if force_file_auth() {
+    let keyring_ok = if use_file {
         false
     } else {
         #[cfg(target_os = "macos")]
@@ -4278,8 +4334,10 @@ mod tests {
         assert_eq!(
             locked.to_string(),
             "credential storage is locked: failed to read stored access credential: the macOS \
-             Keychain refused access because this Mac's session is locked (OSStatus -25308, \
-             errSecInteractionNotAllowed); unlock this Mac, then retry"
+             Data Protection Keychain refused access because this Mac's graphical login session is \
+             locked (OSStatus -25308, errSecInteractionNotAllowed); unlock the macOS session and \
+             retry (`security unlock-keychain` does not unlock the Data Protection Keychain), or \
+             pass `LPM_TOKEN`"
         );
         assert_eq!(unavailable.error_code(), "credential_storage");
         assert_eq!(

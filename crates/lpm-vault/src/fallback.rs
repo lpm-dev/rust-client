@@ -326,6 +326,8 @@ fn native_unavailable_without_file_key(error: String) -> String {
     format!(
         "vault native storage backend is unavailable and no encrypted-file fallback key exists. \
          Unlock Secret Service/Credential Manager or restore {key_file}. \
+         On headless Linux without a desktop keyring, configure file-backed keys with \
+         `lpm config set key-storage file` or `LPM_KEY_STORAGE=file` (and optional `LPM_VAULT_KEY_FILE`). \
          Native backend error: {error}"
     )
 }
@@ -373,6 +375,51 @@ fn read_file_data_key_readonly(
     Ok(Some(decode_fallback_key(&material)?))
 }
 
+fn load_explicit_file_data_key(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    create: bool,
+) -> Result<Option<DataKey>, String> {
+    if let Some(bytes) = lpm_common::key_storage::read_optional_vault_key_file()? {
+        if let Ok(root) = lpm_common::LpmRoot::from_env() {
+            lpm_common::key_storage::record_sticky_mode(
+                &root,
+                lpm_common::key_storage::KeyStorageMode::File,
+            )?;
+        }
+        return Ok(Some(DataKey {
+            bytes,
+            source: DataKeySource::FileFallback,
+        }));
+    }
+    if let Some(existing) = read_file_data_key(directory)? {
+        if let Ok(root) = lpm_common::LpmRoot::from_env() {
+            lpm_common::key_storage::record_sticky_mode(
+                &root,
+                lpm_common::key_storage::KeyStorageMode::File,
+            )?;
+        }
+        return Ok(Some(existing));
+    }
+    if !create {
+        return Ok(None);
+    }
+    if vault_files_exist(directory) {
+        return Err(
+            "refusing to initialize a new file vault key while encrypted vault files already exist without a fallback key file; \
+             unlock the OS keyring or restore the original vault key before switching to `key-storage = \"file\"`"
+                .to_owned(),
+        );
+    }
+    let key = get_or_create_file_data_key(directory)?;
+    if let Ok(root) = lpm_common::LpmRoot::from_env() {
+        lpm_common::key_storage::record_sticky_mode(
+            &root,
+            lpm_common::key_storage::KeyStorageMode::File,
+        )?;
+    }
+    Ok(Some(key))
+}
+
 /// Loads the vault data key strictly read-only: never creates a key file,
 /// never writes/promotes to or deletes from the native keyring, and never
 /// populates the thread-local `SCOPED_DATA_KEY` cache.
@@ -381,6 +428,12 @@ pub(crate) fn load_data_key_readonly_no_cache(
 ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
     let file_key = read_file_data_key_readonly(directory)?.map(zeroize::Zeroizing::new);
     if force_file_data_key() {
+        return Ok(file_key);
+    }
+    if crate::use_file_vault_backend_checked()? {
+        if let Some(bytes) = lpm_common::key_storage::read_optional_vault_key_file()? {
+            return Ok(Some(zeroize::Zeroizing::new(bytes)));
+        }
         return Ok(file_key);
     }
     match read_native_data_key(&KeyringNativeDataKeyStore) {
@@ -426,6 +479,10 @@ fn load_data_key_from_store_unlocked(
 ) -> Result<DataKey, String> {
     if force_file_data_key() {
         return get_or_create_file_data_key(directory);
+    }
+    if crate::use_file_vault_backend_checked()? {
+        return load_explicit_file_data_key(directory, true)?
+            .ok_or_else(|| "failed to initialize file-backed vault data key".to_owned());
     }
 
     match read_native_data_key(store) {
@@ -478,9 +535,16 @@ fn load_data_key_from_store_unlocked(
     let mut native_key = [0u8; 32];
     rand::rng().fill_bytes(&mut native_key);
     if write_native_data_key(store, &native_key).is_ok() {
-        return read_native_data_key(store)?.ok_or_else(|| {
+        let key = read_native_data_key(store)?.ok_or_else(|| {
             "native vault data-key write succeeded but no key was readable".to_owned()
-        });
+        })?;
+        if let Ok(root) = lpm_common::LpmRoot::from_env() {
+            let _ = lpm_common::key_storage::record_sticky_mode(
+                &root,
+                lpm_common::key_storage::KeyStorageMode::Keyring,
+            );
+        }
+        return Ok(key);
     }
 
     get_or_create_file_data_key(directory)
@@ -505,6 +569,11 @@ fn storage_backend_status_unlocked(
 ) -> crate::VaultStorageBackend {
     if force_file_data_key() {
         return crate::VaultStorageBackend::FileFallback;
+    }
+    match crate::use_file_vault_backend_checked() {
+        Ok(true) => return crate::VaultStorageBackend::FileFallback,
+        Ok(false) => {}
+        Err(message) => return crate::VaultStorageBackend::Unavailable { message },
     }
 
     let store = KeyringNativeDataKeyStore;

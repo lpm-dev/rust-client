@@ -395,7 +395,7 @@ fn emit_browser_login_success(
             &install_ui::field(label),
         ));
     }
-    if storage_status.degraded {
+    if storage_status.degraded && !lpm_common::key_storage::explicit_file_mode_configured() {
         install_ui::warn(
             "Encrypted file fallback is active; unlock or repair the OS keychain, run `lpm logout`, then run `lpm login` again to use keychain storage.",
         );

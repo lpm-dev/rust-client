@@ -38,7 +38,7 @@ pub use global::{GROUP_AUTO_THRESHOLD, run_global};
 #[allow(unused_imports)]
 pub use metadata::SCHEMA_VERSION;
 #[allow(unused_imports)]
-pub use project::{compute_effective_blocked_set, run};
+pub use project::{compute_effective_blocked_set, run, run_sync_committed};
 
 /// What to run instead of the interactive review, where there's no terminal
 /// to review in or the output is `--json`: commands for the same scope,

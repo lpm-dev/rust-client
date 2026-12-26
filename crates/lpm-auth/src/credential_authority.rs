@@ -216,6 +216,16 @@ pub(super) fn clear(registry: &str, kind: CredentialKind) -> Result<(), String> 
     write_store(&store, super::HomeWrite::AddsNothing)
 }
 
+pub(super) fn has_active_keychain_credentials() -> Result<bool, String> {
+    let store = read_store()?;
+    Ok(store.credentials.values().any(|entry| {
+        matches!(
+            entry.backend(),
+            Some(CredentialBackend::Keychain | CredentialBackend::SharedKeychain)
+        )
+    }))
+}
+
 fn credential_id(registry: &str, kind: CredentialKind) -> String {
     let mut digest = Sha256::new();
     digest.update(kind.label().as_bytes());

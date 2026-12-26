@@ -27,7 +27,7 @@ const GROUP_NETWORK: &str = "Network";
 const GROUP_EXTENSIONS: &str = "Local policy extensions";
 const GROUP_ADDITIONAL: &str = "Additional saved values";
 
-const STATIC_CONFIG_ENTRY_COUNT: usize = 43;
+const STATIC_CONFIG_ENTRY_COUNT: usize = 44;
 const LEGACY_CONFIG_PATHS: &[&str] = &[
     "firewall.npm.policies.static_only_suspicious",
     "noSkills",
@@ -1030,6 +1030,19 @@ fn add_security_entries(
         "typosquat-guard",
         typosquat.as_str(),
         typosquat_source,
+        GROUP_SECURITY,
+    ));
+
+    let key_storage = lpm_common::key_storage::resolve_key_storage().map_err(LpmError::Config)?;
+    let key_storage_source = match key_storage.source {
+        lpm_common::key_storage::KeyStorageSource::Env => lpm_common::key_storage::KEY_STORAGE_ENV,
+        lpm_common::key_storage::KeyStorageSource::Config => user_source,
+        lpm_common::key_storage::KeyStorageSource::Default => DEFAULT_SOURCE,
+    };
+    entries.push(EffectiveConfigEntry::new(
+        lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY,
+        key_storage.mode.as_str(),
+        key_storage_source,
         GROUP_SECURITY,
     ));
 
