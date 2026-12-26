@@ -236,7 +236,10 @@ async fn run_list_outdated(
         return Ok(());
     }
 
-    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(&root.global_root())?;
+    let route_table = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
+        &root.global_root(),
+        Some(client.base_url()),
+    )?;
     let reads = crate::commands::registry_reads::RegistryReads {
         lpm: !lpm_names.is_empty(),
         npm: npm_names.iter().any(|name| {

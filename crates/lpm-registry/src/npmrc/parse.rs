@@ -155,9 +155,10 @@ impl NpmrcConfig {
 
                     if is_credential_key {
                         if let Some((origin_part, _attr)) = split_scoped_key(key.as_ref())
-                            && let Some(var_name) = pure_env_ref
+                            && let Some(env_ref) = pure_env_ref
                             && let Some(scope) = AuthScope::from_npmrc_scope(origin_part)
                         {
+                            let var_name = env_ref.name;
                             if !is_allowed_project_npmrc_auth_var(var_name) {
                                 let message = format!(
                                     "{source_label}:{}: env variable '${{{var_name}}}' is not allowed for credentials in project-local .npmrc: \
@@ -168,12 +169,11 @@ impl NpmrcConfig {
                                 cfg.push_error(source_label, || message);
                                 continue;
                             }
-                            if !is_trusted_project_auth_scope(&scope, var_name, trusted_scopes) {
-                                let message = format!(
-                                    "{source_label}:{}: refusing to send '${{{var_name}}}' from project-local .npmrc to untrusted registry scope '{scope}': \
-                                     add the registry URL to LPM_TRUSTED_REGISTRIES, set NPM_CONFIG_REGISTRY, or configure auth in ~/.npmrc",
-                                    raw_value.line,
-                                );
+                            if let Err(reason) =
+                                evaluate_project_auth_scope(&scope, var_name, trusted_scopes)
+                            {
+                                let message =
+                                    format!("{source_label}:{}: {reason}", raw_value.line);
                                 cfg.push_security_warning(source_label, || message.clone());
                                 cfg.push_error(source_label, || message);
                                 continue;
@@ -208,15 +208,20 @@ impl NpmrcConfig {
                 if is_credential_key
                     && (is_project_layer
                         || matches!(credential_policy, CredentialPolicy::RefuseLiteral { .. }))
-                    && let Some(var_name) = pure_env_ref
-                    && env_lookup(var_name).as_deref().is_none_or(str::is_empty)
+                    && let Some(env_ref) = pure_env_ref
+                    && env_lookup(env_ref.name)
+                        .as_deref()
+                        .is_none_or(str::is_empty)
                 {
-                    cfg.push_warning(source_label, || {
-                        format!(
-                            "{source_label}:{}: credential environment variable '${{{var_name}}}' is not set; skipped credential line",
-                            raw_value.line,
-                        )
-                    });
+                    if !env_ref.optional {
+                        cfg.push_warning(source_label, || {
+                            format!(
+                                "{source_label}:{}: credential environment variable '${{{}}}' is not set; skipped credential line",
+                                raw_value.line,
+                                env_ref.name,
+                            )
+                        });
+                    }
                     continue;
                 }
 
@@ -435,9 +440,18 @@ fn is_registry_routing_key(key: &str) -> bool {
     key == "registry" || (key.starts_with('@') && key.ends_with(":registry"))
 }
 
-fn extract_pure_env_ref(raw_value: &str) -> Option<&str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PureEnvRef<'a> {
+    name: &'a str,
+    optional: bool,
+}
+
+fn extract_pure_env_ref(raw_value: &str) -> Option<PureEnvRef<'_>> {
     let inner = raw_value.strip_prefix("${")?.strip_suffix('}')?;
-    let name = inner.strip_suffix('?').unwrap_or(inner);
+    let (name, optional) = match inner.strip_suffix('?') {
+        Some(name) => (name, true),
+        None => (inner, false),
+    };
     if name.is_empty()
         || name
             .bytes()
@@ -445,11 +459,11 @@ fn extract_pure_env_ref(raw_value: &str) -> Option<&str> {
     {
         return None;
     }
-    Some(name)
+    Some(PureEnvRef { name, optional })
 }
 
-fn is_allowed_project_npmrc_auth_var(var_name: &str) -> bool {
-    if matches!(
+fn is_builtin_project_npmrc_auth_var(var_name: &str) -> bool {
+    matches!(
         var_name,
         "NPM_TOKEN"
             | "NODE_AUTH_TOKEN"
@@ -464,9 +478,10 @@ fn is_allowed_project_npmrc_auth_var(var_name: &str) -> bool {
             | "NPM_USERNAME"
             | "NPM_PASSWORD"
             | "NPM_AUTH"
-    ) {
-        return true;
-    }
+    )
+}
+
+fn is_custom_suffix_project_npmrc_auth_var(var_name: &str) -> bool {
     let valid_chars = var_name
         .bytes()
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
@@ -485,51 +500,96 @@ fn is_allowed_project_npmrc_auth_var(var_name: &str) -> bool {
     .any(|suffix| var_name.len() > suffix.len() && var_name.ends_with(suffix))
 }
 
-fn is_trusted_project_auth_scope(
+fn is_allowed_project_npmrc_auth_var(var_name: &str) -> bool {
+    is_builtin_project_npmrc_auth_var(var_name) || is_custom_suffix_project_npmrc_auth_var(var_name)
+}
+
+fn canonical_host_standard_vars(host_lower: &str) -> Option<&'static [&'static str]> {
+    match host_lower {
+        "registry.npmjs.org" => Some(&[
+            "NPM_TOKEN",
+            "NODE_AUTH_TOKEN",
+            "NPM_AUTH_TOKEN",
+            "NPM_USERNAME",
+            "NPM_PASSWORD",
+            "NPM_AUTH",
+        ]),
+        "npm.pkg.github.com" => Some(&[
+            "NODE_AUTH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "NPM_TOKEN",
+            "NPM_AUTH_TOKEN",
+        ]),
+        "registry.lpm.dev" | "lpm.dev" => Some(&[
+            "LPM_TOKEN",
+            "LPM_REGISTRY_TOKEN",
+            "NPM_TOKEN",
+            "NODE_AUTH_TOKEN",
+        ]),
+        "npm.jsr.io" => Some(&["JSR_TOKEN", "NPM_TOKEN", "NODE_AUTH_TOKEN"]),
+        _ => None,
+    }
+}
+
+fn evaluate_project_auth_scope(
     scope: &AuthScope,
     var_name: &str,
     trusted_scopes: &TrustedProjectAuthScopes,
-) -> bool {
-    // Enforce canonical public registry variable allowlists BEFORE general
-    // trusted-scope matching so a user's `~/.npmrc` entry for npmjs cannot
-    // authorize a repo to exfiltrate `GITHUB_TOKEN` or arbitrary suffix tokens
-    // to `registry.npmjs.org`.
-    if scope.origin.port.is_none() {
-        match scope.origin.host_lower.as_str() {
-            "registry.npmjs.org" => {
-                return matches!(
-                    var_name,
-                    "NPM_TOKEN"
-                        | "NODE_AUTH_TOKEN"
-                        | "NPM_AUTH_TOKEN"
-                        | "NPM_USERNAME"
-                        | "NPM_PASSWORD"
-                        | "NPM_AUTH"
-                );
-            }
-            "npm.pkg.github.com" => {
-                return matches!(
-                    var_name,
-                    "NODE_AUTH_TOKEN"
-                        | "GITHUB_TOKEN"
-                        | "GH_TOKEN"
-                        | "NPM_TOKEN"
-                        | "NPM_AUTH_TOKEN"
-                );
-            }
-            "registry.lpm.dev" | "lpm.dev" => {
-                return matches!(
-                    var_name,
-                    "LPM_TOKEN" | "LPM_REGISTRY_TOKEN" | "NPM_TOKEN" | "NODE_AUTH_TOKEN"
-                );
-            }
-            "npm.jsr.io" => {
-                return matches!(var_name, "JSR_TOKEN" | "NPM_TOKEN" | "NODE_AUTH_TOKEN");
-            }
-            _ => {}
+) -> Result<(), String> {
+    // Enforce canonical public registry variable allowlists BEFORE implicit
+    // `~/.npmrc` / `NPM_CONFIG_REGISTRY` trust so a user's npmjs auth cannot
+    // authorize a repo to send `GITHUB_TOKEN` or arbitrary suffix tokens there.
+    // Explicit `LPM_TRUSTED_REGISTRIES` still opts in allowlisted custom-suffix
+    // variables (such as `*_NPM_TOKEN` or `*_REGISTRY_TOKEN`).
+    if scope.origin.port.is_none()
+        && let Some(standard_vars) = canonical_host_standard_vars(scope.origin.host_lower.as_str())
+    {
+        if standard_vars.contains(&var_name) {
+            return Ok(());
         }
+        if is_custom_suffix_project_npmrc_auth_var(var_name) {
+            if trusted_scopes.allows_explicit(scope) {
+                return Ok(());
+            }
+            let expected = standard_vars.join(", ");
+            if trusted_scopes.explicit.has_origin(&scope.origin) {
+                return Err(format!(
+                    "refusing to send custom env variable '${{{var_name}}}' from project-local .npmrc to untrusted path on canonical registry '{scope}': \
+                     LPM_TRUSTED_REGISTRIES only trusts a different path prefix on this host; add the matching registry URL to LPM_TRUSTED_REGISTRIES, use a standard token variable ({expected}), or configure auth in ~/.npmrc"
+                ));
+            }
+            return Err(format!(
+                "refusing to send custom env variable '${{{var_name}}}' from project-local .npmrc to canonical registry '{scope}': \
+                 add the registry URL to LPM_TRUSTED_REGISTRIES, use a standard token variable ({expected}), or configure auth in ~/.npmrc"
+            ));
+        }
+        let expected = standard_vars.join(", ");
+        return Err(format!(
+            "env variable '${{{var_name}}}' is not allowed for canonical registry '{scope}' in project-local .npmrc: \
+             use one of its standard token variables ({expected}) or configure auth in ~/.npmrc"
+        ));
     }
-    trusted_scopes.allows(scope, var_name)
+
+    if trusted_scopes.allows(scope, var_name) {
+        return Ok(());
+    }
+    if trusted_scopes.allows_lpm_only(scope) {
+        return Err(format!(
+            "refusing to send '${{{var_name}}}' from project-local .npmrc to active LPM registry scope '{scope}': \
+             only '${{LPM_TOKEN}}' and '${{LPM_REGISTRY_TOKEN}}' are allowed implicitly for the active LPM registry; add the registry URL to LPM_TRUSTED_REGISTRIES, set NPM_CONFIG_REGISTRY, or configure auth in ~/.npmrc"
+        ));
+    }
+    if trusted_scopes.has_trusted_origin(&scope.origin, var_name) {
+        return Err(format!(
+            "refusing to send '${{{var_name}}}' from project-local .npmrc to untrusted registry path on scope '{scope}': \
+             this host is only trusted for a different path prefix; add the matching registry URL to LPM_TRUSTED_REGISTRIES, set NPM_CONFIG_REGISTRY, or configure auth in ~/.npmrc"
+        ));
+    }
+    Err(format!(
+        "refusing to send '${{{var_name}}}' from project-local .npmrc to untrusted registry scope '{scope}': \
+         add the registry URL to LPM_TRUSTED_REGISTRIES, set NPM_CONFIG_REGISTRY, or configure auth in ~/.npmrc"
+    ))
 }
 
 fn is_unscoped_legacy_auth_key(key: &str) -> bool {

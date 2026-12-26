@@ -1,6 +1,6 @@
 use super::config::NpmrcConfig;
 use super::parse::CredentialPolicy;
-use super::types::{AuthScope, OriginKey, RegistryTarget, TrustedProjectAuthScopes};
+use super::types::{AuthScope, RegistryTarget, TrustedProjectAuthScopes};
 use lpm_common::{
     BoundedReadError, NPMRC_FILE_SIZE_CAP_BYTES, read_text_regular_file_capped_with_metadata,
 };
@@ -175,9 +175,12 @@ impl NpmrcConfig {
     /// otherwise qualify any directory as a project root).
     pub fn discover_layer_paths(cwd: &Path, home: Option<&Path>) -> LayerDiscovery {
         let user_config_path = lpm_common::npm_user_config_path(home);
-        let opened_user = user_config_path.as_deref().map(|path| {
-            read_text_regular_file_capped_with_metadata(path, NPMRC_FILE_SIZE_CAP_BYTES)
-        });
+        let opened_user = user_config_path
+            .as_deref()
+            .filter(|path| !is_literal_null_device_path(path))
+            .map(|path| {
+                read_text_regular_file_capped_with_metadata(path, NPMRC_FILE_SIZE_CAP_BYTES)
+            });
         let global_config = lpm_common::npm_global_config_path_from_user_config(
             home,
             opened_user
@@ -327,7 +330,7 @@ impl NpmrcConfig {
 
         for (idx, path) in paths.iter().enumerate() {
             let is_project = Some(idx) == project_layer_index;
-            if !is_project && is_null_device_path(path) {
+            if !is_project && is_literal_null_device_path(path) {
                 continue;
             }
             let opened = if preloaded
@@ -359,13 +362,13 @@ impl NpmrcConfig {
                                 path.display(),
                             );
                             acc.security_warnings.push(message.clone());
-                            // World-writable project files with only non-routing settings
-                            // (for example on GitLab Docker `umask 0000` or WSL `/mnt/c`)
-                            // warn and skip rather than aborting unrelated installs.
-                            if !is_project || content_contains_routing_or_auth(&content, &label) {
+                            // World-writable project files with only non-routing, non-policy
+                            // settings (for example on GitLab Docker `umask 0000` or WSL `/mnt/c`)
+                            // warn once via `security_warnings` and skip rather than aborting.
+                            if !is_project
+                                || content_contains_security_or_routing_keys(&content, &label)
+                            {
                                 acc.errors.push(message);
-                            } else {
-                                acc.warnings.push(message);
                             }
                             continue;
                         }
@@ -414,10 +417,11 @@ impl NpmrcConfig {
                     // Silent — see method-level comment.
                 }
                 Err(BoundedReadError::Io { source, .. })
-                    if !is_project && source.kind() == std::io::ErrorKind::NotADirectory =>
+                    if !is_project && is_null_device_error(path, source.kind()) =>
                 {
-                    // Treat ENOTDIR (for example `HOME=/dev/null` -> `/dev/null/.npmrc`)
-                    // as missing on non-project layers.
+                    // Treat `/dev/null` (including symlinks to `/dev/null` and paths
+                    // under `/dev/null` such as `HOME=/dev/null` -> `/dev/null/.npmrc`)
+                    // as an empty non-project layer, without swallowing unrelated ENOTDIR.
                 }
                 Err(
                     error @ (BoundedReadError::TooLarge { .. }
@@ -467,15 +471,10 @@ impl NpmrcConfig {
     }
 }
 
-fn is_null_device_path(path: &Path) -> bool {
+fn is_literal_null_device_path(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        if path == Path::new("/dev/null") {
-            return true;
-        }
-        std::fs::canonicalize(path)
-            .ok()
-            .is_some_and(|resolved| resolved == Path::new("/dev/null"))
+        path == Path::new("/dev/null")
     }
     #[cfg(windows)]
     {
@@ -485,8 +484,33 @@ fn is_null_device_path(path: &Path) -> bool {
     }
 }
 
+fn is_null_device_error(path: &Path, kind: std::io::ErrorKind) -> bool {
+    #[cfg(unix)]
+    {
+        match kind {
+            // Opening a symlink to `/dev/null` succeeds as a character device
+            // and fails the regular-file check with `InvalidData`.
+            std::io::ErrorKind::InvalidData => std::fs::canonicalize(path)
+                .ok()
+                .is_some_and(|resolved| resolved == Path::new("/dev/null")),
+            std::io::ErrorKind::NotADirectory => path.ancestors().skip(1).any(|ancestor| {
+                ancestor == Path::new("/dev/null")
+                    || std::fs::canonicalize(ancestor)
+                        .ok()
+                        .is_some_and(|resolved| resolved == Path::new("/dev/null"))
+            }),
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        kind == std::io::ErrorKind::NotADirectory
+            && path.ancestors().skip(1).any(is_literal_null_device_path)
+    }
+}
+
 #[cfg(unix)]
-fn content_contains_routing_or_auth(content: &str, source_label: &str) -> bool {
+fn content_contains_security_or_routing_keys(content: &str, source_label: &str) -> bool {
     let mut ignored_warnings = Vec::new();
     let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
     for setting in
@@ -495,7 +519,17 @@ fn content_contains_routing_or_auth(content: &str, source_label: &str) -> bool {
         let key = setting.key.as_ref();
         if key == "registry"
             || (key.starts_with('@') && key.ends_with(":registry"))
-            || matches!(key, "_authToken" | "_auth" | "username" | "_password")
+            || matches!(
+                key,
+                "_authToken"
+                    | "_auth"
+                    | "username"
+                    | "_password"
+                    | "min-release-age"
+                    | "minimum-release-age"
+                    | "engine-strict"
+                    | "ignore-scripts"
+            )
         {
             return true;
         }
@@ -545,19 +579,24 @@ fn collect_env_trusted_scopes(
                 continue;
             }
             if let Some(scope) = parse_trusted_registry_token(token) {
-                trusted.push_general(scope);
+                trusted.push_explicit(scope);
             }
         }
     }
-    if let Some(url) = lpm_registry_url
-        && let Some(origin) = OriginKey::from_request_url(url)
+    let effective_lpm_registry = lpm_registry_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| {
+            env_lookup("LPM_REGISTRY_URL")
+                .map(|url| url.trim().to_string())
+                .filter(|url| !url.is_empty())
+                .map(std::borrow::Cow::Owned)
+        });
+    if let Some(url) = effective_lpm_registry.as_deref()
+        && let Some(scope) = AuthScope::from_request_url(url)
     {
-        trusted.push_lpm_only(origin);
-    }
-    if let Some(url) = env_lookup("LPM_REGISTRY_URL")
-        && let Some(origin) = OriginKey::from_request_url(url.trim())
-    {
-        trusted.push_lpm_only(origin);
+        trusted.push_lpm_only(scope);
     }
     trusted
 }
@@ -1844,7 +1883,297 @@ mod tests {
             "non-routing 0666 project .npmrc should warn rather than aborting: {:?}",
             cfg.errors
         );
-        assert!(!cfg.security_warnings.is_empty());
+        assert_eq!(
+            cfg.security_warnings.len(),
+            1,
+            "world-writable warning should be emitted once via security_warnings: {:?}",
+            cfg.security_warnings
+        );
+        assert!(
+            cfg.warnings.is_empty(),
+            "world-writable warning must not be duplicated into advisory warnings: {:?}",
+            cfg.warnings
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn world_writable_project_npmrc_with_enforced_policy_keys_fails_closed() {
+        for line in [
+            "min-release-age=7\n",
+            "minimum-release-age=7\n",
+            "engine-strict=true\n",
+            "ignore-scripts=true\n",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = write_npmrc(dir.path(), line);
+            set_npmrc_mode(&path, 0o666);
+
+            let cfg = NpmrcConfig::load_from_paths_with_project_index(&[path], Some(0), &no_env);
+            assert!(
+                !cfg.errors.is_empty(),
+                "world-writable project .npmrc with policy key {line:?} must fail closed"
+            );
+            assert!(
+                cfg.warnings.is_empty(),
+                "fatal world-writable project .npmrc must not duplicate warning into cfg.warnings"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn null_device_symlink_and_under_dev_null_are_empty_but_regular_file_enotdir_fails_closed() {
+        let dir = TempDir::new().unwrap();
+
+        let symlink_to_null = dir.path().join("null-link.npmrc");
+        std::os::unix::fs::symlink("/dev/null", &symlink_to_null).unwrap();
+        let cfg = NpmrcConfig::load_from_paths(&[symlink_to_null], &no_env);
+        assert!(
+            cfg.errors.is_empty(),
+            "symlink resolving to /dev/null must be treated as empty: {:?}",
+            cfg.errors
+        );
+
+        let under_dev_null = PathBuf::from("/dev/null/.npmrc");
+        let cfg = NpmrcConfig::load_from_paths(&[under_dev_null], &no_env);
+        assert!(
+            cfg.errors.is_empty(),
+            "path under /dev/null (HOME=/dev/null) must be treated as empty: {:?}",
+            cfg.errors
+        );
+
+        let regular_parent = dir.path().join("not-a-directory");
+        std::fs::write(&regular_parent, "content").unwrap();
+        let malformed = regular_parent.join(".npmrc");
+        let cfg = NpmrcConfig::load_from_paths(&[malformed], &no_env);
+        assert!(
+            !cfg.errors.is_empty(),
+            "arbitrary ENOTDIR under a regular file must fail closed instead of being swallowed"
+        );
+    }
+
+    #[test]
+    fn explicit_lpm_registry_preserves_path_prefix_and_supersedes_env_lpm_registry_url() {
+        let proj_dir = TempDir::new().unwrap();
+        let env = fixed_env(&[
+            ("LPM_REGISTRY_URL", "https://overridden-env.lpm.example/"),
+            ("LPM_TOKEN", "lpm-secret"),
+        ]);
+
+        // Matching path prefix on explicit registry succeeds.
+        let matching_path = write_npmrc(
+            proj_dir.path(),
+            "//shared.example/team-a/api/registry/:_authToken=${LPM_TOKEN}\n",
+        );
+        let cfg = NpmrcConfig::load_from_paths_with_layer_indices_and_preloaded(
+            &[matching_path],
+            None,
+            Some(0),
+            None,
+            Some("https://shared.example/team-a/"),
+            &env,
+        );
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        assert!(
+            cfg.auth_for_url("https://shared.example/team-a/api/registry/pkg")
+                .is_some()
+        );
+
+        // Sibling tenant path and origin root must be rejected when lpm_registry_url is path-scoped.
+        for disallowed in [
+            "//shared.example/team-b/:_authToken=${LPM_TOKEN}\n",
+            "//shared.example/:_authToken=${LPM_TOKEN}\n",
+        ] {
+            let path = write_npmrc(proj_dir.path(), disallowed);
+            let cfg = NpmrcConfig::load_from_paths_with_layer_indices_and_preloaded(
+                &[path],
+                None,
+                Some(0),
+                None,
+                Some("https://shared.example/team-a/"),
+                &env,
+            );
+            assert!(
+                !cfg.errors.is_empty(),
+                "disallowed scope {disallowed:?} must fail closed"
+            );
+            assert!(
+                cfg.errors
+                    .iter()
+                    .any(|err| err.contains("different path prefix")),
+                "path mismatch error should explain the path prefix mismatch: {:?}",
+                cfg.errors
+            );
+        }
+
+        // Overridden LPM_REGISTRY_URL env var must NOT remain trusted when explicit --registry is passed.
+        let overridden_path = write_npmrc(
+            proj_dir.path(),
+            "//overridden-env.lpm.example/api/registry/:_authToken=${LPM_TOKEN}\n",
+        );
+        let cfg = NpmrcConfig::load_from_paths_with_layer_indices_and_preloaded(
+            &[overridden_path],
+            None,
+            Some(0),
+            None,
+            Some("https://shared.example/team-a/"),
+            &env,
+        );
+        assert!(
+            !cfg.errors.is_empty(),
+            "overridden LPM_REGISTRY_URL must not remain implicitly trusted"
+        );
+
+        // Origin-root explicit registry URL still authorizes /api/registry/.
+        let origin_root_scope = write_npmrc(
+            proj_dir.path(),
+            "//staging.lpm.example/api/registry/:_authToken=${LPM_TOKEN}\n",
+        );
+        let cfg = NpmrcConfig::load_from_paths_with_layer_indices_and_preloaded(
+            &[origin_root_scope],
+            None,
+            Some(0),
+            None,
+            Some("https://staging.lpm.example"),
+            &env,
+        );
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        assert!(
+            cfg.auth_for_url("https://staging.lpm.example/api/registry/pkg")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn canonical_host_custom_suffix_vars_require_explicit_lpm_trusted_registries() {
+        let user_dir = TempDir::new().unwrap();
+        let proj_dir = TempDir::new().unwrap();
+        let user_path = write_npmrc(
+            user_dir.path(),
+            "//npm.pkg.github.com/:_authToken=user-gh-token\n\
+             //registry.npmjs.org/:_authToken=user-npm-token\n",
+        );
+        let proj_path = write_npmrc(
+            proj_dir.path(),
+            "//npm.pkg.github.com/:_authToken=${ACME_NPM_TOKEN}\n\
+             //registry.npmjs.org/:_authToken=${CORP_REGISTRY_TOKEN}\n",
+        );
+
+        // Implicit ~/.npmrc trust must NOT authorize custom-suffix vars on canonical hosts.
+        let implicit_env = fixed_env(&[
+            ("ACME_NPM_TOKEN", "acme-gh-token"),
+            ("CORP_REGISTRY_TOKEN", "corp-npm-token"),
+        ]);
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(
+            &[user_path.clone(), proj_path.clone()],
+            Some(1),
+            &implicit_env,
+        );
+        assert_eq!(
+            cfg.errors.len(),
+            2,
+            "implicit user trust must reject custom-suffix vars on canonical hosts: {:?}",
+            cfg.errors
+        );
+        assert!(
+            cfg.errors
+                .iter()
+                .all(|err| err.contains("LPM_TRUSTED_REGISTRIES")),
+            "custom-suffix rejection on canonical host should explain LPM_TRUSTED_REGISTRIES: {:?}",
+            cfg.errors
+        );
+
+        // Explicit LPM_TRUSTED_REGISTRIES authorizes allowlisted custom-suffix vars on canonical hosts.
+        let explicit_env = fixed_env(&[
+            (
+                "LPM_TRUSTED_REGISTRIES",
+                "https://npm.pkg.github.com/,https://registry.npmjs.org/",
+            ),
+            ("ACME_NPM_TOKEN", "acme-gh-token"),
+            ("CORP_REGISTRY_TOKEN", "corp-npm-token"),
+        ]);
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(
+            &[user_path.clone(), proj_path],
+            Some(1),
+            &explicit_env,
+        );
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        match cfg
+            .auth_for_url("https://npm.pkg.github.com/@acme/pkg")
+            .expect("explicit LPM_TRUSTED_REGISTRIES must allow ACME_NPM_TOKEN on GitHub Packages")
+        {
+            RegistryAuth::Bearer { token, .. } => {
+                assert_eq!(token.expose_secret(), "acme-gh-token")
+            }
+            other => panic!("expected Bearer auth, got {other:?}"),
+        }
+        match cfg
+            .auth_for_url("https://registry.npmjs.org/@corp/pkg")
+            .expect("explicit LPM_TRUSTED_REGISTRIES must allow CORP_REGISTRY_TOKEN on npmjs")
+        {
+            RegistryAuth::Bearer { token, .. } => {
+                assert_eq!(token.expose_secret(), "corp-npm-token")
+            }
+            other => panic!("expected Bearer auth, got {other:?}"),
+        }
+
+        // Cross-service built-in variable (GITHUB_TOKEN -> npmjs) stays rejected even with
+        // LPM_TRUSTED_REGISTRIES, and its error must not misleadingly suggest LPM_TRUSTED_REGISTRIES.
+        let cross_service_proj = write_npmrc(
+            proj_dir.path(),
+            "//registry.npmjs.org/:_authToken=${GITHUB_TOKEN}\n",
+        );
+        let cross_env = fixed_env(&[
+            ("LPM_TRUSTED_REGISTRIES", "https://registry.npmjs.org/"),
+            ("GITHUB_TOKEN", "gh-secret"),
+        ]);
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(
+            &[user_path, cross_service_proj],
+            Some(1),
+            &cross_env,
+        );
+        assert!(!cfg.errors.is_empty());
+        assert!(
+            cfg.errors
+                .iter()
+                .all(|err| !err.contains("LPM_TRUSTED_REGISTRIES")),
+            "error for cross-service built-in var on canonical host must not suggest LPM_TRUSTED_REGISTRIES: {:?}",
+            cfg.errors
+        );
+    }
+
+    #[test]
+    fn unset_optional_env_token_reference_skips_silently_while_non_optional_warns() {
+        let proj_dir = TempDir::new().unwrap();
+
+        let optional_path = write_npmrc(
+            proj_dir.path(),
+            "//registry.npmjs.org/:_authToken=${NPM_TOKEN?}\n",
+        );
+        let cfg =
+            NpmrcConfig::load_from_paths_with_project_index(&[optional_path], Some(0), &no_env);
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        assert!(
+            cfg.warnings.is_empty(),
+            "unset optional ${{NPM_TOKEN?}} must skip silently without warning: {:?}",
+            cfg.warnings
+        );
+        assert!(cfg.auth_for_url("https://registry.npmjs.org/pkg").is_none());
+
+        let required_path = write_npmrc(
+            proj_dir.path(),
+            "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n",
+        );
+        let cfg =
+            NpmrcConfig::load_from_paths_with_project_index(&[required_path], Some(0), &no_env);
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        assert_eq!(
+            cfg.warnings.len(),
+            1,
+            "unset non-optional ${{NPM_TOKEN}} must still emit a warning: {:?}",
+            cfg.warnings
+        );
     }
 
     #[test]

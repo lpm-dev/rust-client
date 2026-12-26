@@ -736,7 +736,13 @@ pub(super) async fn run_install_freshness_phase(
         && compatibility_bins_ready
         && libc_answers_current;
     let route_table = fast_path_base_eligible
-        .then(|| RouteTable::from_env_and_filesystem(input.project_dir).ok())
+        .then(|| {
+            RouteTable::from_env_and_filesystem_with_lpm_registry(
+                input.project_dir,
+                Some(input.client.base_url()),
+            )
+            .ok()
+        })
         .flatten();
     let fast_path_packages = if fast_path_base_eligible {
         std::thread::scope(|scope| -> Result<_, LpmError> {

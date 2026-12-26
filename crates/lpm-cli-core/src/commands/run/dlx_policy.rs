@@ -31,7 +31,10 @@ fn caller_snapshot(
     client: &RegistryClient,
     project_dir: &std::path::Path,
 ) -> Result<String, LpmError> {
-    let mut routes = RouteTable::from_env_and_filesystem(project_dir)?;
+    let mut routes = RouteTable::from_env_and_filesystem_with_lpm_registry(
+        project_dir,
+        Some(client.base_url()),
+    )?;
     if let Some(overrides) = client.metadata_route_overrides() {
         routes = routes.with_package_route_overrides(overrides);
     }
@@ -109,7 +112,10 @@ pub(super) fn authorize(
     options: &DlxOptions<'_>,
 ) -> Result<CallerPolicy, LpmError> {
     let global = GlobalConfig::load_checked()?;
-    let mut routes = RouteTable::from_env_and_filesystem(project_dir)?;
+    let mut routes = RouteTable::from_env_and_filesystem_with_lpm_registry(
+        project_dir,
+        Some(client.base_url()),
+    )?;
     if let Some(overrides) = client.metadata_route_overrides() {
         routes = routes.with_package_route_overrides(overrides);
     }

@@ -669,7 +669,10 @@ pub fn load_install_route_table(
     project_dir: &Path,
     client: &RegistryClient,
 ) -> Result<RouteTable, LpmError> {
-    let mut route_table = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)?;
+    let mut route_table = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
+        project_dir,
+        Some(client.base_url()),
+    )?;
     if let Some(overrides) = client.metadata_route_overrides() {
         route_table = route_table.with_package_route_overrides(overrides);
     }
@@ -5839,6 +5842,38 @@ mod routing_tests {
             }
             route => panic!("expected the preloaded custom route, got {route:?}"),
         }
+    }
+
+    #[test]
+    fn load_install_route_table_authorizes_project_lpm_token_for_active_registry_flag() {
+        let project = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"registry-flag-trust","version":"1.0.0"}"#,
+        )
+        .expect("write package manifest");
+        std::fs::write(
+            project.path().join(".npmrc"),
+            "//staging.lpm.example/api/registry/:_authToken=${LPM_TOKEN?}\n",
+        )
+        .expect("write npmrc");
+
+        let matching_client = RegistryClient::new().with_base_url("https://staging.lpm.example");
+        let route_table = load_install_route_table(project.path(), &matching_client)
+            .expect("active --registry base_url must authorize project LPM_TOKEN scope");
+        assert!(
+            route_table.npmrc_warnings().is_empty(),
+            "optional unset LPM_TOKEN? should not emit warnings: {:?}",
+            route_table.npmrc_warnings()
+        );
+
+        let mismatched_client = RegistryClient::new().with_base_url("https://other.lpm.example");
+        let err = load_install_route_table(project.path(), &mismatched_client)
+            .expect_err("unrelated --registry base_url must not authorize staging.lpm.example");
+        assert!(
+            err.to_string().contains("untrusted registry scope"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]

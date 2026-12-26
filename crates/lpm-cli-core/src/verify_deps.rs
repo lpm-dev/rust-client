@@ -810,6 +810,7 @@ fn evaluate_freshness(
     workspace_wide: bool,
     no_verify_deps: bool,
     preloaded: Option<(&str, &PackageJson)>,
+    lpm_registry_url: Option<&str>,
 ) -> Result<FreshnessDecision, LpmError> {
     if running_inside_install_lifecycle() {
         return Ok(FreshnessDecision::AlreadyVerified);
@@ -998,8 +999,11 @@ fn evaluate_freshness(
             });
         }
 
-        match crate::commands::install::sync_noop::check_workspace_fresh_fast(
-            ws_root, ws_pkg, global,
+        match crate::commands::install::sync_noop::check_workspace_fresh_fast_with_lpm_registry(
+            ws_root,
+            ws_pkg,
+            global,
+            lpm_registry_url,
         ) {
             crate::commands::install::sync_noop::WorkspaceFastFreshness::Fresh => {
                 return Ok(FreshnessDecision::Fresh {
@@ -1296,7 +1300,7 @@ pub(crate) fn verify_deps_sync(
     no_verify_deps: bool,
     preloaded: Option<(&str, &PackageJson)>,
 ) -> Result<VerifyDepsSyncOutcome, LpmError> {
-    match evaluate_freshness(command, project_dir, false, no_verify_deps, preloaded)? {
+    match evaluate_freshness(command, project_dir, false, no_verify_deps, preloaded, None)? {
         FreshnessDecision::Skip | FreshnessDecision::AlreadyVerified => {
             Ok(VerifyDepsSyncOutcome::Continue)
         }
@@ -1348,7 +1352,8 @@ pub(crate) fn shortcut_missing_bin_needs_install(
             project_dir,
             false,
             false,
-            preloaded
+            preloaded,
+            None,
         )?,
         FreshnessDecision::Stale {
             mode: VerifyDepsMode::Install | VerifyDepsMode::Prompt,
@@ -1365,7 +1370,14 @@ pub(crate) async fn verify_missing_shortcut_bin_if_needed(
     project_dir: &Path,
     json_output: bool,
 ) -> Result<bool, LpmError> {
-    let decision = evaluate_freshness(VerifyDepsCommand::Exec, project_dir, false, false, None)?;
+    let decision = evaluate_freshness(
+        VerifyDepsCommand::Exec,
+        project_dir,
+        false,
+        false,
+        None,
+        Some(client.base_url()),
+    )?;
     let FreshnessDecision::Stale {
         mode: mode @ (VerifyDepsMode::Install | VerifyDepsMode::Prompt),
         workspace_root,
@@ -1410,7 +1422,14 @@ pub(crate) async fn verify_deps_async(
     no_verify_deps: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    match evaluate_freshness(command, project_dir, workspace_wide, no_verify_deps, None)? {
+    match evaluate_freshness(
+        command,
+        project_dir,
+        workspace_wide,
+        no_verify_deps,
+        None,
+        Some(client.base_url()),
+    )? {
         FreshnessDecision::Skip | FreshnessDecision::AlreadyVerified => Ok(()),
         FreshnessDecision::Fresh {
             scope_root,

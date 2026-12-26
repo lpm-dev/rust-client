@@ -146,7 +146,10 @@ pub async fn run(
             "no usable lpm.lock found. Run `lpm install` before `lpm fetch`: {e}"
         ))
     })?;
-    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
+    let route_table = RouteTable::from_env_and_filesystem_with_lpm_registry(
+        project_dir,
+        Some(client.base_url()),
+    )?;
     emit_route_warnings(&route_table, json_output);
     // A lockfile an older release wrote may have lost the libc restriction of
     // Linux native rows. Ask while online, so the offline install that usually

@@ -97,7 +97,8 @@ pub fn is_up_to_date(
         super::FrozenLockfileMode::Auto => super::install_running_in_ci(),
     };
     let auto_install_peers = super::setup::resolve_auto_install_peers(&package, &global);
-    let routes = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)?;
+    let routes =
+        lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(project_dir, None)?;
     let lock_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
     let parsed_proof = crate::install_state::SyncNoopLockfileProof::parse_from_state(&cached_state);
 
@@ -1034,7 +1035,22 @@ pub fn check_workspace_fresh_fast(
     root_package: &lpm_workspace::PackageJson,
     global: &lpm_cli_config::GlobalConfig,
 ) -> WorkspaceFastFreshness {
-    check_workspace_fresh_fast_inner(workspace_root, root_package, global, false)
+    check_workspace_fresh_fast_inner(workspace_root, root_package, global, false, None)
+}
+
+pub fn check_workspace_fresh_fast_with_lpm_registry(
+    workspace_root: &Path,
+    root_package: &lpm_workspace::PackageJson,
+    global: &lpm_cli_config::GlobalConfig,
+    lpm_registry_url: Option<&str>,
+) -> WorkspaceFastFreshness {
+    check_workspace_fresh_fast_inner(
+        workspace_root,
+        root_package,
+        global,
+        false,
+        lpm_registry_url,
+    )
 }
 
 /// Read-only variant of [`check_workspace_fresh_fast`] that never restamps
@@ -1044,7 +1060,7 @@ pub fn check_workspace_fresh_fast_read_only(
     root_package: &lpm_workspace::PackageJson,
     global: &lpm_cli_config::GlobalConfig,
 ) -> WorkspaceFastFreshness {
-    check_workspace_fresh_fast_inner(workspace_root, root_package, global, true)
+    check_workspace_fresh_fast_inner(workspace_root, root_package, global, true, None)
 }
 
 fn check_workspace_fresh_fast_inner(
@@ -1052,6 +1068,7 @@ fn check_workspace_fresh_fast_inner(
     root_package: &lpm_workspace::PackageJson,
     global: &lpm_cli_config::GlobalConfig,
     read_only: bool,
+    lpm_registry_url: Option<&str>,
 ) -> WorkspaceFastFreshness {
     let verified_at_epoch = lpm_runner::lpm_json::current_workspace_env_contract_cache_epoch();
     let state_path = workspace_sync_noop_state_path(workspace_root);
@@ -1112,7 +1129,10 @@ fn check_workspace_fresh_fast_inner(
     {
         return WorkspaceFastFreshness::Stale;
     }
-    let Ok(routes) = lpm_registry::RouteTable::from_env_and_filesystem(workspace_root) else {
+    let Ok(routes) = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
+        workspace_root,
+        lpm_registry_url,
+    ) else {
         return WorkspaceFastFreshness::Stale;
     };
     if routes.routing_fingerprint() != state.routes_fingerprint {
@@ -1601,9 +1621,14 @@ pub(super) fn write_workspace_sync_noop_state(
         None,
         None,
         InitialRootConfigCheck::Unchecked,
+        None,
     );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sync-noop recording carries explicit discovery stamps and registry context"
+)]
 pub(super) fn write_workspace_sync_noop_state_with_flags(
     workspace: &lpm_workspace::Workspace,
     target_inputs: &[WorkspaceSyncNoopTargetInput<'_>],
@@ -1612,6 +1637,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
     precomputed_lockfile_flags: Option<(bool, bool)>,
     initial_engine_strict: Option<crate::engine_strict_config::ResolvedEngineStrict>,
     initial_root_config: InitialRootConfigCheck,
+    lpm_registry_url: Option<&str>,
 ) {
     let root = &workspace.root;
     let eligible = filters_empty
@@ -1761,8 +1787,11 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         let platform = current_platform_key();
         let auto_install_peers =
             super::setup::resolve_auto_install_peers(&workspace.root_package, &global);
-        let routes = lpm_registry::RouteTable::from_env_and_filesystem(root)
-            .map_err(|e| format!("routes: {e}"))?;
+        let routes = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
+            root,
+            lpm_registry_url,
+        )
+        .map_err(|e| format!("routes: {e}"))?;
         let resolved_age =
             crate::release_age_config::ReleaseAgeResolver::resolve_config_for_locked_versions(
                 &global,
@@ -2307,7 +2336,8 @@ pub fn try_workspace_up_to_date(
         return Ok(None);
     }
 
-    let routes = lpm_registry::RouteTable::from_env_and_filesystem(workspace_root)?;
+    let routes =
+        lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(workspace_root, None)?;
     if routes.routing_fingerprint() != state.routes_fingerprint {
         return Ok(None);
     }
@@ -3983,6 +4013,7 @@ mod tests {
             None,
             None,
             super::InitialRootConfigCheck::Unstable,
+            None,
         );
         assert!(
             !super::workspace_sync_noop_state_path(root).exists(),
@@ -3998,6 +4029,7 @@ mod tests {
             None,
             None,
             super::InitialRootConfigCheck::Stable(pre_lpm_toml_stamps),
+            None,
         );
         assert!(
             !super::workspace_sync_noop_state_path(root).exists(),
@@ -4012,6 +4044,7 @@ mod tests {
             None,
             None,
             super::InitialRootConfigCheck::Stable(pre_lpm_toml_stamps),
+            None,
         );
         assert!(
             super::workspace_sync_noop_state_path(root).exists(),

@@ -241,14 +241,100 @@ fn looks_like_scp_git_url(spec: &str) -> bool {
     let Some((host, path)) = rest.split_once(':') else {
         return false;
     };
+    let repo_path = path.split_once('#').map_or(path, |(p, _)| p);
     !host.is_empty()
         && host.contains('.')
         && !host.contains(['/', '\\', '@'])
-        && !path.is_empty()
-        && !path.starts_with("//")
-        && !path.starts_with("./")
-        && !path.starts_with("../")
-        && (path.contains('/') || path.ends_with(".git"))
+        && !repo_path.is_empty()
+        && !repo_path.starts_with("//")
+        && !repo_path.starts_with("./")
+        && !repo_path.starts_with("../")
+        && (repo_path.contains('/') || repo_path.ends_with(".git"))
+}
+
+fn suggest_github_https_git_spec(spec: &str) -> Option<String> {
+    if spec.contains('?') {
+        return None;
+    }
+    let (before_ref, git_ref) = match spec.split_once('#') {
+        Some((before, reference)) => (before, Some(reference)),
+        None => (spec, None),
+    };
+    if let Some(reference) = git_ref
+        && (reference.is_empty()
+            || !reference
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'@')))
+    {
+        return None;
+    }
+
+    let lower = before_ref.to_ascii_lowercase();
+    let repo_path = if let Some(prefix_len) = lower
+        .starts_with("git+ssh://")
+        .then_some("git+ssh://".len())
+        .or_else(|| lower.starts_with("ssh://").then_some("ssh://".len()))
+    {
+        let after_scheme = &before_ref[prefix_len..];
+        let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority_part = &after_scheme[..authority_end];
+        let host_and_path = match authority_part.split_once('@') {
+            Some((_, after_at)) => {
+                if after_at.contains('@') {
+                    return None;
+                }
+                &after_scheme[authority_part.len() - after_at.len()..]
+            }
+            None => after_scheme,
+        };
+        let host_lower = host_and_path.to_ascii_lowercase();
+        if host_lower.starts_with("github.com/") {
+            &host_and_path["github.com/".len()..]
+        } else if host_lower.starts_with("github.com:") {
+            let after_colon = &host_and_path["github.com:".len()..];
+            if let Some(after_port) = after_colon.strip_prefix("22/") {
+                after_port
+            } else if after_colon.split_once('/').is_some_and(|(port, _)| {
+                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                return None;
+            } else {
+                after_colon
+            }
+        } else {
+            return None;
+        }
+    } else if looks_like_scp_git_url(spec) {
+        let (_, rest) = before_ref.split_once('@')?;
+        let (host, path) = rest.split_once(':')?;
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path
+    } else {
+        return None;
+    };
+
+    let trimmed = repo_path.trim_start_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let (owner, repo) = trimmed.split_once('/')?;
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && !matches!(segment, "." | "..")
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if !valid_segment(owner) || !valid_segment(repo) {
+        return None;
+    }
+
+    match git_ref {
+        Some(reference) => Some(format!(
+            "git+https://github.com/{owner}/{repo}.git#{reference}"
+        )),
+        None => Some(format!("git+https://github.com/{owner}/{repo}.git")),
+    }
 }
 
 fn reject_unsupported_cli_source_spec(
@@ -272,14 +358,27 @@ fn reject_unsupported_cli_source_spec(
         }
     };
 
-    if looks_like_scp_git_url(spec) {
-        let suggested = format!("git+ssh://{sanitized}");
+    let lower = spec.to_ascii_lowercase();
+    if looks_like_scp_git_url(spec)
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git+ssh://")
+    {
+        if let Some(https_spec) = suggest_github_https_git_spec(spec) {
+            return Err(command_hint(
+                format!(
+                    "SSH git source '{sanitized}' is not supported by LPM. \
+                     Use a public HTTPS GitHub URL in package.json instead: {}",
+                    format_manifest_entry_hint(&https_spec)
+                ),
+                "SSH git source",
+            ));
+        }
         return Err(command_hint(
             format!(
-                "git source '{sanitized}' cannot be passed directly to `lpm install`. {}",
-                format_manifest_entry_hint(&suggested)
+                "SSH git source '{sanitized}' is not supported by LPM; \
+                 only public `git+https://github.com/<owner>/<repo>.git` git dependencies are supported in package.json."
             ),
-            "git source",
+            "SSH git source",
         ));
     }
 
@@ -288,15 +387,20 @@ fn reject_unsupported_cli_source_spec(
         return Ok(());
     }
 
-    let lower = spec.to_ascii_lowercase();
     if lower.starts_with("portal:") {
-        let rest = &sanitized["portal:".len()..];
-        let suggested = format!("file:{rest}");
+        let guidance = if sanitized
+            .get(.."portal:".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("portal:"))
+        {
+            let rest = &sanitized["portal:".len()..];
+            format_manifest_entry_hint(&format!("file:{rest}"))
+        } else {
+            format_manifest_entry_hint("file:<path>")
+        };
         return Err(command_hint(
             format!(
                 "`portal:` specifier '{sanitized}' is not supported by LPM. \
-                 Use `file:` or `link:` instead: {}",
-                format_manifest_entry_hint(&suggested)
+                 Use `file:` or `link:` instead: {guidance}"
             ),
             "`portal:` specifier",
         ));
@@ -369,20 +473,14 @@ fn reject_unsupported_cli_source_spec(
 
     let is_git_or_host = lower.starts_with("git+")
         || lower.starts_with("git://")
-        || lower.starts_with("ssh://")
         || lower.starts_with("github:")
         || lower.starts_with("gitlab:")
         || lower.starts_with("bitbucket:");
     if is_git_or_host {
-        let manifest_spec = if lower.starts_with("ssh://") {
-            format!("git+{sanitized}")
-        } else {
-            sanitized.as_ref().to_string()
-        };
         return Err(command_hint(
             format!(
                 "git source '{sanitized}' cannot be passed directly to `lpm install`. {}",
-                format_manifest_entry_hint(&manifest_spec)
+                format_manifest_entry_hint(sanitized.as_ref())
             ),
             "git source",
         ));
@@ -1426,11 +1524,19 @@ mod tests {
             ),
             (
                 "ssh://git@github.com/owner/repo.git",
-                r#""git+ssh://github.com/owner/repo.git""#,
+                r#""git+https://github.com/owner/repo.git""#,
+            ),
+            (
+                "git+ssh://git@github.com/owner/repo.git#v1.2.3",
+                r#""git+https://github.com/owner/repo.git#v1.2.3""#,
             ),
             (
                 "git@github.com:owner/repo.git",
-                r#""git+ssh://git@github.com:owner/repo.git""#,
+                r#""git+https://github.com/owner/repo.git""#,
+            ),
+            (
+                "git@github.com:owner/repo.git#main",
+                r#""git+https://github.com/owner/repo.git#main""#,
             ),
             (
                 "https://example.com/pkg.tgz",
@@ -1446,6 +1552,24 @@ mod tests {
                 msg.contains("package.json") && msg.contains(expected_snippet),
                 "rejection for '{spec}' must contain {expected_snippet}: {msg}"
             );
+            assert!(
+                !msg.contains(r#""git+ssh://"#),
+                "rejection for '{spec}' must never suggest unsupported git+ssh URL: {msg}"
+            );
+        }
+
+        for non_github_ssh in [
+            "git@gitlab.com:owner/repo.git",
+            "ssh://git@gitlab.com/owner/repo.git",
+            "git+ssh://git@internal.example/team/repo.git#main",
+        ] {
+            let err = parse_user_save_intent(non_github_ssh)
+                .expect_err(&format!("SSH spec '{non_github_ssh}' must be rejected"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("not supported") && !msg.contains(r#""git+ssh://"#),
+                "non-GitHub SSH spec '{non_github_ssh}' must state SSH is unsupported without suggesting git+ssh: {msg}"
+            );
         }
 
         let portal_err = parse_user_save_intent("portal:../lib")
@@ -1455,6 +1579,31 @@ mod tests {
             portal_err.contains("not supported") && portal_err.contains(r#""file:../lib""#),
             "{portal_err}"
         );
+
+        for redacted_portal in [
+            "portal:../@scope/pkg",
+            "portal:a@b",
+            "portal:../lib?x",
+            "portal:../lib#v1",
+        ] {
+            let project_err = parse_user_save_intent(redacted_portal)
+                .expect_err(&format!(
+                    "project portal spec '{redacted_portal}' must fail"
+                ))
+                .to_string();
+            assert!(
+                project_err.contains("not supported") && project_err.contains(r#""file:<path>""#),
+                "redacted portal spec '{redacted_portal}' must fall back to generic file guidance: {project_err}"
+            );
+
+            let global_err = super::parse_global_save_intent(redacted_portal)
+                .expect_err(&format!("global portal spec '{redacted_portal}' must fail"))
+                .to_string();
+            assert!(
+                !global_err.contains("package.json") && global_err.contains("global"),
+                "global portal spec '{redacted_portal}' must not panic or mention package.json: {global_err}"
+            );
+        }
 
         let patch_err = parse_user_save_intent("patch:foo@1.0.0")
             .unwrap_err()

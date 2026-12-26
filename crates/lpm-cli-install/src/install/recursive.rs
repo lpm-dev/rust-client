@@ -1598,6 +1598,7 @@ async fn run_selected_workspace_install(
                 workspace_lockfile_coordinator.sync_noop_lockfile_flags(),
                 Some(initial_engine_strict),
                 initial_root_config_check,
+                Some(client.base_url()),
             );
         }
 
@@ -2902,7 +2903,10 @@ fn workspace_targets_are_lockfile_replay_ready(
         packages_by_path.insert(member.path.as_path(), &member.package);
     }
 
-    let Ok(root_route_table) = RouteTable::from_env_and_filesystem(&workspace.root) else {
+    let Ok(root_route_table) = RouteTable::from_env_and_filesystem_with_lpm_registry(
+        &workspace.root,
+        Some(client.base_url()),
+    ) else {
         return false;
     };
     let Ok(members) = workspace::workspace_member_index(Some(workspace)) else {
@@ -3064,7 +3068,10 @@ fn target_lockfile_is_replay_ready(
 
     let local_route_table;
     let route_table = if member_has_nested_npmrc(project_dir, &workspace.root) {
-        let Ok(table) = RouteTable::from_env_and_filesystem(project_dir) else {
+        let Ok(table) = RouteTable::from_env_and_filesystem_with_lpm_registry(
+            project_dir,
+            Some(client.base_url()),
+        ) else {
             return false;
         };
         local_route_table = table;
