@@ -2242,6 +2242,65 @@ async fn http_bridge_preserves_outer_proxy_forwarded_headers_while_frontend_stri
     frontend.shutdown();
 }
 
+#[test]
+fn resolve_forwarded_headers_rejects_non_ascii_empty_host_and_malformed_ports() {
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+
+    let fallback_for = HeaderValue::from_static("127.0.0.1");
+
+    for bad_bytes in [
+        b"app.\xff.localhost".as_slice(),
+        b"app.\xc3\xa9.localhost".as_slice(),
+        b":8080".as_slice(),
+        b":".as_slice(),
+        b"app.localhost:".as_slice(),
+        b"[::1]:".as_slice(),
+        b"app.localhost:99999".as_slice(),
+        b"[::1]:99999".as_slice(),
+        b"user@app.localhost".as_slice(),
+        b"a.localhost, b.localhost".as_slice(),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_bytes(bad_bytes).unwrap(),
+        );
+        let err = crate::http::resolve_forwarded_headers(
+            &headers,
+            true,
+            fallback_for.clone(),
+            "fallback.localhost",
+            "http",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 Bad Request for X-Forwarded-Host {:?}",
+            String::from_utf8_lossy(bad_bytes)
+        );
+    }
+
+    for valid in [
+        "app.localhost",
+        "app.localhost:44710",
+        "[::1]",
+        "[::1]:8443",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-host", HeaderValue::from_str(valid).unwrap());
+        let (_, host, _) = crate::http::resolve_forwarded_headers(
+            &headers,
+            true,
+            fallback_for.clone(),
+            "fallback.localhost",
+            "http",
+        )
+        .unwrap_or_else(|_| panic!("expected valid X-Forwarded-Host {valid:?}"));
+        assert_eq!(host.to_str().unwrap(), valid);
+    }
+}
+
 #[tokio::test]
 async fn http_frontend_forwards_any_local_host_to_the_resolved_upstream() {
     let upstream_port = spawn_echo_upstream().await;

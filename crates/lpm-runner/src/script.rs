@@ -1348,8 +1348,13 @@ pub fn run_dev_script_with_envs_and_config(
         env_vars.insert_runtime(key.clone(), value.clone());
     }
     if let Some(default_port) = endpoint_options.default_port
-        && !env_vars.vars().contains_key("PORT")
-        && std::env::var_os("PORT").is_none_or(|v| v.is_empty())
+        && should_apply_dev_default_port(
+            env_vars.vars(),
+            std::env::var_os("PORT").is_some_and(|v| !v.is_empty()),
+            validator.as_ref(),
+            eval_context,
+            cfg!(windows),
+        )
     {
         env_vars.insert_runtime("PORT".to_string(), default_port.to_string());
     }
@@ -1491,6 +1496,48 @@ pub fn run_dev_script_with_envs_and_config(
         }
     }
     Ok(())
+}
+
+fn env_vars_contains_key(
+    vars: &HashMap<String, String>,
+    key: &str,
+    case_insensitive: bool,
+) -> bool {
+    vars.contains_key(key)
+        || (case_insensitive
+            && vars
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(key)))
+}
+
+fn schema_provides_default_port(
+    validator: Option<&lpm_env::EnvValidator<'_>>,
+    context: lpm_env::EvalContext<'_>,
+    case_insensitive: bool,
+) -> bool {
+    let Some(validator) = validator else {
+        return false;
+    };
+    if validator.has_value_after_defaults("PORT", None, context) {
+        return true;
+    }
+    case_insensitive
+        && validator.schema().vars.keys().any(|key| {
+            key.eq_ignore_ascii_case("PORT")
+                && validator.has_value_after_defaults(key, None, context)
+        })
+}
+
+fn should_apply_dev_default_port(
+    vars: &HashMap<String, String>,
+    inherited_port_present: bool,
+    validator: Option<&lpm_env::EnvValidator<'_>>,
+    context: lpm_env::EvalContext<'_>,
+    case_insensitive: bool,
+) -> bool {
+    !env_vars_contains_key(vars, "PORT", case_insensitive)
+        && !inherited_port_present
+        && !schema_provides_default_port(validator, context, case_insensitive)
 }
 
 fn script_phase_error(
@@ -5160,6 +5207,71 @@ mod tests {
         assert!(
             !marker.exists(),
             "shell-injected extra arg created marker — escaping is broken"
+        );
+    }
+
+    #[test]
+    fn dev_default_port_defers_to_schema_default_and_windows_case_insensitive_port() {
+        let dev_ctx = lpm_env::EvalContext {
+            environment: "development",
+            stage: lpm_env::EnvStage::Development,
+            service: None,
+        };
+        let prod_ctx = lpm_env::EvalContext {
+            environment: "production",
+            stage: lpm_env::EnvStage::Development,
+            service: None,
+        };
+
+        // Case-insensitive PORT check prevents clobbering lowercase `port` on Windows.
+        let lowercase_vars = HashMap::from([("port".to_string(), "4000".to_string())]);
+        assert!(
+            !should_apply_dev_default_port(&lowercase_vars, false, None, dev_ctx, true),
+            "case-insensitive check must not clobber lowercase port in .env"
+        );
+        assert!(
+            should_apply_dev_default_port(&lowercase_vars, false, None, dev_ctx, false),
+            "case-sensitive check treats lowercase port as distinct from PORT"
+        );
+
+        // Schema default for PORT in the active context suppresses default_port.
+        let schema_with_default: lpm_env::EnvSchema = serde_json::from_str(
+            r#"{
+                "vars": {
+                    "PORT": {
+                        "format": "port",
+                        "defaultsIn": [
+                            { "when": { "environment": ["development"] }, "value": "4500" }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let validator = lpm_env::EnvValidator::new(&schema_with_default);
+        let empty = HashMap::new();
+        assert!(
+            !should_apply_dev_default_port(&empty, false, Some(&validator), dev_ctx, false),
+            "default_port must not mask an envSchema default active in development"
+        );
+        assert!(
+            should_apply_dev_default_port(&empty, false, Some(&validator), prod_ctx, false),
+            "default_port must still apply when envSchema default does not match context"
+        );
+
+        // Required PORT with no schema default still receives default_port before validation.
+        let schema_required_no_default: lpm_env::EnvSchema = serde_json::from_str(
+            r#"{
+                "vars": {
+                    "PORT": { "format": "port", "required": true }
+                }
+            }"#,
+        )
+        .unwrap();
+        let required_validator = lpm_env::EnvValidator::new(&schema_required_no_default);
+        assert!(
+            should_apply_dev_default_port(&empty, false, Some(&required_validator), dev_ctx, false),
+            "default_port must still apply when schema requires PORT without a default"
         );
     }
 }

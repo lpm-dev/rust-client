@@ -865,8 +865,34 @@ fn is_forwardable_request_header(name: &str) -> bool {
     is_forwardable_http_header(name) && !is_forwarding_identity_header(name)
 }
 
+fn is_valid_forwarded_host(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.contains('@')
+        || raw.contains(',')
+        || raw.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    {
+        return false;
+    }
+    let Ok(auth) = raw.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    if auth.host().is_empty() {
+        return false;
+    }
+    let has_port_separator = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split_once(']')
+            .is_some_and(|(_, after)| after.contains(':'))
+    } else {
+        raw.contains(':')
+    };
+    if has_port_separator && auth.port_u16().is_none() {
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::result_large_err)]
-fn resolve_forwarded_headers(
+pub(crate) fn resolve_forwarded_headers(
     incoming: &axum::http::HeaderMap,
     preserve_incoming: bool,
     fallback_for: axum::http::HeaderValue,
@@ -897,17 +923,17 @@ fn resolve_forwarded_headers(
                 );
             }
             (Some(v), None) => {
-                let raw = v.to_str().map_or("", str::trim);
+                let Ok(text) = v.to_str() else {
+                    return Err((StatusCode::BAD_REQUEST, "invalid X-Forwarded-Host header")
+                        .into_response());
+                };
+                let raw = text.trim();
                 if raw.is_empty() {
                     axum::http::HeaderValue::try_from(fallback_host).map_err(|_| {
                         (StatusCode::BAD_GATEWAY, "failed to build upstream request")
                             .into_response()
                     })?
-                } else if !raw.contains('@')
-                    && !raw.contains(',')
-                    && !raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
-                    && raw.parse::<axum::http::uri::Authority>().is_ok()
-                {
+                } else if is_valid_forwarded_host(raw) {
                     axum::http::HeaderValue::try_from(raw).map_err(|_| {
                         (StatusCode::BAD_REQUEST, "invalid X-Forwarded-Host header").into_response()
                     })?

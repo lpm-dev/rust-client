@@ -616,6 +616,16 @@ fn key_dir_matches_package_name(key_dir: &str, pkg_name: &str) -> bool {
 }
 
 impl ProjectOwnershipManifest {
+    /// Resolve and validate the owning virtual store root recorded in this
+    /// manifest. Returns `None` if `virtual_store_rel` escapes the project's
+    /// owning workspace root, is a symlink/junction, or does not exist as a
+    /// real directory.
+    pub fn resolve_virtual_store_root(&self, project_dir: &Path) -> Option<PathBuf> {
+        let local_store = project_virtual_store_root(project_dir);
+        let rel = self.virtual_store_rel.as_deref().unwrap_or(".");
+        resolve_manifest_virtual_store_rel(project_dir, &local_store, rel)
+    }
+
     pub fn read_from(project_dir: &Path) -> Option<Self> {
         let nm = project_dir.join("node_modules");
         let store_root = nm.join(PROJECT_VIRTUAL_STORE_DIR);
@@ -3082,6 +3092,30 @@ mod tests {
             "../../../../other-ws/node_modules/.lpm",
         );
         assert_eq!(resolved, None);
+
+        let manifest = ProjectOwnershipManifest {
+            schema_version: PROJECT_MANIFEST_SCHEMA_VERSION,
+            layout: PROJECT_MANIFEST_LAYOUT.to_string(),
+            linker_mode: "isolated".to_string(),
+            strict_hoist: false,
+            virtual_store_rel: Some("../../../../other-ws/node_modules/.lpm".to_string()),
+            root_entries: BTreeSet::new(),
+            store_keys: BTreeSet::new(),
+        };
+        assert_eq!(manifest.resolve_virtual_store_root(&member), None);
+
+        let valid_shared = ProjectOwnershipManifest {
+            virtual_store_rel: Some("../../../../node_modules/.lpm".to_string()),
+            ..manifest
+        };
+        assert!(
+            valid_shared
+                .resolve_virtual_store_root(&member)
+                .is_some_and(|p| lpm_workspace::is_same_directory(
+                    &p,
+                    &ws.join("node_modules/.lpm")
+                ))
+        );
     }
 
     #[test]

@@ -343,7 +343,7 @@ async fn ensure_detached_started_with_options(
     }
 
     let exe = std::env::current_exe().map_err(LpmError::Io)?;
-    let stderr_capture = DetachedStderrCapture::create();
+    let mut stderr_capture = DetachedStderrCapture::create();
     let mut command = std::process::Command::new(exe);
     command
         .arg("proxy")
@@ -351,7 +351,10 @@ async fn ensure_detached_started_with_options(
         .current_dir(project_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    match stderr_capture.as_ref().and_then(|c| c.stdio()) {
+    match stderr_capture
+        .as_mut()
+        .and_then(DetachedStderrCapture::take_stdio)
+    {
         Some(stdio) => {
             command.stderr(stdio);
         }
@@ -640,38 +643,42 @@ pub(super) fn listener_args(options: lpm_proxy::ProxyDaemonOptions) -> Vec<Strin
     args
 }
 
-struct DetachedStderrCapture {
+pub(super) struct DetachedStderrCapture {
     path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    start_offset: u64,
 }
 
 impl DetachedStderrCapture {
     fn create() -> Option<Self> {
         let root = lpm_common::LpmRoot::from_env().ok()?;
-        let _ = std::fs::create_dir_all(root.root());
-        let path = root.root().join("proxy-start.stderr");
+        Self::create_in(root.root())
+    }
+
+    pub(super) fn create_in(dir: &Path) -> Option<Self> {
+        let _ = std::fs::create_dir_all(dir);
+        let path = dir.join("proxy-start.stderr");
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.create(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        opts.open(&path).ok()?;
-        Some(Self { path })
+        let file = opts.open(&path).ok()?;
+        let start_offset = file.metadata().ok()?.len();
+        Some(Self {
+            path,
+            file: Some(file),
+            start_offset,
+        })
     }
 
-    fn stdio(&self) -> Option<Stdio> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        opts.open(&self.path).ok().map(Stdio::from)
+    pub(super) fn take_stdio(&mut self) -> Option<Stdio> {
+        self.file.take().map(Stdio::from)
     }
 
-    fn read_summary(&self) -> Option<String> {
+    pub(super) fn read_summary(&self) -> Option<String> {
         use std::io::{Read as _, Seek as _, SeekFrom};
         const MAX_TAIL_BYTES: u64 = 4096;
         let mut opts = std::fs::OpenOptions::new();
@@ -683,10 +690,17 @@ impl DetachedStderrCapture {
         }
         let mut file = opts.open(&self.path).ok()?;
         let len = file.metadata().ok()?.len();
-        if len > MAX_TAIL_BYTES {
-            let _ = file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64)));
+        if len <= self.start_offset {
+            return None;
         }
-        let mut buf = Vec::with_capacity(len.min(MAX_TAIL_BYTES) as usize);
+        let available = len - self.start_offset;
+        let read_start = if available > MAX_TAIL_BYTES {
+            len - MAX_TAIL_BYTES
+        } else {
+            self.start_offset
+        };
+        file.seek(SeekFrom::Start(read_start)).ok()?;
+        let mut buf = Vec::with_capacity(available.min(MAX_TAIL_BYTES) as usize);
         file.take(MAX_TAIL_BYTES).read_to_end(&mut buf).ok()?;
         let content = String::from_utf8_lossy(&buf);
         summarize_detached_stderr(&content)
