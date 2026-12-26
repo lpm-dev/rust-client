@@ -215,6 +215,11 @@ fn run_status(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
 }
 
 fn run_trust(json_output: bool) -> Result<(), LpmError> {
+    if !json_output && cfg!(target_os = "macos") {
+        install_ui::phase(
+            "macOS will ask for your password to trust LPM's local certificate (local names only)",
+        );
+    }
     let result = lpm_cert::trust_ca()?;
     if result.generated && !json_output {
         install_ui::done("root CA generated");
@@ -452,6 +457,11 @@ fn run_generate(
 async fn run_rotate(extras: ExtraArgs, json_output: bool) -> Result<(), LpmError> {
     let active_tls_consumers = active_tls_consumers().await?;
     validate_rotation_runtime_safety(extras.keep_old_trusted_days, &active_tls_consumers)?;
+    if !json_output && cfg!(target_os = "macos") {
+        install_ui::phase(
+            "macOS may ask for your password to update LPM's local certificate trust settings",
+        );
+    }
     let opts = lpm_cert::rotate::RotateOptions {
         extra_projects: extras.extra_projects,
         skip_missing: !extras.fail_on_missing,

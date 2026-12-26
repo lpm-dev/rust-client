@@ -2612,9 +2612,7 @@ fn finalize_workspace_virtual_stores_after_commit(
     let cli_strict_override = crate::linker_config::current_strict_hoist_override();
     let shared_store_root = lpm_linker::v2::project_virtual_store_root(workspace_root);
     for member in members {
-        if member.path == workspace_root
-            || !installed_paths.iter().any(|p| *p == member.path.as_path())
-        {
+        if member.path == workspace_root || !installed_paths.contains(&member.path.as_path()) {
             continue;
         }
         let member_strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
