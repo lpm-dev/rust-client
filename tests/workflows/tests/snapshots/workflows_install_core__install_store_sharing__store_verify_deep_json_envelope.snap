@@ -1,5 +1,6 @@
 ---
 source: tests/workflows/tests/harnesses/../install_store_sharing.rs
+assertion_line: 1285
 expression: envelope
 ---
 {
@@ -28,6 +29,11 @@ expression: envelope
     "orphaned_blobs": 0,
     "orphaned_materialized": 0,
     "blob_integrity_recomputed": false
+  },
+  "v2_objects": {
+    "checked": 1,
+    "content_rehashed": 0,
+    "metadata_only": 1
   },
   "lockfile_comparison": {
     "status": "not_found",

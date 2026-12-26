@@ -74,7 +74,7 @@ fn secret_scan_json_envelope_preserves_machine_fields() {
         matches: vec![SecretMatch {
             pattern_name: "github_pat".to_string(),
             description: "GitHub personal access token".to_string(),
-            file_path: None,
+            file_path: Some("src/config.js".to_string()),
             line: 3,
             severity: "critical".to_string(),
         }],
@@ -87,6 +87,7 @@ fn secret_scan_json_envelope_preserves_machine_fields() {
 
     assert_eq!(json["error"], "secret_scan_failed");
     assert_eq!(json["matches"][0]["pattern"], "github_pat");
+    assert_eq!(json["matches"][0]["path"], "src/config.js");
     assert_eq!(json["matches"][0]["line"], 3);
     assert!(json["matches"][0].get("matchedText").is_none());
     assert_eq!(

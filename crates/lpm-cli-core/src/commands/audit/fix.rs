@@ -386,6 +386,8 @@ async fn run_fix_inner(
     }
 
     let project_dirs = [project_dir.to_path_buf()];
+    let install_hash_path = project_dir.join(".lpm").join("install-hash");
+    let mut needs_node_modules_restore = false;
     let fix_result = crate::commands::install::scope_lockfile_libc_verification(
         client,
         json_output,
@@ -402,7 +404,6 @@ async fn run_fix_inner(
                     ));
                 }
                 let lockfile_binary_path = lockfile_path.with_extension("lockb");
-                let install_hash_path = project_dir.join(".lpm").join("install-hash");
                 maybe_test_pause_before_transaction_snapshot();
                 let transaction =
                     crate::manifest_tx::ManifestTransaction::snapshot_install_state_if_unchanged(
@@ -451,8 +452,9 @@ async fn run_fix_inner(
                         return Err(error);
                     }
                 };
+                needs_node_modules_restore = true;
                 let firewall_bypassed = install.firewall_bypassed;
-                if let Err(error) = verify_audit_fixes(
+                verify_audit_fixes(
                     client,
                     project_dir,
                     &planned,
@@ -460,32 +462,8 @@ async fn run_fix_inner(
                     now_unix,
                     no_ignores,
                 )
-                .await
-                {
-                    drop(transaction);
-                    let _ = audit_fix_remove_optional_file(&install_hash_path);
-                    let restore = crate::commands::install::run_silent_frozen_restore_for_audit_fix(
-                        client,
-                        project_dir,
-                        true,
-                    )
-                    .await;
-                    if let Err(offline_err) = restore.result {
-                        let online_restore =
-                            crate::commands::install::run_silent_frozen_restore_for_audit_fix(
-                                client,
-                                project_dir,
-                                false,
-                            )
-                            .await;
-                        if let Err(online_err) = online_restore.result {
-                            tracing::warn!(
-                                "failed to restore node_modules after audit fix rollback (offline: {offline_err}; online: {online_err})"
-                            );
-                        }
-                    }
-                    return Err(error);
-                }
+                .await?;
+                needs_node_modules_restore = false;
                 crate::commands::install::workspace_lockfile::commit_manifest_transaction(
                     transaction,
                 );
@@ -495,7 +473,39 @@ async fn run_fix_inner(
     )
     .await;
 
-    let (firewall_bypassed, completion) = fix_result?;
+    let (firewall_bypassed, completion) = match fix_result {
+        Ok(ok) => ok,
+        Err(error) => {
+            if needs_node_modules_restore {
+                // Run after `scope_workspace_mutation_if_present` exits so any
+                // staged workspace lockfile coordinator has been dropped and
+                // frozen restore reads the rolled-back `package.json` + `lpm.lock`.
+                let _ = audit_fix_remove_optional_file(&install_hash_path);
+                let restore = crate::commands::install::run_silent_frozen_restore_for_audit_fix(
+                    client,
+                    project_dir,
+                    true,
+                )
+                .await;
+                if let Err(offline_err) = restore.result {
+                    let online_restore =
+                        crate::commands::install::run_silent_frozen_restore_for_audit_fix(
+                            client,
+                            project_dir,
+                            false,
+                        )
+                        .await;
+                    if let Err(online_err) = online_restore.result {
+                        let detail = format!(
+                            "{error}; additionally, restoring node_modules failed (offline: {offline_err}; online: {online_err}) — run `lpm install --frozen-lockfile` to resync node_modules"
+                        );
+                        return Err(LpmError::Audit(detail));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
     emit_audit_fix_report(
@@ -778,7 +788,7 @@ async fn fetch_audit_fix_metadata(
 }
 
 const MAX_OSV_CANDIDATE_CHECKS: usize = 32;
-const HEAD_OSV_CANDIDATE_CHECKS: usize = 24;
+const OSV_CANDIDATE_BATCH_SIZE: usize = 8;
 
 fn collect_audit_fix_candidates(
     package: &str,
@@ -797,14 +807,10 @@ fn collect_audit_fix_candidates(
         .filter(|version| version > &installed)
         .collect();
     candidates.sort();
+    candidates.dedup();
     let mut surviving = Vec::new();
     for candidate in candidates {
         let candidate_text = candidate.to_string();
-        let version = metadata.version(&candidate_text).ok_or_else(|| {
-            format!("registry metadata omitted canonical candidate {package}@{candidate_text}")
-        })?;
-        super::registry::validate_registry_version(package, &candidate_text, version)
-            .map_err(|error| error.to_string())?;
         let mut safe = true;
         for vulnerability in vulns {
             let ignored_at_installed = ignore_matcher.is_ignored(
@@ -850,6 +856,18 @@ fn collect_audit_fix_candidates(
     Ok(surviving)
 }
 
+fn validate_audit_fix_candidate(
+    package: &str,
+    candidate_text: &str,
+    metadata: &PackageMetadata,
+) -> Result<(), String> {
+    let version = metadata.version(candidate_text).ok_or_else(|| {
+        format!("registry metadata omitted canonical candidate {package}@{candidate_text}")
+    })?;
+    super::registry::validate_registry_version(package, candidate_text, version)
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 fn choose_audit_fix_target(
     package: &str,
@@ -858,14 +876,17 @@ fn choose_audit_fix_target(
     vulns: &[&OsvVulnerability],
     ignore_matcher: &super::ignore::IgnoreMatcher<'_>,
 ) -> Result<String, String> {
-    collect_audit_fix_candidates(package, installed_version, metadata, vulns, ignore_matcher)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            format!(
-                "registry has no verified non-vulnerable version of '{package}' newer than {installed_version}"
-            )
-        })
+    let candidate =
+        collect_audit_fix_candidates(package, installed_version, metadata, vulns, ignore_matcher)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                format!(
+                    "registry has no verified non-vulnerable version of '{package}' newer than {installed_version}"
+                )
+            })?;
+    validate_audit_fix_candidate(package, &candidate, metadata)?;
+    Ok(candidate)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -878,37 +899,46 @@ async fn choose_verified_audit_fix_target(
     now_unix: i64,
     no_ignores: bool,
     ignore_matcher: &super::ignore::IgnoreMatcher<'_>,
-    json_output: bool,
+    _json_output: bool,
 ) -> Result<String, String> {
     let candidates =
         collect_audit_fix_candidates(package, installed_version, metadata, vulns, ignore_matcher)?;
-    let bounded_candidates: Vec<String> = if candidates.len() <= MAX_OSV_CANDIDATE_CHECKS {
-        candidates
-    } else {
-        let tail_start = candidates
-            .len()
-            .saturating_sub(MAX_OSV_CANDIDATE_CHECKS - HEAD_OSV_CANDIDATE_CHECKS);
-        let mut selected = candidates[..HEAD_OSV_CANDIDATE_CHECKS].to_vec();
-        selected.extend_from_slice(&candidates[tail_start..]);
-        selected
-    };
-
     let mut discovered_vulns: Vec<OsvVulnerability> = Vec::new();
-    for candidate in bounded_candidates {
-        if discovered_vulns.iter().any(|vuln| {
-            !ignore_matcher.is_ignored(&vuln.id, &vuln.aliases, package, &candidate)
-                && matches!(vuln.affects_version(&candidate), Ok(true))
-        }) {
-            continue;
+    let mut queried_candidates = 0usize;
+    let mut idx = 0usize;
+
+    while idx < candidates.len() {
+        let mut batch: Vec<String> = Vec::new();
+        let batch_limit = if queried_candidates == 0 {
+            1
+        } else {
+            OSV_CANDIDATE_BATCH_SIZE.min(MAX_OSV_CANDIDATE_CHECKS - queried_candidates)
+        };
+        while idx < candidates.len() && batch.len() < batch_limit {
+            let candidate = &candidates[idx];
+            idx += 1;
+            if discovered_vulns.iter().any(|vuln| {
+                !ignore_matcher.is_ignored(&vuln.id, &vuln.aliases, package, candidate)
+                    && matches!(vuln.affects_version(candidate), Ok(true))
+            }) {
+                continue;
+            }
+            validate_audit_fix_candidate(package, candidate, metadata)?;
+            batch.push(candidate.clone());
         }
-        let outcome = super::osv::run_osv_queries(
-            vec![(package.to_string(), candidate.clone())],
-            json_output,
-        )
-        .await;
+        if batch.is_empty() {
+            break;
+        }
+        queried_candidates += batch.len();
+        let queries: Vec<(String, String)> = batch
+            .iter()
+            .map(|candidate| (package.to_string(), candidate.clone()))
+            .collect();
+        let outcome = super::osv::run_osv_queries(queries, true).await;
         if let Some(reason) = outcome.degraded_reason {
+            let first = batch.first().map_or("", String::as_str);
             return Err(format!(
-                "could not verify candidate {package}@{candidate} against OSV: {reason}"
+                "could not verify candidate {package}@{first} against OSV: {reason}"
             ));
         }
         let (active, _) = super::ignore::filter_active_osv_vulns(
@@ -917,10 +947,27 @@ async fn choose_verified_audit_fix_target(
             now_unix,
             no_ignores,
         );
-        if active.is_empty() {
-            return Ok(candidate);
+        let affected_versions: HashSet<String> = active
+            .iter()
+            .filter(|vuln| vuln.package == package)
+            .map(|vuln| vuln.version.clone())
+            .collect();
+        for candidate in &batch {
+            if !affected_versions.contains(candidate)
+                && !active.iter().any(|vuln| {
+                    !ignore_matcher.is_ignored(&vuln.id, &vuln.aliases, package, candidate)
+                        && matches!(vuln.affects_version(candidate), Ok(true))
+                })
+            {
+                return Ok(candidate.clone());
+            }
         }
         discovered_vulns.extend(active);
+        if queried_candidates >= MAX_OSV_CANDIDATE_CHECKS && idx < candidates.len() {
+            return Err(format!(
+                "checked {queried_candidates} candidate versions of '{package}' newer than {installed_version} against OSV without finding a verified non-vulnerable release"
+            ));
+        }
     }
 
     Err(format!(

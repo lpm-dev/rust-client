@@ -6051,6 +6051,14 @@ async fn audit_fail_on_vuln_succeeds_when_behavioral_source_is_missing_and_osv_i
         serde_json::from_slice(&vuln_only_out.stdout).expect("valid JSON");
     assert_eq!(envelope["success"], serde_json::json!(true));
     assert_eq!(envelope["osv_vulnerabilities"], serde_json::json!(0));
+    assert_eq!(
+        envelope["behavioral_coverage"]["complete"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        envelope["behavioral_coverage"]["skipped"],
+        serde_json::json!(true)
+    );
 }
 
 #[tokio::test]
@@ -6107,10 +6115,23 @@ async fn audit_at_workspace_root_audits_all_workspace_member_packages() {
         envelope["behavioral_coverage"]["complete"],
         serde_json::json!(true)
     );
+
+    // `lpm audit --query '*'` at workspace root must also cover member dependencies.
+    let query_out = run_audit_json(&project, &mock, &["--query", "*"]);
+    assert!(
+        !query_out.status.success(),
+        "workspace-root audit --query '*' must detect member vulnerabilities:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&query_out.stdout),
+        String::from_utf8_lossy(&query_out.stderr),
+    );
+    let query_json: serde_json::Value =
+        serde_json::from_slice(&query_out.stdout).expect("valid JSON");
+    assert_eq!(query_json["scanned"], serde_json::json!(1));
+    assert_eq!(query_json["osv_vulnerabilities"], serde_json::json!(1));
 }
 
 #[tokio::test]
-async fn audit_fix_skips_intermediate_vulnerable_candidate_and_restores_node_modules_on_rollback() {
+async fn audit_fix_skips_intermediate_vulnerable_candidate_in_dry_run_and_live_mode() {
     let project = TempProject::empty(
         r#"{"name":"audit-fix-chain","version":"1.0.0","dependencies":{"chain-pkg":"1.0.0"}}"#,
     );
@@ -6297,5 +6318,116 @@ async fn audit_fix_verification_failure_restores_node_modules_to_original_versio
         restored_pkg["version"],
         serde_json::json!("1.0.0"),
         "verification rollback must restore node_modules back to 1.0.0"
+    );
+}
+
+#[tokio::test]
+async fn audit_fix_workspace_member_rollback_restores_node_modules_to_original_version() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-fix-rollback",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": { "ws-rb-pkg": "1.0.0" }
+        }"#,
+    );
+    let mock = MockRegistry::start().await;
+    let t100 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "ws-rb-pkg", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let t101 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "ws-rb-pkg", "version": "1.0.1", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.1';\n")],
+    );
+    mock.with_full_package_metadata(
+        "ws-rb-pkg",
+        "1.0.1",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(t100)),
+            ("1.0.1", serde_json::json!({}), Some(t101)),
+        ],
+    )
+    .await;
+    lpm_with_registry(&project, &mock.url())
+        .args(["install"])
+        .assert()
+        .success();
+
+    let adv_100 = osv_fixed_vuln("GHSA-ws-rb-100", "ws-rb-pkg", "1.0.1");
+    let adv_101 = osv_fixed_vuln("GHSA-ws-rb-101", "ws-rb-pkg", "1.0.2");
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .and(body_json(serde_json::json!({
+            "queries": [{"package": {"name": "ws-rb-pkg", "ecosystem": "npm"}, "version": "1.0.0"}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{"vulns": [adv_100]}]
+        })))
+        .mount(mock.server())
+        .await;
+
+    let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = call_count.clone();
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .and(body_json(serde_json::json!({
+            "queries": [{"package": {"name": "ws-rb-pkg", "ecosystem": "npm"}, "version": "1.0.1"}]
+        })))
+        .respond_with(move |_: &wiremock::Request| {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"vulns": []}]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"vulns": [adv_101.clone()]}]
+                }))
+            }
+        })
+        .mount(mock.server())
+        .await;
+
+    let member_dir = project.path().join("packages/app");
+    let osv_url = format!("{}/v1/querybatch", mock.url());
+    let original_member_manifest = project.read_file("packages/app/package.json");
+    let original_lockfile = std::fs::read(project.path().join("lpm.lock")).unwrap();
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .current_dir(&member_dir)
+        .env("LPM_OSV_URL", &osv_url)
+        .args(["audit", "fix", "--json"])
+        .output()
+        .expect("run workspace member audit fix");
+    assert!(
+        !out.status.success(),
+        "workspace member verification failure must exit non-zero:\nstdout:{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        project.read_file("packages/app/package.json"),
+        original_member_manifest
+    );
+    assert_eq!(
+        std::fs::read(project.path().join("lpm.lock")).unwrap(),
+        original_lockfile
+    );
+    let restored_pkg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(member_dir.join("node_modules/ws-rb-pkg/package.json"))
+            .expect("read restored member node_modules package.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        restored_pkg["version"],
+        serde_json::json!("1.0.0"),
+        "workspace member rollback must restore node_modules back to 1.0.0"
     );
 }

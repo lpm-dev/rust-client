@@ -1262,6 +1262,8 @@ pub enum LinkEntryFiles {
 pub struct V2ObjectVerifyOutcome {
     /// True when the object's file bytes were hashed against a recorded tree content digest.
     pub content_rehashed: bool,
+    /// True when the object was verified against its recorded tree metadata baseline.
+    pub metadata_compared: bool,
     /// Present when the object failed verification.
     pub issue: Option<String>,
 }
@@ -1270,6 +1272,7 @@ impl V2ObjectVerifyOutcome {
     fn ok(content_rehashed: bool) -> Self {
         Self {
             content_rehashed,
+            metadata_compared: !content_rehashed,
             issue: None,
         }
     }
@@ -1277,6 +1280,7 @@ impl V2ObjectVerifyOutcome {
     fn corrupted(issue: String) -> Self {
         Self {
             content_rehashed: false,
+            metadata_compared: false,
             issue: Some(issue),
         }
     }
@@ -7947,6 +7951,79 @@ impl Store {
         )?)))
     }
 
+    /// Enumerate every non-hidden entry under `objects/` without filtering out
+    /// incomplete objects or unexpected symlinks, so `store verify --deep`
+    /// detects tampered or partially deleted object directories.
+    pub fn iter_all_object_entries_for_verify(&self) -> Result<Vec<(PathBuf, String)>, LpmError> {
+        let objects_root = self.paths.objects_root();
+        let read_dir = match std::fs::read_dir(&objects_root) {
+            Ok(rd) => rd,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            let entry = entry?;
+            let name = entry.file_name();
+            let segment = name.to_string_lossy().to_string();
+            if segment.starts_with('.') {
+                continue;
+            }
+            entries.push((entry.path(), segment));
+        }
+        Ok(entries)
+    }
+
+    /// Enumerate every non-temp `.json` metadata record in
+    /// `objects/.lpm-object-meta/` whose canonical `objects/<segment>` path is
+    /// absent, without pre-filtering malformed records or broken adopted links.
+    pub fn all_adopted_object_record_segments_for_verify(&self) -> Result<Vec<String>, LpmError> {
+        let objects_root = self.paths.objects_root();
+        let metadata_root = objects_root.join(super::integrity::OBJECT_METADATA_DIR);
+        let entries = match std::fs::read_dir(&metadata_root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut segments = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(segment) = name_str.strip_suffix(".json") else {
+                continue;
+            };
+            if lpm_common::atomic_write::is_atomic_temp_name(name_str) {
+                continue;
+            }
+            if objects_root.join(segment).exists() {
+                continue;
+            }
+            segments.push(segment.to_owned());
+        }
+        Ok(segments)
+    }
+
+    /// Return the resolved adopted link package directory for `segment` when
+    /// its object metadata record is valid and points to an existing link.
+    pub fn adopted_link_pkg_dir_for_segment(&self, segment: &str) -> Option<PathBuf> {
+        let object_dir = self.paths.objects_root().join(segment);
+        let record = read_object_record(&object_dir)?;
+        if self.paths.relative_object_path(&record.source_sri).ok()? != format!("objects/{segment}")
+        {
+            return None;
+        }
+        resolve_adopted_link_pkg_dir(self.paths.root(), &record)
+    }
+
     /// Deep-verify one extracted v2 object directory against its recorded
     /// `ObjectRecord` or legacy `.lpm-tree-snapshot.json`.
     pub fn verify_object_dir_deep(
@@ -7967,6 +8044,11 @@ impl Store {
                 "objects/{segment} — expected a real directory"
             )));
         }
+        if !is_complete_object_dir(object_dir) {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — incomplete object directory (missing package.json or integrity markers)"
+            )));
+        }
 
         if has_object_record(object_dir) {
             let Some(record) = read_object_record(object_dir) else {
@@ -7974,6 +8056,13 @@ impl Store {
                     "objects/{segment} — unreadable or malformed object metadata record"
                 )));
             };
+            if self.paths.relative_object_path(&record.source_sri).ok()
+                != Some(format!("objects/{segment}"))
+            {
+                return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                    "objects/{segment} — object metadata record source_sri does not match directory segment"
+                )));
+            }
             return self.verify_object_tree_against_snapshot(
                 object_dir,
                 segment,
@@ -7984,6 +8073,13 @@ impl Store {
 
         if let Some(snapshot) = read_tree_snapshot(object_dir) {
             let source_sri = crate::read_recorded_source_integrity(object_dir);
+            if let Some(sri) = source_sri.as_deref()
+                && self.paths.relative_object_path(sri).ok() != Some(format!("objects/{segment}"))
+            {
+                return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                    "objects/{segment} — recorded source integrity does not match directory segment"
+                )));
+            }
             return self.verify_object_tree_against_snapshot(
                 object_dir,
                 segment,
@@ -7992,7 +8088,9 @@ impl Store {
             );
         }
 
-        Ok(V2ObjectVerifyOutcome::ok(false))
+        Ok(V2ObjectVerifyOutcome::corrupted(format!(
+            "objects/{segment} — missing object metadata record and tree snapshot"
+        )))
     }
 
     /// Deep-verify one adopted v2 object record (whose tree was moved directly
@@ -8007,6 +8105,13 @@ impl Store {
                 "objects/{segment} — unreadable or malformed adopted object record"
             )));
         };
+        if self.paths.relative_object_path(&record.source_sri).ok()
+            != Some(format!("objects/{segment}"))
+        {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — adopted object record source_sri does not match directory segment"
+            )));
+        }
         let Some(pkg_dir) = resolve_adopted_link_pkg_dir(self.paths.root(), &record) else {
             return Ok(V2ObjectVerifyOutcome::corrupted(format!(
                 "objects/{segment} — adopted link entry is missing or invalid"
@@ -8035,6 +8140,7 @@ impl Store {
             if actual.content != snapshot.content_integrity {
                 return Ok(V2ObjectVerifyOutcome {
                     content_rehashed: true,
+                    metadata_compared: false,
                     issue: Some(format!(
                         "objects/{segment} — object file contents differ from recorded tree digest"
                     )),

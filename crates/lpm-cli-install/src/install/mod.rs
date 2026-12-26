@@ -469,11 +469,11 @@ impl InstallOutcome<()> {
     }
 }
 
-/// Installs `project_dir` without output for a command that reports in its
-/// own words, as `lpm audit fix` and `lpm doctor --fix` do.
-pub fn run_silent_for_audit_fix<'fut>(
+fn run_silent_audit_fix_install<'fut>(
     client: &'fut RegistryClient,
     project_dir: &'fut Path,
+    offline: bool,
+    frozen_mode: FrozenLockfileMode,
 ) -> lpm_common::BoxFuture<'fut, InstallOutcome> {
     Box::pin(async move {
         let lpm_root = match lpm_common::LpmRoot::from_env() {
@@ -490,8 +490,8 @@ pub fn run_silent_for_audit_fix<'fut>(
             client,
             project_dir,
             true,
-            false,
-            FrozenLockfileMode::Never,
+            offline,
+            frozen_mode,
             false,
             false,
             false,
@@ -532,69 +532,24 @@ pub fn run_silent_for_audit_fix<'fut>(
     })
 }
 
+/// Installs `project_dir` without output for a command that reports in its
+/// own words, as `lpm audit fix` and `lpm doctor --fix` do.
+pub fn run_silent_for_audit_fix<'fut>(
+    client: &'fut RegistryClient,
+    project_dir: &'fut Path,
+) -> lpm_common::BoxFuture<'fut, InstallOutcome> {
+    run_silent_audit_fix_install(client, project_dir, false, FrozenLockfileMode::Never)
+}
+
 /// Restores `node_modules` from an already-restored `package.json` + `lpm.lock`
 /// without mutating either file, used when `lpm audit fix` rolls back after
-/// post-install verification fails.
+/// install or post-install verification fails.
 pub fn run_silent_frozen_restore_for_audit_fix<'fut>(
     client: &'fut RegistryClient,
     project_dir: &'fut Path,
     offline: bool,
 ) -> lpm_common::BoxFuture<'fut, InstallOutcome> {
-    Box::pin(async move {
-        let lpm_root = match lpm_common::LpmRoot::from_env() {
-            Ok(lpm_root) => lpm_root,
-            Err(error) => {
-                return InstallOutcome {
-                    result: Err(error),
-                    firewall_bypassed: FirewallBypassRecord::default(),
-                };
-            }
-        };
-        let firewall_bypass_report = Arc::new(FirewallBypassReport::default());
-        let result = run_with_options_with_lpm_root(
-            client,
-            project_dir,
-            true,
-            offline,
-            FrozenLockfileMode::Always,
-            false,
-            false,
-            false,
-            false,
-            None,
-            None,
-            crate::lpm_skills_config::LpmSkillsPreference::Config,
-            true,
-            false,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &[],
-            crate::provenance_fetch::DriftIgnorePolicy::default(),
-            crate::provenance_fetch::resolve_verify_policy_no_cli(),
-            InstallOmitPolicy::default(),
-            false,
-            false,
-            false,
-            false,
-            false,
-            &[],
-            false,
-            false,
-            Some(InstallCallerContext::reporting_firewall_bypasses(
-                Arc::clone(&firewall_bypass_report),
-            )),
-            lpm_root,
-        )
-        .await;
-        InstallOutcome {
-            result,
-            firewall_bypassed: firewall_bypass_report.take(),
-        }
-    })
+    run_silent_audit_fix_install(client, project_dir, offline, FrozenLockfileMode::Always)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
