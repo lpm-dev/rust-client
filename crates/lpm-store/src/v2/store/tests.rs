@@ -13676,3 +13676,90 @@ fn record_warm_link_entry_prefers_embedded_snapshot_over_stale_standalone() {
         "guarded standalone snapshot should certify when no embedded snapshot is present"
     );
 }
+
+#[test]
+fn force_reverify_atomically_replaces_tampered_object_and_rejects_corrupt_offline_restage() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let authentic = b"authentic-store-bytes-v1";
+    let tampered = b"corrupted-store-bytes-v1";
+    assert_eq!(authentic.len(), tampered.len());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-heal","version":"1.0.0"}"#,
+        ),
+        ("index.js", authentic),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    let key = arc_key("force-heal", "1.0.0");
+    let first = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: obj_path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    let pkg_dir = link_entry_package_dir(&first.link_dir, &key);
+    assert_eq!(std::fs::read(pkg_dir.join("index.js")).unwrap(), authentic);
+
+    // Same-length in-place tamper of the pristine store object (or adopted tree).
+    if obj_path.join("index.js").is_file() {
+        std::fs::write(obj_path.join("index.js"), tampered).unwrap();
+    }
+    std::fs::write(pkg_dir.join("index.js"), tampered).unwrap();
+
+    // 1. Offline force_reverify without fresh extract must fail closed.
+    let force_store = store
+        .clone()
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+    let offline_err = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: obj_path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .expect_err("offline force_reverify must reject tampered store object");
+    assert!(
+        offline_err.to_string().contains("lpm install --force"),
+        "expected remediation hint, got: {offline_err}"
+    );
+
+    // 2. Online force_reverify re-extracts and atomically replaces the tampered object,
+    // then restages the link entry back to authentic bytes.
+    let (healed_obj, _, _) = force_store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(healed_obj.join("index.js")).unwrap(),
+        authentic,
+        "force_reverify extract must atomically replace tampered object directory"
+    );
+    let healed_entry = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri,
+            object_dir: healed_obj,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(healed_entry.freshly_populated);
+    assert_eq!(
+        std::fs::read(link_entry_package_dir(&healed_entry.link_dir, &key).join("index.js"))
+            .unwrap(),
+        authentic
+    );
+}

@@ -1235,103 +1235,121 @@ pub fn run_with_options_with_lpm_root<'fut>(
     lpm_root: lpm_common::LpmRoot,
 ) -> lpm_common::BoxFuture<'fut, Result<InstallCompletion, LpmError>> {
     Box::pin(async move {
-        let member_installs = workspace::MemberInstallScope::enter();
-        workspace::note_installed_project(project_dir);
-        let closure_options = member_closure::MemberClosureOptions {
-            json_output: json_output || reserve_stdout,
-            offline,
-            frozen_lockfile,
-            force,
-            allow_new,
-            strict_integrity,
-            no_engine_strict: cli_no_engine_strict,
-            strict_peer_dependencies_override,
-            linker_override,
-            lpm_skills_preference,
-            no_security_summary,
-            auto_build,
-            script_policy_override,
-            advisor_override: advisor_override.clone(),
-            min_release_age_override,
-            min_release_age_exclude,
-            drift_ignore_policy: drift_ignore_policy.clone(),
-            verify_policy: verify_policy.clone(),
-            omit_policy,
-            strict_sandbox,
-            no_sandbox,
-            verbose,
-            audit_after_install,
-            skip_root_lifecycle: caller_context
-                .as_ref()
-                .is_some_and(|context| context.skip_root_lifecycle),
-            resolution_mode_override: caller_context
-                .as_ref()
-                .and_then(|context| context.resolution_mode_override),
-            before_cutoff_nanos: caller_context
-                .as_ref()
-                .and_then(|context| context.before_cutoff_nanos),
-        };
-        member_closure::validate_frozen_member_install(
-            project_dir,
-            FrozenPreflight {
-                frozen_lockfile,
-                omit_policy,
-                force,
-                // The caller runs the project's own hook, before this.
-                dev_preinstall_follows: false,
-                resolution_mode_override: closure_options.resolution_mode_override,
-            },
-        )
-        .await?;
-        boxed_future(|| {
-            member_closure::install_workspace_dependency_members(
-                client,
-                project_dir,
-                closure_options.clone(),
-            )
-        })
-        .await?;
-        let pipeline = workspace_lockfile::scope_standalone_repaired(boxed_future(|| {
-            run_install_pipeline(
-                client,
-                project_dir,
-                json_output,
+        let effective_target =
+            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
+                .target;
+        lpm_common::platform::scope_target_platform(effective_target, async move {
+            let member_installs = workspace::MemberInstallScope::enter();
+            workspace::note_installed_project(project_dir);
+            let closure_options = member_closure::MemberClosureOptions {
+                json_output: json_output || reserve_stdout,
                 offline,
                 frozen_lockfile,
                 force,
                 allow_new,
                 strict_integrity,
-                cli_no_engine_strict,
+                no_engine_strict: cli_no_engine_strict,
                 strict_peer_dependencies_override,
                 linker_override,
                 lpm_skills_preference,
                 no_security_summary,
                 auto_build,
-                target_set,
-                direct_versions_out,
-                requested_add_count,
                 script_policy_override,
-                advisor_override,
+                advisor_override: advisor_override.clone(),
                 min_release_age_override,
                 min_release_age_exclude,
-                drift_ignore_policy,
-                verify_policy,
+                drift_ignore_policy: drift_ignore_policy.clone(),
+                verify_policy: verify_policy.clone(),
                 omit_policy,
                 strict_sandbox,
                 no_sandbox,
                 verbose,
                 audit_after_install,
-                timing,
-                compatibility_bin_names,
-                emit_install_report,
-                reserve_stdout,
-                caller_context,
-                lpm_root,
+                skip_root_lifecycle: caller_context
+                    .as_ref()
+                    .is_some_and(|context| context.skip_root_lifecycle),
+                resolution_mode_override: caller_context
+                    .as_ref()
+                    .and_then(|context| context.resolution_mode_override),
+                before_cutoff_nanos: caller_context
+                    .as_ref()
+                    .and_then(|context| context.before_cutoff_nanos),
+            };
+            member_closure::validate_frozen_member_install(
+                project_dir,
+                FrozenPreflight {
+                    frozen_lockfile,
+                    omit_policy,
+                    force,
+                    // The caller runs the project's own hook, before this.
+                    dev_preinstall_follows: false,
+                    resolution_mode_override: closure_options.resolution_mode_override,
+                },
             )
-        }));
-        if dependency_skills_deferred() {
-            let result = pipeline.await;
-            return boxed_future(|| {
+            .await?;
+            boxed_future(|| {
+                member_closure::install_workspace_dependency_members(
+                    client,
+                    project_dir,
+                    closure_options.clone(),
+                )
+            })
+            .await?;
+            let pipeline = workspace_lockfile::scope_standalone_repaired(boxed_future(|| {
+                run_install_pipeline(
+                    client,
+                    project_dir,
+                    json_output,
+                    offline,
+                    frozen_lockfile,
+                    force,
+                    allow_new,
+                    strict_integrity,
+                    cli_no_engine_strict,
+                    strict_peer_dependencies_override,
+                    linker_override,
+                    lpm_skills_preference,
+                    no_security_summary,
+                    auto_build,
+                    target_set,
+                    direct_versions_out,
+                    requested_add_count,
+                    script_policy_override,
+                    advisor_override,
+                    min_release_age_override,
+                    min_release_age_exclude,
+                    drift_ignore_policy,
+                    verify_policy,
+                    omit_policy,
+                    strict_sandbox,
+                    no_sandbox,
+                    verbose,
+                    audit_after_install,
+                    timing,
+                    compatibility_bin_names,
+                    emit_install_report,
+                    reserve_stdout,
+                    caller_context,
+                    lpm_root,
+                )
+            }));
+            if dependency_skills_deferred() {
+                let result = pipeline.await;
+                return boxed_future(|| {
+                    install_graph_linked_members_after(
+                        client,
+                        project_dir,
+                        &member_installs,
+                        closure_options,
+                        result,
+                    )
+                })
+                .await;
+            }
+            let capture = report_capture::new_capture();
+            let result = report_capture::scope(capture.clone(), pipeline).await;
+            let installed = result.is_ok();
+            let result = boxed_future(|| {
                 install_graph_linked_members_after(
                     client,
                     project_dir,
@@ -1341,47 +1359,35 @@ pub fn run_with_options_with_lpm_root<'fut>(
                 )
             })
             .await;
-        }
-        let capture = report_capture::new_capture();
-        let result = report_capture::scope(capture.clone(), pipeline).await;
-        let installed = result.is_ok();
-        let result = boxed_future(|| {
-            install_graph_linked_members_after(
-                client,
-                project_dir,
-                &member_installs,
-                closure_options,
-                result,
-            )
-        })
-        .await;
-        let report = report_capture::take(&capture);
-        if let Ok(completion) = &result {
-            let reconciled = host::install_host().reconcile_dependency_skills(
-                project_dir,
-                lpm_skills_preference,
-                omit_policy,
-                offline,
-            );
-            if completion.is_confirmed() {
-                match report {
-                    Some(mut report) => {
-                        reconciled.attach_to_json(&mut report);
-                        report_capture::emit_install_json(&report);
+            let report = report_capture::take(&capture);
+            if let Ok(completion) = &result {
+                let reconciled = host::install_host().reconcile_dependency_skills(
+                    project_dir,
+                    lpm_skills_preference,
+                    omit_policy,
+                    offline,
+                );
+                if completion.is_confirmed() {
+                    match report {
+                        Some(mut report) => {
+                            reconciled.attach_to_json(&mut report);
+                            report_capture::emit_install_json(&report);
+                        }
+                        None if !json_output => reconciled.print(),
+                        None => {}
                     }
-                    None if !json_output => reconciled.print(),
-                    None => {}
                 }
+            } else if let Some(report) = report
+                && !installed
+            {
+                // A failed install reports itself; when the members it reached fail
+                // instead, their error is the command's one outcome.
+                report_capture::emit_install_json(&report);
             }
-        } else if let Some(report) = report
-            && !installed
-        {
-            // A failed install reports itself; when the members it reached fail
-            // instead, their error is the command's one outcome.
-            report_capture::emit_install_json(&report);
-        }
-        report_capture::print_unreported_warnings(&capture);
-        result
+            report_capture::print_unreported_warnings(&capture);
+            result
+        })
+        .await
     })
 }
 
@@ -1469,46 +1475,52 @@ pub fn relink_local_copies<'fut>(
         let _store_generation = store_version.replay_in_process();
         let _member_installs = workspace::MemberInstallScope::enter();
         workspace::note_replayed_project(project_dir);
+        let replay_target =
+            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
+                .target;
         // JSON mode with no report keeps the relink off the terminal; the
         // capture keeps its warnings, which the next install reports.
-        let pipeline = report_capture::scope(
-            report_capture::new_capture(),
-            workspace_lockfile::scope_standalone_repaired(Box::pin(run_install_pipeline(
-                client,
-                project_dir,
-                true, // json_output
-                true, // offline
-                FrozenLockfileMode::Never,
-                false, // force
-                false, // allow_new
-                false, // strict_integrity
-                options.no_engine_strict,
-                options.strict_peer_dependencies,
-                Some(linker_mode),
-                crate::lpm_skills_config::LpmSkillsPreference::Config,
-                true,  // no_security_summary
-                false, // auto_build
-                None,  // target_set
-                None,  // direct_versions_out
-                None,  // requested_add_count
-                options.script_policy,
-                None, // advisor_override
-                None, // min_release_age_override
-                &[],
-                crate::provenance_fetch::DriftIgnorePolicy::default(),
-                crate::provenance_fetch::resolve_verify_policy_no_cli(),
-                InstallOmitPolicy::default(),
-                options.strict_sandbox,
-                options.no_sandbox,
-                false, // verbose
-                false, // audit_after_install
-                false, // timing
-                &[],   // compatibility_bin_names
-                false, // emit_install_report
-                false, // reserve_stdout
-                None,  // caller_context
-                lpm_root,
-            ))),
+        let pipeline = lpm_common::platform::scope_target_platform(
+            replay_target,
+            report_capture::scope(
+                report_capture::new_capture(),
+                workspace_lockfile::scope_standalone_repaired(Box::pin(run_install_pipeline(
+                    client,
+                    project_dir,
+                    true, // json_output
+                    true, // offline
+                    FrozenLockfileMode::Never,
+                    false, // force
+                    false, // allow_new
+                    false, // strict_integrity
+                    options.no_engine_strict,
+                    options.strict_peer_dependencies,
+                    Some(linker_mode),
+                    crate::lpm_skills_config::LpmSkillsPreference::Config,
+                    true,  // no_security_summary
+                    false, // auto_build
+                    None,  // target_set
+                    None,  // direct_versions_out
+                    None,  // requested_add_count
+                    options.script_policy,
+                    None, // advisor_override
+                    None, // min_release_age_override
+                    &[],
+                    crate::provenance_fetch::DriftIgnorePolicy::default(),
+                    crate::provenance_fetch::resolve_verify_policy_no_cli(),
+                    InstallOmitPolicy::default(),
+                    options.strict_sandbox,
+                    options.no_sandbox,
+                    false, // verbose
+                    false, // audit_after_install
+                    false, // timing
+                    &[],   // compatibility_bin_names
+                    false, // emit_install_report
+                    false, // reserve_stdout
+                    None,  // caller_context
+                    lpm_root,
+                ))),
+            ),
         );
         let lock_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let installed = workspace_lockfile::without_waiting_for_install_lock(
@@ -3066,37 +3078,43 @@ async fn run_with_options_under_store_lock(
     // capture a cheap clone alongside the v1 `store_ref`. Holding
     // it as `Option<Arc<…>>` keeps the v1 rollback path
     // allocation-free.
-    let store_v2_handle: Option<std::sync::Arc<lpm_store::v2::Store>> = if store_version
-        .uses_virtual_store()
-    {
-        Some(
-            if let Some(coordinator) = workspace_materialization::current() {
-                let shared = coordinator.shared_v2_store(
-                    lpm_root,
-                    store_version,
-                    object_integrity_policy,
-                    security_analysis_policy,
-                );
-                if force {
-                    std::sync::Arc::new(shared.as_ref().clone().with_warm_link_index_bypassed(true))
-                } else {
-                    shared
-                }
-            } else {
-                std::sync::Arc::new(
-                    lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
+    let store_v2_handle: Option<std::sync::Arc<lpm_store::v2::Store>> =
+        if store_version.uses_virtual_store() {
+            Some(
+                if let Some(coordinator) = workspace_materialization::current() {
+                    let shared = coordinator.shared_v2_store(
                         lpm_root,
                         store_version,
                         object_integrity_policy,
                         security_analysis_policy,
+                    );
+                    if force {
+                        std::sync::Arc::new(
+                            shared
+                                .as_ref()
+                                .clone()
+                                .with_warm_link_index_bypassed(true)
+                                .with_force_reverify(true),
+                        )
+                    } else {
+                        shared
+                    }
+                } else {
+                    std::sync::Arc::new(
+                        lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
+                            lpm_root,
+                            store_version,
+                            object_integrity_policy,
+                            security_analysis_policy,
+                        )
+                        .with_warm_link_index_bypassed(force)
+                        .with_force_reverify(force),
                     )
-                    .with_warm_link_index_bypassed(force),
-                )
-            },
-        )
-    } else {
-        None
-    };
+                },
+            )
+        } else {
+            None
+        };
     if store_v2_handle.is_some() {
         tracing::info!(store_version = %store_version, "routing object extracts to virtual store");
     }

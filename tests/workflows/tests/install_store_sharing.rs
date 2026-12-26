@@ -1324,3 +1324,372 @@ async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
         "registry"
     );
 }
+
+#[tokio::test]
+async fn install_force_heals_tampered_v2_store_object_and_rejects_corrupt_offline_force() {
+    let registry = MockRegistry::start().await;
+    let payload = "authentic-registry-payload";
+    let pkg_json = serde_json::json!({"name": "tamper-heal", "version": "1.0.0"});
+    let tarball = make_tarball_from_pkg_json(pkg_json, &[("index.js", payload.as_bytes())]);
+    registry
+        .with_package("tamper-heal", "1.0.0", &tarball)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"tamper-heal-app","version":"1.0.0","dependencies":{"tamper-heal":"1.0.0"}}"#,
+    );
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("node_modules/tamper-heal/index.js")).unwrap(),
+        payload
+    );
+
+    // Tamper with the store object itself (and/or adopted link entry if direct-renamed).
+    let objects_root = project.home().join(".lpm/store/v2/objects");
+    let mut tampered_any_object = false;
+    if let Ok(entries) = std::fs::read_dir(&objects_root) {
+        for entry in entries.flatten() {
+            let index = entry.path().join("index.js");
+            if index.is_file() {
+                // Same-length in-place tamper so shallow checks miss it.
+                let corrupted = "corrupted-registry-payload";
+                assert_eq!(corrupted.len(), payload.len());
+                std::fs::write(&index, corrupted).unwrap();
+                tampered_any_object = true;
+            }
+        }
+    }
+    let linked_index = project
+        .path()
+        .join("node_modules/tamper-heal")
+        .canonicalize()
+        .unwrap()
+        .join("index.js");
+    std::fs::write(&linked_index, "corrupted-registry-payload").unwrap();
+
+    // 1. Offline --force must refuse to reuse a tampered store object.
+    let offline_force = lpm_with_registry(&project, &registry.url())
+        .args([
+            "install",
+            "--offline",
+            "--force",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !offline_force.status.success(),
+        "offline --force must fail closed when a store object is tampered (tampered_any_object={tampered_any_object})"
+    );
+
+    // 2. Online --force must re-fetch, atomically replace the tampered store object,
+    // and restage node_modules back to the authentic registry bytes.
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--force", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("node_modules/tamper-heal/index.js")).unwrap(),
+        payload,
+        "online --force must restore authentic registry bytes into node_modules"
+    );
+
+    // Verify the pristine store object itself was healed (not just node_modules).
+    if let Ok(entries) = std::fs::read_dir(&objects_root) {
+        for entry in entries.flatten() {
+            let index = entry.path().join("index.js");
+            if index.is_file() {
+                assert_eq!(
+                    std::fs::read_to_string(&index).unwrap(),
+                    payload,
+                    "online --force must heal the tampered objects/<sri> entry"
+                );
+            }
+        }
+    }
+
+    // And deep verify must now report healthy.
+    let verify = lpm_with_registry(&project, &registry.url())
+        .args(["store", "verify", "--deep", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "store verify --deep should be healthy after online --force: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+fn synthetic_node_binary_bytes(target_cpu: &str) -> Vec<u8> {
+    #[cfg(target_os = "macos")]
+    {
+        let cputype: u32 = match target_cpu {
+            "x64" => 0x0100_0007,
+            "arm64" => 0x0100_000c,
+            other => panic!("unsupported synthetic cpu {other}"),
+        };
+        let mut bytes = vec![0_u8; 64];
+        bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        bytes[4..8].copy_from_slice(&cputype.to_le_bytes());
+        bytes
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let machine: u16 = match target_cpu {
+            "x64" => 0x3e,
+            "arm64" => 0xb7,
+            other => panic!("unsupported synthetic cpu {other}"),
+        };
+        let interpreter = match lpm_common::platform::detect_libc() {
+            Some("musl") => "/lib/ld-musl-x86_64.so.1",
+            _ => "/lib64/ld-linux-x86-64.so.2",
+        };
+        let mut bytes = vec![0_u8; 0x40 + 0x38];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+        bytes[0x20..0x28].copy_from_slice(&0x40_u64.to_le_bytes());
+        bytes[0x36..0x38].copy_from_slice(&0x38_u16.to_le_bytes());
+        bytes[0x38..0x3a].copy_from_slice(&1_u16.to_le_bytes());
+        let segment = 0x40;
+        let offset = bytes.len() as u64;
+        bytes[segment..segment + 4].copy_from_slice(&3_u32.to_le_bytes());
+        bytes[segment + 8..segment + 16].copy_from_slice(&offset.to_le_bytes());
+        let size = interpreter.len() as u64 + 1;
+        bytes[segment + 0x20..segment + 0x28].copy_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(interpreter.as_bytes());
+        bytes.push(0);
+        bytes
+    }
+    #[cfg(windows)]
+    {
+        let machine: u16 = match target_cpu {
+            "x64" => 0x8664,
+            "arm64" => 0xaa64,
+            other => panic!("unsupported synthetic cpu {other}"),
+        };
+        let mut bytes = vec![0_u8; 0x86];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        bytes[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        bytes
+    }
+}
+
+#[tokio::test]
+async fn install_selects_optional_dependency_matching_active_node_binary_architecture() {
+    let (host_cpu, opposite_cpu) = if cfg!(target_arch = "aarch64") {
+        ("arm64", "x64")
+    } else if cfg!(target_arch = "x86_64") {
+        ("x64", "arm64")
+    } else {
+        return;
+    };
+
+    let registry = MockRegistry::start().await;
+    let arm_tb = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "native-arm64", "version": "1.0.0", "cpu": ["arm64"]}),
+        &[("arch.txt", b"arm64")],
+    );
+    let x64_tb = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "native-x64", "version": "1.0.0", "cpu": ["x64"]}),
+        &[("arch.txt", b"x64")],
+    );
+    let host_tb = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "native-host",
+            "version": "1.0.0",
+            "optionalDependencies": {"native-arm64": "1.0.0", "native-x64": "1.0.0"}
+        }),
+        &[("index.js", b"module.exports = true;")],
+    );
+
+    let arm_integrity = Integrity::from_bytes(HashAlgorithm::Sha512, &arm_tb).to_string();
+    let x64_integrity = Integrity::from_bytes(HashAlgorithm::Sha512, &x64_tb).to_string();
+    let host_integrity = Integrity::from_bytes(HashAlgorithm::Sha512, &host_tb).to_string();
+
+    for (name, tb, cpu, integrity) in [
+        ("native-arm64", &arm_tb, "arm64", &arm_integrity),
+        ("native-x64", &x64_tb, "x64", &x64_integrity),
+    ] {
+        let tb_path = format!("/{name}/-/{name}-1.0.0.tgz");
+        let doc = serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": name,
+                    "version": "1.0.0",
+                    "cpu": [cpu],
+                    "dist": {
+                        "tarball": format!("{}{tb_path}", registry.url()),
+                        "integrity": integrity
+                    }
+                }
+            }
+        });
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(doc))
+            .mount(registry.server())
+            .await;
+        Mock::given(method("GET"))
+            .and(path(tb_path))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(tb.clone()))
+            .mount(registry.server())
+            .await;
+    }
+
+    let host_tb_path = "/native-host/-/native-host-1.0.0.tgz";
+    let host_doc = serde_json::json!({
+        "name": "native-host",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": {
+                "name": "native-host",
+                "version": "1.0.0",
+                "optionalDependencies": {
+                    "native-arm64": "1.0.0",
+                    "native-x64": "1.0.0"
+                },
+                "dist": {
+                    "tarball": format!("{}{host_tb_path}", registry.url()),
+                    "integrity": host_integrity
+                }
+            }
+        }
+    });
+    Mock::given(method("GET"))
+        .and(path("/native-host"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(host_doc))
+        .mount(registry.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(host_tb_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(host_tb))
+        .mount(registry.server())
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"rosetta-app","version":"1.0.0","scripts":{"hi":"echo hello"},"dependencies":{"native-host":"1.0.0"}}"#,
+    );
+    let fake_bin = tempfile::tempdir().unwrap();
+    let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+    let fake_node = fake_bin.path().join(node_name);
+    let write_node = |cpu: &str| {
+        std::fs::write(&fake_node, synthetic_node_binary_bytes(cpu)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+
+    let mut path_entries = vec![fake_bin.path().to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let test_path = std::env::join_paths(path_entries).unwrap();
+
+    // 1. Active node binary targets the opposite CPU (e.g. x64 Rosetta Node on arm64 Mac).
+    write_node(opposite_cpu);
+    lpm_with_registry(&project, &registry.url())
+        .env("PATH", &test_path)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    let dep_parent = project
+        .path()
+        .join("node_modules/native-host")
+        .canonicalize()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let expected_opposite = format!("native-{opposite_cpu}");
+    let unexpected_host = format!("native-{host_cpu}");
+    assert!(
+        dep_parent.join(&expected_opposite).exists(),
+        "expected {expected_opposite} to be materialized for {opposite_cpu} Node binary"
+    );
+    assert!(
+        !dep_parent.join(&unexpected_host).exists(),
+        "did not expect host-arch {unexpected_host} when active Node is {opposite_cpu}"
+    );
+
+    // 1b. `lpm run` with strict dependency freshness check must agree with the cross-arch install.
+    let run_out = lpm_with_registry(&project, &registry.url())
+        .env("PATH", &test_path)
+        .env("LPM_VERIFY_DEPS_BEFORE_RUN", "error")
+        .args(["run", "hi"])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "lpm run under LPM_VERIFY_DEPS_BEFORE_RUN=error must treat cross-arch install as fresh: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    // 1c. `lpm fetch` followed by `lpm install --offline` in a fresh home must fetch the active Node's arch.
+    let fresh_home = tempfile::tempdir().unwrap();
+    let fetch_out = lpm_with_registry(&project, &registry.url())
+        .env("HOME", fresh_home.path())
+        .env("LPM_HOME", fresh_home.path().join(".lpm"))
+        .env("PATH", &test_path)
+        .args(["fetch"])
+        .output()
+        .unwrap();
+    assert!(
+        fetch_out.status.success(),
+        "lpm fetch should succeed for cross-arch Node: {}",
+        String::from_utf8_lossy(&fetch_out.stderr)
+    );
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let offline_out = lpm_with_registry(&project, &registry.url())
+        .env("HOME", fresh_home.path())
+        .env("LPM_HOME", fresh_home.path().join(".lpm"))
+        .env("PATH", &test_path)
+        .args([
+            "install",
+            "--offline",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        offline_out.status.success(),
+        "lpm install --offline after lpm fetch must succeed for cross-arch Node: {}",
+        String::from_utf8_lossy(&offline_out.stderr)
+    );
+
+    // 2. Swap active node binary to host_cpu — install state must invalidate (no stale fast-lane hit).
+    write_node(host_cpu);
+    lpm_with_registry(&project, &registry.url())
+        .env("PATH", &test_path)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    let dep_parent_after = project
+        .path()
+        .join("node_modules/native-host")
+        .canonicalize()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert!(
+        dep_parent_after.join(&unexpected_host).exists(),
+        "switching active Node binary to {host_cpu} must invalidate install state and materialize {unexpected_host}"
+    );
+}

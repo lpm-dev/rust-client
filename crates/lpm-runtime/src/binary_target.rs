@@ -1,26 +1,29 @@
 //! The CPU architecture and C library a native executable was built for, read
 //! from its header without running it.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::UNIX_EPOCH;
 
 /// The furthest into a file that a header field is read from.
 const MAX_HEADER_OFFSET: u64 = 64 * 1024;
 const MAX_INTERPRETER_BYTES: u64 = 256;
+const MAX_FAT_ARCH_ENTRIES: usize = 32;
 const PT_INTERP: u32 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BinaryTarget {
-    pub(crate) arch: &'static str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BinaryTarget {
+    pub arch: &'static str,
     /// `glibc` or `musl` for a dynamically linked ELF executable.
-    pub(crate) libc: Option<&'static str>,
+    pub libc: Option<&'static str>,
 }
 
 /// The target of the native executable at `path`. `None` for a file that
-/// isn't one, or a universal Mach-O binary, whose architecture is chosen when
-/// it starts.
+/// isn't a recognized executable header, or a universal Mach-O binary whose
+/// slices cannot be disambiguated for this host.
 pub(crate) fn binary_target(path: &Path) -> Option<BinaryTarget> {
     let mut file = File::open(path).ok()?;
     let mut header = [0_u8; 64];
@@ -36,9 +39,92 @@ pub(crate) fn binary_target(path: &Path) -> Option<BinaryTarget> {
             arch: mach_o_arch(u32::from_be_bytes(header.get(4..8)?.try_into().ok()?))?,
             libc: None,
         }),
+        [0xca, 0xfe, 0xba, 0xbe] => mach_o_fat_target(&mut file, header, false, false),
+        [0xbe, 0xba, 0xfe, 0xca] => mach_o_fat_target(&mut file, header, false, true),
+        [0xca, 0xfe, 0xba, 0xbf] => mach_o_fat_target(&mut file, header, true, false),
+        [0xbf, 0xba, 0xfe, 0xca] => mach_o_fat_target(&mut file, header, true, true),
         [b'M', b'Z', _, _] => pe_target(&mut file, header),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryHeaderCacheKey {
+    path: PathBuf,
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+}
+
+impl BinaryHeaderCacheKey {
+    fn for_path(canonical: &Path) -> Option<Self> {
+        let meta = canonical.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                path: canonical.to_path_buf(),
+                len: meta.len(),
+                mtime_secs: mtime.as_secs(),
+                mtime_nanos: mtime.subsec_nanos(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_secs: meta.ctime(),
+                ctime_nanos: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                path: canonical.to_path_buf(),
+                len: meta.len(),
+                mtime_secs: mtime.as_secs(),
+                mtime_nanos: mtime.subsec_nanos(),
+            })
+        }
+    }
+}
+
+/// Cached variant of [`binary_target`] keyed by canonical path and file identity
+/// metadata so repeated checks avoid re-opening and re-parsing the binary header.
+pub(crate) fn binary_target_cached(canonical: &Path) -> Option<BinaryTarget> {
+    static CACHE: OnceLock<Mutex<HashMap<BinaryHeaderCacheKey, Option<BinaryTarget>>>> =
+        OnceLock::new();
+    let Some(key) = BinaryHeaderCacheKey::for_path(canonical) else {
+        return binary_target(canonical);
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .copied()
+    {
+        return hit;
+    }
+    let parsed = binary_target(canonical);
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    guard.insert(key, parsed);
+    parsed
 }
 
 /// The host's C library: the one its shell is linked against. A loader that is
@@ -198,6 +284,60 @@ fn mach_o_arch(cpu_type: u32) -> Option<&'static str> {
     }
 }
 
+fn mach_o_fat_target(
+    file: &mut File,
+    header: &[u8],
+    wide: bool,
+    little: bool,
+) -> Option<BinaryTarget> {
+    let endian = Endian { little };
+    let count = usize::try_from(endian.u32(header.get(4..8)?)?).ok()?;
+    if count == 0 || count > MAX_FAT_ARCH_ENTRIES {
+        return None;
+    }
+    let entry_size: u64 = if wide { 32 } else { 20 };
+    let mut slices = Vec::with_capacity(count);
+    let mut entry = [0_u8; 32];
+    let entry_slice = &mut entry[..entry_size as usize];
+    for index in 0..count {
+        let offset = 8_u64 + (index as u64) * entry_size;
+        read_at(file, offset, entry_slice)?;
+        if let Some(arch) = mach_o_arch(endian.u32(entry_slice)?)
+            && !slices.contains(&arch)
+        {
+            slices.push(arch);
+        }
+    }
+    let arch = mach_o_fat_arch_for_host(
+        &slices,
+        std::env::consts::ARCH,
+        lpm_common::platform::translated_by_rosetta(),
+    )?;
+    Some(BinaryTarget { arch, libc: None })
+}
+
+fn mach_o_fat_arch_for_host(
+    slices: &[&'static str],
+    host_arch: &str,
+    translated_by_rosetta: bool,
+) -> Option<&'static str> {
+    match slices {
+        [] => None,
+        [only] => Some(*only),
+        many => {
+            if translated_by_rosetta && many.contains(&"x86_64") {
+                Some("x86_64")
+            } else if let Some(exact) = many.iter().copied().find(|arch| *arch == host_arch) {
+                Some(exact)
+            } else if host_arch == "aarch64" && many.contains(&"x86_64") {
+                Some("x86_64")
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn pe_target(file: &mut File, header: &[u8]) -> Option<BinaryTarget> {
     let signature_offset = u64::from(u32::from_le_bytes(header.get(0x3c..0x40)?.try_into().ok()?));
     let mut signature = [0_u8; 6];
@@ -291,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn mach_o_names_its_architecture_and_a_universal_binary_does_not() {
+    fn mach_o_names_its_architecture_and_empty_fat_header_returns_none() {
         let dir = tempfile::tempdir().unwrap();
         let mut arm = vec![0_u8; 32];
         arm[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
@@ -309,6 +449,41 @@ mod tests {
             Some("x86_64")
         );
         assert_eq!(binary_target(&write(dir.path(), "fat", &universal)), None);
+    }
+
+    #[test]
+    fn fat_mach_o_resolves_single_slice_and_universal_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        // Big-endian fat_header (0xcafebabe) + 1 fat_arch entry (20 bytes) for x86_64.
+        let mut single_intel = Vec::new();
+        single_intel.extend_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        single_intel.extend_from_slice(&1_u32.to_be_bytes());
+        single_intel.extend_from_slice(&0x0100_0007_u32.to_be_bytes());
+        single_intel.extend_from_slice(&[0_u8; 16]);
+        assert_eq!(
+            binary_target(&write(dir.path(), "fat-intel", &single_intel)).map(|t| t.arch),
+            Some("x86_64")
+        );
+
+        // Big-endian fat_header with both arm64 and x86_64 slices.
+        let mut dual = Vec::new();
+        dual.extend_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        dual.extend_from_slice(&2_u32.to_be_bytes());
+        dual.extend_from_slice(&0x0100_000c_u32.to_be_bytes());
+        dual.extend_from_slice(&[0_u8; 16]);
+        dual.extend_from_slice(&0x0100_0007_u32.to_be_bytes());
+        dual.extend_from_slice(&[0_u8; 16]);
+        let resolved = binary_target(&write(dir.path(), "fat-dual", &dual)).map(|t| t.arch);
+        if cfg!(target_os = "macos") {
+            let expected = if lpm_common::platform::translated_by_rosetta() {
+                "x86_64"
+            } else {
+                std::env::consts::ARCH
+            };
+            assert_eq!(resolved, Some(expected));
+        } else if matches!(std::env::consts::ARCH, "aarch64" | "x86_64") {
+            assert_eq!(resolved, Some(std::env::consts::ARCH));
+        }
     }
 
     #[test]

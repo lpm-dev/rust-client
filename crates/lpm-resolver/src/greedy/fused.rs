@@ -917,36 +917,6 @@ impl PendingDemandQueue {
     }
 }
 
-fn current_host_npm_os() -> Option<&'static str> {
-    match std::env::consts::OS {
-        "macos" => Some("darwin"),
-        "linux" => Some("linux"),
-        "windows" => Some("win32"),
-        "freebsd" => Some("freebsd"),
-        "openbsd" => Some("openbsd"),
-        "netbsd" => Some("netbsd"),
-        "android" => Some("android"),
-        "solaris" | "illumos" => Some("sunos"),
-        "aix" => Some("aix"),
-        _ => None,
-    }
-}
-
-fn current_host_npm_cpu() -> Option<&'static str> {
-    match std::env::consts::ARCH {
-        "aarch64" => Some("arm64"),
-        "x86_64" => Some("x64"),
-        "x86" => Some("ia32"),
-        "arm" => Some("arm"),
-        "powerpc64" => Some("ppc64"),
-        "s390x" => Some("s390x"),
-        "riscv64" => Some("riscv64"),
-        "loongarch64" => Some("loong64"),
-        "mips64" => Some("mips64el"),
-        _ => None,
-    }
-}
-
 fn is_likely_foreign_platform_package_for_host(
     name: &str,
     host_os: Option<&str>,
@@ -1000,7 +970,8 @@ fn is_likely_foreign_platform_package_for_host(
 
 #[inline]
 fn is_likely_foreign_platform_package(name: &str) -> bool {
-    is_likely_foreign_platform_package_for_host(name, current_host_npm_os(), current_host_npm_cpu())
+    let target = lpm_common::platform::TargetPlatform::effective();
+    is_likely_foreign_platform_package_for_host(name, Some(target.os), Some(target.cpu))
 }
 
 const MAX_PREFETCHED_READY_CACHE: usize = 256;

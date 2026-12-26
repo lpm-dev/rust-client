@@ -524,19 +524,26 @@ impl BuildCacheInvocation {
             return None;
         }
         let trusted_toolchain_environment = trusted_toolchain_environment(environment, project_dir);
-        let Some(runtime) = detect_node_runtime(&trusted_toolchain_environment, project_dir) else {
+        let lpm_root = lpm_common::LpmRoot::from_env().ok();
+        let runtime_cache_dir = lpm_root
+            .as_ref()
+            .map(|root| root.cache_metadata().join("native-runtimes/v1"));
+        let Some(probed) = detect_node_runtime(
+            &trusted_toolchain_environment,
+            project_dir,
+            runtime_cache_dir.as_deref(),
+        ) else {
             debug_bypass("Node runtime fingerprint unavailable");
             return None;
         };
-        let platform = PlatformTuple::current();
+        let ProbedNodeRuntime {
+            mut runtime,
+            mut platform,
+        } = probed;
+        apply_abi_target_env_overrides(environment, &mut runtime, &mut platform);
         Some(Self {
             dependency_closure_index: LockfileClosureIndex::from_lockfile(lockfile),
-            platform: BuildPlatformFingerprint {
-                os: platform.os,
-                architecture: platform.cpu,
-                libc: platform.libc.unwrap_or_default(),
-                cpu_features_hash: cpu_features_hash(),
-            },
+            platform,
             runtime,
             sandbox: BuildSandboxFingerprint {
                 mode: "enforce".into(),
@@ -548,9 +555,7 @@ impl BuildCacheInvocation {
             environment: environment.clone(),
             trusted_toolchain_environment,
             project_dir: project_dir.to_path_buf(),
-            toolchain_cache: lpm_common::LpmRoot::from_env()
-                .ok()
-                .map(ToolchainFingerprintCache::from_lpm_root),
+            toolchain_cache: lpm_root.map(ToolchainFingerprintCache::from_lpm_root),
             native_toolchain_hash: OnceLock::new(),
             dependency_input_hashes: Mutex::new(HashMap::new()),
         })
@@ -977,17 +982,200 @@ pub(super) fn read_v2_graph_key_digest(package_dir: &Path) -> Option<String> {
     (node_modules_dir.join(&metadata.name) == package_dir).then_some(metadata.graph_key_digest_hex)
 }
 
+const RUNTIME_CACHE_SCHEMA: u32 = 2;
+const RUNTIME_CACHE_MAX_BYTES: u64 = 8 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CachedNodeRuntimeRecord {
+    schema: u32,
+    executable_identity: String,
+    host_context: String,
+    version: String,
+    modules_abi: String,
+    napi: String,
+    engine: String,
+    executable_hash: String,
+    os: String,
+    architecture: String,
+    libc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbedNodeRuntime {
+    runtime: BuildRuntimeFingerprint,
+    platform: BuildPlatformFingerprint,
+}
+
+fn runtime_cache_host_context(binary_header: Option<lpm_runtime::BinaryTarget>) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        std::env::consts::ARCH,
+        lpm_common::platform::translated_by_rosetta(),
+        binary_header.map_or("unknown", |t| t.arch),
+        binary_header.and_then(|t| t.libc).unwrap_or("-"),
+    )
+}
+
+fn runtime_cache_entry_path(
+    cache_dir: &Path,
+    executable_identity: &str,
+    host_context: &str,
+) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lpm-build-runtime-cache-v2\0");
+    hasher.update(executable_identity.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(host_context.as_bytes());
+    cache_dir.join(format!("{}.json", hex::encode(hasher.finalize())))
+}
+
+fn read_cached_node_runtime(
+    cache_dir: &Path,
+    executable_identity: &str,
+    host_context: &str,
+) -> Option<ProbedNodeRuntime> {
+    let path = runtime_cache_entry_path(cache_dir, executable_identity, host_context);
+    let content =
+        lpm_common::read_text_file_capped_nofollow(&path, RUNTIME_CACHE_MAX_BYTES).ok()?;
+    let record: CachedNodeRuntimeRecord = serde_json::from_str(&content).ok()?;
+    if record.schema != RUNTIME_CACHE_SCHEMA
+        || record.executable_identity != executable_identity
+        || record.host_context != host_context
+    {
+        return None;
+    }
+    Some(ProbedNodeRuntime {
+        runtime: BuildRuntimeFingerprint {
+            runtime: "node".into(),
+            version: record.version,
+            modules_abi: record.modules_abi,
+            napi: record.napi,
+            engine: record.engine,
+            executable_hash: record.executable_hash,
+        },
+        platform: BuildPlatformFingerprint {
+            os: record.os,
+            architecture: record.architecture,
+            libc: record.libc,
+            cpu_features_hash: cpu_features_hash(),
+        },
+    })
+}
+
+fn write_cached_node_runtime(
+    cache_dir: &Path,
+    executable_identity: &str,
+    host_context: &str,
+    probed: &ProbedNodeRuntime,
+) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let path = runtime_cache_entry_path(cache_dir, executable_identity, host_context);
+    let record = CachedNodeRuntimeRecord {
+        schema: RUNTIME_CACHE_SCHEMA,
+        executable_identity: executable_identity.to_owned(),
+        host_context: host_context.to_owned(),
+        version: probed.runtime.version.clone(),
+        modules_abi: probed.runtime.modules_abi.clone(),
+        napi: probed.runtime.napi.clone(),
+        engine: probed.runtime.engine.clone(),
+        executable_hash: probed.runtime.executable_hash.clone(),
+        os: probed.platform.os.clone(),
+        architecture: probed.platform.architecture.clone(),
+        libc: probed.platform.libc.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&record) {
+        let _ = lpm_common::write_file_atomic(&path, bytes);
+    }
+}
+
+fn apply_abi_target_env_overrides(
+    environment: &super::sandbox_env::ChildEnvironment,
+    runtime: &mut BuildRuntimeFingerprint,
+    platform: &mut BuildPlatformFingerprint,
+) {
+    let lookup = |name: &str| -> Option<String> {
+        if let Some(exact) = environment.get(OsStr::new(name)) {
+            let trimmed = exact.to_string_lossy().trim().to_owned();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        let mut matches: Vec<(&OsStr, &OsStr)> = environment
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+            .collect();
+        matches.sort_unstable_by_key(|(key, _)| key.as_encoded_bytes());
+        matches
+            .into_iter()
+            .map(|(_, value)| value.to_string_lossy().trim().to_owned())
+            .find(|value| !value.is_empty())
+    };
+    if let Some(target_platform) =
+        lookup("npm_config_target_platform").or_else(|| lookup("npm_config_platform"))
+    {
+        platform.os = target_platform;
+    }
+    if let Some(target_arch) =
+        lookup("npm_config_target_arch").or_else(|| lookup("npm_config_arch"))
+    {
+        platform.architecture = target_arch;
+    }
+    if let Some(target_libc) =
+        lookup("npm_config_target_libc").or_else(|| lookup("npm_config_libc"))
+    {
+        platform.libc = target_libc;
+    }
+
+    const ABI_OVERRIDE_VARS: &[&str] = &[
+        "npm_config_runtime",
+        "npm_config_target",
+        "npm_config_disturl",
+        "npm_config_build_from_source",
+        "ELECTRON_VERSION",
+        "ELECTRON_CUSTOM_VERSION",
+    ];
+    let mut abi_records = Vec::new();
+    for &name in ABI_OVERRIDE_VARS {
+        if let Some(value) = lookup(name) {
+            abi_records.push(format!("{name}={value}"));
+        }
+    }
+    if !abi_records.is_empty() {
+        let digest = hash_records(abi_records.iter().map(String::as_bytes));
+        runtime.runtime = format!("{}+abi:{digest}", runtime.runtime);
+    }
+}
+
 fn detect_node_runtime(
     environment: &super::sandbox_env::ChildEnvironment,
     project_dir: &Path,
-) -> Option<BuildRuntimeFingerprint> {
+    runtime_cache_dir: Option<&Path>,
+) -> Option<ProbedNodeRuntime> {
     let executable = resolve_trusted_executable("node", environment, project_dir)?;
+    let binary_header =
+        lpm_runtime::effective_runtime::binary_target_for_path(&executable.canonical_target);
+    let cacheable_binary = binary_header.is_some()
+        && lpm_runtime::effective_runtime::is_self_contained_native_node_binary(
+            &executable.canonical_target,
+        );
+    let host_context = runtime_cache_host_context(binary_header);
+    if cacheable_binary
+        && let Some(cache_dir) = runtime_cache_dir
+        && let Some(cached) =
+            read_cached_node_runtime(cache_dir, &executable.identity, &host_context)
+    {
+        return Some(cached);
+    }
+
     let probe_environment = toolchain_probe_environment(environment);
     let output = run_bounded_toolchain_probe(
         &executable.invocation_path,
         &[
             "-p",
-            "JSON.stringify({version:process.version,modules:process.versions.modules||'',napi:process.versions.napi||'',engine:process.versions.v8||'',execPath:process.execPath})",
+            "JSON.stringify({version:process.version,modules:process.versions.modules||'',napi:process.versions.napi||'',engine:process.versions.v8||'',execPath:process.execPath,platform:process.platform||'',arch:process.arch||''})",
         ],
         &probe_environment,
     )?;
@@ -998,19 +1186,65 @@ fn detect_node_runtime(
         return None;
     }
     let value: serde_json::Value = serde_json::from_slice(&output.stdout.retained).ok()?;
-    let executable = PathBuf::from(value.get("execPath")?.as_str()?);
-    Some(BuildRuntimeFingerprint {
-        runtime: "node".into(),
-        version: value
-            .get("version")?
-            .as_str()?
-            .trim_start_matches('v')
-            .into(),
-        modules_abi: value.get("modules")?.as_str()?.into(),
-        napi: value.get("napi")?.as_str()?.into(),
-        engine: value.get("engine")?.as_str()?.into(),
-        executable_hash: runtime_executable_identity(&executable).ok()?,
-    })
+    let exec_path = PathBuf::from(value.get("execPath")?.as_str()?);
+    let exec_header = lpm_runtime::effective_runtime::binary_target_for_path(&exec_path);
+    let fallback_platform = PlatformTuple::current();
+    let os = value
+        .get("platform")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(fallback_platform.os);
+    let architecture = value
+        .get("arch")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            exec_header
+                .and_then(|target| lpm_common::platform::rust_arch_to_npm_cpu(target.arch))
+                .map(str::to_owned)
+        })
+        .unwrap_or(fallback_platform.cpu);
+    let libc = if os == "linux" {
+        exec_header
+            .and_then(|target| target.libc)
+            .map(str::to_owned)
+            .or(fallback_platform.libc)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let probed = ProbedNodeRuntime {
+        runtime: BuildRuntimeFingerprint {
+            runtime: "node".into(),
+            version: value
+                .get("version")?
+                .as_str()?
+                .trim_start_matches('v')
+                .into(),
+            modules_abi: value.get("modules")?.as_str()?.into(),
+            napi: value.get("napi")?.as_str()?.into(),
+            engine: value.get("engine")?.as_str()?.into(),
+            executable_hash: runtime_executable_identity(&exec_path).ok()?,
+        },
+        platform: BuildPlatformFingerprint {
+            os,
+            architecture,
+            libc,
+            cpu_features_hash: cpu_features_hash(),
+        },
+    };
+    if cacheable_binary
+        && let Some(cache_dir) = runtime_cache_dir
+        && exec_path
+            .canonicalize()
+            .ok()
+            .is_some_and(|canonical_exec| canonical_exec == executable.canonical_target)
+    {
+        write_cached_node_runtime(cache_dir, &executable.identity, &host_context, &probed);
+    }
+    Some(probed)
 }
 
 #[cfg(test)]
@@ -1125,6 +1359,7 @@ fn is_project_controlled_path(path: &Path, project_dir: &Path) -> bool {
 #[derive(Clone)]
 struct TrustedExecutable {
     invocation_path: PathBuf,
+    canonical_target: PathBuf,
     identity: String,
 }
 
@@ -1140,9 +1375,11 @@ fn resolve_trusted_executable(
     {
         return None;
     }
+    let identity = runtime_executable_identity(&canonical_target).ok()?;
     Some(TrustedExecutable {
         invocation_path,
-        identity: runtime_executable_identity(&canonical_target).ok()?,
+        canonical_target,
+        identity,
     })
 }
 
@@ -3073,5 +3310,127 @@ mod tests {
             mutated_first,
             "invalidated directory must be re-hashed on next layer"
         );
+    }
+
+    #[test]
+    fn build_cache_key_separates_electron_and_cross_target_abi_environment_variables() {
+        let base_runtime = BuildRuntimeFingerprint {
+            runtime: "node".into(),
+            version: "22.11.0".into(),
+            modules_abi: "127".into(),
+            napi: "10".into(),
+            engine: "12.4".into(),
+            executable_hash: "node-exec".into(),
+        };
+        let base_platform = BuildPlatformFingerprint {
+            os: "darwin".into(),
+            architecture: "arm64".into(),
+            libc: String::new(),
+            cpu_features_hash: "cpu".into(),
+        };
+
+        let mut plain_runtime = base_runtime.clone();
+        let mut plain_platform = base_platform.clone();
+        apply_abi_target_env_overrides(&HashMap::new(), &mut plain_runtime, &mut plain_platform);
+        assert_eq!(plain_runtime.runtime, "node");
+        assert_eq!(plain_platform.architecture, "arm64");
+
+        let mut electron_env: super::super::sandbox_env::ChildEnvironment = HashMap::new();
+        electron_env.insert("npm_config_runtime".into(), "electron".into());
+        electron_env.insert("npm_config_target".into(), "33.2.0".into());
+        electron_env.insert("npm_config_arch".into(), "x64".into());
+        let mut electron_runtime = base_runtime.clone();
+        let mut electron_platform = base_platform.clone();
+        apply_abi_target_env_overrides(
+            &electron_env,
+            &mut electron_runtime,
+            &mut electron_platform,
+        );
+        assert_ne!(electron_runtime.runtime, plain_runtime.runtime);
+        assert_eq!(electron_platform.architecture, "x64");
+
+        let mut electron_v34_env = electron_env.clone();
+        electron_v34_env.insert("npm_config_target".into(), "34.0.0".into());
+        let mut electron_v34_runtime = base_runtime;
+        let mut electron_v34_platform = base_platform;
+        apply_abi_target_env_overrides(
+            &electron_v34_env,
+            &mut electron_v34_runtime,
+            &mut electron_v34_platform,
+        );
+        assert_ne!(electron_v34_runtime.runtime, electron_runtime.runtime);
+    }
+
+    #[test]
+    fn build_cache_runtime_disk_snapshot_round_trips_probed_platform_and_invalidates_on_identity_change()
+     {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let probed = ProbedNodeRuntime {
+            runtime: BuildRuntimeFingerprint {
+                runtime: "node".into(),
+                version: "22.11.0".into(),
+                modules_abi: "127".into(),
+                napi: "10".into(),
+                engine: "12.4".into(),
+                executable_hash: "exec-hash-x64".into(),
+            },
+            platform: BuildPlatformFingerprint {
+                os: "darwin".into(),
+                architecture: "x64".into(),
+                libc: String::new(),
+                cpu_features_hash: cpu_features_hash(),
+            },
+        };
+        write_cached_node_runtime(
+            cache_dir.path(),
+            "id-x64-v1",
+            "aarch64:true:x86_64:-",
+            &probed,
+        );
+
+        let hit = read_cached_node_runtime(cache_dir.path(), "id-x64-v1", "aarch64:true:x86_64:-")
+            .expect("disk cache must hit on matching executable identity and host context");
+        assert_eq!(hit.platform.architecture, "x64");
+        assert_eq!(hit.runtime.modules_abi, "127");
+        assert!(
+            read_cached_node_runtime(cache_dir.path(), "id-x64-v2", "aarch64:true:x86_64:-")
+                .is_none(),
+            "different executable identity must miss cache"
+        );
+        assert!(
+            read_cached_node_runtime(cache_dir.path(), "id-x64-v1", "aarch64:false:aarch64:-")
+                .is_none(),
+            "different Rosetta/native host context must miss cache for universal binaries"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_cache_platform_uses_probed_node_arch_instead_of_host_tuple() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let project_dir = tempfile::tempdir().unwrap();
+        let opposite_arch = if cfg!(target_arch = "aarch64") {
+            "x64"
+        } else {
+            "arm64"
+        };
+        let node_script = bin_dir.path().join("node");
+        let body = format!(
+            "#!/bin/sh\nprintf '{{\"version\":\"v22.9.0\",\"modules\":\"127\",\"napi\":\"10\",\"engine\":\"12.4\",\"execPath\":\"{}\",\"platform\":\"darwin\",\"arch\":\"{}\"}}'\n",
+            node_script.display(),
+            opposite_arch
+        );
+        std::fs::write(&node_script, body).unwrap();
+        std::fs::set_permissions(&node_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env: super::super::sandbox_env::ChildEnvironment = HashMap::new();
+        env.insert("PATH".into(), bin_dir.path().as_os_str().to_os_string());
+        let probed = detect_node_runtime(&env, project_dir.path(), None)
+            .expect("synthetic node probe should succeed");
+        assert_eq!(probed.platform.os, "darwin");
+        assert_eq!(probed.platform.architecture, opposite_arch);
+        assert_eq!(probed.runtime.version, "22.9.0");
     }
 }

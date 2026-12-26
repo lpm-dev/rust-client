@@ -29,15 +29,28 @@ pub struct PlatformTuple {
 }
 
 impl PlatformTuple {
-    /// Detect the running host's platform tuple.
+    /// Detect the effective target platform tuple (the active Node runtime's
+    /// platform when scoped during install, else the running host).
     ///
     /// On non-Linux hosts the libc slot is `None`. On Linux it's the
-    /// runtime-probed flavor from [`lpm_common::platform::detect_libc`].
+    /// runtime-probed flavor from [`lpm_common::platform::TargetPlatform::effective`].
     pub fn current() -> Self {
+        let target = lpm_common::platform::TargetPlatform::effective();
         Self {
-            os: detect_os().to_string(),
-            cpu: detect_cpu().to_string(),
-            libc: lpm_common::platform::detect_libc().map(str::to_string),
+            os: target.os.to_string(),
+            cpu: target.cpu.to_string(),
+            libc: target.libc.map(str::to_string),
+        }
+    }
+
+    /// Detect the running LPM binary's host platform tuple, ignoring any
+    /// scoped runtime override.
+    pub fn host() -> Self {
+        let target = lpm_common::platform::TargetPlatform::host();
+        Self {
+            os: target.os.to_string(),
+            cpu: target.cpu.to_string(),
+            libc: target.libc.map(str::to_string),
         }
     }
 
@@ -50,36 +63,6 @@ impl PlatformTuple {
             cpu: cpu.into(),
             libc,
         }
-    }
-}
-
-fn detect_os() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "darwin"
-    } else if cfg!(target_os = "linux") {
-        "linux"
-    } else if cfg!(target_os = "windows") {
-        "win32"
-    } else if cfg!(target_os = "freebsd") {
-        "freebsd"
-    } else {
-        // Unknown host. The graph key still hashes a stable string so two
-        // installs on the same unsupported OS produce the same key.
-        std::env::consts::OS
-    }
-}
-
-fn detect_cpu() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else if cfg!(target_arch = "x86_64") {
-        "x64"
-    } else if cfg!(target_arch = "arm") {
-        "arm"
-    } else if cfg!(target_arch = "x86") {
-        "ia32"
-    } else {
-        std::env::consts::ARCH
     }
 }
 
