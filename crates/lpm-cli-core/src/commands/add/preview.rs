@@ -49,6 +49,7 @@ pub(super) struct PreviewState {
     // Preview leaves version resolution to install, but earlier source declarations protect shared names.
     dependency_owners: HashSet<String>,
     observed: BTreeMap<PathBuf, Option<String>>,
+    mutated_relink_targets: HashSet<(String, PathBuf)>,
     pub packages: Vec<PackagePreview>,
 }
 
@@ -429,8 +430,19 @@ pub(super) fn plan_package(
                 && let Some(prev_act) = prev_f.action
                 && let Some(my_l) = prev_layer
             {
-                super::validate_previous_file_provenance(
-                    project,
+                let validate_preview_provenance = |mutated: &HashSet<(String, PathBuf)>,
+                                                   pkg_key: &str,
+                                                   path: &Path,
+                                                   file: &AddedSourceFile|
+                 -> Result<(), LpmError> {
+                    if mutated.contains(&(pkg_key.to_string(), path.to_path_buf())) {
+                        return Ok(());
+                    }
+                    super::validate_previous_file_provenance(project, pkg_key, path, file)
+                        .map(|_| ())
+                };
+                validate_preview_provenance(
+                    &preview.mutated_relink_targets,
                     &key,
                     prev_manifest_path,
                     prev_f,
@@ -478,22 +490,48 @@ pub(super) fn plan_package(
                             .iter()
                             .find(|&&i| others[i].3 == AddedSourceFileAction::Create)
                         {
-                            super::validate_previous_file_provenance(
-                                project,
+                            validate_preview_provenance(
+                                &preview.mutated_relink_targets,
                                 &others[peer_i].0,
                                 &others[peer_i].1,
                                 &others[peer_i].5,
                             )?;
+                            if let Some(dst) = state
+                                .packages
+                                .get_mut(&others[peer_i].0)
+                                .and_then(|r| r.files.get_mut(&others[peer_i].1))
+                            {
+                                dst.action = Some(AddedSourceFileAction::Overwrite);
+                                dst.backup_path = Some(added_sources_state::backup_path_for_file(
+                                    &others[peer_i].0,
+                                    &others[peer_i].1,
+                                ));
+                                dst.backup_digest = prev_f.backup_digest.clone();
+                                dst.backup_mode = prev_f.backup_mode;
+                                preview
+                                    .mutated_relink_targets
+                                    .insert((others[peer_i].0.clone(), others[peer_i].1.clone()));
+                            }
                         } else if let Some(&peer_i) = same_layer_peers.iter().find(|&&i| {
                             others[i].3 == AddedSourceFileAction::Overwrite
                                 && others[i].4 == prev_f.backup_digest
                         }) {
-                            super::validate_previous_file_provenance(
-                                project,
+                            validate_preview_provenance(
+                                &preview.mutated_relink_targets,
                                 &others[peer_i].0,
                                 &others[peer_i].1,
                                 &others[peer_i].5,
                             )?;
+                            if let Some(dst) = state
+                                .packages
+                                .get_mut(&others[peer_i].0)
+                                .and_then(|r| r.files.get_mut(&others[peer_i].1))
+                            {
+                                dst.backup_mode = prev_f.backup_mode.or(dst.backup_mode);
+                                preview
+                                    .mutated_relink_targets
+                                    .insert((others[peer_i].0.clone(), others[peer_i].1.clone()));
+                            }
                         } else {
                             return Err(LpmError::SourcePackage(format!(
                                 "source state has conflicting overwrite backups at the same layer for '{}'",
@@ -523,16 +561,55 @@ pub(super) fn plan_package(
                     }
                     if next_overwrites.len() == 1 {
                         let succ_i = next_overwrites[0];
-                        if others[succ_i].4 == prev_f.installed_digest
-                            || (prev_act == AddedSourceFileAction::Overwrite
-                                && others[succ_i].4 == prev_f.backup_digest)
-                        {
-                            super::validate_previous_file_provenance(
-                                project,
+                        if others[succ_i].4 == prev_f.installed_digest {
+                            validate_preview_provenance(
+                                &preview.mutated_relink_targets,
                                 &others[succ_i].0,
                                 &others[succ_i].1,
                                 &others[succ_i].5,
                             )?;
+                            if let Some(dst) = state
+                                .packages
+                                .get_mut(&others[succ_i].0)
+                                .and_then(|r| r.files.get_mut(&others[succ_i].1))
+                            {
+                                if prev_act == AddedSourceFileAction::Create {
+                                    dst.action = Some(AddedSourceFileAction::Create);
+                                    dst.backup_path = None;
+                                    dst.backup_digest = None;
+                                    dst.backup_mode = None;
+                                } else {
+                                    let same_bak = dst.backup_digest == prev_f.backup_digest;
+                                    dst.backup_digest = prev_f.backup_digest.clone();
+                                    dst.backup_mode = if same_bak {
+                                        prev_f.backup_mode.or(dst.backup_mode)
+                                    } else {
+                                        prev_f.backup_mode
+                                    };
+                                }
+                                preview
+                                    .mutated_relink_targets
+                                    .insert((others[succ_i].0.clone(), others[succ_i].1.clone()));
+                            }
+                        } else if prev_act == AddedSourceFileAction::Overwrite
+                            && others[succ_i].4 == prev_f.backup_digest
+                        {
+                            validate_preview_provenance(
+                                &preview.mutated_relink_targets,
+                                &others[succ_i].0,
+                                &others[succ_i].1,
+                                &others[succ_i].5,
+                            )?;
+                            if let Some(dst) = state
+                                .packages
+                                .get_mut(&others[succ_i].0)
+                                .and_then(|r| r.files.get_mut(&others[succ_i].1))
+                            {
+                                dst.backup_mode = prev_f.backup_mode.or(dst.backup_mode);
+                                preview
+                                    .mutated_relink_targets
+                                    .insert((others[succ_i].0.clone(), others[succ_i].1.clone()));
+                            }
                         }
                     } else if prev_act == AddedSourceFileAction::Overwrite
                         && let Some(peer_i) = others
@@ -544,12 +621,28 @@ pub(super) fn plan_package(
                             .min_by(|(_, a), (_, b)| (&a.0, &a.1).cmp(&(&b.0, &b.1)))
                             .map(|(i, _)| i)
                     {
-                        super::validate_previous_file_provenance(
-                            project,
+                        validate_preview_provenance(
+                            &preview.mutated_relink_targets,
                             &others[peer_i].0,
                             &others[peer_i].1,
                             &others[peer_i].5,
                         )?;
+                        if let Some(dst) = state
+                            .packages
+                            .get_mut(&others[peer_i].0)
+                            .and_then(|r| r.files.get_mut(&others[peer_i].1))
+                        {
+                            dst.action = Some(AddedSourceFileAction::Overwrite);
+                            dst.backup_path = Some(added_sources_state::backup_path_for_file(
+                                &others[peer_i].0,
+                                &others[peer_i].1,
+                            ));
+                            dst.backup_digest = prev_f.backup_digest.clone();
+                            dst.backup_mode = prev_f.backup_mode;
+                            preview
+                                .mutated_relink_targets
+                                .insert((others[peer_i].0.clone(), others[peer_i].1.clone()));
+                        }
                     }
                 }
             } else if !needs_relink

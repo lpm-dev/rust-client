@@ -1829,6 +1829,13 @@ fn plan_file_removals(
                     if all_same_backup && file.backup_mode.is_some() {
                         for (peer_pkg, peer_path, peer_file) in &active_others {
                             if peer_file.backup_mode.is_none() {
+                                let _ = validate_file_record(
+                                    project_dir,
+                                    peer_pkg,
+                                    peer_path,
+                                    peer_file,
+                                    pending_backup_sources,
+                                )?;
                                 transfers.push((
                                     peer_pkg.clone(),
                                     peer_path.clone(),
@@ -2336,6 +2343,13 @@ fn plan_file_removals(
                     if shared && all_others_same_backup && file.backup_mode.is_some() {
                         for (peer_pkg, peer_path, peer_file) in &physical_others {
                             if peer_file.backup_mode.is_none() {
+                                let _ = validate_file_record(
+                                    project_dir,
+                                    peer_pkg,
+                                    peer_path,
+                                    peer_file,
+                                    pending_backup_sources,
+                                )?;
                                 transfers.push((
                                     peer_pkg.clone(),
                                     peer_path.clone(),

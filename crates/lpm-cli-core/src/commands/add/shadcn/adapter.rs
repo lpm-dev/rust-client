@@ -2875,6 +2875,25 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                             if old_manifest_path != &kept_path {
                                 migrated_from_by_item[item_idx]
                                     .insert(kept_path.clone(), old_manifest_path.clone());
+                                if !shadowed_by_other_overwrite {
+                                    for (other_key, other_path) in &top_layer_matching_other_owners
+                                    {
+                                        if other_path != &kept_path
+                                            && let Some(other_digest) = added_sources_state
+                                                .packages
+                                                .get(other_key)
+                                                .and_then(|r| r.files.get(other_path))
+                                                .and_then(|f| f.installed_digest.clone())
+                                        {
+                                            co_owner_digest_updates.push((
+                                                other_key.clone(),
+                                                other_path.clone(),
+                                                kept_path.clone(),
+                                                other_digest,
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                             let adopted = transfer_file_provenance(
                                 &project_root_canonical,
@@ -3155,7 +3174,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         .map(|(i, _)| i)
                         .collect();
                     same_layer_peers.sort_by(|&a, &b| {
-                        other_owners_on_file[a].1.cmp(&other_owners_on_file[b].1)
+                        (&other_owners_on_file[a].1, &other_owners_on_file[a].2)
+                            .cmp(&(&other_owners_on_file[b].1, &other_owners_on_file[b].2))
                     });
                     if !same_layer_peers.is_empty() {
                         match prev.action.expect("checked above") {
@@ -8539,7 +8559,7 @@ pub(crate) fn backfill_layers_for_touched_files(
             }
 
             let is_non_default_backup_mode =
-                |mode: Option<u32>| mode.is_some_and(|m| (m & 0o777) != 0o644);
+                |mode: Option<u32>| mode.is_some_and(|m| (m & 0o7777) != 0o644);
 
             let mut layered_by_num: std::collections::BTreeMap<u64, Vec<EntryRef>> =
                 std::collections::BTreeMap::new();
@@ -8617,13 +8637,31 @@ pub(crate) fn backfill_layers_for_touched_files(
                 }
             }
             let max_pinned_layer = units.iter().filter_map(|u| u.existing_layer).max();
+            let mut pinned_needs_unlayered_producer: HashSet<String> = HashSet::new();
+            {
+                let mut prev_pinned_inst: Option<&str> = None;
+                for u in &units {
+                    if u.existing_layer.is_some() {
+                        if let Some(ref bd) = u.backup_digest
+                            && prev_pinned_inst != Some(bd.as_str())
+                        {
+                            pinned_needs_unlayered_producer.insert(bd.clone());
+                        }
+                        prev_pinned_inst = u.installed_digest.as_deref();
+                    }
+                }
+            }
             let mut departing_by_backup: HashMap<String, Vec<usize>> = HashMap::new();
             let mut departing_produces_live: HashSet<String> = HashSet::new();
+            let mut unlayered_departing_consumes: HashSet<String> = HashSet::new();
             for (idx, u) in units.iter().enumerate() {
                 if let Some(ref bd) = u.backup_digest
                     && u.installed_digest.as_deref() != Some(bd.as_str())
                 {
                     departing_by_backup.entry(bd.clone()).or_default().push(idx);
+                    if u.existing_layer.is_none() {
+                        unlayered_departing_consumes.insert(bd.clone());
+                    }
                     if (u.existing_layer.is_none() || u.existing_layer == max_pinned_layer)
                         && let Some(ref id) = u.installed_digest
                     {
@@ -8714,7 +8752,22 @@ pub(crate) fn backfill_layers_for_touched_files(
                 for (idx, u) in units.iter().enumerate() {
                     let d = &u.installed_digest;
                     let layer_key = u.existing_layer.unwrap_or(0);
+                    let live_mixed_buried = *d == disk_digest
+                        && max_pinned_layer.is_some()
+                        && (u.existing_layer.is_some_and(|l| Some(l) < max_pinned_layer)
+                            || (u.existing_layer == max_pinned_layer
+                                && d.as_deref().is_some_and(|dig| {
+                                    unlayered_departing_consumes.contains(dig)
+                                }))
+                            || (u.existing_layer.is_none()
+                                && u.backup_digest.is_some()
+                                && d.as_deref().is_some_and(|dig| {
+                                    pinned_needs_unlayered_producer.contains(dig)
+                                })));
                     if u.backup_digest.is_none() {
+                        if live_mixed_buried {
+                            continue;
+                        }
                         let replace = best_pure_create_by_digest.get(d).is_none_or(|&prev| {
                             layer_key >= units[prev].existing_layer.unwrap_or(0)
                         });
@@ -8723,22 +8776,15 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                         continue;
                     }
+                    if live_mixed_buried {
+                        continue;
+                    }
                     if u.backup_digest == *d && u.all_native {
                         continue;
                     }
                     let other_consumes_d = d
                         .as_deref()
                         .is_some_and(|dig| departing_by_backup.contains_key(dig));
-                    let overwrite_produces_d = d
-                        .as_deref()
-                        .is_some_and(|dig| departing_produces_live.contains(dig));
-                    if *d == disk_digest
-                        && other_consumes_d
-                        && !overwrite_produces_d
-                        && u.existing_layer.is_some_and(|l| Some(l) < max_pinned_layer)
-                    {
-                        continue;
-                    }
                     if u.backup_digest != *d && other_consumes_d {
                         if let (Some(d_str), Some(bd_str)) =
                             (d.as_deref(), u.backup_digest.as_deref())
@@ -8879,7 +8925,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                 preferred_start: Option<usize>,
                 preferred_end: Option<usize>,
                 allow_split_at_pref: bool,
-                can_reach_target: Option<&[bool]>,
+                reach_hints: Option<(&[bool], &[bool])>,
             ) -> Vec<usize> {
                 if edge_indices.is_empty() {
                     return Vec::new();
@@ -9048,14 +9094,27 @@ pub(crate) fn backfill_layers_for_touched_files(
                             } else if out_deg[lv] > in_deg[lv] {
                                 super_starts.push((lv, out_deg[lv] - in_deg[lv]));
                             }
+                            let edge_tier = |ei: usize| -> u8 {
+                                let Some((can_reach_t, can_reach_d)) = reach_hints else {
+                                    return 0;
+                                };
+                                let v = to_v[ei];
+                                if !can_reach_t[v] {
+                                    0
+                                } else if can_reach_d[v] {
+                                    1
+                                } else {
+                                    2
+                                }
+                            };
                             real_out[lv].sort_by(|&(_, a), &(_, b)| {
                                 (
-                                    u8::from(can_reach_target.is_some_and(|cr| cr[to_v[b]])),
+                                    edge_tier(b),
                                     u8::from(units[b].backup_digest.is_some()),
                                     &units[b].sort_key,
                                 )
                                     .cmp(&(
-                                        u8::from(can_reach_target.is_some_and(|cr| cr[to_v[a]])),
+                                        edge_tier(a),
                                         u8::from(units[a].backup_digest.is_some()),
                                         &units[a].sort_key,
                                     ))
@@ -9065,13 +9124,28 @@ pub(crate) fn backfill_layers_for_touched_files(
                             }
                         }
                         let absent_lv = absent_vid.and_then(|av| global_to_local.get(&av).copied());
+                        let mut dist_from_create = vec![usize::MAX; k];
+                        if let Some(av) = absent_lv {
+                            let mut cq = std::collections::VecDeque::new();
+                            dist_from_create[av] = 0;
+                            cq.push_back(av);
+                            while let Some(v) = cq.pop_front() {
+                                let nd = dist_from_create[v] + 1;
+                                for &(to_lv, _) in &real_out[v] {
+                                    if dist_from_create[to_lv] == usize::MAX {
+                                        dist_from_create[to_lv] = nd;
+                                        cq.push_back(to_lv);
+                                    }
+                                }
+                            }
+                        }
                         super_starts.sort_by(|&(la, _), &(lb, _)| {
                             let ka = (
-                                u8::from(Some(la) != absent_lv),
+                                dist_from_create[la],
                                 real_out[la].last().map(|&(_, ei)| &units[ei].sort_key),
                             );
                             let kb = (
-                                u8::from(Some(lb) != absent_lv),
+                                dist_from_create[lb],
                                 real_out[lb].last().map(|&(_, ei)| &units[ei].sort_key),
                             );
                             kb.cmp(&ka)
@@ -9110,6 +9184,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                         let trail_key = |t: &[usize]| {
                             let first = t[0];
                             (
+                                dist_from_create[global_to_local[&from_v[first]]],
                                 u8::from(units[first].backup_digest.is_some()),
                                 &units[first].sort_key,
                             )
@@ -9156,11 +9231,13 @@ pub(crate) fn backfill_layers_for_touched_files(
                                     for t in other_trails {
                                         result.extend(t);
                                     }
-                                    if prefix.len() > 1 && units[prefix[0]].backup_digest.is_none()
+                                    if let Some(first_reach) =
+                                        prefix.iter().position(|&ei| to_v[ei] == pref_v)
+                                        && first_reach + 1 < prefix.len()
                                     {
-                                        result.push(prefix[0]);
+                                        result.extend_from_slice(&prefix[..=first_reach]);
                                         result.extend_from_slice(suffix);
-                                        result.extend_from_slice(&prefix[1..]);
+                                        result.extend_from_slice(&prefix[first_reach + 1..]);
                                     } else {
                                         result.extend_from_slice(suffix);
                                         result.extend_from_slice(prefix);
@@ -9282,6 +9359,24 @@ pub(crate) fn backfill_layers_for_touched_files(
                                 dead_edges.push(i);
                             }
                         }
+                        let mut live_rev_adj: Vec<Vec<usize>> = vec![Vec::new(); num_v];
+                        let mut can_reach_dead = vec![false; num_v];
+                        let mut dq = std::collections::VecDeque::new();
+                        for &i in &live_edges {
+                            live_rev_adj[to_v[i]].push(from_v[i]);
+                            if !can_reach[to_v[i]] && !can_reach_dead[to_v[i]] {
+                                can_reach_dead[to_v[i]] = true;
+                                dq.push_back(to_v[i]);
+                            }
+                        }
+                        while let Some(v) = dq.pop_front() {
+                            for &p in &live_rev_adj[v] {
+                                if !can_reach_dead[p] {
+                                    can_reach_dead[p] = true;
+                                    dq.push_back(p);
+                                }
+                            }
+                        }
                         let mut combined = decompose_trails_inner(
                             &dead_edges,
                             &slot_units,
@@ -9302,7 +9397,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                             start_vid,
                             Some(tv),
                             out_deg[tv] >= in_deg[tv] && target_on_cycle,
-                            Some(&can_reach),
+                            Some((&can_reach, &can_reach_dead)),
                         ));
                         combined
                     } else {
@@ -9369,21 +9464,22 @@ pub(crate) fn backfill_layers_for_touched_files(
                         by_inst.entry(id).or_default().push(i);
                     }
                 }
-                let forward_reach_multi =
-                    |start_digests: &[&str], assigned: &[Option<usize>]| -> Vec<bool> {
-                        let mut reached = vec![false; m];
+                let forward_reach_edges =
+                    |start_digests: &[&str], assigned: &[Option<usize>]| -> Vec<usize> {
+                        let mut reached = Vec::new();
+                        let mut seen_edges: HashSet<usize> = HashSet::new();
                         let mut visited_digests: HashSet<&str> = HashSet::new();
                         let mut q = std::collections::VecDeque::new();
                         for &sd in start_digests {
-                            if visited_digests.insert(sd) {
+                            if by_bak.contains_key(sd) && visited_digests.insert(sd) {
                                 q.push_back(sd);
                             }
                         }
                         while let Some(cur_d) = q.pop_front() {
                             if let Some(nexts) = by_bak.get(cur_d) {
                                 for &j in nexts {
-                                    if assigned[j].is_none() && !reached[j] {
-                                        reached[j] = true;
+                                    if assigned[j].is_none() && seen_edges.insert(j) {
+                                        reached.push(j);
                                         if let Some(id) = unlayered[j].installed_digest.as_deref()
                                             && visited_digests.insert(id)
                                         {
@@ -9395,21 +9491,22 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                         reached
                     };
-                let backward_reach_multi =
-                    |end_digests: &[&str], assigned: &[Option<usize>]| -> Vec<bool> {
-                        let mut reached = vec![false; m];
+                let backward_reach_edges =
+                    |end_digests: &[&str], assigned: &[Option<usize>]| -> Vec<usize> {
+                        let mut reached = Vec::new();
+                        let mut seen_edges: HashSet<usize> = HashSet::new();
                         let mut visited_digests: HashSet<&str> = HashSet::new();
                         let mut q = std::collections::VecDeque::new();
                         for &ed in end_digests {
-                            if visited_digests.insert(ed) {
+                            if by_inst.contains_key(ed) && visited_digests.insert(ed) {
                                 q.push_back(ed);
                             }
                         }
                         while let Some(cur_d) = q.pop_front() {
                             if let Some(preds) = by_inst.get(cur_d) {
                                 for &j in preds {
-                                    if assigned[j].is_none() && !reached[j] {
-                                        reached[j] = true;
+                                    if assigned[j].is_none() && seen_edges.insert(j) {
+                                        reached.push(j);
                                         if let Some(bd) = unlayered[j].backup_digest.as_deref()
                                             && visited_digests.insert(bd)
                                         {
@@ -9421,6 +9518,83 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                         reached
                     };
+                let ranked_interior_edges = |ordered_vertices: &[&str],
+                                             assigned: &[Option<usize>]|
+                 -> Vec<usize> {
+                    if !ordered_vertices.iter().any(|&v| by_bak.contains_key(v))
+                        || !ordered_vertices.iter().any(|&v| by_inst.contains_key(v))
+                    {
+                        return Vec::new();
+                    }
+                    let mut min_src: HashMap<&str, usize> = HashMap::new();
+                    let mut touched_edges: Vec<usize> = Vec::new();
+                    let mut seen_edges: HashSet<usize> = HashSet::new();
+                    let mut q = std::collections::VecDeque::new();
+                    for (rank, &sv) in ordered_vertices.iter().enumerate() {
+                        if let std::collections::hash_map::Entry::Vacant(e) = min_src.entry(sv) {
+                            e.insert(rank);
+                            if by_bak.contains_key(sv) {
+                                q.push_back(sv);
+                            }
+                        }
+                        while let Some(cur_d) = q.pop_front() {
+                            if let Some(nexts) = by_bak.get(cur_d) {
+                                for &j in nexts {
+                                    if assigned[j].is_none() && seen_edges.insert(j) {
+                                        touched_edges.push(j);
+                                        if let Some(id) = unlayered[j].installed_digest.as_deref()
+                                            && let std::collections::hash_map::Entry::Vacant(e) =
+                                                min_src.entry(id)
+                                        {
+                                            e.insert(rank);
+                                            q.push_back(id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if touched_edges.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut max_dst: HashMap<&str, usize> = HashMap::new();
+                    for (rank, &ev) in ordered_vertices.iter().enumerate().rev() {
+                        if let std::collections::hash_map::Entry::Vacant(e) = max_dst.entry(ev) {
+                            e.insert(rank);
+                            if by_inst.contains_key(ev) {
+                                q.push_back(ev);
+                            }
+                        }
+                        while let Some(cur_d) = q.pop_front() {
+                            if let Some(preds) = by_inst.get(cur_d) {
+                                for &j in preds {
+                                    if assigned[j].is_none()
+                                        && let Some(bd) = unlayered[j].backup_digest.as_deref()
+                                        && let std::collections::hash_map::Entry::Vacant(e) =
+                                            max_dst.entry(bd)
+                                    {
+                                        e.insert(rank);
+                                        q.push_back(bd);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    touched_edges
+                        .into_iter()
+                        .filter(|&j| {
+                            let sr = unlayered[j]
+                                .backup_digest
+                                .as_deref()
+                                .and_then(|bd| min_src.get(bd).copied());
+                            let dr = unlayered[j]
+                                .installed_digest
+                                .as_deref()
+                                .and_then(|id| max_dst.get(id).copied());
+                            matches!((sr, dr), (Some(a), Some(b)) if a <= b)
+                        })
+                        .collect()
+                };
                 let shortest_path = |start_d: &str,
                                      end_d: &str,
                                      assigned: &[Option<usize>]|
@@ -9472,10 +9646,29 @@ pub(crate) fn backfill_layers_for_touched_files(
                 };
 
                 let mut assigned: Vec<Option<usize>> = vec![None; m];
+                let mut slot_assigned: Vec<Vec<usize>> = (0..=k + 1).map(|_| Vec::new()).collect();
+                let mut unassigned_count = m;
+                let mark_slot = |edges: Vec<usize>,
+                                 slot: usize,
+                                 assigned: &mut [Option<usize>],
+                                 slot_assigned: &mut [Vec<usize>],
+                                 unassigned_count: &mut usize| {
+                    for i in edges {
+                        if assigned[i].is_none() {
+                            assigned[i] = Some(slot);
+                            slot_assigned[slot].push(i);
+                            *unassigned_count -= 1;
+                        }
+                    }
+                };
+                let mut slot_bridge_vertices: Vec<Vec<&str>> = (0..k).map(|_| Vec::new()).collect();
 
                 // Pass 1: minimal shortest-path bridges for broken interior
                 // pinned gaps so cycles/duplicates never steal tail edges.
                 for s in 1..k {
+                    if unassigned_count == 0 {
+                        break;
+                    }
                     if pinned[s - 1].installed_digest != pinned[s].backup_digest
                         && let (Some(left_d), Some(right_d)) = (
                             pinned[s - 1].installed_digest.as_deref(),
@@ -9485,149 +9678,159 @@ pub(crate) fn backfill_layers_for_touched_files(
                         && by_inst.contains_key(right_d)
                         && let Some(bridge) = shortest_path(left_d, right_d, &assigned)
                     {
-                        for i in bridge {
-                            assigned[i] = Some(s);
+                        let mut verts = Vec::with_capacity(bridge.len() + 1);
+                        verts.push(left_d);
+                        for &i in &bridge {
+                            if let Some(id) = unlayered[i].installed_digest.as_deref() {
+                                verts.push(id);
+                            }
                         }
+                        slot_bridge_vertices[s] = verts;
+                        mark_slot(
+                            bridge,
+                            s,
+                            &mut assigned,
+                            &mut slot_assigned,
+                            &mut unassigned_count,
+                        );
                     }
                 }
 
                 // Pass 2: minimal shortest-path live tail from `pinned[k - 1]`
                 // to `disk_digest` so duplicate edges stay available for prefixes.
-                if let Some(last_d) = pinned[k - 1].installed_digest.as_deref()
+                if unassigned_count > 0
+                    && let Some(last_d) = pinned[k - 1].installed_digest.as_deref()
                     && let Some(dd) = disk_digest.as_deref()
                     && last_d != dd
                     && by_bak.contains_key(last_d)
                     && by_inst.contains_key(dd)
                     && let Some(tail_bridge) = shortest_path(last_d, dd, &assigned)
                 {
-                    for i in tail_bridge {
-                        assigned[i] = Some(k);
-                    }
+                    mark_slot(
+                        tail_bridge,
+                        k,
+                        &mut assigned,
+                        &mut slot_assigned,
+                        &mut unassigned_count,
+                    );
                 }
 
-                // Pass 4a: interior cycles and detours across ANY interior
-                // pinned slot (including contiguous seams and intermediate
-                // vertices of Pass 1 bridges), run before prefix sweeps so
-                // interior cycles visiting `pinned[0].backup_digest` stay inside
-                // their interior slot.
-                for s in 1..k {
-                    let mut slot_vertices: Vec<&str> = Vec::new();
-                    if let Some(left_d) = pinned[s - 1].installed_digest.as_deref() {
-                        slot_vertices.push(left_d);
-                    }
-                    if let Some(right_d) = pinned[s].backup_digest.as_deref() {
-                        slot_vertices.push(right_d);
-                    }
-                    for (i, u) in unlayered.iter().enumerate() {
-                        if assigned[i] == Some(s) {
-                            if let Some(bd) = u.backup_digest.as_deref() {
-                                slot_vertices.push(bd);
+                let run_interior_cycles =
+                    |assigned: &mut [Option<usize>],
+                     slot_assigned: &mut [Vec<usize>],
+                     unassigned_count: &mut usize| {
+                        for s in 1..k {
+                            if *unassigned_count == 0 {
+                                break;
                             }
-                            if let Some(id) = u.installed_digest.as_deref() {
-                                slot_vertices.push(id);
+                            let is_contiguous =
+                                pinned[s - 1].installed_digest == pinned[s].backup_digest;
+                            let has_layer_gap = pinned[s].existing_layer.unwrap_or(0)
+                                > pinned[s - 1].existing_layer.unwrap_or(0).saturating_add(1);
+                            if is_contiguous && !has_layer_gap {
+                                continue;
                             }
-                        }
-                    }
-                    if !slot_vertices.is_empty() {
-                        let fwd = forward_reach_multi(&slot_vertices, &assigned);
-                        let bwd = backward_reach_multi(&slot_vertices, &assigned);
-                        for i in 0..m {
-                            if fwd[i] && bwd[i] {
-                                assigned[i] = Some(s);
+                            let mut ordered_vertices: Vec<&str> = Vec::new();
+                            if !slot_bridge_vertices[s].is_empty() {
+                                ordered_vertices.extend_from_slice(&slot_bridge_vertices[s]);
+                            } else if is_contiguous {
+                                if let Some(left_d) = pinned[s - 1].installed_digest.as_deref() {
+                                    ordered_vertices.push(left_d);
+                                }
+                            } else {
+                                if let Some(left_d) = pinned[s - 1].installed_digest.as_deref() {
+                                    ordered_vertices.push(left_d);
+                                }
+                                if let Some(right_d) = pinned[s].backup_digest.as_deref() {
+                                    ordered_vertices.push(right_d);
+                                }
                             }
-                        }
-                    }
-                }
-
-                let assign_forward_tail = |assigned: &mut [Option<usize>]| {
-                    let mut tail_seeds: Vec<&str> = Vec::new();
-                    if let Some(last_d) = pinned[k - 1].installed_digest.as_deref() {
-                        tail_seeds.push(last_d);
-                    }
-                    for (i, u) in unlayered.iter().enumerate() {
-                        if assigned[i] == Some(k)
-                            && let Some(id) = u.installed_digest.as_deref()
-                        {
-                            tail_seeds.push(id);
-                        }
-                    }
-                    if !tail_seeds.is_empty() {
-                        let fwd_tail = forward_reach_multi(&tail_seeds, assigned);
-                        for i in 0..m {
-                            if fwd_tail[i] {
-                                assigned[i] = Some(k);
+                            if !ordered_vertices.is_empty() {
+                                let edges = ranked_interior_edges(&ordered_vertices, assigned);
+                                mark_slot(edges, s, assigned, slot_assigned, unassigned_count);
                             }
                         }
+                    };
+                let run_forward_tail =
+                    |assigned: &mut [Option<usize>],
+                     slot_assigned: &mut [Vec<usize>],
+                     unassigned_count: &mut usize| {
+                        if *unassigned_count == 0 {
+                            return;
+                        }
+                        let mut tail_seeds: Vec<&str> = Vec::new();
+                        if let Some(last_d) = pinned[k - 1].installed_digest.as_deref() {
+                            tail_seeds.push(last_d);
+                        }
+                        for &i in &slot_assigned[k] {
+                            if let Some(id) = unlayered[i].installed_digest.as_deref() {
+                                tail_seeds.push(id);
+                            }
+                        }
+                        if !tail_seeds.is_empty() {
+                            let edges = forward_reach_edges(&tail_seeds, assigned);
+                            mark_slot(edges, k, assigned, slot_assigned, unassigned_count);
+                        }
+                    };
+                let run_prefix = |assigned: &mut [Option<usize>],
+                                  slot_assigned: &mut [Vec<usize>],
+                                  unassigned_count: &mut usize| {
+                    if *unassigned_count == 0 {
+                        return;
                     }
-                };
-                let assign_prefix = |assigned: &mut [Option<usize>]| {
                     if let Some(first_bak) = pinned[0].backup_digest.as_deref()
                         && by_inst.contains_key(first_bak)
                     {
-                        let bwd = backward_reach_multi(&[first_bak], assigned);
-                        for i in 0..m {
-                            if bwd[i] {
-                                assigned[i] = Some(0);
-                            }
-                        }
+                        let edges = backward_reach_edges(&[first_bak], assigned);
+                        mark_slot(edges, 0, assigned, slot_assigned, unassigned_count);
                     }
                 };
 
-                // When `pinned[0]` is already layer 1, keep forward tails in
-                // Slot `k` before sweeping prefixes into Slot `0` so cyclic or
-                // reverted tails never shift `pinned[0]` upward. When
-                // `pinned[0]` sits above layer 1, continue only off Pass 2's
-                // strict newly-reached frontier before assigning the prefix.
+                // When `pinned[0]` is already layer 1, keep interior gap cycles
+                // and forward tails in their slots before sweeping prefixes so
+                // cyclic or reverted tails never shift `pinned[0]` upward. When
+                // `pinned[0]` sits above layer 1, reserve the prefix first so
+                // interior detours and tails never steal edges feeding `pinned[0]`.
                 if pinned[0].existing_layer == Some(1) {
-                    assign_forward_tail(&mut assigned);
-                    assign_prefix(&mut assigned);
+                    run_interior_cycles(&mut assigned, &mut slot_assigned, &mut unassigned_count);
+                    run_forward_tail(&mut assigned, &mut slot_assigned, &mut unassigned_count);
+                    run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
                 } else {
-                    let mut strict_frontier: Vec<&str> = Vec::new();
-                    let last_pinned_d = pinned[k - 1].installed_digest.as_deref();
-                    for (i, u) in unlayered.iter().enumerate() {
-                        if assigned[i] == Some(k)
-                            && let Some(id) = u.installed_digest.as_deref()
-                            && Some(id) != last_pinned_d
-                        {
-                            strict_frontier.push(id);
-                        }
-                    }
-                    if !strict_frontier.is_empty() {
-                        let fwd = forward_reach_multi(&strict_frontier, &assigned);
-                        for i in 0..m {
-                            if fwd[i] {
-                                assigned[i] = Some(k);
-                            }
-                        }
-                    }
-                    assign_prefix(&mut assigned);
-                    assign_forward_tail(&mut assigned);
+                    run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
+                    run_interior_cycles(&mut assigned, &mut slot_assigned, &mut unassigned_count);
+                    run_forward_tail(&mut assigned, &mut slot_assigned, &mut unassigned_count);
                 }
 
                 // Pass 5: disconnected live fallback placed in a dedicated
                 // trailing bucket (`k + 1`) AFTER Slot `k` so post-delete/edit
                 // on-disk producers stay on top even when Slot `k` is non-empty
                 // and `pinned[k - 1]` shared `disk_digest`.
-                let slot_k_has_disk = (0..m).any(|i| {
-                    assigned[i] == Some(k) && unlayered[i].installed_digest == disk_digest
-                });
-                let slot_k_non_empty = (0..m).any(|i| assigned[i] == Some(k));
-                let slot_k_needs_disk = disk_digest.is_some()
+                let slot_k_has_disk = slot_assigned[k]
+                    .iter()
+                    .any(|&i| unlayered[i].installed_digest == disk_digest);
+                let slot_k_non_empty = !slot_assigned[k].is_empty();
+                let slot_k_needs_disk = unassigned_count > 0
+                    && disk_digest.is_some()
                     && !slot_k_has_disk
                     && (pinned[k - 1].installed_digest != disk_digest || slot_k_non_empty);
                 if slot_k_needs_disk && let Some(dd) = disk_digest.as_deref() {
-                    let bwd_disk = backward_reach_multi(&[dd], &assigned);
-                    for i in 0..m {
-                        if bwd_disk[i] {
-                            assigned[i] = Some(k + 1);
-                        }
-                    }
+                    let edges = backward_reach_edges(&[dd], &assigned);
+                    mark_slot(
+                        edges,
+                        k + 1,
+                        &mut assigned,
+                        &mut slot_assigned,
+                        &mut unassigned_count,
+                    );
                 }
 
                 // Pass 4b: remaining half-attached units on broken interior
                 // gaps, run after tail and live-disk passes so broken interior
                 // seams cannot steal live on-disk producers or tail edges.
                 for s in 1..k {
+                    if unassigned_count == 0 {
+                        break;
+                    }
                     if pinned[s - 1].installed_digest == pinned[s].backup_digest {
                         continue;
                     }
@@ -9639,31 +9842,33 @@ pub(crate) fn backfill_layers_for_touched_files(
                     if let Some(right_d) = pinned[s].backup_digest.as_deref() {
                         right_seeds.push(right_d);
                     }
-                    for (i, u) in unlayered.iter().enumerate() {
-                        if assigned[i] == Some(s) {
-                            if let Some(id) = u.installed_digest.as_deref() {
-                                left_seeds.push(id);
-                            }
-                            if let Some(bd) = u.backup_digest.as_deref() {
-                                right_seeds.push(bd);
-                            }
+                    for &i in &slot_assigned[s] {
+                        if let Some(id) = unlayered[i].installed_digest.as_deref() {
+                            left_seeds.push(id);
+                        }
+                        if let Some(bd) = unlayered[i].backup_digest.as_deref() {
+                            right_seeds.push(bd);
                         }
                     }
                     if !left_seeds.is_empty() {
-                        let fwd = forward_reach_multi(&left_seeds, &assigned);
-                        for i in 0..m {
-                            if fwd[i] {
-                                assigned[i] = Some(s);
-                            }
-                        }
+                        let edges = forward_reach_edges(&left_seeds, &assigned);
+                        mark_slot(
+                            edges,
+                            s,
+                            &mut assigned,
+                            &mut slot_assigned,
+                            &mut unassigned_count,
+                        );
                     }
                     if !right_seeds.is_empty() {
-                        let bwd = backward_reach_multi(&right_seeds, &assigned);
-                        for i in 0..m {
-                            if bwd[i] {
-                                assigned[i] = Some(s);
-                            }
-                        }
+                        let edges = backward_reach_edges(&right_seeds, &assigned);
+                        mark_slot(
+                            edges,
+                            s,
+                            &mut assigned,
+                            &mut slot_assigned,
+                            &mut unassigned_count,
+                        );
                     }
                 }
 
@@ -9742,7 +9947,13 @@ pub(crate) fn backfill_layers_for_touched_files(
                     let has_non_default_mode = loops.iter().any(|u| u.has_non_default_backup_mode);
                     if has_non_default_mode
                         && let Some(&fc) = first_consumer.get(&d)
-                        && ordered_core[fc].existing_layer.is_none()
+                        && ordered_core[fc].existing_layer.is_none_or(|l| {
+                            l > 1
+                                && (fc == 0
+                                    || ordered_core[fc - 1]
+                                        .existing_layer
+                                        .is_none_or(|prev_l| l > prev_l.saturating_add(1)))
+                        })
                         && first_producer.get(&d).is_none_or(|&fp| fc < fp)
                     {
                         insert_before[fc].extend(loops);
