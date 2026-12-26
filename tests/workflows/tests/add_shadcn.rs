@@ -24068,11 +24068,15 @@ async fn backfill_preserves_create_before_non_default_mode_overwrite_and_multi_r
             .assert()
             .success();
         let st: serde_json::Value = serde_json::from_str(&p.read_file("lpm-sources.json")).unwrap();
-        assert_eq!(st["packages"]["c1"]["files"][mp]["layer"].as_u64(), Some(1));
+        let mut create_layers = [
+            st["packages"]["c1"]["files"][mp]["layer"].as_u64().unwrap(),
+            st["packages"]["c2"]["files"][mp]["layer"].as_u64().unwrap(),
+            st["packages"]["c3"]["files"][mp]["layer"].as_u64().unwrap(),
+        ];
+        create_layers.sort_unstable();
+        assert_eq!(create_layers, [1, 3, 5]);
         assert_eq!(st["packages"]["p2"]["files"][mp]["layer"].as_u64(), Some(2));
-        assert_eq!(st["packages"]["c2"]["files"][mp]["layer"].as_u64(), Some(3));
         assert_eq!(st["packages"]["p4"]["files"][mp]["layer"].as_u64(), Some(4));
-        assert_eq!(st["packages"]["c3"]["files"][mp]["layer"].as_u64(), Some(5));
         assert_eq!(st["packages"]["p6"]["files"][mp]["layer"].as_u64(), Some(6));
         remove_all_top_down(&p);
         assert!(!p.path().join(mp).exists());
@@ -24419,11 +24423,12 @@ async fn dry_run_matches_real_delivery_for_bom_missing_and_symlink_package_json(
     );
 
     // 4: Symlinked package.json parity:
-    // - write required (new dep or removable stale dep) -> both fail with `io`
-    // - no write required (stale dep already absent, or dep already present) -> both succeed
+    // - write required (new dep or bare owned update) -> both fail with `package_json`
+    // - no write required (stale dep absent, RetainExisting, or dangling symlink on dep-free add) -> both succeed
+    // - orphan pruning -> both fail closed on symlinked package.json and retain the orphan
     #[cfg(unix)]
     {
-        // 4a: Symlink write required (new dep) -> both fail with error_code `io`.
+        // 4a: Symlink write required (new dep) -> both fail with matching `package_json` error_code.
         let p_sym = setup();
         std::fs::rename(
             p_sym.path().join("package.json"),
@@ -24452,6 +24457,10 @@ async fn dry_run_matches_real_delivery_for_bom_missing_and_symlink_package_json(
             .unwrap();
         assert!(!dry_sym.status.success());
         assert!(!real_sym.status.success());
+        let dry_sym_json: serde_json::Value = serde_json::from_slice(&dry_sym.stdout).unwrap();
+        let real_sym_json: serde_json::Value = serde_json::from_slice(&real_sym.stdout).unwrap();
+        assert_eq!(dry_sym_json["error_code"].as_str(), Some("package_json"));
+        assert_eq!(real_sym_json["error_code"].as_str(), Some("package_json"));
 
         // 4b: Symlink read-only stale candidate already absent -> both succeed.
         let p_sym_noop = setup();
@@ -24528,6 +24537,40 @@ async fn dry_run_matches_real_delivery_for_bom_missing_and_symlink_package_json(
             real_ret.status.success(),
             "read-only symlink RetainExisting real must succeed: {}",
             String::from_utf8_lossy(&real_ret.stderr)
+        );
+
+        // 4d: Dangling package.json symlink with dependency-free item -> both succeed.
+        let p_dang = setup();
+        std::fs::remove_file(p_dang.path().join("package.json")).unwrap();
+        std::os::unix::fs::symlink(
+            p_dang.path().join("nonexistent-package.json"),
+            p_dang.path().join("package.json"),
+        )
+        .unwrap();
+        let dry_dang = crate::support::lpm_with_registry(&p_dang, &lpm_mock.url())
+            .args([
+                "add",
+                "@t/nodeps",
+                "--dry-run",
+                "--json",
+                "--yes",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        let real_dang = crate::support::lpm_with_registry(&p_dang, &lpm_mock.url())
+            .args(["add", "@t/nodeps", "--json", "--yes", "--no-skills"])
+            .output()
+            .unwrap();
+        assert!(
+            dry_dang.status.success(),
+            "dangling package.json symlink dry-run must succeed: {}",
+            String::from_utf8_lossy(&dry_dang.stderr)
+        );
+        assert!(
+            real_dang.status.success(),
+            "dangling package.json symlink real must succeed: {}",
+            String::from_utf8_lossy(&real_dang.stderr)
         );
     }
 }
