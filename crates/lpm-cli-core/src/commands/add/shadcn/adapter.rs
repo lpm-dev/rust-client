@@ -1248,11 +1248,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                     if other_file.action == Some(AddedSourceFileAction::Overwrite)
                                         && other_file.layer == Some(max_layer)
                                         && other_file.installed_digest == current_digest
-                                        && same_physical_manifest_file(
-                                            &project_root_canonical,
-                                            other_path,
-                                            &manifest_path,
-                                        )?
+                                        && (migrated_preview_old == Some(other_path.as_path())
+                                            || same_physical_manifest_file(
+                                                &project_root_canonical,
+                                                other_path,
+                                                &manifest_path,
+                                            )?)
                                     {
                                         let _ = validate_preview_file(
                                             other_key,
@@ -1340,7 +1341,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         },
                     };
                     let kept_path = case_only_rename_from.unwrap_or_else(|| manifest_path.clone());
-                    let (orig_owner, orig_path) =
+                    let (orig_owner, orig_path, matched_old_path) =
                         if let Some((old_path, old_owner, old_file, _)) = &transferred_match {
                             let _ = validate_preview_file(
                                 old_owner,
@@ -1348,7 +1349,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                 old_file,
                                 &preview_virtual_has_local,
                             )?;
-                            (old_owner.clone(), old_path.clone())
+                            (
+                                old_owner.clone(),
+                                old_path.clone(),
+                                Some(old_path.as_path()),
+                            )
                         } else if let Some((old_path, old_file, _)) = &direct_match {
                             if managed || **old_path != kept_path {
                                 let _ = validate_preview_file(
@@ -1358,53 +1363,58 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                     &preview_virtual_has_local,
                                 )?;
                             }
-                            let co_owner_target = if managed && migrated_preview_old.is_some() {
-                                Some(manifest_path.as_path())
-                            } else if !managed
-                                && !preview_shadowed
-                                && migrated_preview_old.is_some()
-                                && **old_path != kept_path
-                            {
-                                Some(kept_path.as_path())
-                            } else {
-                                None
-                            };
-                            if let Some(target_p) = co_owner_target
-                                && let Some(cands) = preview_other_owners_by_id.get(&manifest_id)
-                            {
-                                for (other_key, other_path) in cands {
-                                    if other_path == target_p {
-                                        continue;
-                                    }
-                                    let Some(other_file) = preview_state
-                                        .packages
-                                        .get(other_key)
-                                        .and_then(|r| r.files.get(other_path))
-                                    else {
-                                        continue;
-                                    };
-                                    if other_file.action == Some(AddedSourceFileAction::Overwrite)
-                                        && other_file.layer == Some(max_layer)
-                                        && other_file.installed_digest == current_digest
-                                        && same_physical_manifest_file(
-                                            &project_root_canonical,
-                                            other_path,
-                                            &manifest_path,
-                                        )?
-                                    {
-                                        let _ = validate_preview_file(
-                                            other_key,
-                                            other_path,
-                                            other_file,
-                                            &preview_virtual_has_local,
-                                        )?;
-                                    }
-                                }
-                            }
-                            (resolved.key.clone(), old_path.to_path_buf())
+                            (
+                                resolved.key.clone(),
+                                old_path.to_path_buf(),
+                                Some(old_path.as_path()),
+                            )
                         } else {
-                            (resolved.key.clone(), manifest_path.clone())
+                            (resolved.key.clone(), manifest_path.clone(), None)
                         };
+                    let co_owner_target = if managed && migrated_preview_old.is_some() {
+                        Some(manifest_path.as_path())
+                    } else if !managed
+                        && !preview_shadowed
+                        && migrated_preview_old.is_some()
+                        && matched_old_path.is_some_and(|op| op != kept_path.as_path())
+                    {
+                        Some(kept_path.as_path())
+                    } else {
+                        None
+                    };
+                    if let Some(target_p) = co_owner_target
+                        && let Some(cands) = preview_other_owners_by_id.get(&manifest_id)
+                    {
+                        for (other_key, other_path) in cands {
+                            if other_path == target_p {
+                                continue;
+                            }
+                            let Some(other_file) = preview_state
+                                .packages
+                                .get(other_key)
+                                .and_then(|r| r.files.get(other_path))
+                            else {
+                                continue;
+                            };
+                            if other_file.action == Some(AddedSourceFileAction::Overwrite)
+                                && other_file.layer == Some(max_layer)
+                                && other_file.installed_digest == current_digest
+                                && (migrated_preview_old == Some(other_path.as_path())
+                                    || same_physical_manifest_file(
+                                        &project_root_canonical,
+                                        other_path,
+                                        &manifest_path,
+                                    )?)
+                            {
+                                let _ = validate_preview_file(
+                                    other_key,
+                                    other_path,
+                                    other_file,
+                                    &preview_virtual_has_local,
+                                )?;
+                            }
+                        }
+                    }
                     let mut kept = prev_f.clone();
                     kept.layer = Some(prev_f.layer.unwrap_or_else(|| max_layer.max(1)));
                     let skip_tracked_path = if managed {
@@ -8524,9 +8534,12 @@ pub(crate) fn backfill_layers_for_touched_files(
                 installed_digest: Option<String>,
                 backup_digest: Option<String>,
                 all_native: bool,
-                has_exec_backup_mode: bool,
+                has_non_default_backup_mode: bool,
                 sort_key: (String, PathBuf),
             }
+
+            let is_non_default_backup_mode =
+                |mode: Option<u32>| mode.is_some_and(|m| (m & 0o777) != 0o644);
 
             let mut layered_by_num: std::collections::BTreeMap<u64, Vec<EntryRef>> =
                 std::collections::BTreeMap::new();
@@ -8555,10 +8568,10 @@ pub(crate) fn backfill_layers_for_touched_files(
                 let all_native = entries
                     .iter()
                     .all(|r| is_native_entry(r, other_packages, previous_records));
-                let has_exec_backup_mode = entries.iter().any(|r| {
-                    get_file(r, other_packages, previous_records)
-                        .backup_mode
-                        .is_some_and(|m| m & 0o111 != 0)
+                let has_non_default_backup_mode = entries.iter().any(|r| {
+                    is_non_default_backup_mode(
+                        get_file(r, other_packages, previous_records).backup_mode,
+                    )
                 });
                 units.push(LayerUnit {
                     existing_layer: Some(l),
@@ -8569,7 +8582,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                             .clone()
                     }),
                     all_native,
-                    has_exec_backup_mode,
+                    has_non_default_backup_mode,
                     sort_key: min_key,
                     entries,
                 });
@@ -8583,14 +8596,14 @@ pub(crate) fn backfill_layers_for_touched_files(
                     installed_digest: f.installed_digest.clone(),
                     backup_digest: f.backup_digest.clone(),
                     all_native: native,
-                    has_exec_backup_mode: f.backup_mode.is_some_and(|m| m & 0o111 != 0),
+                    has_non_default_backup_mode: is_non_default_backup_mode(f.backup_mode),
                     sort_key: sk,
                     entries: vec![r],
                 });
             }
-            // Precompute all installed digests provided by existing units AND
-            // pending unlayered Creates so `other_provides_bd` is independent
-            // of `unlayered_creates` iteration order.
+            // Precompute installed-digest counts, departing-overwrite SCCs, and
+            // per-digest best attachment targets in O(V + E + N) so `Create`
+            // attachment does O(1) lookups with linear memory.
             let mut all_provided_counts: HashMap<String, usize> = HashMap::new();
             for u in &units {
                 if let Some(ref d) = u.installed_digest {
@@ -8603,38 +8616,166 @@ pub(crate) fn backfill_layers_for_touched_files(
                     *all_provided_counts.entry(d.clone()).or_insert(0) += 1;
                 }
             }
-            // Precompute departing-overwrite consumers, producers, and unit
-            // indices per installed digest so `Create` attachment stays
-            // strictly O(N) without quadratic/quartic per-candidate BFS scans.
+            let max_pinned_layer = units.iter().filter_map(|u| u.existing_layer).max();
             let mut departing_by_backup: HashMap<String, Vec<usize>> = HashMap::new();
-            let mut departing_produces: HashSet<String> = HashSet::new();
-            let mut units_by_installed: HashMap<Option<String>, Vec<usize>> = HashMap::new();
+            let mut departing_produces_live: HashSet<String> = HashSet::new();
             for (idx, u) in units.iter().enumerate() {
-                units_by_installed
-                    .entry(u.installed_digest.clone())
-                    .or_default()
-                    .push(idx);
                 if let Some(ref bd) = u.backup_digest
                     && u.installed_digest.as_deref() != Some(bd.as_str())
                 {
                     departing_by_backup.entry(bd.clone()).or_default().push(idx);
-                    if let Some(ref id) = u.installed_digest {
-                        departing_produces.insert(id.clone());
+                    if (u.existing_layer.is_none() || u.existing_layer == max_pinned_layer)
+                        && let Some(ref id) = u.installed_digest
+                    {
+                        departing_produces_live.insert(id.clone());
                     }
                 }
             }
-            let mut reachable_from_digest_cache: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut best_pure_create_by_digest: HashMap<Option<String>, usize> = HashMap::new();
+            let mut best_shadcn_ow_by_digest: HashMap<Option<String>, usize> = HashMap::new();
+            {
+                let mut digest_to_id: HashMap<&str, usize> = HashMap::new();
+                let mut scc_adj: Vec<Vec<usize>> = Vec::new();
+                for (bd, edge_idxs) in &departing_by_backup {
+                    let u_id = *digest_to_id.entry(bd.as_str()).or_insert_with(|| {
+                        let id = scc_adj.len();
+                        scc_adj.push(Vec::new());
+                        id
+                    });
+                    for &ei in edge_idxs {
+                        if let Some(id_str) = units[ei].installed_digest.as_deref() {
+                            let v_id = *digest_to_id.entry(id_str).or_insert_with(|| {
+                                let id = scc_adj.len();
+                                scc_adj.push(Vec::new());
+                                id
+                            });
+                            scc_adj[u_id].push(v_id);
+                        }
+                    }
+                }
+                let num_scc_v = scc_adj.len();
+                let mut scc_id = vec![usize::MAX; num_scc_v];
+                let mut index = vec![usize::MAX; num_scc_v];
+                let mut lowlink = vec![0usize; num_scc_v];
+                let mut on_stack = vec![false; num_scc_v];
+                let mut tarjan_stack: Vec<usize> = Vec::new();
+                let mut next_index = 0usize;
+                let mut next_scc = 0usize;
+                let mut call_stack: Vec<(usize, usize)> = Vec::new();
+                for start in 0..num_scc_v {
+                    if index[start] != usize::MAX {
+                        continue;
+                    }
+                    index[start] = next_index;
+                    lowlink[start] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(start);
+                    on_stack[start] = true;
+                    call_stack.push((start, 0));
+                    while let Some((v_ref, next_e)) = call_stack.last_mut() {
+                        let v = *v_ref;
+                        if *next_e < scc_adj[v].len() {
+                            let w = scc_adj[v][*next_e];
+                            *next_e += 1;
+                            if index[w] == usize::MAX {
+                                index[w] = next_index;
+                                lowlink[w] = next_index;
+                                next_index += 1;
+                                tarjan_stack.push(w);
+                                on_stack[w] = true;
+                                call_stack.push((w, 0));
+                            } else if on_stack[w] {
+                                lowlink[v] = lowlink[v].min(index[w]);
+                            }
+                        } else {
+                            call_stack.pop();
+                            if lowlink[v] == index[v] {
+                                while let Some(w) = tarjan_stack.pop() {
+                                    on_stack[w] = false;
+                                    scc_id[w] = next_scc;
+                                    if w == v {
+                                        break;
+                                    }
+                                }
+                                next_scc += 1;
+                            }
+                            if let Some(&(parent, _)) = call_stack.last() {
+                                lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                            }
+                        }
+                    }
+                }
+                let same_scc = |a: &str, b: &str| -> bool {
+                    digest_to_id
+                        .get(a)
+                        .zip(digest_to_id.get(b))
+                        .is_some_and(|(&ia, &ib)| scc_id[ia] == scc_id[ib])
+                };
+                for (idx, u) in units.iter().enumerate() {
+                    let d = &u.installed_digest;
+                    let layer_key = u.existing_layer.unwrap_or(0);
+                    if u.backup_digest.is_none() {
+                        let replace = best_pure_create_by_digest.get(d).is_none_or(|&prev| {
+                            layer_key >= units[prev].existing_layer.unwrap_or(0)
+                        });
+                        if replace {
+                            best_pure_create_by_digest.insert(d.clone(), idx);
+                        }
+                        continue;
+                    }
+                    if u.backup_digest == *d && u.all_native {
+                        continue;
+                    }
+                    let other_consumes_d = d
+                        .as_deref()
+                        .is_some_and(|dig| departing_by_backup.contains_key(dig));
+                    let overwrite_produces_d = d
+                        .as_deref()
+                        .is_some_and(|dig| departing_produces_live.contains(dig));
+                    if *d == disk_digest
+                        && other_consumes_d
+                        && !overwrite_produces_d
+                        && u.existing_layer.is_some_and(|l| Some(l) < max_pinned_layer)
+                    {
+                        continue;
+                    }
+                    if u.backup_digest != *d && other_consumes_d {
+                        if let (Some(d_str), Some(bd_str)) =
+                            (d.as_deref(), u.backup_digest.as_deref())
+                            && same_scc(d_str, bd_str)
+                        {
+                            continue;
+                        }
+                        let other_provides_bd = u.backup_digest.as_deref().is_some_and(|bd| {
+                            let total = all_provided_counts.get(bd).copied().unwrap_or(0);
+                            let self_contrib =
+                                usize::from(u.installed_digest.as_deref() == Some(bd));
+                            total > self_contrib
+                        });
+                        if !other_provides_bd && u.installed_digest == disk_digest {
+                            continue;
+                        }
+                    }
+                    let replace = best_shadcn_ow_by_digest
+                        .get(d)
+                        .is_none_or(|&prev| layer_key >= units[prev].existing_layer.unwrap_or(0));
+                    if replace {
+                        best_shadcn_ow_by_digest.insert(d.clone(), idx);
+                    }
+                }
+            }
             // Attach each unlayered `Create(d)` symmetrically:
             // - When no departing overwrite consumes `d`, or `d != disk_digest`,
-            //   or a departing overwrite already produces `d` (cycle return),
+            //   or a live departing overwrite already produces `d` (cycle return),
             //   both native and shadcn `Create(d)` join an existing pure-`Create`
             //   unit at `d`.
             // - When a departing overwrite consumes `d`, `d == disk_digest`,
-            //   and no departing overwrite produces `d`, keep distinct `Create(d)`
-            //   records separate so one sits below the overwrite and the recreated
-            //   one sits on top.
+            //   and no live departing overwrite produces `d`, keep distinct
+            //   `Create(d)` records separate so one sits below the overwrite
+            //   and the recreated one sits on top.
             // - Shadcn `Create(d)` can additionally co-own a compatible
-            //   `Overwrite` unit at `d` (never a native self-same overwrite and
+            //   `Overwrite` unit at `d` (never a native self-same overwrite,
+            //   never buried below a higher pinned layer on live `d`, and
             //   never closing a repeated-digest cycle).
             unlayered_creates.sort_by(|a, b| {
                 let a_nat = is_native_entry(a, other_packages, previous_records);
@@ -8651,85 +8792,23 @@ pub(crate) fn backfill_layers_for_touched_files(
                     .is_some_and(|dig| departing_by_backup.contains_key(dig));
                 let overwrite_produces_d = d
                     .as_deref()
-                    .is_some_and(|dig| departing_produces.contains(dig));
+                    .is_some_and(|dig| departing_produces_live.contains(dig));
                 let allow_pure_create_merge =
                     !(other_consumes_d && d == disk_digest && !overwrite_produces_d);
-                if !entry_native
-                    && other_consumes_d
-                    && let Some(ref start_d) = d
-                    && !reachable_from_digest_cache.contains_key(start_d)
-                {
-                    let mut reached_digests: HashSet<String> = HashSet::new();
-                    let mut visited_digests: HashSet<&str> = HashSet::new();
-                    let mut queue: std::collections::VecDeque<&str> =
-                        std::collections::VecDeque::new();
-                    visited_digests.insert(start_d.as_str());
-                    queue.push_back(start_d.as_str());
-                    while let Some(cur_d) = queue.pop_front() {
-                        if let Some(nexts) = departing_by_backup.get(cur_d) {
-                            for &j in nexts {
-                                if let Some(next_d) = units[j].installed_digest.as_deref() {
-                                    reached_digests.insert(next_d.to_string());
-                                    if visited_digests.insert(next_d) {
-                                        queue.push_back(next_d);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    reachable_from_digest_cache.insert(start_d.clone(), reached_digests);
-                }
-                let reachable_from_d = d
-                    .as_deref()
-                    .and_then(|dig| reachable_from_digest_cache.get(dig));
-                let cands = units_by_installed.get(&d).map_or(&[][..], Vec::as_slice);
                 let target_idx = if entry_native {
                     if allow_pure_create_merge {
-                        cands
-                            .iter()
-                            .copied()
-                            .filter(|&i| units[i].backup_digest.is_none())
-                            .max_by_key(|&i| units[i].existing_layer.unwrap_or(0))
+                        best_pure_create_by_digest.get(&d).copied()
                     } else {
                         None
                     }
                 } else {
-                    cands
-                        .iter()
-                        .copied()
-                        .filter(|&i| {
-                            let u = &units[i];
-                            if u.backup_digest.is_none() {
-                                return allow_pure_create_merge;
-                            }
-                            if u.backup_digest == d && u.all_native {
-                                return false;
-                            }
-                            if u.backup_digest != d && other_consumes_d {
-                                let target_bd = u.backup_digest.as_deref();
-                                if let Some(bd) = target_bd
-                                    && reachable_from_d.is_some_and(|set| set.contains(bd))
-                                {
-                                    return false;
-                                }
-                                let other_provides_bd = target_bd.is_some_and(|bd| {
-                                    let total = all_provided_counts.get(bd).copied().unwrap_or(0);
-                                    let self_contrib =
-                                        usize::from(u.installed_digest.as_deref() == Some(bd));
-                                    total > self_contrib
-                                });
-                                if !other_provides_bd && u.installed_digest == disk_digest {
-                                    return false;
-                                }
-                            }
-                            true
-                        })
-                        .max_by_key(|&i| {
-                            (
-                                u8::from(units[i].backup_digest.is_some()),
-                                units[i].existing_layer.unwrap_or(0),
-                            )
-                        })
+                    best_shadcn_ow_by_digest.get(&d).copied().or_else(|| {
+                        if allow_pure_create_merge {
+                            best_pure_create_by_digest.get(&d).copied()
+                        } else {
+                            None
+                        }
+                    })
                 };
                 if let Some(idx) = target_idx {
                     if sk < units[idx].sort_key {
@@ -8739,16 +8818,20 @@ pub(crate) fn backfill_layers_for_touched_files(
                     units[idx].entries.push(r);
                 } else {
                     let new_idx = units.len();
-                    units_by_installed
-                        .entry(d.clone())
-                        .or_default()
-                        .push(new_idx);
+                    if allow_pure_create_merge {
+                        let replace = best_pure_create_by_digest
+                            .get(&d)
+                            .is_none_or(|&prev| units[prev].existing_layer.unwrap_or(0) == 0);
+                        if replace {
+                            best_pure_create_by_digest.insert(d.clone(), new_idx);
+                        }
+                    }
                     units.push(LayerUnit {
                         existing_layer: None,
                         installed_digest: d,
                         backup_digest: None,
                         all_native: entry_native,
-                        has_exec_backup_mode: false,
+                        has_non_default_backup_mode: false,
                         sort_key: sk,
                         entries: vec![r],
                     });
@@ -8775,8 +8858,8 @@ pub(crate) fn backfill_layers_for_touched_files(
             }
             for loops in self_loops_by_digest.values_mut() {
                 loops.sort_by(|a, b| {
-                    (u8::from(!a.has_exec_backup_mode), &a.sort_key)
-                        .cmp(&(u8::from(!b.has_exec_backup_mode), &b.sort_key))
+                    (u8::from(!a.has_non_default_backup_mode), &a.sort_key)
+                        .cmp(&(u8::from(!b.has_non_default_backup_mode), &b.sort_key))
                 });
             }
 
@@ -8796,6 +8879,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                 preferred_start: Option<usize>,
                 preferred_end: Option<usize>,
                 allow_split_at_pref: bool,
+                can_reach_target: Option<&[bool]>,
             ) -> Vec<usize> {
                 if edge_indices.is_empty() {
                     return Vec::new();
@@ -8894,10 +8978,10 @@ pub(crate) fn backfill_layers_for_touched_files(
                     }
                     let has_imbalance = (0..k).any(|lv| in_deg[lv] != out_deg[lv]);
                     if !has_imbalance {
-                        let start_lv = comp_pref_end
-                            .and_then(|pv| global_to_local.get(&pv).copied())
+                        let start_lv = preferred_start
+                            .and_then(|sv| global_to_local.get(&sv).copied())
                             .or_else(|| {
-                                preferred_start.and_then(|sv| global_to_local.get(&sv).copied())
+                                comp_pref_end.and_then(|pv| global_to_local.get(&pv).copied())
                             })
                             .unwrap_or_else(|| {
                                 let best_e = comp_edges
@@ -8966,10 +9050,12 @@ pub(crate) fn backfill_layers_for_touched_files(
                             }
                             real_out[lv].sort_by(|&(_, a), &(_, b)| {
                                 (
+                                    u8::from(can_reach_target.is_some_and(|cr| cr[to_v[b]])),
                                     u8::from(units[b].backup_digest.is_some()),
                                     &units[b].sort_key,
                                 )
                                     .cmp(&(
+                                        u8::from(can_reach_target.is_some_and(|cr| cr[to_v[a]])),
                                         u8::from(units[a].backup_digest.is_some()),
                                         &units[a].sort_key,
                                     ))
@@ -9070,8 +9156,15 @@ pub(crate) fn backfill_layers_for_touched_files(
                                     for t in other_trails {
                                         result.extend(t);
                                     }
-                                    result.extend_from_slice(suffix);
-                                    result.extend_from_slice(prefix);
+                                    if prefix.len() > 1 && units[prefix[0]].backup_digest.is_none()
+                                    {
+                                        result.push(prefix[0]);
+                                        result.extend_from_slice(suffix);
+                                        result.extend_from_slice(&prefix[1..]);
+                                    } else {
+                                        result.extend_from_slice(suffix);
+                                        result.extend_from_slice(prefix);
+                                    }
                                 } else {
                                     other_trails.sort_by(|a, b| trail_key(a).cmp(&trail_key(b)));
                                     for t in other_trails {
@@ -9157,10 +9250,33 @@ pub(crate) fn backfill_layers_for_touched_files(
                     // manually reverted disk to an interior digest (`out_deg > 0`
                     // and `!target_on_cycle`), keep the causal chain intact.
                     if out_deg[tv] == 0 || target_on_cycle {
+                        let mut fwd_adj: Vec<Vec<usize>> = vec![Vec::new(); num_v];
+                        for i in 0..slot_units.len() {
+                            fwd_adj[from_v[i]].push(to_v[i]);
+                        }
+                        let mut reached_from_live_create = vec![false; num_v];
+                        let mut cq = std::collections::VecDeque::new();
+                        for i in 0..slot_units.len() {
+                            if can_reach[to_v[i]] && slot_units[i].backup_digest.is_none() {
+                                let v = to_v[i];
+                                if !reached_from_live_create[v] {
+                                    reached_from_live_create[v] = true;
+                                    cq.push_back(v);
+                                }
+                            }
+                        }
+                        while let Some(v) = cq.pop_front() {
+                            for &next_v in &fwd_adj[v] {
+                                if !reached_from_live_create[next_v] {
+                                    reached_from_live_create[next_v] = true;
+                                    cq.push_back(next_v);
+                                }
+                            }
+                        }
                         let mut dead_edges: Vec<usize> = Vec::new();
                         let mut live_edges: Vec<usize> = Vec::new();
                         for i in 0..slot_units.len() {
-                            if can_reach[to_v[i]] {
+                            if can_reach[to_v[i]] || reached_from_live_create[from_v[i]] {
                                 live_edges.push(i);
                             } else {
                                 dead_edges.push(i);
@@ -9175,6 +9291,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                             None,
                             None,
                             false,
+                            None,
                         );
                         combined.extend(decompose_trails_inner(
                             &live_edges,
@@ -9185,6 +9302,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                             start_vid,
                             Some(tv),
                             out_deg[tv] >= in_deg[tv] && target_on_cycle,
+                            Some(&can_reach),
                         ));
                         combined
                     } else {
@@ -9198,6 +9316,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                             start_vid,
                             Some(tv),
                             false,
+                            None,
                         )
                     }
                 } else {
@@ -9211,6 +9330,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                         start_vid,
                         None,
                         false,
+                        None,
                     )
                 };
 
@@ -9275,28 +9395,32 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                         reached
                     };
-                let backward_reach = |end_d: &str, assigned: &[Option<usize>]| -> Vec<bool> {
-                    let mut reached = vec![false; m];
-                    let mut visited_digests: HashSet<&str> = HashSet::new();
-                    let mut q = std::collections::VecDeque::new();
-                    visited_digests.insert(end_d);
-                    q.push_back(end_d);
-                    while let Some(cur_d) = q.pop_front() {
-                        if let Some(preds) = by_inst.get(cur_d) {
-                            for &j in preds {
-                                if assigned[j].is_none() && !reached[j] {
-                                    reached[j] = true;
-                                    if let Some(bd) = unlayered[j].backup_digest.as_deref()
-                                        && visited_digests.insert(bd)
-                                    {
-                                        q.push_back(bd);
+                let backward_reach_multi =
+                    |end_digests: &[&str], assigned: &[Option<usize>]| -> Vec<bool> {
+                        let mut reached = vec![false; m];
+                        let mut visited_digests: HashSet<&str> = HashSet::new();
+                        let mut q = std::collections::VecDeque::new();
+                        for &ed in end_digests {
+                            if visited_digests.insert(ed) {
+                                q.push_back(ed);
+                            }
+                        }
+                        while let Some(cur_d) = q.pop_front() {
+                            if let Some(preds) = by_inst.get(cur_d) {
+                                for &j in preds {
+                                    if assigned[j].is_none() && !reached[j] {
+                                        reached[j] = true;
+                                        if let Some(bd) = unlayered[j].backup_digest.as_deref()
+                                            && visited_digests.insert(bd)
+                                        {
+                                            q.push_back(bd);
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    reached
-                };
+                        reached
+                    };
                 let shortest_path = |start_d: &str,
                                      end_d: &str,
                                      assigned: &[Option<usize>]|
@@ -9367,45 +9491,46 @@ pub(crate) fn backfill_layers_for_touched_files(
                     }
                 }
 
-                // Pass 2: live tail from `pinned[k - 1]` reaching `disk_digest`.
+                // Pass 2: minimal shortest-path live tail from `pinned[k - 1]`
+                // to `disk_digest` so duplicate edges stay available for prefixes.
                 if let Some(last_d) = pinned[k - 1].installed_digest.as_deref()
                     && let Some(dd) = disk_digest.as_deref()
+                    && last_d != dd
                     && by_bak.contains_key(last_d)
                     && by_inst.contains_key(dd)
+                    && let Some(tail_bridge) = shortest_path(last_d, dd, &assigned)
                 {
-                    let fwd = forward_reach_multi(&[last_d], &assigned);
-                    let bwd_disk = backward_reach(dd, &assigned);
-                    for i in 0..m {
-                        if fwd[i] && bwd_disk[i] {
-                            assigned[i] = Some(k);
-                        }
+                    for i in tail_bridge {
+                        assigned[i] = Some(k);
                     }
                 }
 
-                // Pass 3: connected prefix feeding `pinned[0].backup_digest`
-                // (kept intact as a whole causal chain without splitting).
-                if let Some(first_bak) = pinned[0].backup_digest.as_deref()
-                    && by_inst.contains_key(first_bak)
-                {
-                    let bwd = backward_reach(first_bak, &assigned);
-                    for i in 0..m {
-                        if bwd[i] {
-                            assigned[i] = Some(0);
-                        }
-                    }
-                }
-
-                // Pass 4a: remaining cycles / multi-edge bridges inside ANY
-                // interior pinned slot (including contiguous `left_d == right_d`).
+                // Pass 4a: interior cycles and detours across ANY interior
+                // pinned slot (including contiguous seams and intermediate
+                // vertices of Pass 1 bridges), run before prefix sweeps so
+                // interior cycles visiting `pinned[0].backup_digest` stay inside
+                // their interior slot.
                 for s in 1..k {
-                    if let (Some(left_d), Some(right_d)) = (
-                        pinned[s - 1].installed_digest.as_deref(),
-                        pinned[s].backup_digest.as_deref(),
-                    ) && by_bak.contains_key(left_d)
-                        && by_inst.contains_key(right_d)
-                    {
-                        let fwd = forward_reach_multi(&[left_d], &assigned);
-                        let bwd = backward_reach(right_d, &assigned);
+                    let mut slot_vertices: Vec<&str> = Vec::new();
+                    if let Some(left_d) = pinned[s - 1].installed_digest.as_deref() {
+                        slot_vertices.push(left_d);
+                    }
+                    if let Some(right_d) = pinned[s].backup_digest.as_deref() {
+                        slot_vertices.push(right_d);
+                    }
+                    for (i, u) in unlayered.iter().enumerate() {
+                        if assigned[i] == Some(s) {
+                            if let Some(bd) = u.backup_digest.as_deref() {
+                                slot_vertices.push(bd);
+                            }
+                            if let Some(id) = u.installed_digest.as_deref() {
+                                slot_vertices.push(id);
+                            }
+                        }
+                    }
+                    if !slot_vertices.is_empty() {
+                        let fwd = forward_reach_multi(&slot_vertices, &assigned);
+                        let bwd = backward_reach_multi(&slot_vertices, &assigned);
                         for i in 0..m {
                             if fwd[i] && bwd[i] {
                                 assigned[i] = Some(s);
@@ -9414,36 +9539,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                     }
                 }
 
-                // Pass 4b: remaining half-attached units on broken interior gaps.
-                for s in 1..k {
-                    if pinned[s - 1].installed_digest == pinned[s].backup_digest {
-                        continue;
-                    }
-                    if let Some(left_d) = pinned[s - 1].installed_digest.as_deref()
-                        && by_bak.contains_key(left_d)
-                    {
-                        let fwd = forward_reach_multi(&[left_d], &assigned);
-                        for i in 0..m {
-                            if fwd[i] {
-                                assigned[i] = Some(s);
-                            }
-                        }
-                    }
-                    if let Some(right_d) = pinned[s].backup_digest.as_deref()
-                        && by_inst.contains_key(right_d)
-                    {
-                        let bwd = backward_reach(right_d, &assigned);
-                        for i in 0..m {
-                            if bwd[i] {
-                                assigned[i] = Some(s);
-                            }
-                        }
-                    }
-                }
-
-                // Pass 4c: remaining acyclic/manual-revert tail continuing
-                // forward from `pinned[k - 1]` or already-assigned Slot `k` units.
-                {
+                let assign_forward_tail = |assigned: &mut [Option<usize>]| {
                     let mut tail_seeds: Vec<&str> = Vec::new();
                     if let Some(last_d) = pinned[k - 1].installed_digest.as_deref() {
                         tail_seeds.push(last_d);
@@ -9456,38 +9552,131 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                     }
                     if !tail_seeds.is_empty() {
-                        let fwd_tail = forward_reach_multi(&tail_seeds, &assigned);
+                        let fwd_tail = forward_reach_multi(&tail_seeds, assigned);
                         for i in 0..m {
                             if fwd_tail[i] {
                                 assigned[i] = Some(k);
                             }
                         }
                     }
+                };
+                let assign_prefix = |assigned: &mut [Option<usize>]| {
+                    if let Some(first_bak) = pinned[0].backup_digest.as_deref()
+                        && by_inst.contains_key(first_bak)
+                    {
+                        let bwd = backward_reach_multi(&[first_bak], assigned);
+                        for i in 0..m {
+                            if bwd[i] {
+                                assigned[i] = Some(0);
+                            }
+                        }
+                    }
+                };
+
+                // When `pinned[0]` is already layer 1, keep forward tails in
+                // Slot `k` before sweeping prefixes into Slot `0` so cyclic or
+                // reverted tails never shift `pinned[0]` upward. When
+                // `pinned[0]` sits above layer 1, continue only off Pass 2's
+                // strict newly-reached frontier before assigning the prefix.
+                if pinned[0].existing_layer == Some(1) {
+                    assign_forward_tail(&mut assigned);
+                    assign_prefix(&mut assigned);
+                } else {
+                    let mut strict_frontier: Vec<&str> = Vec::new();
+                    let last_pinned_d = pinned[k - 1].installed_digest.as_deref();
+                    for (i, u) in unlayered.iter().enumerate() {
+                        if assigned[i] == Some(k)
+                            && let Some(id) = u.installed_digest.as_deref()
+                            && Some(id) != last_pinned_d
+                        {
+                            strict_frontier.push(id);
+                        }
+                    }
+                    if !strict_frontier.is_empty() {
+                        let fwd = forward_reach_multi(&strict_frontier, &assigned);
+                        for i in 0..m {
+                            if fwd[i] {
+                                assigned[i] = Some(k);
+                            }
+                        }
+                    }
+                    assign_prefix(&mut assigned);
+                    assign_forward_tail(&mut assigned);
                 }
 
-                // Pass 5: disconnected live fallback onto Slot `k` so an
-                // independent post-delete/edit on-disk producer still lands on top.
+                // Pass 5: disconnected live fallback placed in a dedicated
+                // trailing bucket (`k + 1`) AFTER Slot `k` so post-delete/edit
+                // on-disk producers stay on top even when Slot `k` is non-empty
+                // and `pinned[k - 1]` shared `disk_digest`.
+                let slot_k_has_disk = (0..m).any(|i| {
+                    assigned[i] == Some(k) && unlayered[i].installed_digest == disk_digest
+                });
+                let slot_k_non_empty = (0..m).any(|i| assigned[i] == Some(k));
                 let slot_k_needs_disk = disk_digest.is_some()
-                    && pinned[k - 1].installed_digest != disk_digest
-                    && !(0..m).any(|i| {
-                        assigned[i] == Some(k) && unlayered[i].installed_digest == disk_digest
-                    });
+                    && !slot_k_has_disk
+                    && (pinned[k - 1].installed_digest != disk_digest || slot_k_non_empty);
                 if slot_k_needs_disk && let Some(dd) = disk_digest.as_deref() {
-                    let bwd_disk = backward_reach(dd, &assigned);
+                    let bwd_disk = backward_reach_multi(&[dd], &assigned);
                     for i in 0..m {
                         if bwd_disk[i] {
-                            assigned[i] = Some(k);
+                            assigned[i] = Some(k + 1);
+                        }
+                    }
+                }
+
+                // Pass 4b: remaining half-attached units on broken interior
+                // gaps, run after tail and live-disk passes so broken interior
+                // seams cannot steal live on-disk producers or tail edges.
+                for s in 1..k {
+                    if pinned[s - 1].installed_digest == pinned[s].backup_digest {
+                        continue;
+                    }
+                    let mut left_seeds: Vec<&str> = Vec::new();
+                    let mut right_seeds: Vec<&str> = Vec::new();
+                    if let Some(left_d) = pinned[s - 1].installed_digest.as_deref() {
+                        left_seeds.push(left_d);
+                    }
+                    if let Some(right_d) = pinned[s].backup_digest.as_deref() {
+                        right_seeds.push(right_d);
+                    }
+                    for (i, u) in unlayered.iter().enumerate() {
+                        if assigned[i] == Some(s) {
+                            if let Some(id) = u.installed_digest.as_deref() {
+                                left_seeds.push(id);
+                            }
+                            if let Some(bd) = u.backup_digest.as_deref() {
+                                right_seeds.push(bd);
+                            }
+                        }
+                    }
+                    if !left_seeds.is_empty() {
+                        let fwd = forward_reach_multi(&left_seeds, &assigned);
+                        for i in 0..m {
+                            if fwd[i] {
+                                assigned[i] = Some(s);
+                            }
+                        }
+                    }
+                    if !right_seeds.is_empty() {
+                        let bwd = backward_reach_multi(&right_seeds, &assigned);
+                        for i in 0..m {
+                            if bwd[i] {
+                                assigned[i] = Some(s);
+                            }
                         }
                     }
                 }
 
                 // Pass 6: remaining disconnected dead units go before `pinned[0]`.
-                let mut slot_buckets: Vec<Vec<LayerUnit>> = (0..=k).map(|_| Vec::new()).collect();
+                let mut slot_buckets: Vec<Vec<LayerUnit>> =
+                    (0..=k + 1).map(|_| Vec::new()).collect();
                 for (i, u) in unlayered.into_iter().enumerate() {
                     let s = assigned[i].unwrap_or(0);
                     slot_buckets[s].push(u);
                 }
 
+                let live_tail_bucket = slot_buckets.pop().expect("k + 1 bucket exists");
+                let has_live_tail = !live_tail_bucket.is_empty();
                 let mut combined: Vec<LayerUnit> = Vec::with_capacity(k + m);
                 let mut prev_slot_digest: Option<String> = None;
                 let mut pinned_iter = pinned.into_iter();
@@ -9497,6 +9686,8 @@ pub(crate) fn backfill_layers_for_touched_files(
                             .as_slice()
                             .first()
                             .and_then(|p| p.backup_digest.clone())
+                    } else if has_live_tail {
+                        None
                     } else {
                         disk_digest.clone()
                     };
@@ -9510,21 +9701,30 @@ pub(crate) fn backfill_layers_for_touched_files(
                         combined.push(p);
                     }
                 }
+                if has_live_tail {
+                    combined.extend(order_unlayered_units(
+                        live_tail_bucket,
+                        None,
+                        disk_digest.as_deref(),
+                    ));
+                }
                 combined
             };
 
             // Splice unlayered self-same `Overwrite(D -> D)` loops back in
-            // O(N): preserve executable original-mode self-loops ahead of a
-            // cycle starting from `D`, otherwise right after the last unit
-            // producing `D`, or before the first unit consuming `D`, or as
+            // O(N): preserve non-default original-mode self-loops ahead of an
+            // unlayered cycle starting from `D`, otherwise right after the last
+            // unit producing `D`, or before the first unit consuming `D`, or as
             // dead/live standalone groups.
             let ordered: Vec<LayerUnit> = if self_loops_by_digest.is_empty() {
                 ordered_core
             } else {
+                let mut first_producer: HashMap<String, usize> = HashMap::new();
                 let mut last_producer: HashMap<String, usize> = HashMap::new();
                 let mut first_consumer: HashMap<String, usize> = HashMap::new();
                 for (idx, u) in ordered_core.iter().enumerate() {
                     if let Some(ref id) = u.installed_digest {
+                        first_producer.entry(id.clone()).or_insert(idx);
                         last_producer.insert(id.clone(), idx);
                     }
                     if let Some(ref bd) = u.backup_digest {
@@ -9539,9 +9739,13 @@ pub(crate) fn backfill_layers_for_touched_files(
                 let mut dead_standalone: Vec<LayerUnit> = Vec::new();
                 let mut live_standalone: Vec<LayerUnit> = Vec::new();
                 for (d, loops) in self_loops_by_digest {
-                    let has_exec = loops.iter().any(|u| u.has_exec_backup_mode);
-                    if has_exec && first_consumer.get(&d) == Some(&0) {
-                        insert_before[0].extend(loops);
+                    let has_non_default_mode = loops.iter().any(|u| u.has_non_default_backup_mode);
+                    if has_non_default_mode
+                        && let Some(&fc) = first_consumer.get(&d)
+                        && ordered_core[fc].existing_layer.is_none()
+                        && first_producer.get(&d).is_none_or(|&fp| fc < fp)
+                    {
+                        insert_before[fc].extend(loops);
                     } else if let Some(&pos) = last_producer.get(&d) {
                         insert_after[pos].extend(loops);
                     } else if let Some(&pos) = first_consumer.get(&d) {

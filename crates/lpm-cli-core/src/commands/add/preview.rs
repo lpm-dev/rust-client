@@ -469,14 +469,21 @@ pub(super) fn plan_package(
                     .filter(|(_, (_, _, l, _, _, _))| *l == my_l)
                     .map(|(i, _)| i)
                     .collect();
-                same_layer_peers.sort_by(|&a, &b| others[a].0.cmp(&others[b].0));
+                same_layer_peers.sort_by(|&a, &b| {
+                    (&others[a].0, &others[a].1).cmp(&(&others[b].0, &others[b].1))
+                });
                 if !same_layer_peers.is_empty() {
                     if prev_act == AddedSourceFileAction::Overwrite {
-                        if same_layer_peers
+                        if let Some(&peer_i) = same_layer_peers
                             .iter()
-                            .any(|&i| others[i].3 == AddedSourceFileAction::Create)
+                            .find(|&&i| others[i].3 == AddedSourceFileAction::Create)
                         {
-                            // Valid Create peer accepts the backup.
+                            super::validate_previous_file_provenance(
+                                project,
+                                &others[peer_i].0,
+                                &others[peer_i].1,
+                                &others[peer_i].5,
+                            )?;
                         } else if let Some(&peer_i) = same_layer_peers.iter().find(|&&i| {
                             others[i].3 == AddedSourceFileAction::Overwrite
                                 && others[i].4 == prev_f.backup_digest
@@ -527,6 +534,22 @@ pub(super) fn plan_package(
                                 &others[succ_i].5,
                             )?;
                         }
+                    } else if prev_act == AddedSourceFileAction::Overwrite
+                        && let Some(peer_i) = others
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, _, l, act, _, _))| {
+                                *l == next_l && *act == AddedSourceFileAction::Create
+                            })
+                            .min_by(|(_, a), (_, b)| (&a.0, &a.1).cmp(&(&b.0, &b.1)))
+                            .map(|(i, _)| i)
+                    {
+                        super::validate_previous_file_provenance(
+                            project,
+                            &others[peer_i].0,
+                            &others[peer_i].1,
+                            &others[peer_i].5,
+                        )?;
                     }
                 }
             } else if !needs_relink

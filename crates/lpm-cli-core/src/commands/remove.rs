@@ -1445,10 +1445,17 @@ fn plan_file_removals(
                         continue;
                     }
                     AddedSourceFileAction::Overwrite => {
-                        if let Some((peer_pkg, peer_path, _)) = same_layer_peers
+                        if let Some((peer_pkg, peer_path, peer_file)) = same_layer_peers
                             .iter()
                             .find(|(_, _, f)| f.action == Some(AddedSourceFileAction::Create))
                         {
+                            let _ = validate_file_record(
+                                project_dir,
+                                peer_pkg,
+                                peer_path,
+                                peer_file,
+                                pending_backup_sources,
+                            )?;
                             let new_backup_rel = crate::added_sources_state::backup_path_for_file(
                                 peer_pkg, peer_path,
                             );
@@ -1882,7 +1889,7 @@ fn plan_file_removals(
         let mut managed_digests: HashSet<&str> = HashSet::new();
         let mut active_same_digest_peers = false;
         let mut non_successor_same_digest_peers = false;
-        let mut same_digest_create_peers: Vec<(String, PathBuf)> = Vec::new();
+        let mut same_digest_create_peers: Vec<(String, PathBuf, AddedSourceFile)> = Vec::new();
         let mut successors: Vec<(String, PathBuf, AddedSourceFile)> = Vec::new();
         for (other_pkg, other_path, other_file) in &physical_others {
             if let Some(digest) = other_file.installed_digest.as_deref() {
@@ -1896,7 +1903,11 @@ fn plan_file_removals(
                         non_successor_same_digest_peers = true;
                     }
                     if other_file.action == Some(AddedSourceFileAction::Create) {
-                        same_digest_create_peers.push((other_pkg.clone(), other_path.clone()));
+                        same_digest_create_peers.push((
+                            other_pkg.clone(),
+                            other_path.clone(),
+                            other_file.clone(),
+                        ));
                     }
                 }
             }
@@ -1922,8 +1933,15 @@ fn plan_file_removals(
         }
         if record.source.is_some()
             && action == AddedSourceFileAction::Overwrite
-            && let Some((peer_package, peer_path)) = same_digest_create_peers.first()
+            && let Some((peer_package, peer_path, peer_file)) = same_digest_create_peers.first()
         {
+            let _ = validate_file_record(
+                project_dir,
+                peer_package,
+                peer_path,
+                peer_file,
+                pending_backup_sources,
+            )?;
             let new_backup_rel =
                 crate::added_sources_state::backup_path_for_file(peer_package, peer_path);
             if let Some(source) = backup.here() {
