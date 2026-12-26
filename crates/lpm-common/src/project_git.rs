@@ -1443,26 +1443,40 @@ fn ignores_case_in(directory: &Path) -> Result<Option<bool>, GitProbeError> {
             Err(error) => Err(failed(error)),
         }
     };
+    let has_distinct_swapped_entry = |dir: &Path, swapped: &str| -> bool {
+        let swapped_os = std::ffi::OsStr::new(swapped);
+        std::fs::read_dir(dir)
+            .ok()
+            .is_some_and(|entries| entries.flatten().any(|e| e.file_name() == swapped_os))
+    };
     if let Ok(entries) = std::fs::read_dir(directory) {
-        let names: Vec<std::ffi::OsString> =
-            entries.flatten().map(|entry| entry.file_name()).collect();
-        let name_set: std::collections::HashSet<&std::ffi::OsStr> =
-            names.iter().map(std::ffi::OsString::as_os_str).collect();
-        for name in &names {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
             };
             let Some(swapped) = swap_ascii_case(name_str) else {
                 continue;
             };
-            // Two distinct directory entries differing only by ASCII case
-            // prove the directory is case-sensitive (even if they are hard
-            // links to the same inode).
-            if name_set.contains(std::ffi::OsStr::new(&swapped)) {
-                return Ok(Some(false));
-            }
-            if let Some(told) = tells(&directory.join(name))? {
-                return Ok(Some(told));
+            let path = entry.path();
+            if let Some(told) = tells(&path)? {
+                if !told {
+                    return Ok(Some(false));
+                }
+                // On a case-sensitive directory, two hard links differing only
+                // by ASCII case share an inode and make `tells` return `true`;
+                // only scan `read_dir` when a hard link is actually possible.
+                #[cfg(unix)]
+                let maybe_hardlinked = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    std::fs::symlink_metadata(&path).is_ok_and(|m| m.nlink() > 1)
+                };
+                #[cfg(not(unix))]
+                let maybe_hardlinked = true;
+                if maybe_hardlinked && has_distinct_swapped_entry(directory, &swapped) {
+                    return Ok(Some(false));
+                }
+                return Ok(Some(true));
             }
         }
     }

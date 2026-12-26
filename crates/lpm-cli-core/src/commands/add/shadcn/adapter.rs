@@ -560,6 +560,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
         let mut preview_manifest_snapshot: Option<(PathBuf, Option<String>)> = None;
         let mut preview_manifest_error: Option<LpmError> = None;
+        let mut preview_manifest_missing_error: Option<LpmError> = None;
+        let mut preview_manifest_bom_error: Option<LpmError> = None;
         let initial_manifest: Option<serde_json::Value> = {
             let pkg_path = project_dir.join("package.json");
             match lpm_common::read_text_file_capped_nofollow(
@@ -571,10 +573,17 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         pkg_path,
                         Some(crate::added_sources_state::digest_bytes(raw.as_bytes())),
                     ));
-                    // Match `handle_dependencies` (`serde_json::from_str`
-                    // without BOM stripping) so BOM-prefixed or invalid
-                    // `package.json` fails identically in dry-run and delivery.
-                    match serde_json::from_str(&raw) {
+                    // `reconcile_stale_dependencies` strips UTF-8 BOMs and
+                    // rewrites `package.json` without a BOM when removing stale
+                    // entries, while `handle_dependencies` parses raw JSON.
+                    if raw.starts_with('\u{feff}')
+                        && let Err(err) = serde_json::from_str::<serde_json::Value>(&raw)
+                    {
+                        preview_manifest_bom_error = Some(LpmError::PackageJson(format!(
+                            "failed to parse package.json: {err}"
+                        )));
+                    }
+                    match serde_json::from_str(lpm_common::strip_utf8_bom_str(&raw)) {
                         Ok(value) => Some(value),
                         Err(err) => {
                             preview_manifest_error = Some(LpmError::PackageJson(format!(
@@ -586,6 +595,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     preview_manifest_snapshot = Some((pkg_path, None));
+                    preview_manifest_missing_error = Some(LpmError::PackageJson(format!(
+                        "failed to read package.json: {err}"
+                    )));
                     None
                 }
                 Err(err) => {
@@ -2648,17 +2660,25 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             );
 
             let mut dependencies_removed = Vec::new();
-            if !no_install_deps
-                && let Some(manifest) = preview_manifest.as_mut()
-                && previous_record.is_some()
-            {
+            if !no_install_deps && previous_record.is_some() {
                 let stale = plan::stale_dependency_candidates(
                     &mut preview_state,
                     previous_record,
                     &desired_dep_names,
                 );
                 if !stale.is_empty() {
+                    let Some(manifest) = preview_manifest.as_mut() else {
+                        return Err(preview_manifest_error
+                            .take()
+                            .or_else(|| preview_manifest_missing_error.take())
+                            .unwrap_or_else(|| {
+                                LpmError::PackageJson("failed to read package.json".to_string())
+                            }));
+                    };
                     dependencies_removed = plan::remove_unchanged_dependencies(manifest, &stale)?;
+                    if !dependencies_removed.is_empty() {
+                        preview_manifest_bom_error = None;
+                    }
                 }
             }
 
@@ -2689,7 +2709,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         // `preview_state` before orphan pruning so survivor matching agrees
         // with real delivery.
         if !no_install_deps && !coalesced_deps.is_empty() {
-            if let Some(err) = preview_manifest_error {
+            if let Some(err) = preview_manifest_error.or(preview_manifest_bom_error) {
                 return Err(err);
             }
             let graph_keys: HashSet<&str> = graph.items.iter().map(|i| i.key.as_str()).collect();
@@ -9905,6 +9925,11 @@ pub(crate) fn backfill_layers_for_touched_files(
                         .cmp(&(u8::from(!b.has_non_default_backup_mode), &b.sort_key))
                 });
             }
+            let non_default_loop_digests: HashSet<String> = self_loops_by_digest
+                .iter()
+                .filter(|(_, loops)| loops.first().is_some_and(|u| u.has_non_default_backup_mode))
+                .map(|(d, _)| d.clone())
+                .collect();
 
             // Decompose a set of unlayered units into minimum-gap directed
             // trails (Hierholzer's algorithm via SUPER-vertex Eulerization) in
@@ -10348,6 +10373,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                 start_is_create: bool,
                 target_digest: Option<&str>,
                 create_start_digests: &HashSet<String>,
+                non_default_loop_digests: &HashSet<String>,
             ) -> Vec<LayerUnit> {
                 if slot_units.len() <= 1 {
                     return slot_units;
@@ -10371,10 +10397,20 @@ pub(crate) fn backfill_layers_for_touched_files(
                 let absent_vid = vertex_ids.get(&None).copied();
                 let start_vid = start_digest.and_then(|d| vertex_ids.get(&Some(d)).copied());
                 let target_vid = target_digest.and_then(|d| vertex_ids.get(&Some(d)).copied());
-                let create_start_vids: HashSet<usize> = create_start_digests
-                    .iter()
-                    .filter_map(|d| vertex_ids.get(&Some(d.as_str())).copied())
-                    .collect();
+                let create_start_vids: HashSet<usize> =
+                    if vertex_ids.len() <= create_start_digests.len() {
+                        vertex_ids
+                            .iter()
+                            .filter_map(|(k, &vid)| {
+                                k.filter(|d| create_start_digests.contains(*d)).map(|_| vid)
+                            })
+                            .collect()
+                    } else {
+                        create_start_digests
+                            .iter()
+                            .filter_map(|d| vertex_ids.get(&Some(d.as_str())).copied())
+                            .collect()
+                    };
 
                 let mut in_deg = vec![0usize; num_v];
                 let mut out_deg = vec![0usize; num_v];
@@ -10402,16 +10438,22 @@ pub(crate) fn backfill_layers_for_touched_files(
                             }
                         }
                     }
+                    let live_has_non_default = (0..slot_units.len()).any(|i| {
+                        can_reach[to_v[i]]
+                            && (slot_units[i].has_non_default_backup_mode
+                                || slot_units[i]
+                                    .backup_digest
+                                    .as_deref()
+                                    .is_some_and(|bd| non_default_loop_digests.contains(bd)))
+                    });
                     let target_on_cycle =
                         (0..slot_units.len()).any(|i| from_v[i] == tv && can_reach[to_v[i]]);
-                    let tv_is_unreached_create = create_start_vids.contains(&tv)
+                    let tv_is_unreached_create = !live_has_non_default
+                        && create_start_vids.contains(&tv)
                         && start_vid.is_none_or(|sv| sv == tv || !can_reach[sv])
                         && !create_start_vids
                             .iter()
-                            .any(|&cv| cv != tv && can_reach[cv])
-                        && !(0..slot_units.len()).any(|i| {
-                            can_reach[to_v[i]] && slot_units[i].has_non_default_backup_mode
-                        });
+                            .any(|&cv| cv != tv && can_reach[cv]);
                     // Partition dead branches before the live subgraph whenever
                     // `tv` is a terminal sink (`out_deg == 0`), sits on a
                     // directed cycle, or is also produced by an unlayered
@@ -10439,11 +10481,25 @@ pub(crate) fn backfill_layers_for_touched_files(
                             }
                         }
                         for i in 0..slot_units.len() {
-                            if can_reach[to_v[i]] && slot_units[i].backup_digest.is_none() {
-                                let v = to_v[i];
-                                if !reached_from_live_create[v] {
-                                    reached_from_live_create[v] = true;
-                                    cq.push_back(v);
+                            if can_reach[to_v[i]] {
+                                if slot_units[i].backup_digest.is_none() {
+                                    let v = to_v[i];
+                                    if !reached_from_live_create[v] {
+                                        reached_from_live_create[v] = true;
+                                        cq.push_back(v);
+                                    }
+                                }
+                                if slot_units[i].has_non_default_backup_mode
+                                    || slot_units[i]
+                                        .backup_digest
+                                        .as_deref()
+                                        .is_some_and(|bd| non_default_loop_digests.contains(bd))
+                                {
+                                    let v = from_v[i];
+                                    if !reached_from_live_create[v] {
+                                        reached_from_live_create[v] = true;
+                                        cq.push_back(v);
+                                    }
                                 }
                             }
                         }
@@ -10505,7 +10561,8 @@ pub(crate) fn backfill_layers_for_touched_files(
                             start_vid,
                             start_is_create,
                             Some(tv),
-                            out_deg[tv] >= in_deg[tv]
+                            !live_has_non_default
+                                && out_deg[tv] >= in_deg[tv]
                                 && (target_on_cycle || tv_is_unreached_create),
                             Some((&can_reach, &can_reach_dead)),
                         ));
@@ -10595,17 +10652,43 @@ pub(crate) fn backfill_layers_for_touched_files(
                     prev_p_idx = Some(p_idx);
                     prev_p_layer = p_layer;
                 }
-                if reserve_bottom_for_create
-                    && !region_free.is_empty()
-                    && region_free[0] > 0
-                    && ordered_core.first().is_some_and(|u| {
-                        !u.has_non_default_backup_mode
-                            && u.backup_digest
-                                .as_deref()
-                                .is_some_and(|bd| unlayered_create_digests.contains(bd))
-                    })
-                {
-                    region_free[0] -= 1;
+                let region_of = |idx: usize| -> Option<usize> {
+                    let pos = pinned_positions.partition_point(|&(p_idx, _)| p_idx < idx);
+                    (pos < pinned_positions.len()).then_some(pos)
+                };
+                if reserve_bottom_for_create {
+                    if !region_free.is_empty()
+                        && region_free[0] > 0
+                        && ordered_core.first().is_some_and(|u| {
+                            !u.has_non_default_backup_mode
+                                && u.backup_digest
+                                    .as_deref()
+                                    .is_some_and(|bd| unlayered_create_digests.contains(bd))
+                        })
+                    {
+                        region_free[0] -= 1;
+                    }
+                    // Reserve 1 free slot for each interior broken link whose
+                    // backup digest is supplied by an unlayered `Create` so
+                    // self-loops do not steal its gap capacity.
+                    for idx in 1..core_len {
+                        if let Some(bd) = ordered_core[idx].backup_digest.as_deref()
+                            && ordered_core[idx - 1].installed_digest.as_deref() != Some(bd)
+                            && unlayered_create_digests.contains(bd)
+                            && let Some(reg) = region_of(idx)
+                            && region_free[reg] > 0
+                        {
+                            region_free[reg] -= 1;
+                        }
+                    }
+                }
+                let mut broken_consumers_by_digest: HashMap<&str, Vec<usize>> = HashMap::new();
+                for idx in 1..core_len {
+                    if let Some(bd) = ordered_core[idx].backup_digest.as_deref()
+                        && ordered_core[idx - 1].installed_digest.as_deref() != Some(bd)
+                    {
+                        broken_consumers_by_digest.entry(bd).or_default().push(idx);
+                    }
                 }
                 let mut gap_producers: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
                 for (reg_idx, &(p_idx, _)) in pinned_positions.iter().enumerate() {
@@ -10650,9 +10733,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                         })
                     })
                 };
-                let region_of = |idx: usize| -> Option<usize> {
-                    pinned_positions.iter().position(|&(p_idx, _)| idx <= p_idx)
-                };
                 // Process non-default-mode (`0600`/`0755`) self-loop digests
                 // first so they claim their bottom `insert_before` gap before
                 // default-mode loops consume `region_free[0]`, then interior
@@ -10661,36 +10741,38 @@ pub(crate) fn backfill_layers_for_touched_files(
                 let last_pinned_idx = pinned_positions.last().map(|&(idx, _)| idx);
                 let mut ordered_loop_entries: Vec<(&String, &Vec<LayerUnit>)> =
                     loops_map.iter().collect();
-                ordered_loop_entries.sort_by(|&(da, la), &(db, lb)| {
-                    let key = |d: &String, loops: &[LayerUnit]| {
-                        let has_non_default =
-                            u8::from(!loops.iter().any(|u| u.has_non_default_backup_mode));
-                        let is_tail =
-                            u8::from(last_pinned_idx.is_none_or(|lp| {
-                                last_producer.get(d).is_some_and(|&pos| pos >= lp)
-                            }));
-                        let mut regions: Vec<usize> = Vec::new();
-                        if let Some(fc) = can_splice_before(d)
-                            && !ordered_core[fc].has_non_default_backup_mode
+                ordered_loop_entries.sort_by_cached_key(|&(d, loops)| {
+                    let has_non_default =
+                        u8::from(!loops.first().is_some_and(|u| u.has_non_default_backup_mode));
+                    let is_tail = u8::from(
+                        last_pinned_idx
+                            .is_none_or(|lp| last_producer.get(d).is_some_and(|&pos| pos >= lp)),
+                    );
+                    let fc_reg = can_splice_before(d).and_then(|fc| {
+                        (!ordered_core[fc].has_non_default_backup_mode
                             && (fc == 0
                                 || ordered_core[fc - 1].installed_digest.as_deref()
-                                    != Some(d.as_str()))
-                            && let Some(reg) = region_of(fc)
-                            && region_free[reg] > 0
-                        {
-                            regions.push(reg);
-                        }
-                        if let Some(gaps) = gap_producers.get(d) {
-                            for &(_, reg) in gaps {
-                                if region_free[reg] > 0 && !regions.contains(&reg) {
-                                    regions.push(reg);
-                                }
+                                    != Some(d.as_str())))
+                        .then(|| region_of(fc))
+                        .flatten()
+                        .filter(|&reg| region_free[reg] > 0)
+                    });
+                    let mut reg_count: usize = usize::from(fc_reg.is_some());
+                    let mut total_cap: usize = fc_reg.map_or(0, |r| region_free[r]);
+                    if let Some(gaps) = gap_producers.get(d) {
+                        let mut last_reg: Option<usize> = None;
+                        for &(_, reg) in gaps {
+                            if Some(reg) == last_reg {
+                                continue;
+                            }
+                            last_reg = Some(reg);
+                            if region_free[reg] > 0 && Some(reg) != fc_reg {
+                                reg_count += 1;
+                                total_cap += region_free[reg];
                             }
                         }
-                        let total_cap: usize = regions.iter().map(|&r| region_free[r]).sum();
-                        (has_non_default, is_tail, regions.len(), total_cap)
-                    };
-                    (key(da, la), da.as_str()).cmp(&(key(db, lb), db.as_str()))
+                    }
+                    (has_non_default, is_tail, reg_count, total_cap, d.as_str())
                 });
                 for (d, loops) in ordered_loop_entries {
                     let can_splice_before_fc = can_splice_before(d);
@@ -10710,7 +10792,13 @@ pub(crate) fn backfill_layers_for_touched_files(
                     if let Some(fc) = can_splice_before_fc {
                         let fc_region = region_of(fc);
                         if !non_default_q.is_empty() {
-                            if let Some(reg) = fc_region {
+                            if fc == 0 {
+                                let count = non_default_q.len();
+                                insert_before[0].extend(non_default_q);
+                                if let Some(reg) = fc_region {
+                                    region_free[reg] = region_free[reg].saturating_sub(count);
+                                }
+                            } else if let Some(reg) = fc_region {
                                 let take = non_default_q.len().min(region_free[reg]);
                                 for _ in 0..take {
                                     if let Some(u) = non_default_q.pop_front() {
@@ -10718,9 +10806,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                                     }
                                 }
                                 region_free[reg] -= take;
-                                // Any overflow `non_default_loops` falls back
-                                // to normal placement rather than overflowing
-                                // a zero-capacity pinned region.
                                 while let Some(u) = non_default_q.pop_back() {
                                     remaining_loops.push_front(u);
                                 }
@@ -10766,18 +10851,19 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                     }
                     if !remaining_loops.is_empty() {
+                        let next_broken_consumer = |after_pos: usize| -> Option<usize> {
+                            broken_consumers_by_digest
+                                .get(d.as_str())
+                                .and_then(|indices| {
+                                    let p = indices.partition_point(|&i| i <= after_pos);
+                                    indices.get(p).copied()
+                                })
+                        };
                         if let Some(&pos) = last_producer.get(d) {
-                            let is_consecutive_pinned = ordered_core[pos]
-                                .existing_layer
-                                .zip(ordered_core.get(pos + 1).and_then(|u| u.existing_layer))
-                                .is_some_and(|(a, b)| b <= a.saturating_add(1));
-                            if is_consecutive_pinned && unlayered_create_digests.contains(d) {
-                                let broken_consumer = ((pos + 1)..core_len).find(|&i| {
-                                    ordered_core[i].backup_digest.as_deref() == Some(d.as_str())
-                                        && ordered_core[i - 1].installed_digest.as_deref()
-                                            != Some(d.as_str())
-                                });
-                                if let Some(c_idx) = broken_consumer {
+                            let after_enters_full_region =
+                                region_of(pos + 1).is_some_and(|reg| region_free[reg] == 0);
+                            if after_enters_full_region && unlayered_create_digests.contains(d) {
+                                if let Some(c_idx) = next_broken_consumer(pos) {
                                     insert_before[c_idx].extend(remaining_loops);
                                 } else if disk_digest.as_deref() == Some(d.as_str()) {
                                     live_standalone.extend(remaining_loops);
@@ -10788,7 +10874,24 @@ pub(crate) fn backfill_layers_for_touched_files(
                                 insert_after[pos].extend(remaining_loops);
                             }
                         } else if let Some(&pos) = first_consumer.get(d) {
-                            insert_before[pos].extend(remaining_loops);
+                            let blocked_before_pos = ordered_core[pos].has_non_default_backup_mode
+                                || ordered_core[pos].existing_layer == Some(1)
+                                || region_of(pos).is_some_and(|reg| region_free[reg] == 0);
+                            if blocked_before_pos {
+                                if let Some(c_idx) = next_broken_consumer(pos) {
+                                    insert_before[c_idx].extend(remaining_loops);
+                                } else if disk_digest.as_deref() == Some(d.as_str()) {
+                                    live_standalone.extend(remaining_loops);
+                                } else if !ordered_core[pos].has_non_default_backup_mode
+                                    && ordered_core[pos].existing_layer != Some(1)
+                                {
+                                    insert_before[pos].extend(remaining_loops);
+                                } else {
+                                    insert_after[pos].extend(remaining_loops);
+                                }
+                            } else {
+                                insert_before[pos].extend(remaining_loops);
+                            }
                         } else if disk_digest.as_deref() == Some(d.as_str()) {
                             live_standalone.extend(remaining_loops);
                         } else {
@@ -10907,6 +11010,21 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                     }
                 }
+                let region_of = |idx: usize| -> Option<usize> {
+                    let pos = pinned_positions.partition_point(|&(p_idx, _)| p_idx < idx);
+                    (pos < pinned_positions.len()).then_some(pos)
+                };
+                let mut free_pinned_create_gaps: std::collections::VecDeque<(usize, usize)> =
+                    pinned_positions
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(reg, &(p_idx, _))| {
+                            (p_idx > 0
+                                && region_free[reg] > 0
+                                && seq[p_idx].backup_digest.is_none())
+                            .then_some((p_idx, reg))
+                        })
+                        .collect();
                 for (idx, u) in seq.iter().enumerate() {
                     let rank = (1u8, idx * 3 + 1);
                     if u.backup_digest.is_none() {
@@ -10915,6 +11033,8 @@ pub(crate) fn backfill_layers_for_touched_files(
                     }
                     let is_top_live_native_self_same = u.backup_digest == u.installed_digest
                         && u.all_native
+                        && !u.has_non_default_backup_mode
+                        && u.existing_layer != Some(1)
                         && idx + 1 == seq_len
                         && u.installed_digest == disk_digest;
                     if !is_top_live_native_self_same {
@@ -10985,10 +11105,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                         && let Some(q) = broken_gaps_by_digest.get_mut(d_str)
                         && let Some(gap_idx) = q.pop_front()
                     {
-                        if let Some(reg) = pinned_positions
-                            .iter()
-                            .position(|&(p_idx, _)| gap_idx <= p_idx)
-                        {
+                        if let Some(reg) = region_of(gap_idx) {
                             region_free[reg] = region_free[reg].saturating_sub(1);
                         }
                         let vi = insert_before[gap_idx].len();
@@ -11036,11 +11153,9 @@ pub(crate) fn backfill_layers_for_touched_files(
                         continue;
                     }
                     // Step 4: fallback standalone `Create`.
-                    // For a native `Create(d)` reaching Step 4 (so Step 1a did
-                    // not claim it as a bottom gap), place it after a matching
-                    // producer in a free pinned gap, else after its last
-                    // non-consecutive producer, else in a free gap ahead of a
-                    // pinned `Create`, rather than prepending below Layer 1.
+                    let seq0_protected = seq.first().is_some_and(|u| {
+                        u.has_non_default_backup_mode || u.existing_layer == Some(1)
+                    });
                     let free_pinned_gap_pos = if ce.is_native {
                         ce.installed_digest.as_deref().and_then(|d_str| {
                             pinned_gap_seq_producers.get(d_str).and_then(|gaps| {
@@ -11050,26 +11165,56 @@ pub(crate) fn backfill_layers_for_touched_files(
                     } else {
                         None
                     };
-                    let non_consec_pos = if ce.is_native && free_pinned_gap_pos.is_none() {
+                    let top_live_tail_pos = if ce.is_native
+                        && free_pinned_gap_pos.is_none()
+                        && disk_digest.is_some()
+                        && ce.installed_digest == disk_digest
+                    {
                         ce.installed_digest
                             .as_deref()
-                            .and_then(|d_str| last_non_consec_seq_producer.get(d_str).copied())
+                            .and_then(|d_str| last_seq_producer.get(d_str).copied())
+                            .filter(|&pos| pos + 1 == seq_len && region_of(pos + 1).is_none())
                     } else {
                         None
                     };
-                    let pinned_create_gap_pos = if ce.is_native
+                    let overflow_bottom_match = !bottom_gap_filled
+                        && !seq0_protected
+                        && seq
+                            .first()
+                            .is_some_and(|u| u.backup_digest == ce.installed_digest)
+                        && !(disk_digest.is_some()
+                            && ce.installed_digest == disk_digest
+                            && current_top_digest != disk_digest);
+                    let free_tail_producer_pos = if ce.is_native
                         && free_pinned_gap_pos.is_none()
-                        && non_consec_pos.is_none()
+                        && top_live_tail_pos.is_none()
+                        && !overflow_bottom_match
                     {
-                        pinned_positions
-                            .iter()
-                            .enumerate()
-                            .find_map(|(reg, &(p_idx, _))| {
-                                (reg > 0
-                                    && region_free[reg] > 0
-                                    && seq[p_idx].backup_digest.is_none())
-                                .then_some((p_idx, reg))
+                        ce.installed_digest
+                            .as_deref()
+                            .and_then(|d_str| last_seq_producer.get(d_str).copied())
+                            .and_then(|pos| match region_of(pos + 1) {
+                                None => Some((pos, None)),
+                                Some(reg) if region_free[reg] > 0 => Some((pos, Some(reg))),
+                                Some(_) => None,
                             })
+                    } else {
+                        None
+                    };
+                    let pinned_create_gap_pos = if free_pinned_gap_pos.is_none()
+                        && top_live_tail_pos.is_none()
+                        && !overflow_bottom_match
+                        && free_tail_producer_pos.is_none()
+                    {
+                        let mut chosen = None;
+                        while let Some((p_idx, reg)) = free_pinned_create_gaps.front().copied() {
+                            if region_free[reg] > 0 {
+                                chosen = Some((p_idx, reg));
+                                break;
+                            }
+                            free_pinned_create_gaps.pop_front();
+                        }
+                        chosen
                     } else {
                         None
                     };
@@ -11081,7 +11226,25 @@ pub(crate) fn backfill_layers_for_touched_files(
                         let target = CreateTarget::After(pos, vi);
                         update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
                         update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
-                    } else if let Some(pos) = non_consec_pos {
+                    } else if let Some(pos) = top_live_tail_pos {
+                        let vi = insert_after[pos].len();
+                        insert_after[pos].push(make_unit(ce));
+                        let rank = (1u8, pos * 3 + 2);
+                        let target = CreateTarget::After(pos, vi);
+                        update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
+                        update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
+                    } else if overflow_bottom_match {
+                        bottom_gap_filled = true;
+                        let vi = insert_before[0].len();
+                        insert_before[0].push(make_unit(ce));
+                        let rank = (1u8, 0);
+                        let target = CreateTarget::Before(0, vi);
+                        update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
+                        update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
+                    } else if let Some((pos, reg_opt)) = free_tail_producer_pos {
+                        if let Some(reg) = reg_opt {
+                            region_free[reg] -= 1;
+                        }
                         let vi = insert_after[pos].len();
                         insert_after[pos].push(make_unit(ce));
                         let rank = (1u8, pos * 3 + 2);
@@ -11108,10 +11271,21 @@ pub(crate) fn backfill_layers_for_touched_files(
                         let target = CreateTarget::AppendEnd(ai);
                         update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
                         update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
+                    } else if seq0_protected {
+                        let pos = ce
+                            .installed_digest
+                            .as_deref()
+                            .and_then(|d_str| last_seq_producer.get(d_str).copied())
+                            .unwrap_or(0);
+                        let vi = insert_after[pos].len();
+                        insert_after[pos].push(make_unit(ce));
+                        let rank = (1u8, pos * 3 + 2);
+                        let target = CreateTarget::After(pos, vi);
+                        update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
+                        update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
                     } else if ce.is_native
                         && let Some(d_str) = ce.installed_digest.as_deref()
-                        && let Some(&pos) = last_seq_producer.get(d_str)
-                        && (seq[0].has_non_default_backup_mode || seq[0].existing_layer == Some(1))
+                        && let Some(&pos) = last_non_consec_seq_producer.get(d_str)
                     {
                         let vi = insert_after[pos].len();
                         insert_after[pos].push(make_unit(ce));
@@ -11157,8 +11331,12 @@ pub(crate) fn backfill_layers_for_touched_files(
                 .chain(unlayered.iter())
                 .chain(self_loops_by_digest.values().flatten())
                 .any(|u| u.has_non_default_backup_mode);
-            type MixedScore = (u8, u8, usize, usize, usize, u8, u64, usize);
-            const PERFECT_SCORE: MixedScore = (0, 0, 0, 0, 0, 0, 0, 0);
+            let has_pinned_l1 = pinned.first().is_some_and(|u| u.existing_layer == Some(1));
+            let has_pinned_create_l1 = pinned
+                .first()
+                .is_some_and(|u| u.existing_layer == Some(1) && u.backup_digest.is_none());
+            type MixedScore = (u8, u8, u8, u8, u8, u8, usize, u64, usize, usize, usize);
+            const PERFECT_SCORE: MixedScore = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             let score_mixed_order = |seq: &[LayerUnit]| -> MixedScore {
                 let mut broken_links: usize = 0;
                 let mut create_breaks_chain: usize = 0;
@@ -11191,7 +11369,20 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                     }
                 }
+                let create_under_non_default = u8::from(
+                    has_any_non_default_mode
+                        && seq.first().is_some_and(|u| u.backup_digest.is_none()),
+                );
+                let pinned_create_l1_displaced = u8::from(
+                    has_pinned_create_l1 && seq.first().is_none_or(|u| u.existing_layer != Some(1)),
+                );
                 let has_any_break = u8::from(broken_links > 0);
+                let pinned_l1_displaced_by_ow = u8::from(
+                    has_pinned_l1
+                        && seq.first().is_some_and(|u| {
+                            u.existing_layer != Some(1) && u.backup_digest.is_some()
+                        }),
+                );
                 let top_not_disk = u8::from(
                     disk_digest.is_some()
                         && seq.last().and_then(|u| u.installed_digest.as_deref())
@@ -11202,14 +11393,17 @@ pub(crate) fn backfill_layers_for_touched_files(
                         && seq.first().is_some_and(|u| !u.has_non_default_backup_mode),
                 );
                 (
+                    create_under_non_default,
+                    pinned_create_l1_displaced,
                     has_any_break,
+                    pinned_l1_displaced_by_ow,
                     top_not_disk,
-                    broken_links,
-                    create_breaks_chain,
-                    recreated_mid_or_top,
                     bottom_not_non_default_mode,
+                    recreated_mid_or_top,
                     pinned_displacement,
                     pinned_shifted,
+                    broken_links,
+                    create_breaks_chain,
                 )
             };
             let eval_candidate = |core: Vec<LayerUnit>| -> (Vec<LayerUnit>, MixedScore) {
@@ -11232,6 +11426,610 @@ pub(crate) fn backfill_layers_for_touched_files(
                 }
             };
 
+            let solve_mixed_exact = || -> Option<(Vec<LayerUnit>, MixedScore, bool)> {
+                let total_self_loops: usize = self_loops_by_digest.values().map(Vec::len).sum();
+                let mut native_creates_by_digest: std::collections::BTreeMap<
+                    Option<String>,
+                    Vec<usize>,
+                > = std::collections::BTreeMap::new();
+                let mut shadcn_creates_by_digest: std::collections::BTreeMap<
+                    Option<String>,
+                    Vec<usize>,
+                > = std::collections::BTreeMap::new();
+                for (idx, ce) in unlayered_create_entries.iter().enumerate() {
+                    if ce.is_native {
+                        native_creates_by_digest
+                            .entry(ce.installed_digest.clone())
+                            .or_default()
+                            .push(idx);
+                    } else {
+                        shadcn_creates_by_digest
+                            .entry(ce.installed_digest.clone())
+                            .or_default()
+                            .push(idx);
+                    }
+                }
+                let native_cr_slots: usize = native_creates_by_digest
+                    .values()
+                    .map(|v| v.len().min(2))
+                    .sum();
+                let shadcn_cr_slots: usize = shadcn_creates_by_digest
+                    .values()
+                    .map(|v| v.len().min(2))
+                    .sum();
+                let exact_budget = pinned.len()
+                    + unlayered.len()
+                    + total_self_loops
+                    + native_cr_slots
+                    + shadcn_cr_slots;
+                if exact_budget > 16 {
+                    return None;
+                }
+
+                let mut pool: Vec<LayerUnit> = Vec::with_capacity(exact_budget);
+                let k = pinned.len();
+                for p in &pinned {
+                    pool.push(p.clone());
+                }
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum CoownKind {
+                    None,
+                    PureCreateOnly,
+                    AnyProducer,
+                }
+                struct ExactClass {
+                    units: Vec<usize>,
+                    coown: CoownKind,
+                    create_entries: Vec<usize>,
+                }
+                type ClassKey = (Option<String>, Option<String>, bool, bool);
+                let mut mand_map: std::collections::BTreeMap<ClassKey, Vec<usize>> =
+                    std::collections::BTreeMap::new();
+                for u in unlayered
+                    .iter()
+                    .chain(self_loops_by_digest.values().flatten())
+                {
+                    let pid = pool.len();
+                    pool.push(u.clone());
+                    let key = (
+                        u.backup_digest.clone(),
+                        u.installed_digest.clone(),
+                        u.all_native,
+                        u.has_non_default_backup_mode,
+                    );
+                    mand_map.entry(key).or_default().push(pid);
+                }
+                let mut classes: Vec<ExactClass> = Vec::new();
+                for mut pids in mand_map.into_values() {
+                    pids.sort_by(|&a, &b| pool[a].sort_key.cmp(&pool[b].sort_key));
+                    classes.push(ExactClass {
+                        units: pids,
+                        coown: CoownKind::None,
+                        create_entries: Vec::new(),
+                    });
+                }
+                let num_mandatory_classes = classes.len();
+                for (_d_opt, entry_indices) in native_creates_by_digest {
+                    let take = entry_indices.len().min(2);
+                    let mut pids = Vec::with_capacity(take);
+                    for &ei in &entry_indices[..take] {
+                        let ce = &unlayered_create_entries[ei];
+                        let pid = pool.len();
+                        pool.push(LayerUnit {
+                            existing_layer: None,
+                            installed_digest: ce.installed_digest.clone(),
+                            backup_digest: None,
+                            all_native: true,
+                            has_non_default_backup_mode: false,
+                            sort_key: ce.sort_key.clone(),
+                            entries: vec![ce.entry.clone()],
+                        });
+                        pids.push(pid);
+                    }
+                    classes.push(ExactClass {
+                        units: pids,
+                        coown: CoownKind::PureCreateOnly,
+                        create_entries: entry_indices,
+                    });
+                }
+                for (_d_opt, entry_indices) in shadcn_creates_by_digest {
+                    let take = entry_indices.len().min(2);
+                    let mut pids = Vec::with_capacity(take);
+                    for &ei in &entry_indices[..take] {
+                        let ce = &unlayered_create_entries[ei];
+                        let pid = pool.len();
+                        pool.push(LayerUnit {
+                            existing_layer: None,
+                            installed_digest: ce.installed_digest.clone(),
+                            backup_digest: None,
+                            all_native: false,
+                            has_non_default_backup_mode: false,
+                            sort_key: ce.sort_key.clone(),
+                            entries: vec![ce.entry.clone()],
+                        });
+                        pids.push(pid);
+                    }
+                    classes.push(ExactClass {
+                        units: pids,
+                        coown: CoownKind::AnyProducer,
+                        create_entries: entry_indices,
+                    });
+                }
+
+                let mut digest_ids: HashMap<Option<&str>, usize> = HashMap::new();
+                fn intern<'a>(
+                    map: &mut HashMap<Option<&'a str>, usize>,
+                    d: Option<&'a str>,
+                ) -> usize {
+                    let next = map.len();
+                    *map.entry(d).or_insert(next)
+                }
+                let disk_did = disk_digest
+                    .as_deref()
+                    .map(|d| intern(&mut digest_ids, Some(d)));
+                let mut unit_bak: Vec<Option<usize>> = Vec::with_capacity(pool.len());
+                let mut unit_inst: Vec<usize> = Vec::with_capacity(pool.len());
+                for u in &pool {
+                    unit_bak.push(
+                        u.backup_digest
+                            .as_deref()
+                            .map(|d| intern(&mut digest_ids, Some(d))),
+                    );
+                    unit_inst.push(intern(&mut digest_ids, u.installed_digest.as_deref()));
+                }
+                let num_digests = digest_ids.len();
+                let mut has_incoming_ow = vec![false; num_digests];
+                let mut inst_rem_count = vec![0usize; num_digests];
+                for (pid, u) in pool.iter().enumerate() {
+                    inst_rem_count[unit_inst[pid]] += 1;
+                    if u.backup_digest.is_some() {
+                        has_incoming_ow[unit_inst[pid]] = true;
+                    }
+                }
+                let inst_placed_count = vec![0usize; num_digests];
+                let pure_create_placed_count = vec![0usize; num_digests];
+                let used = vec![0usize; classes.len()];
+                let rem_mandatory_init: usize = classes[..num_mandatory_classes]
+                    .iter()
+                    .map(|c| c.units.len())
+                    .sum();
+                let rem_optional_init: usize = classes[num_mandatory_classes..]
+                    .iter()
+                    .map(|c| c.units.len())
+                    .sum();
+                let cur_seq: Vec<usize> = Vec::with_capacity(pool.len());
+                let best_score: MixedScore = (
+                    u8::MAX,
+                    u8::MAX,
+                    u8::MAX,
+                    u8::MAX,
+                    u8::MAX,
+                    u8::MAX,
+                    usize::MAX,
+                    u64::MAX,
+                    usize::MAX,
+                    usize::MAX,
+                    usize::MAX,
+                );
+                let best_seq: Vec<usize> = Vec::new();
+                let best_used: Vec<usize> = Vec::new();
+                let steps: usize = 0;
+                const MAX_EXACT_STEPS: usize = 32_768;
+
+                struct ExactCtx<'a> {
+                    pool: &'a [LayerUnit],
+                    classes: &'a [ExactClass],
+                    k: usize,
+                    num_mandatory_classes: usize,
+                    unit_bak: &'a [Option<usize>],
+                    unit_inst: &'a [usize],
+                    has_incoming_ow: &'a [bool],
+                    disk_did: Option<usize>,
+                    has_any_non_default_mode: bool,
+                    has_pinned_l1: bool,
+                    has_pinned_create_l1: bool,
+                }
+                struct ExactState {
+                    used: Vec<usize>,
+                    inst_placed_count: Vec<usize>,
+                    pure_create_placed_count: Vec<usize>,
+                    inst_rem_count: Vec<usize>,
+                    cur_seq: Vec<usize>,
+                    best_score: MixedScore,
+                    best_seq: Vec<usize>,
+                    best_used: Vec<usize>,
+                    steps: usize,
+                }
+
+                #[derive(Clone, Copy)]
+                struct DfsAcc {
+                    next_pinned: usize,
+                    rem_mandatory: usize,
+                    rem_optional: usize,
+                    create_under_non_default: u8,
+                    pinned_create_l1_displaced: u8,
+                    pinned_l1_displaced_by_ow: u8,
+                    broken_links: usize,
+                    bottom_not_non_default: u8,
+                    create_breaks_chain: usize,
+                    recreated_mid_or_top: usize,
+                    pinned_disp: u64,
+                    pinned_shifted: usize,
+                }
+
+                fn dfs(ctx: &ExactCtx<'_>, st: &mut ExactState, acc: DfsAcc) {
+                    if st.best_score == PERFECT_SCORE || st.steps >= MAX_EXACT_STEPS {
+                        return;
+                    }
+                    st.steps += 1;
+                    let pos = st.cur_seq.len();
+                    let rem_pinned = ctx.k - acc.next_pinned;
+                    let rem_total_mand = rem_pinned + acc.rem_mandatory;
+
+                    if pos > 0 {
+                        let top_not_disk_lb = u8::from(
+                            rem_total_mand > 0
+                                && ctx.disk_did.is_some_and(|dd| st.inst_rem_count[dd] == 0),
+                        );
+                        let mut p_disp_lb = acc.pinned_disp;
+                        let mut p_shift_lb = acc.pinned_shifted;
+                        for j in acc.next_pinned..ctx.k {
+                            if let Some(orig) = ctx.pool[j].existing_layer {
+                                let min_l = (pos + 1 + (j - acc.next_pinned)) as u64;
+                                let max_l = (pos + rem_total_mand + acc.rem_optional + 1
+                                    - (ctx.k - j))
+                                    as u64;
+                                if min_l > orig {
+                                    p_disp_lb = p_disp_lb.saturating_add(min_l - orig);
+                                    p_shift_lb += 1;
+                                } else if max_l < orig {
+                                    p_disp_lb = p_disp_lb.saturating_add(orig - max_l);
+                                    p_shift_lb += 1;
+                                }
+                            }
+                        }
+                        let lb: MixedScore = (
+                            acc.create_under_non_default,
+                            acc.pinned_create_l1_displaced,
+                            u8::from(acc.broken_links > 0),
+                            acc.pinned_l1_displaced_by_ow,
+                            top_not_disk_lb,
+                            acc.bottom_not_non_default,
+                            acc.recreated_mid_or_top,
+                            p_disp_lb,
+                            p_shift_lb,
+                            acc.broken_links,
+                            acc.create_breaks_chain,
+                        );
+                        if lb >= st.best_score {
+                            return;
+                        }
+                    }
+
+                    if rem_total_mand == 0 {
+                        let all_opt_covered =
+                            (ctx.num_mandatory_classes..ctx.classes.len()).all(|ci| {
+                                let cls = &ctx.classes[ci];
+                                if st.used[ci] == cls.units.len() {
+                                    return true;
+                                }
+                                let d = ctx.unit_inst[cls.units[0]];
+                                match cls.coown {
+                                    CoownKind::None => false,
+                                    CoownKind::PureCreateOnly => st.pure_create_placed_count[d] > 0,
+                                    CoownKind::AnyProducer => st.inst_placed_count[d] > 0,
+                                }
+                            });
+                        if all_opt_covered && pos > 0 {
+                            let top_not_disk = u8::from(
+                                ctx.disk_did
+                                    .is_some_and(|dd| ctx.unit_inst[st.cur_seq[pos - 1]] != dd),
+                            );
+                            let leaf_score: MixedScore = (
+                                acc.create_under_non_default,
+                                acc.pinned_create_l1_displaced,
+                                u8::from(acc.broken_links > 0),
+                                acc.pinned_l1_displaced_by_ow,
+                                top_not_disk,
+                                acc.bottom_not_non_default,
+                                acc.recreated_mid_or_top,
+                                acc.pinned_disp,
+                                acc.pinned_shifted,
+                                acc.broken_links,
+                                acc.create_breaks_chain,
+                            );
+                            if leaf_score < st.best_score {
+                                st.best_score = leaf_score;
+                                st.best_seq.clone_from(&st.cur_seq);
+                                st.best_used.clone_from(&st.used);
+                            }
+                            if st.best_score == PERFECT_SCORE || top_not_disk == 0 {
+                                return;
+                            }
+                        }
+                    }
+
+                    let prev_inst = st.cur_seq.last().map(|&u| ctx.unit_inst[u]);
+                    let prev_is_create = st
+                        .cur_seq
+                        .last()
+                        .is_some_and(|&u| ctx.unit_bak[u].is_none());
+                    let next_layer = (pos as u64) + 1;
+                    let mut cands: Vec<(bool, usize, usize)> =
+                        Vec::with_capacity(1 + ctx.classes.len());
+                    if acc.next_pinned < ctx.k {
+                        cands.push((true, acc.next_pinned, acc.next_pinned));
+                    }
+                    for (ci, cls) in ctx.classes.iter().enumerate() {
+                        if st.used[ci] >= cls.units.len() {
+                            continue;
+                        }
+                        let pid = cls.units[st.used[ci]];
+                        if cls.coown == CoownKind::AnyProducer
+                            && pos > 0
+                            && prev_inst == Some(ctx.unit_inst[pid])
+                        {
+                            continue;
+                        }
+                        if cls.coown == CoownKind::PureCreateOnly
+                            && pos > 0
+                            && prev_is_create
+                            && prev_inst == Some(ctx.unit_inst[pid])
+                        {
+                            continue;
+                        }
+                        cands.push((false, ci, pid));
+                    }
+                    if pos == 0 {
+                        cands.sort_by(|&(pa, _, pid_a), &(pb, _, pid_b)| {
+                            let rank = |is_p: bool, pid: usize| {
+                                let u = &ctx.pool[pid];
+                                let p1 = u8::from(!(is_p && u.existing_layer == Some(1)));
+                                let mode_p = u8::from(!u.has_non_default_backup_mode);
+                                let is_shadcn_cr =
+                                    u8::from(!is_p && u.backup_digest.is_none() && !u.all_native);
+                                let tier = if u.backup_digest.is_none() {
+                                    if !ctx.has_incoming_ow[ctx.unit_inst[pid]] {
+                                        0u8
+                                    } else {
+                                        2u8
+                                    }
+                                } else if !ctx.has_incoming_ow[ctx.unit_bak[pid].unwrap()] {
+                                    1u8
+                                } else {
+                                    3u8
+                                };
+                                (mode_p, tier, p1, is_shadcn_cr, &u.sort_key)
+                            };
+                            rank(pa, pid_a).cmp(&rank(pb, pid_b))
+                        });
+                    } else {
+                        let rem_disk = ctx.disk_did.map_or(0, |dd| st.inst_rem_count[dd]);
+                        cands.sort_by(|&(pa, _, pid_a), &(pb, _, pid_b)| {
+                            let rank = |is_p: bool, pid: usize| {
+                                let u = &ctx.pool[pid];
+                                let breaks = u8::from(
+                                    ctx.unit_bak[pid].is_some() && ctx.unit_bak[pid] != prev_inst,
+                                );
+                                let is_cr = u8::from(ctx.unit_bak[pid].is_none());
+                                let exact_pin =
+                                    u8::from(!(is_p && u.existing_layer == Some(next_layer)));
+                                let overdue_pin = u8::from(
+                                    !(is_p && u.existing_layer.is_some_and(|l| l <= next_layer)),
+                                );
+                                let save_disk = u8::from(
+                                    rem_total_mand > 1
+                                        && ctx.disk_did == Some(ctx.unit_inst[pid])
+                                        && rem_disk == 1,
+                                );
+                                (
+                                    breaks,
+                                    is_cr,
+                                    exact_pin,
+                                    overdue_pin,
+                                    save_disk,
+                                    &u.sort_key,
+                                )
+                            };
+                            rank(pa, pid_a).cmp(&rank(pb, pid_b))
+                        });
+                    }
+
+                    for (is_p, idx, pid) in cands {
+                        if st.best_score == PERFECT_SCORE || st.steps >= MAX_EXACT_STEPS {
+                            break;
+                        }
+                        let u = &ctx.pool[pid];
+                        let next_cr_under_nd = if pos == 0 {
+                            u8::from(ctx.has_any_non_default_mode && ctx.unit_bak[pid].is_none())
+                        } else {
+                            acc.create_under_non_default
+                        };
+                        let next_pinned_create_l1_displaced = if pos == 0 {
+                            u8::from(
+                                ctx.has_pinned_create_l1 && !(is_p && u.existing_layer == Some(1)),
+                            )
+                        } else {
+                            acc.pinned_create_l1_displaced
+                        };
+                        let next_pinned_l1_displaced_by_ow = if pos == 0 {
+                            u8::from(
+                                ctx.has_pinned_l1
+                                    && !(is_p && u.existing_layer == Some(1))
+                                    && ctx.unit_bak[pid].is_some(),
+                            )
+                        } else {
+                            acc.pinned_l1_displaced_by_ow
+                        };
+                        let next_bottom_nd = if pos == 0 {
+                            u8::from(ctx.has_any_non_default_mode && !u.has_non_default_backup_mode)
+                        } else {
+                            acc.bottom_not_non_default
+                        };
+                        let add_break = usize::from(
+                            pos > 0
+                                && ctx.unit_bak[pid].is_some()
+                                && ctx.unit_bak[pid] != prev_inst,
+                        );
+                        let add_cr_break = usize::from(pos > 1 && prev_is_create);
+                        let add_recreated = usize::from(pos > 0 && ctx.unit_bak[pid].is_none());
+                        let (add_disp, add_shift) = match u.existing_layer {
+                            Some(orig) if orig != next_layer => (orig.abs_diff(next_layer), 1),
+                            _ => (0, 0),
+                        };
+
+                        let did = ctx.unit_inst[pid];
+                        let is_pure_cr = ctx.unit_bak[pid].is_none();
+                        st.cur_seq.push(pid);
+                        st.inst_placed_count[did] += 1;
+                        if is_pure_cr {
+                            st.pure_create_placed_count[did] += 1;
+                        }
+                        st.inst_rem_count[did] -= 1;
+                        let (np, rm, ro) = if is_p {
+                            (acc.next_pinned + 1, acc.rem_mandatory, acc.rem_optional)
+                        } else {
+                            st.used[idx] += 1;
+                            if ctx.classes[idx].coown != CoownKind::None {
+                                (acc.next_pinned, acc.rem_mandatory, acc.rem_optional - 1)
+                            } else {
+                                (acc.next_pinned, acc.rem_mandatory - 1, acc.rem_optional)
+                            }
+                        };
+
+                        dfs(
+                            ctx,
+                            st,
+                            DfsAcc {
+                                next_pinned: np,
+                                rem_mandatory: rm,
+                                rem_optional: ro,
+                                create_under_non_default: next_cr_under_nd,
+                                pinned_create_l1_displaced: next_pinned_create_l1_displaced,
+                                pinned_l1_displaced_by_ow: next_pinned_l1_displaced_by_ow,
+                                broken_links: acc.broken_links + add_break,
+                                bottom_not_non_default: next_bottom_nd,
+                                create_breaks_chain: acc.create_breaks_chain + add_cr_break,
+                                recreated_mid_or_top: acc.recreated_mid_or_top + add_recreated,
+                                pinned_disp: acc.pinned_disp.saturating_add(add_disp),
+                                pinned_shifted: acc.pinned_shifted + add_shift,
+                            },
+                        );
+
+                        if !is_p {
+                            st.used[idx] -= 1;
+                        }
+                        st.inst_rem_count[did] += 1;
+                        if is_pure_cr {
+                            st.pure_create_placed_count[did] -= 1;
+                        }
+                        st.inst_placed_count[did] -= 1;
+                        st.cur_seq.pop();
+                    }
+                }
+
+                let ctx = ExactCtx {
+                    pool: &pool,
+                    classes: &classes,
+                    k,
+                    num_mandatory_classes,
+                    unit_bak: &unit_bak,
+                    unit_inst: &unit_inst,
+                    has_incoming_ow: &has_incoming_ow,
+                    disk_did,
+                    has_any_non_default_mode,
+                    has_pinned_l1,
+                    has_pinned_create_l1,
+                };
+                let mut st = ExactState {
+                    used,
+                    inst_placed_count,
+                    pure_create_placed_count,
+                    inst_rem_count,
+                    cur_seq,
+                    best_score,
+                    best_seq,
+                    best_used,
+                    steps,
+                };
+                dfs(
+                    &ctx,
+                    &mut st,
+                    DfsAcc {
+                        next_pinned: 0,
+                        rem_mandatory: rem_mandatory_init,
+                        rem_optional: rem_optional_init,
+                        create_under_non_default: 0,
+                        pinned_create_l1_displaced: 0,
+                        pinned_l1_displaced_by_ow: 0,
+                        broken_links: 0,
+                        bottom_not_non_default: 0,
+                        create_breaks_chain: 0,
+                        recreated_mid_or_top: 0,
+                        pinned_disp: 0,
+                        pinned_shifted: 0,
+                    },
+                );
+                if st.best_seq.is_empty() {
+                    return None;
+                }
+                let hit_limit = st.steps >= MAX_EXACT_STEPS && st.best_score != PERFECT_SCORE;
+                let mut result: Vec<LayerUnit> =
+                    st.best_seq.iter().map(|&pid| pool[pid].clone()).collect();
+                let res_len = result.len();
+                for (ci, cls) in classes.iter().enumerate().skip(num_mandatory_classes) {
+                    for &ei in &cls.create_entries[st.best_used[ci]..] {
+                        let ce = &unlayered_create_entries[ei];
+                        let target_idx =
+                            match cls.coown {
+                                CoownKind::PureCreateOnly => result
+                                    .iter()
+                                    .enumerate()
+                                    .rev()
+                                    .find(|(_, u)| {
+                                        u.backup_digest.is_none()
+                                            && u.installed_digest == ce.installed_digest
+                                    })
+                                    .map(|(i, _)| i),
+                                CoownKind::AnyProducer => result
+                                    .iter()
+                                    .enumerate()
+                                    .rev()
+                                    .find(|&(idx, u)| {
+                                        u.installed_digest == ce.installed_digest
+                                            && !(u.backup_digest == u.installed_digest
+                                                && u.all_native
+                                                && !u.has_non_default_backup_mode
+                                                && u.existing_layer != Some(1)
+                                                && idx + 1 == res_len
+                                                && u.installed_digest == disk_digest)
+                                    })
+                                    .or_else(|| {
+                                        result.iter().enumerate().rev().find(|(_, u)| {
+                                            u.installed_digest == ce.installed_digest
+                                        })
+                                    })
+                                    .map(|(i, _)| i),
+                                CoownKind::None => None,
+                            };
+                        if let Some(ti) = target_idx {
+                            let u = &mut result[ti];
+                            if ce.sort_key < u.sort_key {
+                                u.sort_key = ce.sort_key.clone();
+                            }
+                            u.all_native &= ce.is_native;
+                            u.entries.push(ce.entry.clone());
+                        }
+                    }
+                }
+                Some((result, st.best_score, hit_limit))
+            };
+
+            let exact_res = if !pinned.is_empty() {
+                solve_mixed_exact()
+            } else {
+                None
+            };
             let ordered: Vec<LayerUnit> = if pinned.is_empty() {
                 let core = order_unlayered_units(
                     unlayered,
@@ -11239,11 +12037,18 @@ pub(crate) fn backfill_layers_for_touched_files(
                     false,
                     disk_digest.as_deref(),
                     &unlayered_create_digests,
+                    &non_default_loop_digests,
                 );
                 let with_loops = splice_self_loops(core, &self_loops_by_digest, true);
                 place_unlayered_creates(with_loops, &unlayered_create_entries)
+            } else if let Some((exact_ordered, _, false)) = exact_res {
+                exact_ordered
             } else if unlayered.is_empty() {
-                eval_candidate(pinned).0
+                let (heur, heur_score) = eval_candidate(pinned);
+                match exact_res {
+                    Some((ex, ex_score, _)) if ex_score <= heur_score => ex,
+                    _ => heur,
+                }
             } else {
                 let k = pinned.len();
                 let m = unlayered.len();
@@ -11339,18 +12144,12 @@ pub(crate) fn backfill_layers_for_touched_files(
                         reached
                     };
                 let ranked_interior_edges = |ordered_vertices: &[&str],
-                                             assigned: &[Option<usize>],
-                                             stop_at_native_rank: bool|
+                                             assigned: &[Option<usize>]|
                  -> Vec<usize> {
                     if !ordered_vertices.iter().any(|&v| by_bak.contains_key(v))
                         || !ordered_vertices.iter().any(|&v| by_inst.contains_key(v))
                     {
                         return Vec::new();
-                    }
-                    let mut native_rank: HashMap<&str, usize> =
-                        HashMap::with_capacity(ordered_vertices.len());
-                    for (rank, &v) in ordered_vertices.iter().enumerate() {
-                        native_rank.entry(v).or_insert(rank);
                     }
                     let mut min_src: HashMap<&str, usize> = HashMap::new();
                     let mut touched_edges: Vec<usize> = Vec::new();
@@ -11369,8 +12168,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                                     if assigned[j].is_none() && seen_edges.insert(j) {
                                         touched_edges.push(j);
                                         if let Some(id) = unlayered[j].installed_digest.as_deref()
-                                            && (!stop_at_native_rank
-                                                || native_rank.get(id).is_none_or(|&nr| nr <= rank))
                                             && let std::collections::hash_map::Entry::Vacant(e) =
                                                 min_src.entry(id)
                                         {
@@ -11398,8 +12195,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                                 for &j in preds {
                                     if assigned[j].is_none()
                                         && let Some(bd) = unlayered[j].backup_digest.as_deref()
-                                        && (!stop_at_native_rank
-                                            || native_rank.get(bd).is_none_or(|&nr| nr >= rank))
                                         && let std::collections::hash_map::Entry::Vacant(e) =
                                             max_dst.entry(bd)
                                     {
@@ -11621,14 +12416,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                     .filter_map(|p| p.installed_digest.as_deref())
                     .collect();
 
-                let run_mixed_strategy = |prefix_and_tail_before_pass1: bool,
-                                          tail_before_prefix: bool,
-                                          shortest_gap_first: bool,
-                                          pass4b_before_tail: bool,
-                                          prefix_before_tail_sweep: bool,
-                                          use_prefix_budget: bool,
-                                          stop_at_native_rank: bool,
-                                          allow_create_prefix_stop: bool,
+                let run_mixed_strategy = |allow_create_prefix_stop: bool,
                                           subtract_self_loops_from_budget: bool,
                                           cap_interior_to_gap: bool,
                                           skip_prefix_or_tail_sweep: bool|
@@ -11838,6 +12626,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                                                 .map_or(0, create_tier),
                                             next_depth
                                                 .saturating_add(first_bak_loops)
+                                                .saturating_add(node_interior_loops)
                                                 .min(prefix_budget),
                                         ),
                                         Some(bd)
@@ -11863,6 +12652,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                                             3,
                                             next_depth
                                                 .saturating_add(first_bak_loops)
+                                                .saturating_add(node_interior_loops)
                                                 .min(prefix_budget),
                                         ),
                                         Some(bd)
@@ -12008,49 +12798,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                             }
                         };
 
-                    let run_prefix_and_tail =
-                        |assigned: &mut [Option<usize>],
-                         slot_assigned: &mut [Vec<usize>],
-                         unassigned_count: &mut usize| {
-                            if tail_before_prefix {
-                                run_pass2(assigned, slot_assigned, unassigned_count);
-                            }
-                            if use_prefix_budget
-                                && !skip_prefix_or_tail_sweep
-                                && let Some(first_layer) = pinned[0].existing_layer
-                                && first_layer > 1
-                            {
-                                let budget = usize::try_from(first_layer - 1).unwrap_or(usize::MAX);
-                                reserve_minimal_prefix(
-                                    budget,
-                                    assigned,
-                                    slot_assigned,
-                                    unassigned_count,
-                                );
-                            }
-                            if !tail_before_prefix {
-                                run_pass2(assigned, slot_assigned, unassigned_count);
-                            }
-                        };
-
-                    if prefix_and_tail_before_pass1 {
-                        run_prefix_and_tail(
-                            &mut assigned,
-                            &mut slot_assigned,
-                            &mut unassigned_count,
-                        );
-                    }
-                    let mut pass1_slots: Vec<usize> = (1..k).collect();
-                    if shortest_gap_first && pass1_slots.len() > 1 {
-                        pass1_slots.sort_by_key(|&s| {
-                            let gap = pinned[s]
-                                .existing_layer
-                                .unwrap_or(u64::MAX)
-                                .saturating_sub(pinned[s - 1].existing_layer.unwrap_or(0));
-                            (gap, s)
-                        });
-                    }
-                    for s in pass1_slots {
+                    for s in 1..k {
                         if unassigned_count == 0 {
                             break;
                         }
@@ -12084,15 +12832,22 @@ pub(crate) fn backfill_layers_for_touched_files(
                             }
                         }
                     }
-                    if !prefix_and_tail_before_pass1 {
-                        run_prefix_and_tail(
+                    if !skip_prefix_or_tail_sweep
+                        && let Some(first_layer) = pinned[0].existing_layer
+                        && first_layer > 1
+                    {
+                        let budget = usize::try_from(first_layer - 1).unwrap_or(usize::MAX);
+                        reserve_minimal_prefix(
+                            budget,
                             &mut assigned,
                             &mut slot_assigned,
                             &mut unassigned_count,
                         );
                     }
+                    run_pass2(&mut assigned, &mut slot_assigned, &mut unassigned_count);
 
-                    let mut skipped_bridge_queries: HashSet<(usize, Vec<&str>)> = HashSet::new();
+                    let mut skipped_bridge_queries: HashMap<(usize, Vec<&str>), usize> =
+                        HashMap::new();
                     let mut run_interior_cycles =
                         |allow_overflow: bool,
                          assigned: &mut [Option<usize>],
@@ -12130,14 +12885,11 @@ pub(crate) fn backfill_layers_for_touched_files(
                                     None
                                 };
                                 if !slot_bridge_vertices[s].is_empty() {
-                                    // When capping to `rem_cap` without
-                                    // `stop_at_native_rank`, any bridge vertex
-                                    // sitting inside an unassigned SCC larger
+                                    // When capping to `rem_cap`, any bridge
+                                    // vertex inside an unassigned SCC larger
                                     // than `rem_cap` guarantees overflow, so
                                     // skip the BFS in O(1).
-                                    if let Some(cap) = rem_cap
-                                        && !stop_at_native_rank
-                                    {
+                                    if let Some(cap) = rem_cap {
                                         if scc_cache
                                             .as_ref()
                                             .is_none_or(|cache| cache.epoch != *unassigned_count)
@@ -12163,17 +12915,37 @@ pub(crate) fn backfill_layers_for_touched_files(
                                         }
                                     }
                                     let qkey = (*unassigned_count, slot_bridge_vertices[s].clone());
-                                    if !skipped_bridge_queries.contains(&qkey) {
+                                    let cached_skip =
+                                        skipped_bridge_queries.get(&qkey).is_some_and(|&len| {
+                                            len == 0 || rem_cap.is_some_and(|cap| len > cap)
+                                        });
+                                    if !cached_skip {
                                         let edges = ranked_interior_edges(
                                             &slot_bridge_vertices[s],
                                             assigned,
-                                            stop_at_native_rank,
                                         );
                                         if edges.is_empty()
                                             || rem_cap.is_some_and(|cap| edges.len() > cap)
                                         {
-                                            skipped_bridge_queries.insert(qkey);
+                                            skipped_bridge_queries.insert(qkey, edges.len());
                                         } else {
+                                            let prev_unassigned = *unassigned_count;
+                                            if let Some(cache) = scc_cache.as_mut()
+                                                && cache.epoch == prev_unassigned
+                                            {
+                                                for &ei in &edges {
+                                                    if let (Some(bd), Some(id)) = (
+                                                        unlayered[ei].backup_digest.as_deref(),
+                                                        unlayered[ei].installed_digest.as_deref(),
+                                                    ) && let (Some(&s_b), Some(&s_i)) = (
+                                                        cache.digest_scc.get(bd),
+                                                        cache.digest_scc.get(id),
+                                                    ) && s_b == s_i
+                                                    {
+                                                        cache.scc_edges.remove(&s_b);
+                                                    }
+                                                }
+                                            }
                                             mark_slot(
                                                 edges,
                                                 s,
@@ -12181,6 +12953,11 @@ pub(crate) fn backfill_layers_for_touched_files(
                                                 slot_assigned,
                                                 unassigned_count,
                                             );
+                                            if let Some(cache) = scc_cache.as_mut()
+                                                && cache.epoch == prev_unassigned
+                                            {
+                                                cache.epoch = *unassigned_count;
+                                            }
                                         }
                                     }
                                     continue;
@@ -12250,7 +13027,8 @@ pub(crate) fn backfill_layers_for_touched_files(
                             if skip_prefix_or_tail_sweep
                                 && pinned[0].backup_digest.is_none()
                                 && pinned[0].existing_layer.is_some_and(|l| l > 1)
-                                && !slot_assigned[k].is_empty()
+                                && (!slot_assigned[k].is_empty()
+                                    || pinned[k - 1].installed_digest == disk_digest)
                             {
                                 return;
                             }
@@ -12366,56 +13144,16 @@ pub(crate) fn backfill_layers_for_touched_files(
                             }
                         };
 
-                    if !use_prefix_budget && pinned[0].existing_layer != Some(1) {
-                        run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        run_interior_cycles(
-                            false,
-                            &mut assigned,
-                            &mut slot_assigned,
-                            &mut unassigned_count,
-                        );
-                        run_forward_tail(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        run_pass5(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        run_pass4b(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                    } else if pass4b_before_tail {
-                        run_interior_cycles(
-                            false,
-                            &mut assigned,
-                            &mut slot_assigned,
-                            &mut unassigned_count,
-                        );
-                        run_pass4b(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        run_forward_tail(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        run_pass5(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                    } else if prefix_before_tail_sweep && pinned[0].existing_layer != Some(1) {
-                        run_interior_cycles(
-                            false,
-                            &mut assigned,
-                            &mut slot_assigned,
-                            &mut unassigned_count,
-                        );
-                        run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        run_forward_tail(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        run_pass5(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        run_pass4b(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                    } else {
-                        run_interior_cycles(
-                            false,
-                            &mut assigned,
-                            &mut slot_assigned,
-                            &mut unassigned_count,
-                        );
-                        run_forward_tail(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        if use_prefix_budget {
-                            run_pass5(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                            run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        } else {
-                            run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                            run_pass5(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                        }
-                        run_pass4b(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                    }
+                    run_interior_cycles(
+                        false,
+                        &mut assigned,
+                        &mut slot_assigned,
+                        &mut unassigned_count,
+                    );
+                    run_forward_tail(&mut assigned, &mut slot_assigned, &mut unassigned_count);
+                    run_pass5(&mut assigned, &mut slot_assigned, &mut unassigned_count);
+                    run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
+                    run_pass4b(&mut assigned, &mut slot_assigned, &mut unassigned_count);
 
                     // Fallback for cycles anchored on consecutive contiguous
                     // interior seams that were not claimed by tails or prefixes,
@@ -12454,6 +13192,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                             prev_slot_is_create,
                             target_owned.as_deref(),
                             &unlayered_create_digests,
+                            &non_default_loop_digests,
                         ));
                         if let Some(p) = pinned.get(s) {
                             prev_slot_digest = p.installed_digest.clone();
@@ -12468,6 +13207,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                             false,
                             disk_digest.as_deref(),
                             &unlayered_create_digests,
+                            &non_default_loop_digests,
                         ));
                     }
                     combined
@@ -12479,185 +13219,21 @@ pub(crate) fn backfill_layers_for_touched_files(
                 let has_prefix_self_loop = first_pinned_above_1 && !self_loops_by_digest.is_empty();
                 let first_pinned_needs_skip_strategy = first_pinned_above_1
                     && (pinned[0].has_non_default_backup_mode || pinned[0].backup_digest.is_none());
-                let initial_strategy = (
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                    false,
-                    try_create_prefix,
-                    false,
-                    false,
-                    false,
-                );
-                let (mut best_ordered, mut best_score) = eval_candidate(run_mixed_strategy(
-                    initial_strategy.0,
-                    initial_strategy.1,
-                    initial_strategy.2,
-                    initial_strategy.3,
-                    initial_strategy.4,
-                    initial_strategy.5,
-                    initial_strategy.6,
-                    initial_strategy.7,
-                    initial_strategy.8,
-                    initial_strategy.9,
-                    initial_strategy.10,
-                ));
+                let (mut best_ordered, mut best_score) =
+                    eval_candidate(run_mixed_strategy(try_create_prefix, false, false, false));
+                if let Some((exact_ord, exact_sc, _)) = exact_res
+                    && exact_sc <= best_score
+                {
+                    best_ordered = exact_ord;
+                    best_score = exact_sc;
+                }
                 if best_score != PERFECT_SCORE {
-                    let mut tried = HashSet::from([initial_strategy]);
+                    let mut tried = HashSet::from([(try_create_prefix, false, false, false)]);
                     for strategy in [
-                        (
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            true,
-                            false,
-                            try_create_prefix,
-                            true,
-                            false,
-                            false,
-                        ),
-                        (
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            true,
-                            false,
-                            try_create_prefix,
-                            true,
-                            true,
-                            false,
-                        ),
-                        (
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            true,
-                            false,
-                            try_create_prefix,
-                            false,
-                            true,
-                            false,
-                        ),
-                        (
-                            false,
-                            true,
-                            false,
-                            false,
-                            false,
-                            true,
-                            false,
-                            try_create_prefix,
-                            false,
-                            false,
-                            false,
-                        ),
-                        (
-                            false, false, false, false, false, true, false, false, false, false,
-                            false,
-                        ),
-                        (
-                            false, false, false, false, false, true, false, false, true, true,
-                            false,
-                        ),
-                        (
-                            false, false, false, false, false, true, false, false, false, false,
-                            true,
-                        ),
-                        (
-                            false,
-                            false,
-                            false,
-                            false,
-                            true,
-                            true,
-                            false,
-                            try_create_prefix,
-                            false,
-                            false,
-                            false,
-                        ),
-                        (
-                            false, false, false, false, true, true, false, false, false, false,
-                            false,
-                        ),
-                        (
-                            true,
-                            false,
-                            false,
-                            false,
-                            false,
-                            true,
-                            false,
-                            try_create_prefix,
-                            false,
-                            false,
-                            false,
-                        ),
-                        (
-                            true, false, false, false, false, true, false, false, false, false,
-                            false,
-                        ),
-                        (
-                            false,
-                            false,
-                            true,
-                            false,
-                            false,
-                            true,
-                            false,
-                            try_create_prefix,
-                            false,
-                            false,
-                            false,
-                        ),
-                        (
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            true,
-                            true,
-                            try_create_prefix,
-                            false,
-                            false,
-                            false,
-                        ),
-                        (
-                            false, false, false, false, false, false, false, false, false, false,
-                            false,
-                        ),
-                        (
-                            false,
-                            false,
-                            false,
-                            true,
-                            false,
-                            true,
-                            false,
-                            try_create_prefix,
-                            false,
-                            false,
-                            false,
-                        ),
+                        (try_create_prefix, has_prefix_self_loop, true, false),
+                        (false, false, false, first_pinned_needs_skip_strategy),
                     ] {
                         let (
-                            prefix_and_tail_before_pass1,
-                            tail_before_prefix,
-                            shortest_gap_first,
-                            pass4b_before_tail,
-                            prefix_before_tail_sweep,
-                            use_prefix_budget,
-                            stop_at_native_rank,
                             allow_create_prefix_stop,
                             subtract_self_loops_from_budget,
                             cap_interior_to_gap,
@@ -12666,23 +13242,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                         if !tried.insert(strategy) {
                             continue;
                         }
-                        if subtract_self_loops_from_budget && !has_prefix_self_loop {
-                            continue;
-                        }
-                        if prefix_before_tail_sweep && !first_pinned_above_1 {
-                            continue;
-                        }
-                        if skip_prefix_or_tail_sweep && !first_pinned_needs_skip_strategy {
-                            continue;
-                        }
                         let (cand, cand_score) = eval_candidate(run_mixed_strategy(
-                            prefix_and_tail_before_pass1,
-                            tail_before_prefix,
-                            shortest_gap_first,
-                            pass4b_before_tail,
-                            prefix_before_tail_sweep,
-                            use_prefix_budget,
-                            stop_at_native_rank,
                             allow_create_prefix_stop,
                             subtract_self_loops_from_budget,
                             cap_interior_to_gap,
@@ -12692,7 +13252,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                         // unbroken causal histories; don't let it pull a
                         // parallel interior detour out of a pinned gap on
                         // broken-link histories.
-                        if cap_interior_to_gap && cand_score.0 != 0 {
+                        if cap_interior_to_gap && cand_score.1 != 0 {
                             continue;
                         }
                         if cand_score < best_score {
@@ -14320,6 +14880,7 @@ mod tests {
             }
 
             let mut packages: BTreeMap<String, AddedSourceRecord> = BTreeMap::new();
+            let mut pinned_expected: Vec<(String, u64)> = Vec::new();
             let mut coowner_counter = 0usize;
             let step0_has_non_default_mode = !starts_with_create && (next_u64() & 1) == 0;
             let mut step0_is_shadcn = false;
@@ -14334,6 +14895,9 @@ mod tests {
                     format!("pkg-{}", name_order[step])
                 };
                 let layer = pinned_mask[step].then_some((step as u64) + 1);
+                if let Some(l) = layer {
+                    pinned_expected.push((pkg.clone(), l));
+                }
                 let file = match bak_opt {
                     None => AddedSourceFile {
                         source: Some(PathBuf::from("shared.tsx")),
@@ -14470,6 +15034,13 @@ mod tests {
                     "case {case_idx} (mixed={mixed}) displaced native Layer-1 Create for history {true_steps:?}, pinned={pinned_mask:?}"
                 );
             }
+            for (pkg, expected_layer) in &pinned_expected {
+                assert_eq!(
+                    packages[pkg].files[&rel].layer,
+                    Some(*expected_layer),
+                    "case {case_idx} displaced pinned layer for history {true_steps:?}, pinned={pinned_mask:?}"
+                );
+            }
         };
 
         for i in 0..10_000 {
@@ -14477,6 +15048,367 @@ mod tests {
         }
         for i in 0..2_500 {
             check_case(false, i);
+        }
+    }
+
+    #[test]
+    fn backfill_exact_mixed_and_linear_scale_preserve_modes_creates_and_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let rel = PathBuf::from("src/components/ui/shared.tsx");
+        let abs = root.join(&rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        let touched = HashSet::from([crate::commands::add::paths::portable_destination_identity(
+            &rel,
+        )]);
+
+        let digest_of = |label: &str| {
+            crate::added_sources_state::digest_bytes(format!("// {label}\n").as_bytes())
+        };
+        let make_rec = |pkg: &str,
+                        is_shadcn: bool,
+                        bak: Option<&str>,
+                        inst: &str,
+                        layer: Option<u64>,
+                        mode: u32| {
+            let mut files = BTreeMap::new();
+            files.insert(
+                rel.clone(),
+                AddedSourceFile {
+                    source: Some(PathBuf::from("shared.tsx")),
+                    installed_digest: Some(digest_of(inst)),
+                    action: Some(if bak.is_some() {
+                        AddedSourceFileAction::Overwrite
+                    } else {
+                        AddedSourceFileAction::Create
+                    }),
+                    backup_path: bak
+                        .map(|_| crate::added_sources_state::backup_path_for_file(pkg, &rel)),
+                    backup_digest: bak.map(digest_of),
+                    backup_mode: bak.map(|_| mode),
+                    layer,
+                },
+            );
+            if is_shadcn {
+                AddedSourceRecord {
+                    source: Some(crate::added_sources_state::AddedSourceOrigin {
+                        kind: "shadcn".to_string(),
+                        url: "https://example.invalid/r/item.json".to_string(),
+                        item_digest: "sha256:0".to_string(),
+                        item_name: Some(pkg.to_string()),
+                    }),
+                    files,
+                    ..Default::default()
+                }
+            } else {
+                AddedSourceRecord {
+                    version: Some("1.0.0".to_string()),
+                    files,
+                    ..Default::default()
+                }
+            }
+        };
+
+        // 1: 9-owner broken-link and top!=disk mixed histories both reconstruct with 0 breaks, 0 displacement, and 0600 at L1.
+        {
+            std::fs::write(&abs, "// A\n").unwrap();
+            let mut pkgs = BTreeMap::new();
+            pkgs.insert(
+                "@t/pkg-0006".into(),
+                make_rec("@t/pkg-0006", true, Some("C"), "C", None, 0o600),
+            );
+            pkgs.insert(
+                "pkg-0003".into(),
+                make_rec("pkg-0003", false, Some("C"), "D", None, 0o644),
+            );
+            pkgs.insert(
+                "@t/pkg-0008".into(),
+                make_rec("@t/pkg-0008", true, Some("D"), "B", None, 0o644),
+            );
+            pkgs.insert(
+                "@t/pkg-0007".into(),
+                make_rec("@t/pkg-0007", true, Some("B"), "D", Some(4), 0o644),
+            );
+            pkgs.insert(
+                "@t/pkg-0005".into(),
+                make_rec("@t/pkg-0005", true, Some("D"), "C", None, 0o644),
+            );
+            pkgs.insert(
+                "@t/pkg-0000".into(),
+                make_rec("@t/pkg-0000", true, Some("C"), "C", None, 0o644),
+            );
+            pkgs.insert(
+                "pkg-0001".into(),
+                make_rec("pkg-0001", false, Some("C"), "A", None, 0o644),
+            );
+            pkgs.insert(
+                "pkg-0002".into(),
+                make_rec("pkg-0002", false, Some("A"), "B", Some(8), 0o644),
+            );
+            pkgs.insert(
+                "@t/pkg-0004".into(),
+                make_rec("@t/pkg-0004", true, Some("B"), "A", None, 0o644),
+            );
+            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
+            assert_eq!(pkgs["@t/pkg-0006"].files[&rel].layer, Some(1));
+            assert_eq!(pkgs["@t/pkg-0007"].files[&rel].layer, Some(4));
+            assert_eq!(pkgs["pkg-0002"].files[&rel].layer, Some(8));
+            assert_eq!(pkgs["@t/pkg-0004"].files[&rel].layer, Some(9));
+        }
+
+        // 2: 9-owner history with shadcn co-owners keeps top == disk, 0600 at L1, and 0 pinned displacement.
+        {
+            std::fs::write(&abs, "// B\n").unwrap();
+            let mut pkgs = BTreeMap::new();
+            pkgs.insert(
+                "@t/pkg-0001".into(),
+                make_rec("@t/pkg-0001", true, Some("B"), "B", None, 0o600),
+            );
+            pkgs.insert(
+                "@t/pkg-0008".into(),
+                make_rec("@t/pkg-0008", true, Some("B"), "D", None, 0o644),
+            );
+            pkgs.insert(
+                "pkg-0005".into(),
+                make_rec("pkg-0005", false, Some("D"), "D", None, 0o644),
+            );
+            pkgs.insert(
+                "pkg-0007".into(),
+                make_rec("pkg-0007", false, Some("D"), "A", Some(4), 0o644),
+            );
+            pkgs.insert(
+                "pkg-0004".into(),
+                make_rec("pkg-0004", false, Some("A"), "C", None, 0o644),
+            );
+            pkgs.insert(
+                "@t/pkg-0000".into(),
+                make_rec("@t/pkg-0000", true, Some("C"), "C", None, 0o644),
+            );
+            pkgs.insert(
+                "@t/pkg-0006".into(),
+                make_rec("@t/pkg-0006", true, Some("C"), "D", None, 0o644),
+            );
+            pkgs.insert(
+                "@t/co-d".into(),
+                make_rec("@t/co-d", true, None, "D", None, 0o644),
+            );
+            pkgs.insert(
+                "pkg-0002".into(),
+                make_rec("pkg-0002", false, Some("D"), "A", Some(8), 0o644),
+            );
+            pkgs.insert(
+                "@t/co-a".into(),
+                make_rec("@t/co-a", true, None, "A", None, 0o644),
+            );
+            pkgs.insert(
+                "@t/pkg-0003".into(),
+                make_rec("@t/pkg-0003", true, Some("A"), "B", None, 0o644),
+            );
+            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
+            assert_eq!(pkgs["@t/pkg-0001"].files[&rel].layer, Some(1));
+            assert_eq!(pkgs["pkg-0007"].files[&rel].layer, Some(4));
+            assert_eq!(pkgs["pkg-0002"].files[&rel].layer, Some(8));
+            assert_eq!(pkgs["@t/pkg-0003"].files[&rel].layer, Some(9));
+        }
+
+        // 3: Large (>16 units) duplicate bridge vertices across larger later gap do not poison skipped_bridge_queries.
+        {
+            std::fs::write(&abs, "// D\n").unwrap();
+            let mut pkgs = BTreeMap::new();
+            // Padding 8 pinned layers at the start so exact_budget > 16 and the O(N) fallback runs.
+            let pad = ["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "W"];
+            for i in 0..8 {
+                let name = format!("pad-{i}");
+                pkgs.insert(
+                    name.clone(),
+                    make_rec(
+                        &name,
+                        false,
+                        Some(pad[i]),
+                        pad[i + 1],
+                        Some((i + 1) as u64),
+                        0o644,
+                    ),
+                );
+            }
+            pkgs.insert(
+                "p1".into(),
+                make_rec("p1", false, Some("W"), "A", Some(9), 0o644),
+            );
+            pkgs.insert(
+                "u1".into(),
+                make_rec("u1", false, Some("A"), "B", None, 0o644),
+            );
+            pkgs.insert(
+                "u2".into(),
+                make_rec("u2", false, Some("B"), "C", None, 0o644),
+            );
+            pkgs.insert(
+                "l1".into(),
+                make_rec("l1", false, Some("B"), "B", None, 0o644),
+            );
+            pkgs.insert(
+                "l2".into(),
+                make_rec("l2", false, Some("B"), "B", None, 0o644),
+            );
+            pkgs.insert(
+                "p6".into(),
+                make_rec("p6", false, Some("C"), "A", Some(14), 0o644),
+            );
+            pkgs.insert(
+                "u3".into(),
+                make_rec("u3", false, Some("A"), "B", None, 0o644),
+            );
+            pkgs.insert(
+                "u4".into(),
+                make_rec("u4", false, Some("B"), "C", None, 0o644),
+            );
+            pkgs.insert(
+                "ax".into(),
+                make_rec("ax", false, Some("A"), "X", None, 0o644),
+            );
+            pkgs.insert(
+                "xa".into(),
+                make_rec("xa", false, Some("X"), "A", None, 0o644),
+            );
+            pkgs.insert(
+                "cy".into(),
+                make_rec("cy", false, Some("C"), "Y", None, 0o644),
+            );
+            pkgs.insert(
+                "yc".into(),
+                make_rec("yc", false, Some("Y"), "C", None, 0o644),
+            );
+            pkgs.insert(
+                "p13".into(),
+                make_rec("p13", false, Some("C"), "D", Some(21), 0o644),
+            );
+            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
+            assert_eq!(pkgs["p1"].files[&rel].layer, Some(9));
+            assert_eq!(pkgs["p6"].files[&rel].layer, Some(14));
+            assert_eq!(pkgs["p13"].files[&rel].layer, Some(21));
+        }
+
+        // 4: Linear scale on 4,000+ pinned+Creates, alternating pinned gaps+self-loops, and disjoint broken gaps+cycles.
+        {
+            let n_gaps = 400usize;
+            std::fs::write(&abs, format!("// v{}\n", n_gaps * 3)).unwrap();
+            let mut pkgs = BTreeMap::new();
+            for g in 0..n_gaps {
+                let base = g * 3;
+                let l_base = (g * 3 + 1) as u64;
+                pkgs.insert(
+                    format!("p-{g:04}"),
+                    make_rec(
+                        &format!("p-{g:04}"),
+                        false,
+                        Some(&format!("v{base}")),
+                        &format!("v{}", base + 1),
+                        Some(l_base),
+                        0o644,
+                    ),
+                );
+                pkgs.insert(
+                    format!("u1-{g:04}"),
+                    make_rec(
+                        &format!("u1-{g:04}"),
+                        false,
+                        Some(&format!("v{}", base + 1)),
+                        &format!("v{}", base + 2),
+                        None,
+                        0o644,
+                    ),
+                );
+                pkgs.insert(
+                    format!("u2-{g:04}"),
+                    make_rec(
+                        &format!("u2-{g:04}"),
+                        false,
+                        Some(&format!("v{}", base + 2)),
+                        &format!("v{}", base + 3),
+                        None,
+                        0o644,
+                    ),
+                );
+                pkgs.insert(
+                    format!("@t/co-{g:04}"),
+                    make_rec(
+                        &format!("@t/co-{g:04}"),
+                        true,
+                        None,
+                        &format!("v{}", base + 2),
+                        None,
+                        0o644,
+                    ),
+                );
+            }
+            let start = std::time::Instant::now();
+            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "linear pinned+Create backfill took {:?}",
+                start.elapsed()
+            );
+            assert_eq!(pkgs["p-0000"].files[&rel].layer, Some(1));
+            assert_eq!(pkgs["p-0399"].files[&rel].layer, Some((399 * 3 + 1) as u64));
+        }
+
+        {
+            let k_gaps = 300usize;
+            std::fs::write(&abs, format!("// g{k_gaps}\n")).unwrap();
+            let mut pkgs = BTreeMap::new();
+            for g in 0..k_gaps {
+                let l_start = (g * 4 + 1) as u64;
+                let a = format!("g{g}");
+                let b = format!("m{g}");
+                let c = format!("c{g}");
+                let next = format!("g{}", g + 1);
+                pkgs.insert(
+                    format!("p-{g:04}"),
+                    make_rec(
+                        &format!("p-{g:04}"),
+                        false,
+                        Some(&a),
+                        &b,
+                        Some(l_start),
+                        0o644,
+                    ),
+                );
+                pkgs.insert(
+                    format!("br-{g:04}"),
+                    make_rec(&format!("br-{g:04}"), false, Some(&b), &next, None, 0o644),
+                );
+                pkgs.insert(
+                    format!("cy1-{g:04}"),
+                    make_rec(&format!("cy1-{g:04}"), false, Some(&b), &c, None, 0o644),
+                );
+                pkgs.insert(
+                    format!("cy2-{g:04}"),
+                    make_rec(&format!("cy2-{g:04}"), false, Some(&c), &b, None, 0o644),
+                );
+            }
+            pkgs.insert(
+                "p-end".into(),
+                make_rec(
+                    "p-end",
+                    false,
+                    Some(&format!("g{k_gaps}")),
+                    &format!("g{k_gaps}"),
+                    Some((k_gaps * 4 + 1) as u64),
+                    0o644,
+                ),
+            );
+            let start = std::time::Instant::now();
+            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "disjoint broken-gap cycle backfill took {:?}",
+                start.elapsed()
+            );
+            assert_eq!(
+                pkgs["p-end"].files[&rel].layer,
+                Some((k_gaps * 4 + 1) as u64)
+            );
         }
     }
 }
