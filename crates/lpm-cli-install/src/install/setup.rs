@@ -158,7 +158,7 @@ pub(super) fn prepare_install_setup_context(
 
     let mut pkg = lpm_workspace::read_package_json(&pkg_json_path)
         .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
-    pkg.validate_dependency_specs()
+    pkg.validate_dependency_specs_at(Some(&pkg_json_path))
         .map_err(LpmError::PackageJson)?;
     if input
         .project_dir

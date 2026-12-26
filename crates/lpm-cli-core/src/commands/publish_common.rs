@@ -769,10 +769,8 @@ fn prepare_tarball_with_source_root_and_open_hook(
     }
     let bin_archive_paths: std::collections::HashSet<String> = manifest_entrypoints(pkg_json)
         .filter(|(field, _)| *field == "bin")
-        .filter_map(|(_, raw)| {
-            let trimmed = raw.trim().trim_start_matches("./").replace('\\', "/");
-            (!trimmed.is_empty()).then_some(trimmed)
-        })
+        .filter_map(|(_, raw)| normalize_manifest_entrypoint_path(raw).ok().flatten())
+        .map(|rel| portable_relative(&rel))
         .collect();
 
     let (gzipped, (), hashes) = write_gzipped_tar(max_archive_bytes, |builder| {
@@ -2227,7 +2225,6 @@ fn publish_archive_directory_can_contain_file(path: &Path) -> bool {
 struct PublishFilesMatcher {
     rules: Vec<PublishFilesRule>,
     traversal_roots: Vec<String>,
-    literal_includes: std::collections::HashSet<String>,
 }
 
 struct PublishFilesRule {
@@ -2239,7 +2236,6 @@ impl PublishFilesMatcher {
     fn parse(files: &[serde_json::Value]) -> Result<Self, LpmError> {
         let mut rules = Vec::with_capacity(files.len());
         let mut traversal_roots = Vec::with_capacity(files.len());
-        let mut literal_includes = std::collections::HashSet::new();
         for raw in files.iter().filter_map(serde_json::Value::as_str) {
             let (include, pattern) = parse_publish_files_rule(raw);
             let trimmed = pattern.trim();
@@ -2255,14 +2251,6 @@ impl PublishFilesMatcher {
             let is_glob = normalized
                 .bytes()
                 .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b'{' | b'('));
-            if !is_glob {
-                let lower = normalized.to_ascii_lowercase();
-                if include {
-                    literal_includes.insert(lower);
-                } else {
-                    literal_includes.remove(&lower);
-                }
-            }
             let match_base = !anchored && !normalized.contains('/') && is_glob;
             let matching_pattern = if match_base {
                 format!("**/{normalized}")
@@ -2295,20 +2283,11 @@ impl PublishFilesMatcher {
         Ok(Self {
             rules,
             traversal_roots,
-            literal_includes,
         })
     }
 
     #[inline]
-    fn is_literal_include(&self, path: &str) -> bool {
-        self.literal_includes.contains(&path.to_ascii_lowercase())
-    }
-
-    #[inline]
     fn is_match_portable(&self, path: &str) -> bool {
-        if self.is_literal_include(path) {
-            return true;
-        }
         self.rules
             .iter()
             .rev()
@@ -2417,14 +2396,42 @@ fn unsafe_publish_files_pattern(pattern: &str) -> LpmError {
     ))
 }
 
-fn is_npm_default_excluded_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        ".ds_store" | "thumbs.db" | ".lock-wscript" | "npm-debug.log"
-    ) || lower.ends_with(".orig")
-        || (lower.starts_with('.') && lower.ends_with(".swp"))
-        || lower.starts_with("._")
+fn is_npm_default_excluded_entry(name: &str, is_dir: bool) -> bool {
+    if is_dir
+        && (name.eq_ignore_ascii_case(".svn")
+            || name.eq_ignore_ascii_case(".hg")
+            || name.eq_ignore_ascii_case("cvs"))
+    {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    name.eq_ignore_ascii_case(".ds_store")
+        || name.eq_ignore_ascii_case(".lock-wscript")
+        || name.eq_ignore_ascii_case("npm-debug.log")
+        || bytes.starts_with(b"._")
+        || (bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".orig"))
+        || (bytes.len() > 5
+            && bytes[0] == b'.'
+            && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".swp"))
+}
+
+fn load_subdir_ignore_tolerant(
+    directory: &Dir,
+    relative_dir: &Path,
+) -> Result<Option<ignore::gitignore::Gitignore>, LpmError> {
+    let Some(name) = preferred_ignore_file(directory)? else {
+        return Ok(None);
+    };
+    match load_cap_ignore(directory, relative_dir, name) {
+        Ok(ignore) => Ok(ignore),
+        Err(error) => {
+            tracing::warn!(
+                "ignoring malformed publish ignore file {}: {error}",
+                relative_dir.join(name).display()
+            );
+            Ok(None)
+        }
+    }
 }
 
 fn collect_explicit_matches(
@@ -2441,10 +2448,7 @@ fn collect_explicit_matches(
     // `package.json#files` is present, while nested ignore files inside
     // selected subdirectories still apply.
     let subdir_ignore = if !relative_dir.as_os_str().is_empty() {
-        preferred_ignore_file(directory)?
-            .map(|name| load_cap_ignore(directory, relative_dir, name))
-            .transpose()?
-            .flatten()
+        load_subdir_ignore_tolerant(directory, relative_dir)?
     } else {
         None
     };
@@ -2468,19 +2472,16 @@ fn collect_explicit_matches(
             continue;
         }
         let is_directory = metadata.is_dir();
+        let display_name = name.to_string_lossy();
+        if is_npm_default_excluded_entry(&display_name, is_directory) {
+            continue;
+        }
         if !matchers.is_empty()
-            && !matcher.is_literal_include(&archive_path)
             && publish_path_is_ignored(canonical_root, &[], matchers, &relative, is_directory)
         {
             continue;
         }
         if metadata.is_file() {
-            let display_name = name.to_string_lossy();
-            if is_npm_default_excluded_file(&display_name)
-                && !matcher.is_literal_include(&archive_path)
-            {
-                continue;
-            }
             if archive_path != "package.json" && matcher.is_match_portable(&archive_path) {
                 push_tarball_file(
                     result,
@@ -2549,15 +2550,8 @@ fn manifest_entrypoints(
     fields.chain(bins.into_iter().map(|path| ("bin", path)))
 }
 
-fn collect_required_manifest_path(
-    source_dir: &Dir,
-    field: &str,
-    manifest_path: &str,
-    home: LpmHome,
-    result: &mut Vec<TarballFile>,
-    listings: &mut Listings,
-) -> Result<(), LpmError> {
-    let normalized = manifest_path.replace('\\', "/");
+fn normalize_manifest_entrypoint_path(manifest_path: &str) -> Result<Option<PathBuf>, LpmError> {
+    let normalized = manifest_path.trim().replace('\\', "/");
     let mut relative_path = PathBuf::new();
     for component in Path::new(&normalized).components() {
         match component {
@@ -2574,8 +2568,23 @@ fn collect_required_manifest_path(
         }
     }
     if relative_path.as_os_str().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
+    Ok(Some(relative_path))
+}
+
+fn collect_required_manifest_path(
+    source_dir: &Dir,
+    field: &str,
+    manifest_path: &str,
+    home: LpmHome,
+    result: &mut Vec<TarballFile>,
+    listings: &mut Listings,
+) -> Result<(), LpmError> {
+    let normalized = manifest_path.trim().replace('\\', "/");
+    let Some(relative_path) = normalize_manifest_entrypoint_path(manifest_path)? else {
+        return Ok(());
+    };
     if field == "main" && !normalized.ends_with('/') {
         if collect_exact_publish_path(
             source_dir,
@@ -2664,7 +2673,27 @@ fn collect_cap_directory(
     home: LpmHome,
     result: &mut Vec<TarballFile>,
 ) -> Result<(), LpmError> {
+    let mut matchers = Vec::new();
+    collect_cap_directory_with_ignores(directory, relative_dir, &mut matchers, home, result)
+}
+
+fn collect_cap_directory_with_ignores(
+    directory: &Dir,
+    relative_dir: &Path,
+    matchers: &mut Vec<ignore::gitignore::Gitignore>,
+    home: LpmHome,
+    result: &mut Vec<TarballFile>,
+) -> Result<(), LpmError> {
     validate_publish_archive_path(relative_dir)?;
+    let subdir_ignore = if !relative_dir.as_os_str().is_empty() {
+        load_subdir_ignore_tolerant(directory, relative_dir)?
+    } else {
+        None
+    };
+    let added_matcher = subdir_ignore.is_some();
+    if let Some(ignore) = subdir_ignore {
+        matchers.push(ignore);
+    }
     for entry in directory.entries()? {
         let entry = entry?;
         let name = entry.file_name();
@@ -2679,6 +2708,16 @@ fn collect_cap_directory(
         if is_npm_strict_exclusion(&archive_path) {
             continue;
         }
+        let is_directory = metadata.is_dir();
+        let display_name = name.to_string_lossy();
+        if is_npm_default_excluded_entry(&display_name, is_directory) {
+            continue;
+        }
+        if !matchers.is_empty()
+            && publish_path_is_ignored(None, &[], matchers, &relative, is_directory)
+        {
+            continue;
+        }
         if metadata.is_file() {
             if archive_path != "package.json" {
                 push_tarball_file(
@@ -2689,12 +2728,15 @@ fn collect_cap_directory(
                     },
                 )?;
             }
-        } else if metadata.is_dir() {
+        } else if is_directory {
             let child = open_cap_directory_entry(directory, &name, &relative)?;
             if !home.is(&metadata, &child)? {
-                collect_cap_directory(&child, &relative, home, result)?;
+                collect_cap_directory_with_ignores(&child, &relative, matchers, home, result)?;
             }
         }
+    }
+    if added_matcher {
+        matchers.pop();
     }
     Ok(())
 }
@@ -2898,7 +2940,7 @@ fn collect_implicit_directory(
             }
         } else if metadata.is_file()
             && !listed_in(&display_name, IGNORE_FILES)
-            && !is_npm_default_excluded_file(&display_name)
+            && !is_npm_default_excluded_entry(&display_name, false)
             && !lpm_security::behavioral::secrets::is_blocked_file(&display_name)
         {
             let archive_path = portable_relative(&relative);
@@ -4863,8 +4905,13 @@ fn npm_payload_parts<'a>(
         obj.remove("_lpmConfig");
         obj.remove("_ecosystem");
         obj.remove("_swiftManifest");
-        // Move readme from the version object to the package-level document (npm convention).
-        top_level_readme = obj.remove("readme").filter(|v| v.is_string());
+        // Keep string readme both on the version object (libnpmpublish) and
+        // promoted to the package-level document so every npm-compatible
+        // registry renders it.
+        top_level_readme = obj.get("readme").filter(|v| v.is_string()).cloned();
+        if top_level_readme.is_none() {
+            obj.remove("readme");
+        }
     }
 
     // Set npm-specific name (may differ from LPM name)
@@ -10525,16 +10572,16 @@ mod tests {
     }
 
     #[test]
-    fn npm_publish_files_honor_literal_includes_default_exclusions_nested_npmignore_and_bin_mode() {
+    fn npm_publish_files_respect_rule_order_default_exclusions_and_nested_npmignore() {
         let root = tempfile::tempdir().unwrap();
         let pkg = serde_json::json!({
             "name": "pack-compat",
             "version": "1.0.0",
-            "bin": { "pack-cli": "./bin/cli.js" },
-            "files": ["dist/", "dist/keep.d.ts", "!*.d.ts", "bin/cli.js"]
+            "files": ["dist/", "!*.d.ts", "dist/keep.d.ts", "keys/dev.pem", "!**/*.pem"]
         });
         std::fs::create_dir_all(root.path().join("dist/sub")).unwrap();
-        std::fs::create_dir_all(root.path().join("bin")).unwrap();
+        std::fs::create_dir_all(root.path().join("dist/.DS_Store")).unwrap();
+        std::fs::create_dir_all(root.path().join("keys")).unwrap();
         std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
         std::fs::write(root.path().join("dist/index.js"), "export const a = 1;\n").unwrap();
         std::fs::write(
@@ -10547,7 +10594,7 @@ mod tests {
             "export const b: number;\n",
         )
         .unwrap();
-        std::fs::write(root.path().join("dist/.DS_Store"), "junk").unwrap();
+        std::fs::write(root.path().join("dist/.DS_Store/junk"), "junk").unwrap();
         std::fs::write(root.path().join("dist/.index.js.swp"), "junk").unwrap();
         std::fs::write(root.path().join("dist/sub/.npmignore"), "secret.txt\n").unwrap();
         std::fs::write(root.path().join("dist/sub/secret.txt"), "hidden").unwrap();
@@ -10556,6 +10603,47 @@ mod tests {
             "export const c = 3;\n",
         )
         .unwrap();
+        std::fs::write(root.path().join("keys/dev.pem"), "private").unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        let files = collect_package_files_with_root(&pkg, &source, Some(&root_canon)).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"dist/index.js"), "{paths:?}");
+        assert!(
+            paths.contains(&"dist/keep.d.ts"),
+            "later literal entry must re-include file after negation: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"dist/drop.d.ts"),
+            "wildcard negation must exclude non-matching files: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"keys/dev.pem"),
+            "later negation must override an earlier literal entry: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"dist/.DS_Store/junk") && !paths.contains(&"dist/.index.js.swp"),
+            "npm default-excluded junk files and directories must be excluded: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"dist/sub/secret.txt"),
+            "nested subdirectory .npmignore must apply under files: {paths:?}"
+        );
+        assert!(paths.contains(&"dist/sub/public.js"), "{paths:?}");
+    }
+
+    #[test]
+    fn npm_publish_sets_executable_mode_on_normalized_bin_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "pack-bin",
+            "version": "1.0.0",
+            "bin": { "pack-cli": "./bin/./cli.js" },
+            "files": ["bin/cli.js"]
+        });
+        std::fs::create_dir_all(root.path().join("bin")).unwrap();
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
         std::fs::write(root.path().join("bin/cli.js"), "#!/usr/bin/env node\n").unwrap();
         #[cfg(unix)]
         {
@@ -10569,27 +10657,6 @@ mod tests {
 
         let root_canon = root.path().canonicalize().unwrap();
         let source = open_tarball_source_root(&root_canon).unwrap();
-        let files = collect_package_files_with_root(&pkg, &source, Some(&root_canon)).unwrap();
-        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        assert!(paths.contains(&"dist/index.js"), "{paths:?}");
-        assert!(
-            paths.contains(&"dist/keep.d.ts"),
-            "literal files entry must beat wildcard negation: {paths:?}"
-        );
-        assert!(
-            !paths.contains(&"dist/drop.d.ts"),
-            "wildcard negation must exclude non-literal matches: {paths:?}"
-        );
-        assert!(
-            !paths.contains(&"dist/.DS_Store") && !paths.contains(&"dist/.index.js.swp"),
-            "npm default-excluded OS/editor junk must be excluded: {paths:?}"
-        );
-        assert!(
-            !paths.contains(&"dist/sub/secret.txt"),
-            "nested subdirectory .npmignore must apply under files: {paths:?}"
-        );
-        assert!(paths.contains(&"dist/sub/public.js"), "{paths:?}");
-
         let prepared =
             prepare_tarball_from_source_root(&pkg, TarballOptions::default(), &source, &root_canon)
                 .unwrap();
@@ -10605,7 +10672,7 @@ mod tests {
         assert_eq!(
             bin_mode.map(|m| m & 0o111),
             Some(0o111),
-            "published bin target must have executable bits set in tarball: {bin_mode:?}"
+            "published normalized bin target must have executable bits set in tarball: {bin_mode:?}"
         );
     }
 
@@ -10633,9 +10700,9 @@ mod tests {
             },
         );
         assert_eq!(fields.get("readme"), Some(&serde_json::json!("# Readme\n")));
-        assert!(
-            fields["versions"]["1.0.0"].get("readme").is_none(),
-            "readme should live at top level of npm publish payload, not inside versions"
+        assert_eq!(
+            fields["versions"]["1.0.0"].get("readme"),
+            Some(&serde_json::json!("# Readme\n"))
         );
     }
 }

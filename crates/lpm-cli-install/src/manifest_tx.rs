@@ -179,6 +179,16 @@ enum SnapshotContent {
     File(std::fs::File),
 }
 
+fn refuse_symlink_transaction_path(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "{} is a symbolic link or directory junction; LPM refuses to modify symlinked project files for safety. Run the command in the target directory or replace it with a regular file.",
+            path.display()
+        ),
+    )
+}
+
 impl SnapshotContent {
     fn from_bytes(bytes: Vec<u8>, in_memory_bytes: &mut usize) -> std::io::Result<Self> {
         if bytes.len() as u64 <= IN_MEMORY_SNAPSHOT_LIMIT
@@ -195,13 +205,7 @@ impl SnapshotContent {
     fn from_path(path: &Path, in_memory_bytes: &mut usize) -> std::io::Result<Self> {
         let metadata = std::fs::symlink_metadata(path)?;
         if lpm_common::is_symlink_or_junction(&metadata) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "{} is a symbolic link; LPM refuses to modify symlinked manifests for safety. Run the command in the target directory or replace it with a regular file.",
-                    path.display()
-                ),
-            ));
+            return Err(refuse_symlink_transaction_path(path));
         }
         if !metadata.is_file() {
             return Err(std::io::Error::new(
@@ -303,13 +307,7 @@ impl ManifestTransaction {
             }
             let metadata = std::fs::symlink_metadata(path)?;
             if lpm_common::is_symlink_or_junction(&metadata) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "{} is a symbolic link; LPM refuses to modify symlinked manifests for safety. Run the command in the target directory or replace it with a regular file.",
-                        path.display()
-                    ),
-                ));
+                return Err(refuse_symlink_transaction_path(path));
             }
             if !metadata.is_file() {
                 return Err(std::io::Error::new(
@@ -367,13 +365,7 @@ impl ManifestTransaction {
             }
             let metadata = std::fs::symlink_metadata(path)?;
             if lpm_common::is_symlink_or_junction(&metadata) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "{} is a symbolic link; LPM refuses to modify symlinked manifests for safety. Run the command in the target directory or replace it with a regular file.",
-                        path.display()
-                    ),
-                ));
+                return Err(refuse_symlink_transaction_path(path));
             }
             if !metadata.is_file() {
                 return Err(std::io::Error::new(

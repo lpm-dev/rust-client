@@ -197,11 +197,19 @@ impl PackageJson {
     /// workspace manifests call this so invalid dependency shapes fail clearly
     /// instead of being silently skipped.
     pub fn validate_dependency_specs(&self) -> Result<(), String> {
+        self.validate_dependency_specs_at(None)
+    }
+
+    pub fn validate_dependency_specs_at(&self, manifest_path: Option<&Path>) -> Result<(), String> {
         if self.invalid_dependency_specs.is_empty() {
             return Ok(());
         }
+        let target = manifest_path.map_or_else(
+            || "package.json".to_string(),
+            |path| path.display().to_string(),
+        );
         Err(format!(
-            "invalid dependency specification in package.json: {}",
+            "invalid dependency specification in {target}: {}",
             self.invalid_dependency_specs.join("; ")
         ))
     }
@@ -462,18 +470,27 @@ impl<'de> Deserialize<'de> for PackageJson {
                         Ok(HashMap::new())
                     }
                     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
                         Ok(HashMap::new())
                     }
                     fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
                         Ok(HashMap::new())
                     }
                     fn visit_seq<A: serde::de::SeqAccess<'de>>(
                         self,
                         mut seq: A,
                     ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<ValidatedIgnoredJson>()?.is_some() {}
-                        self.invalid
-                            .push(format!("`{}` must be a JSON object", self.section));
+                        let mut non_empty = false;
+                        while seq.next_element::<ValidatedIgnoredJson>()?.is_some() {
+                            non_empty = true;
+                        }
+                        if non_empty {
+                            self.invalid
+                                .push(format!("`{}` must be a JSON object", self.section));
+                        }
                         Ok(HashMap::new())
                     }
                 }
@@ -741,18 +758,24 @@ impl<'de> Deserialize<'de> for PackageJson {
                         "name" => pkg.name = map.next_value::<LossyString>()?.0,
                         "version" => pkg.version = map.next_value::<LossyString>()?.0,
                         "dependencies" => {
+                            pkg.invalid_dependency_specs
+                                .retain(|e| !e.starts_with("`dependencies"));
                             pkg.dependencies = map.next_value_seed(DependencySectionSeed {
                                 section: "dependencies",
                                 invalid: &mut pkg.invalid_dependency_specs,
                             })?;
                         }
                         "devDependencies" => {
+                            pkg.invalid_dependency_specs
+                                .retain(|e| !e.starts_with("`devDependencies"));
                             pkg.dev_dependencies = map.next_value_seed(DependencySectionSeed {
                                 section: "devDependencies",
                                 invalid: &mut pkg.invalid_dependency_specs,
                             })?;
                         }
                         "peerDependencies" => {
+                            pkg.invalid_dependency_specs
+                                .retain(|e| !e.starts_with("`peerDependencies"));
                             pkg.peer_dependencies = map.next_value_seed(DependencySectionSeed {
                                 section: "peerDependencies",
                                 invalid: &mut pkg.invalid_dependency_specs,
@@ -763,6 +786,8 @@ impl<'de> Deserialize<'de> for PackageJson {
                             pkg.peer_dependencies_meta = peer_meta_map_from_value(Some(&val));
                         }
                         "optionalDependencies" => {
+                            pkg.invalid_dependency_specs
+                                .retain(|e| !e.starts_with("`optionalDependencies"));
                             pkg.optional_dependencies =
                                 map.next_value_seed(DependencySectionSeed {
                                     section: "optionalDependencies",
@@ -4324,5 +4349,46 @@ mod tests {
             "]".repeat(200)
         );
         assert!(serde_json::from_str::<PackageJson>(&deep).is_err());
+    }
+
+    #[test]
+    fn validate_dependency_specs_rejects_non_string_null_and_non_empty_array_but_accepts_empty_array_and_last_wins()
+     {
+        let bad: PackageJson =
+            serde_json::from_str(r#"{"name":"x","dependencies":{"ms":123,"ok":"^1.0.0"}}"#)
+                .unwrap();
+        let err = bad
+            .validate_dependency_specs_at(Some(Path::new("packages/app/package.json")))
+            .unwrap_err();
+        assert!(err.contains("packages/app/package.json"), "{err}");
+        assert!(err.contains("dependencies.ms"), "{err}");
+
+        let null_sec: PackageJson =
+            serde_json::from_str(r#"{"name":"x","dependencies":null}"#).unwrap();
+        assert!(null_sec.validate_dependency_specs().is_err());
+
+        let non_empty_arr: PackageJson =
+            serde_json::from_str(r#"{"name":"x","dependencies":["ms"]}"#).unwrap();
+        assert!(non_empty_arr.validate_dependency_specs().is_err());
+
+        let empty_arr: PackageJson =
+            serde_json::from_str(r#"{"name":"x","dependencies":[]}"#).unwrap();
+        assert!(
+            empty_arr.validate_dependency_specs().is_ok(),
+            "empty array from PHP json_encode must remain accepted"
+        );
+
+        let overwritten: PackageJson = serde_json::from_str(
+            r#"{"name":"x","dependencies":{"ms":false},"dependencies":{"ms":"^2.0.0"}}"#,
+        )
+        .unwrap();
+        assert!(
+            overwritten.validate_dependency_specs().is_ok(),
+            "overwritten duplicate dependency section must clear stale diagnostics"
+        );
+        assert_eq!(
+            overwritten.dependencies.get("ms").map(String::as_str),
+            Some("^2.0.0")
+        );
     }
 }

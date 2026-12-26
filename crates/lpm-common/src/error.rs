@@ -2725,6 +2725,37 @@ mod tests {
         assert!(enospc.contains("disk space"), "enospc help: {enospc}");
         assert!(!enospc.contains("store clean"), "enospc help: {enospc}");
 
+        let mac_quota = LpmError::Store("Disc quota exceeded (os error 69)".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(
+            mac_quota.contains("disk space"),
+            "macOS EDQUOT help: {mac_quota}"
+        );
+
+        #[cfg(unix)]
+        {
+            let unix_eio = LpmError::Store("Input/output error (os error 5)".into())
+                .help()
+                .unwrap()
+                .to_string();
+            assert!(
+                unix_eio.contains("lpm store verify --deep"),
+                "Unix EIO must not be misclassified as permissions: {unix_eio}"
+            );
+        }
+
+        let win_corrupt =
+            LpmError::Store("The file or directory is corrupted (os error 1392)".into())
+                .help()
+                .unwrap()
+                .to_string();
+        assert!(
+            win_corrupt.contains("lpm store verify --deep"),
+            "os error 1392 must not match os error 13 prefix: {win_corrupt}"
+        );
+
         let corrupt = LpmError::Store("checksum mismatch for pkg@1.0.0".into())
             .help()
             .unwrap()

@@ -230,12 +230,9 @@ where
 
 fn bundle_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
     match arg.to_str()? {
-        "--all" | "--affected" | "--fail-if-no-match" | "--minify" | "--sourcemap" => Some(1),
+        "--all" | "--affected" | "--fail-if-no-match" | "--json" => Some(1),
         "--entry"
         | "--out-dir"
-        | "--config"
-        | "--format"
-        | "--platform"
         | "--filter"
         | "--filter-prod"
         | "--base"
@@ -244,9 +241,6 @@ fn bundle_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
         value
             if value.starts_with("--entry=")
                 || value.starts_with("--out-dir=")
-                || value.starts_with("--config=")
-                || value.starts_with("--format=")
-                || value.starts_with("--platform=")
                 || value.starts_with("--filter=")
                 || value.starts_with("--filter-prod=")
                 || value.starts_with("--base=")
@@ -259,9 +253,11 @@ fn bundle_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
     }
 }
 
-/// Move known `lpm bundle` flags placed after positional entry arguments (and
-/// before `--`) ahead of those positionals so `BundleArgs`'s `trailing_var_arg`
-/// does not forward LPM flags like `--out-dir` verbatim to rolldown.
+/// Move LPM-specific `lpm bundle` flags placed after positional entry arguments
+/// (and before `--`) ahead of those positionals so `BundleArgs`'s
+/// `trailing_var_arg` does not forward LPM-only flags like `--out-dir` to
+/// rolldown, while leaving rolldown flags (`--sourcemap`, `--format`, `-v`,
+/// etc.) and incomplete trailing value flags untouched.
 fn hoist_bundle_flags_before_positionals(args: &mut Vec<std::ffi::OsString>) {
     let mut index = 1;
     while index < args.len() {
@@ -286,10 +282,10 @@ fn hoist_bundle_flags_before_positionals(args: &mut Vec<std::ffi::OsString>) {
                 rest.extend_from_slice(&args[cursor..]);
                 break;
             }
-            if let Some(width) =
-                bundle_flag_width(token).or_else(|| top_level_global_flag_width(token))
+            if let Some(width) = bundle_flag_width(token)
+                && cursor + width <= args.len()
             {
-                let end = (cursor + width).min(args.len());
+                let end = cursor + width;
                 hoisted.extend_from_slice(&args[cursor..end]);
                 cursor = end;
             } else {
@@ -2424,26 +2420,68 @@ mod tests {
             Some(Commands::Test(args)) => assert!(args.args.is_empty()),
             _ => panic!("expected Test command"),
         }
+    }
 
-        let bundle_cli = parse(&[
+    #[test]
+    fn bundle_hoists_lpm_flags_without_breaking_rolldown_flags_or_missing_values() {
+        use clap::Parser;
+
+        let parse = |raw: &[&str]| {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            super::super::args::Cli::try_parse_from(argv).expect("args should parse")
+        };
+
+        let out_dir_cli = parse(&[
             "lpm",
             "bundle",
             "src/a.js",
             "--out-dir",
             "out",
-            "--minify",
             "--",
             "--out-dir",
             "passthrough",
         ]);
-        match bundle_cli.command {
+        match out_dir_cli.command {
             Some(Commands::Bundle(args)) => {
                 assert_eq!(args.out_dir.as_deref(), Some("out"));
-                assert!(args.minify);
                 assert_eq!(
                     args.args,
                     vec!["src/a.js", "--", "--out-dir", "passthrough"]
                 );
+            }
+            _ => panic!("expected Bundle command"),
+        }
+
+        let rolldown_passthrough = parse(&[
+            "lpm",
+            "bundle",
+            "src/a.js",
+            "--sourcemap",
+            "inline",
+            "--format",
+            "umd",
+            "-v",
+        ]);
+        assert!(!rolldown_passthrough.version_flag);
+        match rolldown_passthrough.command {
+            Some(Commands::Bundle(args)) => {
+                assert!(!args.sourcemap);
+                assert_eq!(
+                    args.args,
+                    vec!["src/a.js", "--sourcemap", "inline", "--format", "umd", "-v"]
+                );
+            }
+            _ => panic!("expected Bundle command"),
+        }
+
+        let missing_val = parse(&["lpm", "bundle", "src/a.js", "--out-dir"]);
+        match missing_val.command {
+            Some(Commands::Bundle(args)) => {
+                assert!(
+                    args.out_dir.is_none(),
+                    "trailing --out-dir without a value must not swallow src/a.js"
+                );
+                assert_eq!(args.args, vec!["src/a.js", "--out-dir"]);
             }
             _ => panic!("expected Bundle command"),
         }

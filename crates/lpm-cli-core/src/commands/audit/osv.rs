@@ -692,7 +692,9 @@ fn parse_osv_event_version(version: &str) -> Result<Version, String> {
         .map_err(|error| format!("invalid semver '{version}' in OSV affected range: {error}"))
 }
 
-/// Extract the highest severity string from OSV severity entries.
+/// Extract the severity label from an OSV vulnerability, preferring
+/// `database_specific.severity` (matching GitHub Advisory ratings) before
+/// falling back to the highest usable CVSS score.
 fn extract_severity(vuln: &OsvVuln) -> String {
     extract_usable_severity(vuln)
         .unwrap_or("UNKNOWN")

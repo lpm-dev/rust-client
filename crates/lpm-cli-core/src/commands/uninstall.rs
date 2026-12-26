@@ -359,23 +359,63 @@ fn parse_posix_single_quoted_token(input: &str) -> Option<(String, &str)> {
     }
 }
 
-/// Extract the target script path from an LPM-generated Unix `#!/bin/sh` bin
-/// wrapper (either `"$basedir"/'<rel>'` or an absolute `'<abs>'` right before
-/// `"$@"` on the `exec` line).
+/// Extract the target script path only when `content` matches one of LPM's
+/// exact generated Unix `#!/bin/sh` bin wrapper templates, so custom user-owned
+/// shell scripts in `node_modules/.bin` are never deleted.
 #[cfg(unix)]
 fn generated_unix_bin_wrapper_target(content: &str, bin_dir: &Path) -> Option<PathBuf> {
-    if !content.starts_with("#!/bin/sh\n") {
+    const SYMLINK_BASEDIR_LINES: &[&str] = &[
+        "p=\"$0\"",
+        "while [ -L \"$p\" ]; do",
+        "  d=$(CDPATH= cd -- \"$(dirname -- \"$p\")\" && pwd)",
+        "  t=$(readlink -- \"$p\") || break",
+        "  case \"$t\" in /*) p=\"$t\" ;; *) p=\"$d/$t\" ;; esac",
+        "done",
+        "basedir=$(CDPATH= cd -- \"$(dirname -- \"$p\")\" && pwd)",
+    ];
+
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.first().copied() != Some("#!/bin/sh") {
         return None;
     }
-    let exec_line = content
-        .lines()
-        .find(|line| line.starts_with("exec ") && line.ends_with(" \"$@\""))?;
+    let mut idx = 1usize;
+    if lines.get(idx).copied() == Some("basedir=$(dirname \"$0\")") {
+        idx += 1;
+    } else if lines.get(idx..idx + SYMLINK_BASEDIR_LINES.len()) == Some(SYMLINK_BASEDIR_LINES) {
+        idx += SYMLINK_BASEDIR_LINES.len();
+    }
+    if let Some(node_path_line) = lines.get(idx).copied()
+        && node_path_line.starts_with("NODE_PATH=")
+    {
+        let valid_node_path =
+            if node_path_line == "NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"" {
+                true
+            } else if let Some(after_prefix) = node_path_line.strip_prefix("NODE_PATH=") {
+                parse_posix_single_quoted_token(after_prefix)
+                    .is_some_and(|(_, tail)| tail == "${NODE_PATH:+:$NODE_PATH}")
+            } else {
+                false
+            };
+        if !valid_node_path || lines.get(idx + 1).copied() != Some("export NODE_PATH") {
+            return None;
+        }
+        idx += 2;
+    }
+    if idx + 1 != lines.len() {
+        return None;
+    }
+    let exec_line = lines[idx];
     let mut rest = exec_line
         .strip_prefix("exec ")?
         .strip_suffix(" \"$@\"")?
         .trim();
+    let mut token_count = 0usize;
     let mut last_target: Option<PathBuf> = None;
     while !rest.is_empty() {
+        token_count += 1;
+        if token_count > 3 {
+            return None;
+        }
         let (target, after) = if let Some(after_prefix) = rest.strip_prefix("\"$basedir\"/") {
             let (rel, after) = parse_posix_single_quoted_token(after_prefix)?;
             (bin_dir.join(rel), after)
@@ -3299,6 +3339,23 @@ mod tests {
         assert!(
             foreign_path.exists(),
             "user-owned regular file in .bin must not be removed"
+        );
+
+        let custom_wrapper_path = bin_dir.join("custom-exec");
+        std::fs::write(
+            &custom_wrapper_path,
+            format!(
+                "#!/bin/sh\nexport CUSTOM_FLAG=1\nexec '/usr/bin/env' 'node' '{}' \"$@\"\n",
+                target_script.display()
+            ),
+        )
+        .unwrap();
+        let custom_freed =
+            remove_owned_bin_shim(&cap_bin, &custom_wrapper_path, &target_script, true).unwrap();
+        assert_eq!(custom_freed, 0);
+        assert!(
+            custom_wrapper_path.exists(),
+            "custom user wrapper with extra commands must not be treated as LPM-generated"
         );
 
         let quoted_abs = generated_unix_bin_wrapper_target(
