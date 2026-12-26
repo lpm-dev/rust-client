@@ -1,4 +1,4 @@
-//! Relay URL resolution and per-host TOFU pin storage.
+//! Relay URL resolution.
 //!
 //! The relay endpoint that the CLI connects to is configurable so that
 //! local development against a custom worker, regional relays, and any
@@ -11,16 +11,10 @@
 //!    surface (`LPM_TOKEN`, `LPM_RESOLVER`, …).
 //! 2. The LPM root's `config.toml` `tunnel.relay-url` — per-user
 //!    persistent override. The root defaults to `~/.lpm` and honors
-//!    `LPM_HOME`. The setting lives under a nested `[tunnel]` table so
-//!    the key set can grow (`tunnel.pin-host`, `tunnel.no-pin`, …)
-//!    without polluting the top-level namespace shared with
-//!    `save-prefix`, `linker`, etc.
+//!    `LPM_HOME`.
 //! 3. [`crate::DEFAULT_RELAY_URL`] (`wss://relay.lpm.fyi/connect`).
 //!
-//! TOFU certificate pins are now stored **per host** under
-//! `<LPM root>/relay-pins/<host>` (e.g. `relay.lpm.fyi`). A single legacy
-//! `<LPM root>/relay-pin` file from earlier versions is still consulted —
-//! see [`tofu_pin_path_for_host`] and [`legacy_tofu_pin_path`].
+//! TLS verification uses standard WebPKI system/Mozilla root certificates.
 
 use std::path::Path;
 

@@ -1249,6 +1249,9 @@ pub fn run_script_with_envs_config_and_package(
 
 pub struct DevScriptEndpointOptions {
     pub requested_port: Option<u16>,
+    /// Low-precedence fallback `PORT` exported only when neither CLI flags,
+    /// `.env`/vault layers, nor the inherited shell environment set `PORT`.
+    pub default_port: Option<u16>,
     pub discovery: shell::EndpointDiscovery,
     pub stop_requested: Arc<AtomicBool>,
     pub on_endpoint: shell::EndpointResultCallback,
@@ -1343,6 +1346,12 @@ pub fn run_dev_script_with_envs_and_config(
     }
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
+    }
+    if let Some(default_port) = endpoint_options.default_port
+        && !env_vars.vars().contains_key("PORT")
+        && std::env::var_os("PORT").is_none_or(|v| v.is_empty())
+    {
+        env_vars.insert_runtime("PORT".to_string(), default_port.to_string());
     }
     mark_script_child_env(&mut env_vars);
     env_vars.apply_npm_context(&context, "dev", &script_cmd);
@@ -3771,6 +3780,7 @@ mod tests {
         let endpoint_reported = Arc::clone(endpoint_reported);
         DevScriptEndpointOptions {
             requested_port: None,
+            default_port: None,
             discovery: shell::EndpointDiscovery::required(false),
             stop_requested: Arc::new(AtomicBool::new(stop_requested)),
             on_endpoint: Box::new(move |_| endpoint_reported.store(true, Ordering::Release)),

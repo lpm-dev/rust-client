@@ -1330,22 +1330,28 @@ fn assign_service_ports(
         let cli_port = is_primary.then_some(primary_port).flatten();
         let command_port = is_primary.then_some(primary_command_port).flatten();
         let env_port = service_env_ports.get(name).copied();
-        let requested_port = cli_port
-            .or_else(|| port_overrides.get(name).copied())
-            .or(config.port)
-            .or(command_port)
-            .or(env_port);
+        let requested_port = if config.port.is_some() {
+            cli_port
+                .or_else(|| port_overrides.get(name).copied())
+                .or(config.port)
+                .or(command_port)
+                .or(env_port)
+        } else {
+            cli_port
+                .or(command_port)
+                .or(env_port)
+                .or_else(|| port_overrides.get(name).copied())
+        };
         let Some(port) =
             requested_port.or_else(|| needs_managed_port.then_some(HOST_ONLY_DEFAULT_PORT_START))
         else {
             continue;
         };
-        // `--port` applies to one run, and a port written into the command
-        // can't move, so neither leaves a saved assignment behind: a saved
-        // reassignment of either would replace the project's port on every
-        // later run.
-        let reassignment_is_saved =
-            cli_port.is_none() && !(command_port.is_some() && requested_port == command_port);
+        // `--port`, command-embedded ports, and env-provided `PORT` apply to
+        // the current run and must not persist a saved reassignment override.
+        let reassignment_is_saved = cli_port.is_none()
+            && !(command_port.is_some() && requested_port == command_port)
+            && !(env_port.is_some() && requested_port == env_port);
 
         match reserve_service_port(port, &reserved_ports, port_allocation)? {
             ServicePortReservation::Conflict(reason) => {
@@ -1485,16 +1491,31 @@ pub fn run_services_with_config(
     )?;
     let _mask_guard = loaded.activate_masking();
 
+    let inherited_shell_port = std::env::var("PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0);
     let mut base_service_envs = HashMap::with_capacity(active_services.len());
     let mut service_env_ports = HashMap::new();
     for (name, service) in active_services.iter() {
         let env = loaded.layers.compose_service(&service.env)?;
-        if let Some(port) = env
-            .vars()
+        let is_primary = primary_service == Some(name.as_str());
+        let service_specific_port = service
+            .env
             .get("PORT")
             .and_then(|v| v.trim().parse::<u16>().ok())
-            .filter(|&p| p > 0)
-        {
+            .filter(|&p| p > 0);
+        let env_port = service_specific_port.or_else(|| {
+            if !is_primary {
+                return None;
+            }
+            env.vars()
+                .get("PORT")
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .or(inherited_shell_port)
+        });
+        if let Some(port) = env_port {
             service_env_ports.insert(name.clone(), port);
         }
         base_service_envs.insert(name.clone(), env);

@@ -235,6 +235,11 @@ pub fn start_http_bridge_on_listener(
     let addr = listener
         .local_addr()
         .map_err(|err| ProxyError::Http(format!("read HTTP bridge bind addr: {err}")))?;
+    if !addr.ip().is_loopback() {
+        return Err(ProxyError::Http(format!(
+            "HTTP bridge listener must bind to a loopback address, got {addr}"
+        )));
+    }
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = HttpProxyState::for_upstream(upstream.clone(), "http")
         .with_preserve_forwarded_headers(true)
@@ -884,12 +889,34 @@ fn resolve_forwarded_headers(
             .filter(|v| v.to_str().is_ok_and(|s| !s.trim().is_empty()))
             .cloned()
             .unwrap_or(fallback_for);
-        let forwarded_host = match incoming
-            .get("x-forwarded-host")
-            .filter(|v| v.to_str().is_ok_and(|s| !s.trim().is_empty()))
-        {
-            Some(v) => v.clone(),
-            None => axum::http::HeaderValue::try_from(fallback_host).map_err(|_| {
+        let mut xfh_values = incoming.get_all("x-forwarded-host").iter();
+        let forwarded_host = match (xfh_values.next(), xfh_values.next()) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    (StatusCode::BAD_REQUEST, "duplicate X-Forwarded-Host header").into_response(),
+                );
+            }
+            (Some(v), None) => {
+                let raw = v.to_str().map_or("", str::trim);
+                if raw.is_empty() {
+                    axum::http::HeaderValue::try_from(fallback_host).map_err(|_| {
+                        (StatusCode::BAD_GATEWAY, "failed to build upstream request")
+                            .into_response()
+                    })?
+                } else if !raw.contains('@')
+                    && !raw.contains(',')
+                    && !raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                    && raw.parse::<axum::http::uri::Authority>().is_ok()
+                {
+                    axum::http::HeaderValue::try_from(raw).map_err(|_| {
+                        (StatusCode::BAD_REQUEST, "invalid X-Forwarded-Host header").into_response()
+                    })?
+                } else {
+                    return Err((StatusCode::BAD_REQUEST, "invalid X-Forwarded-Host header")
+                        .into_response());
+                }
+            }
+            (None, _) => axum::http::HeaderValue::try_from(fallback_host).map_err(|_| {
                 (StatusCode::BAD_GATEWAY, "failed to build upstream request").into_response()
             })?,
         };

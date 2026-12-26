@@ -3005,6 +3005,7 @@ pub async fn run(
                 script_config.as_deref(),
                 lpm_runner::script::DevScriptEndpointOptions {
                     requested_port: child_requested_port,
+                    default_port: Some(child_port_hint),
                     discovery: lpm_runner::shell::EndpointDiscovery::required(endpoint_required),
                     stop_requested: script_stop_for_runner,
                     on_endpoint: Box::new(move |result| {

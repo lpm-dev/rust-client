@@ -4016,7 +4016,7 @@ mod tests {
         assert!(body.is_empty());
     }
 
-    // ── Certificate Pinning Tests ──
+    // ── Relay TLS Tests ──
 
     #[test]
     fn localhost_relay_detection() {

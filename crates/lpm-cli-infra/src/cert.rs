@@ -216,9 +216,13 @@ fn run_status(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
 
 fn run_trust(json_output: bool) -> Result<(), LpmError> {
     if !json_output && cfg!(target_os = "macos") {
-        install_ui::phase(
-            "macOS will ask for your password to trust LPM's local certificate (local names only)",
-        );
+        let constrained = std::env::var("LPM_CERT_NAME_CONSTRAINTS").ok().as_deref() != Some("0");
+        let msg = if constrained {
+            "macOS will ask for your password to trust LPM's local root certificate (local names only)"
+        } else {
+            "macOS will ask for your password to trust LPM's local root certificate"
+        };
+        install_ui::phase(msg);
     }
     let result = lpm_cert::trust_ca()?;
     if result.generated && !json_output {
@@ -242,6 +246,11 @@ fn run_trust(json_output: bool) -> Result<(), LpmError> {
 }
 
 fn run_uninstall(json_output: bool) -> Result<(), LpmError> {
+    if !json_output && cfg!(target_os = "macos") {
+        install_ui::phase(
+            "macOS may ask for your password to remove LPM's local root certificate from the login keychain",
+        );
+    }
     let result = lpm_cert::uninstall_active_ca()?;
 
     if json_output {
@@ -523,6 +532,11 @@ async fn run_reconcile(extras: ExtraArgs, json_output: bool) -> Result<(), LpmEr
                 "refusing CA reconciliation while local TLS is active ({}). Stop these `lpm dev` or proxy sessions, restart them so they load the current certificate chain, then retry `lpm cert reconcile`",
                 active_tls_consumers.join(", ")
             )));
+        }
+        if !json_output && cfg!(target_os = "macos") {
+            install_ui::phase(
+                "macOS may ask for your password to update LPM's local root certificate in the login keychain",
+            );
         }
     }
     let result = lpm_cert::reconcile::reconcile(lpm_cert::reconcile::ReconcileOptions {

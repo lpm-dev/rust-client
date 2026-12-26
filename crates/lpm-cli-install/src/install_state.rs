@@ -1941,10 +1941,59 @@ fn node_modules_entries_intact_after_cache_write(project_dir: &Path, nm: &Path) 
     let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir) else {
         return false;
     };
-    manifest
-        .root_entries
+    let local_lpm = nm.join(".lpm");
+    let store_root = match manifest.virtual_store_rel.as_deref() {
+        None | Some(".") => local_lpm,
+        Some(rel) => local_lpm.join(rel),
+    };
+    if !store_root.is_dir() {
+        return false;
+    }
+    if !manifest
+        .store_keys
         .iter()
-        .all(|entry| nm.join(entry).symlink_metadata().is_ok())
+        .all(|key| store_root.join(key).is_dir())
+    {
+        return false;
+    }
+    let mut expects_bin = false;
+    let bin_dir_present = nm.join(".bin").is_dir();
+    for entry in &manifest.root_entries {
+        let entry_path = nm.join(entry);
+        let Ok(lmeta) = std::fs::symlink_metadata(&entry_path) else {
+            return false;
+        };
+        if !lpm_common::is_symlink_or_junction(&lmeta) {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(&entry_path) else {
+            return false;
+        };
+        if !meta.is_dir() {
+            return false;
+        }
+        if !bin_dir_present && !expects_bin && package_manifest_declares_bin(&entry_path) {
+            expects_bin = true;
+        }
+    }
+    !expects_bin || bin_dir_present
+}
+
+fn package_manifest_declares_bin(pkg_dir: &Path) -> bool {
+    let Ok(content) = lpm_common::read_text_file_capped(
+        &pkg_dir.join("package.json"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return false;
+    };
+    match doc.get("bin") {
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(serde_json::Value::Object(map)) => !map.is_empty(),
+        _ => false,
+    }
 }
 
 /// Whether the install recorded in `install_hash` wrote command shims the
@@ -3034,10 +3083,11 @@ fn try_mtime_fast_path_with_options(
     };
     if enforce_node_modules_mtime {
         // External-modification check: if anything under node_modules was
-        // touched more recently than the hash file, the recorded state
-        // cannot be trusted even with matching manifest mtimes.
+        // touched more recently than the hash file (e.g. Vite creating
+        // node_modules/.vite), verify all owned links, store entries, and
+        // bins are intact before trusting the recorded state.
         let nm_ns = mtime_ns(&nm)?;
-        if nm_ns > hash_ns {
+        if nm_ns > hash_ns && !node_modules_entries_intact_after_cache_write(project_dir, &nm) {
             return None;
         }
     } else if !nm.is_dir() {
@@ -4969,9 +5019,13 @@ mod tests {
         let dir = setup_up_to_date_project_v2();
         let _home = scoped_home_for(dir.path());
         let nm = dir.path().join("node_modules");
-        fs::create_dir_all(nm.join("a")).unwrap();
+        let store_pkg = nm.join(".lpm/a@1.0.0/node_modules/a");
+        fs::create_dir_all(&store_pkg).unwrap();
+        lpm_common::create_dir_symlink_or_junction(&store_pkg, &nm.join("a")).unwrap();
         let mut root_entries = std::collections::BTreeSet::new();
         root_entries.insert("a".to_string());
+        let mut store_keys = std::collections::BTreeSet::new();
+        store_keys.insert("a@1.0.0".to_string());
         let manifest = lpm_linker::v2::ProjectOwnershipManifest {
             schema_version: 1,
             layout: "project-local-v2".to_string(),
@@ -4979,7 +5033,7 @@ mod tests {
             strict_hoist: false,
             virtual_store_rel: Some(".".to_string()),
             root_entries,
-            store_keys: std::collections::BTreeSet::new(),
+            store_keys,
         };
         manifest.write_atomic(dir.path()).unwrap();
 
@@ -4992,7 +5046,7 @@ mod tests {
         );
 
         // Removing an owned dependency must still mark the install stale.
-        fs::remove_dir_all(nm.join("a")).unwrap();
+        lpm_common::remove_symlink_or_junction_entry(&nm.join("a")).unwrap();
         assert!(
             !check_install_state(dir.path()).up_to_date,
             "removing an owned dependency from node_modules must invalidate install state"
@@ -7318,5 +7372,50 @@ mod tests {
             .is_none(),
             "malformed t: line must not silently fall back to mtime-only freshness"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_write_freshness_rejects_dangling_symlink_foreign_dir_and_missing_bin() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let nm = root.join("node_modules");
+        let store_entry = nm.join(".lpm/semver@7.0.0+abc/node_modules/semver");
+        fs::create_dir_all(&store_entry).unwrap();
+        fs::write(
+            store_entry.join("package.json"),
+            r#"{"name":"semver","version":"7.0.0","bin":{"semver":"bin/semver.js"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(nm.join(".bin")).unwrap();
+        std::os::unix::fs::symlink(&store_entry, nm.join("semver")).unwrap();
+        let manifest = lpm_linker::v2::ProjectOwnershipManifest {
+            schema_version: 1,
+            layout: "project-local-v2".into(),
+            linker_mode: "isolated".into(),
+            strict_hoist: false,
+            virtual_store_rel: Some(".".into()),
+            root_entries: ["semver".to_string()].into_iter().collect(),
+            store_keys: ["semver@7.0.0+abc".to_string()].into_iter().collect(),
+        };
+        manifest.write_atomic(root).unwrap();
+
+        assert!(node_modules_entries_intact_after_cache_write(root, &nm));
+
+        // Removing .bin must invalidate freshness when an owned dep declares bin.
+        fs::remove_dir_all(nm.join(".bin")).unwrap();
+        assert!(!node_modules_entries_intact_after_cache_write(root, &nm));
+        fs::create_dir_all(nm.join(".bin")).unwrap();
+        assert!(node_modules_entries_intact_after_cache_write(root, &nm));
+
+        // Replacing root symlink with a real directory must invalidate freshness.
+        fs::remove_file(nm.join("semver")).unwrap();
+        fs::create_dir_all(nm.join("semver")).unwrap();
+        assert!(!node_modules_entries_intact_after_cache_write(root, &nm));
+
+        // Replacing with a dangling symlink must invalidate freshness.
+        fs::remove_dir_all(nm.join("semver")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing-target"), nm.join("semver")).unwrap();
+        assert!(!node_modules_entries_intact_after_cache_write(root, &nm));
     }
 }

@@ -3938,7 +3938,6 @@ dependencies = [
  "lpm-sandbox",
  "lpm-semver",
  "lpm-sessions",
- "lpm-sigstore",
  "lpm-task",
  "lpm-tunnel",
  "lpm-workspace",

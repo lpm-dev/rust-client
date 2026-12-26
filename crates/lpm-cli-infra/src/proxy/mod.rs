@@ -646,24 +646,18 @@ struct DetachedStderrCapture {
 
 impl DetachedStderrCapture {
     fn create() -> Option<Self> {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
-        for _ in 0..8 {
-            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = dir.join(format!("lpm-proxy-start-{pid}-{seq}.stderr"));
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            if opts.open(&path).is_ok() {
-                return Some(Self { path });
-            }
+        let root = lpm_common::LpmRoot::from_env().ok()?;
+        let _ = std::fs::create_dir_all(root.root());
+        let path = root.root().join("proxy-start.stderr");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        None
+        opts.open(&path).ok()?;
+        Some(Self { path })
     }
 
     fn stdio(&self) -> Option<Stdio> {
@@ -678,34 +672,51 @@ impl DetachedStderrCapture {
     }
 
     fn read_summary(&self) -> Option<String> {
-        let content = lpm_common::read_text_file_capped(&self.path, 4096).ok()?;
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        const MAX_TAIL_BYTES: u64 = 4096;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&self.path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len > MAX_TAIL_BYTES {
+            let _ = file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64)));
+        }
+        let mut buf = Vec::with_capacity(len.min(MAX_TAIL_BYTES) as usize);
+        file.take(MAX_TAIL_BYTES).read_to_end(&mut buf).ok()?;
+        let content = String::from_utf8_lossy(&buf);
         summarize_detached_stderr(&content)
-    }
-}
-
-impl Drop for DetachedStderrCapture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
 pub(super) fn summarize_detached_stderr(raw: &str) -> Option<String> {
     let cleaned = strip_ansi_escapes(raw);
-    let lines: Vec<&str> = cleaned
+    let lines: Vec<String> = cleaned
         .lines()
         .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            lpm_common::sanitize_terminal_inline(line)
+                .trim()
+                .to_string()
+        })
         .filter(|line| !line.is_empty())
         .collect();
     if lines.is_empty() {
         return None;
     }
     let joined = lines.join(" ");
-    if joined.len() > 600 {
-        let mut end = 600;
-        while !joined.is_char_boundary(end) && end > 0 {
-            end -= 1;
+    const MAX_CHARS: usize = 600;
+    if joined.len() > MAX_CHARS {
+        let mut start = joined.len() - MAX_CHARS;
+        while !joined.is_char_boundary(start) && start < joined.len() {
+            start += 1;
         }
-        Some(format!("{}...", &joined[..end]))
+        Some(format!("...{}", &joined[start..]))
     } else {
         Some(joined)
     }
@@ -715,12 +726,29 @@ fn strip_ansi_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
-            let _ = chars.next();
-            for next in chars.by_ref() {
-                if ('@'..='~').contains(&next) {
-                    break;
+        if ch == '\u{1b}' {
+            match chars.peek() {
+                Some(&'[') => {
+                    let _ = chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
                 }
+                Some(&']') => {
+                    let _ = chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
         } else {
             out.push(ch);
@@ -759,6 +787,11 @@ async fn wait_for_detached_start(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = child.kill();
+    if let Some(detail) = stderr_capture.and_then(DetachedStderrCapture::read_summary) {
+        return Err(LpmError::Proxy(format!(
+            "detached proxy daemon did not become ready within 10s: {detail}"
+        )));
+    }
     Err(LpmError::Proxy(
         "detached proxy daemon did not become ready within 10s".into(),
     ))
