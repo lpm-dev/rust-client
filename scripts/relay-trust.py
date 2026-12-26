@@ -12,6 +12,8 @@ import sys
 import time
 from pathlib import Path
 
+ATTEMPTS = 3
+
 
 def build_manifest(approved, issued_at):
     if set(approved) != {"host", "spki_sha256"}:
@@ -46,37 +48,61 @@ def spki_sha256(certificate):
     return hashlib.sha256(base64.b64decode(body)).hexdigest()
 
 
-def live_keys(host):
+def relay_addresses(host):
+    # GitHub's runners have no IPv6.
+    return sorted({info[4][0] for info in socket.getaddrinfo(host, 443, socket.AF_INET)})
+
+
+def live_key(host, address):
     context = ssl.create_default_context()
-    addresses = {info[4][0] for info in socket.getaddrinfo(host, 443, socket.AF_INET)}
-    keys = {}
-    for address in sorted(addresses):
-        with (
-            socket.create_connection((address, 443), timeout=20) as connection,
-            context.wrap_socket(connection, server_hostname=host) as relay,
-        ):
-            keys[address] = spki_sha256(relay.getpeercert(binary_form=True))
-    return keys
+    with (
+        socket.create_connection((address, 443), timeout=15) as connection,
+        context.wrap_socket(connection, server_hostname=host) as relay,
+    ):
+        return spki_sha256(relay.getpeercert(binary_form=True))
 
 
-def unapproved_keys(approved, keys):
-    if not keys:
-        raise ValueError("No relay address was checked.")
-    return {address: key for address, key in keys.items() if key not in approved["spki_sha256"]}
+def with_retries(probe):
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            return probe()
+        except ssl.SSLCertVerificationError:
+            raise
+        except OSError:
+            if attempt == ATTEMPTS:
+                raise
+            time.sleep(5)
 
 
 def check_live(approved):
-    keys = live_keys(approved["host"])
-    unapproved = unapproved_keys(approved, keys)
-    for address, key in unapproved.items():
-        print(
-            f"::error::{approved['host']} at {address} serves the key {key}, which "
-            "security/relay-pins.json does not approve. Every tunnel to it fails. "
-            "Follow docs/relay-key-rotation.md."
-        )
-    if not unapproved:
-        print(f"All {len(keys)} addresses of {approved['host']} serve an approved key.")
-    return 1 if unapproved else 0
+    host = approved["host"]
+    problems = []
+    try:
+        addresses = with_retries(lambda: relay_addresses(host))
+        if not addresses:
+            problems.append(f"Could not check {host}: it has no IPv4 address.")
+    except OSError as error:
+        addresses = []
+        problems.append(f"Could not check {host}: {error}.")
+    for address in addresses:
+        try:
+            key = with_retries(lambda: live_key(host, address))
+        except ssl.SSLCertVerificationError as error:
+            problems.append(f"Invalid certificate: {host} at {address}: {error}. Tunnels to it fail.")
+            continue
+        except OSError as error:
+            problems.append(f"Could not check {host} at {address}: {error}.")
+            continue
+        if key not in approved["spki_sha256"]:
+            problems.append(
+                f"Unapproved key: {host} at {address} serves {key}, which is not in "
+                "security/relay-pins.json. Tunnels to it fail. Follow docs/relay-key-rotation.md."
+            )
+    for problem in problems:
+        print(f"::error::{problem}")
+    if not problems:
+        print(f"All {len(addresses)} IPv4 addresses of {host} serve an approved key.")
+    return 1 if problems else 0
 
 
 def main():

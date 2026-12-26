@@ -22,19 +22,39 @@ Registry credentials never enter these requests.
 A live TLS probe alone does not prove that the operator authorized a replacement key.
 The operator must confirm each hash before merge.
 
+The workflow signs only the reviewed keys. It never discovers or approves keys from the network.
+It refuses to publish when `main` has a newer key list, as when someone re-runs an older run.
+Start a new run instead:
+
+```bash
+gh workflow run relay-trust.yml --ref main
+```
+
+It refreshes the seven-day authorization each day and publishes two assets under the `relay-trust` release.
+The prerelease does not replace the latest CLI release.
+The CLI retains normal TOFU for library callers without a signed key provider.
+
+## Notice a new key
+
 The relay's certificate is managed by Cloudflare, which can replace its key at any renewal, without notice.
-Until the new key is in the list, every tunnel to the canonical relay fails.
-After publishing, the workflow's `check-live-key` job compares the key each relay address serves with the reviewed list, and fails when one is missing. It only reports, and never changes the list.
+Until the new key is in the list, every new connection and reconnection to the canonical relay fails.
+
+The `Check the live relay key` workflow is scheduled every two hours. GitHub can start it hours late.
+It compares the key that each IPv4 address of the relay serves with the reviewed list, as seen from a GitHub runner.
+It only reports: it never changes or publishes the list.
+It reads the list in `main`, not the published one, so check that publication succeeded too.
+
+| Error | Meaning | Action |
+| --- | --- | --- |
+| `Unapproved key` | Tunnels to that address fail now. | [Publish an approved key](#publish-an-approved-key). |
+| `Invalid certificate` | The relay's certificate is expired or wrong, so tunnels to that address fail now. | Repair the certificate in Cloudflare. |
+| `Could not check` | The runner didn't reach the relay in three attempts. | Run the check again. If it repeats, the relay may be down. |
+
 Run the same check by hand:
 
 ```bash
 python3 scripts/relay-trust.py security/relay-pins.json --check-live
 ```
-
-The workflow signs only the reviewed keys. It never discovers or approves keys from the network.
-It refreshes the seven-day authorization each day and publishes two assets under the `relay-trust` release.
-The prerelease does not replace the latest CLI release.
-The CLI retains normal TOFU for library callers without a signed key provider.
 
 ## Rollout and failure behavior
 
@@ -63,9 +83,8 @@ The publication of both assets has a short consistency window. A digest mismatch
 Every canonical connection attempt depends on GitHub asset availability and valid authorization.
 The CLI fetches two capped assets. Tunnel traffic does not use GitHub.
 Monitor the daily workflow result and the published manifest's `expires_at` value.
-A failing `check-live-key` job means tunnels are down now: follow [Publish an approved key](#publish-an-approved-key).
 A disabled or failing workflow blocks new connections after the last list expires.
-If publication fails, rerun the main-branch workflow before authorization expires.
+If publication fails, start a new run on `main` before authorization expires.
 
 Before a CLI release, verify a freshly published pair with the shipping CLI.
 Exercise first use, a matching saved pin, and an approved replacement for every active edge key.
