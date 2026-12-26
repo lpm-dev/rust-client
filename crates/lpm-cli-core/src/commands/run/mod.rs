@@ -1010,9 +1010,72 @@ pub(crate) fn script_or_task_exists(project_dir: &Path, name: &str) -> Result<bo
     Ok(task.command.is_some() || !task.depends_on.is_empty())
 }
 
+fn npm_command_suggestion(command_name: &str) -> Option<&'static str> {
+    match command_name {
+        "update" | "up" => Some("lpm upgrade"),
+        "list" => Some("lpm ls"),
+        "view" | "show" => Some("lpm info"),
+        "link" => Some("lpm global link"),
+        "unlink" => Some("lpm global unlink"),
+        "prune" => Some("lpm install` or `lpm cache prune"),
+        "x" => Some("lpm dlx` or `lpm exec"),
+        "create" => Some("lpm init` or `lpm dlx create-<template>"),
+        "dedupe" => Some("lpm install --dedupe"),
+        "pack" => Some("lpm publish --dry-run"),
+        "login" | "adduser" => Some("lpm login"),
+        "dist-tag" => Some("lpm dist-tag"),
+        "unpublish" => Some("lpm yank"),
+        _ => None,
+    }
+}
+
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn nearest_cli_subcommand(command_name: &str) -> Option<String> {
+    use clap::CommandFactory as _;
+    if command_name.len() < 3 {
+        return None;
+    }
+    let cmd = crate::cli::args::Cli::command();
+    let max_dist = if command_name.len() <= 4 { 1 } else { 2 };
+    let mut best: Option<(usize, String)> = None;
+    for sub in cmd.get_subcommands() {
+        if sub.is_hide_set() {
+            continue;
+        }
+        let name = sub.get_name();
+        let dist = levenshtein_distance(command_name, name);
+        if dist <= max_dist && best.as_ref().is_none_or(|(best_dist, _)| dist < *best_dist) {
+            best = Some((dist, name.to_owned()));
+        }
+    }
+    best.map(|(_, name)| format!("lpm {name}"))
+}
+
 fn missing_external_shortcut_error(command_name: &str) -> LpmError {
+    let suggestion = npm_command_suggestion(command_name)
+        .map(str::to_owned)
+        .or_else(|| nearest_cli_subcommand(command_name));
+    let hint = match suggestion {
+        Some(cmd) => format!(" Did you mean `{cmd}`?"),
+        None => String::new(),
+    };
     LpmError::NotFound(format!(
-        "command '{command_name}' was not found as a package.json script, lpm.json task, or project-local binary in node_modules/.bin. Run `lpm run` to list scripts, or `lpm --help` to list commands."
+        "command '{command_name}' was not found as a package.json script, lpm.json task, or project-local binary in node_modules/.bin.{hint} Run `lpm run` to list scripts, or `lpm --help` to list commands."
     ))
 }
 

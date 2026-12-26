@@ -352,11 +352,31 @@ fn ensure_real_lpm_home(root: &LpmRoot) -> Result<(), LpmError> {
 ///   created non-recursively and tightened to `0o700` via `O_DIRECTORY |
 ///   O_NOFOLLOW | O_CLOEXEC` + `fchmod`, so no intermediate symlink can ever
 ///   be traversed or chmodded.
+pub(crate) fn wrap_state_dir_io_error(path: &Path, err: std::io::Error) -> std::io::Error {
+    let kind = err.kind();
+    let msg = err.to_string();
+    let path_str = path.display().to_string();
+    if msg.contains(&path_str) {
+        return err;
+    }
+    if matches!(
+        kind,
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    ) {
+        std::io::Error::new(
+            kind,
+            format!("cannot access {path_str}: {err} (set LPM_HOME to a writable directory)"),
+        )
+    } else {
+        std::io::Error::new(kind, format!("cannot access {path_str}: {err}"))
+    }
+}
+
 /// - If `target` lies outside `lpm_root`, missing directories are created
 ///   without altering permissions on pre-existing external directories.
 pub fn ensure_owner_only_state_dir(lpm_root: &Path, target: &Path) -> std::io::Result<()> {
     let Some(rel) = relative_inside_lpm_root(lpm_root, target) else {
-        return std::fs::create_dir_all(target);
+        return std::fs::create_dir_all(target).map_err(|e| wrap_state_dir_io_error(target, e));
     };
     let resolved_root = ensure_lpm_root_not_group_or_world_writable(lpm_root)?;
     #[cfg(unix)]
@@ -385,7 +405,8 @@ pub fn ensure_owner_only_state_dir(lpm_root: &Path, target: &Path) -> std::io::R
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(resolved_root.join(rel))
+        let dest = resolved_root.join(rel);
+        std::fs::create_dir_all(&dest).map_err(|e| wrap_state_dir_io_error(&dest, e))
     }
 }
 
@@ -480,7 +501,7 @@ pub fn ensure_owner_only_state_dir_from_env(target: &Path) -> std::io::Result<()
     if let Ok(root) = LpmRoot::from_env() {
         ensure_owner_only_state_dir(root.root(), target)
     } else {
-        std::fs::create_dir_all(target)
+        std::fs::create_dir_all(target).map_err(|e| wrap_state_dir_io_error(target, e))
     }
 }
 
@@ -636,11 +657,12 @@ fn ensure_lpm_root_not_group_or_world_writable(lpm_root: &Path) -> std::io::Resu
         if let Some(parent) = lpm_root.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).map_err(|e| wrap_state_dir_io_error(parent, e))?;
         }
         create_single_dir_owner_only(lpm_root)?;
     }
-    let resolved = std::fs::canonicalize(lpm_root)?;
+    let resolved =
+        std::fs::canonicalize(lpm_root).map_err(|e| wrap_state_dir_io_error(lpm_root, e))?;
     #[cfg(unix)]
     strip_group_other_write_if_owned(&resolved)?;
     Ok(resolved)
@@ -655,7 +677,7 @@ fn create_single_dir_owner_only(dir: &Path) -> std::io::Result<()> {
         match builder.create(dir) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
-            Err(err) => Err(err),
+            Err(err) => Err(wrap_state_dir_io_error(dir, err)),
         }
     }
     #[cfg(not(unix))]
@@ -663,7 +685,7 @@ fn create_single_dir_owner_only(dir: &Path) -> std::io::Result<()> {
         match std::fs::create_dir(dir) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
-            Err(err) => Err(err),
+            Err(err) => Err(wrap_state_dir_io_error(dir, err)),
         }
     }
 }

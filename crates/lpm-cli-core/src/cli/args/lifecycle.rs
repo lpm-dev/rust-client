@@ -241,14 +241,12 @@ pub(crate) struct InstallArgs {
     /// are passed, `-all` wins and the per-package list is ignored
     /// (verification is suppressed entirely for this invocation).
     ///
-    /// This is the **per-invocation** opt-out and is loud at
-    /// install time (`tracing::warn`). For a persistent fleet-
-    /// wide posture (corporate-firewalled Rekor egress, air-
-    /// gapped environments), prefer the operator-scoped knob:
-    /// `[sigstore] verify = "off"` in `~/.lpm/config.toml`, or
-    /// `lpm config sigstore --set off`. Those persisted knobs
-    /// surface the degraded posture in `lpm doctor` so it
-    /// isn't forgotten.
+    /// This is a per-invocation opt-out and prints a warning at install
+    /// time. For a persistent fleet-wide posture (corporate-firewalled
+    /// Rekor egress, air-gapped environments), prefer the operator-scoped
+    /// knob: `[sigstore] verify = "off"` in `~/.lpm/config.toml`, or
+    /// `lpm config sigstore --set off`. Those persisted knobs surface the
+    /// degraded posture in `lpm doctor` so it isn't forgotten.
     #[arg(long)]
     pub(crate) unverified_provenance_all: bool,
 
@@ -260,8 +258,7 @@ pub(crate) struct InstallArgs {
     /// distinction is whether transitive deps are hoisted within shared
     /// link entries (hoisted) or only through each consumer's own siblings
     /// (isolated). Hoisted mode does not flatten every transitive to
-    /// the project root. Unknown values are rejected by clap at parse
-    /// time. Overrides `package.json > lpm > linker`,
+    /// the project root. Overrides `package.json > lpm > linker`,
     /// `~/.lpm/config.toml > linker`, and `LPM_LINKER`.
     #[arg(long, value_enum)]
     pub(crate) linker: Option<LinkerCli>,
@@ -780,8 +777,7 @@ pub(crate) struct UpgradeArgs {
     /// Force interactive mode even without a TTY.
     #[arg(long, short = 'i', conflicts_with_all = ["yes", "major"])]
     pub(crate) interactive: bool,
-    /// Skip interactive prompts (today's behavior). Useful to
-    /// force non-interactive when at a TTY.
+    /// Skip interactive prompts. Useful to force non-interactive mode at a TTY.
     #[arg(long, short = 'y')]
     pub(crate) yes: bool,
     /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.

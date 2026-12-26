@@ -711,6 +711,7 @@ pub struct InstallExpectations {
     firewall_bypass_report: Option<Arc<FirewallBypassReport>>,
     dedupe_options: Option<DedupeInstallOptions>,
     before_cutoff_nanos: Option<i128>,
+    extra_declared_deps: Vec<String>,
 }
 
 impl InstallExpectations {
@@ -789,6 +790,9 @@ pub struct InstallCallerContext<'a> {
     pub resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
     /// Optional `--before` publish-time cutoff (UTC Unix nanoseconds) parsed by the caller.
     pub before_cutoff_nanos: Option<i128>,
+    /// Additional declared dependency names (e.g. devDependencies stripped during `lpm deploy`)
+    /// so phantom-dependency checks do not flag intentionally omitted declarations.
+    pub extra_declared_deps: Vec<String>,
 }
 
 impl From<RouteTable> for InstallCallerContext<'_> {
@@ -805,6 +809,7 @@ impl From<RouteTable> for InstallCallerContext<'_> {
             dedupe_options: None,
             resolution_mode_override: None,
             before_cutoff_nanos: None,
+            extra_declared_deps: Vec::new(),
         }
     }
 }
@@ -824,6 +829,7 @@ impl<'a> InstallCallerContext<'a> {
             dedupe_options: Some(options),
             resolution_mode_override: None,
             before_cutoff_nanos: None,
+            extra_declared_deps: Vec::new(),
         }
     }
 
@@ -842,6 +848,7 @@ impl<'a> InstallCallerContext<'a> {
             dedupe_options: None,
             resolution_mode_override,
             before_cutoff_nanos: None,
+            extra_declared_deps: Vec::new(),
         }
     }
 
@@ -860,6 +867,7 @@ impl<'a> InstallCallerContext<'a> {
             dedupe_options: None,
             resolution_mode_override: None,
             before_cutoff_nanos: None,
+            extra_declared_deps: Vec::new(),
         }
     }
 
@@ -1847,6 +1855,7 @@ async fn run_install_pipeline(
                         firewall_bypass_report: context.firewall_bypass_report,
                         dedupe_options: context.dedupe_options,
                         before_cutoff_nanos: context.before_cutoff_nanos,
+                        extra_declared_deps: context.extra_declared_deps,
                     },
                 )
             })
@@ -2660,10 +2669,30 @@ async fn run_with_options_under_store_lock(
 
     let declared_deps = {
         let mut declared = deps.clone();
+        for (name, range) in &pkg.dev_dependencies {
+            declared
+                .entry(name.clone())
+                .or_insert_with(|| range.clone());
+        }
+        for (name, range) in &pkg.optional_dependencies {
+            declared
+                .entry(name.clone())
+                .or_insert_with(|| range.clone());
+        }
         for (name, range) in &pkg.peer_dependencies {
             declared
                 .entry(name.clone())
                 .or_insert_with(|| range.clone());
+        }
+        for name in &expectations.extra_declared_deps {
+            declared
+                .entry(name.clone())
+                .or_insert_with(|| "*".to_string());
+        }
+        if pkg.engines.contains_key("vscode") {
+            declared
+                .entry("vscode".to_string())
+                .or_insert_with(|| "*".to_string());
         }
         if let Some(self_name) = pkg.name.as_ref() {
             declared

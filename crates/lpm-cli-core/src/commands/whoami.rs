@@ -13,7 +13,7 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
             "Run {} to authenticate.",
             install_ui::dim(&login_command_for_registry(client.base_url()))
         ));
-        return Ok(());
+        return Err(LpmError::ExitCode(1));
     }
 
     let user = client.whoami().await?;
@@ -545,7 +545,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn whoami_human_mode_returns_ok_when_no_local_auth_exists() {
+    async fn whoami_human_mode_exits_nonzero_when_no_local_auth_exists() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -563,8 +563,8 @@ mod tests {
         let result = run(&client, false).await;
 
         assert!(
-            result.is_ok(),
-            "expected friendly logged-out info, got {result:?}"
+            matches!(result, Err(LpmError::ExitCode(1))),
+            "expected ExitCode(1) when logged out, got {result:?}"
         );
     }
 

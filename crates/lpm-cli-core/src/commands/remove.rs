@@ -3034,6 +3034,7 @@ pub async fn run(project_dir: &Path, package: &str, json_output: bool) -> Result
         )
     });
     render_result(
+        project_dir,
         start,
         package,
         json_output,
@@ -3344,6 +3345,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
 }
 
 fn render_result(
+    project_dir: &Path,
     start: Instant,
     package: &str,
     json_output: bool,
@@ -3397,6 +3399,17 @@ fn render_result(
             "No tracked source files found for {}",
             install_ui::yellow(package)
         ));
+        if let Ok(pkg) = lpm_workspace::read_package_json(&project_dir.join("package.json"))
+            && (pkg.dependencies.contains_key(package)
+                || pkg.dev_dependencies.contains_key(package)
+                || pkg.optional_dependencies.contains_key(package)
+                || pkg.peer_dependencies.contains_key(package))
+        {
+            install_ui::detail_line(crate::install_ui::terminal_line!(
+                "  To remove a dependency from package.json, run {}.",
+                install_ui::cyan(&format!("lpm uninstall {package}"))
+            ));
+        }
         return Ok(());
     }
     for path in &removed {

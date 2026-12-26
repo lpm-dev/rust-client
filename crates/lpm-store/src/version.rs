@@ -52,7 +52,8 @@ impl StoreVersion {
         if let Some(replayed) = replayed_store_version() {
             return replayed;
         }
-        Self::parse(std::env::var(Self::ENV_VAR).ok().as_deref())
+        let raw = std::env::var(Self::ENV_VAR).ok();
+        Self::parse_inner(raw.as_deref(), true)
     }
 
     /// Makes [`Self::from_env`] answer `self` for the whole process until
@@ -78,6 +79,10 @@ impl StoreVersion {
     /// rejected / fallback branches without manipulating process
     /// environment (which would race other parallel tests).
     pub fn parse(raw: Option<&str>) -> Self {
+        Self::parse_inner(raw, false)
+    }
+
+    fn parse_inner(raw: Option<&str>, warn_once: bool) -> Self {
         let Some(raw) = raw else {
             return Self::V2;
         };
@@ -87,10 +92,14 @@ impl StoreVersion {
             "v3" | "3" => Self::V3,
             "v1" | "1" => Self::V1,
             other => {
-                tracing::warn!(
-                    "{}={other:?} not recognized; falling back to v2 (valid: v1, v2, v3)",
-                    Self::ENV_VAR
-                );
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !warn_once || !WARNED.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(
+                        "{}={other:?} not recognized; falling back to v2 (valid: v1, v2, v3)",
+                        Self::ENV_VAR
+                    );
+                }
                 Self::V2
             }
         }

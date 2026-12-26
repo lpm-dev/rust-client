@@ -62,6 +62,15 @@ fn choice_tag(choice: Option<ColorChoice>) -> u8 {
     }
 }
 
+pub fn current_choice() -> Option<ColorChoice> {
+    match FAST_CHOICE.load(Ordering::Relaxed) {
+        INIT_AUTO => Some(ColorChoice::Auto),
+        INIT_ALWAYS => Some(ColorChoice::Always),
+        INIT_NEVER => Some(ColorChoice::Never),
+        _ => None,
+    }
+}
+
 /// Resolve the color policy and apply it process-wide.
 ///
 /// Must run BEFORE any styled output is emitted — the call site is at the

@@ -198,10 +198,8 @@ pub(crate) struct QueryArgs {
     )]
     pub(crate) check: Option<String>,
 
-    /// Show tag details for each match. Long form only — `-V`
-    /// is reserved globally for `--version`; a duplicate short
-    /// here trips a clap structural assertion under
-    /// `clap_complete::generate`.
+    /// Show tag details for each match.
+    // Long form only: `-V` is reserved globally for `--version`.
     #[arg(long)]
     pub(crate) query_verbose: bool,
 

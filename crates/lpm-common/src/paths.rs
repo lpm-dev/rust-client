@@ -878,8 +878,9 @@ fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
                 std::fs::create_dir_all(parent)?;
             }
             open_lock_file_nofollow(lock_path)
+                .map_err(|e| crate::global_fs::wrap_state_dir_io_error(lock_path, e))
         }
-        Err(error) => Err(error),
+        Err(error) => Err(crate::global_fs::wrap_state_dir_io_error(lock_path, error)),
     }
 }
 

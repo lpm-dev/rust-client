@@ -1064,16 +1064,28 @@ case ":$PATH:" in
         QUOTED_INSTALL_DIR="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
         PATH_LINE="export PATH='$QUOTED_INSTALL_DIR':\"\$PATH\""
       fi
-      mkdir -p "$(dirname "$RC")"
-      if [ ! -f "$RC" ] || ! grep -Fqx -- "$PATH_LINE" "$RC"; then
-        printf '\n%s\n' "$PATH_LINE" >> "$RC"
-        echo "Added $INSTALL_DIR to PATH in $RC"
-      else
-        echo "PATH is already configured in $RC"
-      fi
-      if [ -n "$RC_EXTRA" ] && ! grep -Fqx -- "$PATH_LINE" "$RC_EXTRA"; then
-        printf '\n%s\n' "$PATH_LINE" >> "$RC_EXTRA"
-        echo "Added $INSTALL_DIR to PATH in $RC_EXTRA"
+      append_path_line_to_rc() {
+        _rc="$1"
+        _line="$2"
+        if [ -f "$_rc" ] && grep -Fqx -- "$_line" "$_rc" 2>/dev/null; then
+          echo "PATH is already configured in $_rc"
+          return 0
+        fi
+        if mkdir -p "$(dirname "$_rc")" 2>/dev/null \
+          && [ ! -e "$_rc" -o -w "$_rc" ] \
+          && printf '\n%s\n' "$_line" >> "$_rc" 2>/dev/null; then
+          echo "Added $INSTALL_DIR to PATH in $_rc"
+          return 0
+        fi
+        echo "Warning: Could not update $_rc (permission denied or read-only)."
+        echo "Add this line to $_rc manually:"
+        echo "  $_line"
+        return 0
+      }
+
+      append_path_line_to_rc "$RC" "$PATH_LINE"
+      if [ -n "$RC_EXTRA" ]; then
+        append_path_line_to_rc "$RC_EXTRA" "$PATH_LINE"
       fi
       echo "Open a new terminal to use lpm."
     else

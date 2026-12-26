@@ -328,6 +328,7 @@ async fn install_dlx_target(
             dedupe_options: None,
             resolution_mode_override: Some(lpm_resolver::ResolutionMode::Highest),
             before_cutoff_nanos: None,
+            extra_declared_deps: Vec::new(),
         }),
         lpm_common::LpmRoot::from_env()?,
     )

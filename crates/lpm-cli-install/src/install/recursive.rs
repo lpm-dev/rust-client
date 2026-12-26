@@ -2106,6 +2106,7 @@ async fn run_workspace_target_install(
         dedupe_options: options.dedupe_options.clone(),
         resolution_mode_override: options.resolution_mode_override,
         before_cutoff_nanos: options.before_cutoff_nanos,
+        extra_declared_deps: Vec::new(),
     });
     let install = super::boxed_future(|| {
         assert_send(super::defer_dependency_skills(

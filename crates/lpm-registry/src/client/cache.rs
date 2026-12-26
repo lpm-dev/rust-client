@@ -244,11 +244,31 @@ pub(super) enum ResolutionCacheFreshness {
 }
 
 pub fn ensure_private_metadata_cache_dir(path: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
+    let wrap = |e: std::io::Error| {
+        let kind = e.kind();
+        if matches!(
+            kind,
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ) {
+            std::io::Error::new(
+                kind,
+                format!(
+                    "cannot create cache directory {}: {e} (set LPM_HOME to a writable directory)",
+                    path.display()
+                ),
+            )
+        } else {
+            std::io::Error::new(
+                kind,
+                format!("cannot create cache directory {}: {e}", path.display()),
+            )
+        }
+    };
+    std::fs::create_dir_all(path).map_err(wrap)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(wrap)?;
     }
     Ok(())
 }

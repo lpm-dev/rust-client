@@ -181,6 +181,16 @@ fn exit_with_clap_error(error: clap::Error, json_output: bool, help_hint: Option
 }
 
 pub(super) fn exit_with_lpm_error(error: &lpm_common::LpmError, json_output: bool) -> ! {
+    if matches!(
+        error,
+        lpm_common::LpmError::Io(io_err) if io_err.kind() == std::io::ErrorKind::BrokenPipe
+    ) {
+        super::install_timeline::finish("incomplete");
+        super::dispatch::keep_state_ignored_at_exit();
+        super::dispatch::finish_session_refreshes_at_exit();
+        lpm_runner::broker_session::close_all_active_sessions(true);
+        std::process::exit(0);
+    }
     let classified = classified(error);
     let error = classified.as_ref().unwrap_or(error);
     // The process exits without dropping an install still running in another
@@ -1659,7 +1669,15 @@ fn resolution_error_lines(
     if let Some(derivation) = &context.derivation {
         push_dimmed_multiline_detail(&mut lines, "because", derivation);
     }
-    push_diagnostic_help(&mut lines, error);
+    if context.kind == lpm_common::ResolutionFailureKind::FetchFailed {
+        push_detail(
+            &mut lines,
+            "help",
+            install_ui::dim("Check the package name and version."),
+        );
+    } else {
+        push_diagnostic_help(&mut lines, error);
+    }
     lines
 }
 

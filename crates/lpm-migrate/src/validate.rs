@@ -145,8 +145,8 @@ fn check_integrity_format(lockfile: &Lockfile, warnings: &mut Vec<String>) {
         if let Some(ref integrity) = pkg.integrity {
             if integrity.starts_with("sha1-") {
                 warnings.push(format!(
-                    "weak integrity hash for {}@{}: '{}' uses SHA-1, which lpm install will reject; \
-                     re-resolve this package against the upstream registry to obtain a sha256-/sha512- entry",
+                    "legacy SHA-1 integrity hash for {}@{}: '{}'; \
+                     lpm install will verify it and upgrade to SHA-512 when re-fetched",
                     pkg.name, pkg.version, integrity,
                 ));
                 continue;
@@ -220,12 +220,12 @@ fn check_cycles(lockfile: &Lockfile, warnings: &mut Vec<String>) {
                     stack.push((neighbor, 0));
                 }
                 Color::Gray => {
-                    // Back-edge: cycle detected
+                    // Back-edge: cyclic dependencies are common in npm graphs
+                    // (e.g. es-abstract); record once without alarming users.
                     if !cycle_found {
                         let cycle_pkg = &lockfile.packages[neighbor];
                         warnings.push(format!(
-                            "dependency cycle detected involving {}@{} — \
-                             this may indicate a corrupt lockfile",
+                            "dependency cycle detected involving {}@{} (supported by Node.js/npm)",
                             cycle_pkg.name, cycle_pkg.version,
                         ));
                         cycle_found = true;

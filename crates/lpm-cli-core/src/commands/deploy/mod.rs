@@ -371,6 +371,18 @@ pub async fn run(
             dedupe_options: deploy_dedupe_options,
             resolution_mode_override: Some(source_resolution_mode),
             before_cutoff_nanos: None,
+            extra_declared_deps: lpm_workspace::read_package_json(
+                &plan.member_dir.join("package.json"),
+            )
+            .ok()
+            .map(|pkg| {
+                pkg.dev_dependencies
+                    .keys()
+                    .chain(pkg.optional_dependencies.keys())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
         }),
         lpm_common::LpmRoot::from_dir(plan.output_dir.join(".lpm")),
     )

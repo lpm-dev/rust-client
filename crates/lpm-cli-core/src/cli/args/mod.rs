@@ -36,11 +36,9 @@ pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
 
-    /// Print version and exit.
-    ///
-    /// Accepts `-V` and `-v`. Long `--version` is handled before clap
-    /// parsing so subcommands like `info` and `download` can safely use
-    /// `--version <package-version>`.
+    /// Print version and exit (also supports `--version`).
+    // Long `--version` is handled before clap parsing so subcommands like
+    // `info` and `download` can use `--version <package-version>`.
     #[arg(
         short = 'V',
         visible_short_alias = 'v',
@@ -65,9 +63,7 @@ pub(crate) struct Cli {
     pub(crate) json: bool,
 
     /// Show verbose output (debug logging).
-    ///
-    /// Long form only — `-v` was reclaimed for `--version` to match
-    /// npm/pnpm/yarn convention.
+    // Long form only: `-v` is reserved for `--version`.
     #[arg(long, global = true)]
     pub(crate) verbose: bool,
 
@@ -264,10 +260,9 @@ pub(crate) enum Commands {
 
     /// Upgrade outdated LPM dependencies to latest versions.
     ///
-    /// TTY-aware: at a terminal, shows an interactive multiselect so you
-    /// can pick per-package. In CI / piped output, runs non-interactively
-    /// (today's behavior). Use `-y` to force non-interactive in a TTY,
-    /// or `-i` to force interactive in a non-TTY context.
+    /// At a terminal, shows an interactive multiselect to pick packages.
+    /// In CI or piped output, runs non-interactively. Use `-y` to force
+    /// non-interactive mode at a TTY, or `-i` to force interactive mode.
     Upgrade(lifecycle::UpgradeArgs),
 
     /// Initialize a new package.

@@ -247,12 +247,29 @@ fn format_masked_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: Option<&
     format_masked_panic_parts(thread_name, location.as_deref(), payload, backtrace)
 }
 
+fn is_stdout_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        return false;
+    };
+    payload.starts_with("failed printing to stdout:")
+        && (payload.contains("Broken pipe")
+            || payload.contains("os error 32")
+            || payload.contains("os error 232"))
+}
+
 fn install_masking_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // Restore raw outer terminal mode and halt stdin forwarding before any
         // panic report prints to stderr.
         lpm_runner::child_io::restore_terminal_on_panic();
+        if is_stdout_broken_pipe_panic(info) {
+            std::process::exit(0);
+        }
         if !lpm_common::secret_mask::has_active_patterns() {
             default_hook(info);
             return;
