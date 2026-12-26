@@ -27,19 +27,30 @@ pub(crate) enum RuleAccess {
     /// open-for-read, stat, readdir, and readlink on symlinks under
     /// the path.
     Read,
-    /// Full access on shared writable roots (caches, `/tmp`, `extra_write_dirs`):
-    /// read + create + remove + write, with `AccessFs::ResolveUnix` masked off
-    /// on Landlock ABI V9+ so scripts cannot connect to host Unix sockets
-    /// living under shared directories such as `/tmp`.
+    /// Full filesystem write access (read + create + remove + write), with
+    /// `AccessFs::ResolveUnix` masked off on Landlock ABI V9+ so scripts
+    /// cannot connect to host Unix sockets outside the sandbox domain while
+    /// preserving identical rights across caches and package dirs for `rename(2)`.
+    /// Sockets created inside the sandbox remain reachable without `ResolveUnix`.
     ReadWrite,
-    /// Full access on sandbox-private writable roots (`package_dir`, narrow gyp
-    /// scratch dirs, and a private per-script `tmpdir`): allows in-sandbox
-    /// Unix socket resolution on Landlock ABI V9+.
-    ReadWritePrivate,
     /// Listing only: `ReadDir`, for a directory whose entries are granted
     /// one by one. Landlock applies it to every directory below, which
     /// shows names, never contents.
     List,
+    /// Pathname Unix-socket connection only (`AccessFs::ResolveUnix` on ABI V9+),
+    /// granted for approved `passEnv` sockets in default mode.
+    ResolveUnix,
+}
+
+impl RuleAccess {
+    /// Whether this rule grants any write capability on its target path.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn is_writable(self) -> bool {
+        match self {
+            Self::ReadWrite => true,
+            Self::Read | Self::List | Self::ResolveUnix => false,
+        }
+    }
 }
 
 /// Read-only system paths every reasonable Linux lifecycle script
@@ -171,9 +182,9 @@ pub(crate) fn describe_rules_with_isolation(
     //   future installs of the same package via other tools. Tightening
     //   would require either a per-tool allowlist or migrating those
     //   tools to LPM-controlled cache directories.
-    rules.push((spec.package_dir.clone(), RuleAccess::ReadWritePrivate));
+    rules.push((spec.package_dir.clone(), RuleAccess::ReadWrite));
     for gyp_dir in crate::gyp_target_write_dirs(spec) {
-        rules.push((gyp_dir, RuleAccess::ReadWritePrivate));
+        rules.push((gyp_dir, RuleAccess::ReadWrite));
     }
     if build_cache_isolation {
         rules.push((spec.home_dir.join(".node-gyp"), RuleAccess::Read));
@@ -192,18 +203,7 @@ pub(crate) fn describe_rules_with_isolation(
         rules.push((spec.home_dir.join(".node-gyp"), RuleAccess::ReadWrite));
         rules.push((spec.home_dir.join(".npm"), RuleAccess::ReadWrite));
     }
-    let tmp_is_shared = matches!(
-        spec.tmpdir.to_str(),
-        Some("/tmp" | "/tmp/" | "/var/tmp" | "/var/tmp/")
-    );
-    rules.push((
-        spec.tmpdir.clone(),
-        if tmp_is_shared {
-            RuleAccess::ReadWrite
-        } else {
-            RuleAccess::ReadWritePrivate
-        },
-    ));
+    rules.push((spec.tmpdir.clone(), RuleAccess::ReadWrite));
     // `/dev/null` and `/dev/tty` as writable — shells redirect to
     // them constantly. The broader `/dev` Read rule already covers
     // reading these; the ReadWrite rule adds write bits. Union
@@ -211,6 +211,10 @@ pub(crate) fn describe_rules_with_isolation(
     // literals and Read on everything else under `/dev`.
     rules.push((PathBuf::from("/dev/null"), RuleAccess::ReadWrite));
     rules.push((PathBuf::from("/dev/tty"), RuleAccess::ReadWrite));
+
+    for sock in &spec.unix_socket_connect_allow {
+        rules.push((sock.clone(), RuleAccess::ResolveUnix));
+    }
 
     // Per-project extras from `package.json > lpm > scripts >
     // sandboxWriteDirs`. Loader guarantees absolute paths.
@@ -362,12 +366,8 @@ mod tests {
     fn package_dir_is_readwrite() {
         let rules = describe_rules(&spec());
         assert!(
-            contains_rule(
-                &rules,
-                "/lpm-store/prisma@5.22.0",
-                RuleAccess::ReadWritePrivate
-            ),
-            "package_dir must be private RW so postinstall can write build artifacts: {rules:?}"
+            contains_rule(&rules, "/lpm-store/prisma@5.22.0", RuleAccess::ReadWrite),
+            "package_dir must be RW so postinstall can write build artifacts: {rules:?}"
         );
     }
 
@@ -516,19 +516,28 @@ mod tests {
         assert!(contains_rule(
             &rules,
             "/tmp/lpm-scratch",
-            RuleAccess::ReadWritePrivate
+            RuleAccess::ReadWrite
         ));
         assert!(!contains_rule(&rules, "/tmp", RuleAccess::ReadWrite));
-        assert!(!contains_rule(&rules, "/tmp", RuleAccess::ReadWritePrivate));
     }
 
     #[test]
-    fn shared_system_temp_masks_unix_socket_resolution_while_private_temp_allows_it() {
-        let mut shared = spec();
-        shared.tmpdir = PathBuf::from("/tmp");
-        let rules = describe_rules(&shared);
-        assert!(contains_rule(&rules, "/tmp", RuleAccess::ReadWrite));
-        assert!(!contains_rule(&rules, "/tmp", RuleAccess::ReadWritePrivate));
+    fn approved_unix_sockets_get_resolve_unix_rules_without_write_access() {
+        let mut s = spec();
+        s.unix_socket_connect_allow = vec![PathBuf::from("/tmp/ssh-agent/agent.sock")];
+        let rules = describe_rules(&s);
+        assert!(contains_rule(
+            &rules,
+            "/tmp/ssh-agent/agent.sock",
+            RuleAccess::ResolveUnix
+        ));
+        assert!(!contains_rule(
+            &rules,
+            "/tmp/ssh-agent/agent.sock",
+            RuleAccess::ReadWrite
+        ));
+        assert!(!RuleAccess::ResolveUnix.is_writable());
+        assert!(RuleAccess::ReadWrite.is_writable());
     }
 
     #[test]
@@ -631,7 +640,7 @@ mod tests {
         assert!(contains_rule(
             &rules,
             "/lpm-store/prisma@5.22.0",
-            RuleAccess::ReadWritePrivate
+            RuleAccess::ReadWrite
         ));
         assert!(!contains_rule(&rules, "/tmp", RuleAccess::ReadWrite));
         assert!(!contains_rule(
@@ -654,7 +663,7 @@ mod tests {
         assert!(contains_rule(
             &rules,
             "/var/tmp/user-xyz",
-            RuleAccess::ReadWritePrivate
+            RuleAccess::ReadWrite
         ));
         assert!(!contains_rule(&rules, "/tmp", RuleAccess::ReadWrite));
     }

@@ -170,20 +170,6 @@ pub(super) fn probe_sandbox_backend_with_global(
                     ),
                 ),
                 SandboxPosture::Strict => {
-                    // Network-denial coverage is platform-asymmetric:
-                    // - macOS Seatbelt's `(deny default)` covers every
-                    //   socket family unconditionally.
-                    // - Windows AppContainer denies
-                    //   every socket family via the WFP layer when no
-                    //   network capability is granted — same coverage
-                    //   shape as macOS Seatbelt.
-                    // - Linux landlock V4 + seccomp-bpf
-                    //   layered together: landlock denies BindTcp +
-                    //   ConnectTcp, seccomp denies direct
-                    //   socket(AF_INET|AF_INET6, SOCK_DGRAM|SOCK_RAW)
-                    //   + AF_PACKET + AF_NETLINK. AF_UNIX intentionally
-                    //   allowed (legitimate IPC); resolver-mediated DNS
-                    //   stays host-dependent.
                     let net_coverage = if os == "macos" {
                         "full outbound network denial (all socket families)"
                     } else if backend == "windows-appcontainer" {
@@ -191,11 +177,11 @@ pub(super) fn probe_sandbox_backend_with_global(
                          (all socket families)"
                     } else {
                         "outbound TCP denial (landlock V4+: BindTcp + ConnectTcp) + \
-                         direct UDP / raw / AF_PACKET / AF_NETLINK / AF_UNIX socket denial \
-                         (seccomp-bpf, preserving socketpair IPC) + broadcast kill(-1) denial; \
-                         Landlock V6+ adds cross-sandbox signal and abstract-socket scoping, \
-                         and V9+ restricts pathname Unix sockets to sandbox-private dirs; \
-                         note Linux Landlock does not mediate chmod/utimes metadata writes"
+                         direct UDP / raw / AF_PACKET / AF_NETLINK / AF_UNIX socket and \
+                         datagram socketpair denial (seccomp-bpf, preserving stream socketpair IPC) + \
+                         broadcast kill(-1) denial; Landlock V6+ adds cross-sandbox signal and \
+                         abstract-socket scoping (6.12+), and V9+ restricts external pathname Unix \
+                         sockets (7.1+); note Linux Landlock does not mediate chmod/utimes metadata writes"
                     };
                     Check::pass(
                         &doctor_catalog::SANDBOX_AVAILABLE,

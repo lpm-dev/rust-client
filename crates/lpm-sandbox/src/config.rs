@@ -1174,17 +1174,6 @@ pub(crate) fn validate_project_state_boundary(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-const HOME_WRITABLE_CACHES: &[&str] = &[
-    ".cache",
-    ".node-gyp",
-    ".npm",
-    "Library/Caches/electron",
-    "Library/Caches/Cypress",
-    "Library/Caches/ms-playwright",
-];
-
-#[cfg(not(target_os = "macos"))]
 const HOME_WRITABLE_CACHES: &[&str] = &[".cache", ".node-gyp", ".npm"];
 
 pub(crate) fn validate_builtin_write_dirs(spec: &crate::SandboxSpec) -> Result<(), SandboxError> {
@@ -1201,18 +1190,6 @@ pub(crate) fn validate_builtin_write_dirs(spec: &crate::SandboxSpec) -> Result<(
 
 /// The home directories every sandboxed script reaches without
 /// configuration: it may write the caches and read `.nvm/versions`.
-#[cfg(target_os = "macos")]
-const HOME_SCRIPT_GRANTS: [&str; 7] = [
-    ".cache",
-    ".node-gyp",
-    ".npm",
-    "Library/Caches/electron",
-    "Library/Caches/Cypress",
-    "Library/Caches/ms-playwright",
-    ".nvm/versions",
-];
-
-#[cfg(not(target_os = "macos"))]
 const HOME_SCRIPT_GRANTS: [&str; 4] = [".cache", ".node-gyp", ".npm", ".nvm/versions"];
 
 /// The home directories a script still reads while it builds an artifact

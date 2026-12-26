@@ -137,7 +137,8 @@ pub use error::{
 };
 pub use global_fs::{
     GlobalInstallDirectory, GlobalInstallsDirectory, GlobalStateDirectories, ensure_owner_only_dir,
-    ensure_owner_only_state_dir, open_global_directory, open_or_create_global_directory,
+    ensure_owner_only_state_dir, ensure_owner_only_state_dir_from_env, open_global_directory,
+    open_or_create_global_directory,
 };
 pub use integrity::{Integrity, IntegrityHasher, SriComparison, compare_sri};
 pub use json_edit::{JsonDocument, JsonEditError};

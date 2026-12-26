@@ -265,6 +265,26 @@ pub fn build_socket_deny_filter() -> Result<BpfProgram, seccompiler::Error> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
 
     rules.insert(libc::SYS_socket, build_socket_rules()?);
+    // Deny `socketpair(AF_UNIX, SOCK_DGRAM, ...)` so scripts cannot use a
+    // datagram socketpair with `sendto()` to reach outside pathname sockets on
+    // kernels before Landlock V9, while keeping `SOCK_STREAM` for Node IPC.
+    rules.insert(
+        libc::SYS_socketpair,
+        vec![SeccompRule::new(vec![
+            SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                libc::AF_UNIX as u64,
+            )?,
+            SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::MaskedEq(TYPE_MASK),
+                libc::SOCK_DGRAM as u64,
+            )?,
+        ])?],
+    );
 
     let filter = SeccompFilter::new(
         rules,
@@ -592,6 +612,18 @@ mod containment_filter_tests {
                 return 2;
             }
             let mut fds = [-1_i32; 2];
+            let dgram_rc =
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
+            if dgram_rc == 0 {
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return 4;
+            }
+            if errno() != libc::EACCES {
+                return 5;
+            }
             let pair_rc =
                 unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
             if pair_rc != 0 {
@@ -605,7 +637,7 @@ mod containment_filter_tests {
         });
         assert_eq!(
             status, 0,
-            "1: AF_UNIX socket succeeded; 2: wrong errno; 3: socketpair failed"
+            "1: AF_UNIX socket succeeded; 2: wrong errno; 3: stream socketpair failed; 4: dgram socketpair succeeded; 5: dgram wrong errno"
         );
     }
 

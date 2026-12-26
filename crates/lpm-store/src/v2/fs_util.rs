@@ -118,11 +118,7 @@ pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
     }
 
     #[cfg(unix)]
-    if let Ok(root) = lpm_common::paths::LpmRoot::from_env()
-        && path.starts_with(root.root())
-    {
-        let _ = lpm_common::ensure_owner_only_state_dir(root.root(), path);
-    }
+    ensure_store_ancestors_tightened_once(path)?;
 
     #[cfg(target_os = "macos")]
     drop_inherited_access(path)?;
@@ -140,6 +136,32 @@ pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
         let _ = metadata;
         Ok(())
     }
+}
+
+/// Tighten `LPM_HOME` store ancestors at most once per `(lpm_root, path)` per
+/// process so cold installs do not incur repeated open/fstat/close syscalls on
+/// every streamed tarball while still closing loose-umask parent directories.
+#[cfg(unix)]
+fn ensure_store_ancestors_tightened_once(path: &Path) -> std::io::Result<()> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static TIGHTENED: OnceLock<Mutex<HashSet<(PathBuf, PathBuf)>>> = OnceLock::new();
+    let Ok(root) = lpm_common::paths::LpmRoot::from_env() else {
+        return Ok(());
+    };
+    let key = (root.root().to_path_buf(), path.to_path_buf());
+    let cache = TIGHTENED.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(guard) = cache.lock()
+        && guard.contains(&key)
+    {
+        return Ok(());
+    }
+    lpm_common::ensure_owner_only_state_dir(&key.0, &key.1)?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
