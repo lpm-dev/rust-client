@@ -188,6 +188,83 @@ where
     visit_tar_entries(archive, limits, visitor)
 }
 
+/// Safely read the root `package.json` (either `package.json` or
+/// `<prefix>/package.json`) from a gzip-compressed `.tgz` / `.tar.gz` file
+/// without unpacking any archive entries to disk.
+pub fn read_root_package_json_from_tarball_file(
+    path: &Path,
+    max_manifest_bytes: u64,
+) -> Result<String, LpmError> {
+    let file = std::fs::File::open(path).map_err(|error| {
+        LpmError::DependencySource(format!(
+            "failed to open tarball {}: {error}",
+            path.display()
+        ))
+    })?;
+    let decoder = BufReadGzDecoder::new(std::io::BufReader::new(file));
+    let limits = TarArchiveLimits {
+        max_entry_bytes: MAX_FILE_SIZE,
+        max_total_entry_bytes: MAX_EXTRACTION_SIZE,
+        ..TarArchiveLimits::new(MAX_FILE_COUNT)
+    };
+    let (_, found) = visit_tar_archive(decoder, limits, |entry| {
+        if !entry.header().entry_type().is_file() {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let components: Vec<&str> = entry
+            .path()
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => part.to_str(),
+                _ => None,
+            })
+            .collect();
+        let is_root_manifest = matches!(
+            components.as_slice(),
+            ["package.json"] | [_, "package.json"]
+        );
+        if !is_root_manifest {
+            return Ok(ControlFlow::Continue(()));
+        }
+        if entry.size() > max_manifest_bytes {
+            return Err(LpmError::PackageJson(format!(
+                "package.json inside tarball {} exceeds {max_manifest_bytes} bytes",
+                path.display(),
+            )));
+        }
+        let mut bytes = Vec::new();
+        entry
+            .take(max_manifest_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                LpmError::DependencySource(format!(
+                    "failed to read package.json from tarball {}: {error}",
+                    path.display()
+                ))
+            })?;
+        if bytes.len() as u64 > max_manifest_bytes {
+            return Err(LpmError::PackageJson(format!(
+                "package.json inside tarball {} exceeds {max_manifest_bytes} bytes",
+                path.display(),
+            )));
+        }
+        let text = String::from_utf8(bytes).map_err(|error| {
+            LpmError::PackageJson(format!(
+                "package.json inside tarball {} is not valid UTF-8: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(ControlFlow::Break(text))
+    })?;
+
+    found.ok_or_else(|| {
+        LpmError::PackageJson(format!(
+            "tarball {} does not contain a root package.json",
+            path.display()
+        ))
+    })
+}
+
 fn visit_tar_entries<R, T, F>(
     mut archive: tar::Archive<R>,
     limits: TarArchiveLimits,

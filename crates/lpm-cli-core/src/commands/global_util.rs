@@ -214,6 +214,12 @@ pub(super) fn pick_version_with_policy(
                 command.label()
             )));
         }
+        UserSaveIntent::Source(_) => {
+            return Err(LpmError::Global(format!(
+                "{} does not support non-registry source specifiers",
+                command.label()
+            )));
+        }
     };
 
     crate::release_age_selection::resolve_version_spec_with_policy(metadata, &token, policy)

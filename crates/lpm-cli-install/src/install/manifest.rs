@@ -332,9 +332,13 @@ pub(crate) fn stage_packages_to_manifest_with_omit(
     flags: crate::save_spec::SaveFlags,
     omit_policy: InstallOmitPolicy,
 ) -> Result<StagedManifest, LpmError> {
+    let prepared: Vec<crate::save_spec::PreparedPackageSpec> = package_specs
+        .iter()
+        .map(|spec| crate::save_spec::PreparedPackageSpec::from_registry_spec(spec))
+        .collect::<Result<Vec<_>, _>>()?;
     stage_packages_with_catalog_policy(
         pkg_json_path,
-        package_specs,
+        &prepared,
         save_dev,
         flags,
         &CatalogSavePolicy::manual(),
@@ -361,14 +365,14 @@ fn ensure_dep_section_object(doc: &mut serde_json::Value, dep_key: &str) -> Resu
 
 fn stage_packages_with_catalog_policy(
     pkg_json_path: &Path,
-    package_specs: &[String],
+    package_specs: &[crate::save_spec::PreparedPackageSpec],
     save_dev: bool,
     flags: crate::save_spec::SaveFlags,
     catalog_policy: &CatalogSavePolicy,
     bare_placeholder: &str,
     omit_policy: InstallOmitPolicy,
 ) -> Result<StagedManifest, LpmError> {
-    use crate::save_spec::{UserSaveIntent, parse_user_save_intent};
+    use crate::save_spec::UserSaveIntent;
 
     let content = read_manifest_text(pkg_json_path)?;
     let mut doc: serde_json::Value =
@@ -383,8 +387,9 @@ fn stage_packages_with_catalog_policy(
     // mutation and trips the placeholder-survival invariant.
     let mut doc_mutated = false;
 
-    for spec in package_specs {
-        let (name, intent) = parse_user_save_intent(spec)?;
+    for prepared in package_specs {
+        let name = prepared.name.clone();
+        let intent = prepared.intent.clone();
         let is_bare_reinstall = matches!(intent, UserSaveIntent::Bare);
 
         // Determine target section matching `manifest_install_deps` effective
@@ -475,9 +480,10 @@ fn stage_packages_with_catalog_policy(
         // Tier 1: explicit user input → write verbatim, mark Final.
         let explicit_literal: Option<String> = match &intent {
             UserSaveIntent::Wildcard => Some("*".to_string()),
-            UserSaveIntent::Exact(s) | UserSaveIntent::Range(s) | UserSaveIntent::Workspace(s) => {
-                Some(s.clone())
-            }
+            UserSaveIntent::Exact(s)
+            | UserSaveIntent::Range(s)
+            | UserSaveIntent::Workspace(s)
+            | UserSaveIntent::Source(s) => Some(s.clone()),
             UserSaveIntent::Bare | UserSaveIntent::DistTag(_) => None,
         };
 
@@ -1565,7 +1571,8 @@ fn intent_to_range_string(intent: &crate::save_spec::UserSaveIntent) -> String {
         UserSaveIntent::Exact(s)
         | UserSaveIntent::Range(s)
         | UserSaveIntent::DistTag(s)
-        | UserSaveIntent::Workspace(s) => s.clone(),
+        | UserSaveIntent::Workspace(s)
+        | UserSaveIntent::Source(s) => s.clone(),
     }
 }
 
@@ -1620,7 +1627,7 @@ pub(super) fn resolve_version_from_spec<'a>(
 }
 
 enum RoutedExplicitPackage {
-    JavaScript(String),
+    JavaScript(crate::save_spec::PreparedPackageSpec),
     Swift(Box<super::host::RoutedSwiftPackage>),
 }
 
@@ -1655,21 +1662,23 @@ fn matching_workspace_version(
 }
 
 fn preserved_source_targets(
-    packages: &[String],
+    packages: &[crate::save_spec::PreparedPackageSpec],
     manifests: &[PathBuf],
     save_dev: bool,
     save_flags: crate::save_spec::SaveFlags,
 ) -> Result<Vec<std::collections::HashSet<String>>, LpmError> {
     use crate::save_spec::UserSaveIntent;
-    let scoped_requests = packages
+    let scoped_requests: Vec<(&str, &UserSaveIntent)> = packages
         .iter()
-        .map(|spec| crate::save_spec::parse_user_save_intent(spec))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|(name, intent)| {
-            name.starts_with("@lpm.dev/") && !matches!(intent, UserSaveIntent::DistTag(_))
+        .filter(|spec| {
+            spec.name.starts_with("@lpm.dev/")
+                && !matches!(
+                    spec.intent,
+                    UserSaveIntent::DistTag(_) | UserSaveIntent::Source(_)
+                )
         })
-        .collect::<Vec<_>>();
+        .map(|spec| (spec.name.as_str(), &spec.intent))
+        .collect();
     let mut sources = Vec::with_capacity(manifests.len());
     for path in manifests {
         let mut names = std::collections::HashSet::new();
@@ -1697,22 +1706,22 @@ fn preserved_source_targets(
                     let existing_spec = if save_dev {
                         package
                             .dev_dependencies
-                            .get(name)
-                            .or_else(|| package.dependencies.get(name))
-                            .or_else(|| package.optional_dependencies.get(name))
+                            .get(*name)
+                            .or_else(|| package.dependencies.get(*name))
+                            .or_else(|| package.optional_dependencies.get(*name))
                     } else {
                         package
                             .dependencies
-                            .get(name)
-                            .or_else(|| package.dev_dependencies.get(name))
-                            .or_else(|| package.optional_dependencies.get(name))
+                            .get(*name)
+                            .or_else(|| package.dev_dependencies.get(*name))
+                            .or_else(|| package.optional_dependencies.get(*name))
                     };
                     if matches!(intent, UserSaveIntent::Bare)
                         && let Some(spec) = existing_spec
                     {
                         effective = resolve_catalog_policy_manifest_spec(name, spec, &policy)?;
                         if manifest_spec_has_source(name, &effective)? {
-                            names.insert(name.clone());
+                            names.insert((*name).to_string());
                             continue;
                         }
                         if save_flags.forces_rewrite() {
@@ -1721,7 +1730,7 @@ fn preserved_source_targets(
                     }
                     if matching_workspace_version(workspace.as_deref(), name, &effective).is_some()
                     {
-                        names.insert(name.clone());
+                        names.insert((*name).to_string());
                     }
                 }
             }
@@ -1732,7 +1741,7 @@ fn preserved_source_targets(
 }
 
 fn validate_source_targets(
-    packages: &[String],
+    packages: &[crate::save_spec::PreparedPackageSpec],
     manifests: &[PathBuf],
     save_dev: bool,
     save_flags: crate::save_spec::SaveFlags,
@@ -1748,21 +1757,32 @@ fn validate_source_targets(
 
 async fn route_explicit_packages(
     client: &RegistryClient,
-    packages: &[String],
+    packages: &[crate::save_spec::PreparedPackageSpec],
     save_flags: crate::save_spec::SaveFlags,
     source_targets: &[std::collections::HashSet<String>],
     before_cutoff_nanos: Option<i128>,
-) -> Result<(Vec<String>, Vec<super::host::RoutedSwiftPackage>), LpmError> {
+) -> Result<
+    (
+        Vec<crate::save_spec::PreparedPackageSpec>,
+        Vec<super::host::RoutedSwiftPackage>,
+    ),
+    LpmError,
+> {
     use futures::{StreamExt as _, TryStreamExt as _};
 
-    let packages = crate::save_spec::normalize_explicit_package_specs(packages)?;
+    let packages = crate::save_spec::normalize_prepared_package_specs(packages)?;
     let concurrency = packages.len().clamp(1, 8);
-    let mut routed = futures::stream::iter(packages.iter().cloned().enumerate())
+    let mut routed = futures::stream::iter(packages.into_iter().enumerate())
         .map(|(index, spec)| async move {
-            let (name, intent) = crate::save_spec::parse_user_save_intent(&spec)?;
+            let name = spec.name.clone();
+            let intent = spec.intent.clone();
             let source_count = source_targets.iter().filter(|names| names.contains(&name)).count();
             if !name.starts_with("@lpm.dev/")
-                || matches!(intent, crate::save_spec::UserSaveIntent::Workspace(_))
+                || matches!(
+                    intent,
+                    crate::save_spec::UserSaveIntent::Workspace(_)
+                        | crate::save_spec::UserSaveIntent::Source(_)
+                )
                 || (source_count > 0 && source_count == source_targets.len())
             {
                 return Ok::<_, LpmError>((index, RoutedExplicitPackage::JavaScript(spec)));
@@ -1889,14 +1909,25 @@ pub fn run_add_packages<'fut>(
     install_options: AddInstallOptions,
 ) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
     Box::pin(async move {
-        let reviewed = crate::typosquat_guard::guard_explicit_package_specs(
+        let invocation_dir = std::env::current_dir()
+            .ok()
+            .filter(|cwd| cwd.starts_with(project_dir))
+            .unwrap_or_else(|| project_dir.to_path_buf());
+        let prepared = super::cli_sources::resolve_cli_package_specs(
+            client,
+            &invocation_dir,
             project_dir,
             packages,
+            install_options.strict_integrity,
+        )
+        .await?;
+        let packages = crate::typosquat_guard::guard_prepared_package_specs(
+            project_dir,
+            &prepared,
             &[project_dir.to_path_buf()],
             yes,
             json_output,
         )?;
-        let packages = reviewed.specs;
 
         // First pass: check if any LPM packages are Swift ecosystem
         // Route Swift packages to SE-0292 registry mode
@@ -2340,14 +2371,21 @@ pub fn run_install_filtered_add<'fut>(
             .iter()
             .map(|m| crate::commands::install_targets::install_root_for(m).to_path_buf())
             .collect();
-        let reviewed = crate::typosquat_guard::guard_explicit_package_specs(
-            &workspace_root_for_config,
+        let prepared = super::cli_sources::resolve_cli_package_specs(
+            client,
+            cwd,
+            cwd,
             packages,
+            install_options.strict_integrity,
+        )
+        .await?;
+        let requested_packages = crate::typosquat_guard::guard_prepared_package_specs(
+            &workspace_root_for_config,
+            &prepared,
             &member_install_roots,
             yes,
             json_output,
         )?;
-        let requested_packages = reviewed.specs;
         let source_targets = preserved_source_targets(
             &requested_packages,
             &targets.member_manifests,
@@ -2606,9 +2644,14 @@ pub fn run_install_filtered_add<'fut>(
                     } else {
                         STAGE_PLACEHOLDER
                     };
+                let member_packages = super::cli_sources::rebase_prepared_specs_for_member(
+                    &packages,
+                    cwd,
+                    member_dir,
+                );
                 let staged = match stage_packages_with_catalog_policy(
                     manifest_path,
-                    &packages,
+                    &member_packages,
                     save_dev,
                     save_flags,
                     &catalog_policy,

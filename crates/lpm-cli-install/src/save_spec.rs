@@ -64,6 +64,10 @@ pub enum UserSaveIntent {
     /// Always preserved verbatim. does not change workspace
     /// protocol semantics.
     Workspace(String),
+    /// Direct non-registry source resolved from a CLI argument (`../lib`,
+    /// `./pkg.tgz`, `https://.../pkg.tgz`, `owner/repo#ref`). Written verbatim
+    /// to `package.json`.
+    Source(String),
 }
 
 /// Per-command CLI flag overrides for the save policy.
@@ -153,6 +157,8 @@ pub enum SaveSpecReason {
     PreservedUserWildcard,
     /// `workspace:*` etc — preserved verbatim, never reinterpreted.
     PreservedWorkspace,
+    /// Non-registry source spec (local path, tarball, GitHub) — preserved verbatim.
+    PreservedSource,
     /// Bare or dist-tag, resolved to a stable version, default `^resolved`.
     DefaultCaret,
     /// Bare or dist-tag resolved to a prerelease — saved exact for safety.
@@ -208,6 +214,360 @@ pub struct SaveSpecDecision {
 enum SaveSpecContext {
     Project,
     Global,
+}
+
+/// A non-registry source specification passed directly to `lpm install <spec>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliSourceSpec {
+    /// Local directory or tarball path (`./lib`, `../lib`, `/abs/lib`,
+    /// `./pkg.tgz`, `pkg.tgz`, `file:...`, `link:...`).
+    Local { raw_path: String, is_link: bool },
+    /// Remote HTTP(S) tarball URL (`https://example.com/pkg.tgz[#sha512-...]`).
+    RemoteTarball {
+        manifest_spec: String,
+        url: String,
+        integrity: Option<String>,
+    },
+    /// Public GitHub repository (`owner/repo[#ref]`, `github:owner/repo[#ref]`,
+    /// `git+https://github.com/owner/repo[.git][#ref]`).
+    GitHub {
+        manifest_spec: String,
+        url: String,
+        refspec: Option<String>,
+    },
+}
+
+/// A CLI package request whose local dependency name and save intent are
+/// already known (either parsed from a registry spec or discovered from a
+/// CLI source spec's `package.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedPackageSpec {
+    pub raw: String,
+    pub name: String,
+    pub intent: UserSaveIntent,
+}
+
+impl PreparedPackageSpec {
+    pub fn from_registry_spec(spec: &str) -> Result<Self, LpmError> {
+        let (name, intent) = parse_user_save_intent(spec)?;
+        Ok(Self {
+            raw: spec.to_string(),
+            name,
+            intent,
+        })
+    }
+
+    pub fn from_source(raw: String, name: String, manifest_spec: String) -> Result<Self, LpmError> {
+        validate_discovered_source_package_name(&name)?;
+        Ok(Self {
+            raw,
+            name,
+            intent: UserSaveIntent::Source(manifest_spec),
+        })
+    }
+
+    pub fn is_source(&self) -> bool {
+        matches!(self.intent, UserSaveIntent::Source(_))
+    }
+}
+
+/// Validate a package name discovered from a local directory, tarball, or
+/// GitHub archive's `package.json` before writing it into the consumer's
+/// `package.json`.
+pub fn validate_discovered_source_package_name(name: &str) -> Result<(), LpmError> {
+    crate::typosquat_guard::validate_package_name(name)?;
+    if name.len() > 214
+        || name.starts_with('.')
+        || name.starts_with('_')
+        || name.contains("..")
+        || name.contains(['\\', ':', '?', '#', '%'])
+        || name.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(LpmError::InvalidPackageName(format!(
+            "package manifest declares invalid package name '{}'",
+            lpm_common::sanitize_terminal_inline(name)
+        )));
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return Err(LpmError::InvalidPackageName(format!(
+                "package manifest declares invalid scoped package name '{}'",
+                lpm_common::sanitize_terminal_inline(name)
+            )));
+        };
+        if scope.is_empty()
+            || pkg.is_empty()
+            || pkg.contains('/')
+            || scope.starts_with('.')
+            || pkg.starts_with('.')
+        {
+            return Err(LpmError::InvalidPackageName(format!(
+                "package manifest declares invalid scoped package name '{}'",
+                lpm_common::sanitize_terminal_inline(name)
+            )));
+        }
+    } else if name.contains('/') {
+        return Err(LpmError::InvalidPackageName(format!(
+            "package manifest declares invalid package name '{}'",
+            lpm_common::sanitize_terminal_inline(name)
+        )));
+    }
+    Ok(())
+}
+
+/// Classify a CLI argument to `lpm install <spec>` as either a supported
+/// non-registry source (`Ok(Some(..))`), a regular registry spec (`Ok(None)`),
+/// or an unsupported / malformed source specifier (`Err(..)`).
+pub fn classify_cli_source_spec(spec: &str) -> Result<Option<CliSourceSpec>, LpmError> {
+    let redacted = lpm_resolver::spec_without_url_secrets(spec);
+    let sanitized = lpm_common::sanitize_terminal_inline(&redacted);
+    let usage = |message: String| LpmError::Usage {
+        kind: lpm_common::UsageKind::InvalidValue,
+        message,
+    };
+
+    if looks_like_scp_git_url(spec) {
+        return Err(usage(format!(
+            "git source '{sanitized}' is not supported; LPM only supports public GitHub repositories (`owner/repo`, `github:owner/repo`, or `git+https://github.com/owner/repo.git`)."
+        )));
+    }
+
+    let (candidate_name, version_token) = split_name_and_version_token(spec);
+    if version_token.is_some() && looks_like_registry_package_name(&candidate_name) {
+        return Ok(None);
+    }
+
+    let lower = spec.to_ascii_lowercase();
+    if lower.starts_with("portal:") {
+        let rest = &sanitized["portal:".len()..];
+        let suggested = format!("file:{rest}");
+        return Err(usage(format!(
+            "`portal:` specifier '{sanitized}' is not supported by LPM. \
+             Use `file:` or `link:` instead: {}",
+            format_manifest_entry_hint(&suggested)
+        )));
+    }
+    if lower.starts_with("patch:") {
+        return Err(usage(format!(
+            "`patch:` specifier '{sanitized}' is not supported in `lpm install` or package.json dependencies. \
+             Install the package normally and use `lpm patch` to manage patches."
+        )));
+    }
+    if spec.starts_with("~/") {
+        return Err(usage(format!(
+            "local path '{sanitized}' uses `~`, which is not expanded in `package.json`. \
+             Pass a relative or absolute path instead."
+        )));
+    }
+
+    if let Some(rest) = spec.strip_prefix("file:") {
+        if rest.is_empty() {
+            return Err(usage("`file:` specifier requires a path.".into()));
+        }
+        return Ok(Some(CliSourceSpec::Local {
+            raw_path: rest.to_string(),
+            is_link: false,
+        }));
+    }
+    if let Some(rest) = spec.strip_prefix("link:") {
+        if rest.is_empty() {
+            return Err(usage("`link:` specifier requires a path.".into()));
+        }
+        return Ok(Some(CliSourceSpec::Local {
+            raw_path: rest.to_string(),
+            is_link: true,
+        }));
+    }
+
+    let is_windows_drive_path = spec.len() >= 3
+        && spec.as_bytes()[0].is_ascii_alphabetic()
+        && spec.as_bytes()[1] == b':'
+        && matches!(spec.as_bytes()[2], b'\\' | b'/');
+    let is_local_path = matches!(spec, "." | "..")
+        || spec.starts_with("./")
+        || spec.starts_with("../")
+        || spec.starts_with('/')
+        || spec.starts_with(".\\")
+        || spec.starts_with("..\\")
+        || is_windows_drive_path;
+    if is_local_path {
+        return Ok(Some(CliSourceSpec::Local {
+            raw_path: spec.to_string(),
+            is_link: false,
+        }));
+    }
+
+    let is_http_url = lower.starts_with("http://") || lower.starts_with("https://");
+    if is_http_url {
+        let (url_before_hash, _) = spec.split_once('#').unwrap_or((spec, ""));
+        let parsed = reqwest::Url::parse(url_before_hash).map_err(|_| {
+            usage(format!(
+                "invalid URL source '{sanitized}': expected a valid http(s) URL."
+            ))
+        })?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(usage(format!(
+                "URL source '{sanitized}' contains embedded credentials, which cannot be saved into package.json."
+            )));
+        }
+        if parsed.scheme() == "https"
+            && parsed.host_str() == Some("github.com")
+            && url_before_hash.ends_with(".git")
+        {
+            let git_spec = format!("git+{spec}");
+            if let Ok(Specifier::Git { url, refspec }) = Specifier::parse(&git_spec) {
+                return Ok(Some(CliSourceSpec::GitHub {
+                    manifest_spec: git_spec,
+                    url,
+                    refspec,
+                }));
+            }
+        }
+        match Specifier::parse(spec) {
+            Ok(Specifier::Tarball { url, integrity }) => {
+                return Ok(Some(CliSourceSpec::RemoteTarball {
+                    manifest_spec: spec.to_string(),
+                    url,
+                    integrity,
+                }));
+            }
+            _ => {
+                return Err(usage(format!(
+                    "URL source '{sanitized}' is not a valid tarball URL."
+                )));
+            }
+        }
+    }
+
+    if !spec.starts_with('@') && (lower.ends_with(".tgz") || lower.ends_with(".tar.gz")) {
+        return Ok(Some(CliSourceSpec::Local {
+            raw_path: spec.to_string(),
+            is_link: false,
+        }));
+    }
+
+    let is_git_or_host = lower.starts_with("git+")
+        || lower.starts_with("git://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("github:")
+        || lower.starts_with("gitlab:")
+        || lower.starts_with("bitbucket:")
+        || lower.starts_with("gist:");
+    if is_git_or_host {
+        if let Ok(Specifier::Git { url, refspec }) = Specifier::parse(spec)
+            && url.starts_with("git+https://github.com/")
+        {
+            return Ok(Some(CliSourceSpec::GitHub {
+                manifest_spec: spec.to_string(),
+                url,
+                refspec,
+            }));
+        }
+        return Err(usage(format!(
+            "git source '{sanitized}' is not supported; LPM only supports public GitHub repositories (`owner/repo`, `github:owner/repo`, or `git+https://github.com/owner/repo.git`)."
+        )));
+    }
+
+    let is_unsupported_protocol = lower.starts_with("npm:")
+        || lower.starts_with("jsr:")
+        || lower.starts_with("catalog:")
+        || lower.starts_with("workspace:");
+    if is_unsupported_protocol {
+        return Err(usage(format!(
+            "source specifier '{sanitized}' cannot be passed directly to `lpm install`. \
+             Declare it under `dependencies` in package.json and run `lpm install`."
+        )));
+    }
+
+    if candidate_name.starts_with('@') {
+        return Ok(None);
+    }
+
+    let before_version = spec.split('@').next().unwrap_or(spec);
+    if before_version.contains('/')
+        && !before_version.contains('\\')
+        && !before_version.contains(':')
+        && let Ok(Specifier::Git { url, refspec }) = Specifier::parse(spec)
+        && url.starts_with("git+https://github.com/")
+    {
+        return Ok(Some(CliSourceSpec::GitHub {
+            manifest_spec: format!("github:{spec}"),
+            url,
+            refspec,
+        }));
+    }
+
+    if before_version.contains('/') || before_version.contains('\\') || before_version.contains(':')
+    {
+        return Err(usage(format!(
+            "'{sanitized}' is not a valid package name or supported source specifier."
+        )));
+    }
+
+    Ok(None)
+}
+
+/// Validate CLI `lpm install <specs>` arguments before touching manifests or
+/// the network. Accepts both registry package specs and supported direct CLI
+/// source specs (`../lib`, `./pkg.tgz`, remote tarball URLs, GitHub specs).
+pub fn validate_cli_install_package_specs(specs: &[String]) -> Result<Vec<String>, LpmError> {
+    let mut seen_registry: std::collections::HashMap<String, (UserSaveIntent, &str)> =
+        std::collections::HashMap::with_capacity(specs.len());
+    let mut seen_sources: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut validated = Vec::with_capacity(specs.len());
+    for spec in specs {
+        if classify_cli_source_spec(spec)?.is_some() {
+            if seen_sources.insert(spec.as_str()) {
+                validated.push(spec.clone());
+            }
+            continue;
+        }
+        let (name, intent) = parse_user_save_intent(spec)?;
+        if let Some((prior_intent, prior_spec)) = seen_registry.get(&name) {
+            if prior_intent != &intent {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message: format!(
+                        "conflicting package requests for '{}': '{}' and '{}'. Request each package with one specification.",
+                        lpm_common::sanitize_terminal_inline(&name),
+                        lpm_common::sanitize_terminal_inline(prior_spec),
+                        lpm_common::sanitize_terminal_inline(spec),
+                    ),
+                });
+            }
+        } else {
+            seen_registry.insert(name, (intent, spec.as_str()));
+            validated.push(spec.clone());
+        }
+    }
+    Ok(validated)
+}
+
+pub fn normalize_prepared_package_specs(
+    specs: &[PreparedPackageSpec],
+) -> Result<Vec<PreparedPackageSpec>, LpmError> {
+    let mut seen: std::collections::HashMap<String, (&UserSaveIntent, &str)> =
+        std::collections::HashMap::with_capacity(specs.len());
+    let mut normalized = Vec::with_capacity(specs.len());
+    for spec in specs {
+        if let Some((prior_intent, prior_spec)) = seen.get(&spec.name) {
+            if *prior_intent != &spec.intent {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message: format!(
+                        "conflicting package requests for '{}': '{}' and '{}'. Request each package with one specification.",
+                        lpm_common::sanitize_terminal_inline(&spec.name),
+                        lpm_common::sanitize_terminal_inline(prior_spec),
+                        lpm_common::sanitize_terminal_inline(&spec.raw),
+                    ),
+                });
+            }
+        } else {
+            seen.insert(spec.name.clone(), (&spec.intent, spec.raw.as_str()));
+            normalized.push(spec.clone());
+        }
+    }
+    Ok(normalized)
 }
 
 pub fn parse_user_save_intent(spec: &str) -> Result<(String, UserSaveIntent), LpmError> {
@@ -734,6 +1094,12 @@ pub fn decide_saved_dependency_spec(
             return SaveSpecDecision {
                 spec_to_write: s.clone(),
                 reason: SaveSpecReason::PreservedWorkspace,
+            };
+        }
+        UserSaveIntent::Source(s) => {
+            return SaveSpecDecision {
+                spec_to_write: s.clone(),
+                reason: SaveSpecReason::PreservedSource,
             };
         }
         UserSaveIntent::Exact(s) => {
@@ -1636,5 +2002,102 @@ mod tests {
             !global_err.contains("package.json") && global_err.contains("global"),
             "global install rejection must not tell users to edit package.json: {global_err}"
         );
+    }
+
+    #[test]
+    fn classify_cli_source_spec_accepts_local_tarball_remote_and_github_sources() {
+        use super::{CliSourceSpec, classify_cli_source_spec};
+
+        assert_eq!(classify_cli_source_spec("zod").unwrap(), None);
+        assert_eq!(classify_cli_source_spec("zod@^4.0.0").unwrap(), None);
+        assert_eq!(classify_cli_source_spec("@scope/pkg@1.0.0").unwrap(), None);
+
+        assert_eq!(
+            classify_cli_source_spec("../lib").unwrap(),
+            Some(CliSourceSpec::Local {
+                raw_path: "../lib".into(),
+                is_link: false,
+            })
+        );
+        assert_eq!(
+            classify_cli_source_spec("./pkg.tgz").unwrap(),
+            Some(CliSourceSpec::Local {
+                raw_path: "./pkg.tgz".into(),
+                is_link: false,
+            })
+        );
+        assert_eq!(
+            classify_cli_source_spec("pkg.tar.gz").unwrap(),
+            Some(CliSourceSpec::Local {
+                raw_path: "pkg.tar.gz".into(),
+                is_link: false,
+            })
+        );
+        assert_eq!(
+            classify_cli_source_spec("file:../lib").unwrap(),
+            Some(CliSourceSpec::Local {
+                raw_path: "../lib".into(),
+                is_link: false,
+            })
+        );
+        assert_eq!(
+            classify_cli_source_spec("link:../lib").unwrap(),
+            Some(CliSourceSpec::Local {
+                raw_path: "../lib".into(),
+                is_link: true,
+            })
+        );
+        assert_eq!(
+            classify_cli_source_spec("https://example.com/pkg.tgz#sha512-abc").unwrap(),
+            Some(CliSourceSpec::RemoteTarball {
+                manifest_spec: "https://example.com/pkg.tgz#sha512-abc".into(),
+                url: "https://example.com/pkg.tgz".into(),
+                integrity: Some("sha512-abc".into()),
+            })
+        );
+        assert_eq!(
+            classify_cli_source_spec("owner/repo#v1.2.3").unwrap(),
+            Some(CliSourceSpec::GitHub {
+                manifest_spec: "github:owner/repo#v1.2.3".into(),
+                url: "git+https://github.com/owner/repo.git".into(),
+                refspec: Some("v1.2.3".into()),
+            })
+        );
+        assert_eq!(
+            classify_cli_source_spec("github:owner/repo").unwrap(),
+            Some(CliSourceSpec::GitHub {
+                manifest_spec: "github:owner/repo".into(),
+                url: "git+https://github.com/owner/repo.git".into(),
+                refspec: None,
+            })
+        );
+        assert_eq!(
+            classify_cli_source_spec("https://github.com/owner/repo.git#main").unwrap(),
+            Some(CliSourceSpec::GitHub {
+                manifest_spec: "git+https://github.com/owner/repo.git#main".into(),
+                url: "git+https://github.com/owner/repo.git".into(),
+                refspec: Some("main".into()),
+            })
+        );
+
+        for rejected in [
+            "portal:../lib",
+            "patch:foo@1.0.0",
+            "~/lib",
+            "https://user:pass@example.com/pkg.tgz",
+            "gitlab:owner/repo",
+            "bitbucket:owner/repo",
+            "git@github.com:owner/repo.git",
+            "ssh://git@github.com/owner/repo.git",
+            "npm:lodash@^4.17.21",
+            "jsr:@std/path",
+            "catalog:",
+            "workspace:*",
+        ] {
+            assert!(
+                classify_cli_source_spec(rejected).is_err(),
+                "expected '{rejected}' to be rejected"
+            );
+        }
     }
 }

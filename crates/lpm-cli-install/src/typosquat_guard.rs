@@ -52,6 +52,35 @@ struct AllowEntry {
     similar_to: Option<String>,
 }
 
+pub fn guard_prepared_package_specs(
+    project_dir: &Path,
+    packages: &[crate::save_spec::PreparedPackageSpec],
+    install_roots: &[PathBuf],
+    yes: bool,
+    json_output: bool,
+) -> Result<Vec<crate::save_spec::PreparedPackageSpec>, LpmError> {
+    let mut registry_indices = Vec::new();
+    let mut registry_raw = Vec::new();
+    for (idx, spec) in packages.iter().enumerate() {
+        if !spec.is_source() {
+            registry_indices.push(idx);
+            registry_raw.push(spec.raw.clone());
+        }
+    }
+    if registry_raw.is_empty() {
+        return Ok(packages.to_vec());
+    }
+    let reviewed =
+        guard_explicit_package_specs(project_dir, &registry_raw, install_roots, yes, json_output)?;
+    let mut out = packages.to_vec();
+    for (idx, updated_raw) in registry_indices.into_iter().zip(reviewed.specs) {
+        if out[idx].raw != updated_raw {
+            out[idx] = crate::save_spec::PreparedPackageSpec::from_registry_spec(&updated_raw)?;
+        }
+    }
+    Ok(out)
+}
+
 pub fn guard_explicit_package_specs(
     project_dir: &Path,
     packages: &[String],
@@ -127,6 +156,16 @@ pub fn guard_manifest_direct_dependencies_in_context(
     ] {
         for (local_name, spec) in dependencies {
             validate_package_name(local_name)?;
+            if matches!(
+                lpm_resolver::Specifier::parse(spec),
+                Ok(lpm_resolver::Specifier::File { .. }
+                    | lpm_resolver::Specifier::Link { .. }
+                    | lpm_resolver::Specifier::Tarball { .. }
+                    | lpm_resolver::Specifier::Git { .. }
+                    | lpm_resolver::Specifier::Workspace(_))
+            ) {
+                continue;
+            }
             direct_names.insert(registry_name_for_typosquat_analysis(local_name, spec));
         }
     }

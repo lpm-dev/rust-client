@@ -26,6 +26,7 @@ use tokio::sync::Semaphore;
 mod accounting;
 mod bounded_tasks;
 mod catalog;
+mod cli_sources;
 mod concurrency;
 mod diff_util;
 mod fetch;

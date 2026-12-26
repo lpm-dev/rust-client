@@ -1804,7 +1804,7 @@ async fn async_main(
                 .await;
             }
 
-            let packages = save_spec::normalize_explicit_package_specs(&packages)?;
+            let packages = save_spec::validate_cli_install_package_specs(&packages)?;
 
             // Token expiry warnings.
             if !cli.json {
