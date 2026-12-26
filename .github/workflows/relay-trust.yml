@@ -48,3 +48,14 @@ jobs:
               --title "Approved relay keys" --notes "Signed key authorization for tunnel clients."
           fi
           gh release upload relay-trust relay-trust.json relay-trust.json.sigstore --clobber
+
+  check-live-key:
+    name: The live relay serves an approved key
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compare the live key with the reviewed key list
+        run: python3 scripts/relay-trust.py security/relay-pins.json --check-live

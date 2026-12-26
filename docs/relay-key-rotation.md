@@ -20,8 +20,16 @@ Registry credentials never enter these requests.
 6. Remove retired keys through another reviewed pull request.
 
 A live TLS probe alone does not prove that the operator authorized a replacement key.
-The initial proposed hash matches the CA-valid relay certificate observed during development.
-The operator must confirm this hash before merge.
+The operator must confirm each hash before merge.
+
+The relay's certificate is managed by Cloudflare, which can replace its key at any renewal, without notice.
+Until the new key is in the list, every tunnel to the canonical relay fails.
+After publishing, the workflow's `check-live-key` job compares the key each relay address serves with the reviewed list, and fails when one is missing. It only reports, and never changes the list.
+Run the same check by hand:
+
+```bash
+python3 scripts/relay-trust.py security/relay-pins.json --check-live
+```
 
 The workflow signs only the reviewed keys. It never discovers or approves keys from the network.
 It refreshes the seven-day authorization each day and publishes two assets under the `relay-trust` release.
@@ -55,6 +63,7 @@ The publication of both assets has a short consistency window. A digest mismatch
 Every canonical connection attempt depends on GitHub asset availability and valid authorization.
 The CLI fetches two capped assets. Tunnel traffic does not use GitHub.
 Monitor the daily workflow result and the published manifest's `expires_at` value.
+A failing `check-live-key` job means tunnels are down now: follow [Publish an approved key](#publish-an-approved-key).
 A disabled or failing workflow blocks new connections after the last list expires.
 If publication fails, rerun the main-branch workflow before authorization expires.
 
