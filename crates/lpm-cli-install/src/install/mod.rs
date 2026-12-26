@@ -1475,46 +1475,52 @@ pub fn relink_local_copies<'fut>(
         let _store_generation = store_version.replay_in_process();
         let _member_installs = workspace::MemberInstallScope::enter();
         workspace::note_replayed_project(project_dir);
+        let replay_target =
+            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
+                .target;
         // JSON mode with no report keeps the relink off the terminal; the
         // capture keeps its warnings, which the next install reports.
-        let pipeline = report_capture::scope(
-            report_capture::new_capture(),
-            workspace_lockfile::scope_standalone_repaired(Box::pin(run_install_pipeline(
-                client,
-                project_dir,
-                true, // json_output
-                true, // offline
-                FrozenLockfileMode::Never,
-                false, // force
-                false, // allow_new
-                false, // strict_integrity
-                options.no_engine_strict,
-                options.strict_peer_dependencies,
-                Some(linker_mode),
-                crate::lpm_skills_config::LpmSkillsPreference::Config,
-                true,  // no_security_summary
-                false, // auto_build
-                None,  // target_set
-                None,  // direct_versions_out
-                None,  // requested_add_count
-                options.script_policy,
-                None, // advisor_override
-                None, // min_release_age_override
-                &[],
-                crate::provenance_fetch::DriftIgnorePolicy::default(),
-                crate::provenance_fetch::resolve_verify_policy_no_cli(),
-                InstallOmitPolicy::default(),
-                options.strict_sandbox,
-                options.no_sandbox,
-                false, // verbose
-                false, // audit_after_install
-                false, // timing
-                &[],   // compatibility_bin_names
-                false, // emit_install_report
-                false, // reserve_stdout
-                None,  // caller_context
-                lpm_root,
-            ))),
+        let pipeline = lpm_common::platform::scope_target_platform(
+            replay_target,
+            report_capture::scope(
+                report_capture::new_capture(),
+                workspace_lockfile::scope_standalone_repaired(Box::pin(run_install_pipeline(
+                    client,
+                    project_dir,
+                    true, // json_output
+                    true, // offline
+                    FrozenLockfileMode::Never,
+                    false, // force
+                    false, // allow_new
+                    false, // strict_integrity
+                    options.no_engine_strict,
+                    options.strict_peer_dependencies,
+                    Some(linker_mode),
+                    crate::lpm_skills_config::LpmSkillsPreference::Config,
+                    true,  // no_security_summary
+                    false, // auto_build
+                    None,  // target_set
+                    None,  // direct_versions_out
+                    None,  // requested_add_count
+                    options.script_policy,
+                    None, // advisor_override
+                    None, // min_release_age_override
+                    &[],
+                    crate::provenance_fetch::DriftIgnorePolicy::default(),
+                    crate::provenance_fetch::resolve_verify_policy_no_cli(),
+                    InstallOmitPolicy::default(),
+                    options.strict_sandbox,
+                    options.no_sandbox,
+                    false, // verbose
+                    false, // audit_after_install
+                    false, // timing
+                    &[],   // compatibility_bin_names
+                    false, // emit_install_report
+                    false, // reserve_stdout
+                    None,  // caller_context
+                    lpm_root,
+                ))),
+            ),
         );
         let lock_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let installed = workspace_lockfile::without_waiting_for_install_lock(

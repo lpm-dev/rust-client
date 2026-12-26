@@ -390,37 +390,42 @@ fn check_omit_install_state(
         crate::resolution_mode_config::lockfile_resolution_mode(current_resolution_mode)
             == state.resolution_mode.as_deref();
     let store_version = lpm_store::StoreVersion::from_env();
-    let env_ok = resolution_mode_ok
-        && (state.linker.is_empty() || state.linker == linker_mode.as_str())
-        && (state.store_version.is_empty() || state.store_version == store_version.to_string())
-        && (state.platform.is_empty() || state.platform == current_platform_key());
-    if !env_ok
-        || (state.has_node_modules && !project_dir.join("node_modules").is_dir())
-        || crate::install_recovery::pending(project_dir)
-    {
-        return Some((false, omit_policy));
-    }
-    let lock_owned;
-    let lock_content: &str = match preloaded_lock_toml {
-        Some(toml) => toml,
-        None => {
-            lock_owned = (*crate::commands::install::workspace_lockfile::active_lockfile_content(
-                project_dir,
-            ))
-            .clone();
-            &lock_owned
+    let target =
+        lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir).target;
+    lpm_common::platform::with_sync_target_platform(target, || {
+        let env_ok = resolution_mode_ok
+            && (state.linker.is_empty() || state.linker == linker_mode.as_str())
+            && (state.store_version.is_empty() || state.store_version == store_version.to_string())
+            && (state.platform.is_empty() || state.platform == current_platform_key());
+        if !env_ok
+            || (state.has_node_modules && !project_dir.join("node_modules").is_dir())
+            || crate::install_recovery::pending(project_dir)
+        {
+            return Some((false, omit_policy));
         }
-    };
-    let current_hash = crate::install_state::compute_project_install_fingerprint(
-        project_dir,
-        pkg_content,
-        lock_content,
-        linker_mode,
-        object_integrity_policy,
-        security_analysis_policy,
-        store_version,
-    );
-    Some((state.install_hash == current_hash, omit_policy))
+        let lock_owned;
+        let lock_content: &str = match preloaded_lock_toml {
+            Some(toml) => toml,
+            None => {
+                lock_owned =
+                    (*crate::commands::install::workspace_lockfile::active_lockfile_content(
+                        project_dir,
+                    ))
+                    .clone();
+                &lock_owned
+            }
+        };
+        let current_hash = crate::install_state::compute_project_install_fingerprint(
+            project_dir,
+            pkg_content,
+            lock_content,
+            linker_mode,
+            object_integrity_policy,
+            security_analysis_policy,
+            store_version,
+        );
+        Some((state.install_hash == current_hash, omit_policy))
+    })
 }
 
 /// Evaluate omit-state freshness for `lpm dev` when `.lpm/install-hash` is
@@ -602,17 +607,21 @@ fn check_target_content_fresh_with_lockfile(
         }
     }
 
+    let target =
+        lpm_runtime::effective_runtime::detect_effective_runtime_for_project(target_dir).target;
     let mut lazy_provider = || project_importer_toml();
-    let state = crate::install_state::check_install_state_with_parsed_manifest_and_lazy_lockfile(
-        target_dir,
-        &content,
-        &pkg,
-        global,
-        workspace_detected,
-        ws_lock_path.as_deref(),
-        workspace_detected.then_some(&mut lazy_provider as &mut dyn FnMut() -> Option<String>),
-        allow_mtime_fast_path,
-    );
+    let state = lpm_common::platform::with_sync_target_platform(target, || {
+        crate::install_state::check_install_state_with_parsed_manifest_and_lazy_lockfile(
+            target_dir,
+            &content,
+            &pkg,
+            global,
+            workspace_detected,
+            ws_lock_path.as_deref(),
+            workspace_detected.then_some(&mut lazy_provider as &mut dyn FnMut() -> Option<String>),
+            allow_mtime_fast_path,
+        )
+    });
     (state.up_to_date, InstallOmitPolicy::default())
 }
 
@@ -1129,13 +1138,18 @@ fn evaluate_freshness(
                         })
                     };
                 }
-                let state = crate::install_state::check_install_state_with_parsed_manifest(
-                    check_dir,
-                    check_content,
-                    check_pkg,
-                    global,
-                    true,
-                );
+                let target =
+                    lpm_runtime::effective_runtime::detect_effective_runtime_for_project(check_dir)
+                        .target;
+                let state = lpm_common::platform::with_sync_target_platform(target, || {
+                    crate::install_state::check_install_state_with_parsed_manifest(
+                        check_dir,
+                        check_content,
+                        check_pkg,
+                        global,
+                        true,
+                    )
+                });
                 return if state.up_to_date {
                     Ok(FreshnessDecision::Fresh {
                         scope_root: target_scope,
@@ -1215,13 +1229,19 @@ fn evaluate_freshness(
         };
     }
 
-    let state = crate::install_state::check_install_state_with_parsed_manifest(
+    let target = lpm_runtime::effective_runtime::detect_effective_runtime_for_project(
         &effective_project_dir,
-        content,
-        pkg,
-        global,
-        false,
-    );
+    )
+    .target;
+    let state = lpm_common::platform::with_sync_target_platform(target, || {
+        crate::install_state::check_install_state_with_parsed_manifest(
+            &effective_project_dir,
+            content,
+            pkg,
+            global,
+            false,
+        )
+    });
     if state.up_to_date {
         Ok(FreshnessDecision::Fresh {
             scope_root: effective_project_dir,

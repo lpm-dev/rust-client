@@ -1148,6 +1148,10 @@ pub struct Store {
     /// Force deep verification / atomic replacement of existing store objects
     /// and link entries (`lpm install --force`).
     force_reverify: bool,
+    /// SRIs already freshly published or deeply verified during this `Store`
+    /// handle's `--force` run, avoiding repeated tree walks across shared link
+    /// entries and workspace members.
+    verified_force_sris: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Copies of objects published during this install that link entries
     /// can adopt; shared by every clone of this store.
     #[cfg(unix)]
@@ -1460,6 +1464,7 @@ impl Store {
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
+            verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1530,6 +1535,7 @@ impl Store {
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
+            verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1596,6 +1602,7 @@ impl Store {
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
+            verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1655,6 +1662,7 @@ impl Store {
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
+            verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1723,7 +1731,25 @@ impl Store {
     /// link entries (`lpm install --force`).
     pub fn with_force_reverify(mut self, force: bool) -> Self {
         self.force_reverify = force;
+        self.verified_force_sris =
+            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         self
+    }
+
+    fn note_force_verified_sri(&self, sri: &str) {
+        if self.force_reverify {
+            self.verified_force_sris
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(sri.to_owned());
+        }
+    }
+
+    fn is_force_verified_sri(&self, sri: &str) -> bool {
+        self.verified_force_sris
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(sri)
     }
 
     fn warm_index_allowed(&self) -> bool {
@@ -3890,6 +3916,37 @@ impl Store {
     /// this process copies from it or publishes & settles its `ObjectRecord`.
     /// Because adopters only ever non-blocking `try_lock` exclusively, holding
     /// this shared lock cannot form a deadlock cycle.
+    /// Blocking exclusive cross-process lock on `adopt-<sri>.lock` used only by
+    /// `force_reverify` object replacement. Because every caller acquires
+    /// `object_move_lock(sri)` before `adopt-<sri>.lock` and `publish_staged_object`
+    /// holds no `build_entry_lock`, this preserves the strict lock order while
+    /// excluding cross-process readers during object replacement and record settlement.
+    fn acquire_object_adopt_write_lock(
+        &self,
+        sri: &str,
+    ) -> Result<lpm_common::SingleFileExclusiveLockHandle, LpmError> {
+        let locks_root = self.paths.build_entry_locks_root();
+        ensure_store_tier_dir_locked_once(locks_root).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to create virtual-store build-entry locks dir: {error}"
+            ))
+        })?;
+        let lock_path = self.paths.object_adopt_lock_path(sri)?;
+        match lpm_common::acquire_single_file_exclusive_lock(lock_path.clone()) {
+            Ok(handle) => Ok(handle),
+            Err(_) if !locks_root.exists() => {
+                invalidate_hardened_store_tier(locks_root);
+                ensure_store_tier_dir_locked_once(locks_root).map_err(|error| {
+                    LpmError::Store(format!(
+                        "failed to create virtual-store build-entry locks dir: {error}"
+                    ))
+                })?;
+                lpm_common::acquire_single_file_exclusive_lock(lock_path)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn acquire_object_adopt_read_lock_or_readonly(
         &self,
         sri: &str,
@@ -4467,7 +4524,8 @@ impl Store {
     /// straight into `links/<graph-key>/node_modules/<pkg>` (independent of
     /// per-package spec checks).
     pub fn fused_cold_extract_supported(&self) -> bool {
-        self.uses_direct_link_rename()
+        !self.force_reverify
+            && self.uses_direct_link_rename()
             && self.file_cas.is_none()
             && self.object_integrity_policy == ObjectIntegrityPolicy::Source
             && !self.security_analysis_policy.is_enabled()
@@ -5900,7 +5958,14 @@ impl Store {
         let needs_eager_adopt_lock = record
             .as_ref()
             .is_some_and(|(_, prepared)| !prepared.has_exclusive_identity());
-        let mut publish_adopt_read_lock = if needs_eager_adopt_lock {
+        let _force_adopt_write_lock = if self.force_reverify {
+            Some(self.acquire_object_adopt_write_lock(sri)?)
+        } else {
+            None
+        };
+        let mut publish_adopt_read_lock = if _force_adopt_write_lock.is_some() {
+            None
+        } else if needs_eager_adopt_lock {
             self.acquire_object_adopt_read_lock_or_readonly(sri)
                 .ok()
                 .flatten()
@@ -5922,41 +5987,57 @@ impl Store {
         }
         tracing::event!(name: "rename_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let rename_start = std::time::Instant::now();
-        let mut force_replaced_backup: Option<PathBuf> = None;
-        if self.force_reverify {
-            if publish_adopt_read_lock.is_none() && record.is_some() {
-                publish_adopt_read_lock = self
-                    .acquire_object_adopt_read_lock_or_readonly(sri)
-                    .ok()
-                    .flatten();
+        struct ForceObjectBackupGuard {
+            object_dir: PathBuf,
+            backup: Option<PathBuf>,
+        }
+        impl ForceObjectBackupGuard {
+            fn commit(mut self) {
+                if let Some(backup) = self.backup.take() {
+                    let _ = std::fs::remove_dir_all(&backup);
+                }
             }
-            if object_dir.symlink_metadata().is_ok() {
-                let backup = tmp_sibling(&object_dir);
-                if rename_entry_with_retry(&object_dir, &backup, &[5, 15, 50, 150]).is_ok() {
-                    force_replaced_backup = Some(backup);
-                    if let Some((rec, _)) = &record {
-                        write_object_record_before_publish(&object_dir, rec)?;
+        }
+        impl Drop for ForceObjectBackupGuard {
+            fn drop(&mut self) {
+                if let Some(backup) = self.backup.take() {
+                    if self.object_dir.symlink_metadata().is_err() {
+                        let _ =
+                            rename_entry_with_retry(&backup, &self.object_dir, &[5, 15, 50, 150]);
+                    } else {
+                        let _ = std::fs::remove_dir_all(&backup);
                     }
                 }
             }
+        }
+        let mut force_backup_guard = ForceObjectBackupGuard {
+            object_dir: object_dir.clone(),
+            backup: None,
+        };
+        if self.force_reverify && object_dir.symlink_metadata().is_ok() {
+            let backup = tmp_sibling(&object_dir);
+            rename_entry_with_retry(&object_dir, &backup, &[5, 15, 50, 150]).map_err(|error| {
+                LpmError::Store(format!(
+                    "failed to move existing virtual-store object aside for --force replacement at {}: {error}",
+                    object_dir.display()
+                ))
+            })?;
+            force_backup_guard.backup = Some(backup);
         }
         let mut rename_result = rename_entry_with_retry(tmp_dir, &object_dir, &[5, 15, 50, 150]);
         // If an unlocked publish lost the rename race, synchronize on the
         // shared adopt lock and retry once before collision recovery so a
         // concurrent adopter cannot move `objects/<sri>` mid-recovery.
-        if rename_result.is_err() && record.is_some() && publish_adopt_read_lock.is_none() {
+        if rename_result.is_err()
+            && !self.force_reverify
+            && record.is_some()
+            && publish_adopt_read_lock.is_none()
+        {
             publish_adopt_read_lock = self
                 .acquire_object_adopt_read_lock_or_readonly(sri)
                 .ok()
                 .flatten();
             rename_result = rename_entry_with_retry(tmp_dir, &object_dir, &[5, 15, 50, 150]);
-        }
-        if let Some(backup) = force_replaced_backup {
-            if rename_result.is_ok() {
-                let _ = std::fs::remove_dir_all(&backup);
-            } else if !object_dir.exists() {
-                let _ = rename_entry_with_retry(&backup, &object_dir, &[5, 15, 50, 150]);
-            }
         }
         timings.finalize_rename_ms = rename_start.elapsed().as_millis();
         tracing::event!(name: "rename_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = rename_result.is_ok());
@@ -6029,6 +6110,8 @@ impl Store {
                         object_dir.display()
                     )));
                 }
+                force_backup_guard.commit();
+                self.note_force_verified_sri(sri);
                 Ok(ExtractedObject {
                     path: object_dir,
                     source_sri: sri.to_string(),
@@ -6036,6 +6119,14 @@ impl Store {
                     published_record: record.map(|(record, _)| Arc::new(record)),
                     published_record_identity,
                 })
+            }
+            Err(error) if self.force_reverify => {
+                drop(force_backup_guard);
+                let _ = std::fs::remove_dir_all(tmp_dir);
+                Err(LpmError::Store(format!(
+                    "failed to replace virtual-store object for --force at {}: {error}",
+                    object_dir.display()
+                )))
             }
             Err(error) => {
                 tracing::event!(name: "collision_recovery_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
@@ -6671,24 +6762,6 @@ impl Store {
         let keeps_tool_output = graph_key.is_unshared() && !self.bypass_warm_index;
         let force_restage = force_restage || self.force_reverify;
 
-        if self.force_reverify && !has_local_source_sentinel(&object_dir) {
-            let relative = self.paths.relative_object_path(&source_sri)?;
-            if let Some(segment) = relative.strip_prefix("objects/") {
-                let outcome = if object_dir.exists() {
-                    Some(self.verify_object_dir_deep(&object_dir, segment)?)
-                } else if has_object_record(&object_dir) {
-                    Some(self.verify_adopted_object_deep(segment)?)
-                } else {
-                    None
-                };
-                if let Some(issue) = outcome.and_then(|o| o.issue) {
-                    return Err(LpmError::Store(format!(
-                        "{issue} (re-run `lpm install --force` online to re-fetch)"
-                    )));
-                }
-            }
-        }
-
         if force_restage {
             self.invalidate_warm_link_entry(&graph_key);
         }
@@ -6948,6 +7021,11 @@ impl Store {
                 target = %final_dir.display(),
                 "virtual store: replacing a local folder's link entry with its refreshed copy"
             );
+        } else if stale_entry && force_restage {
+            tracing::debug!(
+                target = %final_dir.display(),
+                "virtual store: force-restaging link entry"
+            );
         } else if stale_entry {
             tracing::warn!(
                 target = %final_dir.display(),
@@ -7047,6 +7125,28 @@ impl Store {
         } else {
             None
         };
+        if self.force_reverify
+            && fresh_object_digest.is_none()
+            && !local_source
+            && !self.is_force_verified_sri(&source_sri)
+        {
+            let relative = self.paths.relative_object_path(&source_sri)?;
+            if let Some(segment) = relative.strip_prefix("objects/") {
+                let outcome = if super::integrity::is_real_directory(&object_dir) {
+                    Some(self.verify_object_dir_deep(&object_dir, segment)?)
+                } else if has_object_record(&object_dir) {
+                    Some(self.verify_adopted_object_deep(segment)?)
+                } else {
+                    None
+                };
+                if let Some(issue) = outcome.and_then(|o| o.issue) {
+                    return Err(LpmError::Store(format!(
+                        "{issue} (re-run `lpm install --force` online to re-fetch)"
+                    )));
+                }
+                self.note_force_verified_sri(&source_sri);
+            }
+        }
         let adopted_copy_source = if move_write_guard.is_none()
             && self.file_cas.is_none()
             && !super::integrity::is_real_directory(&object_dir)

@@ -390,6 +390,7 @@ struct WorkspaceUnionGroupKey {
     include_optional_dependencies: bool,
     npm_fanout: usize,
     route: lpm_registry::WorkspaceResolutionKey,
+    target_platform: lpm_common::platform::TargetPlatform,
 }
 
 static ALLOCATOR_TRIMMER: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>> =
@@ -428,6 +429,7 @@ pub(super) struct WorkspaceUnionRequest {
     pub(super) policy: lpm_resolver::ResolverPolicy,
     pub(super) selected_package_tx:
         Option<tokio::sync::mpsc::Sender<lpm_resolver::SelectedPackageEvent>>,
+    pub(super) target_platform: lpm_common::platform::TargetPlatform,
 }
 
 enum WorkspaceUnionResult {
@@ -1054,6 +1056,7 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
             include_optional_dependencies: request.include_optional_dependencies,
             npm_fanout: request.npm_fanout,
             route: route_key.clone(),
+            target_platform: request.target_platform,
         };
         if let Some(position) = group_positions.get(&key).copied() {
             groups[position].1.push(index);
@@ -1130,7 +1133,9 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
             }
             cache
         });
-        let resolved =
+        let group_target_platform = first.target_platform;
+        let resolved = lpm_common::platform::scope_target_platform(
+            group_target_platform,
             lpm_resolver::resolve_greedy_fused_workspace_with_cache_options_policy_and_selected_events(
                 union_client,
                 roots,
@@ -1144,8 +1149,9 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
                 union_selected_tx,
                 Some(fact_cache),
                 metadata_concurrency,
-            )
-            .await;
+            ),
+        )
+        .await;
         match resolved {
             Ok(lpm_resolver::WorkspaceResolveOutcome::Projected {
                 results: projected,
@@ -2452,6 +2458,7 @@ mod tests {
             include_optional_dependencies: true,
             policy: lpm_resolver::ResolverPolicy::default(),
             selected_package_tx: None,
+            target_platform: lpm_common::platform::TargetPlatform::effective(),
         }
     }
 

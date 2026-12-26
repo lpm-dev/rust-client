@@ -4416,7 +4416,11 @@ fn print_startup_banner(info: &StartupInfo, project_dir: &Path) {
 /// there is no `package.json` (nothing to install). Returning the hash
 /// avoids re-reading package.json and lockfile when install is needed.
 fn needs_install(project_dir: &std::path::Path) -> (bool, Option<String>) {
-    let state = crate::install_state::check_install_state(project_dir);
+    let target =
+        lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir).target;
+    let state = lpm_common::platform::with_sync_target_platform(target, || {
+        crate::install_state::check_install_state(project_dir)
+    });
     match state.hash {
         // No package.json → nothing to install (not stale, just absent)
         None => (false, None),
@@ -4461,11 +4465,16 @@ fn dev_deps_freshness(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     ) {
         let global = crate::verify_deps_config::load_global_config_lenient();
-        let state = crate::install_state::check_install_state_with_content_and_config(
-            project_dir,
-            &content,
-            &global,
-        );
+        let target =
+            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
+                .target;
+        let state = lpm_common::platform::with_sync_target_platform(target, || {
+            crate::install_state::check_install_state_with_content_and_config(
+                project_dir,
+                &content,
+                &global,
+            )
+        });
         return (
             !state.up_to_date,
             crate::commands::install::InstallOmitPolicy::default(),

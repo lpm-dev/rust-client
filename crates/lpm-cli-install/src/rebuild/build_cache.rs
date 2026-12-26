@@ -982,13 +982,14 @@ pub(super) fn read_v2_graph_key_digest(package_dir: &Path) -> Option<String> {
     (node_modules_dir.join(&metadata.name) == package_dir).then_some(metadata.graph_key_digest_hex)
 }
 
-const RUNTIME_CACHE_SCHEMA: u32 = 1;
+const RUNTIME_CACHE_SCHEMA: u32 = 2;
 const RUNTIME_CACHE_MAX_BYTES: u64 = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CachedNodeRuntimeRecord {
     schema: u32,
     executable_identity: String,
+    host_context: String,
     version: String,
     modules_abi: String,
     napi: String,
@@ -1005,22 +1006,42 @@ struct ProbedNodeRuntime {
     platform: BuildPlatformFingerprint,
 }
 
-fn runtime_cache_entry_path(cache_dir: &Path, executable_identity: &str) -> PathBuf {
+fn runtime_cache_host_context(binary_header: Option<lpm_runtime::BinaryTarget>) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        std::env::consts::ARCH,
+        lpm_common::platform::translated_by_rosetta(),
+        binary_header.map_or("unknown", |t| t.arch),
+        binary_header.and_then(|t| t.libc).unwrap_or("-"),
+    )
+}
+
+fn runtime_cache_entry_path(
+    cache_dir: &Path,
+    executable_identity: &str,
+    host_context: &str,
+) -> PathBuf {
     let mut hasher = Sha256::new();
-    hasher.update(b"lpm-build-runtime-cache-v1\0");
+    hasher.update(b"lpm-build-runtime-cache-v2\0");
     hasher.update(executable_identity.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(host_context.as_bytes());
     cache_dir.join(format!("{}.json", hex::encode(hasher.finalize())))
 }
 
 fn read_cached_node_runtime(
     cache_dir: &Path,
     executable_identity: &str,
+    host_context: &str,
 ) -> Option<ProbedNodeRuntime> {
-    let path = runtime_cache_entry_path(cache_dir, executable_identity);
+    let path = runtime_cache_entry_path(cache_dir, executable_identity, host_context);
     let content =
         lpm_common::read_text_file_capped_nofollow(&path, RUNTIME_CACHE_MAX_BYTES).ok()?;
     let record: CachedNodeRuntimeRecord = serde_json::from_str(&content).ok()?;
-    if record.schema != RUNTIME_CACHE_SCHEMA || record.executable_identity != executable_identity {
+    if record.schema != RUNTIME_CACHE_SCHEMA
+        || record.executable_identity != executable_identity
+        || record.host_context != host_context
+    {
         return None;
     }
     Some(ProbedNodeRuntime {
@@ -1044,15 +1065,17 @@ fn read_cached_node_runtime(
 fn write_cached_node_runtime(
     cache_dir: &Path,
     executable_identity: &str,
+    host_context: &str,
     probed: &ProbedNodeRuntime,
 ) {
     if std::fs::create_dir_all(cache_dir).is_err() {
         return;
     }
-    let path = runtime_cache_entry_path(cache_dir, executable_identity);
+    let path = runtime_cache_entry_path(cache_dir, executable_identity, host_context);
     let record = CachedNodeRuntimeRecord {
         schema: RUNTIME_CACHE_SCHEMA,
         executable_identity: executable_identity.to_owned(),
+        host_context: host_context.to_owned(),
         version: probed.runtime.version.clone(),
         modules_abi: probed.runtime.modules_abi.clone(),
         napi: probed.runtime.napi.clone(),
@@ -1073,13 +1096,26 @@ fn apply_abi_target_env_overrides(
     platform: &mut BuildPlatformFingerprint,
 ) {
     let lookup = |name: &str| -> Option<String> {
-        environment
+        if let Some(exact) = environment.get(OsStr::new(name)) {
+            let trimmed = exact.to_string_lossy().trim().to_owned();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        let mut matches: Vec<(&OsStr, &OsStr)> = environment
             .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+            .collect();
+        matches.sort_unstable_by_key(|(key, _)| key.as_encoded_bytes());
+        matches
+            .into_iter()
             .map(|(_, value)| value.to_string_lossy().trim().to_owned())
-            .filter(|value| !value.is_empty())
+            .find(|value| !value.is_empty())
     };
-    if let Some(target_platform) = lookup("npm_config_target_platform") {
+    if let Some(target_platform) =
+        lookup("npm_config_target_platform").or_else(|| lookup("npm_config_platform"))
+    {
         platform.os = target_platform;
     }
     if let Some(target_arch) =
@@ -1087,7 +1123,9 @@ fn apply_abi_target_env_overrides(
     {
         platform.architecture = target_arch;
     }
-    if let Some(target_libc) = lookup("npm_config_target_libc") {
+    if let Some(target_libc) =
+        lookup("npm_config_target_libc").or_else(|| lookup("npm_config_libc"))
+    {
         platform.libc = target_libc;
     }
 
@@ -1119,9 +1157,15 @@ fn detect_node_runtime(
     let executable = resolve_trusted_executable("node", environment, project_dir)?;
     let binary_header =
         lpm_runtime::effective_runtime::binary_target_for_path(&executable.canonical_target);
-    if binary_header.is_some()
+    let cacheable_binary = binary_header.is_some()
+        && lpm_runtime::effective_runtime::is_self_contained_native_node_binary(
+            &executable.canonical_target,
+        );
+    let host_context = runtime_cache_host_context(binary_header);
+    if cacheable_binary
         && let Some(cache_dir) = runtime_cache_dir
-        && let Some(cached) = read_cached_node_runtime(cache_dir, &executable.identity)
+        && let Some(cached) =
+            read_cached_node_runtime(cache_dir, &executable.identity, &host_context)
     {
         return Some(cached);
     }
@@ -1191,14 +1235,14 @@ fn detect_node_runtime(
             cpu_features_hash: cpu_features_hash(),
         },
     };
-    if binary_header.is_some()
+    if cacheable_binary
         && let Some(cache_dir) = runtime_cache_dir
         && exec_path
             .canonicalize()
             .ok()
             .is_some_and(|canonical_exec| canonical_exec == executable.canonical_target)
     {
-        write_cached_node_runtime(cache_dir, &executable.identity, &probed);
+        write_cached_node_runtime(cache_dir, &executable.identity, &host_context, &probed);
     }
     Some(probed)
 }
@@ -3337,15 +3381,26 @@ mod tests {
                 cpu_features_hash: cpu_features_hash(),
             },
         };
-        write_cached_node_runtime(cache_dir.path(), "id-x64-v1", &probed);
+        write_cached_node_runtime(
+            cache_dir.path(),
+            "id-x64-v1",
+            "aarch64:true:x86_64:-",
+            &probed,
+        );
 
-        let hit = read_cached_node_runtime(cache_dir.path(), "id-x64-v1")
-            .expect("disk cache must hit on matching executable identity");
+        let hit = read_cached_node_runtime(cache_dir.path(), "id-x64-v1", "aarch64:true:x86_64:-")
+            .expect("disk cache must hit on matching executable identity and host context");
         assert_eq!(hit.platform.architecture, "x64");
         assert_eq!(hit.runtime.modules_abi, "127");
         assert!(
-            read_cached_node_runtime(cache_dir.path(), "id-x64-v2").is_none(),
+            read_cached_node_runtime(cache_dir.path(), "id-x64-v2", "aarch64:true:x86_64:-")
+                .is_none(),
             "different executable identity must miss cache"
+        );
+        assert!(
+            read_cached_node_runtime(cache_dir.path(), "id-x64-v1", "aarch64:false:aarch64:-")
+                .is_none(),
+            "different Rosetta/native host context must miss cache for universal binaries"
         );
     }
 
