@@ -330,12 +330,17 @@ impl RootProjectLifecycle {
         phase: &str,
         command: &str,
     ) -> Result<Vec<(String, String)>, LpmError> {
-        let context = lpm_runner::npm_context::NpmScriptContext::new(
-            self.package_name.as_deref(),
-            self.package_version.as_deref(),
-            project_dir,
-            &std::env::current_dir()?,
-        );
+        let invocation_dir = std::env::current_dir()?;
+        let context = lpm_runner::npm_context::NpmScriptContext::load(project_dir, &invocation_dir)
+            .unwrap_or_else(|_| {
+                lpm_runner::npm_context::NpmScriptContext::new(
+                    self.package_name.as_deref(),
+                    self.package_version.as_deref(),
+                    project_dir,
+                    &invocation_dir,
+                )
+            })
+            .without_pm_identity();
         let mut envs = context.envs(phase, command).to_vec();
         envs.push((
             crate::install_state::INSTALL_LIFECYCLE_ACTIVE_ENV.to_string(),

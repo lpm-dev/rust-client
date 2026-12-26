@@ -646,7 +646,7 @@ pub fn load_script_child_env_with_config_opts(
     let personal_overrides = vars.override_count();
     let project_overrides = vars.overrides_identity();
     mark_script_child_env(&mut vars);
-    vars.apply_npm_context(context, script_name, command);
+    vars.apply_npm_context_with_path(context, script_name, command, Some(path));
     let validate_schema = !should_skip_env_validation();
     let validator = config
         .filter(|_| validate_schema)

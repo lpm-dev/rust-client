@@ -1115,7 +1115,7 @@ pub fn run_script_with_envs_config_and_package(
         env_vars.insert_runtime(key.clone(), value.clone());
     }
     mark_script_child_env(&mut env_vars);
-    env_vars.apply_npm_context(&context, script_name, &script_cmd);
+    env_vars.apply_npm_context_with_path(&context, script_name, &script_cmd, Some(&path));
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),
@@ -1146,7 +1146,7 @@ pub fn run_script_with_envs_config_and_package(
     // Run pre-hook if it exists
     if let Some(pre_cmd) = pre_command {
         let pre_name = hooks::pre_hook_name(script_name);
-        env_vars.apply_npm_context(&context, &pre_name, pre_cmd);
+        env_vars.apply_npm_context_with_path(&context, &pre_name, pre_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
@@ -1175,7 +1175,7 @@ pub fn run_script_with_envs_config_and_package(
         }
     }
 
-    env_vars.apply_npm_context(&context, script_name, &script_cmd);
+    env_vars.apply_npm_context_with_path(&context, script_name, &script_cmd, Some(&path));
     dotenv::validate_child_env_with_trusted(
         &mut env_vars,
         validator.as_ref(),
@@ -1215,7 +1215,7 @@ pub fn run_script_with_envs_config_and_package(
     // Run post-hook if it exists
     if let Some(post_cmd) = hooks::find_post_hook(&scripts, script_name) {
         let post_name = hooks::post_hook_name(script_name);
-        env_vars.apply_npm_context(&context, &post_name, post_cmd);
+        env_vars.apply_npm_context_with_path(&context, &post_name, post_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
@@ -1359,7 +1359,7 @@ pub fn run_dev_script_with_envs_and_config(
         env_vars.insert_runtime("PORT".to_string(), default_port.to_string());
     }
     mark_script_child_env(&mut env_vars);
-    env_vars.apply_npm_context(&context, "dev", &script_cmd);
+    env_vars.apply_npm_context_with_path(&context, "dev", &script_cmd, Some(&path));
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),
@@ -1390,7 +1390,7 @@ pub fn run_dev_script_with_envs_and_config(
     // before it starts what it would at once have to end.
     let stopped = || endpoint_options.stop_requested.load(Ordering::Acquire);
     if let Some(pre_cmd) = pre_command {
-        env_vars.apply_npm_context(&context, "predev", pre_cmd);
+        env_vars.apply_npm_context_with_path(&context, "predev", pre_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
@@ -1425,7 +1425,7 @@ pub fn run_dev_script_with_envs_and_config(
         }
     }
 
-    env_vars.apply_npm_context(&context, "dev", &script_cmd);
+    env_vars.apply_npm_context_with_path(&context, "dev", &script_cmd, Some(&path));
     dotenv::validate_child_env_with_trusted(
         &mut env_vars,
         validator.as_ref(),
@@ -1464,7 +1464,7 @@ pub fn run_dev_script_with_envs_and_config(
     }
 
     if let Some(post_cmd) = hooks::find_post_hook(&scripts, "dev") {
-        env_vars.apply_npm_context(&context, "postdev", post_cmd);
+        env_vars.apply_npm_context_with_path(&context, "postdev", post_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
@@ -1783,7 +1783,7 @@ fn run_script_with_output_at_path_and_config(
         loaded.env_name.as_deref().unwrap_or("default"),
     );
     mark_script_child_env(&mut environment);
-    environment.apply_npm_context(&context, script_name, &command);
+    environment.apply_npm_context_with_path(&context, script_name, &command, Some(path));
     dotenv::prevalidate_non_brokered_env(
         &environment,
         validator.as_ref(),
@@ -1801,7 +1801,7 @@ fn run_script_with_output_at_path_and_config(
     )?;
     let pre_command = hooks::find_pre_hook(&scripts, script_name);
     if pre_command.is_some() {
-        environment.apply_npm_context(&context, script_name, &command);
+        environment.apply_npm_context_with_path(&context, script_name, &command, Some(path));
         dotenv::validate_child_env_with_trusted(
             &mut environment,
             validator.as_ref(),
@@ -1829,7 +1829,7 @@ fn run_script_with_output_at_path_and_config(
         let Some(declared_command) = declared_command else {
             continue;
         };
-        environment.apply_npm_context(&context, phase, declared_command);
+        environment.apply_npm_context_with_path(&context, phase, declared_command, Some(path));
         dotenv::validate_child_env_with_trusted(
             &mut environment,
             validator.as_ref(),
@@ -3297,12 +3297,7 @@ fn resolve_script_command_with_config_and_package(
         }
     };
 
-    let context = NpmScriptContext::new(
-        package.and_then(|pkg| pkg.name.as_deref()),
-        package.and_then(|pkg| pkg.version.as_deref()),
-        project_dir,
-        &std::env::current_dir()?,
-    );
+    let context = NpmScriptContext::from_package(package, project_dir, &std::env::current_dir()?);
 
     let task_command = lpm_config
         .and_then(|config| config.tasks.get(script_name))

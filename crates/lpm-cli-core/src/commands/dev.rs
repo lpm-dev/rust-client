@@ -1506,7 +1506,7 @@ pub async fn run(
         )?)
     };
     let requested_port = port;
-    let (port, _single_port_lease) = resolve_dev_port(port, has_services);
+    let (port, mut single_port_lease) = resolve_dev_port(port, has_services);
     if tunnel
         && !no_inspect
         && let Some(inspect_port) = inspect_port
@@ -2945,7 +2945,7 @@ pub async fn run(
     } else {
         None
     };
-    let (child_port_hint, _internal_port_lease) = if https {
+    let (child_port_hint, mut internal_port_lease) = if https {
         let (internal_port, lease) =
             find_internal_dev_port_excluding_with_lease(port, explicit_inspector_port)?;
         (internal_port, lease)
@@ -3055,6 +3055,11 @@ pub async fn run(
             return release_hosts_file_after(result, hosts_file_lease);
         }
     };
+    // Release startup port leases once the dev server has bound its listening
+    // endpoint (or endpoint discovery settled) so frameworks that pick their own
+    // port (e.g. Vite on 5173) do not keep port 3000 reserved for other sessions.
+    let _ = single_port_lease.take();
+    let _ = internal_port_lease.take();
 
     let setup_result = async {
         let mut frontends = None;
@@ -4943,7 +4948,7 @@ fn find_internal_dev_port_excluding_with_lease(
     if let Some((port, lease)) = public_port
         .checked_add(1)
         .and_then(reserve)
-        .or_else(|| reserve(3000))
+        .or_else(|| (public_port >= 3000).then(|| reserve(3000)).flatten())
     {
         return Ok((port, Some(lease)));
     }

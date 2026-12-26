@@ -170,6 +170,24 @@ pub(super) fn run_tasks_sequential(
             continue;
         }
 
+        if stop.is_some_and(ExecutionSignals::is_stopped) {
+            results.push(TaskResult {
+                name: script.clone(),
+                success: false,
+                exit_code: None,
+                phase: None,
+                duration: std::time::Duration::ZERO,
+                cached: false,
+                skipped: true,
+                failure_tail: None,
+                rerun_command: None,
+                rerun_argv: None,
+            });
+            print_task_result(results.last().unwrap());
+            failed_tasks.insert(script.clone());
+            continue;
+        }
+
         install_ui::phase_untrusted(&format!(
             "Running {}",
             lpm_common::sanitize_terminal_inline(script)

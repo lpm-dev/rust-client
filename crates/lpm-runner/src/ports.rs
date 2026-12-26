@@ -1527,10 +1527,11 @@ pub(crate) fn stop_child_process_tree(child: &mut Child, signal: i32) -> std::io
     stop_child_process_tree_within(child, signal, CHILD_STOP_GRACE, false)
 }
 
-/// Wait for an already-signaled detached process group's tree to finish cleanup
-/// within the stop grace window, then forcibly terminate any remaining descendants.
+/// Forward a stop signal to a detached `setsid` child process group and any
+/// snapshotted descendants in other groups, wait for cleanup within the grace
+/// window, then forcibly terminate any remaining descendants.
 #[cfg(unix)]
-pub(crate) fn stop_signaled_child_process_tree(
+pub(crate) fn stop_detached_child_process_tree(
     child: &mut Child,
     signal: i32,
 ) -> std::io::Result<()> {
@@ -1541,6 +1542,23 @@ pub(crate) fn stop_signaled_child_process_tree(
 /// How long a stopped command has to finish its cleanup before its remaining
 /// processes are killed.
 const CHILD_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+fn linux_pid_is_zombie_or_dead(pid: u32) -> bool {
+    let stat_path = format!("/proc/{pid}/stat");
+    let Ok(stat) =
+        lpm_common::read_text_file_capped(Path::new(&stat_path), PROC_STAT_FILE_SIZE_CAP_BYTES)
+    else {
+        return true;
+    };
+    let Some(state) = stat
+        .rsplit_once(") ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+    else {
+        return false;
+    };
+    matches!(state, "Z" | "X" | "x")
+}
 
 #[cfg(unix)]
 fn wait_for_descendants_exit_until(
@@ -1556,9 +1574,16 @@ fn wait_for_descendants_exit_until(
         return;
     }
     loop {
-        let any_alive = tracked
-            .iter()
-            .any(|&(pid, id)| process_identity_for_pid(pid).as_ref() == Some(id));
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        let any_alive = tracked.iter().any(|&(pid, id)| {
+            #[cfg(target_os = "linux")]
+            if linux_pid_is_zombie_or_dead(pid) {
+                return false;
+            }
+            process_identity_for_pid(pid).as_ref() == Some(id)
+        });
         if !any_alive {
             return;
         }
@@ -1575,28 +1600,57 @@ fn stop_child_process_tree_within(
     child: &mut Child,
     signal: i32,
     grace: std::time::Duration,
-    already_signaled: bool,
+    detached_group: bool,
 ) -> std::io::Result<()> {
     let root_pid = child.id();
     let mut snapshot = descendant_process_snapshot(root_pid);
     let deadline = std::time::Instant::now() + grace;
+    let detached_pgid = detached_group
+        .then(|| libc::pid_t::try_from(root_pid).ok())
+        .flatten();
     // A terminal Ctrl+C reaches the whole foreground process group, the
     // child included. Sending SIGINT again would read as a second Ctrl+C,
     // which many tools treat as "quit without cleaning up". A SIGINT sent to
     // LPM alone, as a process manager sends it, is still forwarded.
-    let terminal_delivered = !already_signaled
+    let terminal_delivered = !detached_group
         && signal == libc::SIGINT
         && shares_our_process_group(root_pid)
         && our_group_is_terminal_foreground();
-    if !already_signaled && !terminal_delivered {
+    if let Some(pgid) = detached_pgid {
+        // SAFETY: `child` is still unreaped, so `pgid` is our `setsid` child's group.
+        unsafe {
+            libc::kill(-pgid, signal);
+            if signal != libc::SIGKILL {
+                libc::kill(-pgid, libc::SIGCONT);
+            }
+        }
+        // Forward the graceful stop signal to any snapshotted descendant that
+        // moved into its own process group.
+        for (&pid, identity) in &snapshot.identities {
+            if pid == root_pid {
+                continue;
+            }
+            let Some(identity) = identity else {
+                continue;
+            };
+            let Ok(desc_pid) = libc::pid_t::try_from(pid) else {
+                continue;
+            };
+            // SAFETY: `getpgid` only queries process group membership.
+            let desc_pgid = unsafe { libc::getpgid(desc_pid) };
+            if desc_pgid != pgid {
+                let _ = signal_unix_pid_if_process_identity(pid, identity, signal);
+            }
+        }
+    } else if !terminal_delivered {
         signal_process_tree(root_pid, &snapshot, signal);
     }
-    let child_exited = wait_for_child_exit(child, grace)?;
+    let mut child_exited = wait_for_child_exit(child, grace)?;
     if !child_exited && terminal_delivered {
         // The SIGINT may have been sent to LPM alone; ask once more, politely.
         signal_process_tree(root_pid, &snapshot, libc::SIGTERM);
         let second_deadline = std::time::Instant::now() + grace;
-        wait_for_child_exit(child, grace)?;
+        child_exited = wait_for_child_exit(child, grace)?;
         wait_for_descendants_exit_until(root_pid, &snapshot.identities, second_deadline);
     } else {
         // Compound shell scripts (`node server.js && true`) can exit `sh` before
@@ -1604,9 +1658,19 @@ fn stop_child_process_tree_within(
         // window for captured descendants before escalating to SIGKILL.
         wait_for_descendants_exit_until(root_pid, &snapshot.identities, deadline);
     }
-    let remaining = descendant_process_snapshot(root_pid);
-    snapshot.identities.extend(remaining.identities);
-    snapshot.uncertain_descendants |= remaining.uncertain_descendants;
+    // Only rescan descendants while the root child is still unreaped; once reaped,
+    // `root_pid` may have been reused by an unrelated process.
+    if !child_exited {
+        let remaining = descendant_process_snapshot(root_pid);
+        snapshot.identities.extend(remaining.identities);
+        snapshot.uncertain_descendants |= remaining.uncertain_descendants;
+    }
+    if let Some(pgid) = detached_pgid {
+        // SAFETY: Best-effort group escalation for any remaining processes in our detached group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
     let mut failures = usize::from(snapshot.uncertain_descendants);
     for (&pid, identity) in &snapshot.identities {
         if pid == root_pid {
@@ -7705,12 +7769,34 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
 
     #[test]
     fn reserve_available_port_avoids_ports_leased_by_concurrent_startups() {
-        let (first_port, first_lease) = reserve_available_port(41_000, &[]).unwrap();
-        let (second_port, second_lease) = reserve_available_port(first_port, &[]).unwrap();
-        assert_ne!(
-            first_port, second_port,
+        let tmp = tempfile::tempdir().unwrap();
+        let lease_dir = tmp.path().join("leases");
+        let root = LpmRoot::from_dir(tmp.path().to_path_buf());
+        let first_alloc =
+            PortAllocation::acquire_for_root_and_lease_dir(root.clone(), lease_dir.clone())
+                .unwrap();
+        let first_port = find_available_port(41_000).unwrap();
+        let first_lease = first_alloc
+            .try_acquire_lease(first_port)
+            .unwrap()
+            .expect("first lease must succeed");
+        drop(first_alloc);
+        let second_alloc = PortAllocation::acquire_for_root_and_lease_dir(root, lease_dir).unwrap();
+        assert!(
+            second_alloc
+                .try_acquire_lease(first_port)
+                .unwrap()
+                .is_none(),
             "second reservation must skip the already-leased port"
         );
+        let second_port = (first_port + 1..=65535)
+            .find(|&p| loopback_port_available(p))
+            .unwrap();
+        let second_lease = second_alloc
+            .try_acquire_lease(second_port)
+            .unwrap()
+            .expect("next free port must acquire cleanly");
+        assert_ne!(first_port, second_port);
         drop((first_lease, second_lease));
     }
 }

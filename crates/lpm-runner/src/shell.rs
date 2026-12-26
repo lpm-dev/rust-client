@@ -1513,6 +1513,13 @@ fn configure_command_env(
     // Strip inherited hook vars before applying project envs so a `.env` override still works,
     // and set PATH last so `.env` cannot replace the bounded tool PATH.
     strip_inherited_env_hooks(command);
+    if envs.contains_key("npm_lifecycle_event") {
+        for (key, _) in std::env::vars_os() {
+            if crate::npm_context::is_managed_key(&key) {
+                command.env_remove(&key);
+            }
+        }
+    }
     strip_command_env_keys(command, remove_envs);
     #[cfg(unix)]
     if set_unix_pwd

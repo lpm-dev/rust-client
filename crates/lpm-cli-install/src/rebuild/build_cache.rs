@@ -875,12 +875,14 @@ pub(super) fn build_key_for_package(
         Some(&package.version),
         &package.store_path,
         &std::env::current_dir().ok()?,
-    );
+    )
+    .without_pm_identity();
     let mut phase_environments = Vec::with_capacity(package.scripts.len());
     let mut scripts = Vec::with_capacity(EXECUTED_INSTALL_PHASES.len());
     for phase in EXECUTED_INSTALL_PHASES {
         if let Some(command) = package.scripts.get(*phase) {
             context.apply(&mut build_environment, phase, command);
+            build_environment.remove(OsStr::new("npm_node_execpath"));
             phase_environments.push(hash_environment(&build_environment));
             scripts.push(BuildScriptFingerprint {
                 phase: (*phase).to_string(),

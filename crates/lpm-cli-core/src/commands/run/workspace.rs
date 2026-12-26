@@ -884,19 +884,24 @@ pub async fn run_workspace(
                     ));
                 }
                 // A dependent runs next, so it must see the refreshed copies.
-                let refreshed = settle_refresh(
-                    super::sync_injected::refresh_member_after(
-                        &ws_graph.members[idx].path,
-                        &report.succeeded_tasks(),
-                        Arc::clone(&shared_client),
-                        json_output,
+                // Skip refresh if a stop signal already arrived.
+                let refreshed = if signals.is_stopped() {
+                    false
+                } else {
+                    settle_refresh(
+                        super::sync_injected::refresh_member_after(
+                            &ws_graph.members[idx].path,
+                            &report.succeeded_tasks(),
+                            Arc::clone(&shared_client),
+                            json_output,
+                            continue_on_error,
+                        )
+                        .await,
+                        &stale_consumers,
+                        &injected_copies,
                         continue_on_error,
-                    )
-                    .await,
-                    &stale_consumers,
-                    &injected_copies,
-                    continue_on_error,
-                )?;
+                    )?
+                };
                 completed_task_states[idx] = Some(member_task_states(&report, refreshed));
                 collect_failed_task_summaries(
                     &mut failed_task_summaries,
@@ -982,19 +987,23 @@ pub async fn run_workspace(
                             )?;
                             // Before the member counts as done, so a
                             // dependent never starts on stale copies.
-                            let refreshed = settle_refresh(
-                                super::sync_injected::refresh_member_after_blocking(
-                                    &runtime,
-                                    &member_dir,
-                                    &report.succeeded_tasks(),
-                                    &client,
-                                    json_output,
+                            let refreshed = if worker_signals.is_stopped() {
+                                false
+                            } else {
+                                settle_refresh(
+                                    super::sync_injected::refresh_member_after_blocking(
+                                        &runtime,
+                                        &member_dir,
+                                        &report.succeeded_tasks(),
+                                        &client,
+                                        json_output,
+                                        continue_on_error,
+                                    ),
+                                    &stale_consumers,
+                                    &injected_copies,
                                     continue_on_error,
-                                ),
-                                &stale_consumers,
-                                &injected_copies,
-                                continue_on_error,
-                            )?;
+                                )?
+                            };
                             let identities = if !no_cache {
                                 Some(required_cache_identities(
                                     &report,
@@ -1030,6 +1039,7 @@ pub async fn run_workspace(
         }
     }
 
+    signals.check()?;
     let elapsed = start.elapsed();
     let total_succeeded = succeeded.load(Ordering::Relaxed);
     let has_failed = failed_flag.load(Ordering::Relaxed);
@@ -1077,7 +1087,6 @@ pub async fn run_workspace(
         ));
     }
 
-    signals.check()?;
     if has_failed {
         Err(LpmError::ExitCode(1))
     } else {

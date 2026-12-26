@@ -763,9 +763,8 @@ fn evaluate_non_fs_cache_contract(
     .cloned()
     .unwrap_or_default();
 
-    let script_context = lpm_runner::npm_context::NpmScriptContext::new(
-        package.as_ref().and_then(|pkg| pkg.name.as_deref()),
-        package.as_ref().and_then(|pkg| pkg.version.as_deref()),
+    let script_context = lpm_runner::npm_context::NpmScriptContext::from_package(
+        package.as_ref(),
         project_dir,
         &std::env::current_dir()?,
     );
@@ -1341,6 +1340,7 @@ fn is_portable_worktree_path_env(key: &std::ffi::OsStr) -> bool {
         "LPM_TS_RUNTIME_CACHE_DIR",
         "npm_execpath",
         "npm_node_execpath",
+        "npm_config_user_agent",
     ]
     .iter()
     .any(|name| {

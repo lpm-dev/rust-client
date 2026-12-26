@@ -387,9 +387,24 @@ fn insert_passthrough_separator_for_child_commands(args: &mut Vec<std::ffi::OsSt
                         cursor += skip;
                         continue;
                     }
-                    let sep_pos = cursor + 1;
-                    if sep_pos < args.len() && args[sep_pos] != std::ffi::OsStr::new("--") {
+                    // If an unrecognized flag appears before the command name
+                    // (e.g. `lpm exec --unknown --json`), let clap report the
+                    // error without hiding trailing `--json`.
+                    if token.to_str().is_some_and(|s| s.starts_with('-')) {
+                        return;
+                    }
+                    let mut sep_pos = cursor + 1;
+                    while sep_pos < args.len() {
+                        let trailing = args[sep_pos].as_os_str();
+                        if trailing == std::ffi::OsStr::new("--") {
+                            return;
+                        }
+                        if let Some(skip) = exec_flag_width(trailing) {
+                            sep_pos += skip;
+                            continue;
+                        }
                         args.insert(sep_pos, std::ffi::OsString::from("--"));
+                        return;
                     }
                     return;
                 }
@@ -412,9 +427,7 @@ fn insert_passthrough_separator_for_child_commands(args: &mut Vec<std::ffi::OsSt
                     let mut sep_pos = cursor + 1;
                     while sep_pos < args.len() {
                         let trailing = args[sep_pos].as_os_str();
-                        if trailing == std::ffi::OsStr::new("--")
-                            || matches!(trailing.to_str(), Some("-h" | "--help"))
-                        {
+                        if trailing == std::ffi::OsStr::new("--") {
                             return;
                         }
                         if let Some(skip) = run_file_flag_width(trailing) {
@@ -2284,6 +2297,27 @@ mod tests {
                 assert_eq!(args.args, vec!["-v", "--json"]);
             }
             _ => panic!("expected Exec command"),
+        }
+
+        let exec_trailing_lpm =
+            parse(&["lpm", "exec", "scoped-tool", "--env=release", "--scrub-env"]);
+        match exec_trailing_lpm.command {
+            Some(Commands::Exec(args)) => {
+                assert_eq!(args.command, "scoped-tool");
+                assert_eq!(args.env.as_deref(), Some("release"));
+                assert!(args.scrub_env);
+                assert!(args.args.is_empty());
+            }
+            _ => panic!("expected Exec command"),
+        }
+
+        let file_help = parse(&["lpm", "script.ts", "--help"]);
+        match file_help.command {
+            Some(Commands::RunFile(args)) => {
+                assert_eq!(args.file, "script.ts");
+                assert_eq!(args.args, vec!["--help"]);
+            }
+            _ => panic!("expected RunFile command"),
         }
 
         let file_cli = parse(&["lpm", "script.ts", "-v", "--json"]);

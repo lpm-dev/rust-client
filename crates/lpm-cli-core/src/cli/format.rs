@@ -2152,21 +2152,50 @@ fn is_suppressed_security_suggestion(flag: &str) -> bool {
             | "--insecure"
             | "--allow-new"
             | "--ignore-provenance-drift"
-            | "--ignore-provenance-drift-package"
+            | "--ignore-provenance-drift-all"
+            | "--unverified-provenance"
+            | "--unverified-provenance-all"
             | "--allow-secrets"
             | "--trust-committed-approvals"
-            | "--no-verify"
+            | "--trust-manifest-hash"
             | "--no-verify-deps"
-            | "--no-verify-integrity"
             | "--no-env-check"
             | "--no-engine-strict"
-            | "--no-audit"
+            | "--no-audit-after-install"
+            | "--no-security-summary"
+            | "--no-frozen-lockfile"
+            | "--no-provenance"
+            | "--allow-unverified"
+            | "--allow-registry-change"
+            | "--allow-ca-bootstrap"
+            | "--skip-verify"
+            | "--no-name-constraints"
             | "--force"
             | "-f"
     )
 }
 
-fn curated_npm_flag_hint(invalid_arg: &str) -> Option<&'static str> {
+fn suppressed_flag_takes_value(flag: &str) -> bool {
+    let trimmed = flag
+        .trim()
+        .trim_matches(|c| matches!(c, '[' | ']' | '\'' | '"' | '`'));
+    if trimmed.contains('=') {
+        return false;
+    }
+    matches!(
+        trimmed,
+        "--ignore-provenance-drift" | "--unverified-provenance"
+    )
+}
+
+fn curated_npm_flag_hint(invalid_arg: &str, command_path: &[&str]) -> Option<&'static str> {
+    let is_install_like = matches!(
+        command_path.first().copied(),
+        Some("install" | "i" | "add" | "ci" | "upgrade" | "update")
+    );
+    if !is_install_like {
+        return None;
+    }
     let flag = invalid_arg
         .trim()
         .split_once('=')
@@ -2199,12 +2228,15 @@ fn strip_suppressed_flags_from_usage(usage: &str) -> String {
     while idx < tokens.len() {
         let token = tokens[idx];
         if is_suppressed_security_suggestion(token) {
-            // Also drop a placeholder value token (e.g. `<PKG>`) that belonged to the stripped flag.
-            if !token.ends_with(']')
+            let bracketed_pair = token.starts_with('[')
+                && !token.ends_with(']')
                 && idx + 1 < tokens.len()
-                && tokens[idx + 1].starts_with('<')
-                && tokens[idx + 1].ends_with('>')
-            {
+                && tokens[idx + 1].ends_with(']');
+            let value_placeholder = suppressed_flag_takes_value(token)
+                && idx + 1 < tokens.len()
+                && tokens[idx + 1].trim_end_matches(']').starts_with('<')
+                && tokens[idx + 1].trim_end_matches(']').ends_with('>');
+            if bracketed_pair || value_placeholder {
                 idx += 2;
             } else {
                 idx += 1;
@@ -2337,27 +2369,27 @@ fn clap_error_kind_code(kind: clap::error::ErrorKind) -> &'static str {
 }
 
 fn clap_help_hint(error: &clap::Error, fallback: Option<&str>) -> String {
-    if let Some(invalid_arg) = clap_context_first(error, clap::error::ContextKind::InvalidArg)
-        && let Some(curated) = curated_npm_flag_hint(&invalid_arg)
-    {
-        return curated.to_owned();
-    }
     let fallback_hint = || {
         lpm_http::redact_urls_in_text(fallback.unwrap_or("Run `lpm --help` for usage."))
             .into_owned()
     };
-    let Some(usage) = clap_usage(error) else {
-        return fallback_hint();
-    };
-
-    let mut parts = usage.split_whitespace();
-    let _program = parts.next();
-    let mut command_path = Vec::new();
-    for part in parts {
-        if part.starts_with('-') || part.starts_with('[') || part.starts_with('<') {
-            break;
+    let usage = clap_usage(error);
+    let mut command_path: Vec<&str> = Vec::new();
+    if let Some(usage) = usage.as_deref() {
+        let mut parts = usage.split_whitespace();
+        let _program = parts.next();
+        for part in parts {
+            if part.starts_with('-') || part.starts_with('[') || part.starts_with('<') {
+                break;
+            }
+            command_path.push(part);
         }
-        command_path.push(part);
+    }
+
+    if let Some(invalid_arg) = clap_context_first(error, clap::error::ContextKind::InvalidArg)
+        && let Some(curated) = curated_npm_flag_hint(&invalid_arg, &command_path)
+    {
+        return curated.to_owned();
     }
 
     if command_path.is_empty() {
@@ -3652,6 +3684,20 @@ mod tests {
             !lines.contains("--no-sandbox"),
             "security-weakening flag --no-sandbox must never be suggested:\n{lines}"
         );
+        // Stripping a boolean suppressed flag from usage must preserve the positional `<COMMAND>`.
+        assert_eq!(
+            strip_suppressed_flags_from_usage("lpm exec --no-verify-deps <COMMAND>"),
+            "lpm exec <COMMAND>"
+        );
+        assert_eq!(
+            strip_suppressed_flags_from_usage(
+                "lpm install [--ignore-provenance-drift <PKG>] [PACKAGES]..."
+            ),
+            "lpm install [PACKAGES]..."
+        );
+        // Curated install-flag hints must not fire on unrelated subcommands like `lpm run`.
+        assert!(curated_npm_flag_hint("--save-exact", &["run"]).is_none());
+        assert!(curated_npm_flag_hint("--save-exact", &["install"]).is_some());
         assert!(
             lines.contains("lpm dlx"),
             "curated hint for --no-save should appear:\n{lines}"

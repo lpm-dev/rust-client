@@ -711,6 +711,16 @@ impl ChildEnv {
         phase: &str,
         command: &str,
     ) {
+        self.apply_npm_context_with_path(context, phase, command, None);
+    }
+
+    pub fn apply_npm_context_with_path(
+        &mut self,
+        context: &crate::npm_context::NpmScriptContext,
+        phase: &str,
+        command: &str,
+        path: Option<&str>,
+    ) {
         for key in crate::npm_context::KEYS {
             self.origins.release(key);
         }
@@ -726,7 +736,12 @@ impl ChildEnv {
         for key in stale_managed {
             self.origins.release(&key);
         }
-        context.apply(&mut self.vars, phase, command);
+        context.apply_with_path(
+            &mut self.vars,
+            phase,
+            command,
+            path.map(std::ffi::OsStr::new),
+        );
     }
 
     /// The schema's verdict on this environment, which the schema may

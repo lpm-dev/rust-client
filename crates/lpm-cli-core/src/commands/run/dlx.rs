@@ -553,7 +553,7 @@ async fn dlx_under_store_lock(
                     }
                     print_dlx_identity(&identity);
                     install_ui::warn_untrusted(&format!("running `{package_spec}` inherits cwd privileges; credential env vars are stripped"));
-                    let tool = super::nested_pm::ToolRun::attach(&mut command);
+                    let tool = super::nested_pm::ToolRun::attach_in_project(&mut command, Some(project_dir));
                     let result = lpm_runner::dlx::exec_built_dlx_command(command, &target.install_spec);
                     tool.report(package_spec, project_dir);
                     result?;
@@ -597,7 +597,7 @@ async fn dlx_under_store_lock(
                     let UncheckedDlx { stage, identity, mut command } = *unchecked;
                     print_dlx_identity(&identity);
                     install_ui::warn_untrusted(&format!("running `{package_spec}` inherits cwd privileges; credential env vars are stripped"));
-                    let tool = super::nested_pm::ToolRun::attach(&mut command);
+                    let tool = super::nested_pm::ToolRun::attach_in_project(&mut command, Some(project_dir));
                     let result = lpm_runner::dlx::exec_built_dlx_command(command, &target.install_spec);
                     tool.report(package_spec, project_dir);
                     // Left for the cache sweep rather than removed now, so a

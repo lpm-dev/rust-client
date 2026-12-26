@@ -61,11 +61,32 @@ fn npm_user_agent() -> String {
 
 fn npm_command_for_phase(phase: &str) -> &'static str {
     match phase {
-        "test" => "test",
-        "start" => "start",
-        "stop" => "stop",
-        "restart" => "restart",
+        "test" | "pretest" | "posttest" => "test",
+        "start" | "prestart" | "poststart" => "start",
+        "stop" | "prestop" | "poststop" => "stop",
+        "restart" | "prerestart" | "postrestart" => "restart",
+        "preinstall" | "install" | "postinstall" | "prepare" | "preprepare" | "postprepare" => {
+            "install"
+        }
         _ => "run-script",
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
@@ -80,12 +101,16 @@ fn resolve_node_execpath(path_env: Option<&std::ffi::OsStr>) -> Option<String> {
     for dir in std::env::split_paths(&paths) {
         for name in names {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate.to_string_lossy().into_owned());
             }
         }
     }
     None
+}
+
+fn is_valid_env_key_segment(segment: &str) -> bool {
+    !segment.is_empty() && !segment.contains('\0') && !segment.contains('=')
 }
 
 fn flatten_package_config(
@@ -101,6 +126,9 @@ fn flatten_package_config(
             let mut entries: Vec<_> = map.iter().collect();
             entries.sort_by_key(|(k, _)| *k);
             for (k, v) in entries {
+                if !is_valid_env_key_segment(k) {
+                    continue;
+                }
                 flatten_package_config(&format!("{prefix}_{k}"), v, out);
             }
         }
@@ -119,6 +147,7 @@ pub struct NpmScriptContext {
     manifest: PathBuf,
     invocation_dir: PathBuf,
     extra_vars: Vec<(String, String)>,
+    include_pm_identity: bool,
 }
 
 impl NpmScriptContext {
@@ -139,7 +168,17 @@ impl NpmScriptContext {
             .join("package.json"),
             invocation_dir: invocation_dir.to_path_buf(),
             extra_vars: Vec::new(),
+            include_pm_identity: true,
         }
+    }
+
+    /// Omit host- and LPM-version-specific identity variables (`npm_execpath`,
+    /// `npm_config_user_agent`) for install lifecycle / native dependency build
+    /// scripts so third-party installers and portable build cache keys stay
+    /// isolated from the LPM binary path and version.
+    pub fn without_pm_identity(mut self) -> Self {
+        self.include_pm_identity = false;
+        self
     }
 
     pub fn from_package(
@@ -157,6 +196,9 @@ impl NpmScriptContext {
             let mut config_keys: Vec<_> = pkg.config.iter().collect();
             config_keys.sort_by_key(|(k, _)| *k);
             for (key, value) in config_keys {
+                if !is_valid_env_key_segment(key) {
+                    continue;
+                }
                 flatten_package_config(
                     &format!("npm_package_config_{key}"),
                     value,
@@ -168,14 +210,19 @@ impl NpmScriptContext {
                     lpm_workspace::BinConfig::Single(path) => {
                         if let Some(name) = pkg.name.as_deref().filter(|n| !n.is_empty()) {
                             let bin_name = name.rsplit('/').next().unwrap_or(name);
-                            ctx.extra_vars
-                                .push((format!("npm_package_bin_{bin_name}"), path.clone()));
+                            if is_valid_env_key_segment(bin_name) {
+                                ctx.extra_vars
+                                    .push((format!("npm_package_bin_{bin_name}"), path.clone()));
+                            }
                         }
                     }
                     lpm_workspace::BinConfig::Map(map) => {
                         let mut entries: Vec<_> = map.iter().collect();
                         entries.sort_by_key(|(k, _)| *k);
                         for (bin_name, path) in entries {
+                            if !is_valid_env_key_segment(bin_name) {
+                                continue;
+                            }
                             ctx.extra_vars
                                 .push((format!("npm_package_bin_{bin_name}"), path.clone()));
                         }
@@ -235,13 +282,15 @@ impl NpmScriptContext {
             "INIT_CWD".to_string(),
             self.invocation_dir.to_string_lossy().into_owned(),
         ));
-        if !execpath.is_empty() {
+        if self.include_pm_identity && !execpath.is_empty() {
             out.push(("npm_execpath".to_string(), execpath));
         }
         if !node_execpath.is_empty() {
             out.push(("npm_node_execpath".to_string(), node_execpath));
         }
-        out.push(("npm_config_user_agent".to_string(), npm_user_agent()));
+        if self.include_pm_identity {
+            out.push(("npm_config_user_agent".to_string(), npm_user_agent()));
+        }
         out.push((
             "npm_command".to_string(),
             npm_command_for_phase(phase).to_string(),
@@ -257,16 +306,33 @@ impl NpmScriptContext {
         K: From<String> + AsRef<std::ffi::OsStr> + Eq + std::hash::Hash,
         V: From<String> + AsRef<std::ffi::OsStr>,
     {
-        let path_env = environment
-            .iter()
-            .find(|(k, _)| {
-                if cfg!(windows) {
-                    k.as_ref().eq_ignore_ascii_case("PATH")
-                } else {
-                    k.as_ref() == "PATH"
-                }
-            })
-            .map(|(_, v)| v.as_ref().to_os_string());
+        self.apply_with_path(environment, phase, command, None);
+    }
+
+    pub fn apply_with_path<K, V>(
+        &self,
+        environment: &mut HashMap<K, V>,
+        phase: &str,
+        command: &str,
+        path_override: Option<&std::ffi::OsStr>,
+    ) where
+        K: From<String> + AsRef<std::ffi::OsStr> + Eq + std::hash::Hash,
+        V: From<String> + AsRef<std::ffi::OsStr>,
+    {
+        let path_env = path_override
+            .map(std::ffi::OsStr::to_os_string)
+            .or_else(|| {
+                environment
+                    .iter()
+                    .find(|(k, _)| {
+                        if cfg!(windows) {
+                            k.as_ref().eq_ignore_ascii_case("PATH")
+                        } else {
+                            k.as_ref() == "PATH"
+                        }
+                    })
+                    .map(|(_, v)| v.as_ref().to_os_string())
+            });
         environment.retain(|key, _| !is_managed_key(key.as_ref()));
         environment.extend(
             self.envs_with_path(phase, command, path_env.as_deref())

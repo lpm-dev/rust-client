@@ -695,13 +695,22 @@ impl ProjectOwnershipManifest {
     }
 }
 
+const EPHEMERAL_NPM_COMPAT_LOCK_CONTENT: &[u8] =
+    b"{\"lockfileVersion\":3,\"packages\":{},\"_lpm_ephemeral_compat\":true}\n";
+
 fn is_ephemeral_npm_compat_lock(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .ok()
-        .is_some_and(|meta| meta.is_file() && meta.len() <= 256)
-        && std::fs::read_to_string(path)
-            .ok()
-            .is_some_and(|text| text.contains("\"_lpm_ephemeral_compat\":true"))
+    let Ok(mut file) = lpm_common::open_nofollow(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != EPHEMERAL_NPM_COMPAT_LOCK_CONTENT.len() as u64 {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(EPHEMERAL_NPM_COMPAT_LOCK_CONTENT.len());
+    std::io::Read::read_to_end(&mut file, &mut buf).is_ok()
+        && buf == EPHEMERAL_NPM_COMPAT_LOCK_CONTENT
 }
 
 /// Detect whether `<project>/node_modules/` carries a foreign package manager's
