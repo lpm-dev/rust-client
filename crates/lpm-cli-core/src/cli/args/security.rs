@@ -347,9 +347,25 @@ pub(crate) struct ApproveScriptsArgs {
         long,
         value_name = "SELECTOR",
         value_parser = commands::query::parse_query_selector,
-        conflicts_with_all = ["package", "global", "group"]
+        conflicts_with_all = ["package", "global", "group", "sync_committed"]
     )]
     pub(crate) query: Option<commands::query::QuerySelector>,
+
+    /// Review and ratify strict hash-pinned `lpm.trustedDependencies` committed in
+    /// `package.json` into this workstation's signed approval store.
+    #[arg(
+        long = "sync-committed",
+        conflicts_with_all = ["package", "list", "global", "group", "query"]
+    )]
+    pub(crate) sync_committed: bool,
+
+    /// Verify the committed approval manifest matches this SHA-256 hash before ratifying.
+    #[arg(
+        long = "trust-manifest-hash",
+        value_name = "SHA256",
+        requires = "sync_committed"
+    )]
+    pub(crate) trust_manifest_hash: Option<String>,
 }
 
 #[derive(Args)]

@@ -636,6 +636,34 @@ pub async fn run(
                             &format!("lpm config set {key} {}", requested.as_str()),
                         )?;
                     }
+                    lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY => {
+                        let requested = lpm_common::key_storage::KeyStorageMode::parse(value)
+                            .map_err(LpmError::Config)?;
+                        if requested == lpm_common::key_storage::KeyStorageMode::File {
+                            let root = lpm_common::LpmRoot::from_env()?;
+                            lpm_common::key_storage::check_file_key_storage_allowed_for_root(&root)
+                                .map_err(LpmError::Config)?;
+                            if lpm_auth::has_active_keychain_credentials()
+                                .map_err(LpmError::CredentialStorage)?
+                            {
+                                return Err(LpmError::Config(
+                                    "refusing to switch to `key-storage = \"file\"` while OS keychain login credentials remain active; run `lpm logout` first"
+                                        .to_string(),
+                                ));
+                            }
+                            if crate::security_approval::has_existing_keyring_signed_security_state()? {
+                                return Err(LpmError::Config(
+                                    "refusing to switch to `key-storage = \"file\"` while existing keyring-signed security state exists; unlock your OS keyring or run `lpm security repair` first"
+                                        .to_string(),
+                                ));
+                            }
+                            lpm_common::key_storage::record_sticky_mode(
+                                &root,
+                                lpm_common::key_storage::KeyStorageMode::File,
+                            )
+                            .map_err(LpmError::Config)?;
+                        }
+                    }
                     _ => {}
                 }
                 {

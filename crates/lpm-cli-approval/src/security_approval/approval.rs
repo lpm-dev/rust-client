@@ -455,6 +455,13 @@ fn ensure_project_policy_candidate_authorized(
     json_output: bool,
     source: ApprovalSource,
 ) -> Result<(), LpmError> {
+    if super::committed_approvals::try_authorize_committed_approvals_for_project(
+        project_dir,
+        current,
+    )? {
+        return Ok(());
+    }
+
     let approved = load_approved_project_policy_state(project_dir)?;
     let required_scopes = project_policy_required_scopes(current, &approved);
     if required_scopes.is_empty() {
@@ -471,8 +478,13 @@ fn ensure_project_policy_candidate_authorized(
         }
     }
     if !missing_scopes.is_empty() {
-        let message =
-            "project trust or capability state changed outside an LPM-managed approval flow";
+        let syncable_committed = missing_scopes == [ApprovalScope::TrustBulkApprove]
+            && super::committed_approvals::all_entries_strictly_hash_pinned(current);
+        let message = if syncable_committed {
+            "project trust or capability state changed outside an LPM-managed approval flow (committed hash-pinned approvals can be ratified locally with `lpm approve-scripts --sync-committed`, or trusted on clean CI runners with `lpm ci --trust-committed-approvals`)"
+        } else {
+            "project trust or capability state changed outside an LPM-managed approval flow"
+        };
         record_audit_event(
             AuditRecord::new(
                 "guarded-attempt",
@@ -497,6 +509,16 @@ fn ensure_project_policy_candidate_authorized(
                     message,
                 )?;
             }
+        } else if syncable_committed {
+            return Err(approval_required_error(
+                message,
+                missing_scopes
+                    .iter()
+                    .map(|scope| scope.as_str().to_string())
+                    .collect(),
+                Some(canonical_project_root(project_dir)),
+                Some("lpm approve-scripts --sync-committed".to_string()),
+            ));
         } else {
             return Err(approval_required_for_scopes(
                 message,

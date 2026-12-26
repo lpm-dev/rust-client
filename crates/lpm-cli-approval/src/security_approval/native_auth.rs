@@ -23,8 +23,60 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
 }
 
 #[cfg(target_os = "linux")]
-fn request_platform_approval(_prompt: &str) -> Result<bool, LpmError> {
-    run_native_auth_command(linux_native_auth_command(PKEXEC_PATHS)?)
+fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
+    use std::io::IsTerminal as _;
+
+    let file_key_storage = lpm_common::key_storage::use_file_key_storage_checked()
+        .map_err(LpmError::SecurityApprovalStore)?;
+    let has_graphical_session = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let pkexec_cmd = linux_native_auth_command(PKEXEC_PATHS);
+    let interactive_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let automated = super::helpers::is_automation(false);
+
+    if should_use_headless_linux_tty_prompt(
+        file_key_storage,
+        has_graphical_session,
+        pkexec_cmd.is_ok(),
+        interactive_tty,
+        automated,
+    ) {
+        return prompt_headless_linux_tty_confirmation(prompt);
+    }
+
+    run_native_auth_command(pkexec_cmd?)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_use_headless_linux_tty_prompt(
+    file_key_storage: bool,
+    has_graphical_session: bool,
+    has_pkexec: bool,
+    interactive_tty: bool,
+    automated: bool,
+) -> bool {
+    file_key_storage && interactive_tty && !automated && (!has_graphical_session || !has_pkexec)
+}
+
+#[cfg(target_os = "linux")]
+fn prompt_headless_linux_tty_confirmation(prompt: &str) -> Result<bool, LpmError> {
+    use std::io::Write as _;
+
+    let mut stderr = std::io::stderr().lock();
+    writeln!(
+        stderr,
+        "LPM security approval (headless file key storage):\n  {prompt}"
+    )?;
+    write!(stderr, "Type `yes` to approve (anything else cancels): ")?;
+    stderr.flush()?;
+    drop(stderr);
+
+    let mut line = String::new();
+    let bytes = std::io::stdin().read_line(&mut line)?;
+    if bytes == 0 {
+        return Ok(false);
+    }
+    Ok(line.trim().eq_ignore_ascii_case("yes"))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -40,7 +92,9 @@ const PKEXEC_PATHS: &[&str] = &[
 #[cfg(any(target_os = "linux", test))]
 fn linux_native_auth_command(candidates: &[&str]) -> Result<std::process::Command, LpmError> {
     let program = candidates.iter().find(|path| trusted_native_auth_program(std::path::Path::new(path)))
-        .ok_or_else(|| LpmError::NativeApproval("native security approval requires an administrator-owned polkit pkexec executable in a system directory".into()))?;
+        .ok_or_else(|| LpmError::NativeApproval(
+            "native security approval requires an administrator-owned polkit pkexec executable in a system directory (on headless Linux, configure `lpm config set key-storage file` or `LPM_KEY_STORAGE=file` for interactive TTY confirmation, or use `lpm ci --trust-committed-approvals` in CI)".into()
+        ))?;
     let mut command = std::process::Command::new(program);
     command.arg("/bin/true");
     Ok(command)
@@ -760,5 +814,39 @@ mod windows_runtime_apartment_tests {
             ro_uninitialize();
             ro_uninitialize();
         });
+    }
+}
+
+#[cfg(test)]
+mod headless_linux_tty_tests {
+    use super::should_use_headless_linux_tty_prompt;
+
+    #[test]
+    fn headless_tty_prompt_requires_explicit_file_key_storage_and_interactive_tty() {
+        assert!(should_use_headless_linux_tty_prompt(
+            true, false, false, true, false
+        ));
+        assert!(should_use_headless_linux_tty_prompt(
+            true, true, false, true, false
+        ));
+        assert!(should_use_headless_linux_tty_prompt(
+            true, false, true, true, false
+        ));
+        assert!(
+            !should_use_headless_linux_tty_prompt(false, false, false, true, false),
+            "must never fall back to TTY when key-storage=file is not configured"
+        );
+        assert!(
+            !should_use_headless_linux_tty_prompt(true, true, true, true, false),
+            "desktop session with pkexec should still use pkexec"
+        );
+        assert!(
+            !should_use_headless_linux_tty_prompt(true, false, false, false, false),
+            "non-TTY stdin/stderr must fail closed"
+        );
+        assert!(
+            !should_use_headless_linux_tty_prompt(true, false, false, true, true),
+            "CI/automation mode must fail closed"
+        );
     }
 }

@@ -19,6 +19,7 @@ pub mod git_directory;
 pub mod global_fs;
 pub mod integrity;
 pub mod json_edit;
+pub mod key_storage;
 pub mod known_projects;
 pub mod local_target;
 pub mod lpm_json;

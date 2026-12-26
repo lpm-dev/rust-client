@@ -9,6 +9,7 @@
 mod approval;
 pub use approval::check_runtime_sigstore_posture;
 mod audit;
+mod committed_approvals;
 mod firewall_bypass;
 mod helpers;
 mod managed_policy;
@@ -69,6 +70,13 @@ pub use approval::{
     ensure_runtime_trust_policy_excludes_authorized, resolve_runtime_block_exotic_subdeps,
     resolve_runtime_trust_policy, resolve_runtime_trust_policy_ignore_after,
 };
+pub use committed_approvals::{
+    CommittedApprovalEntry, CommittedApprovalScope, CommittedApprovalsSummary,
+    canonical_committed_approvals_hash, current_committed_approval_scope,
+    inspect_project_committed_approvals, managed_policy_trusts_committed_approvals,
+    normalize_manifest_hash, scope_committed_approval_options,
+    validate_committed_approvals_for_scope,
+};
 pub use firewall_bypass::{
     FirewallBypassAdded, FirewallBypassApproval, FirewallBypassCommit, FirewallBypassRequests,
     approve_firewall_bypass_rules, bypass_expired_before_save_error,
@@ -104,6 +112,9 @@ pub use posture::{
 };
 pub use project_state::authorized_capability_user_bound;
 pub use signed_store::repair_security_state;
+pub use signed_store::{
+    has_existing_keyring_signed_security_state, has_existing_signed_security_state,
+};
 pub use types::ManagedProtectionAction;
 #[allow(unused_imports)]
 pub use types::{

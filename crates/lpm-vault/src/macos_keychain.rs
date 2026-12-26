@@ -575,7 +575,7 @@ enum KeychainStorageError {
     )]
     MissingEntitlement,
     #[error(
-        "the macOS Data Protection Keychain is locked or native env approval is unavailable in this session; retry from an interactive macOS login, or unlock a locked login Keychain with `security unlock-keychain ~/Library/Keychains/login.keychain-db`"
+        "the macOS Data Protection Keychain is locked or native env approval is unavailable in this session; retry from an unlocked interactive macOS graphical login (over SSH or headless CI, `security unlock-keychain` only unlocks the legacy login keychain and does not unlock the Data Protection Keychain — use `LPM_TOKEN` for registry auth or headless Linux `key-storage = \"file\"`)"
     )]
     InteractionNotAllowed,
     #[error(
