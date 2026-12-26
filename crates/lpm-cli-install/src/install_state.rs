@@ -1893,6 +1893,7 @@ fn check_recorded_install_state(
         || !store_keys_current(cached_hash_file)
         || !install_script_rules_current(cached_hash_file)
         || !workspace_links_current(cached_hash_file, project_dir)
+        || !strict_hoist_current(cached_hash_file, project_dir, pkg_content)
         || !unshared_packages_current(cached_hash_file, project_dir, pkg_content, || {
             project_dir.join(lpm_lockfile::LOCKFILE_NAME).exists()
         })
@@ -2000,6 +2001,27 @@ fn unshared_packages_current(
         .lines()
         .find_map(|line| line.strip_prefix("u:"));
     crate::unshared_packages::record_is_current(recorded, project_dir, manifest, has_own_lockfile)
+}
+
+fn strict_hoist_current(install_hash: &str, project_dir: &Path, manifest: &str) -> bool {
+    let Some(recorded) = install_hash
+        .lines()
+        .find_map(|line| line.strip_prefix("h:"))
+    else {
+        return false;
+    };
+    let global = lpm_cli_config::GlobalConfig::load();
+    let expected = if crate::linker_config::resolve_effective_strict_hoist_from_bytes(
+        crate::linker_config::current_strict_hoist_override(),
+        manifest,
+        &global,
+        project_dir,
+    ) {
+        "strict"
+    } else {
+        "fallback"
+    };
+    recorded == expected
 }
 
 fn project_uses_other_virtual_store(project_dir: &Path, selected: lpm_store::StoreVersion) -> bool {
@@ -2762,6 +2784,7 @@ fn try_mtime_fast_path_with_options(
         || !store_keys_current(content)
         || !install_script_rules_current(content)
         || !workspace_links_current(content, project_dir)
+        || !strict_hoist_current(content, project_dir, pkg_content)
         || !unshared_packages_current(content, project_dir, pkg_content, || {
             lock_path.parent() == Some(project_dir)
         })
@@ -3353,6 +3376,20 @@ fn write_install_hash_with_metadata(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .unwrap_or_default();
+    let global_cfg = lpm_cli_config::GlobalConfig::load();
+    let strict_hoist_tag = if crate::linker_config::resolve_effective_strict_hoist_from_bytes(
+        crate::linker_config::current_strict_hoist_override(),
+        &manifest,
+        &global_cfg,
+        project_dir,
+    ) {
+        "strict"
+    } else {
+        "fallback"
+    };
+    content.push_str("h:");
+    content.push_str(strict_hoist_tag);
+    content.push('\n');
     content.push_str("u:");
     content.push_str(&crate::unshared_packages::install_record(
         project_dir,

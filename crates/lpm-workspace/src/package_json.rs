@@ -1297,6 +1297,12 @@ pub struct LpmConfig {
     #[serde(default)]
     pub linker: Option<String>,
 
+    /// When `true`, disables the hidden private fallback directory
+    /// `node_modules/.lpm/node_modules/` so packages can only resolve
+    /// explicitly declared dependencies and peers.
+    #[serde(default, rename = "strictHoist")]
+    pub strict_hoist: Option<bool>,
+
     /// Packages trusted to run lifecycle scripts (postinstall, etc).
     ///
     /// Schema migration: this field accepts BOTH the legacy `Vec<String>` form

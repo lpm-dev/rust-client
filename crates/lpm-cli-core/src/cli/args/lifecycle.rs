@@ -145,6 +145,16 @@ pub(crate) struct InstallArgs {
     #[arg(long, conflicts_with = "strict_peer_dependencies")]
     pub(crate) no_strict_peer_dependencies: bool,
 
+    /// Disable the hidden private fallback `node_modules/.lpm/node_modules/`
+    /// so packages can only resolve explicitly declared dependencies and peers.
+    #[arg(long, conflicts_with = "no_strict_hoist")]
+    pub(crate) strict_hoist: bool,
+
+    /// Keep the hidden private fallback `node_modules/.lpm/node_modules/`
+    /// enabled for this install, overriding project, `.npmrc`, or user config.
+    #[arg(long, conflicts_with = "strict_hoist")]
+    pub(crate) no_strict_hoist: bool,
+
     /// Override the minimumReleaseAge cooldown for this install only.
     /// Accepts `<N>m` (minutes), `<N>h` (hours), `<N>d` (days), or plain `<N>` seconds.
     /// Use `0` to disable the cooldown for this invocation; any other

@@ -278,6 +278,7 @@ impl StorePolicyKey {
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct LinkMaterializationKey {
+    virtual_store_root: std::path::PathBuf,
     store_policy: StorePolicyKey,
     graph_key: Arc<lpm_store::v2::GraphKey>,
 }
@@ -1201,6 +1202,7 @@ impl WorkspaceMaterializationCoordinator {
         let target_instance_id = target.instance_id;
         let graph_key = plan.graph_key_for(&target)?;
         let key = LinkMaterializationKey {
+            virtual_store_root: plan.virtual_store_root.clone(),
             store_policy: StorePolicyKey::from_store(&store),
             graph_key,
         };
@@ -1295,6 +1297,7 @@ impl WorkspaceMaterializationCoordinator {
                 let target_instance_id = target.instance_id;
                 let graph_key = plan.graph_key_for(&target)?;
                 let key = LinkMaterializationKey {
+                    virtual_store_root: plan.virtual_store_root.clone(),
                     store_policy: store_policy.clone(),
                     graph_key,
                 };

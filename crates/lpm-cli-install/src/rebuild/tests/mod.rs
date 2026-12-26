@@ -76,6 +76,7 @@ fn rebuild_store_version_recognizes_v3_package_paths() {
     let root = Path::new("/lpm/store");
     let version = rebuild_store_version(
         Path::new("/lpm/store/v3/links/pkg/node_modules/pkg"),
+        Path::new("/project"),
         &root.join("v3"),
         &root.join("v2"),
         Some("graph"),
@@ -90,6 +91,7 @@ fn rebuild_store_version_recognizes_default_v2_package_paths() {
     let root = Path::new("/lpm/store");
     let version = rebuild_store_version(
         Path::new("/lpm/store/v2/links/pkg/node_modules/pkg"),
+        Path::new("/project"),
         &root.join("v3"),
         &root.join("v2"),
         Some("graph"),
@@ -104,6 +106,7 @@ fn rebuild_store_version_rejects_graph_identity_outside_virtual_stores() {
     let root = Path::new("/lpm/store");
     let error = rebuild_store_version(
         Path::new("/unexpected/links/pkg/node_modules/pkg"),
+        Path::new("/project"),
         &root.join("v3"),
         &root.join("v2"),
         Some("graph"),
@@ -118,6 +121,7 @@ fn rebuild_store_version_keeps_legacy_packages_on_default_cache_namespace() {
     let root = Path::new("/lpm/store");
     let version = rebuild_store_version(
         Path::new("/lpm/store/v1/pkg"),
+        Path::new("/project"),
         &root.join("v3"),
         &root.join("v2"),
         None,

@@ -1295,7 +1295,7 @@ fn discover_prune_inputs(
     #[cfg(all(test, unix))]
     let mut project_scans = 0usize;
     if analysis == PruneAnalysis::Available {
-        for project in &projects {
+        for project in projects.iter() {
             collect_project_link_roots_for_stores(project, &links_roots, &mut root_link_dirs)?;
             #[cfg(all(test, unix))]
             {
@@ -1550,7 +1550,7 @@ fn compute_prune(
     for &index in &orphan_link_indices {
         orphan_link_set[index] = true;
     }
-    let mut object_referenced_segments: HashSet<&str> = HashSet::with_capacity(
+    let mut object_referenced_segments: HashSet<String> = HashSet::with_capacity(
         all_link_entries
             .len()
             .saturating_sub(orphan_link_indices.len()),
@@ -1560,10 +1560,10 @@ fn compute_prune(
             continue;
         }
         if let Some(segment) = &entry.object_segment {
-            object_referenced_segments.insert(segment.as_str());
+            object_referenced_segments.insert(segment.clone());
         }
     }
-    let live_graph_keys = if build_full_plan {
+    let mut live_graph_keys: HashSet<String> = if build_full_plan {
         all_link_entries
             .iter()
             .enumerate()
@@ -1574,27 +1574,42 @@ fn compute_prune(
         HashSet::new()
     };
 
-    let mut object_entries_total = 0usize;
-    let mut object_entries_orphaned_count = 0usize;
-    let mut object_entries_orphaned = Vec::new();
     let objects = v2_store.object_dirs_for_prune()?;
     let complete_objects = objects
         .iter()
         .map(|(_, segment)| segment.as_str())
         .collect::<HashSet<_>>();
+
+    // Retain store objects referenced by project-local virtual stores
+    // (`<project>/node_modules/.lpm/<key>/.lpm-link-meta.json`).
+    let mut visited_local_stores = HashSet::new();
+    for project in projects.iter() {
+        collect_project_local_store_references(
+            project,
+            v2_store,
+            &complete_objects,
+            &mut visited_local_stores,
+            &mut object_referenced_segments,
+            build_full_plan.then_some(&mut live_graph_keys),
+        );
+    }
+
+    let mut object_entries_total = 0usize;
+    let mut object_entries_orphaned_count = 0usize;
+    let mut object_entries_orphaned = Vec::new();
     let orphaned_link_paths: HashSet<&Path> =
         link_entries_orphaned.iter().map(PathBuf::as_path).collect();
     let mut adopted_objects_to_promote = Vec::new();
     for segment in &object_referenced_segments {
-        if complete_objects.contains(segment) {
+        if complete_objects.contains(segment.as_str()) {
             continue;
         }
-        let Some(adopted_link_dir) = v2_store.adopted_link_dir_for_segment(segment) else {
+        let Some(adopted_link_dir) = v2_store.adopted_link_dir_for_segment(segment.as_str()) else {
             return Err(LpmError::Store("cache prune: a retained package references a missing or incomplete source object; repair the store before pruning".into()));
         };
         object_entries_total += 1;
         if build_full_plan && orphaned_link_paths.contains(adopted_link_dir.as_path()) {
-            adopted_objects_to_promote.push((*segment).to_owned());
+            adopted_objects_to_promote.push(segment.clone());
         }
     }
     for (object_dir, segment) in objects {
@@ -1707,6 +1722,75 @@ fn prune_inspection_error(path: &Path, error: std::io::Error) -> LpmError {
         "cache prune: cannot inspect {}: {error}; no pruning plan is safe with unreadable state",
         path.display()
     ))
+}
+
+fn collect_project_local_store_references(
+    project: &Path,
+    v2_store: &V2Store,
+    complete_objects: &HashSet<&str>,
+    visited_stores: &mut HashSet<PathBuf>,
+    referenced_segments: &mut HashSet<String>,
+    mut live_graph_keys: Option<&mut HashSet<String>>,
+) {
+    let local_lpm = project.join("node_modules").join(".lpm");
+    let manifest_path = local_lpm.join(".manifest.json");
+    let resolved_store = lpm_common::read_file_capped(&manifest_path, 16 * 1024 * 1024)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| {
+            value
+                .get("virtual_store_rel")
+                .and_then(|v| v.as_str())
+                .map(|rel| {
+                    if rel.is_empty() || rel == "." {
+                        local_lpm.clone()
+                    } else {
+                        local_lpm.join(rel)
+                    }
+                })
+        })
+        .unwrap_or(local_lpm);
+    let Ok(canonical_store) = resolved_store.canonicalize() else {
+        return;
+    };
+    if !visited_stores.insert(canonical_store.clone()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&canonical_store) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || name_str == "node_modules" {
+            continue;
+        }
+        let Ok(meta) = lpm_store::v2::LinkMeta::read_from(&entry.path()) else {
+            continue;
+        };
+        if !meta.linked_directory {
+            let segment = meta
+                .object_path
+                .strip_prefix("objects/")
+                .unwrap_or(&meta.object_path)
+                .trim_end_matches('/');
+            if !segment.is_empty()
+                && (complete_objects.contains(segment)
+                    || v2_store.adopted_link_dir_for_segment(segment).is_some())
+            {
+                referenced_segments.insert(segment.to_owned());
+            }
+        }
+        if let Some(keys) = live_graph_keys.as_deref_mut() {
+            keys.insert(meta.graph_key_digest_hex);
+        }
+    }
 }
 
 fn collect_project_link_roots_for_stores(

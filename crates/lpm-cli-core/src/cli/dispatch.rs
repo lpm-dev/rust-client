@@ -1553,6 +1553,8 @@ async fn async_main(
                 strict_integrity,
                 strict_peer_dependencies,
                 no_strict_peer_dependencies,
+                strict_hoist,
+                no_strict_hoist,
                 min_release_age,
                 min_release_age_exclude,
                 resolution_mode,
@@ -1598,6 +1600,11 @@ async fn async_main(
                     (false, true) => Some(false),
                     _ => None,
                 };
+            let cli_strict_hoist = match (strict_hoist, no_strict_hoist) {
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                _ => None,
+            };
             let omit_policy = install_omit_policy_from_cli(&omit, prod);
             if save_dev && omit_policy.dev {
                 return Err(lpm_common::LpmError::Usage {
@@ -1931,7 +1938,10 @@ async fn async_main(
                 before_cutoff_nanos,
             };
 
-            let installed = if packages.is_empty() {
+            let installed = lpm_cli_install::linker_config::scope_strict_hoist_override(
+                cli_strict_hoist,
+                async {
+                    if packages.is_empty() {
                 let manifest_declares_workspaces = match lpm_workspace::read_package_json(
                     &cwd.join("package.json"),
                 )
@@ -2217,7 +2227,9 @@ async fn async_main(
                     add_options,
                 )
                 .await
-            };
+                }
+            })
+            .await;
             installed?;
             // Refreshes listed scripts run inside the install left to it.
             commands::run::refresh_left_by_installs(client, &cwd, cli.json).await
@@ -4129,6 +4141,8 @@ async fn async_main(
                 strict_integrity,
                 strict_peer_dependencies,
                 no_strict_peer_dependencies,
+                strict_hoist,
+                no_strict_hoist,
                 min_release_age,
                 min_release_age_exclude,
                 resolution_mode,
@@ -4163,6 +4177,11 @@ async fn async_main(
                     (false, true) => Some(false),
                     _ => None,
                 };
+            let cli_strict_hoist = match (strict_hoist, no_strict_hoist) {
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                _ => None,
+            };
             let omit_policy = install_omit_policy_from_cli(&omit, prod);
 
             if !cli.json {
@@ -4301,7 +4320,9 @@ async fn async_main(
                 }
             }
 
-            let ci_install_future = async {
+            let ci_install_future = lpm_cli_install::linker_config::scope_strict_hoist_override(
+                cli_strict_hoist,
+                async {
                 if recursive_install {
                     Box::pin(commands::install::run_recursive_workspace_install(
                         client,
@@ -4417,7 +4438,8 @@ async fn async_main(
                     })
                     .await
                 }
-            };
+            },
+            );
             let installed = if let Some(scope) = committed_scope {
                 security_approval::scope_committed_approval_options(scope, ci_install_future).await
             } else {

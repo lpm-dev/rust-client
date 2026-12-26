@@ -1914,7 +1914,11 @@ pub(super) async fn run_empty_dependency_install_phase(
             store_version,
             object_integrity_policy,
         );
-        lpm_linker::v2::link_packages_v2(project_dir, Vec::new(), &store, linker_mode, None)?;
+        let strict_hoist =
+            crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir);
+        let plan = lpm_linker::v2::link_v2_prepare(project_dir, Vec::new(), &store, linker_mode)?
+            .with_strict_hoist(strict_hoist);
+        lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, &store, None)?;
     } else {
         match linker_mode {
             lpm_linker::LinkerMode::Isolated => {

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -126,7 +128,8 @@ pub fn project_compatibility_bins_ready(project_dir: &Path, bin_names: &[String]
     if expected_bin_names.is_empty() {
         return true;
     }
-    let Ok(compatibility_root) = project_compatibility_root(project_dir).canonicalize() else {
+    let (virtual_store_root, _) = super::project_store::resolve_virtual_store_root(project_dir);
+    let Ok(project_store_root) = virtual_store_root.canonicalize() else {
         return false;
     };
     let bin_dir = project_dir.join("node_modules").join(".bin");
@@ -134,7 +137,7 @@ pub fn project_compatibility_bins_ready(project_dir: &Path, bin_names: &[String]
         bin_dir
             .join(bin_name)
             .canonicalize()
-            .is_ok_and(|real| real.starts_with(&compatibility_root))
+            .is_ok_and(|real| real.starts_with(&project_store_root))
     })
 }
 

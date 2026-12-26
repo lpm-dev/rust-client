@@ -122,6 +122,11 @@ pub(super) struct WorkspaceProjectStateTransaction {
     project_dir: PathBuf,
     backup_root: Option<PathBuf>,
     moved_paths: Vec<MovedPath>,
+    /// When `project_dir` hosts a shared workspace virtual store at
+    /// `<workspace_root>/node_modules/.lpm/`, we back up and restore only the
+    /// non-`.lpm` entries of `<workspace_root>/node_modules/` so concurrent
+    /// workspace members never lose the shared virtual store mid-install.
+    preserved_shared_nm_backup: Option<PathBuf>,
     file_snapshots: Vec<FileSnapshot>,
     dot_lpm_existed: bool,
     finalized: bool,
@@ -181,21 +186,59 @@ impl WorkspaceProjectStateTransaction {
             project_dir: project_dir.to_path_buf(),
             backup_root: None,
             moved_paths: Vec::with_capacity(3),
+            preserved_shared_nm_backup: None,
             file_snapshots,
             dot_lpm_existed,
             finalized: false,
         };
-        let lpm_root = lpm_common::LpmRoot::from_env().map_err(std::io::Error::other)?;
-        lpm_store::CopyOwners::of(&lpm_root)
-            .keeping_id(project_dir, || {
-                transaction.move_to_backup("node_modules", "node_modules")
-            })
-            .map_err(std::io::Error::other)?;
+        let (virtual_store_root, is_shared_workspace) =
+            lpm_linker::v2::resolve_virtual_store_root(project_dir);
+        let hosts_shared_virtual_store = is_shared_workspace
+            && lpm_workspace::is_same_directory(
+                &virtual_store_root,
+                &lpm_linker::v2::project_virtual_store_root(project_dir),
+            );
+        if hosts_shared_virtual_store {
+            transaction.backup_shared_workspace_node_modules_entries()?;
+        } else {
+            let lpm_root = lpm_common::LpmRoot::from_env().map_err(std::io::Error::other)?;
+            lpm_store::CopyOwners::of(&lpm_root)
+                .keeping_id(project_dir, || {
+                    transaction.move_to_backup("node_modules", "node_modules")
+                })
+                .map_err(std::io::Error::other)?;
+        }
         for (relative, backup_name) in [(".lpm/wrappers", "wrappers"), (".lpm/hoisted", "hoisted")]
         {
             transaction.move_to_backup(relative, backup_name)?;
         }
         Ok(transaction)
+    }
+
+    fn backup_shared_workspace_node_modules_entries(&mut self) -> std::io::Result<()> {
+        let nm = self.project_dir.join("node_modules");
+        let entries = match std::fs::read_dir(&nm) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let backup_dir = self.reserve_backup_root()?.join("shared-nm-entries");
+        std::fs::create_dir_all(&backup_dir)?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == ".lpm" {
+                continue;
+            }
+            let src = entry.path();
+            let dst = backup_dir.join(&name);
+            if let Err(error) = std::fs::rename(&src, &dst)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
+        }
+        self.preserved_shared_nm_backup = Some(backup_dir);
+        Ok(())
     }
 
     fn move_to_backup(&mut self, relative: &str, backup_name: &str) -> std::io::Result<()> {
@@ -259,6 +302,30 @@ impl WorkspaceProjectStateTransaction {
 
     fn rollback_inner(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
+        if let Some(backup_dir) = self.preserved_shared_nm_backup.as_deref() {
+            let nm = self.project_dir.join("node_modules");
+            if let Ok(entries) = std::fs::read_dir(&nm) {
+                for entry in entries.flatten() {
+                    if entry.file_name() == ".lpm" {
+                        continue;
+                    }
+                    if let Err(error) = remove_if_present(&entry.path()) {
+                        errors.push(format!(
+                            "failed to remove replacement {}: {error}",
+                            entry.path().display()
+                        ));
+                    }
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(backup_dir) {
+                for entry in entries.flatten() {
+                    let dst = nm.join(entry.file_name());
+                    if let Err(error) = std::fs::rename(entry.path(), &dst) {
+                        errors.push(format!("failed to restore {}: {error}", dst.display()));
+                    }
+                }
+            }
+        }
         for moved in self.moved_paths.iter().rev() {
             if let Err(error) = remove_if_present(&moved.original) {
                 errors.push(format!(

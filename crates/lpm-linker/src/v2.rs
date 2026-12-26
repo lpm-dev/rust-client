@@ -63,8 +63,8 @@ use std::sync::Arc;
 
 use lpm_common::LpmError;
 use lpm_store::v2::{
-    DepLink, ExtractedObject, GraphKey, LinkEntryRequest, LinkMetaPlatform,
-    LinkedDirectoryEntryRequest, LinkerModeTag, PlatformTuple, Store, VerifiedObjectIntegrity,
+    DepLink, ExtractedObject, GraphKey, LinkMetaPlatform, LinkerModeTag, PlatformTuple, Store,
+    VerifiedObjectIntegrity,
 };
 
 use crate::validation::is_safe_node_modules_entry_name as is_safe_root_link_name;
@@ -81,18 +81,25 @@ pub use bin_shims::{
 };
 mod compat_island;
 mod keymap;
+pub mod project_store;
 mod reconcile;
 
 use self::bin_shims::create_bin_links_v2;
+use self::compat_island::CompatibilityLinks;
 pub use self::compat_island::project_compatibility_bins_ready;
-use self::compat_island::{create_project_compatibility_links, normalize_compatibility_bin_names};
 use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};
+pub use self::project_store::{
+    PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME, PROJECT_VIRTUAL_STORE_DIR,
+    ProjectOwnershipManifest, detect_foreign_package_manager, link_dir_in, link_package_dir_in,
+    project_hidden_node_modules_dir, project_link_dir, project_link_package_dir,
+    project_manifest_path, project_virtual_store_root, resolve_virtual_store_root,
+};
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;
 use self::reconcile::{
     cleanup_v1_state, create_root_symlinks, create_self_ref, ensure_node_modules_dir_with_status,
-    ensure_real_dir, reconcile_project_node_modules,
+    ensure_real_dir,
 };
 
 /// One LinkTarget plus the source SRI needed to resolve its v2 object
@@ -137,6 +144,14 @@ pub struct V2Target {
 /// as the contract for callers (tests, non-event-driven install paths)
 /// that don't want to thread per-pkg dispatch.
 pub struct LinkPlanV2 {
+    /// Owning project directory whose `node_modules/` gets root symlinks, `.bin/`,
+    /// and `.lpm/.manifest.json`.
+    pub project_dir: PathBuf,
+    /// Owning virtual store root (`<project>/node_modules/.lpm` for standalone
+    /// projects, `<workspace_root>/node_modules/.lpm` for owned workspace members).
+    pub virtual_store_root: PathBuf,
+    /// True when `virtual_store_root` is shared across workspace members.
+    pub is_shared_workspace_store: bool,
     /// Targets after [`ensure_peer_context`] resolved any missing
     /// peer-context (lockfile fast-path fallback). The same slice
     /// downstream phases iterate.
@@ -156,11 +171,19 @@ pub struct LinkPlanV2 {
     /// re-derive a key after prepare (none today, but the plan is
     /// authoritative).
     pub linker_mode: LinkerMode,
-    compatibility_bin_names: Vec<String>,
-    reused_link_keys: std::sync::Mutex<HashSet<String>>,
+    /// When `true`, disables the hidden private fallback directory
+    /// `<project>/node_modules/.lpm/node_modules/`.
+    pub strict_hoist: bool,
 }
 
 impl LinkPlanV2 {
+    /// Configure whether the hidden private fallback directory
+    /// (`node_modules/.lpm/node_modules/`) is disabled.
+    pub fn with_strict_hoist(mut self, strict_hoist: bool) -> Self {
+        self.strict_hoist = strict_hoist;
+        self
+    }
+
     /// Return the exact materialization key derived for `target`.
     pub fn graph_key_for(&self, target: &V2Target) -> Result<Arc<GraphKey>, LpmError> {
         self.key_map.get_for(target).cloned().ok_or_else(|| {
@@ -171,31 +194,15 @@ impl LinkPlanV2 {
         })
     }
 
-    /// Build a [`lpm_store::v2::FusedLinkSpec`] for `target` when eligible for
-    /// fused cold extraction straight into `links/<graph-key>/`.
+    /// Project-local virtual store entries materialize directly into
+    /// `<project>/node_modules/.lpm/<graph-key>/` from `~/.lpm/store/v2/objects/<sri>/`,
+    /// so global `links/<graph-key>/` cold fusion is disabled.
     pub fn fused_link_spec_for(
         &self,
-        target: &V2Target,
-        store: &Store,
+        _target: &V2Target,
+        _store: &Store,
     ) -> Result<Option<lpm_store::v2::FusedLinkSpec>, LpmError> {
-        if target.target.materialization != Materialization::CasBacked
-            || target.target.patch_fingerprint.is_some()
-        {
-            return Ok(None);
-        }
-        let Some(graph_key) = self.key_map.get_for(target) else {
-            return Ok(None);
-        };
-        let deps = collect_dep_links(target, &self.key_map)?;
-        let spec = lpm_store::v2::FusedLinkSpec {
-            graph_key: Arc::clone(graph_key),
-            deps,
-            platform: Arc::clone(&self.meta_platform),
-        };
-        if !store.can_fuse_cold_extract(&spec) {
-            return Ok(None);
-        }
-        Ok(Some(spec))
+        Ok(None)
     }
 
     /// Are all targets ready for the event-driven path? True iff every
@@ -308,7 +315,7 @@ pub fn link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_na
     link_packages_v2_with_plan(project_dir, plan, store, self_package_name)
 }
 
-fn link_packages_v2_with_plan(
+pub fn link_packages_v2_with_plan(
     project_dir: &Path,
     plan: LinkPlanV2,
     store: &Store,
@@ -410,7 +417,7 @@ pub fn finalize_existing_link_entries_with_authoritative_peer_context_and_compat
     finalize_existing_link_entries_with_plan(project_dir, plan, store, self_package_name)
 }
 
-fn finalize_existing_link_entries_with_plan(
+pub fn finalize_existing_link_entries_with_plan(
     project_dir: &Path,
     plan: LinkPlanV2,
     store: &Store,
@@ -564,12 +571,12 @@ enum PeerContextMode {
 }
 
 fn link_v2_prepare_inner(
-    _project_dir: &Path,
+    project_dir: &Path,
     targets: Vec<V2Target>,
     store: &Store,
     linker_mode: LinkerMode,
     peer_context: PeerContextMode,
-    compatibility_bin_names: &[String],
+    _compatibility_bin_names: &[String],
     graph_key_cache: Option<&GraphKeyCache>,
 ) -> Result<LinkPlanV2, LpmError> {
     // Top-level linker-stage span. Visible in Tracy with
@@ -594,14 +601,18 @@ fn link_v2_prepare_inner(
         cpu: platform.cpu.clone(),
         libc: platform.libc.clone(),
     });
+    let (virtual_store_root, is_shared_workspace_store) =
+        project_store::resolve_virtual_store_root(project_dir);
     Ok(LinkPlanV2 {
+        project_dir: project_dir.to_path_buf(),
+        virtual_store_root,
+        is_shared_workspace_store,
         augmented_targets,
         key_map,
         platform,
         meta_platform,
         linker_mode,
-        compatibility_bin_names: normalize_compatibility_bin_names(compatibility_bin_names),
-        reused_link_keys: std::sync::Mutex::new(HashSet::new()),
+        strict_hoist: false,
     })
 }
 
@@ -693,15 +704,14 @@ fn link_v2_one_inner(
     post_stage: Option<PostStageHook<'_>>,
     force_restage: bool,
 ) -> Result<(MaterializedPackage, bool, lpm_store::v2::LinkEntryTimings), LpmError> {
-    // Per-package span. Records name+version so Tracy can attribute
-    // time to specific slow packages.
     let _span = tracing::info_span!(
         "linker.one",
         name = %target.target.name,
         version = %target.target.version,
     )
     .entered();
-    let entry = populate_one_inner(
+    let entry = project_store::populate_project_link_entry(
+        &plan.virtual_store_root,
         target,
         store,
         &plan.key_map,
@@ -709,63 +719,33 @@ fn link_v2_one_inner(
         post_stage,
         force_restage,
     )?;
-    #[cfg(target_os = "linux")]
-    if !plan.compatibility_bin_names.is_empty() {
-        if !entry.freshly_populated {
-            plan.reused_link_keys
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(entry.key.dir_name().to_string());
-        } else if force_restage {
-            plan.reused_link_keys
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(entry.key.dir_name());
-        }
-    }
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),
         name: target.target.name.clone(),
         version: target.target.version.clone(),
         analysis_source: None,
-        destination: store.paths().link_package_dir(&entry.key),
+        destination: project_store::link_package_dir_in(&plan.virtual_store_root, &entry.key),
     };
     Ok((mat, entry.freshly_populated, entry.timings))
 }
 
-/// Fast warm-index check for a single `V2Target` under `ObjectIntegrityPolicy::Source`.
-///
-/// Returns `Ok(Some((materialized, timings)))` when the target's `links/<key>/`
-/// entry is already verified via `store.try_warm_link_hit`, allowing callers to
-/// skip both `objects/<sri>/` prevalidation and full `link_v2_one` dispatch.
+/// Fast warm check for a single `V2Target` already materialized inside
+/// `plan.virtual_store_root`.
 pub fn link_v2_try_warm_hit(
     plan: &LinkPlanV2,
     target: &V2Target,
     store: &Store,
 ) -> Result<Option<(MaterializedPackage, lpm_store::v2::LinkEntryTimings)>, LpmError> {
-    if target.target.materialization != Materialization::CasBacked
-        || target.target.patch_fingerprint.is_some()
-    {
-        return Ok(None);
-    }
-    let Some(key) = plan.key_map.get_for(target) else {
-        return Ok(None);
-    };
-    if !store.has_warm_link_candidate(key) {
-        return Ok(None);
-    }
-    let deps = collect_dep_links(target, &plan.key_map)?;
     let start = std::time::Instant::now();
-    let Some((_link_dir, pkg_dir)) = store.try_warm_link_hit(key, &target.source_sri, &deps) else {
+    let Some(pkg_dir) = project_store::try_warm_project_link_hit(
+        &plan.virtual_store_root,
+        target,
+        store,
+        &plan.key_map,
+    )?
+    else {
         return Ok(None);
     };
-    #[cfg(target_os = "linux")]
-    if !plan.compatibility_bin_names.is_empty() {
-        plan.reused_link_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.dir_name().to_string());
-    }
     let elapsed_ms = start.elapsed().as_millis();
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),
@@ -853,36 +833,37 @@ pub fn refresh_links_after_package_mutation(
     plan: &LinkPlanV2,
     store: &Store,
 ) -> Result<usize, LpmError> {
-    let compatibility_links = create_project_compatibility_links(
-        project_dir,
-        &plan.augmented_targets,
-        store,
-        &plan.key_map,
-        &plan.compatibility_bin_names,
-        true,
-        None,
-    )?;
+    let empty_compat = CompatibilityLinks::default();
     create_root_symlinks(
         project_dir,
+        &plan.virtual_store_root,
         &plan.augmented_targets,
         store,
         &plan.key_map,
-        &compatibility_links,
+        &empty_compat,
         false,
+    )?;
+    project_store::reconcile_hidden_fallback_node_modules(
+        &plan.virtual_store_root,
+        &plan.augmented_targets,
+        &plan.key_map,
+        plan.linker_mode,
+        plan.strict_hoist,
+        !plan.is_shared_workspace_store,
     )?;
     create_bin_links_v2(
         project_dir,
+        &plan.virtual_store_root,
         &plan.augmented_targets,
         store,
         &plan.key_map,
-        &compatibility_links,
+        &empty_compat,
     )
 }
 
-/// Refresh only the project compatibility copies, root symlinks, and `.bin` shims
-/// affected by the mutated link package directories. Returns `Ok(None)` when no
-/// direct package or compatibility entry was affected so callers keep the prior
-/// `.bin` count without re-scanning all direct manifests.
+/// Refresh only the root symlinks and `.bin` shims affected by mutated link
+/// package directories. Returns `Ok(None)` when no direct package was affected
+/// so callers keep the prior `.bin` count without re-scanning all direct manifests.
 pub fn refresh_links_after_mutated_packages(
     project_dir: &Path,
     plan: &LinkPlanV2,
@@ -893,7 +874,7 @@ pub fn refresh_links_after_mutated_packages(
         return Ok(None);
     }
 
-    let links_root = store.paths().links_root();
+    let links_root = plan.virtual_store_root.as_path();
     let canonical_links_root = links_root.canonicalize().ok();
     let mut mutated_canonical: HashSet<PathBuf> =
         HashSet::with_capacity(mutated_package_dirs.len());
@@ -903,7 +884,6 @@ pub fn refresh_links_after_mutated_packages(
         }
     }
 
-    let mut mutated_keys: HashSet<&str> = HashSet::with_capacity(mutated_package_dirs.len());
     let mut any_direct_mutated = false;
     let mut canonical_scratch = PathBuf::with_capacity(
         canonical_links_root
@@ -912,14 +892,17 @@ pub fn refresh_links_after_mutated_packages(
     );
 
     for v2t in &plan.augmented_targets {
+        if !reconcile::is_direct(&v2t.target) {
+            continue;
+        }
         let Some(key) = plan.key_map.get_for(v2t) else {
             continue;
         };
-        let package_dir = store.paths().link_package_dir(key);
+        let package_dir = project_store::link_package_dir_in(links_root, key);
         let matched = mutated_package_dirs.contains(package_dir.as_path())
             || (!mutated_canonical.is_empty()
                 && canonical_links_root.as_ref().is_some_and(|canonical_root| {
-                    let Ok(rel) = package_dir.strip_prefix(&links_root) else {
+                    let Ok(rel) = package_dir.strip_prefix(links_root) else {
                         return false;
                     };
                     canonical_scratch.clear();
@@ -928,43 +911,20 @@ pub fn refresh_links_after_mutated_packages(
                     mutated_canonical.contains(canonical_scratch.as_path())
                 }));
         if matched {
-            mutated_keys.insert(key.dir_name());
-            if reconcile::is_direct(&v2t.target) {
-                any_direct_mutated = true;
-            }
+            any_direct_mutated = true;
+            break;
         }
     }
 
-    if mutated_keys.is_empty() {
-        return Ok(None);
-    }
-
-    let (compatibility_links, compat_changed) =
-        compat_island::refresh_project_compatibility_links_for_mutations(
-            project_dir,
-            &plan.augmented_targets,
-            store,
-            &plan.key_map,
-            &plan.compatibility_bin_names,
-            &mutated_keys,
-        )?;
-    if compat_changed {
-        create_root_symlinks(
-            project_dir,
-            &plan.augmented_targets,
-            store,
-            &plan.key_map,
-            &compatibility_links,
-            false,
-        )?;
-    }
-    if compat_changed || any_direct_mutated {
+    if any_direct_mutated {
+        let empty_compat = CompatibilityLinks::default();
         let bin_count = create_bin_links_v2(
             project_dir,
+            links_root,
             &plan.augmented_targets,
             store,
             &plan.key_map,
-            &compatibility_links,
+            &empty_compat,
         )?;
         Ok(Some(bin_count))
     } else {
@@ -977,12 +937,9 @@ fn link_v2_finalize_inner(
     plan: &LinkPlanV2,
     store: &Store,
     self_package_name: Option<&str>,
-    refresh_compatibility_copies: bool,
+    _refresh_compatibility_copies: bool,
     flush_warm_index: bool,
 ) -> Result<LinkV2FinalizeResult, LpmError> {
-    // Finalize-stage span. Nested sub-stages below split root /
-    // bin / self-ref so the Tracy breakdown shows which phase
-    // dominates for a given install.
     let _span = tracing::info_span!(
         "linker.finalize",
         target_count = plan.augmented_targets.len(),
@@ -993,56 +950,69 @@ fn link_v2_finalize_inner(
     let (_nm, fresh_node_modules) = ensure_node_modules_dir_with_status(project_dir)?;
     cleanup_v1_state(project_dir)?;
     if !fresh_node_modules {
-        reconcile_project_node_modules(project_dir, augmented_slice, self_package_name, true)?;
-    }
-    let reconcile_ms = stage_timer.elapsed().as_millis();
-    let stage_timer = std::time::Instant::now();
-    let compatibility_links = {
-        let _s = tracing::info_span!("linker.finalize.compatibility").entered();
-        let reused_guard = plan
-            .reused_link_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let warm_keys = (!refresh_compatibility_copies).then_some(&*reused_guard);
-        create_project_compatibility_links(
+        project_store::reconcile_project_node_modules_with_ownership(
             project_dir,
             augmented_slice,
-            store,
+            self_package_name,
+        )?;
+    }
+    if !plan.is_shared_workspace_store {
+        let active_keys: HashSet<&str> = augmented_slice
+            .iter()
+            .filter_map(|v2t| plan.key_map.get_for(v2t).map(|k| k.dir_name()))
+            .collect();
+        project_store::prune_stale_project_store_entries(&plan.virtual_store_root, &active_keys)?;
+    }
+    let reconcile_ms = stage_timer.elapsed().as_millis();
+
+    let stage_timer = std::time::Instant::now();
+    let _hidden_fallback_count = {
+        let _s = tracing::info_span!("linker.finalize.hidden_fallback").entered();
+        project_store::reconcile_hidden_fallback_node_modules(
+            &plan.virtual_store_root,
+            augmented_slice,
             &plan.key_map,
-            &plan.compatibility_bin_names,
-            refresh_compatibility_copies,
-            warm_keys,
+            plan.linker_mode,
+            plan.strict_hoist,
+            !plan.is_shared_workspace_store,
         )?
     };
     let compatibility_ms = stage_timer.elapsed().as_millis();
+
+    let empty_compat = CompatibilityLinks::default();
     let stage_timer = std::time::Instant::now();
     let symlinked = {
         let _s = tracing::info_span!("linker.finalize.root_symlinks").entered();
         create_root_symlinks(
             project_dir,
+            &plan.virtual_store_root,
             augmented_slice,
             store,
             &plan.key_map,
-            &compatibility_links,
+            &empty_compat,
             fresh_node_modules,
         )?
     };
     let root_symlinks_ms = stage_timer.elapsed().as_millis();
+
     let stage_timer = std::time::Instant::now();
     let bin_count = {
         let _s = tracing::info_span!("linker.finalize.bin_shims").entered();
         create_bin_links_v2(
             project_dir,
+            &plan.virtual_store_root,
             augmented_slice,
             store,
             &plan.key_map,
-            &compatibility_links,
+            &empty_compat,
         )?
     };
     let bin_shims_ms = stage_timer.elapsed().as_millis();
+
     if flush_warm_index {
         store.flush_warm_link_index();
     }
+
     let self_referenced = if let Some(self_name) = self_package_name {
         let claimed = augmented_slice.iter().any(|v2t| {
             reconcile::root_link_names(&v2t.target)
@@ -1053,6 +1023,17 @@ fn link_v2_finalize_inner(
     } else {
         false
     };
+
+    project_store::write_project_ownership_manifest(
+        project_dir,
+        &plan.virtual_store_root,
+        augmented_slice,
+        &plan.key_map,
+        self_package_name,
+        plan.linker_mode,
+        plan.strict_hoist,
+    )?;
+
     Ok(LinkV2FinalizeResult {
         symlinked,
         bin_count,
@@ -1533,85 +1514,15 @@ fn collect_dep_links(v2t: &V2Target, key_map: &KeyMap) -> Result<Vec<DepLink>, L
     Ok(deps)
 }
 
-fn populate_one_inner(
-    v2t: &V2Target,
-    store: &Store,
-    key_map: &KeyMap,
-    meta_platform: &Arc<LinkMetaPlatform>,
-    post_stage: Option<PostStageHook<'_>>,
-    force_restage: bool,
-) -> Result<PopulatedEntry, LpmError> {
-    let key = key_map.get_for(v2t).cloned().ok_or_else(|| {
-        LpmError::Store(format!(
-            "virtual-store linker: missing graph key for {}@{} (key map pre-pass failed)",
-            v2t.target.name, v2t.target.version
-        ))
-    })?;
-
-    if v2t.target.materialization == Materialization::LinkedDirectory {
-        let entry = store.populate_linked_directory_entry(LinkedDirectoryEntryRequest {
-            graph_key: key.clone(),
-            source_sri: v2t.source_sri.clone(),
-            directory: v2t.target.store_path.clone(),
-            platform: Arc::clone(meta_platform),
-        })?;
-        return Ok(PopulatedEntry {
-            key,
-            freshly_populated: entry.freshly_populated,
-            timings: entry.timings,
-        });
-    }
-
-    let object_dir = store.paths().object_dir(&v2t.source_sri)?;
-    let deps = collect_dep_links(v2t, key_map)?;
-
-    let request = LinkEntryRequest {
-        graph_key: key.clone(),
-        source_sri: v2t.source_sri.clone(),
-        object_dir,
-        deps,
-        platform: Arc::clone(meta_platform),
-    };
-    let entry = match (
-        force_restage,
-        v2t.fresh_object.as_ref(),
-        v2t.verified_object_integrity.as_ref(),
-        post_stage,
-    ) {
-        (true, _, _, Some(hook)) => store.repopulate_link_entry_with_post_stage(request, hook)?,
-        (false, Some(object), _, Some(hook)) => {
-            store.populate_link_entry_with_fresh_object_and_post_stage(request, object, hook)?
-        }
-        (_, Some(object), _, None) => {
-            store.populate_link_entry_with_fresh_object(request, object)?
-        }
-        (false, None, Some(digest), Some(hook)) => {
-            store.populate_link_entry_with_verified_object_and_post_stage(request, digest, hook)?
-        }
-        (_, None, Some(digest), None) => {
-            store.populate_link_entry_with_verified_object(request, digest)?
-        }
-        (false, None, None, Some(hook)) => {
-            store.populate_link_entry_with_post_stage(request, hook)?
-        }
-        (_, None, None, None) => store.populate_link_entry(request)?,
-    };
-    Ok(PopulatedEntry {
-        key,
-        freshly_populated: entry.freshly_populated,
-        timings: entry.timings,
-    })
-}
-
 fn existing_link_entry_packages(
     plan: &LinkPlanV2,
-    store: &Store,
+    _store: &Store,
 ) -> Result<Vec<MaterializedPackage>, LpmError> {
-    let links_root = store.paths().links_root();
-    ensure_real_dir(&links_root, "links root")?;
-    let open_links_root = lpm_common::OpenRealDir::open_ambient(&links_root).map_err(|e| {
+    let links_root = plan.virtual_store_root.as_path();
+    ensure_real_dir(links_root, "project-local virtual store root")?;
+    let open_links_root = lpm_common::OpenRealDir::open_ambient(links_root).map_err(|e| {
         LpmError::Store(format!(
-            "virtual-store linker: failed to open links root at {}: {e}",
+            "project-local virtual store: failed to open links root at {}: {e}",
             links_root.display()
         ))
     })?;
@@ -1620,17 +1531,17 @@ fn existing_link_entry_packages(
     for v2t in &plan.augmented_targets {
         let key = plan.key_map.get_for(v2t).ok_or_else(|| {
             LpmError::Store(format!(
-                "virtual-store linker: missing graph key for {}@{} during existing-link validation",
+                "project-local virtual store: missing graph key for {}@{} during existing-link validation",
                 v2t.target.name, v2t.target.version
             ))
         })?;
-        let package_dir = store.paths().link_package_dir(key);
+        let package_dir = project_store::link_package_dir_in(links_root, key);
         if v2t.target.materialization == Materialization::LinkedDirectory {
             ensure_existing_linked_directory(&package_dir, &v2t.target)?;
         } else {
             ensure_existing_link_package_dir(
                 &open_links_root,
-                &links_root,
+                links_root,
                 &package_dir,
                 &v2t.target.name,
                 &v2t.target.version,

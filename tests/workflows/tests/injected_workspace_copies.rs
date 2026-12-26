@@ -141,12 +141,24 @@ fn a_dependency_marked_injected_is_installed_from_a_copy_of_the_member() {
             );
 
             let installed = installed_at(&project, "packages/app", "@fixture/lib");
-            assert!(
-                under(
+            let member_source = std::fs::canonicalize(project.path().join("packages/lib")).unwrap();
+            let app_virtual_store =
+                std::fs::canonicalize(project.path().join("packages/app/node_modules/.lpm")).ok();
+            let root_virtual_store =
+                std::fs::canonicalize(project.path().join("node_modules/.lpm")).ok();
+            let in_virtual_store = app_virtual_store
+                .as_deref()
+                .is_some_and(|root| under(&installed, root))
+                || root_virtual_store
+                    .as_deref()
+                    .is_some_and(|root| under(&installed, root))
+                || under(
                     &installed,
-                    &std::fs::canonicalize(project.store_dir()).unwrap()
-                ),
-                "{context}: app's lib is a copy in the store, not {}",
+                    &std::fs::canonicalize(project.store_dir()).unwrap(),
+                );
+            assert!(
+                in_virtual_store && !under(&installed, &member_source),
+                "{context}: app's lib is a copy in the virtual store, not {}",
                 installed.display()
             );
             assert_eq!(require(&project, "packages/app", "@fixture/lib"), "first");

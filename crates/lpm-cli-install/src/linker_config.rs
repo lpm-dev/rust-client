@@ -268,6 +268,131 @@ pub fn resolve_effective_linker_from_bytes(
     resolve_effective_linker(cli_override, &pkg, cfg, project_dir)
 }
 
+tokio::task_local! {
+    static SCOPED_STRICT_HOIST_OVERRIDE: Option<bool>;
+}
+
+std::thread_local! {
+    static SYNC_STRICT_HOIST_OVERRIDE: std::cell::Cell<Option<Option<bool>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scope a CLI `--strict-hoist` / `--no-strict-hoist` override for an async install.
+pub async fn scope_strict_hoist_override<F: std::future::Future>(
+    override_val: Option<bool>,
+    fut: F,
+) -> F::Output {
+    SCOPED_STRICT_HOIST_OVERRIDE.scope(override_val, fut).await
+}
+
+/// Scope a CLI `--strict-hoist` / `--no-strict-hoist` override synchronously
+/// (e.g. inside `tokio::task::spawn_blocking` or the sync fast-lane check).
+pub fn with_sync_strict_hoist_override<R>(override_val: Option<bool>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<Option<bool>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SYNC_STRICT_HOIST_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = SYNC_STRICT_HOIST_OVERRIDE.with(|cell| cell.replace(Some(override_val)));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Current CLI `--strict-hoist` / `--no-strict-hoist` override in this scope, if any.
+pub fn current_strict_hoist_override() -> Option<bool> {
+    if let Some(sync_val) = SYNC_STRICT_HOIST_OVERRIDE.with(|cell| cell.get()) {
+        return sync_val;
+    }
+    SCOPED_STRICT_HOIST_OVERRIDE
+        .try_with(|val| *val)
+        .ok()
+        .flatten()
+}
+
+/// Resolve whether the hidden private fallback `node_modules/.lpm/node_modules/`
+/// is disabled (`true` = strict isolation, no fallback; `false` = default fallback).
+///
+/// Precedence:
+/// 1. CLI `--strict-hoist` / `--no-strict-hoist`
+/// 2. `package.json > lpm > strictHoist` (project, then owning workspace root)
+/// 3. `.npmrc` `hoist=false|true` (project / user / global / `NPM_CONFIG_HOIST`)
+/// 4. `~/.lpm/config.toml > strict-hoist`
+/// 5. Default `false` (hidden private fallback enabled)
+pub fn resolve_effective_strict_hoist(
+    cli_override: Option<bool>,
+    pkg: Option<&PackageJson>,
+    cfg: &GlobalConfig,
+    project_dir: &Path,
+) -> bool {
+    if let Some(val) = cli_override {
+        return val;
+    }
+    if let Some(val) = pkg
+        .and_then(|p| p.lpm.as_ref())
+        .and_then(|l| l.strict_hoist)
+    {
+        return val;
+    }
+    if let Some((_, Some(ws))) =
+        crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+        && let Some(val) = ws.root_package.lpm.as_ref().and_then(|l| l.strict_hoist)
+    {
+        return val;
+    }
+    if let Ok(Some((location, root_pkg))) =
+        lpm_workspace::find_workspace_location_with_package(project_dir)
+        && location.undeclared_project.is_none()
+        && !lpm_workspace::is_same_directory(&location.root, project_dir)
+        && let Some(val) = root_pkg.lpm.as_ref().and_then(|l| l.strict_hoist)
+    {
+        return val;
+    }
+    let home = lpm_common::npm_home_dir();
+    if let Some(raw_hoist) =
+        lpm_registry::NpmrcConfig::read_setting(project_dir, home.as_deref(), "hoist")
+    {
+        if raw_hoist.eq_ignore_ascii_case("false") {
+            return true;
+        }
+        if raw_hoist.eq_ignore_ascii_case("true") {
+            return false;
+        }
+    }
+    if let Some(val) = cfg.get_bool("strict-hoist") {
+        return val;
+    }
+    false
+}
+
+/// Resolve `strict_hoist` from raw `package.json` text bytes.
+pub fn resolve_effective_strict_hoist_from_bytes(
+    cli_override: Option<bool>,
+    pkg_content: &str,
+    cfg: &GlobalConfig,
+    project_dir: &Path,
+) -> bool {
+    let pkg: Option<PackageJson> =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(pkg_content)).ok();
+    resolve_effective_strict_hoist(cli_override, pkg.as_ref(), cfg, project_dir)
+}
+
+/// Resolve `strict_hoist` for `project_dir` using the active CLI scope,
+/// `project_dir/package.json`, `.npmrc`, and global config.
+pub fn resolve_effective_strict_hoist_for_project(project_dir: &Path) -> bool {
+    let cli_override = current_strict_hoist_override();
+    if let Some(val) = cli_override {
+        return val;
+    }
+    let pkg_content = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .unwrap_or_default();
+    let cfg = GlobalConfig::load();
+    resolve_effective_strict_hoist_from_bytes(None, &pkg_content, &cfg, project_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

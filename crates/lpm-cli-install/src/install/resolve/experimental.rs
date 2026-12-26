@@ -655,6 +655,8 @@ pub(in crate::install) async fn run(
             let v2_targets = build_v2_targets(project_dir, &install_packages, &link_targets)?;
             stage_timings.v2_targets_ms = v2_targets_start.elapsed().as_millis();
             let v2_prepare_start = Instant::now();
+            let strict_hoist =
+                crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir);
             let plan =
                 lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
                     project_dir,
@@ -662,7 +664,8 @@ pub(in crate::install) async fn run(
                     store_v2,
                     linker_mode,
                     compatibility_bin_names,
-                )?;
+                )?
+                .with_strict_hoist(strict_hoist);
             stage_timings.v2_prepare_ms = v2_prepare_start.elapsed().as_millis();
             let v2_index_start = Instant::now();
             let target_by_key =

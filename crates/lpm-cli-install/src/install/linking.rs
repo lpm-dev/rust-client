@@ -555,6 +555,8 @@ pub(super) fn refresh_links_after_patches(
         return Ok(None);
     }
 
+    let strict_hoist =
+        crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir);
     let prepared;
     let plan = if let Some(plan) = plan {
         plan
@@ -567,6 +569,7 @@ pub(super) fn refresh_links_after_patches(
                 linker_mode,
                 compatibility_bin_names,
             )?
+            .with_strict_hoist(strict_hoist)
         } else {
             lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
                 project_dir,
@@ -575,6 +578,7 @@ pub(super) fn refresh_links_after_patches(
                 linker_mode,
                 compatibility_bin_names,
             )?
+            .with_strict_hoist(strict_hoist)
         };
         &prepared
     };
@@ -601,25 +605,33 @@ pub(super) fn relink_bins_after_lifecycle_build(
             object_integrity_policy,
         );
         let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
-        if authoritative_peer_context {
-            lpm_linker::v2::finalize_existing_link_entries_with_authoritative_peer_context_and_compatibility_bin_names(
+        let strict_hoist =
+            crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir);
+        let plan = if authoritative_peer_context {
+            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
                 project_dir,
                 v2_targets,
                 &store_v2,
                 linker_mode,
-                self_package_name,
                 compatibility_bin_names,
             )?
+            .with_strict_hoist(strict_hoist)
         } else {
-            lpm_linker::v2::finalize_existing_link_entries_with_compatibility_bin_names(
+            lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
                 project_dir,
                 v2_targets,
                 &store_v2,
                 linker_mode,
-                self_package_name,
                 compatibility_bin_names,
             )?
-        }
+            .with_strict_hoist(strict_hoist)
+        };
+        lpm_linker::v2::finalize_existing_link_entries_with_plan(
+            project_dir,
+            plan,
+            &store_v2,
+            self_package_name,
+        )?
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {
@@ -861,30 +873,34 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
     require_locked_applied: bool,
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
+    let strict_hoist =
+        crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir);
     if current_patches.is_empty()
         || !v2_targets
             .iter()
             .any(|t| t.target.patch_fingerprint.is_some())
     {
-        let link_result = if authoritative_peer_context {
-            lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
+        let plan = if authoritative_peer_context {
+            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
                 project_dir,
                 v2_targets,
                 store_v2,
                 linker_mode,
-                package_name,
                 compatibility_bin_names,
             )?
+            .with_strict_hoist(strict_hoist)
         } else {
-            lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
+            lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
                 project_dir,
                 v2_targets,
                 store_v2,
                 linker_mode,
-                package_name,
                 compatibility_bin_names,
             )?
+            .with_strict_hoist(strict_hoist)
         };
+        let link_result =
+            lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, store_v2, package_name)?;
         return Ok((link_result, SealedV2PatchCounts::new()));
     }
 
@@ -904,6 +920,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
             linker_mode,
             compatibility_bin_names,
         )?
+        .with_strict_hoist(strict_hoist)
     } else {
         lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
             project_dir,
@@ -912,6 +929,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
             linker_mode,
             compatibility_bin_names,
         )?
+        .with_strict_hoist(strict_hoist)
     };
 
     let target_total = plan.augmented_targets.len();

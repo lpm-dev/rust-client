@@ -25,6 +25,7 @@ const KNOWN_SCALAR_KEYS: &[&str] = &[
     "verify-deps-before-run",
     "resolution-mode",
     "linker",
+    "strict-hoist",
     "key-storage",
     "workspace-concurrency",
     "force-security-floor",
@@ -68,6 +69,7 @@ const ALL_SUGGESTABLE_KEYS: &[&str] = &[
     "verify-deps-before-run",
     "resolution-mode",
     "linker",
+    "strict-hoist",
     "key-storage",
     "workspace-concurrency",
     "force-security-floor",
@@ -204,6 +206,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
         "resolution-mode" => lpm_resolver::ResolutionMode::parse_str(value).is_ok(),
         "engine-strict"
         | "strict-peer-dependencies"
+        | "strict-hoist"
         | "auto-install-peers"
         | "audit-after-install"
         | "force-security-floor"

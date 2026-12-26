@@ -5,11 +5,59 @@ pub(crate) fn allowed_project_reads(spec: &SandboxSpec) -> Vec<PathBuf> {
     if spec.read_project_full {
         return vec![spec.project_dir.clone()];
     }
-    let mut paths = project_reads_with_capacity(&spec.project_dir, spec.secret_read_allow.len());
+    let mut paths =
+        project_reads_with_capacity(&spec.project_dir, spec.secret_read_allow.len() + 2);
+    if has_project_local_virtual_store(&spec.project_dir)
+        && let Some(link_nm) =
+            own_project_local_link_node_modules(&spec.project_dir, &spec.package_dir)
+    {
+        paths.push(link_nm);
+    }
     paths.extend_from_slice(&spec.secret_read_allow);
     paths.sort_unstable();
     paths.dedup();
     paths
+}
+
+fn has_project_local_virtual_store(project_dir: &Path) -> bool {
+    project_dir
+        .join("node_modules")
+        .join(".lpm")
+        .join(".manifest.json")
+        .is_file()
+}
+
+/// If `package_dir` lives inside `<root>/node_modules/.lpm/<key>/node_modules/<pkg>`
+/// (either the project's own or an owning workspace root's `.lpm/`), return
+/// `<root>/node_modules/.lpm/<key>/node_modules` so the script can traverse
+/// its own declared dependency symlinks without exposing sibling `<other-key>` entries.
+fn own_project_local_link_node_modules(project_dir: &Path, package_dir: &Path) -> Option<PathBuf> {
+    let extract = |base: &Path, target: &Path| -> Option<PathBuf> {
+        let rest = target.strip_prefix(base).ok()?;
+        let mut comps = rest.components();
+        let std::path::Component::Normal(key) = comps.next()? else {
+            return None;
+        };
+        let std::path::Component::Normal(nm) = comps.next()? else {
+            return None;
+        };
+        (nm == "node_modules").then(|| base.join(key).join("node_modules"))
+    };
+    let canon_pkg = std::fs::canonicalize(package_dir).ok();
+    for ancestor in project_dir.ancestors() {
+        let store_root = ancestor.join("node_modules").join(".lpm");
+        if let Some(found) = extract(&store_root, package_dir) {
+            return Some(found);
+        }
+        if let (Some(canon_root), Some(canon_pkg)) = (
+            std::fs::canonicalize(&store_root).ok(),
+            canon_pkg.as_deref(),
+        ) && let Some(found) = extract(&canon_root, canon_pkg)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// What a sandboxed script may read of the project at `project_dir` without
@@ -25,7 +73,18 @@ pub fn project_reads(project_dir: &Path) -> Vec<PathBuf> {
 
 fn project_reads_with_capacity(project_dir: &Path, additional: usize) -> Vec<PathBuf> {
     let mut paths = Vec::with_capacity(12 + additional);
-    paths.push(project_dir.join("node_modules"));
+    if has_project_local_virtual_store(project_dir) {
+        // Under the project-local virtual store (`node_modules/.lpm/`), never
+        // grant recursive read access to `node_modules/`, which would expose
+        // sibling packages in `node_modules/.lpm/<other-key>/`. Declared
+        // dependencies come from `SandboxSpec::dependency_read_dirs`.
+        let bin_dir = project_dir.join("node_modules").join(".bin");
+        if bin_dir.is_dir() {
+            paths.push(bin_dir);
+        }
+    } else {
+        paths.push(project_dir.join("node_modules"));
+    }
     paths.extend(lpm_common::project_package_dirs(project_dir));
     if let Ok(entries) = std::fs::read_dir(project_dir) {
         for entry in entries.flatten() {
@@ -84,5 +143,65 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(project_reads(root), expected);
+    }
+
+    #[test]
+    fn project_local_virtual_store_withholds_whole_node_modules_and_sibling_packages() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let store_root = root.join("node_modules/.lpm");
+        let own_nm = store_root.join("evil@1.0.0+aaaaaaaaaaaaaaaa/node_modules");
+        let own_pkg = own_nm.join("evil");
+        let sibling_pkg = store_root.join("sibling@1.0.0+bbbbbbbbbbbbbbbb/node_modules/sibling");
+        let bin_dir = root.join("node_modules/.bin");
+        for dir in [&own_pkg, &sibling_pkg, &bin_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(store_root.join(".manifest.json"), r#"{"schema_version":1}"#).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+
+        let spec = crate::SandboxSpec {
+            package_dir: own_pkg,
+            project_dir: root.to_path_buf(),
+            package_name: "evil".into(),
+            package_version: "1.0.0".into(),
+            store_root: root.join("store"),
+            home_dir: root.join("home"),
+            tmpdir: root.join("tmp"),
+            read_project_full: false,
+            secret_read_allow: Vec::new(),
+            dependency_read_dirs: Vec::new(),
+            dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
+            workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
+            extra_write_dirs: Vec::new(),
+        };
+
+        let allowed = super::allowed_project_reads(&spec);
+        assert!(
+            !allowed.contains(&root.join("node_modules")),
+            "project-local virtual store must never grant recursive read on node_modules"
+        );
+        assert!(
+            !allowed.contains(&store_root),
+            "project-local virtual store must never grant recursive read on node_modules/.lpm"
+        );
+        assert!(
+            !allowed.contains(&sibling_pkg),
+            "sibling packages under node_modules/.lpm must not be in allowed_project_reads"
+        );
+        assert!(
+            !allowed.contains(&root.join(".env")),
+            ".env must never be in allowed_project_reads"
+        );
+        assert!(
+            allowed.contains(&own_nm),
+            "the script's own link-entry node_modules must stay readable for declared dep symlinks"
+        );
+        assert!(allowed.contains(&bin_dir));
+        assert!(allowed.contains(&root.join("package.json")));
     }
 }

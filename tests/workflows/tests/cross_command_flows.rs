@@ -138,9 +138,7 @@ async fn flow_install_patch_patch_commit_install_persists_patch() {
 async fn an_install_interrupted_while_writing_a_patch_is_repaired_by_the_next_install() {
     let (project, mock) = install_with_a_committed_patch().await;
 
-    let links_root = lpm_store::v2::Store::at(project.store_dir().join("v2"))
-        .paths()
-        .links_root();
+    let links_root = project.path().join("node_modules/.lpm");
     let patched: Vec<PathBuf> = std::fs::read_dir(&links_root)
         .unwrap()
         .filter_map(Result::ok)
@@ -161,7 +159,7 @@ async fn an_install_interrupted_while_writing_a_patch_is_repaired_by_the_next_in
     let residue = patched[0].join("node_modules/ms/lib/.partial-write");
     std::fs::write(&residue, b"partial").unwrap();
 
-    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let _ = std::fs::remove_file(project.path().join(".lpm/install-hash"));
     let out = lpm_with_registry(&project, &mock.url())
         .env("LPM_LINKER", "isolated")
         .args(["install", "--no-security-summary", "--no-skills"])

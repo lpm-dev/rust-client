@@ -1814,6 +1814,7 @@ fn config_list_json_reports_every_known_effective_key() {
             "runtime-auto-download",
             "pm-on-fail",
             "strict-peer-dependencies",
+            "strict-hoist",
             "auto-install-peers",
             "skills.lpm-dev-packages",
             "skills.other-packages",

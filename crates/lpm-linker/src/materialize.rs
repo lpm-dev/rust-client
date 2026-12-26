@@ -205,6 +205,7 @@ fn materialize_dir_recursive_inner(
         }
     }
 
+    let mut subdirs = Vec::new();
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
@@ -212,15 +213,7 @@ fn materialize_dir_recursive_inner(
 
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            materialize_dir_recursive_inner(
-                &src_path,
-                &dst_path,
-                allow_hardlinks,
-                warm_source,
-                refs_capable,
-                false,
-                false,
-            )?;
+            subdirs.push((src_path, dst_path));
         } else if file_type.is_symlink() {
             return Err(LpmError::Store(format!(
                 "refusing to follow symlink while linking package store entry: {}",
@@ -251,6 +244,19 @@ fn materialize_dir_recursive_inner(
                 )?;
             }
         }
+    }
+    // `ReadDir` is dropped above before descending, bounding open directory
+    // file descriptors to 1 regardless of tree depth under low RLIMIT_NOFILE.
+    for (src_path, dst_path) in subdirs {
+        materialize_dir_recursive_inner(
+            &src_path,
+            &dst_path,
+            allow_hardlinks,
+            warm_source,
+            refs_capable,
+            false,
+            false,
+        )?;
     }
 
     Ok(())
@@ -306,11 +312,11 @@ pub(crate) fn try_clonefile(src: &Path, dst: &Path) -> bool {
         Err(_) => return false,
     };
 
-    // SAFETY: clonefile takes two NUL-terminated C strings and a flags
-    // word. Both pointers are valid for the duration of the call (the
-    // CStrings outlive it), and we pass `0` for flags (no special
-    // behavior). Returns 0 on success, -1 on failure.
-    let result = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+    // SAFETY: clonefile takes two NUL-terminated C strings and a flags word.
+    // Both pointers outlive the call; CLONE_NOFOLLOW (0x0001) refuses to
+    // follow a symlink at `src`. Returns 0 on success, -1 on failure.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let result = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
 
     if result == 0 {
         tracing::debug!("clonefile: {} → {}", src.display(), dst.display());
