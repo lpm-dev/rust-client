@@ -222,9 +222,86 @@ where
         return args;
     }
     move_leading_recursive_flag_after_install(&mut args);
+    hoist_bundle_flags_before_positionals(&mut args);
     insert_run_file_command_for_naked_source(&mut args);
     insert_passthrough_separator_for_child_commands(&mut args);
     args
+}
+
+fn bundle_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
+    match arg.to_str()? {
+        "--all" | "--affected" | "--fail-if-no-match" | "--minify" | "--sourcemap" => Some(1),
+        "--entry"
+        | "--out-dir"
+        | "--config"
+        | "--format"
+        | "--platform"
+        | "--filter"
+        | "--filter-prod"
+        | "--base"
+        | "--changed-files-ignore-pattern"
+        | "--test-pattern" => Some(2),
+        value
+            if value.starts_with("--entry=")
+                || value.starts_with("--out-dir=")
+                || value.starts_with("--config=")
+                || value.starts_with("--format=")
+                || value.starts_with("--platform=")
+                || value.starts_with("--filter=")
+                || value.starts_with("--filter-prod=")
+                || value.starts_with("--base=")
+                || value.starts_with("--changed-files-ignore-pattern=")
+                || value.starts_with("--test-pattern=") =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+/// Move known `lpm bundle` flags placed after positional entry arguments (and
+/// before `--`) ahead of those positionals so `BundleArgs`'s `trailing_var_arg`
+/// does not forward LPM flags like `--out-dir` verbatim to rolldown.
+fn hoist_bundle_flags_before_positionals(args: &mut Vec<std::ffi::OsString>) {
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_os_str();
+        if arg == std::ffi::OsStr::new("--") {
+            return;
+        }
+        if let Some(skip) = top_level_global_flag_width(arg) {
+            index += skip;
+            continue;
+        }
+        if arg != std::ffi::OsStr::new("bundle") {
+            return;
+        }
+        let sub_start = index + 1;
+        let mut cursor = sub_start;
+        let mut hoisted = Vec::new();
+        let mut rest = Vec::new();
+        while cursor < args.len() {
+            let token = args[cursor].as_os_str();
+            if token == std::ffi::OsStr::new("--") {
+                rest.extend_from_slice(&args[cursor..]);
+                break;
+            }
+            if let Some(width) =
+                bundle_flag_width(token).or_else(|| top_level_global_flag_width(token))
+            {
+                let end = (cursor + width).min(args.len());
+                hoisted.extend_from_slice(&args[cursor..end]);
+                cursor = end;
+            } else {
+                rest.push(args[cursor].clone());
+                cursor += 1;
+            }
+        }
+        args.truncate(sub_start);
+        args.extend(hoisted);
+        args.extend(rest);
+        return;
+    }
 }
 
 fn move_leading_recursive_flag_after_install(args: &mut Vec<std::ffi::OsString>) {
@@ -2346,6 +2423,29 @@ mod tests {
         match test_json_cli.command {
             Some(Commands::Test(args)) => assert!(args.args.is_empty()),
             _ => panic!("expected Test command"),
+        }
+
+        let bundle_cli = parse(&[
+            "lpm",
+            "bundle",
+            "src/a.js",
+            "--out-dir",
+            "out",
+            "--minify",
+            "--",
+            "--out-dir",
+            "passthrough",
+        ]);
+        match bundle_cli.command {
+            Some(Commands::Bundle(args)) => {
+                assert_eq!(args.out_dir.as_deref(), Some("out"));
+                assert!(args.minify);
+                assert_eq!(
+                    args.args,
+                    vec!["src/a.js", "--", "--out-dir", "passthrough"]
+                );
+            }
+            _ => panic!("expected Bundle command"),
         }
     }
 }

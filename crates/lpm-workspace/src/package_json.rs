@@ -89,6 +89,11 @@ pub struct PackageJson {
     /// checks surface these ignored entries without rejecting the manifest.
     pub unsupported_override_values: Vec<String>,
 
+    /// Non-object dependency sections or non-string dependency version values
+    /// observed during parsing. Third-party `node_modules` manifests stay
+    /// lenient; project and workspace installs call [`Self::validate_dependency_specs`].
+    pub invalid_dependency_specs: Vec<String>,
+
     pub workspaces: Option<WorkspacesConfig>,
 
     /// Publish-time package projection. Workspace consumers link to
@@ -185,6 +190,20 @@ impl PackageJson {
             .as_ref()
             .and_then(|lpm| lpm.sync_injected_deps_after_scripts.as_deref())
             .unwrap_or_default()
+    }
+
+    /// Reject non-object dependency sections and non-string dependency version
+    /// specifiers recorded during deserialization. Callers parsing project or
+    /// workspace manifests call this so invalid dependency shapes fail clearly
+    /// instead of being silently skipped.
+    pub fn validate_dependency_specs(&self) -> Result<(), String> {
+        if self.invalid_dependency_specs.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "invalid dependency specification in package.json: {}",
+            self.invalid_dependency_specs.join("; ")
+        ))
     }
 }
 
@@ -372,6 +391,96 @@ impl<'de> Deserialize<'de> for PackageJson {
                     }
                 }
                 d.deserialize_any(V)
+            }
+        }
+
+        struct DependencySectionSeed<'a> {
+            section: &'a str,
+            invalid: &'a mut Vec<String>,
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for DependencySectionSeed<'_> {
+            type Value = HashMap<String, String>;
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                d: D,
+            ) -> Result<Self::Value, D::Error> {
+                struct V<'a> {
+                    section: &'a str,
+                    invalid: &'a mut Vec<String>,
+                }
+                impl<'de> serde::de::Visitor<'de> for V<'_> {
+                    type Value = HashMap<String, String>;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a dependency map")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
+                        let mut bad_keys = std::collections::BTreeSet::new();
+                        while let Some((k, v)) = map.next_entry::<KeyStr<'de>, LossyString>()? {
+                            if let Some(s) = v.0 {
+                                bad_keys.remove(k.0.as_ref());
+                                out.insert(k.0.into_owned(), s);
+                            } else {
+                                out.remove(k.0.as_ref());
+                                bad_keys.insert(k.0.into_owned());
+                            }
+                        }
+                        for key in bad_keys {
+                            self.invalid.push(format!(
+                                "`{}.{key}` must be a string version specifier",
+                                self.section
+                            ));
+                        }
+                        Ok(out)
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
+                        Ok(HashMap::new())
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
+                        Ok(HashMap::new())
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
+                        Ok(HashMap::new())
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
+                        Ok(HashMap::new())
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
+                        Ok(HashMap::new())
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(HashMap::new())
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(HashMap::new())
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<ValidatedIgnoredJson>()?.is_some() {}
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
+                        Ok(HashMap::new())
+                    }
+                }
+                d.deserialize_any(V {
+                    section: self.section,
+                    invalid: self.invalid,
+                })
             }
         }
 
@@ -631,19 +740,34 @@ impl<'de> Deserialize<'de> for PackageJson {
                     match key.0.as_ref() {
                         "name" => pkg.name = map.next_value::<LossyString>()?.0,
                         "version" => pkg.version = map.next_value::<LossyString>()?.0,
-                        "dependencies" => pkg.dependencies = map.next_value::<LossyStringMap>()?.0,
+                        "dependencies" => {
+                            pkg.dependencies = map.next_value_seed(DependencySectionSeed {
+                                section: "dependencies",
+                                invalid: &mut pkg.invalid_dependency_specs,
+                            })?;
+                        }
                         "devDependencies" => {
-                            pkg.dev_dependencies = map.next_value::<LossyStringMap>()?.0;
+                            pkg.dev_dependencies = map.next_value_seed(DependencySectionSeed {
+                                section: "devDependencies",
+                                invalid: &mut pkg.invalid_dependency_specs,
+                            })?;
                         }
                         "peerDependencies" => {
-                            pkg.peer_dependencies = map.next_value::<LossyStringMap>()?.0;
+                            pkg.peer_dependencies = map.next_value_seed(DependencySectionSeed {
+                                section: "peerDependencies",
+                                invalid: &mut pkg.invalid_dependency_specs,
+                            })?;
                         }
                         "peerDependenciesMeta" => {
                             let val = map.next_value::<serde_json::Value>()?;
                             pkg.peer_dependencies_meta = peer_meta_map_from_value(Some(&val));
                         }
                         "optionalDependencies" => {
-                            pkg.optional_dependencies = map.next_value::<LossyStringMap>()?.0;
+                            pkg.optional_dependencies =
+                                map.next_value_seed(DependencySectionSeed {
+                                    section: "optionalDependencies",
+                                    invalid: &mut pkg.invalid_dependency_specs,
+                                })?;
                         }
                         "dependenciesMeta" => {
                             let val = map.next_value::<serde_json::Value>()?;

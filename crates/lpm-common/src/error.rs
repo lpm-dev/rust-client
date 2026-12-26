@@ -14,6 +14,41 @@ fn resolution_error_help(context: &ResolutionErrorContext) -> &'static str {
     "Update the requested version range, change the package that requires it, or add an override if you intentionally want to force a compatible version."
 }
 
+fn store_error_help(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    let permission_code = if cfg!(windows) {
+        lower.contains("os error 5)") || lower.contains("os error 19)")
+    } else {
+        lower.contains("os error 1)")
+            || lower.contains("os error 13)")
+            || lower.contains("os error 30)")
+    };
+    if lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("access is denied")
+        || lower.contains("read-only file system")
+        || permission_code
+    {
+        return "Check file and directory permissions on the target path (for example, `node_modules` or `~/.lpm/store`) and retry.";
+    }
+    let space_code = if cfg!(windows) {
+        lower.contains("os error 112)")
+    } else if cfg!(target_os = "macos") {
+        lower.contains("os error 28)") || lower.contains("os error 69)")
+    } else {
+        lower.contains("os error 28)") || lower.contains("os error 122)")
+    };
+    if lower.contains("no space left on device")
+        || lower.contains("disk quota exceeded")
+        || lower.contains("disc quota exceeded")
+        || lower.contains("not enough space on the disk")
+        || space_code
+    {
+        return "Free disk space on the target filesystem and retry.";
+    }
+    "The global package store at ~/.lpm/store may be corrupted or missing entries. Run `lpm store verify --deep` to inspect it, `lpm install --force` to repair a project, or `lpm store clean` to wipe and rebuild the store."
+}
+
 /// Machine-readable category for a dependency resolution failure.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -989,12 +1024,7 @@ pub enum LpmError {
     },
 
     #[error("store error: {0}")]
-    #[diagnostic(
-        code(lpm::store),
-        help(
-            "The global package store at ~/.lpm/store may be corrupted or missing entries. Run `lpm store verify --deep` to inspect it, `lpm install --force` to repair a project, or `lpm store clean` to wipe and rebuild the store."
-        )
-    )]
+    #[diagnostic(code(lpm::store), help("{}", store_error_help(.0)))]
     Store(String),
 
     /// LPM CLI refused to touch a project file, such as a secret file git
@@ -2670,6 +2700,39 @@ mod tests {
             "help: {help}"
         );
         assert!(!help.contains("lpm login"), "help: {help}");
+    }
+
+    #[test]
+    fn store_error_help_distinguishes_permissions_and_disk_full_from_corruption() {
+        let perm = LpmError::Store("Permission denied (os error 13)".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(perm.contains("permissions"), "perm help: {perm}");
+        assert!(!perm.contains("store clean"), "perm help: {perm}");
+
+        let ro = LpmError::Store("Read-only file system (os error 30)".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(ro.contains("permissions"), "ro help: {ro}");
+        assert!(!ro.contains("store clean"), "ro help: {ro}");
+
+        let enospc = LpmError::Store("No space left on device (os error 28)".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(enospc.contains("disk space"), "enospc help: {enospc}");
+        assert!(!enospc.contains("store clean"), "enospc help: {enospc}");
+
+        let corrupt = LpmError::Store("checksum mismatch for pkg@1.0.0".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(
+            corrupt.contains("lpm store verify --deep"),
+            "corrupt help: {corrupt}"
+        );
     }
 
     #[test]

@@ -342,6 +342,56 @@ fn safe_bin_shim_path(bin_dir: &Path, cmd_name: &str) -> Option<PathBuf> {
     Some(bin_dir.join(cmd_name))
 }
 
+#[cfg(unix)]
+fn parse_posix_single_quoted_token(input: &str) -> Option<(String, &str)> {
+    let mut rest = input.strip_prefix('\'')?;
+    let mut decoded = String::new();
+    loop {
+        let quote_pos = rest.find('\'')?;
+        decoded.push_str(&rest[..quote_pos]);
+        rest = &rest[quote_pos + 1..];
+        if let Some(after_escape) = rest.strip_prefix("\\''") {
+            decoded.push('\'');
+            rest = after_escape;
+        } else {
+            return Some((decoded, rest));
+        }
+    }
+}
+
+/// Extract the target script path from an LPM-generated Unix `#!/bin/sh` bin
+/// wrapper (either `"$basedir"/'<rel>'` or an absolute `'<abs>'` right before
+/// `"$@"` on the `exec` line).
+#[cfg(unix)]
+fn generated_unix_bin_wrapper_target(content: &str, bin_dir: &Path) -> Option<PathBuf> {
+    if !content.starts_with("#!/bin/sh\n") {
+        return None;
+    }
+    let exec_line = content
+        .lines()
+        .find(|line| line.starts_with("exec ") && line.ends_with(" \"$@\""))?;
+    let mut rest = exec_line
+        .strip_prefix("exec ")?
+        .strip_suffix(" \"$@\"")?
+        .trim();
+    let mut last_target: Option<PathBuf> = None;
+    while !rest.is_empty() {
+        let (target, after) = if let Some(after_prefix) = rest.strip_prefix("\"$basedir\"/") {
+            let (rel, after) = parse_posix_single_quoted_token(after_prefix)?;
+            (bin_dir.join(rel), after)
+        } else {
+            let (token, after) = parse_posix_single_quoted_token(rest)?;
+            (PathBuf::from(token), after)
+        };
+        last_target = Some(target);
+        if after.is_empty() {
+            break;
+        }
+        rest = after.strip_prefix(' ')?.trim_start_matches(' ');
+    }
+    last_target
+}
+
 fn remove_owned_bin_shim(
     directory: &cap_std::fs::Dir,
     shim_path: &Path,
@@ -351,37 +401,61 @@ fn remove_owned_bin_shim(
     let Ok(metadata) = shim_path.symlink_metadata() else {
         return Ok(0);
     };
-    if !metadata.file_type().is_symlink() {
-        return Ok(0);
-    }
-
-    let Ok(actual_target) = std::fs::read_link(shim_path) else {
-        return Ok(0);
-    };
-    let actual_abs = if actual_target.is_absolute() {
-        actual_target
-    } else {
-        shim_path
-            .parent()
-            .unwrap_or_else(|| Path::new(""))
-            .join(actual_target)
-    };
-    let Some(actual_canonical) = crate::project_fs::canonicalize_with_missing_tail(&actual_abs)
-    else {
-        return Ok(0);
-    };
     let Some(expected_canonical) =
         crate::project_fs::canonicalize_with_missing_tail(expected_target)
     else {
         return Ok(0);
     };
-    if actual_canonical != expected_canonical {
-        return Ok(0);
+
+    if metadata.file_type().is_symlink() {
+        let Ok(actual_target) = std::fs::read_link(shim_path) else {
+            return Ok(0);
+        };
+        let actual_abs = if actual_target.is_absolute() {
+            actual_target
+        } else {
+            shim_path
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .join(actual_target)
+        };
+        let Some(actual_canonical) = crate::project_fs::canonicalize_with_missing_tail(&actual_abs)
+        else {
+            return Ok(0);
+        };
+        if actual_canonical != expected_canonical {
+            return Ok(0);
+        }
+
+        let freed_bytes = if track_freed_bytes { metadata.len() } else { 0 };
+        directory.remove_file_or_symlink(shim_path.file_name().unwrap_or_default())?;
+        return Ok(freed_bytes);
     }
 
-    let freed_bytes = if track_freed_bytes { metadata.len() } else { 0 };
-    directory.remove_file_or_symlink(shim_path.file_name().unwrap_or_default())?;
-    Ok(freed_bytes)
+    #[cfg(unix)]
+    if metadata.is_file() {
+        let Ok(content) =
+            lpm_common::read_text_file_capped(shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+        else {
+            return Ok(0);
+        };
+        let bin_dir = shim_path.parent().unwrap_or_else(|| Path::new(""));
+        let Some(actual_abs) = generated_unix_bin_wrapper_target(&content, bin_dir) else {
+            return Ok(0);
+        };
+        let Some(actual_canonical) = crate::project_fs::canonicalize_with_missing_tail(&actual_abs)
+        else {
+            return Ok(0);
+        };
+        if actual_canonical != expected_canonical {
+            return Ok(0);
+        }
+        let freed_bytes = if track_freed_bytes { metadata.len() } else { 0 };
+        directory.remove_file(shim_path.file_name().unwrap_or_default())?;
+        return Ok(freed_bytes);
+    }
+
+    Ok(0)
 }
 
 #[cfg(windows)]
@@ -3185,6 +3259,55 @@ mod tests {
         assert!(
             !lpm_cli_install::patch_state::state_path(project_dir).exists(),
             "patch-state.json should be deleted once no patched packages remain"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_owned_bin_shim_deletes_lpm_generated_unix_wrapper_and_preserves_foreign_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let nm = dir.path().join("node_modules");
+        let bin_dir = nm.join(".bin");
+        let target_dir = nm.join("my-tool").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target_script = target_dir.join("cli.js");
+        std::fs::write(&target_script, "#!/usr/bin/env node\n").unwrap();
+
+        let wrapper_path = bin_dir.join("my-tool");
+        std::fs::write(
+            &wrapper_path,
+            "#!/bin/sh\nbasedir=$(dirname \"$0\")\nexec '/usr/bin/env' 'node' \"$basedir\"/'../my-tool/bin/cli.js' \"$@\"\n",
+        )
+        .unwrap();
+
+        let foreign_path = bin_dir.join("custom-tool");
+        std::fs::write(&foreign_path, "#!/bin/sh\necho user-owned\n").unwrap();
+
+        let cap_bin =
+            cap_std::fs::Dir::open_ambient_dir(&bin_dir, cap_std::ambient_authority()).unwrap();
+        let freed = remove_owned_bin_shim(&cap_bin, &wrapper_path, &target_script, true).unwrap();
+        assert!(freed > 0, "expected generated wrapper bytes to be freed");
+        assert!(
+            !wrapper_path.exists(),
+            "LPM-generated Unix bin wrapper must be removed on uninstall"
+        );
+
+        let foreign_freed =
+            remove_owned_bin_shim(&cap_bin, &foreign_path, &target_script, true).unwrap();
+        assert_eq!(foreign_freed, 0);
+        assert!(
+            foreign_path.exists(),
+            "user-owned regular file in .bin must not be removed"
+        );
+
+        let quoted_abs = generated_unix_bin_wrapper_target(
+            "#!/bin/sh\nexec '/usr/bin/env' 'node' '/tmp/dir with '\\''quote'\\''/cli.js' \"$@\"\n",
+            &bin_dir,
+        );
+        assert_eq!(
+            quoted_abs,
+            Some(PathBuf::from("/tmp/dir with 'quote'/cli.js"))
         );
     }
 }

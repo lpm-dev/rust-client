@@ -31,6 +31,9 @@ pub fn is_up_to_date(
     let Ok(mut package) = serde_json::from_str::<lpm_workspace::PackageJson>(package_json) else {
         return Ok(false);
     };
+    if !package.invalid_dependency_specs.is_empty() {
+        return Ok(false);
+    }
     let ancestors = scan_ancestors(project_dir)?;
     if crate::install_recovery::pending(project_dir)
         || project_dir.join("Package.swift").exists()
@@ -2279,6 +2282,9 @@ pub fn try_workspace_up_to_date(
     let Ok(package) = serde_json::from_str::<lpm_workspace::PackageJson>(package_json) else {
         return Ok(None);
     };
+    if !package.invalid_dependency_specs.is_empty() {
+        return Ok(None);
+    }
     if state.root != canonical_root(workspace_root)
         || !state.unshared_packages.is_current(&state.root, &package)
     {
