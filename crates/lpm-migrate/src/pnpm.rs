@@ -17,8 +17,8 @@ use std::path::Path;
 
 #[derive(Deserialize)]
 struct PnpmLockfile {
-    #[serde(rename = "lockfileVersion")]
-    lockfile_version: PnpmLockfileVersion,
+    #[serde(default, rename = "lockfileVersion")]
+    lockfile_version: Option<PnpmLockfileVersion>,
     #[serde(default)]
     packages: BoundedMap<HashMap<String, PnpmPackage>, MAX_PACKAGES>,
     #[serde(default)]
@@ -281,11 +281,37 @@ pub fn parse(path: &Path, _version: u32) -> Result<Vec<MigratedPackage>, LpmErro
 }
 
 /// Parse pnpm lockfile contents from a string (for testing).
+///
+/// pnpm 12 writes a two-document YAML stream separated by `---` when
+/// `packageManager` is set: document 1 holds package-manager boot dependencies
+/// and the last non-empty document holds the project lockfile.
 pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
-    let lockfile: PnpmLockfile = serde_yaml::from_str(content)
-        .map_err(|e| LpmError::Migrate(format!("failed to parse pnpm-lock.yaml: {e}")))?;
+    const MAX_YAML_DOCUMENTS: usize = 16;
+    let mut selected: Option<PnpmLockfile> = None;
+    let mut doc_count = 0usize;
+    for document in serde_yaml::Deserializer::from_str(content) {
+        doc_count += 1;
+        if doc_count > MAX_YAML_DOCUMENTS {
+            return Err(LpmError::Migrate(
+                "failed to parse pnpm-lock.yaml: too many YAML documents".to_string(),
+            ));
+        }
+        let parsed = Option::<PnpmLockfile>::deserialize(document)
+            .map_err(|e| LpmError::Migrate(format!("failed to parse pnpm-lock.yaml: {e}")))?;
+        if let Some(lockfile) = parsed {
+            selected = Some(lockfile);
+        }
+    }
+    let lockfile = selected.ok_or_else(|| {
+        LpmError::Migrate("failed to parse pnpm-lock.yaml: empty lockfile".to_string())
+    })?;
+    let lockfile_version = lockfile.lockfile_version.ok_or_else(|| {
+        LpmError::Migrate(
+            "failed to parse pnpm-lock.yaml: missing field `lockfileVersion`".to_string(),
+        )
+    })?;
 
-    let format = detect_format(&lockfile.lockfile_version)?;
+    let format = detect_format(&lockfile_version)?;
     enforce_package_limit(lockfile.packages.len())?;
     enforce_package_limit(lockfile.snapshots.len())?;
 
@@ -340,8 +366,8 @@ fn parse_package_rows(
         let resolved = pkg.resolution.as_ref().and_then(|r| r.tarball.clone());
         let integrity = pkg.resolution.as_ref().and_then(|r| r.integrity.clone());
 
-        let mut dependencies = extract_deps(&pkg.dependencies);
-        let optional_deps = extract_deps(&pkg.optional_dependencies);
+        let mut dependencies = extract_deps(&pkg.dependencies, format);
+        let optional_deps = extract_deps(&pkg.optional_dependencies, format);
 
         // Mark optional deps separately but include them in the dependency list
         // since pnpm resolves them into the lockfile when they apply
@@ -387,8 +413,11 @@ fn parse_v9_snapshots(
         if metadata.is_some_and(package_uses_local_resolution) {
             continue;
         }
-        let mut dependencies = extract_deps(&snapshot.dependencies);
-        dependencies.extend(extract_deps(&snapshot.optional_dependencies));
+        let mut dependencies = extract_deps(&snapshot.dependencies, PnpmFormat::V9);
+        dependencies.extend(extract_deps(
+            &snapshot.optional_dependencies,
+            PnpmFormat::V9,
+        ));
         dependencies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         dependencies.dedup();
 
@@ -567,21 +596,79 @@ fn split_at_last_at(s: &str) -> (String, String) {
     }
 }
 
+/// Strip peer-dependency and patch-hash suffixes from a pnpm dependency value.
+///
+/// Examples:
+/// - `"1.1.7(react@19.3.1)"` -> `"1.1.7"`
+/// - `"2.1.1(patch_hash=abc123)"` -> `"2.1.1"`
+/// - `"1.1.7_react@19.3.1"` (v5/v6) -> `"1.1.7"`
+/// - `"wrap-ansi@7.0.0(peer@1.0.0)"` (aliased dep) -> `"7.0.0"` with real package name `"wrap-ansi"`
+fn clean_pnpm_dep_entry(dep_name: &str, raw_version: &str, format: PnpmFormat) -> (String, String) {
+    if raw_version.starts_with("http://")
+        || raw_version.starts_with("https://")
+        || raw_version.starts_with("link:")
+        || raw_version.starts_with("file:")
+        || raw_version.starts_with("workspace:")
+    {
+        return (dep_name.to_owned(), raw_version.to_owned());
+    }
+    let without_parens = clean_pnpm_key(raw_version);
+    let cleaned = match format {
+        PnpmFormat::V5 | PnpmFormat::V6 => {
+            without_parens.split('_').next().unwrap_or(without_parens)
+        }
+        PnpmFormat::V9 => without_parens,
+    };
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return (dep_name.to_owned(), String::new());
+    }
+    // pnpm encodes aliased dependencies as `<real-name>@<version>(...)` or `/<real-name>@<version>`.
+    if trimmed.starts_with('/') {
+        let (real_name, real_ver) = match format {
+            PnpmFormat::V5 => parse_v5_key(trimmed),
+            PnpmFormat::V6 => parse_v6_key(trimmed),
+            PnpmFormat::V9 => parse_v9_key(trimmed.strip_prefix('/').unwrap_or(trimmed)),
+        };
+        if !real_name.is_empty() && !real_ver.is_empty() {
+            return (real_name, real_ver);
+        }
+    } else if let Some(at_pos) = trimmed
+        .char_indices()
+        .rev()
+        .find(|&(i, c)| c == '@' && i > 0)
+        .map(|(i, _)| i)
+    {
+        let real_name = &trimmed[..at_pos];
+        let real_ver = &trimmed[at_pos + 1..];
+        if !real_name.is_empty() && !real_ver.is_empty() {
+            return (real_name.to_owned(), real_ver.to_owned());
+        }
+    }
+    (dep_name.to_owned(), trimmed.to_owned())
+}
+
 /// Extract dependency pairs from a pnpm dependency map.
 ///
-/// Values can be bare version strings (`"1.3.8"`) or objects
-/// (`{version: "1.3.8", ...}`). Numbers are also coerced to strings
-/// since YAML may parse `1.0` as a float.
-fn extract_deps(deps: &HashMap<String, PnpmDepVersion>) -> Vec<(String, String)> {
+/// Values can be bare version strings (`"1.3.8"`), peer-suffixed strings
+/// (`"1.3.8(react@19.0.0)"`), or objects (`{version: "1.3.8", ...}`). Numbers
+/// are also coerced to strings since YAML may parse `1.0` as a float.
+fn extract_deps(
+    deps: &HashMap<String, PnpmDepVersion>,
+    format: PnpmFormat,
+) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(deps.len());
     for (name, val) in deps {
         if let Some(version) = val.0.as_deref()
             && !version.is_empty()
         {
-            out.push((name.clone(), version.to_owned()));
+            let (dep_name, cleaned_version) = clean_pnpm_dep_entry(name, version, format);
+            if !cleaned_version.is_empty() {
+                out.push((dep_name, cleaned_version));
+            }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     out
 }
 
@@ -988,7 +1075,7 @@ packages:
     fn extract_deps_number_coercion() {
         // YAML parses bare `1` as a number
         let map: HashMap<String, PnpmDepVersion> = serde_yaml::from_str("some-dep: 1\n").unwrap();
-        let deps = extract_deps(&map);
+        let deps = extract_deps(&map, PnpmFormat::V9);
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].0, "some-dep");
         assert_eq!(deps[0].1, "1");
@@ -1031,7 +1118,7 @@ some-dep:
   optional: true
 "#;
         let map: HashMap<String, PnpmDepVersion> = serde_yaml::from_str(yaml_str).unwrap();
-        let deps = extract_deps(&map);
+        let deps = extract_deps(&map, PnpmFormat::V9);
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0], ("some-dep".to_string(), "2.1.0".to_string()));
     }
@@ -1069,5 +1156,67 @@ packages:
         let error = parse_str(&lockfile).unwrap_err();
 
         assert!(error.to_string().contains("package map exceeds"));
+    }
+
+    #[test]
+    fn parse_v9_strips_peer_and_patch_suffixes_from_snapshot_dependency_versions() {
+        let yaml = r#"
+lockfileVersion: '9.0'
+
+packages:
+  app-lib@1.0.0:
+    resolution: {integrity: sha512-app}
+  styled@1.1.7:
+    resolution: {integrity: sha512-styled}
+  patched@2.1.1:
+    resolution: {integrity: sha512-patched}
+  real-wrap@7.0.0:
+    resolution: {integrity: sha512-wrap}
+
+snapshots:
+  app-lib@1.0.0(react@19.3.1):
+    dependencies:
+      styled: 1.1.7(react@19.3.1)
+      patched: 2.1.1(patch_hash=abc123def)
+      wrap-alias: real-wrap@7.0.0(react@19.3.1)
+  styled@1.1.7(react@19.3.1): {}
+  patched@2.1.1(patch_hash=abc123def): {}
+  real-wrap@7.0.0(react@19.3.1): {}
+"#;
+        let packages = parse_str(yaml).unwrap();
+        let app = packages.iter().find(|p| p.name == "app-lib").unwrap();
+        assert_eq!(
+            app.dependencies,
+            vec![
+                ("patched".to_string(), "2.1.1".to_string()),
+                ("real-wrap".to_string(), "7.0.0".to_string()),
+                ("styled".to_string(), "1.1.7".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_two_document_pnpm_12_lockfile_selects_project_document() {
+        let yaml = r#"
+lockfileVersion: '9.0'
+packageManagerDependencies:
+  pnpm:
+    specifier: 12.0.0
+    version: 12.0.0
+packages:
+  '@pnpm/exe@12.0.0':
+    resolution: {integrity: sha512-pnpm-exe}
+---
+lockfileVersion: '9.0'
+packages:
+  ms@2.1.3:
+    resolution: {integrity: sha512-ms}
+snapshots:
+  ms@2.1.3: {}
+"#;
+        let packages = parse_str(yaml).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].name, "ms");
+        assert_eq!(packages[0].version, "2.1.3");
     }
 }

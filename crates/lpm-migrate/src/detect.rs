@@ -167,25 +167,30 @@ fn detect_pnpm_version(path: &Path) -> Result<u32, LpmError> {
 }
 
 fn pnpm_version_from_snapshot(content: &str) -> u32 {
-    for line in content.lines().take(5) {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("lockfileVersion:") {
+    let mut found = None;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("lockfileVersion:") {
             let ver_str = rest.trim().trim_matches('\'').trim_matches('"');
             // Handle formats like "9.0", "5.4", "6.0"
             if let Some(dot_pos) = ver_str.find('.')
                 && let Ok(major) = ver_str[..dot_pos].parse::<u32>()
             {
-                return major;
+                found = Some(major);
+                continue;
             }
             // Try parsing as plain integer
             if let Ok(v) = ver_str.parse::<u32>() {
-                return v;
+                found = Some(v);
+                continue;
             }
             // Try parsing as float and take the integer part
             if let Ok(v) = ver_str.parse::<f64>() {
-                return v as u32;
+                found = Some(v as u32);
             }
         }
+    }
+    if let Some(major) = found {
+        return major;
     }
 
     5 // Default to v5 if unparseable

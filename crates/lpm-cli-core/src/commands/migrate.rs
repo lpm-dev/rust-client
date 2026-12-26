@@ -118,6 +118,8 @@ pub async fn run(
     }
     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
+    let pm_field_warnings = foreign_package_manager_field_warnings(cwd);
+
     // Summary
     if json {
         let mut output = serde_json::json!({
@@ -127,7 +129,7 @@ pub async fn run(
             "package_count": result.package_count,
             "integrity_count": result.integrity_count,
             "skipped_count": result.skipped.len(),
-            "warning_count": result.warnings.len() + turbo_warnings.len(),
+            "warning_count": result.warnings.len() + turbo_warnings.len() + pm_field_warnings.len(),
             "workspace_members": result.workspace_members,
             "registry_changes": registry_changes_json(&registry_changes),
         });
@@ -139,6 +141,9 @@ pub async fn run(
         }
         if !turbo_warnings.is_empty() {
             output["turbo_warnings"] = serde_json::json!(turbo_warnings);
+        }
+        if !pm_field_warnings.is_empty() {
+            output["warnings"] = serde_json::json!(pm_field_warnings);
         }
         if let Some((kept, changed)) = locked_retention {
             output["locked_versions_kept"] = serde_json::json!(kept);
@@ -159,10 +164,43 @@ pub async fn run(
                 result.skipped.len()
             ));
         }
+        for warning in &pm_field_warnings {
+            install_ui::warn_untrusted(warning);
+        }
         install_ui::done("Done · migration completed successfully");
     }
 
     Ok(())
+}
+
+fn foreign_package_manager_field_warnings(cwd: &Path) -> Vec<String> {
+    let Ok(pkg) = lpm_workspace::read_package_json(&cwd.join("package.json")) else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    if let Some(dev_engines) = pkg.dev_engines.as_deref()
+        && !dev_engines.package_manager.is_empty()
+        && dev_engines
+            .package_manager
+            .iter()
+            .all(|e| !e.name.eq_ignore_ascii_case("lpm"))
+    {
+        warnings.push(
+            "package.json still declares `devEngines.packageManager` for another package manager; \
+             update or remove it (or run `lpm config set pm-on-fail ignore`) so `lpm run` isn't blocked"
+                .to_string(),
+        );
+    }
+    if let Some(pm) = pkg.package_manager.as_deref() {
+        let pm_name = pm.split('@').next().unwrap_or(pm).trim();
+        if !pm_name.is_empty() && !pm_name.eq_ignore_ascii_case("lpm") {
+            warnings.push(format!(
+                "package.json still declares `packageManager` ({pm}); update or remove it \
+                 (or run `lpm config set pm-on-fail ignore`) to finish moving to LPM"
+            ));
+        }
+    }
+    warnings
 }
 
 fn migration_workspace(cwd: &Path) -> Result<Option<lpm_workspace::Workspace>, LpmError> {

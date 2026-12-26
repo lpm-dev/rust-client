@@ -2361,6 +2361,7 @@ async fn async_main(
                 github,
                 gitlab,
                 publish_registry,
+                access,
                 no_provenance,
                 provenance_file,
             } = args;
@@ -2409,6 +2410,7 @@ async fn async_main(
                 github,
                 gitlab,
                 publish_registry.as_deref(),
+                access.as_deref(),
                 provenance,
                 no_provenance,
                 provenance_file.as_deref(),

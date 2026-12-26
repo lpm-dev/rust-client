@@ -930,6 +930,13 @@ fn enforce_root_with_policy(
     // same signals from `lpm doctor --json`.
     emit_manifest_compat_warnings(root_pkg, policy.json_output);
 
+    if let Some(unhonored) = unhonored_workspace_yaml_patches(root_pkg) {
+        return Err(LpmError::Config(format!(
+            "pnpm-workspace.yaml declares `patchedDependencies` ({}) that LPM cannot apply without integrity-pinned `lpm.patchedDependencies`; run `lpm migrate` to translate them or re-author them with `lpm patch`",
+            unhonored.join(", ")
+        )));
+    }
+
     if root_pkg.engines.is_empty() {
         return Ok(());
     }
@@ -1113,6 +1120,32 @@ fn compatible_node_selector_hint(required: &str) -> String {
 /// where each issue lands as a `Check::warn` with its stable code.
 ///
 /// Renders each issue as a slim warning plus a dimmed `fix:` detail row.
+fn unhonored_workspace_yaml_patches(pkg: &PackageJson) -> Option<Vec<String>> {
+    if pkg.workspace_yaml_patched_dependency_keys.is_empty() {
+        return None;
+    }
+    let map = pkg.pnpm.as_ref()?.patched_dependencies.as_object()?;
+    let lpm_patches = pkg.lpm.as_ref().map(|l| &l.patched_dependencies);
+    let mut entries: Vec<String> = pkg
+        .workspace_yaml_patched_dependency_keys
+        .iter()
+        .filter(|key| {
+            let Some(pnpm_path) = map.get(*key).and_then(|v| v.as_str()) else {
+                return true;
+            };
+            lpm_patches
+                .and_then(|m| m.get(*key))
+                .is_none_or(|entry| entry.path != pnpm_path)
+        })
+        .cloned()
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort();
+    Some(entries)
+}
+
 fn emit_manifest_compat_warnings(pkg: &PackageJson, json_output: bool) {
     if json_output {
         return;

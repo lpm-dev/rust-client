@@ -351,6 +351,7 @@ pub(crate) struct PreparedPublish {
     json_output: bool,
     targets: Vec<PublishTarget>,
     targets_lpm: bool,
+    cli_access: Option<String>,
     publication_wait_timeout: Option<std::time::Duration>,
     target_names: HashMap<String, String>,
     has_skills: bool,
@@ -765,6 +766,7 @@ fn publish_intent_from_manifest(
         cli_github,
         cli_gitlab,
         cli_registry,
+        None,
     )?;
     let mut resolved_targets = Vec::with_capacity(targets.len());
     for target in targets {
@@ -886,6 +888,7 @@ fn resolve_publish_targets(
     cli_github: bool,
     cli_gitlab: bool,
     cli_registry: Option<&str>,
+    cli_access: Option<&str>,
 ) -> Result<(Vec<PublishTarget>, HashMap<String, String>), LpmError> {
     let targets = resolve_targets(
         cli_npm,
@@ -902,7 +905,7 @@ fn resolve_publish_targets(
             targets.len()
         )));
     }
-    let target_names = resolve_target_names(manifest, &targets)?;
+    let target_names = resolve_target_names_with_access(manifest, &targets, cli_access)?;
     let mut destinations = HashMap::with_capacity(targets.len());
     for target in &targets {
         let Some(endpoint) =
@@ -944,6 +947,7 @@ pub async fn run(
     cli_github: bool,
     cli_gitlab: bool,
     cli_registry: Option<&str>,
+    cli_access: Option<&str>,
     provenance_flag: bool,
     no_provenance: bool,
     provenance_file: Option<&Path>,
@@ -1012,6 +1016,7 @@ pub async fn run(
             cli_github,
             cli_gitlab,
             cli_registry,
+            cli_access,
             provenance_flag,
             no_provenance,
             provenance_file,
@@ -1155,6 +1160,7 @@ pub(crate) async fn prepare_with_workspace_lock_held(
     cli_github: bool,
     cli_gitlab: bool,
     cli_registry: Option<&str>,
+    cli_access: Option<&str>,
     provenance_flag: bool,
     no_provenance: bool,
     provenance_file: Option<&Path>,
@@ -1194,6 +1200,7 @@ pub(crate) async fn prepare_with_workspace_lock_held(
         cli_github,
         cli_gitlab,
         cli_registry,
+        cli_access,
         provenance_flag,
         no_provenance,
         provenance_file,
@@ -1274,6 +1281,7 @@ pub(crate) async fn prepare_intent_with_workspace_lock_held(
         cli_github,
         cli_gitlab,
         cli_registry,
+        None,
         provenance_flag,
         no_provenance,
         provenance_file,
@@ -1326,6 +1334,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
     cli_github: bool,
     cli_gitlab: bool,
     cli_registry: Option<&str>,
+    cli_access: Option<&str>,
     provenance_flag: bool,
     no_provenance: bool,
     provenance_file: Option<&Path>,
@@ -1339,6 +1348,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         cli_github,
         cli_gitlab,
         cli_registry,
+        cli_access,
     )?;
 
     let targets_lpm = targets.contains(&PublishTarget::Lpm);
@@ -1482,8 +1492,13 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
             let npm_name_str = target_names.get(&target.key()).ok_or_else(|| {
                 LpmError::Internal(format!("no name resolved for {}", target.display_name()))
             })?;
-            let (npm_access, access_setting) =
-                resolve_npm_target_access(target, npm_config, github_config, gitlab_config);
+            let (npm_access, access_setting) = resolve_npm_target_access(
+                target,
+                npm_config,
+                github_config,
+                gitlab_config,
+                cli_access,
+            );
             if npm_access == Some("restricted") {
                 return Err(LpmError::Publish(format!(
                     "npm provenance requires public access for {npm_name_str}. \
@@ -1633,6 +1648,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         json_output,
         targets,
         targets_lpm,
+        cli_access: cli_access.map(str::to_owned),
         publication_wait_timeout,
         target_names,
         has_skills,
@@ -1711,6 +1727,7 @@ async fn execute_prepared_inner(
         json_output,
         targets,
         targets_lpm,
+        cli_access,
         publication_wait_timeout,
         target_names,
         has_skills,
@@ -1863,7 +1880,7 @@ async fn execute_prepared_inner(
 
     // Check-only and dry-run modes stop before publishing.
     let npm_targets = if check_only || dry_run {
-        npm_target_previews(&targets, publish_config)?
+        npm_target_previews(&targets, publish_config, cli_access.as_deref())?
     } else {
         HashMap::new()
     };
@@ -1939,6 +1956,7 @@ async fn execute_prepared_inner(
                 &targets,
                 &target_names,
                 publish_config,
+                cli_access.as_deref(),
                 release_clients,
             )
             .await?
@@ -2125,6 +2143,7 @@ async fn execute_prepared_inner(
                 &targets,
                 &target_names,
                 publish_config,
+                cli_access.as_deref(),
                 release_clients,
             )
             .await?
@@ -2359,6 +2378,7 @@ async fn execute_prepared_inner(
                         npm_config,
                         github_config,
                         gitlab_config,
+                        cli_access.as_deref(),
                     );
                     if provenance_context.is_some() && npm_access == Some("restricted") {
                         return Err(LpmError::Publish(format!(
@@ -3448,6 +3468,7 @@ async fn refuse_provenance_for_private_targets(
     targets: &[PublishTarget],
     target_names: &HashMap<String, String>,
     publish_config: Option<&lpm_runner::lpm_json::PublishConfig>,
+    cli_access: Option<&str>,
     release_clients: Option<&ReleasePublishClients>,
 ) -> Result<HashMap<String, ResolvedNpmTargetCredential>, LpmError> {
     let mut credentials = HashMap::new();
@@ -3458,6 +3479,7 @@ async fn refuse_provenance_for_private_targets(
             publish_config.and_then(|config| config.npm.as_ref()),
             publish_config.and_then(|config| config.github.as_ref()),
             publish_config.and_then(|config| config.gitlab.as_ref()),
+            cli_access,
         );
         let Some(endpoint) = resolve_npm_compatible_publish_endpoint(target, publish_config)?
         else {
@@ -3564,9 +3586,10 @@ async fn resolve_npm_target_credential(
     }
 }
 
-pub(crate) fn resolve_target_names(
+fn resolve_target_names_with_access(
     manifest: &super::prepare::PublishManifest,
     targets: &[PublishTarget],
+    cli_access: Option<&str>,
 ) -> Result<HashMap<String, String>, LpmError> {
     let publish_config = manifest.publish_config.as_ref();
     let lpm_config = publish_config.and_then(|config| config.lpm.as_ref());
@@ -3642,8 +3665,13 @@ pub(crate) fn resolve_target_names(
             validate_lpm_publish_name(&resolved)?;
         } else {
             publish_npm::validate_npm_name(&resolved)?;
-            let (access, source) =
-                resolve_npm_target_access(target, npm_config, github_config, gitlab_config);
+            let (access, source) = resolve_npm_target_access(
+                target,
+                npm_config,
+                github_config,
+                gitlab_config,
+                cli_access,
+            );
             if let Some(access) = access {
                 publish_npm::validate_npm_access(access, source)?;
             }
@@ -3665,6 +3693,7 @@ pub(crate) fn resolve_target_names(
 fn npm_target_previews(
     targets: &[PublishTarget],
     publish_config: Option<&lpm_runner::lpm_json::PublishConfig>,
+    cli_access: Option<&str>,
 ) -> Result<HashMap<String, NpmTargetPreview>, LpmError> {
     let mut previews = HashMap::with_capacity(targets.len());
     for target in targets {
@@ -3677,6 +3706,7 @@ fn npm_target_previews(
             publish_config.and_then(|config| config.npm.as_ref()),
             publish_config.and_then(|config| config.github.as_ref()),
             publish_config.and_then(|config| config.gitlab.as_ref()),
+            cli_access,
         );
         previews.insert(
             target.key(),
@@ -3697,7 +3727,13 @@ fn resolve_npm_target_access<'a>(
     npm_config: Option<&'a lpm_runner::lpm_json::NpmPublishConfig>,
     github_config: Option<&'a lpm_runner::lpm_json::GithubPublishConfig>,
     gitlab_config: Option<&'a lpm_runner::lpm_json::GitlabPublishConfig>,
+    cli_access: Option<&'a str>,
 ) -> (Option<&'a str>, &'static str) {
+    if !matches!(target, PublishTarget::Lpm)
+        && let Some(access) = cli_access
+    {
+        return (Some(access), "--access");
+    }
     match target {
         PublishTarget::GitHub => github_config
             .and_then(|config| config.access.as_deref())

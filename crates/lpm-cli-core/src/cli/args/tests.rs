@@ -1049,6 +1049,19 @@ fn release_publish_ignore_scripts_flag_parses() {
 }
 
 #[test]
+fn publish_access_flag_accepts_public_and_restricted_and_rejects_other_values() {
+    for expected in ["public", "restricted"] {
+        let cli = Cli::try_parse_from(["lpm", "publish", "--npm", "--access", expected])
+            .expect("publish --access should accept public and restricted");
+        match cli.command {
+            Some(Commands::Publish(args)) => assert_eq!(args.access.as_deref(), Some(expected)),
+            _ => panic!("expected publish command"),
+        }
+    }
+    assert!(Cli::try_parse_from(["lpm", "publish", "--npm", "--access", "private"]).is_err());
+}
+
+#[test]
 fn stage_publish_provenance_file_flag_parses() {
     let cli = Cli::try_parse_from([
         "lpm",

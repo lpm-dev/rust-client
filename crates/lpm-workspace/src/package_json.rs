@@ -80,6 +80,10 @@ pub struct PackageJson {
     /// parse errors attribute them to `pnpm-workspace.yaml` rather than `package.json`.
     pub workspace_yaml_override_keys: std::collections::HashSet<String>,
 
+    /// Top-level `patchedDependencies` keys merged in from `pnpm-workspace.yaml` so
+    /// drift checks and install guards attribute them accurately.
+    pub workspace_yaml_patched_dependency_keys: std::collections::HashSet<String>,
+
     /// Top-level `overrides` and `resolutions` entries whose values are
     /// not strings. The supported entries remain usable; compatibility
     /// checks surface these ignored entries without rejecting the manifest.

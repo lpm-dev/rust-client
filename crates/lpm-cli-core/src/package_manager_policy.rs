@@ -788,8 +788,19 @@ fn evaluate_classification(
                 mode
             };
             let expected = format_dev_engine_entries(&entries);
+            let migrated_lockfile_exists = manifest_path
+                .with_file_name(lpm_lockfile::LOCKFILE_NAME)
+                .exists();
             let hint = if has_only_known_foreign_pms(&entries) {
-                format!("Run `lpm migrate` to migrate this project to LPM, or {SILENCE_HINT}.")
+                if migrated_lockfile_exists {
+                    format!(
+                        "Update `devEngines.packageManager` in package.json to complete the migration to LPM, or {SILENCE_HINT}."
+                    )
+                } else {
+                    format!(
+                        "Run `lpm migrate` and update `devEngines.packageManager` to migrate this project to LPM, or {SILENCE_HINT}."
+                    )
+                }
             } else if entries
                 .iter()
                 .any(|entry| entry.name.eq_ignore_ascii_case("lpm"))
@@ -870,10 +881,19 @@ fn evaluate_classification(
             let is_known_foreign = KNOWN_FOREIGN_PMS
                 .iter()
                 .any(|known| name.eq_ignore_ascii_case(known));
+            let migrated_lockfile_exists = manifest_path
+                .with_file_name(lpm_lockfile::LOCKFILE_NAME)
+                .exists();
             let hint = if is_known_foreign {
-                format!(
-                    "Run `lpm migrate` and update `packageManager` to migrate this project to LPM, or {SILENCE_HINT}."
-                )
+                if migrated_lockfile_exists {
+                    format!(
+                        "Update `packageManager` in package.json to complete the migration to LPM, or {SILENCE_HINT}."
+                    )
+                } else {
+                    format!(
+                        "Run `lpm migrate` and update `packageManager` to migrate this project to LPM, or {SILENCE_HINT}."
+                    )
+                }
             } else {
                 format!("You can {SILENCE_HINT}.")
             };

@@ -3280,28 +3280,7 @@ fn merge_pnpm_workspace_config(
         }
     }
 
-    for (selector, target) in &config.overrides {
-        if root_package.overrides.contains_key(selector) {
-            tracing::warn!(
-                selector = %selector,
-                "package.json overrides entry takes precedence over pnpm-workspace.yaml overrides entry",
-            );
-        } else {
-            root_package
-                .overrides
-                .insert(selector.clone(), target.clone());
-            root_package
-                .workspace_yaml_override_keys
-                .insert(selector.clone());
-        }
-    }
-    for selector in &config.unsupported_override_values {
-        if !root_package.unsupported_override_values.contains(selector) {
-            root_package
-                .unsupported_override_values
-                .push(selector.clone());
-        }
-    }
+    merge_pnpm_workspace_overrides(root_package, config);
 
     if let Some(yaml_extensions) = &config.package_extensions {
         let json_extensions = convert_yaml_package_extensions(yaml_extensions, yaml_path)?;
@@ -3315,20 +3294,55 @@ fn merge_pnpm_workspace_config(
         }
     }
     if !config.patched_dependencies.is_empty() {
-        let pnpm = root_package
-            .pnpm
-            .get_or_insert_with(crate::package_json::PnpmRaw::default);
-        if !pnpm.patched_dependencies.is_object() {
-            pnpm.patched_dependencies = serde_json::Value::Object(serde_json::Map::new());
+        merge_pnpm_workspace_patched_dependencies(root_package, &config.patched_dependencies);
+    }
+    Ok(())
+}
+
+fn merge_pnpm_workspace_overrides(package: &mut PackageJson, config: &PnpmWorkspaceConfig) {
+    for (selector, target) in &config.overrides {
+        if package.overrides.contains_key(selector) {
+            tracing::warn!(
+                selector = %selector,
+                "package.json overrides entry takes precedence over pnpm-workspace.yaml overrides entry",
+            );
+        } else {
+            package.overrides.insert(selector.clone(), target.clone());
+            package
+                .workspace_yaml_override_keys
+                .insert(selector.clone());
         }
-        if let Some(map) = pnpm.patched_dependencies.as_object_mut() {
-            for (key, path) in &config.patched_dependencies {
-                map.entry(key.clone())
-                    .or_insert_with(|| serde_json::Value::String(path.clone()));
+    }
+    for selector in &config.unsupported_override_values {
+        if !package.unsupported_override_values.contains(selector) {
+            package.unsupported_override_values.push(selector.clone());
+        }
+    }
+}
+
+fn merge_pnpm_workspace_patched_dependencies(
+    package: &mut PackageJson,
+    patched_dependencies: &HashMap<String, String>,
+) {
+    if patched_dependencies.is_empty() {
+        return;
+    }
+    let pnpm = package
+        .pnpm
+        .get_or_insert_with(crate::package_json::PnpmRaw::default);
+    if !pnpm.patched_dependencies.is_object() {
+        pnpm.patched_dependencies = serde_json::Value::Object(serde_json::Map::new());
+    }
+    if let Some(map) = pnpm.patched_dependencies.as_object_mut() {
+        for (key, path) in patched_dependencies {
+            if !map.contains_key(key) {
+                map.insert(key.clone(), serde_json::Value::String(path.clone()));
+                package
+                    .workspace_yaml_patched_dependency_keys
+                    .insert(key.clone());
             }
         }
     }
-    Ok(())
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -3489,6 +3503,8 @@ pub fn merge_standalone_pnpm_workspace_package_extensions(
     let Some(config) = read_pnpm_workspace(&yaml_path)? else {
         return Ok(());
     };
+    merge_pnpm_workspace_overrides(package, &config);
+    merge_pnpm_workspace_patched_dependencies(package, &config.patched_dependencies);
     if let Some(yaml_extensions) = &config.package_extensions {
         let json_extensions = convert_yaml_package_extensions(yaml_extensions, &yaml_path)?;
         let lpm = package.lpm.get_or_insert_with(LpmConfig::default);
@@ -6281,10 +6297,12 @@ overrides:
 
         let mut pkg = read_package_json(&dir.path().join("package.json")).unwrap();
         merge_standalone_pnpm_workspace_package_extensions(dir.path(), &mut pkg).unwrap();
-        assert!(
-            pkg.overrides.is_empty(),
-            "standalone packageExtensions merge must not activate YAML overrides"
+        assert_eq!(
+            pkg.overrides.get("foo").map(String::as_str),
+            Some("1.0.0"),
+            "standalone pnpm-workspace.yaml overrides must merge into package overrides"
         );
+        assert!(pkg.workspace_yaml_override_keys.contains("foo"));
         assert!(
             pkg.lpm
                 .as_ref()

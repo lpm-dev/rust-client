@@ -164,7 +164,8 @@ pub(in crate::commands::deploy) fn select_member_source(
                 )?;
             }
         }
-        let files = publish_common::collect_package_files(&manifest, &source)?;
+        let files =
+            publish_common::collect_package_files_with_root(&manifest, &source, Some(src_dir))?;
         let lpm_json = crate::commands::publish::shipped_lpm_json(&source, src_dir)?;
         let mut scanned = Vec::new();
         let mut scanned_lpm_json = None;
