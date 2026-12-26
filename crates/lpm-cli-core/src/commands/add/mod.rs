@@ -421,6 +421,16 @@ fn validate_previous_file_provenance(
     manifest_path: &Path,
     previous: &crate::added_sources_state::AddedSourceFile,
 ) -> Result<PreservedFileProvenance, LpmError> {
+    validate_previous_file_provenance_with_local(project_dir, package, manifest_path, previous)
+        .map(|(provenance, _)| provenance)
+}
+
+fn validate_previous_file_provenance_with_local(
+    project_dir: &Path,
+    package: &str,
+    manifest_path: &Path,
+    previous: &crate::added_sources_state::AddedSourceFile,
+) -> Result<(PreservedFileProvenance, bool), LpmError> {
     let action = previous.action.ok_or_else(|| {
         LpmError::SourcePackage(format!(
             "source state for '{}' has no delivery action",
@@ -438,7 +448,7 @@ fn validate_previous_file_provenance(
                     manifest_path.display()
                 )));
             }
-            Ok((action, None, None, None))
+            Ok(((action, None, None, None), false))
         }
         crate::added_sources_state::AddedSourceFileAction::Overwrite => {
             if previous.backup_mode.is_some_and(|mode| mode & !0o7777 != 0) {
@@ -464,16 +474,20 @@ fn validate_previous_file_provenance(
                     backup_path.display()
                 ))
             })?;
-            let _ = crate::added_sources_state::local_backup(
+            let has_local = crate::added_sources_state::local_backup(
                 project_dir,
                 &backup_path,
                 Some(backup_digest),
-            )?;
+            )?
+            .is_some();
             Ok((
-                action,
-                Some(backup_path),
-                Some(backup_digest.to_string()),
-                previous.backup_mode,
+                (
+                    action,
+                    Some(backup_path),
+                    Some(backup_digest.to_string()),
+                    previous.backup_mode,
+                ),
+                has_local,
             ))
         }
     }
