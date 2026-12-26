@@ -971,4 +971,151 @@ mod tests {
         assert!(!libc_restriction_may_be_missing(["darwin"], true, false));
         assert!(!libc_restriction_may_be_missing(["!linux"], true, false));
     }
+
+    #[tokio::test]
+    async fn scoped_target_platform_overrides_effective_platform_for_async_and_sync_contexts() {
+        let override_target = TargetPlatform::new("darwin", "x64", None);
+        let inside = scope_target_platform(override_target, async {
+            assert_eq!(TargetPlatform::effective(), override_target);
+            assert_eq!(current_scoped_target_platform(), Some(override_target));
+            TargetPlatform::effective()
+        })
+        .await;
+        assert_eq!(inside, override_target);
+        assert_eq!(current_scoped_target_platform(), None);
+
+        let sync_target = TargetPlatform::new("linux", "x64", Some("musl"));
+        let sync_inside = with_sync_target_platform(sync_target, || {
+            assert_eq!(current_scoped_target_platform(), Some(sync_target));
+            TargetPlatform::effective()
+        });
+        assert_eq!(sync_inside, sync_target);
+        assert_eq!(current_scoped_target_platform(), None);
+    }
+}
+
+/// npm-vocabulary target platform `(os, cpu, libc)` for optional-dependency
+/// filtering, virtual-store keying, and install-state invalidation.
+///
+/// Defaults to the running host, but install flows scope it to the active Node
+/// binary's header architecture and libc so cross-architecture (e.g. x64 Node
+/// under Rosetta on arm64 macOS) and cross-libc (e.g. musl Node on glibc Linux)
+/// projects resolve and materialize matching native packages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TargetPlatform {
+    pub os: &'static str,
+    pub cpu: &'static str,
+    pub libc: Option<&'static str>,
+}
+
+impl TargetPlatform {
+    /// Construct a target platform tuple.
+    #[inline]
+    pub const fn new(os: &'static str, cpu: &'static str, libc: Option<&'static str>) -> Self {
+        Self { os, cpu, libc }
+    }
+
+    /// The running LPM binary's host platform tuple.
+    #[inline]
+    pub fn host() -> Self {
+        Self {
+            os: host_npm_os(),
+            cpu: host_npm_cpu(),
+            libc: detect_libc(),
+        }
+    }
+
+    /// The active scoped target platform if set, else [`Self::host`].
+    #[inline]
+    pub fn effective() -> Self {
+        current_scoped_target_platform().unwrap_or_else(Self::host)
+    }
+}
+
+/// Map a Rust `std::env::consts::ARCH` or ELF/Mach-O/PE arch name to its npm `cpu` vocabulary.
+pub fn rust_arch_to_npm_cpu(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" | "x64" => Some("x64"),
+        "aarch64" | "arm64" => Some("arm64"),
+        "x86" | "ia32" => Some("ia32"),
+        "arm" => Some("arm"),
+        "riscv64" => Some("riscv64"),
+        "powerpc64" | "ppc64" => Some("ppc64"),
+        "s390x" => Some("s390x"),
+        "loongarch64" | "loong64" => Some("loong64"),
+        _ => None,
+    }
+}
+
+/// npm OS name for the host binary.
+#[inline]
+pub const fn host_npm_os() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "win32"
+    } else if cfg!(target_os = "freebsd") {
+        "freebsd"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+/// npm CPU name for the host binary.
+#[inline]
+pub const fn host_npm_cpu() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else if cfg!(target_arch = "arm") {
+        "arm"
+    } else if cfg!(target_arch = "x86") {
+        "ia32"
+    } else {
+        std::env::consts::ARCH
+    }
+}
+
+tokio::task_local! {
+    static SCOPED_TARGET_PLATFORM: TargetPlatform;
+}
+
+std::thread_local! {
+    static SYNC_TARGET_PLATFORM: std::cell::Cell<Option<TargetPlatform>> = const { std::cell::Cell::new(None) };
+}
+
+/// Current scoped target platform, if an async or sync scope is active.
+#[inline]
+pub fn current_scoped_target_platform() -> Option<TargetPlatform> {
+    if let Ok(target) = SCOPED_TARGET_PLATFORM.try_with(|target| *target) {
+        return Some(target);
+    }
+    SYNC_TARGET_PLATFORM.with(std::cell::Cell::get)
+}
+
+/// Scope `target` as the effective [`TargetPlatform`] for the duration of `fut`.
+pub async fn scope_target_platform<F: std::future::Future>(
+    target: TargetPlatform,
+    fut: F,
+) -> F::Output {
+    SCOPED_TARGET_PLATFORM.scope(target, fut).await
+}
+
+struct SyncTargetPlatformGuard(Option<TargetPlatform>);
+
+impl Drop for SyncTargetPlatformGuard {
+    fn drop(&mut self) {
+        SYNC_TARGET_PLATFORM.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Scope `target` as the effective [`TargetPlatform`] for a synchronous closure
+/// (including `spawn_blocking` and sync fast-lane checks).
+pub fn with_sync_target_platform<R>(target: TargetPlatform, f: impl FnOnce() -> R) -> R {
+    let previous = SYNC_TARGET_PLATFORM.with(|cell| cell.replace(Some(target)));
+    let _guard = SyncTargetPlatformGuard(previous);
+    f()
 }

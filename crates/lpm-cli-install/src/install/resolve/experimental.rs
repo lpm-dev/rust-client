@@ -1233,7 +1233,10 @@ fn link_experimental_targets(
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
     if let Some(store_v2) = store_v2 {
         let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
-        let store_for_link = store_v2.clone().with_warm_link_index_bypassed(force);
+        let store_for_link = store_v2
+            .clone()
+            .with_warm_link_index_bypassed(force)
+            .with_force_reverify(force);
         return link_v2_packages_with_patched_entries_sealed(
             project_dir,
             v2_targets,

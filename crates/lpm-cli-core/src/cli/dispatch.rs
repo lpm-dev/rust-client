@@ -342,12 +342,16 @@ pub(crate) fn run() -> Result<()> {
             let focus_bypasses_fast_lane =
                 !is_ci_subcommand && crate::workspace_focus::has_potential_focus_near(&cwd);
 
+            let effective_target =
+                lpm_runtime::effective_runtime::detect_effective_runtime_for_project(&cwd).target;
             if workspace_root_install && !focus_bypasses_fast_lane {
-                match commands::install::sync_noop::try_workspace_up_to_date(
-                    &cwd,
-                    pkg_content_opt.as_deref(),
-                    &fast_lane,
-                ) {
+                match lpm_common::platform::with_sync_target_platform(effective_target, || {
+                    commands::install::sync_noop::try_workspace_up_to_date(
+                        &cwd,
+                        pkg_content_opt.as_deref(),
+                        &fast_lane,
+                    )
+                }) {
                     Ok(Some(hit)) => {
                         if !cwd.join(".lpm").join(".gitignore").exists() {
                             keep_state_ignored_at_exit_from(&cwd);
@@ -370,7 +374,9 @@ pub(crate) fn run() -> Result<()> {
                 && !focus_bypasses_fast_lane
                 && let Some(pkg_content) = pkg_content_opt.as_deref()
             {
-                match commands::install::sync_noop::is_up_to_date(&cwd, pkg_content, &fast_lane) {
+                match lpm_common::platform::with_sync_target_platform(effective_target, || {
+                    commands::install::sync_noop::is_up_to_date(&cwd, pkg_content, &fast_lane)
+                }) {
                     Ok(true) => {
                         if !cwd.join(".lpm").join(".gitignore").exists() {
                             keep_state_ignored_at_exit_from(&cwd);

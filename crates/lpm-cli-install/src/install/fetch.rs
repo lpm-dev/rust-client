@@ -1635,39 +1635,42 @@ pub(super) async fn run_online_fetch_phase(
         let project_dir_buf = project_dir.to_path_buf();
         let compat_bins = compatibility_bin_names.to_vec();
         let coordinator_bg = workspace_coordinator.clone();
+        let target_platform = lpm_common::platform::TargetPlatform::effective();
         let plan = tokio::task::spawn_blocking(move || {
-            match (authoritative_peer_context, coordinator_bg.as_deref()) {
-                (true, Some(coordinator)) => lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names_and_graph_key_cache(
-                        &project_dir_buf,
-                        v2_targets_pre,
-                        &store_v2,
-                        linker_mode,
-                        &compat_bins,
-                        coordinator.graph_key_cache(),
-                    ),
-                (true, None) => lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
-                        &project_dir_buf,
-                        v2_targets_pre,
-                        &store_v2,
-                        linker_mode,
-                        &compat_bins,
-                    ),
-                (false, Some(coordinator)) => lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names_and_graph_key_cache(
-                        &project_dir_buf,
-                        v2_targets_pre,
-                        &store_v2,
-                        linker_mode,
-                        &compat_bins,
-                        coordinator.graph_key_cache(),
-                    ),
-                (false, None) => lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
-                        &project_dir_buf,
-                        v2_targets_pre,
-                        &store_v2,
-                        linker_mode,
-                        &compat_bins,
-                    ),
-            }
+            lpm_common::platform::with_sync_target_platform(target_platform, || {
+                match (authoritative_peer_context, coordinator_bg.as_deref()) {
+                    (true, Some(coordinator)) => lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names_and_graph_key_cache(
+                            &project_dir_buf,
+                            v2_targets_pre,
+                            &store_v2,
+                            linker_mode,
+                            &compat_bins,
+                            coordinator.graph_key_cache(),
+                        ),
+                    (true, None) => lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
+                            &project_dir_buf,
+                            v2_targets_pre,
+                            &store_v2,
+                            linker_mode,
+                            &compat_bins,
+                        ),
+                    (false, Some(coordinator)) => lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names_and_graph_key_cache(
+                            &project_dir_buf,
+                            v2_targets_pre,
+                            &store_v2,
+                            linker_mode,
+                            &compat_bins,
+                            coordinator.graph_key_cache(),
+                        ),
+                    (false, None) => lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
+                            &project_dir_buf,
+                            v2_targets_pre,
+                            &store_v2,
+                            linker_mode,
+                            &compat_bins,
+                        ),
+                }
+            })
         })
         .await
         .map_err(|e| LpmError::Internal(format!("link_v2_prepare task failed: {e}")))??;

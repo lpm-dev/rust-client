@@ -311,6 +311,16 @@ pub(crate) fn workspace_selector_digest(
     Some(hasher.finish())
 }
 
+/// Whether `executable` resolves through a version-manager shim directory or binary.
+pub(crate) fn is_version_manager_shim_for_path(
+    executable: &Path,
+    canonical: &Path,
+    cwd: &Path,
+) -> bool {
+    let environment = SelectorEnvironment::from_process();
+    is_version_manager_shim(executable, canonical, cwd, &environment)
+}
+
 /// Shims link to their manager's binary, or live in its shim directory. A
 /// link into the project or `node_modules` is the project's own launcher,
 /// whatever its name.

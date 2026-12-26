@@ -22,30 +22,11 @@ pub(crate) struct Platform {
 
 impl Platform {
     pub fn current() -> Self {
+        let target = lpm_common::platform::TargetPlatform::effective();
         Self {
-            os: if cfg!(target_os = "macos") {
-                "darwin"
-            } else if cfg!(target_os = "linux") {
-                "linux"
-            } else if cfg!(target_os = "windows") {
-                "win32"
-            } else if cfg!(target_os = "freebsd") {
-                "freebsd"
-            } else {
-                "unknown"
-            },
-            cpu: if cfg!(target_arch = "x86_64") {
-                "x64"
-            } else if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else if cfg!(target_arch = "x86") {
-                "ia32"
-            } else if cfg!(target_arch = "arm") {
-                "arm"
-            } else {
-                "unknown"
-            },
-            libc: lpm_common::platform::detect_libc(),
+            os: target.os,
+            cpu: target.cpu,
+            libc: target.libc,
         }
     }
 }
