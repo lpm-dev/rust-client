@@ -983,6 +983,24 @@ pub(crate) struct RebuildArgs {
     /// `lpm install --no-engine-strict` for the precedence chain.
     #[arg(long)]
     pub(crate) no_engine_strict: bool,
+
+    /// Trust strict hash-pinned `lpm.trustedDependencies` committed in `package.json`
+    /// (verified against `lpm.lock` SRI integrity; blocked on initialized workstations
+    /// unless unlocked; never weakens sandbox containment).
+    #[arg(
+        long = "trust-committed-approvals",
+        id = "rebuild_trust_committed_approvals"
+    )]
+    pub(crate) trust_committed_approvals: bool,
+
+    /// Pin the expected SHA-256 hash of the project's committed strict
+    /// `lpm.trustedDependencies` manifest (implies `--trust-committed-approvals`).
+    #[arg(
+        long = "trust-manifest-hash",
+        id = "rebuild_trust_manifest_hash",
+        value_name = "SHA256"
+    )]
+    pub(crate) trust_manifest_hash: Option<String>,
 }
 
 #[derive(Args)]

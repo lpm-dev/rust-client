@@ -1207,11 +1207,23 @@ pub enum VaultStorageBackend {
     Unavailable { message: String },
 }
 
-pub(crate) fn force_file_vault_backend() -> bool {
+pub(crate) fn force_file_vault_env_flag() -> bool {
     if !cfg!(debug_assertions) && !acceptance_file_storage_enabled() {
         return false;
     }
     lpm_common::acceptance::env_flag_enabled("LPM_FORCE_FILE_VAULT")
+}
+
+pub(crate) fn force_file_vault_backend() -> bool {
+    force_file_vault_env_flag()
+        || lpm_common::key_storage::use_file_key_storage_checked().unwrap_or(false)
+}
+
+pub(crate) fn use_file_vault_backend_checked() -> Result<bool, String> {
+    if force_file_vault_env_flag() {
+        return Ok(true);
+    }
+    lpm_common::key_storage::use_file_key_storage_checked()
 }
 
 #[cfg(feature = "acceptance-test-hooks")]
@@ -1232,8 +1244,10 @@ pub(crate) fn lpm_root_dir() -> Option<PathBuf> {
 }
 
 pub fn storage_backend() -> VaultStorageBackend {
-    if force_file_vault_backend() {
-        return VaultStorageBackend::FileFallback;
+    match use_file_vault_backend_checked() {
+        Ok(true) => return VaultStorageBackend::FileFallback,
+        Ok(false) => {}
+        Err(message) => return VaultStorageBackend::Unavailable { message },
     }
 
     #[cfg(target_os = "macos")]
@@ -1244,6 +1258,16 @@ pub fn storage_backend() -> VaultStorageBackend {
     {
         fallback::storage_backend_status()
     }
+}
+
+pub fn has_existing_keyring_vault_state() -> Result<bool, String> {
+    if force_file_vault_env_flag() {
+        return Ok(false);
+    }
+    if fallback::has_existing_keyring_vault_files_or_key()? {
+        return Ok(true);
+    }
+    Ok(crypto::has_existing_keyring_wrapping_key())
 }
 
 /// Validate a vault key against the POSIX env var name shape

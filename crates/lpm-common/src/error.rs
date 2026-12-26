@@ -694,7 +694,7 @@ pub enum LpmError {
     #[diagnostic(
         code(lpm::credential_storage_locked),
         help(
-            "Unlock this computer, then run the command again. LPM can read its saved login only while your session is unlocked; signing in again won't help."
+            "Unlock your graphical login session and retry. On macOS, `security unlock-keychain` only unlocks the legacy login keychain and does not unlock the Data Protection Keychain. Over SSH or in CI, pass `LPM_TOKEN` (or configure headless Linux with `key-storage = \"file\"`)."
         )
     )]
     CredentialStorageLocked(String),
@@ -1468,8 +1468,9 @@ pub enum LpmError {
     #[diagnostic(
         code(lpm::security_approval_store),
         help(
-            "The local signed security state could not be verified. If this is stale local state, \
-             run `lpm security repair` to quarantine unverified approvals, or restore the original keyring secret."
+            "The local signed security state could not be verified or its keyring backend is unavailable. \
+             On headless Linux without a desktop keyring, configure file-backed keys with `lpm config set key-storage file` (or `LPM_KEY_STORAGE=file`). \
+             If this is stale local state, run `lpm security repair` to quarantine unverified approvals, or restore the original keyring secret."
         )
     )]
     SecurityApprovalStore(String),

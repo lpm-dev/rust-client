@@ -61,12 +61,57 @@ fn random_signing_secret() -> [u8; SIGNING_SECRET_BYTES] {
 static SIGNING_SECRET_CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
     std::sync::OnceLock::new();
 
-fn signing_secret_cache_key() -> Result<Option<String>, SigningSecretReadError> {
+fn use_file_signing_secret_backend() -> Result<bool, SigningSecretReadError> {
+    if force_file_audit_head_backend() {
+        return Ok(true);
+    }
+    if !lpm_common::key_storage::use_file_key_storage_checked()
+        .map_err(SigningSecretReadError::Unavailable)?
+    {
+        return Ok(false);
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let managed_allows = lpm_common::key_storage::managed_policy_file_key_storage_setting()
+            .map_err(SigningSecretReadError::Unavailable)?;
+        if managed_allows != Some(true) {
+            return Err(SigningSecretReadError::Unavailable(
+                "file-backed security approval signing secrets are disabled on macOS and Windows unless explicitly permitted by managed security policy (`allow-file-key-storage = true`)"
+                    .to_string(),
+            ));
+        }
+    }
+    let secret_path =
+        signing_secret_path().map_err(|e| SigningSecretReadError::Unavailable(e.to_string()))?;
+    if !secret_path.try_exists().unwrap_or(false) {
+        if has_existing_signed_security_state()
+            .map_err(|e| SigningSecretReadError::Unavailable(e.to_string()))?
+        {
+            return Err(SigningSecretReadError::Unavailable(
+                "refusing to switch signing secret to file mode while existing signed security state exists without a file signing secret; unlock the OS keyring or run `lpm security repair`"
+                    .to_string(),
+            ));
+        }
+        if let Ok(account) = keyring_account(KEYRING_ACCOUNT)
+            && read_keyring_signing_secret(&account).is_ok()
+        {
+            return Err(SigningSecretReadError::Unavailable(
+                "refusing to switch signing secret to file mode while a signing secret already exists in the OS keyring"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(true)
+}
+
+fn signing_secret_cache_key_for_mode(
+    use_file: bool,
+) -> Result<Option<String>, SigningSecretReadError> {
     if test_secret_override().is_some() {
         return Ok(None);
     }
 
-    if force_file_audit_head_backend() {
+    if use_file {
         let path = signing_secret_path()
             .map_err(|e| SigningSecretReadError::Unavailable(e.to_string()))?;
         return Ok(Some(format!("file:{}", path.display())));
@@ -143,13 +188,15 @@ fn read_keyring_signing_secret(account: &str) -> Result<Vec<u8>, SigningSecretRe
     #[cfg(target_os = "macos")]
     let _lock = lpm_common::platform::macos_keychain_operation_lock();
     let entry = lpm_keyring::entry(KEYRING_SERVICE, account).map_err(|e| {
-        SigningSecretReadError::Unavailable(format!("security approval keyring error: {e}"))
+        SigningSecretReadError::Unavailable(format!(
+            "security approval keyring error: {e} (on headless Linux without a desktop keyring, set `lpm config set key-storage file` or `LPM_KEY_STORAGE=file`)"
+        ))
     })?;
     match entry.get_password() {
         Ok(existing) => decode_signing_secret(&existing, "security approval keyring entry"),
         Err(lpm_keyring::Error::NoEntry) => Err(SigningSecretReadError::Missing),
         Err(e) => Err(SigningSecretReadError::Unavailable(format!(
-            "security approval keyring read error: {e}"
+            "security approval keyring read error: {e} (on headless Linux without a desktop keyring, set `lpm config set key-storage file` or `LPM_KEY_STORAGE=file`)"
         ))),
     }
 }
@@ -211,14 +258,15 @@ fn stored_signing_secret() -> Result<Vec<u8>, SigningSecretReadError> {
         return decode_signing_secret(&raw, "test security secret override");
     }
 
-    let cache_key = signing_secret_cache_key()?;
+    let use_file = use_file_signing_secret_backend()?;
+    let cache_key = signing_secret_cache_key_for_mode(use_file)?;
     if let Some(cache_key) = cache_key.as_deref()
         && let Some(secret) = cached_signing_secret(cache_key)
     {
         return Ok(secret);
     }
 
-    if force_file_audit_head_backend() {
+    if use_file {
         let path = signing_secret_path()
             .map_err(|e| SigningSecretReadError::Unavailable(e.to_string()))?;
         let secret = read_file_signing_secret(&path)?;
@@ -229,6 +277,14 @@ fn stored_signing_secret() -> Result<Vec<u8>, SigningSecretReadError> {
     }
 
     let secret = stored_keychain_signing_secret()?;
+    if !force_file_audit_head_backend()
+        && let Ok(root) = lpm_common::LpmRoot::from_env()
+    {
+        let _ = lpm_common::key_storage::record_sticky_mode(
+            &root,
+            lpm_common::key_storage::KeyStorageMode::Keyring,
+        );
+    }
     if let Some(cache_key) = cache_key.as_deref() {
         remember_signing_secret(cache_key, &secret);
     }
@@ -248,9 +304,27 @@ fn get_or_create_signing_secret() -> Result<Vec<u8>, LpmError> {
 }
 
 fn create_signing_secret() -> Result<Vec<u8>, LpmError> {
-    if force_file_audit_head_backend() {
-        let secret = create_file_signing_secret(&signing_secret_path()?)?;
-        if let Ok(Some(cache_key)) = signing_secret_cache_key() {
+    if use_file_signing_secret_backend().map_err(SigningSecretReadError::into_lpm_error)? {
+        let secret_path = signing_secret_path()?;
+        if !force_file_audit_head_backend()
+            && !secret_path.try_exists()?
+            && has_existing_signed_security_state()?
+        {
+            return Err(security_store_error(
+                "refusing to initialize a new file-backed signing secret while existing signed security state exists without a file signing secret; unlock the OS keyring or run `lpm security repair` first",
+            ));
+        }
+        let secret = create_file_signing_secret(&secret_path)?;
+        if !force_file_audit_head_backend()
+            && let Ok(root) = lpm_common::LpmRoot::from_env()
+        {
+            lpm_common::key_storage::record_sticky_mode(
+                &root,
+                lpm_common::key_storage::KeyStorageMode::File,
+            )
+            .map_err(security_store_error)?;
+        }
+        if let Ok(Some(cache_key)) = signing_secret_cache_key_for_mode(true) {
             remember_signing_secret(&cache_key, &secret);
         }
         return Ok(secret);
@@ -259,15 +333,28 @@ fn create_signing_secret() -> Result<Vec<u8>, LpmError> {
     let account = keyring_account(KEYRING_ACCOUNT)?;
     #[cfg(target_os = "macos")]
     let _lock = lpm_common::platform::macos_keychain_operation_lock();
-    let entry = lpm_keyring::entry(KEYRING_SERVICE, &account)
-        .map_err(|e| security_store_error(format!("security approval keyring error: {e}")))?;
+    let entry = lpm_keyring::entry(KEYRING_SERVICE, &account).map_err(|e| {
+        security_store_error(format!(
+            "security approval keyring error: {e} (on headless Linux without a desktop keyring, set `lpm config set key-storage file` or `LPM_KEY_STORAGE=file`)"
+        ))
+    })?;
 
     let secret = random_signing_secret();
-    entry
-        .set_password(&hex::encode(secret))
-        .map_err(|e| security_store_error(format!("security approval keyring write error: {e}")))?;
+    entry.set_password(&hex::encode(secret)).map_err(|e| {
+        security_store_error(format!(
+            "security approval keyring write error: {e} (on headless Linux without a desktop keyring, set `lpm config set key-storage file` or `LPM_KEY_STORAGE=file`)"
+        ))
+    })?;
+    if !force_file_audit_head_backend()
+        && let Ok(root) = lpm_common::LpmRoot::from_env()
+    {
+        let _ = lpm_common::key_storage::record_sticky_mode(
+            &root,
+            lpm_common::key_storage::KeyStorageMode::Keyring,
+        );
+    }
     let secret = secret.to_vec();
-    if let Ok(Some(cache_key)) = signing_secret_cache_key() {
+    if let Ok(Some(cache_key)) = signing_secret_cache_key_for_mode(false) {
         remember_signing_secret(&cache_key, &secret);
     }
     Ok(secret)
@@ -416,6 +503,80 @@ fn existing_nonempty_audit_log_path() -> Result<Option<PathBuf>, LpmError> {
         return Ok(None);
     }
     Ok(Some(path))
+}
+
+pub fn has_existing_signed_security_state() -> Result<bool, LpmError> {
+    Ok(!signed_security_state_paths()?.is_empty() || existing_nonempty_audit_log_path()?.is_some())
+}
+
+pub fn has_existing_keyring_signed_security_state() -> Result<bool, LpmError> {
+    if has_existing_signed_security_state()? && !signing_secret_path()?.try_exists()? {
+        return Ok(true);
+    }
+    if !force_file_audit_head_backend()
+        && let Ok(account) = keyring_account(KEYRING_ACCOUNT)
+        && read_keyring_signing_secret(&account).is_ok()
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn dir_has_json_files(dir: &Path) -> Result<bool, LpmError> {
+    if !dir.try_exists()? {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.path().extension().and_then(|ext| ext.to_str()) == Some("json") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn security_dir_has_approval_bearing_state(sec_dir: &Path) -> Result<bool, LpmError> {
+    if !sec_dir.try_exists()? {
+        return Ok(false);
+    }
+    for file in [
+        "approved-posture.json",
+        "approved-global-trust.json",
+        "firewall-bypass.json",
+    ] {
+        if sec_dir.join(file).try_exists()? {
+            return Ok(true);
+        }
+    }
+    if dir_has_json_files(&sec_dir.join("projects"))?
+        || dir_has_json_files(&sec_dir.join("unlocks"))?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// True when this machine has approval-bearing workstation security state
+/// (posture, global trust, firewall bypass, project approvals, or unlocks) in
+/// either the active `LPM_HOME` or the user's default `~/.lpm/security`.
+/// Denied-attempt `audit.jsonl` / `audit-head.json` entries alone do NOT count
+/// as workstation initialization so a failed run never poisons a clean runner.
+pub fn is_workstation_security_initialized() -> Result<bool, LpmError> {
+    let active_sec_dir = security_dir()?;
+    if security_dir_has_approval_bearing_state(&active_sec_dir)? {
+        return Ok(true);
+    }
+    if !crate::test_overrides_enabled()
+        && let Some(home) = dirs::home_dir()
+    {
+        let default_sec_dir = home.join(".lpm").join("security");
+        if default_sec_dir != active_sec_dir
+            && security_dir_has_approval_bearing_state(&default_sec_dir)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn signed_json_unverified_reason(path: &Path, secret: &[u8]) -> Result<Option<String>, LpmError> {
@@ -574,7 +735,16 @@ fn repair_security_state_locked() -> Result<SecurityRepairReport, LpmError> {
     }
 
     let bypass_path = firewall_bypass_path()?;
-    match stored_signing_secret() {
+    let repair_secret = match stored_signing_secret() {
+        Ok(secret) => Ok(secret),
+        Err(SigningSecretReadError::Unavailable(_))
+            if !force_file_audit_head_backend() && !signing_secret_path()?.try_exists()? =>
+        {
+            stored_keychain_signing_secret()
+        }
+        other => other,
+    };
+    match repair_secret {
         Ok(secret) => {
             for path in paths {
                 let reason = match signed_json_unverified_reason(&path, &secret)? {

@@ -539,6 +539,24 @@ pub(crate) struct CiArgs {
         conflicts_with_all = ["ci_strict_sandbox", "ci_paranoid"],
     )]
     pub(crate) no_sandbox: bool,
+
+    /// Trust strict hash-pinned `lpm.trustedDependencies` committed in `package.json`
+    /// (verified against `lpm.lock` SRI integrity; blocked on initialized workstations
+    /// unless unlocked; never weakens sandbox containment).
+    #[arg(
+        long = "trust-committed-approvals",
+        id = "ci_trust_committed_approvals"
+    )]
+    pub(crate) trust_committed_approvals: bool,
+
+    /// Pin the expected SHA-256 hash of the project's committed strict
+    /// `lpm.trustedDependencies` manifest (implies `--trust-committed-approvals`).
+    #[arg(
+        long = "trust-manifest-hash",
+        id = "ci_trust_manifest_hash",
+        value_name = "SHA256"
+    )]
+    pub(crate) trust_manifest_hash: Option<String>,
 }
 
 #[derive(Args)]

@@ -1817,6 +1817,7 @@ fn spawn_workspace_target_install(
     // Members stage their trust snapshots in the workspace's scope, which
     // writes them only once the workspace commits.
     let trust_snapshot_scope = crate::trust_snapshot::capture_spawned_scope();
+    let committed_approval_scope = crate::security_approval::current_committed_approval_scope();
     let recorded_resolution = resolution_task
         .as_ref()
         .map(|(coordinator, task_index)| (Arc::clone(coordinator), *task_index));
@@ -1840,6 +1841,17 @@ fn spawn_workspace_target_install(
                 any_script_ran,
                 shared_root_route_table,
             );
+            let install = async move {
+                if let Some(committed_scope) = committed_approval_scope {
+                    crate::security_approval::scope_committed_approval_options(
+                        committed_scope,
+                        install,
+                    )
+                    .await
+                } else {
+                    install.await
+                }
+            };
             let install = crate::trust_snapshot::with_spawned_scope(
                 trust_snapshot_scope,
                 crate::engine_check::scope_shared_node_versions(

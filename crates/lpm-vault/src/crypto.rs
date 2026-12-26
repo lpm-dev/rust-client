@@ -68,7 +68,7 @@ pub fn get_or_create_wrapping_key() -> Result<[u8; 32], String> {
 
 pub fn read_legacy_wrapping_key() -> Result<Option<[u8; 32]>, String> {
     crate::storage_transaction::with_vault_transaction(|directory| {
-        if force_file_wrapping_key() {
+        if force_file_wrapping_key() || crate::use_file_vault_backend_checked()? {
             return wrapping_store::read_file(directory, ".vault-key");
         }
         #[cfg(target_os = "macos")]
@@ -92,10 +92,31 @@ pub fn read_legacy_wrapping_key() -> Result<Option<[u8; 32]>, String> {
     })
 }
 
+pub(crate) fn has_existing_keyring_wrapping_key() -> bool {
+    if force_file_wrapping_key() {
+        return false;
+    }
+    matches!(try_read_wrapping_key_from_keyring(), Ok(Some(_)))
+}
+
 fn get_or_create_wrapping_key_unlocked(
     directory: &crate::storage_transaction::VaultStorageDirectory,
 ) -> Result<[u8; 32], String> {
     if force_file_wrapping_key() {
+        let mut candidate = [0u8; 32];
+        rand::rng().fill_bytes(&mut candidate);
+        return get_or_create_wrapping_key_file(directory, &candidate);
+    }
+    if crate::use_file_vault_backend_checked()? {
+        if let Some(existing) = wrapping_store::read_file(directory, ".vault-key")? {
+            return Ok(existing);
+        }
+        if matches!(try_read_wrapping_key_from_keyring(), Ok(Some(_))) {
+            return Err(
+                "refusing to create a new file wrapping key while an OS keyring wrapping key already exists; keep `key-storage = \"keyring\"`"
+                    .to_owned(),
+            );
+        }
         let mut candidate = [0u8; 32];
         rand::rng().fill_bytes(&mut candidate);
         return get_or_create_wrapping_key_file(directory, &candidate);

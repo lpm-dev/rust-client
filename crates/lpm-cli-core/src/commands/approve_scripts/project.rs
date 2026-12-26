@@ -1051,3 +1051,253 @@ pub(super) fn filter_blocked_packages_by_query(
     }
     Ok(filtered)
 }
+
+pub async fn run_sync_committed(
+    project_dir: &Path,
+    expected_manifest_hash: Option<&str>,
+    yes: bool,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let pkg_json_path = project_dir.join("package.json");
+    if !pkg_json_path.exists() {
+        return Err(LpmError::NotFound(
+            "lpm approve-scripts --sync-committed requires a package.json in the current directory."
+                .into(),
+        ));
+    }
+
+    let is_workspace_root = lpm_workspace::find_workspace_root(project_dir)
+        .ok()
+        .flatten()
+        .is_some_and(|root| lpm_workspace::is_same_directory(&root, project_dir));
+    let (summary, target_summaries): (
+        crate::security_approval::CommittedApprovalsSummary,
+        Vec<(
+            PathBuf,
+            String,
+            crate::security_approval::CommittedApprovalsSummary,
+        )>,
+    ) = if is_workspace_root {
+        let mut member_dirs: Vec<(String, PathBuf)> =
+            lpm_workspace::discover_workspace(project_dir)
+                .map_err(|err| LpmError::Workspace(err.to_string()))?
+                .map(|ws| {
+                    ws.members
+                        .into_iter()
+                        .filter_map(|m| {
+                            let rel = m
+                                .path
+                                .strip_prefix(project_dir)
+                                .ok()?
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            if rel.is_empty() || rel == "." {
+                                None
+                            } else {
+                                Some((rel, m.path))
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        member_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        let (ws_summary, per_dir) =
+            crate::security_approval::inspect_workspace_committed_approvals(
+                project_dir,
+                &member_dirs,
+            )?;
+        let mut targets = Vec::with_capacity(per_dir.len());
+        for (dir, dir_summary) in per_dir {
+            let (text, _) = lpm_common::read_text_regular_file_capped_with_metadata(
+                &dir.join("package.json"),
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            )?;
+            targets.push((dir, text, dir_summary));
+        }
+        (ws_summary, targets)
+    } else {
+        let (manifest_text, _) = lpm_common::read_text_regular_file_capped_with_metadata(
+            &pkg_json_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )?;
+        let single_summary =
+            crate::security_approval::inspect_project_committed_approvals(project_dir)?;
+        let targets = if single_summary.entries.is_empty() {
+            Vec::new()
+        } else {
+            vec![(
+                project_dir.to_path_buf(),
+                manifest_text,
+                single_summary.clone(),
+            )]
+        };
+        (single_summary, targets)
+    };
+    if let Some(raw_expected) = expected_manifest_hash {
+        let expected = crate::security_approval::normalize_manifest_hash(raw_expected)?;
+        if expected != summary.manifest_hash {
+            return Err(LpmError::Config(format!(
+                "committed approval manifest hash mismatch: expected `{expected}`, computed `{}`",
+                summary.manifest_hash
+            )));
+        }
+    }
+
+    if summary.entries.is_empty() {
+        if json_output {
+            let envelope = serde_json::json!({
+                "success": true,
+                "schema_version": SCHEMA_VERSION,
+                "action": "sync_committed",
+                "dry_run": dry_run,
+                "synced": false,
+                "manifest_hash": summary.manifest_hash,
+                "entries": [],
+            });
+            println!("{}", serde_json::to_string_pretty(&envelope)?);
+        } else {
+            install_ui::done("No committed script approvals in package.json to sync.");
+        }
+        return Ok(());
+    }
+
+    let lockfile = lpm_lockfile::Lockfile::read_full_for_project(project_dir).map_err(|err| {
+        LpmError::NotFound(format!(
+            "`lpm approve-scripts --sync-committed` requires a valid `lpm.lock` to verify package SRI integrity: {err}"
+        ))
+    })?;
+    let locked_integrities: std::collections::HashSet<(String, String, String)> = lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+        .filter_map(|pkg| {
+            pkg.integrity
+                .as_ref()
+                .map(|integrity| (pkg.name.clone(), pkg.version.clone(), integrity.clone()))
+        })
+        .collect();
+    for entry in &summary.entries {
+        if !locked_integrities.contains(&(
+            entry.name.clone(),
+            entry.version.clone(),
+            entry.integrity.clone(),
+        )) {
+            return Err(LpmError::Config(format!(
+                "committed script approval `{}` (integrity `{}`) does not match any locked package in `lpm.lock`",
+                entry.key, entry.integrity
+            )));
+        }
+    }
+
+    if dry_run {
+        if json_output {
+            let envelope = serde_json::json!({
+                "success": true,
+                "schema_version": SCHEMA_VERSION,
+                "action": "sync_committed",
+                "dry_run": true,
+                "synced": false,
+                "manifest_hash": summary.manifest_hash,
+                "entries": summary.entries,
+            });
+            println!("{}", serde_json::to_string_pretty(&envelope)?);
+        } else {
+            output::info(&format!(
+                "Committed hash-pinned script approvals ({} package(s), manifest hash {}):",
+                summary.entries.len(),
+                summary.manifest_hash
+            ));
+            for entry in &summary.entries {
+                install_ui::detail_untrusted(&format!(
+                    "{}@{} (integrity: {}, scriptHash: {})",
+                    entry.name, entry.version, entry.integrity, entry.script_hash
+                ));
+            }
+            output::info(
+                "Dry run — no local approval state changed. Run `lpm approve-scripts --sync-committed` without `--dry-run` to ratify.",
+            );
+        }
+        return Ok(());
+    }
+
+    let reviewed_by_prompt = if yes {
+        false
+    } else if json_output || !is_tty() {
+        return Err(LpmError::Config(
+            "`lpm approve-scripts --sync-committed` requires an interactive terminal to review and confirm committed approvals, or pass `--yes` with an explicit security unlock."
+                .into(),
+        ));
+    } else {
+        use std::io::Write as _;
+        output::info(&format!(
+            "Committed hash-pinned script approvals ({} package(s), manifest hash {}):",
+            summary.entries.len(),
+            summary.manifest_hash
+        ));
+        for entry in &summary.entries {
+            install_ui::detail_untrusted(&format!(
+                "{}@{} (integrity: {}, scriptHash: {})",
+                entry.name, entry.version, entry.integrity, entry.script_hash
+            ));
+        }
+        let mut stderr = std::io::stderr().lock();
+        write!(
+            stderr,
+            "Ratify all {} committed hash-pinned approval(s) for this machine? [y/N] ",
+            summary.entries.len()
+        )?;
+        stderr.flush()?;
+        drop(stderr);
+        let mut input = String::new();
+        let bytes = std::io::stdin().read_line(&mut input)?;
+        if bytes == 0 || !matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            output::info("Cancelled — local approval state unchanged.");
+            return Ok(());
+        }
+        true
+    };
+
+    let source = if reviewed_by_prompt {
+        crate::security_approval::ApprovalSource::ApproveScripts
+    } else {
+        crate::security_approval::ApprovalSource::CliFlag
+    };
+    for (target_dir, target_manifest_text, target_summary) in &target_summaries {
+        let target_pkg_json = target_dir.join("package.json");
+        crate::commands::install::workspace_lockfile::scope_member_project_mutation(
+            target_dir,
+            async {
+                ensure_manifest_unchanged(&target_pkg_json, target_manifest_text)?;
+                crate::security_approval::record_strict_committed_project_approvals(
+                    target_dir,
+                    target_summary,
+                    json_output,
+                    reviewed_by_prompt,
+                    source,
+                )
+            },
+        )
+        .await?;
+    }
+
+    if json_output {
+        let envelope = serde_json::json!({
+            "success": true,
+            "schema_version": SCHEMA_VERSION,
+            "action": "sync_committed",
+            "dry_run": false,
+            "synced": true,
+            "manifest_hash": summary.manifest_hash,
+            "entries": summary.entries,
+        });
+        println!("{}", serde_json::to_string_pretty(&envelope)?);
+    } else {
+        install_ui::done_untrusted(&format!(
+            "Ratified {} committed hash-pinned script approval(s) locally (CI pin: --trust-manifest-hash {}).",
+            summary.entries.len(),
+            summary.manifest_hash
+        ));
+    }
+    Ok(())
+}

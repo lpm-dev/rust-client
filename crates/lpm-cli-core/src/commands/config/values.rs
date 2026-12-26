@@ -25,6 +25,7 @@ const KNOWN_SCALAR_KEYS: &[&str] = &[
     "verify-deps-before-run",
     "resolution-mode",
     "linker",
+    "key-storage",
     "workspace-concurrency",
     "force-security-floor",
     "allowNew",
@@ -67,6 +68,7 @@ const ALL_SUGGESTABLE_KEYS: &[&str] = &[
     "verify-deps-before-run",
     "resolution-mode",
     "linker",
+    "key-storage",
     "workspace-concurrency",
     "force-security-floor",
 ];
@@ -214,6 +216,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
             crate::workspace_concurrency_config::parse_workspace_concurrency(value).is_ok()
         }
         "linker" => matches!(value, "hoisted" | "isolated"),
+        "key-storage" => lpm_common::key_storage::KeyStorageMode::parse(value).is_ok(),
         "triage-advisor" => super::TRIAGE_ADVISOR_VALUES.contains(&value),
         _ => true,
     };

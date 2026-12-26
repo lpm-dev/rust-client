@@ -636,6 +636,37 @@ pub async fn run(
                             &format!("lpm config set {key} {}", requested.as_str()),
                         )?;
                     }
+                    lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY => {
+                        let requested = lpm_common::key_storage::KeyStorageMode::parse(value)
+                            .map_err(LpmError::Config)?;
+                        if requested == lpm_common::key_storage::KeyStorageMode::File {
+                            let root = lpm_common::LpmRoot::from_env()?;
+                            lpm_common::key_storage::check_file_key_storage_allowed_for_root(&root)
+                                .map_err(LpmError::Config)?;
+                            if lpm_auth::has_active_keychain_credentials()
+                                .map_err(LpmError::CredentialStorage)?
+                            {
+                                return Err(LpmError::Config(
+                                    "refusing to switch to `key-storage = \"file\"` while OS keychain login credentials remain active; run `lpm logout` first"
+                                        .to_string(),
+                                ));
+                            }
+                            if lpm_vault::has_existing_keyring_vault_state()
+                                .map_err(LpmError::Config)?
+                            {
+                                return Err(LpmError::Config(
+                                    "refusing to switch to `key-storage = \"file\"` while OS keyring vault keys or vaults remain active; keep `key-storage = \"keyring\"` or migrate vaults first"
+                                        .to_string(),
+                                ));
+                            }
+                            if crate::security_approval::has_existing_keyring_signed_security_state()? {
+                                return Err(LpmError::Config(
+                                    "refusing to switch to `key-storage = \"file\"` while existing keyring-signed security state exists; unlock your OS keyring or run `lpm security repair` first"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 {
@@ -726,6 +757,13 @@ pub async fn run(
                             toml::Value::String(
                                 parse_typosquat_guard_selection(value)?.as_str().to_string(),
                             )
+                        } else if key == lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY {
+                            toml::Value::String(
+                                lpm_common::key_storage::KeyStorageMode::parse(value)
+                                    .map_err(LpmError::Config)?
+                                    .as_str()
+                                    .to_string(),
+                            )
                         } else {
                             toml::Value::String(value.to_string())
                         };
@@ -792,6 +830,13 @@ pub async fn run(
                     serde_json::Value::String(
                         parse_typosquat_guard_selection(value)?.as_str().to_string(),
                     )
+                } else if key == lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY {
+                    serde_json::Value::String(
+                        lpm_common::key_storage::KeyStorageMode::parse(value)
+                            .map_err(LpmError::Config)?
+                            .as_str()
+                            .to_string(),
+                    )
                 } else if key == crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY {
                     serde_json::json!(
                         crate::trust_policy_config::parse_trust_policy_ignore_after(value)?
@@ -805,6 +850,19 @@ pub async fn run(
             .await?;
             if floor_weakened {
                 crate::security_approval::record_force_floor_removed();
+            }
+            if key == lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY {
+                lpm_common::key_storage::invalidate_key_storage_cache();
+                if lpm_common::key_storage::KeyStorageMode::parse(value)
+                    .is_ok_and(|mode| mode == lpm_common::key_storage::KeyStorageMode::File)
+                    && let Ok(root) = lpm_common::LpmRoot::from_env()
+                {
+                    lpm_common::key_storage::record_sticky_mode(
+                        &root,
+                        lpm_common::key_storage::KeyStorageMode::File,
+                    )
+                    .map_err(LpmError::Config)?;
+                }
             }
             announce_generic_set(key, value, json_value, json_output);
         }

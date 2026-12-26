@@ -1796,6 +1796,7 @@ fn config_list_json_reports_every_known_effective_key() {
             "trust-policy-exclude",
             "block-exotic-subdeps",
             "typosquat-guard",
+            "key-storage",
             "firewall.mode",
             "firewall.npm.policies.trusted_public_malicious_advisories",
             "firewall.npm.policies.lpm_ai_confirmed_malware",
@@ -1834,6 +1835,7 @@ fn config_list_json_reports_every_known_effective_key() {
     for (key, expected) in [
         ("minimum-release-age-secs", serde_json::json!(0)),
         ("typosquat-guard", serde_json::json!("default")),
+        ("key-storage", serde_json::json!("keyring")),
         ("install-time-source-analysis", serde_json::json!(false)),
         ("socket.firewall", serde_json::json!(false)),
         ("block-exotic-subdeps", serde_json::json!(true)),
@@ -4093,4 +4095,171 @@ fn member_level_lpm_toml_emits_deprecation_warning_pointing_to_workspace_root() 
     );
     let _envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
         .expect("--json stdout must remain valid JSON when deprecation warning is printed");
+}
+
+#[test]
+fn config_set_key_storage_file_persists_and_enforces_managed_policy_and_anti_downgrade() {
+    let project = TempProject::empty(r#"{"name":"key-storage-test","version":"1.0.0"}"#);
+
+    let set_file = lpm(&project)
+        .env_remove("LPM_KEY_STORAGE")
+        .args(["config", "set", "key-storage", "file"])
+        .output()
+        .expect("run lpm config set key-storage file");
+    assert!(
+        set_file.status.success(),
+        "setting key-storage=file on a fresh home must succeed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&set_file.stdout),
+        String::from_utf8_lossy(&set_file.stderr),
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.home().join(".lpm").join(".key-storage-mode"))
+            .unwrap()
+            .trim(),
+        "file"
+    );
+
+    let list_from_cfg = lpm(&project)
+        .env_remove("LPM_KEY_STORAGE")
+        .args(["config", "list", "--json"])
+        .output()
+        .expect("list config after setting key-storage");
+    assert!(list_from_cfg.status.success());
+    let cfg_json: serde_json::Value = serde_json::from_slice(&list_from_cfg.stdout).unwrap();
+    let cfg_entry = cfg_json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["key"] == "key-storage")
+        .unwrap();
+    assert_eq!(cfg_entry["value"], serde_json::json!("file"));
+
+    let list_env_override = lpm(&project)
+        .env("LPM_KEY_STORAGE", "keyring")
+        .args(["config", "list", "--json"])
+        .output()
+        .expect("list config with LPM_KEY_STORAGE override");
+    assert!(list_env_override.status.success());
+    let env_json: serde_json::Value = serde_json::from_slice(&list_env_override.stdout).unwrap();
+    let env_entry = env_json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["key"] == "key-storage")
+        .unwrap();
+    assert_eq!(env_entry["value"], serde_json::json!("keyring"));
+    assert_eq!(env_entry["source"], serde_json::json!("LPM_KEY_STORAGE"));
+
+    // Managed policy forbidding file key storage must block setting key-storage=file.
+    let policy_project = TempProject::empty(r#"{"name":"policy-forbid","version":"1.0.0"}"#);
+    let policy_path = policy_project.path().join("managed-policy.toml");
+    std::fs::write(&policy_path, "allow-file-key-storage = false\n").unwrap();
+    let forbidden = lpm(&policy_project)
+        .env("LPM_SECURITY_POLICY_PATH", &policy_path)
+        .args(["config", "set", "key-storage", "file"])
+        .output()
+        .expect("set key-storage=file under forbidding managed policy");
+    assert!(
+        !forbidden.status.success(),
+        "managed policy allow-file-key-storage=false must refuse key-storage=file"
+    );
+    let forbidden_err = String::from_utf8_lossy(&forbidden.stderr);
+    assert!(
+        forbidden_err.contains("allow-file-key-storage"),
+        "expected managed policy refusal message, got:\n{forbidden_err}"
+    );
+
+    // Anti-downgrade: an LPM home with a keyring sticky marker must reject switching to file.
+    let downgrade_project = TempProject::empty(r#"{"name":"no-downgrade","version":"1.0.0"}"#);
+    std::fs::create_dir_all(downgrade_project.home().join(".lpm")).unwrap();
+    std::fs::write(
+        downgrade_project
+            .home()
+            .join(".lpm")
+            .join(".key-storage-mode"),
+        "keyring\n",
+    )
+    .unwrap();
+    let downgraded = lpm(&downgrade_project)
+        .args(["config", "set", "key-storage", "file"])
+        .output()
+        .expect("attempt downgrade from keyring to file");
+    assert!(
+        !downgraded.status.success(),
+        "keyring sticky marker must refuse downgrade to key-storage=file"
+    );
+    let downgrade_err = String::from_utf8_lossy(&downgraded.stderr);
+    assert!(
+        downgrade_err.contains("keyring-backed state already exists"),
+        "expected anti-downgrade diagnostic, got:\n{downgrade_err}"
+    );
+
+    // End-to-end `lpm env set` / `lpm env get` works with `LPM_KEY_STORAGE=file` (without LPM_FORCE_FILE_VAULT)
+    // and with an operator-supplied `LPM_VAULT_KEY_FILE` (0600).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let vault_project = TempProject::empty(r#"{"name":"headless-vault","version":"1.0.0"}"#);
+        let key_file = vault_project.home().join("operator-vault.key");
+        std::fs::write(&key_file, "headless-container-secret-material\n").unwrap();
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let env_set = lpm(&vault_project)
+            .env_remove("LPM_FORCE_FILE_VAULT")
+            .env_remove("LPM_FORCE_FILE_AUTH")
+            .env("LPM_KEY_STORAGE", "file")
+            .env("LPM_VAULT_KEY_FILE", &key_file)
+            .args(["env", "set", "HEADLESS_API_URL=https://api.example.test"])
+            .output()
+            .expect("run lpm env set under LPM_KEY_STORAGE=file");
+        assert!(
+            env_set.status.success(),
+            "lpm env set with LPM_KEY_STORAGE=file must succeed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&env_set.stdout),
+            String::from_utf8_lossy(&env_set.stderr),
+        );
+
+        let env_get = lpm(&vault_project)
+            .env_remove("LPM_FORCE_FILE_VAULT")
+            .env_remove("LPM_FORCE_FILE_AUTH")
+            .env("LPM_KEY_STORAGE", "file")
+            .env("LPM_VAULT_KEY_FILE", &key_file)
+            .args(["env", "get", "HEADLESS_API_URL", "--reveal"])
+            .output()
+            .expect("run lpm env get under LPM_KEY_STORAGE=file");
+        assert!(
+            env_get.status.success(),
+            "lpm env get with LPM_KEY_STORAGE=file must succeed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&env_get.stdout),
+            String::from_utf8_lossy(&env_get.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&env_get.stdout).contains("https://api.example.test"),
+            "expected saved env value, got:\n{}",
+            String::from_utf8_lossy(&env_get.stdout)
+        );
+
+        // A different LPM_VAULT_KEY_FILE must report a wrong vault key, NOT vault damage.
+        let wrong_key_file = vault_project.home().join("wrong-vault.key");
+        std::fs::write(&wrong_key_file, "different-container-secret-material\n").unwrap();
+        std::fs::set_permissions(&wrong_key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let wrong_get = lpm(&vault_project)
+            .env_remove("LPM_FORCE_FILE_VAULT")
+            .env_remove("LPM_FORCE_FILE_AUTH")
+            .env("LPM_KEY_STORAGE", "file")
+            .env("LPM_VAULT_KEY_FILE", &wrong_key_file)
+            .args(["env", "get", "HEADLESS_API_URL", "--reveal"])
+            .output()
+            .expect("run lpm env get with wrong LPM_VAULT_KEY_FILE");
+        assert!(
+            !wrong_get.status.success(),
+            "wrong LPM_VAULT_KEY_FILE must fail"
+        );
+        let wrong_err = String::from_utf8_lossy(&wrong_get.stderr);
+        assert!(
+            wrong_err.contains("wrong vault key"),
+            "expected wrong vault key diagnostic, got:\n{wrong_err}"
+        );
+    }
 }
