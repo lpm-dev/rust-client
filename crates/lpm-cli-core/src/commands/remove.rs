@@ -17,15 +17,214 @@ use std::time::Instant;
 
 use crate::directory_transaction::directory_identity;
 
-fn manifest_lookup_keys(package: &str) -> Vec<String> {
-    let mut keys = vec![package.to_string()];
-    if let Ok(name) = lpm_common::PackageName::parse(package) {
-        let scoped = name.scoped();
-        if scoped != package {
-            keys.push(scoped);
+fn starts_with_http_scheme_ci(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn redact_url_keeping_fragment(url: &reqwest::Url) -> String {
+    let mut clean = url.clone();
+    clean.set_query(None);
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    clean.to_string()
+}
+
+fn display_remove_package(package: &str) -> String {
+    if let Some(rest) = package.strip_prefix("shadcn:") {
+        let trimmed = rest.trim();
+        if starts_with_http_scheme_ci(trimmed)
+            && let Ok(url) = reqwest::Url::parse(trimmed)
+        {
+            return format!("shadcn:{}", redact_url_keeping_fragment(&url));
+        }
+    } else if starts_with_http_scheme_ci(package)
+        && let Ok(url) = reqwest::Url::parse(package)
+    {
+        return redact_url_keeping_fragment(&url);
+    }
+    package.to_string()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FragmentLookupMode {
+    /// Never match `<base>#*` automatically.
+    None,
+    /// Match ONLY when there is a single unambiguous record across both bare
+    /// `<base>` and `<base>#*` (for non-named query URLs like `/download?version=1`
+    /// or `/r/button.json?token=xyz`). If both bare `<base>` and `<base>#*` exist
+    /// (or multiple `<base>#*` exist), error listing all matching keys so an
+    /// unrelated item is never silently deleted.
+    UniqueAcrossBaseAndFragments,
+    /// When exact lookup misses, never auto-delete a `<base>#*` record, but if
+    /// `<base>#*` records exist, list them in an error so the user can specify
+    /// the exact `#<name>` explicitly.
+    ListCandidatesOnly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoveUrlConflict {
+    None,
+    MultipleQuerySelectors,
+    FragmentVsQuerySelector,
+}
+
+struct ManifestLookupSpec {
+    keys: Vec<String>,
+    require_shadcn_origin: bool,
+    fragment_prefix: Option<String>,
+    fragment_mode: FragmentLookupMode,
+    /// Bare base URL paired with `UniqueAcrossBaseAndFragments`.
+    fallback_base_key: Option<String>,
+    /// Verified `(redacted_base, expected_item_name)` fallback when an explicit
+    /// `#<frag>` matched the URL path stem (only accepted if the bare record's
+    /// persisted `source.item_name` equals `expected_item_name`).
+    fragment_bare_fallback: Option<(String, String)>,
+    /// Set when the URL carries conflicting query/fragment selectors.
+    selector_conflict: RemoveUrlConflict,
+}
+
+fn push_url_lookup_keys(
+    keys: &mut Vec<String>,
+    raw_url: &str,
+    fragment_prefix: &mut Option<String>,
+    fragment_mode: &mut FragmentLookupMode,
+    fallback_base_key: &mut Option<String>,
+    fragment_bare_fallback: &mut Option<(String, String)>,
+    selector_conflict: &mut RemoveUrlConflict,
+) {
+    let Ok(url) = reqwest::Url::parse(raw_url) else {
+        return;
+    };
+    let redacted = crate::commands::add::shadcn::redact_url_for_storage(&url);
+    let mut named_selectors: Vec<String> = url
+        .query_pairs()
+        .filter_map(|(k, v)| {
+            ((k == "name" || k == "item") && !v.is_empty()).then(|| v.into_owned())
+        })
+        .collect();
+    named_selectors.sort();
+    named_selectors.dedup();
+    if named_selectors.len() > 1 {
+        // Conflicting `name=` / `item=` selectors must NEVER fall through to
+        // `UniqueAcrossBaseAndFragments` and delete an unrelated item.
+        *selector_conflict = RemoveUrlConflict::MultipleQuerySelectors;
+        return;
+    }
+
+    // Explicit non-empty `#fragment` targets `<redacted>#<frag>`. When no
+    // `name=`/`item=` query selector is present and the URL path stem already
+    // equals `<frag>` (e.g. `/r/button.json#button` or `/r/button.json?v=1#button`),
+    // `add` normalizes to bare `<redacted>`, so record a verified fallback that
+    // only matches `<redacted>` if its persisted `source.item_name == Some(frag)`.
+    // Non-matching stems or different item names NEVER fall back to bare `<redacted>`.
+    if let Some(frag) = crate::commands::add::shadcn::decoded_non_empty_fragment(&url) {
+        if named_selectors.len() == 1 && named_selectors[0] != frag.as_ref() {
+            *selector_conflict = RemoveUrlConflict::FragmentVsQuerySelector;
+            return;
+        }
+        let with_frag = format!("{redacted}#{frag}");
+        if !keys.contains(&with_frag) {
+            keys.push(with_frag);
+        }
+        let stem = url
+            .path_segments()
+            .and_then(|mut segs| segs.next_back())
+            .map_or("", |s| s.strip_suffix(".json").unwrap_or(s));
+        if named_selectors.is_empty() && stem.eq_ignore_ascii_case(frag.as_ref()) {
+            *fragment_bare_fallback = Some((redacted, frag.into_owned()));
+        }
+        return;
+    }
+
+    if url.query().is_none() {
+        // Queryless bare URL matches ONLY exact `<redacted>`. If `<redacted>`
+        // is absent while `<redacted>#*` records exist, list them rather than
+        // deleting an unrelated query-dispatched item.
+        if !keys.contains(&redacted) {
+            keys.push(redacted.clone());
+        }
+        *fragment_prefix = Some(format!("{redacted}#"));
+        *fragment_mode = FragmentLookupMode::ListCandidatesOnly;
+        return;
+    }
+
+    if named_selectors.len() == 1 {
+        let name_val = &named_selectors[0];
+        // Named query selectors (`?name=` / `?item=`) always persist under
+        // `<redacted>#<item_name>`. Match exact `<redacted>#<name_val>` only;
+        // if absent while other `<redacted>#*` records exist, list them.
+        let named_key = format!("{redacted}#{name_val}");
+        if !keys.contains(&named_key) {
+            keys.push(named_key);
+        }
+        *fragment_prefix = Some(format!("{redacted}#"));
+        *fragment_mode = FragmentLookupMode::ListCandidatesOnly;
+        return;
+    }
+
+    // Non-named query URL (e.g. `/download?version=1` or `/r/button.json?token=xyz`):
+    // succeed ONLY when there is a single unambiguous tracked item across bare
+    // `<redacted>` and `<redacted>#*`; if more than one exists, list all of them.
+    *fragment_prefix = Some(format!("{redacted}#"));
+    *fragment_mode = FragmentLookupMode::UniqueAcrossBaseAndFragments;
+    *fallback_base_key = Some(redacted);
+}
+
+fn manifest_lookup_spec(package: &str) -> ManifestLookupSpec {
+    let require_shadcn_origin = package.starts_with("shadcn:");
+    let mut keys = Vec::new();
+    let mut fragment_prefix = None;
+    let mut fragment_mode = FragmentLookupMode::None;
+    let mut fallback_base_key = None;
+    let mut fragment_bare_fallback = None;
+    let mut selector_conflict = RemoveUrlConflict::None;
+    if !require_shadcn_origin {
+        keys.push(package.to_string());
+        if let Ok(name) = lpm_common::PackageName::parse(package) {
+            let scoped = name.scoped();
+            if scoped != package {
+                keys.push(scoped);
+            }
         }
     }
-    keys
+    if let Some(rest) = package.strip_prefix("shadcn:") {
+        let trimmed = rest.trim();
+        if starts_with_http_scheme_ci(trimmed) {
+            push_url_lookup_keys(
+                &mut keys,
+                trimmed,
+                &mut fragment_prefix,
+                &mut fragment_mode,
+                &mut fallback_base_key,
+                &mut fragment_bare_fallback,
+                &mut selector_conflict,
+            );
+        } else if trimmed.starts_with('@') {
+            keys.push(trimmed.to_string());
+        } else if !trimmed.is_empty() {
+            keys.push(format!("@shadcn/{trimmed}"));
+        }
+    } else if starts_with_http_scheme_ci(package) {
+        push_url_lookup_keys(
+            &mut keys,
+            package,
+            &mut fragment_prefix,
+            &mut fragment_mode,
+            &mut fallback_base_key,
+            &mut fragment_bare_fallback,
+            &mut selector_conflict,
+        );
+    }
+    ManifestLookupSpec {
+        keys,
+        require_shadcn_origin,
+        fragment_prefix,
+        fragment_mode,
+        fallback_base_key,
+        fragment_bare_fallback,
+        selector_conflict,
+    }
 }
 
 enum FileRemoval {
@@ -824,7 +1023,14 @@ fn validate_file_record(
     package_key: &str,
     manifest_path: &Path,
     file: &AddedSourceFile,
+    pending_backup_sources: &HashMap<PathBuf, Option<PathBuf>>,
 ) -> Result<RecordedBackup, LpmError> {
+    if file.layer == Some(0) {
+        return Err(LpmError::SourcePackage(format!(
+            "source state for '{}' has an invalid layer 0",
+            manifest_path.display()
+        )));
+    }
     match file.action {
         None if file.installed_digest.is_none()
             && file.backup_path.is_none()
@@ -874,16 +1080,31 @@ fn validate_file_record(
                 manifest_path,
                 recorded_backup,
             )?;
-            if file.backup_digest.is_none() {
+            let Some(expected_digest) = file.backup_digest.as_deref() else {
                 return Err(LpmError::SourcePackage(format!(
                     "source overwrite backup '{}' has no recorded backup integrity",
                     relative_backup.display()
                 )));
+            };
+            let planned_abs = project_dir.join(&relative_backup);
+            match pending_backup_sources.get(&planned_abs) {
+                Some(Some(actual_on_disk)) => {
+                    let actual_digest = crate::added_sources_state::digest_file(actual_on_disk)?;
+                    if actual_digest != expected_digest {
+                        return Err(LpmError::ProjectFile(format!(
+                            "source overwrite backup changed during removal: {}",
+                            actual_on_disk.display()
+                        )));
+                    }
+                    return Ok(RecordedBackup::Here(planned_abs));
+                }
+                Some(None) => return Ok(RecordedBackup::Elsewhere),
+                None => {}
             }
             Ok(crate::added_sources_state::local_backup(
                 project_dir,
                 &relative_backup,
-                file.backup_digest.as_deref(),
+                Some(expected_digest),
             )?
             .map_or(RecordedBackup::Elsewhere, RecordedBackup::Here))
         }
@@ -891,7 +1112,7 @@ fn validate_file_record(
 }
 
 struct FileRemovalPlan {
-    removals: Vec<PlannedFileRemoval>,
+    removed_paths: Vec<PathBuf>,
     backup_mutations: Vec<PlannedBackupMutation>,
     retained: AddedSourceRecord,
     preserved: Vec<String>,
@@ -900,40 +1121,46 @@ struct FileRemovalPlan {
     originals_elsewhere: Vec<String>,
 }
 
+enum PendingDiskFileState {
+    Restored {
+        removal_index: usize,
+        restored_digest: String,
+        backup_path: PathBuf,
+    },
+    Deleted {
+        removal_index: usize,
+    },
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "file removal planning coordinates project paths, remaining state, and cross-cascade pending mutations"
+)]
 fn plan_file_removals(
     project_dir: &Path,
     canonical_project: &Path,
     package_key: &str,
     remaining_state: &mut AddedSourcesState,
     record: &AddedSourceRecord,
+    all_file_removals: &mut Vec<PlannedFileRemoval>,
+    pending_backup_sources: &mut HashMap<PathBuf, Option<PathBuf>>,
+    pending_disk_files: &mut HashMap<String, Vec<(PathBuf, PendingDiskFileState)>>,
 ) -> Result<FileRemovalPlan, LpmError> {
-    let target_paths: HashSet<&Path> = record.files.keys().map(PathBuf::as_path).collect();
-    let mut shared_paths = HashSet::with_capacity(record.files.len());
-    let mut managed_digests = HashSet::with_capacity(record.files.len());
-    let mut successors: HashMap<(&Path, &str), Vec<String>> =
-        HashMap::with_capacity(record.files.len());
+    let mut remaining_by_id: HashMap<String, Vec<(String, PathBuf)>> = HashMap::new();
     for (candidate_package, candidate_record) in &remaining_state.packages {
-        for (path, file) in &candidate_record.files {
-            if !target_paths.contains(path.as_path()) {
-                continue;
-            }
-            shared_paths.insert(path.as_path());
-            if let Some(digest) = file.installed_digest.as_deref() {
-                managed_digests.insert((path.as_path(), digest));
-            }
-            if file.action == Some(AddedSourceFileAction::Overwrite)
-                && let Some(backup_digest) = file.backup_digest.as_deref()
-            {
-                successors
-                    .entry((path.as_path(), backup_digest))
-                    .or_default()
-                    .push(candidate_package.clone());
-            }
+        for path in candidate_record.files.keys() {
+            remaining_by_id
+                .entry(crate::commands::add::shadcn::adapter::portable_manifest_identity(path))
+                .or_default()
+                .push((candidate_package.clone(), path.clone()));
         }
     }
-    let mut removals = Vec::with_capacity(record.files.len());
+
+    type ProvenanceTransfer = (String, PathBuf, Option<(String, Option<u32>)>);
+    let mut removed_paths = Vec::with_capacity(record.files.len());
     let mut backup_mutations = Vec::new();
-    let mut transfers = Vec::new();
+    let mut transfers: Vec<ProvenanceTransfer> = Vec::new();
+    let mut peer_upgrades: Vec<(String, PathBuf, PathBuf, String, Option<u32>)> = Vec::new();
     let mut retained = AddedSourceRecord::default();
     let mut preserved = Vec::new();
     let mut originals_elsewhere = Vec::new();
@@ -943,10 +1170,76 @@ fn plan_file_removals(
             canonical_project,
             manifest_path,
         )?;
-        let backup = validate_file_record(project_dir, package_key, manifest_path, file)?;
+        let backup = validate_file_record(
+            project_dir,
+            package_key,
+            manifest_path,
+            file,
+            pending_backup_sources,
+        )?;
         let destination_state = PlannedDestinationState::from_path(&destination)?;
-        let exists = matches!(destination_state, PlannedDestinationState::File(_));
-        let shared = shared_paths.contains(manifest_path.as_path());
+        let disk_exists = matches!(destination_state, PlannedDestinationState::File(_));
+
+        // Find all remaining owners of the exact same physical file (exact path
+        // OR case/normalization alias on case-insensitive volumes).
+        let manifest_id =
+            crate::commands::add::shadcn::adapter::portable_manifest_identity(manifest_path);
+        let mut physical_others: Vec<(String, PathBuf, AddedSourceFile)> = Vec::new();
+        if let Some(cands) = remaining_by_id.get(&manifest_id) {
+            for (other_pkg, other_path) in cands {
+                let Some(other_file) = remaining_state
+                    .packages
+                    .get(other_pkg)
+                    .and_then(|rec| rec.files.get(other_path))
+                else {
+                    continue;
+                };
+                if crate::commands::add::shadcn::adapter::same_physical_manifest_file(
+                    canonical_project,
+                    other_path,
+                    manifest_path,
+                )? {
+                    physical_others.push((
+                        other_pkg.clone(),
+                        other_path.clone(),
+                        other_file.clone(),
+                    ));
+                }
+            }
+        }
+        physical_others.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let shared = !physical_others.is_empty();
+
+        // Check whether an earlier package in this same cascade already planned
+        // a Delete or Restore on this physical file.
+        let mut prior_pending_pos: Option<usize> = None;
+        if let Some(bucket) = pending_disk_files.get(&manifest_id) {
+            for (idx, (p, _)) in bucket.iter().enumerate() {
+                if crate::commands::add::shadcn::adapter::same_physical_manifest_file(
+                    canonical_project,
+                    p,
+                    manifest_path,
+                )? {
+                    prior_pending_pos = Some(idx);
+                    break;
+                }
+            }
+        }
+        let (exists, current_digest) = match prior_pending_pos
+            .and_then(|idx| pending_disk_files.get(&manifest_id).map(|b| &b[idx].1))
+        {
+            Some(PendingDiskFileState::Deleted { .. }) => (false, None),
+            Some(PendingDiskFileState::Restored {
+                restored_digest, ..
+            }) => (true, Some(restored_digest.clone())),
+            None => (
+                disk_exists,
+                match &destination_state {
+                    PlannedDestinationState::File(fp) => Some(fp.content_digest()),
+                    PlannedDestinationState::Missing => None,
+                },
+            ),
+        };
 
         if file.action.is_none() {
             if exists {
@@ -960,59 +1253,898 @@ fn plan_file_removals(
 
         let action = file.action.expect("validated above");
         let installed_digest = file.installed_digest.as_deref().expect("validated above");
-        if let Some(candidate_packages) =
-            successors.get(&(manifest_path.as_path(), installed_digest))
-        {
-            if candidate_packages.len() != 1 {
-                return Err(LpmError::SourcePackage(format!(
-                    "source state has an ambiguous overwrite chain for '{}'",
-                    manifest_path.display()
-                )));
+        let current_matches = current_digest.as_deref() == Some(installed_digest);
+        let fingerprint = |path: &Path, pending: &HashMap<PathBuf, Option<PathBuf>>| {
+            let disk_path = pending.get(path).and_then(Option::as_deref).unwrap_or(path);
+            RemovalFileFingerprint::from_path(disk_path)?.ok_or_else(|| {
+                LpmError::ProjectFile(format!(
+                    "source overwrite backup disappeared during planning: {}",
+                    disk_path.display()
+                ))
+            })
+        };
+
+        // Helper to emit or coalesce a Delete / Restore operation so cascading
+        // removals on the same physical file always execute ONE atomic
+        // PlannedFileRemoval guarded by the real pre-execution fingerprint.
+        let mut emit_disk_removal =
+            |op: FileRemoval,
+             restored_digest_for_pending: Option<String>,
+             backup_mutations: &mut Vec<PlannedBackupMutation>,
+             pending_backup_sources: &mut HashMap<PathBuf, Option<PathBuf>>|
+             -> Result<(), LpmError> {
+                removed_paths.push(manifest_path.clone());
+                let prior_entry = prior_pending_pos.and_then(|idx| {
+                    pending_disk_files
+                        .get_mut(&manifest_id)
+                        .map(|b| &mut b[idx].1)
+                });
+                match (prior_entry, op) {
+                    (Some(state @ PendingDiskFileState::Restored { .. }), FileRemoval::Delete) => {
+                        let PendingDiskFileState::Restored {
+                            removal_index,
+                            backup_path: old_backup,
+                            ..
+                        } = std::mem::replace(
+                            state,
+                            PendingDiskFileState::Deleted { removal_index: 0 },
+                        )
+                        else {
+                            unreachable!()
+                        };
+                        *state = PendingDiskFileState::Deleted { removal_index };
+                        let expected = fingerprint(&old_backup, pending_backup_sources)?;
+                        pending_backup_sources.insert(old_backup.clone(), None);
+                        backup_mutations.push(PlannedBackupMutation::Delete {
+                            path: old_backup,
+                            expected,
+                        });
+                        all_file_removals[removal_index].operation = FileRemoval::Delete;
+                    }
+                    (
+                        Some(state @ PendingDiskFileState::Restored { .. }),
+                        FileRemoval::Restore {
+                            backup: new_backup,
+                            original_mode,
+                        },
+                    ) => {
+                        let new_digest = restored_digest_for_pending.unwrap_or_default();
+                        let PendingDiskFileState::Restored {
+                            removal_index,
+                            backup_path: old_backup,
+                            ..
+                        } = std::mem::replace(
+                            state,
+                            PendingDiskFileState::Restored {
+                                removal_index: 0,
+                                restored_digest: new_digest.clone(),
+                                backup_path: new_backup.clone(),
+                            },
+                        )
+                        else {
+                            unreachable!()
+                        };
+                        *state = PendingDiskFileState::Restored {
+                            removal_index,
+                            restored_digest: new_digest,
+                            backup_path: new_backup.clone(),
+                        };
+                        let expected = fingerprint(&old_backup, pending_backup_sources)?;
+                        pending_backup_sources.insert(old_backup.clone(), None);
+                        backup_mutations.push(PlannedBackupMutation::Delete {
+                            path: old_backup,
+                            expected,
+                        });
+                        all_file_removals[removal_index].operation = FileRemoval::Restore {
+                            backup: new_backup,
+                            original_mode,
+                        };
+                    }
+                    (Some(PendingDiskFileState::Deleted { .. }), FileRemoval::Delete) => {}
+                    (
+                        Some(state @ PendingDiskFileState::Deleted { .. }),
+                        FileRemoval::Restore {
+                            backup: new_backup,
+                            original_mode,
+                        },
+                    ) => {
+                        let PendingDiskFileState::Deleted { removal_index } = *state else {
+                            unreachable!()
+                        };
+                        all_file_removals[removal_index].operation = FileRemoval::Restore {
+                            backup: new_backup.clone(),
+                            original_mode,
+                        };
+                        *state = PendingDiskFileState::Restored {
+                            removal_index,
+                            restored_digest: restored_digest_for_pending.unwrap_or_default(),
+                            backup_path: new_backup,
+                        };
+                    }
+                    (None, FileRemoval::Delete) => {
+                        let removal_index = all_file_removals.len();
+                        all_file_removals.push(PlannedFileRemoval {
+                            manifest_path: manifest_path.clone(),
+                            destination: destination.clone(),
+                            expected_destination: destination_state,
+                            operation: FileRemoval::Delete,
+                        });
+                        pending_disk_files
+                            .entry(manifest_id.clone())
+                            .or_default()
+                            .push((
+                                manifest_path.clone(),
+                                PendingDiskFileState::Deleted { removal_index },
+                            ));
+                    }
+                    (
+                        None,
+                        FileRemoval::Restore {
+                            backup: new_backup,
+                            original_mode,
+                        },
+                    ) => {
+                        let removal_index = all_file_removals.len();
+                        all_file_removals.push(PlannedFileRemoval {
+                            manifest_path: manifest_path.clone(),
+                            destination: destination.clone(),
+                            expected_destination: destination_state,
+                            operation: FileRemoval::Restore {
+                                backup: new_backup.clone(),
+                                original_mode,
+                            },
+                        });
+                        pending_disk_files
+                            .entry(manifest_id.clone())
+                            .or_default()
+                            .push((
+                                manifest_path.clone(),
+                                PendingDiskFileState::Restored {
+                                    removal_index,
+                                    restored_digest: restored_digest_for_pending
+                                        .unwrap_or_default(),
+                                    backup_path: new_backup,
+                                },
+                            ));
+                    }
+                }
+                Ok(())
+            };
+
+        // Total-order layer stack unwinding when this record and every
+        // remaining active owner of the physical file carry explicit `layer`
+        // numbers. Eliminates all repeated-digest / cycle ambiguities.
+        let active_others: Vec<&(String, PathBuf, AddedSourceFile)> = physical_others
+            .iter()
+            .filter(|(_, _, f)| f.action.is_some())
+            .collect();
+        let all_layered =
+            file.layer.is_some() && active_others.iter().all(|(_, _, f)| f.layer.is_some());
+
+        if all_layered {
+            let my_l = file.layer.expect("checked above");
+            let same_layer_peers: Vec<&(String, PathBuf, AddedSourceFile)> = active_others
+                .iter()
+                .copied()
+                .filter(|(_, _, f)| f.layer == Some(my_l))
+                .collect();
+            let next_layer = active_others
+                .iter()
+                .filter_map(|(_, _, f)| f.layer.filter(|&l| l > my_l))
+                .min();
+
+            if !same_layer_peers.is_empty() {
+                // Case A: other owners remain at the exact same layer `my_l`.
+                match action {
+                    AddedSourceFileAction::Create => {
+                        if exists {
+                            preserved.push(crate::added_sources_state::display_manifest_path(
+                                manifest_path,
+                            ));
+                        }
+                        continue;
+                    }
+                    AddedSourceFileAction::Overwrite => {
+                        if let Some((peer_pkg, peer_path, peer_file)) = same_layer_peers
+                            .iter()
+                            .find(|(_, _, f)| f.action == Some(AddedSourceFileAction::Create))
+                        {
+                            let _ = validate_file_record(
+                                project_dir,
+                                peer_pkg,
+                                peer_path,
+                                peer_file,
+                                pending_backup_sources,
+                            )?;
+                            let new_backup_rel = crate::added_sources_state::backup_path_for_file(
+                                peer_pkg, peer_path,
+                            );
+                            if let Some(source) = backup.here() {
+                                let expected_source = fingerprint(&source, pending_backup_sources)?;
+                                let dest = project_dir.join(&new_backup_rel);
+                                let actual_disk = pending_backup_sources
+                                    .remove(&source)
+                                    .flatten()
+                                    .unwrap_or_else(|| source.clone());
+                                pending_backup_sources.insert(dest.clone(), Some(actual_disk));
+                                backup_mutations.push(PlannedBackupMutation::Move {
+                                    source,
+                                    expected_source,
+                                    destination: dest,
+                                });
+                            }
+                            peer_upgrades.push((
+                                peer_pkg.clone(),
+                                peer_path.clone(),
+                                new_backup_rel,
+                                file.backup_digest
+                                    .clone()
+                                    .expect("validated overwrite backup digest"),
+                                file.backup_mode,
+                            ));
+                            if exists {
+                                preserved.push(crate::added_sources_state::display_manifest_path(
+                                    manifest_path,
+                                ));
+                            }
+                            continue;
+                        }
+                        if let Some((peer_pkg, peer_path, peer_file)) =
+                            same_layer_peers.iter().find(|(_, _, f)| {
+                                f.action == Some(AddedSourceFileAction::Overwrite)
+                                    && f.backup_digest == file.backup_digest
+                            })
+                        {
+                            let peer_backup = validate_file_record(
+                                project_dir,
+                                peer_pkg,
+                                peer_path,
+                                peer_file,
+                                pending_backup_sources,
+                            )?
+                            .here();
+                            match (backup.here(), peer_backup) {
+                                (Some(source), None) => {
+                                    let expected_source =
+                                        fingerprint(&source, pending_backup_sources)?;
+                                    let destination = project_dir.join(
+                                        crate::added_sources_state::backup_path_for_file(
+                                            peer_pkg, peer_path,
+                                        ),
+                                    );
+                                    let actual_disk = pending_backup_sources
+                                        .remove(&source)
+                                        .flatten()
+                                        .unwrap_or_else(|| source.clone());
+                                    pending_backup_sources
+                                        .insert(destination.clone(), Some(actual_disk));
+                                    backup_mutations.push(PlannedBackupMutation::Move {
+                                        source,
+                                        expected_source,
+                                        destination,
+                                    });
+                                }
+                                (Some(source), Some(_)) => {
+                                    let expected = fingerprint(&source, pending_backup_sources)?;
+                                    pending_backup_sources.insert(source.clone(), None);
+                                    backup_mutations.push(PlannedBackupMutation::Delete {
+                                        path: source,
+                                        expected,
+                                    });
+                                }
+                                (None, _) => {}
+                            }
+                            if peer_file.backup_mode.is_none() && file.backup_mode.is_some() {
+                                transfers.push((
+                                    peer_pkg.clone(),
+                                    peer_path.clone(),
+                                    Some((
+                                        file.backup_digest
+                                            .clone()
+                                            .expect("validated overwrite backup digest"),
+                                        file.backup_mode,
+                                    )),
+                                ));
+                            }
+                            if exists {
+                                preserved.push(crate::added_sources_state::display_manifest_path(
+                                    manifest_path,
+                                ));
+                            }
+                            continue;
+                        }
+                        retained.files.insert(manifest_path.clone(), file.clone());
+                        if exists {
+                            preserved.push(crate::added_sources_state::display_manifest_path(
+                                manifest_path,
+                            ));
+                        }
+                        continue;
+                    }
+                }
             }
-            let candidate_package = &candidate_packages[0];
-            let candidate_file = &remaining_state
-                .packages
-                .get(candidate_package)
-                .and_then(|record| record.files.get(manifest_path))
-                .expect("successor index references an existing file owner");
-            // A copy that isn't on this machine leaves nothing to move; the
-            // record is handed on all the same.
+
+            if let Some(next_l) = next_layer {
+                // Case B: last owner at `my_l < max_layer`; splice into the
+                // unique `Overwrite` at `next_l` when no manual edit separates
+                // the two layers (`succ.backup_digest == file.installed_digest`).
+                let next_overwrites: Vec<&(String, PathBuf, AddedSourceFile)> = active_others
+                    .iter()
+                    .copied()
+                    .filter(|(_, _, f)| {
+                        f.layer == Some(next_l)
+                            && f.action == Some(AddedSourceFileAction::Overwrite)
+                    })
+                    .collect();
+                if next_overwrites.len() > 1 {
+                    return Err(LpmError::SourcePackage(format!(
+                        "source state has an ambiguous overwrite chain for '{}'",
+                        manifest_path.display()
+                    )));
+                }
+                if let Some((succ_pkg, succ_path, succ_file)) = next_overwrites.first()
+                    && succ_file.backup_digest.as_deref() == Some(installed_digest)
+                {
+                    let succ_backup = validate_file_record(
+                        project_dir,
+                        succ_pkg,
+                        succ_path,
+                        succ_file,
+                        pending_backup_sources,
+                    )?
+                    .here();
+                    match action {
+                        AddedSourceFileAction::Create => {
+                            if let Some(succ_backup) = succ_backup {
+                                let expected = fingerprint(&succ_backup, pending_backup_sources)?;
+                                pending_backup_sources.insert(succ_backup.clone(), None);
+                                backup_mutations.push(PlannedBackupMutation::Delete {
+                                    path: succ_backup,
+                                    expected,
+                                });
+                            }
+                            transfers.push((succ_pkg.clone(), succ_path.clone(), None));
+                        }
+                        AddedSourceFileAction::Overwrite => {
+                            match (backup.here(), succ_backup) {
+                                (Some(source), Some(destination)) => {
+                                    let expected_source =
+                                        fingerprint(&source, pending_backup_sources)?;
+                                    let expected_destination =
+                                        fingerprint(&destination, pending_backup_sources)?;
+                                    let actual_disk = pending_backup_sources
+                                        .remove(&source)
+                                        .flatten()
+                                        .unwrap_or_else(|| source.clone());
+                                    pending_backup_sources
+                                        .insert(destination.clone(), Some(actual_disk));
+                                    backup_mutations.push(PlannedBackupMutation::Promote {
+                                        source,
+                                        expected_source,
+                                        destination,
+                                        expected_destination,
+                                    });
+                                }
+                                (Some(source), None) => {
+                                    let expected_source =
+                                        fingerprint(&source, pending_backup_sources)?;
+                                    let destination = project_dir.join(
+                                        crate::added_sources_state::backup_path_for_file(
+                                            succ_pkg, succ_path,
+                                        ),
+                                    );
+                                    let actual_disk = pending_backup_sources
+                                        .remove(&source)
+                                        .flatten()
+                                        .unwrap_or_else(|| source.clone());
+                                    pending_backup_sources
+                                        .insert(destination.clone(), Some(actual_disk));
+                                    backup_mutations.push(PlannedBackupMutation::Move {
+                                        source,
+                                        expected_source,
+                                        destination,
+                                    });
+                                }
+                                (None, Some(stale))
+                                    if succ_file.backup_digest != file.backup_digest =>
+                                {
+                                    let expected = fingerprint(&stale, pending_backup_sources)?;
+                                    pending_backup_sources.insert(stale.clone(), None);
+                                    backup_mutations.push(PlannedBackupMutation::Delete {
+                                        path: stale,
+                                        expected,
+                                    });
+                                }
+                                (None, Some(_) | None) => {}
+                            }
+                            let merged_mode = if succ_file.backup_digest == file.backup_digest {
+                                file.backup_mode.or(succ_file.backup_mode)
+                            } else {
+                                file.backup_mode
+                            };
+                            transfers.push((
+                                succ_pkg.clone(),
+                                succ_path.clone(),
+                                Some((
+                                    file.backup_digest
+                                        .clone()
+                                        .expect("validated overwrite backup digest"),
+                                    merged_mode,
+                                )),
+                            ));
+                        }
+                    }
+                    if exists {
+                        preserved.push(crate::added_sources_state::display_manifest_path(
+                            manifest_path,
+                        ));
+                    }
+                    continue;
+                }
+                if let Some((succ_pkg, succ_path, succ_file)) = next_overwrites.first()
+                    && action == AddedSourceFileAction::Overwrite
+                    && succ_file.backup_digest == file.backup_digest
+                {
+                    // Both layers backed up the exact same pre-existing user
+                    // original (e.g. after a manual revert between `--force`
+                    // installs): retire this redundant lower layer cleanly,
+                    // handing our local backup to `succ` if `succ`'s is missing.
+                    let succ_backup = validate_file_record(
+                        project_dir,
+                        succ_pkg,
+                        succ_path,
+                        succ_file,
+                        pending_backup_sources,
+                    )?
+                    .here();
+                    match (backup.here(), succ_backup) {
+                        (Some(source), None) => {
+                            let expected_source = fingerprint(&source, pending_backup_sources)?;
+                            let destination =
+                                project_dir.join(crate::added_sources_state::backup_path_for_file(
+                                    succ_pkg, succ_path,
+                                ));
+                            let actual_disk = pending_backup_sources
+                                .remove(&source)
+                                .flatten()
+                                .unwrap_or_else(|| source.clone());
+                            pending_backup_sources.insert(destination.clone(), Some(actual_disk));
+                            backup_mutations.push(PlannedBackupMutation::Move {
+                                source,
+                                expected_source,
+                                destination,
+                            });
+                        }
+                        (Some(source), Some(_)) => {
+                            let expected = fingerprint(&source, pending_backup_sources)?;
+                            pending_backup_sources.insert(source.clone(), None);
+                            backup_mutations.push(PlannedBackupMutation::Delete {
+                                path: source,
+                                expected,
+                            });
+                        }
+                        (None, _) => {}
+                    }
+                    if succ_file.backup_mode.is_none() && file.backup_mode.is_some() {
+                        transfers.push((
+                            succ_pkg.clone(),
+                            succ_path.clone(),
+                            Some((
+                                file.backup_digest
+                                    .clone()
+                                    .expect("validated overwrite backup digest"),
+                                file.backup_mode,
+                            )),
+                        ));
+                    }
+                    if exists {
+                        preserved.push(crate::added_sources_state::display_manifest_path(
+                            manifest_path,
+                        ));
+                    }
+                    continue;
+                }
+                // A manual user edit sits between `my_l` and `next_l`: retain
+                // this record without touching `next_l`'s backup of the edit.
+                retained.files.insert(manifest_path.clone(), file.clone());
+                if exists {
+                    preserved.push(crate::added_sources_state::display_manifest_path(
+                        manifest_path,
+                    ));
+                }
+                continue;
+            }
+
+            // Case C: sole top-layer owner (`my_l == max_layer`, no same-layer
+            // peers, no higher layers).
+            if exists && !current_matches {
+                // If disk ALREADY equals this Overwrite's backed-up original
+                // (e.g. user manually reverted to the original or to the
+                // immediate lower layer's content, or an upper same-backup
+                // layer already restored it), retire this record cleanly
+                // without touching disk.
+                let all_same_backup = active_others.iter().all(|(_, _, f)| {
+                    f.action == Some(AddedSourceFileAction::Overwrite)
+                        && f.backup_digest == file.backup_digest
+                });
+                let immediate_lower_matches = !all_same_backup && {
+                    let prev_layer = active_others
+                        .iter()
+                        .filter_map(|(_, _, f)| f.layer.filter(|&l| l < my_l))
+                        .max();
+                    prev_layer.is_some_and(|pl| {
+                        active_others
+                            .iter()
+                            .filter(|(_, _, f)| f.layer == Some(pl))
+                            .all(|(_, _, f)| f.installed_digest == current_digest)
+                    })
+                };
+                if action == AddedSourceFileAction::Overwrite
+                    && current_digest.is_some()
+                    && current_digest == file.backup_digest
+                    && (all_same_backup || immediate_lower_matches)
+                {
+                    if let Some(source) = backup.here() {
+                        let mut peer_needing_copy = None;
+                        if all_same_backup {
+                            for (peer_pkg, peer_path, peer_file) in &active_others {
+                                let peer_bak = validate_file_record(
+                                    project_dir,
+                                    peer_pkg,
+                                    peer_path,
+                                    peer_file,
+                                    pending_backup_sources,
+                                )?;
+                                if peer_bak.here().is_none() {
+                                    peer_needing_copy = Some((peer_pkg.clone(), peer_path.clone()));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((peer_pkg, peer_path)) = peer_needing_copy {
+                            let expected_source = fingerprint(&source, pending_backup_sources)?;
+                            let destination =
+                                project_dir.join(crate::added_sources_state::backup_path_for_file(
+                                    &peer_pkg, &peer_path,
+                                ));
+                            let actual_disk = pending_backup_sources
+                                .remove(&source)
+                                .flatten()
+                                .unwrap_or_else(|| source.clone());
+                            pending_backup_sources.insert(destination.clone(), Some(actual_disk));
+                            backup_mutations.push(PlannedBackupMutation::Move {
+                                source,
+                                expected_source,
+                                destination,
+                            });
+                        } else {
+                            let expected = fingerprint(&source, pending_backup_sources)?;
+                            pending_backup_sources.insert(source.clone(), None);
+                            backup_mutations.push(PlannedBackupMutation::Delete {
+                                path: source,
+                                expected,
+                            });
+                        }
+                    }
+                    if all_same_backup && file.backup_mode.is_some() {
+                        for (peer_pkg, peer_path, peer_file) in &active_others {
+                            if peer_file.backup_mode.is_none() {
+                                let _ = validate_file_record(
+                                    project_dir,
+                                    peer_pkg,
+                                    peer_path,
+                                    peer_file,
+                                    pending_backup_sources,
+                                )?;
+                                transfers.push((
+                                    peer_pkg.clone(),
+                                    peer_path.clone(),
+                                    Some((
+                                        file.backup_digest
+                                            .clone()
+                                            .expect("validated overwrite backup digest"),
+                                        file.backup_mode,
+                                    )),
+                                ));
+                            }
+                        }
+                    }
+                    preserved.push(crate::added_sources_state::display_manifest_path(
+                        manifest_path,
+                    ));
+                    continue;
+                }
+                retained.files.insert(manifest_path.clone(), file.clone());
+                preserved.push(crate::added_sources_state::display_manifest_path(
+                    manifest_path,
+                ));
+                continue;
+            }
+            match action {
+                AddedSourceFileAction::Create if exists => {
+                    emit_disk_removal(
+                        FileRemoval::Delete,
+                        None,
+                        &mut backup_mutations,
+                        pending_backup_sources,
+                    )?;
+                }
+                AddedSourceFileAction::Create => {}
+                AddedSourceFileAction::Overwrite => match backup {
+                    RecordedBackup::Here(backup_path) => {
+                        emit_disk_removal(
+                            FileRemoval::Restore {
+                                backup: backup_path,
+                                original_mode: file.backup_mode,
+                            },
+                            file.backup_digest.clone(),
+                            &mut backup_mutations,
+                            pending_backup_sources,
+                        )?;
+                    }
+                    RecordedBackup::Elsewhere if exists => originals_elsewhere.push(
+                        crate::added_sources_state::display_manifest_path(manifest_path),
+                    ),
+                    RecordedBackup::Elsewhere | RecordedBackup::NotOverwritten => {}
+                },
+            }
+            continue;
+        }
+
+        // Legacy fallback for unlayered (`layer: None`) native or pre-v4 records,
+        // matching physical files across exact paths and case aliases.
+        let mut managed_digests: HashSet<&str> = HashSet::new();
+        let mut active_same_digest_peers = false;
+        let mut non_successor_same_digest_peers = false;
+        let mut same_digest_create_peers: Vec<(String, PathBuf, AddedSourceFile)> = Vec::new();
+        let mut successors: Vec<(String, PathBuf, AddedSourceFile)> = Vec::new();
+        for (other_pkg, other_path, other_file) in &physical_others {
+            if let Some(digest) = other_file.installed_digest.as_deref() {
+                managed_digests.insert(digest);
+                if other_file.action.is_some() && digest == installed_digest {
+                    active_same_digest_peers = true;
+                    let is_self_same_digest_overwrite = other_file.action
+                        == Some(AddedSourceFileAction::Overwrite)
+                        && other_file.backup_digest.as_deref() == Some(digest);
+                    if !is_self_same_digest_overwrite {
+                        non_successor_same_digest_peers = true;
+                    }
+                    if other_file.action == Some(AddedSourceFileAction::Create) {
+                        same_digest_create_peers.push((
+                            other_pkg.clone(),
+                            other_path.clone(),
+                            other_file.clone(),
+                        ));
+                    }
+                }
+            }
+            if other_file.action == Some(AddedSourceFileAction::Overwrite)
+                && other_file.backup_digest.as_deref() == Some(installed_digest)
+            {
+                successors.push((other_pkg.clone(), other_path.clone(), other_file.clone()));
+            }
+        }
+
+        let has_create_peer = if record.source.is_some() {
+            active_same_digest_peers
+        } else {
+            non_successor_same_digest_peers
+        };
+        if action == AddedSourceFileAction::Create && has_create_peer {
+            if exists {
+                preserved.push(crate::added_sources_state::display_manifest_path(
+                    manifest_path,
+                ));
+            }
+            continue;
+        }
+        if record.source.is_some()
+            && action == AddedSourceFileAction::Overwrite
+            && let Some((peer_package, peer_path, peer_file)) = same_digest_create_peers.first()
+        {
+            let _ = validate_file_record(
+                project_dir,
+                peer_package,
+                peer_path,
+                peer_file,
+                pending_backup_sources,
+            )?;
+            let new_backup_rel =
+                crate::added_sources_state::backup_path_for_file(peer_package, peer_path);
+            if let Some(source) = backup.here() {
+                let expected_source = fingerprint(&source, pending_backup_sources)?;
+                let dest = project_dir.join(&new_backup_rel);
+                let actual_disk = pending_backup_sources
+                    .remove(&source)
+                    .flatten()
+                    .unwrap_or_else(|| source.clone());
+                pending_backup_sources.insert(dest.clone(), Some(actual_disk));
+                backup_mutations.push(PlannedBackupMutation::Move {
+                    source,
+                    expected_source,
+                    destination: dest,
+                });
+            }
+            peer_upgrades.push((
+                peer_package.clone(),
+                peer_path.clone(),
+                new_backup_rel,
+                file.backup_digest
+                    .clone()
+                    .expect("validated overwrite backup digest"),
+                file.backup_mode,
+            ));
+            if exists {
+                preserved.push(crate::added_sources_state::display_manifest_path(
+                    manifest_path,
+                ));
+            }
+            continue;
+        }
+        if action == AddedSourceFileAction::Overwrite
+            && non_successor_same_digest_peers
+            && file.backup_digest.as_deref() != Some(installed_digest)
+            && successors.is_empty()
+        {
+            let same_backup_peer = physical_others
+                .iter()
+                .find(|(_, _, f)| {
+                    f.action == Some(AddedSourceFileAction::Overwrite)
+                        && f.installed_digest.as_deref() == Some(installed_digest)
+                        && f.backup_digest == file.backup_digest
+                })
+                .cloned();
+            if let Some((peer_package, peer_path, peer_file)) = same_backup_peer {
+                let peer_backup = validate_file_record(
+                    project_dir,
+                    &peer_package,
+                    &peer_path,
+                    &peer_file,
+                    pending_backup_sources,
+                )?
+                .here();
+                match (backup.here(), peer_backup) {
+                    (Some(source), None) => {
+                        let expected_source = fingerprint(&source, pending_backup_sources)?;
+                        let destination =
+                            project_dir.join(crate::added_sources_state::backup_path_for_file(
+                                &peer_package,
+                                &peer_path,
+                            ));
+                        let actual_disk = pending_backup_sources
+                            .remove(&source)
+                            .flatten()
+                            .unwrap_or_else(|| source.clone());
+                        pending_backup_sources.insert(destination.clone(), Some(actual_disk));
+                        backup_mutations.push(PlannedBackupMutation::Move {
+                            source,
+                            expected_source,
+                            destination,
+                        });
+                    }
+                    (Some(source), Some(_)) => {
+                        let expected = fingerprint(&source, pending_backup_sources)?;
+                        pending_backup_sources.insert(source.clone(), None);
+                        backup_mutations.push(PlannedBackupMutation::Delete {
+                            path: source,
+                            expected,
+                        });
+                    }
+                    (None, _) => {}
+                }
+                if peer_file.backup_mode.is_none() && file.backup_mode.is_some() {
+                    transfers.push((
+                        peer_package,
+                        peer_path,
+                        Some((
+                            file.backup_digest
+                                .clone()
+                                .expect("validated overwrite backup digest"),
+                            file.backup_mode,
+                        )),
+                    ));
+                }
+                if exists {
+                    preserved.push(crate::added_sources_state::display_manifest_path(
+                        manifest_path,
+                    ));
+                }
+                continue;
+            }
+            retained.files.insert(manifest_path.clone(), file.clone());
+            if exists {
+                preserved.push(crate::added_sources_state::display_manifest_path(
+                    manifest_path,
+                ));
+            }
+            continue;
+        }
+
+        let filtered_successors: Vec<&(String, PathBuf, AddedSourceFile)> = successors
+            .iter()
+            .filter(|(_, _, cf)| {
+                if action != AddedSourceFileAction::Overwrite || !current_matches {
+                    return true;
+                }
+                let is_cycle_predecessor = cf.installed_digest.as_deref() != Some(installed_digest)
+                    && cf.installed_digest == file.backup_digest;
+                !is_cycle_predecessor
+            })
+            .collect();
+
+        if !filtered_successors.is_empty() {
+            let (candidate_package, candidate_path, candidate_file) =
+                if filtered_successors.len() == 1 {
+                    filtered_successors[0]
+                } else {
+                    let mut self_same_digest_successors = Vec::new();
+                    let mut real_successors = Vec::new();
+                    for cand in &filtered_successors {
+                        if cand.2.installed_digest != cand.2.backup_digest {
+                            real_successors.push(*cand);
+                        } else {
+                            self_same_digest_successors.push(*cand);
+                        }
+                    }
+                    if real_successors.len() > 1 {
+                        let first_sig = (
+                            &real_successors[0].2.installed_digest,
+                            &real_successors[0].2.backup_digest,
+                        );
+                        let all_identical_sig = real_successors.iter().all(|cand| {
+                            (&cand.2.installed_digest, &cand.2.backup_digest) == first_sig
+                        });
+                        if !all_identical_sig {
+                            return Err(LpmError::SourcePackage(format!(
+                                "source state has an ambiguous overwrite chain for '{}'",
+                                manifest_path.display()
+                            )));
+                        }
+                        if let Some(first_self) = self_same_digest_successors.first() {
+                            *first_self
+                        } else {
+                            real_successors[0]
+                        }
+                    } else if let Some(first_self) = self_same_digest_successors.first() {
+                        *first_self
+                    } else if let Some(only_real) = real_successors.first() {
+                        *only_real
+                    } else {
+                        filtered_successors[0]
+                    }
+                };
             let candidate_backup = validate_file_record(
                 project_dir,
                 candidate_package,
-                manifest_path,
+                candidate_path,
                 candidate_file,
+                pending_backup_sources,
             )?
             .here();
-            let fingerprint = |path: &Path| {
-                RemovalFileFingerprint::from_path(path)?.ok_or_else(|| {
-                    LpmError::ProjectFile(format!(
-                        "source overwrite backup disappeared during planning: {}",
-                        path.display()
-                    ))
-                })
-            };
 
             match action {
                 AddedSourceFileAction::Create => {
                     if let Some(candidate_backup) = candidate_backup {
-                        let expected = fingerprint(&candidate_backup)?;
+                        let expected = fingerprint(&candidate_backup, pending_backup_sources)?;
+                        pending_backup_sources.insert(candidate_backup.clone(), None);
                         backup_mutations.push(PlannedBackupMutation::Delete {
                             path: candidate_backup,
                             expected,
                         });
                     }
-                    transfers.push((candidate_package.clone(), manifest_path.clone(), None));
+                    transfers.push((candidate_package.clone(), candidate_path.clone(), None));
                 }
                 AddedSourceFileAction::Overwrite => {
-                    // The successor inherits this file's original: its copy
-                    // becomes that original where it is here, and a copy of
-                    // what this package installed stops standing in for it
-                    // where it isn't.
                     match (backup.here(), candidate_backup) {
                         (Some(source), Some(destination)) => {
-                            let expected_source = fingerprint(&source)?;
-                            let expected_destination = fingerprint(&destination)?;
+                            let expected_source = fingerprint(&source, pending_backup_sources)?;
+                            let expected_destination =
+                                fingerprint(&destination, pending_backup_sources)?;
+                            let actual_disk = pending_backup_sources
+                                .remove(&source)
+                                .flatten()
+                                .unwrap_or_else(|| source.clone());
+                            pending_backup_sources.insert(destination.clone(), Some(actual_disk));
                             backup_mutations.push(PlannedBackupMutation::Promote {
                                 source,
                                 expected_source,
@@ -1023,35 +2155,48 @@ fn plan_file_removals(
                         (Some(source), None)
                             if candidate_file.action == Some(AddedSourceFileAction::Overwrite) =>
                         {
-                            let expected_source = fingerprint(&source)?;
+                            let expected_source = fingerprint(&source, pending_backup_sources)?;
+                            let destination =
+                                project_dir.join(crate::added_sources_state::backup_path_for_file(
+                                    candidate_package,
+                                    candidate_path,
+                                ));
+                            let actual_disk = pending_backup_sources
+                                .remove(&source)
+                                .flatten()
+                                .unwrap_or_else(|| source.clone());
+                            pending_backup_sources.insert(destination.clone(), Some(actual_disk));
                             backup_mutations.push(PlannedBackupMutation::Move {
                                 source,
                                 expected_source,
-                                destination: project_dir.join(
-                                    crate::added_sources_state::backup_path_for_file(
-                                        candidate_package,
-                                        manifest_path,
-                                    ),
-                                ),
+                                destination,
                             });
                         }
-                        (None, Some(stale)) => {
-                            let expected = fingerprint(&stale)?;
+                        (None, Some(stale))
+                            if candidate_file.backup_digest != file.backup_digest =>
+                        {
+                            let expected = fingerprint(&stale, pending_backup_sources)?;
+                            pending_backup_sources.insert(stale.clone(), None);
                             backup_mutations.push(PlannedBackupMutation::Delete {
                                 path: stale,
                                 expected,
                             });
                         }
-                        (Some(_) | None, None) => {}
+                        (Some(_) | None, Some(_) | None) => {}
                     }
+                    let merged_mode = if candidate_file.backup_digest == file.backup_digest {
+                        file.backup_mode.or(candidate_file.backup_mode)
+                    } else {
+                        file.backup_mode
+                    };
                     transfers.push((
                         candidate_package.clone(),
-                        manifest_path.clone(),
+                        candidate_path.clone(),
                         Some((
                             file.backup_digest
                                 .clone()
                                 .expect("validated overwrite backup digest"),
-                            file.backup_mode,
+                            merged_mode,
                         )),
                     ));
                 }
@@ -1073,13 +2218,157 @@ fn plan_file_removals(
             continue;
         }
 
-        let current_matches = match destination_state {
-            PlannedDestinationState::File(fingerprint) => {
-                fingerprint.content_digest() == installed_digest
-            }
-            PlannedDestinationState::Missing => false,
-        };
         if exists && !current_matches {
+            if action == AddedSourceFileAction::Overwrite {
+                let superseded_by_same_backup_owner =
+                    current_digest.as_deref().and_then(|disk_d| {
+                        physical_others
+                            .iter()
+                            .find(|(_, _, f)| {
+                                f.action == Some(AddedSourceFileAction::Overwrite)
+                                    && f.installed_digest.as_deref() == Some(disk_d)
+                                    && f.backup_digest == file.backup_digest
+                            })
+                            .cloned()
+                    });
+                if let Some((peer_package, peer_path, peer_file)) = superseded_by_same_backup_owner
+                {
+                    let peer_backup = validate_file_record(
+                        project_dir,
+                        &peer_package,
+                        &peer_path,
+                        &peer_file,
+                        pending_backup_sources,
+                    )?
+                    .here();
+                    match (backup.here(), peer_backup) {
+                        (Some(source), None) => {
+                            let expected_source = fingerprint(&source, pending_backup_sources)?;
+                            let destination =
+                                project_dir.join(crate::added_sources_state::backup_path_for_file(
+                                    &peer_package,
+                                    &peer_path,
+                                ));
+                            let actual_disk = pending_backup_sources
+                                .remove(&source)
+                                .flatten()
+                                .unwrap_or_else(|| source.clone());
+                            pending_backup_sources.insert(destination.clone(), Some(actual_disk));
+                            backup_mutations.push(PlannedBackupMutation::Move {
+                                source,
+                                expected_source,
+                                destination,
+                            });
+                        }
+                        (Some(source), Some(_)) => {
+                            let expected = fingerprint(&source, pending_backup_sources)?;
+                            pending_backup_sources.insert(source.clone(), None);
+                            backup_mutations.push(PlannedBackupMutation::Delete {
+                                path: source,
+                                expected,
+                            });
+                        }
+                        (None, _) => {}
+                    }
+                    if peer_file.backup_mode.is_none() && file.backup_mode.is_some() {
+                        transfers.push((
+                            peer_package,
+                            peer_path,
+                            Some((
+                                file.backup_digest
+                                    .clone()
+                                    .expect("validated overwrite backup digest"),
+                                file.backup_mode,
+                            )),
+                        ));
+                    }
+                    preserved.push(crate::added_sources_state::display_manifest_path(
+                        manifest_path,
+                    ));
+                    continue;
+                }
+                let all_others_same_backup = physical_others.iter().all(|(_, _, f)| {
+                    f.action == Some(AddedSourceFileAction::Overwrite)
+                        && f.backup_digest == file.backup_digest
+                });
+                if (!shared || all_others_same_backup)
+                    && current_digest.is_some()
+                    && current_digest == file.backup_digest
+                {
+                    if let Some(source) = backup.here() {
+                        let peer_needing_copy = if shared {
+                            let mut target = None;
+                            for (peer_pkg, peer_path, peer_file) in &physical_others {
+                                let peer_bak = validate_file_record(
+                                    project_dir,
+                                    peer_pkg,
+                                    peer_path,
+                                    peer_file,
+                                    pending_backup_sources,
+                                )?;
+                                if peer_bak.here().is_none() {
+                                    target = Some((peer_pkg.clone(), peer_path.clone()));
+                                    break;
+                                }
+                            }
+                            target
+                        } else {
+                            None
+                        };
+                        if let Some((peer_pkg, peer_path)) = peer_needing_copy {
+                            let expected_source = fingerprint(&source, pending_backup_sources)?;
+                            let destination =
+                                project_dir.join(crate::added_sources_state::backup_path_for_file(
+                                    &peer_pkg, &peer_path,
+                                ));
+                            let actual_disk = pending_backup_sources
+                                .remove(&source)
+                                .flatten()
+                                .unwrap_or_else(|| source.clone());
+                            pending_backup_sources.insert(destination.clone(), Some(actual_disk));
+                            backup_mutations.push(PlannedBackupMutation::Move {
+                                source,
+                                expected_source,
+                                destination,
+                            });
+                        } else {
+                            let expected = fingerprint(&source, pending_backup_sources)?;
+                            pending_backup_sources.insert(source.clone(), None);
+                            backup_mutations.push(PlannedBackupMutation::Delete {
+                                path: source,
+                                expected,
+                            });
+                        }
+                    }
+                    if shared && all_others_same_backup && file.backup_mode.is_some() {
+                        for (peer_pkg, peer_path, peer_file) in &physical_others {
+                            if peer_file.backup_mode.is_none() {
+                                let _ = validate_file_record(
+                                    project_dir,
+                                    peer_pkg,
+                                    peer_path,
+                                    peer_file,
+                                    pending_backup_sources,
+                                )?;
+                                transfers.push((
+                                    peer_pkg.clone(),
+                                    peer_path.clone(),
+                                    Some((
+                                        file.backup_digest
+                                            .clone()
+                                            .expect("validated overwrite backup digest"),
+                                        file.backup_mode,
+                                    )),
+                                ));
+                            }
+                        }
+                    }
+                    preserved.push(crate::added_sources_state::display_manifest_path(
+                        manifest_path,
+                    ));
+                    continue;
+                }
+            }
             retained.files.insert(manifest_path.clone(), file.clone());
             preserved.push(crate::added_sources_state::display_manifest_path(
                 manifest_path,
@@ -1088,8 +2377,13 @@ fn plan_file_removals(
         }
         if shared && action == AddedSourceFileAction::Overwrite {
             let backup_digest = file.backup_digest.as_deref().expect("validated above");
+            let all_others_stale_same_backup = physical_others.iter().all(|(_, _, f)| {
+                f.action == Some(AddedSourceFileAction::Overwrite)
+                    && f.backup_digest.as_deref() == Some(backup_digest)
+                    && f.installed_digest.as_deref() != Some(installed_digest)
+            });
             if !current_matches
-                || !managed_digests.contains(&(manifest_path.as_path(), backup_digest))
+                || (!managed_digests.contains(backup_digest) && !all_others_stale_same_backup)
             {
                 retained.files.insert(manifest_path.clone(), file.clone());
                 if exists {
@@ -1102,23 +2396,27 @@ fn plan_file_removals(
         }
 
         match action {
-            AddedSourceFileAction::Create if exists => removals.push(PlannedFileRemoval {
-                manifest_path: manifest_path.clone(),
-                destination,
-                expected_destination: destination_state,
-                operation: FileRemoval::Delete,
-            }),
+            AddedSourceFileAction::Create if exists => {
+                emit_disk_removal(
+                    FileRemoval::Delete,
+                    None,
+                    &mut backup_mutations,
+                    pending_backup_sources,
+                )?;
+            }
             AddedSourceFileAction::Create => {}
             AddedSourceFileAction::Overwrite => match backup {
-                RecordedBackup::Here(backup) => removals.push(PlannedFileRemoval {
-                    manifest_path: manifest_path.clone(),
-                    destination,
-                    expected_destination: destination_state,
-                    operation: FileRemoval::Restore {
-                        backup,
-                        original_mode: file.backup_mode,
-                    },
-                }),
+                RecordedBackup::Here(backup_path) => {
+                    emit_disk_removal(
+                        FileRemoval::Restore {
+                            backup: backup_path,
+                            original_mode: file.backup_mode,
+                        },
+                        file.backup_digest.clone(),
+                        &mut backup_mutations,
+                        pending_backup_sources,
+                    )?;
+                }
                 RecordedBackup::Elsewhere if exists => originals_elsewhere.push(
                     crate::added_sources_state::display_manifest_path(manifest_path),
                 ),
@@ -1127,14 +2425,22 @@ fn plan_file_removals(
         }
     }
 
-    drop(successors);
-    drop(managed_digests);
-    drop(shared_paths);
-    for (owner, manifest_path, inherited_backup) in transfers {
+    for (owner, target_path, new_backup_rel, backup_digest, backup_mode) in peer_upgrades {
         let file = remaining_state
             .packages
             .get_mut(&owner)
-            .and_then(|record| record.files.get_mut(&manifest_path))
+            .and_then(|record| record.files.get_mut(&target_path))
+            .expect("planned peer upgrade references an existing owner");
+        file.action = Some(AddedSourceFileAction::Overwrite);
+        file.backup_path = Some(new_backup_rel);
+        file.backup_digest = Some(backup_digest);
+        file.backup_mode = backup_mode;
+    }
+    for (owner, target_path, inherited_backup) in transfers {
+        let file = remaining_state
+            .packages
+            .get_mut(&owner)
+            .and_then(|record| record.files.get_mut(&target_path))
             .expect("planned provenance transfer references an existing owner");
         match inherited_backup {
             Some((backup_digest, backup_mode)) => {
@@ -1151,7 +2457,7 @@ fn plan_file_removals(
     }
 
     Ok(FileRemovalPlan {
-        removals,
+        removed_paths,
         backup_mutations,
         retained,
         preserved,
@@ -1163,7 +2469,7 @@ fn apply_planned_file_removal(
     transaction: &mut RemovalTransaction,
     canonical_project: &Path,
     planned: PlannedFileRemoval,
-) -> Result<String, LpmError> {
+) -> Result<Option<String>, LpmError> {
     let current_destination = crate::added_sources_state::resolve_tracked_manifest_path_from_root(
         canonical_project,
         &planned.manifest_path,
@@ -1179,7 +2485,15 @@ fn apply_planned_file_removal(
         )));
     }
     match planned.operation {
-        FileRemoval::Delete => transaction.quarantine_path(&planned.destination)?,
+        FileRemoval::Delete => {
+            if !matches!(
+                planned.expected_destination,
+                PlannedDestinationState::File(_)
+            ) {
+                return Ok(None);
+            }
+            transaction.quarantine_path(&planned.destination)?;
+        }
         FileRemoval::Restore {
             backup,
             original_mode,
@@ -1193,9 +2507,9 @@ fn apply_planned_file_removal(
             transaction.restore_file(&backup, &planned.destination, original_mode)?;
         }
     }
-    Ok(crate::added_sources_state::display_manifest_path(
+    Ok(Some(crate::added_sources_state::display_manifest_path(
         &planned.manifest_path,
-    ))
+    )))
 }
 
 fn plan_owned_directory_cleanup(
@@ -3014,10 +4328,11 @@ pub async fn run(project_dir: &Path, package: &str, json_output: bool) -> Result
     #[cfg(windows)]
     let project_dir = canonical_project.as_path();
     let start = Instant::now();
+    let display_package = display_remove_package(package);
     if !json_output {
         install_ui::phase_line(crate::install_ui::terminal_line!(
             "Removing tracked source files for {}",
-            install_ui::yellow(package)
+            install_ui::yellow(&lpm_common::sanitize_terminal_inline(&display_package))
         ));
     }
     let result = crate::commands::install::workspace_lockfile::scope_member_project_mutation(
@@ -3035,7 +4350,7 @@ pub async fn run(project_dir: &Path, package: &str, json_output: bool) -> Result
     });
     render_result(
         start,
-        package,
+        &display_package,
         json_output,
         result,
         dependency_skills.as_ref(),
@@ -3056,17 +4371,122 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     crate::install_recovery::enable_source_recovery();
     let (mut state, state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
-    let package_key = manifest_lookup_keys(package)
+    let lookup = manifest_lookup_spec(package);
+    match lookup.selector_conflict {
+        RemoveUrlConflict::MultipleQuerySelectors => {
+            return Err(LpmError::SourcePackage(format!(
+                "conflicting 'name=' / 'item=' query selectors in '{}'; specify a single item with #<name>",
+                lpm_common::sanitize_terminal_inline(&display_remove_package(package))
+            )));
+        }
+        RemoveUrlConflict::FragmentVsQuerySelector => {
+            return Err(LpmError::SourcePackage(format!(
+                "conflicting '#fragment' and 'name=' / 'item=' query selector in '{}'; specify a single item with #<name>",
+                lpm_common::sanitize_terminal_inline(&display_remove_package(package))
+            )));
+        }
+        RemoveUrlConflict::None => {}
+    }
+    let matches_origin = |record: &AddedSourceRecord| {
+        !lookup.require_shadcn_origin
+            || record
+                .source
+                .as_ref()
+                .is_some_and(|origin| origin.kind == "shadcn")
+    };
+    let mut package_key = lookup
+        .keys
         .into_iter()
-        .find(|key| state.package(key).is_some());
-    let Some(package_key) = package_key else {
+        .find(|key| state.package(key).is_some_and(matches_origin));
+    if package_key.is_none()
+        && let Some((base, expected_name)) = &lookup.fragment_bare_fallback
+        && state.package(base).is_some_and(|record| {
+            matches_origin(record)
+                && record
+                    .source
+                    .as_ref()
+                    .and_then(|src| src.item_name.as_deref())
+                    == Some(expected_name.as_str())
+        })
+    {
+        package_key = Some(base.clone());
+    }
+    if package_key.is_none()
+        && let Some(prefix) = &lookup.fragment_prefix
+    {
+        let mut candidates: Vec<String> = state
+            .packages
+            .iter()
+            .filter(|(k, record)| k.starts_with(prefix) && matches_origin(record))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if lookup.fragment_mode == FragmentLookupMode::UniqueAcrossBaseAndFragments
+            && let Some(base) = &lookup.fallback_base_key
+            && state.package(base).is_some_and(matches_origin)
+        {
+            candidates.push(base.clone());
+        }
+        candidates.sort();
+        match (lookup.fragment_mode, candidates.len()) {
+            (FragmentLookupMode::UniqueAcrossBaseAndFragments, 0) => {}
+            (FragmentLookupMode::UniqueAcrossBaseAndFragments, 1) => {
+                package_key = candidates.into_iter().next();
+            }
+            (FragmentLookupMode::UniqueAcrossBaseAndFragments, _) => {
+                return Err(LpmError::SourcePackage(format!(
+                    "multiple tracked shadcn items match '{}': {}; specify the exact item key",
+                    lpm_common::sanitize_terminal_inline(prefix.trim_end_matches('#')),
+                    candidates
+                        .iter()
+                        .map(|c| lpm_common::sanitize_terminal_inline(c).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            (FragmentLookupMode::ListCandidatesOnly, 0) | (FragmentLookupMode::None, _) => {}
+            (FragmentLookupMode::ListCandidatesOnly, _) => {
+                return Err(LpmError::SourcePackage(format!(
+                    "no exact tracked shadcn item matched '{}'; found: {}; specify the exact item with #<name>",
+                    lpm_common::sanitize_terminal_inline(&display_remove_package(package)),
+                    candidates
+                        .iter()
+                        .map(|c| lpm_common::sanitize_terminal_inline(c).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        }
+    }
+    let Some(root_package_key) = package_key else {
         return Ok(LockedRemoveResult::empty());
     };
     if !state_snapshot.exists() {
         return Err(LpmError::ProjectFile(format!(
-            "the source package record disappeared while locating '{package_key}'"
+            "the source package record disappeared while locating '{root_package_key}'"
         )));
     }
+
+    // Refuse removing an item while other tracked items still depend on it.
+    if let Some(root_record) = state.package(&root_package_key) {
+        let active_dependents: Vec<String> = root_record
+            .required_by
+            .iter()
+            .filter(|dep| state.package(dep).is_some())
+            .cloned()
+            .collect();
+        if !active_dependents.is_empty() {
+            return Err(LpmError::SourcePackage(format!(
+                "cannot remove '{}' because it is still required by: {}; remove those first",
+                lpm_common::sanitize_terminal_inline(&root_package_key),
+                active_dependents
+                    .iter()
+                    .map(|d| lpm_common::sanitize_terminal_inline(d).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+
     let mut manifest_transaction =
         crate::manifest_tx::ManifestTransaction::snapshot_install_state(&[], &[], &[]).map_err(
             |error| {
@@ -3109,44 +4529,206 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         })?;
     }
 
-    let record = state
-        .take_package(&package_key)
-        .expect("manifest key was found above");
     let canonical_project = project_dir.canonicalize().map_err(LpmError::Io)?;
-    let FileRemovalPlan {
-        removals: file_removals,
-        backup_mutations,
-        mut retained,
-        preserved,
-        originals_elsewhere,
-    } = plan_file_removals(
-        project_dir,
-        &canonical_project,
-        &package_key,
-        &mut state,
-        &record,
-    )?;
-    let dependency_plan = plan_dependency_update(project_dir, &mut state, &record)?;
-    let kept_skill_package = record
-        .skill_package_short
-        .as_deref()
-        .map(|short| still_a_dependency(project_dir, dependency_plan.as_ref(), short))
-        .transpose()?
-        .unwrap_or(false);
-    let kept_skills = record
-        .skill_package_short
-        .as_deref()
-        .filter(|short| kept_skill_package && project_dir.join(".lpm/skills").join(short).is_dir())
-        .map(|short| format!(".lpm/skills/{short}/"));
-    let skill_plan = plan_skill_removal(
-        project_dir,
-        &canonical_project,
-        &package_key,
-        record
-            .skill_package_short
-            .as_deref()
-            .filter(|_| !kept_skill_package),
-    )?;
+
+    // Plan the root package and all cascading orphaned transitive packages
+    // inside ONE atomic transaction so any failure rolls back the entire cascade.
+    let mut queue = std::collections::VecDeque::from([root_package_key.clone()]);
+    let mut processed: HashSet<String> = HashSet::new();
+    let mut all_file_removals: Vec<PlannedFileRemoval> = Vec::new();
+    let mut all_backup_mutations: Vec<PlannedBackupMutation> = Vec::new();
+    let mut pending_backup_sources: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut pending_disk_files: HashMap<String, Vec<(PathBuf, PendingDiskFileState)>> =
+        HashMap::new();
+    let mut all_preserved: Vec<String> = Vec::new();
+    let mut all_originals_elsewhere: Vec<String> = Vec::new();
+    let mut all_removable_files: HashSet<PathBuf> = HashSet::new();
+    let mut combined_removed_record = AddedSourceRecord::default();
+    let mut skill_candidates: Vec<(String, String)> = Vec::new();
+
+    while let Some(current_key) = queue.pop_front() {
+        if !processed.insert(current_key.clone()) {
+            continue;
+        }
+        let Some(record) = state.take_package(&current_key) else {
+            continue;
+        };
+        let FileRemovalPlan {
+            removed_paths,
+            backup_mutations,
+            mut retained,
+            preserved,
+            originals_elsewhere,
+        } = plan_file_removals(
+            project_dir,
+            &canonical_project,
+            &current_key,
+            &mut state,
+            &record,
+            &mut all_file_removals,
+            &mut pending_backup_sources,
+            &mut pending_disk_files,
+        )?;
+        for path in removed_paths {
+            all_removable_files.insert(path);
+        }
+        all_backup_mutations.extend(backup_mutations);
+        all_preserved.extend(preserved);
+        all_originals_elsewhere.extend(originals_elsewhere);
+
+        for (dep_name, dep) in &record.dependencies {
+            combined_removed_record
+                .dependencies
+                .entry(dep_name.clone())
+                .and_modify(|existing| {
+                    if dep.inserted {
+                        existing.inserted = true;
+                        existing.spec.clone_from(&dep.spec);
+                        existing.section.clone_from(&dep.section);
+                    }
+                })
+                .or_insert_with(|| dep.clone());
+        }
+        combined_removed_record
+            .files
+            .extend(record.files.iter().map(|(k, v)| (k.clone(), v.clone())));
+        combined_removed_record
+            .created_directories
+            .extend(record.created_directories.iter().cloned());
+        if let Some(short) = &record.skill_package_short {
+            skill_candidates.push((current_key.clone(), short.clone()));
+        }
+
+        if !retained.files.is_empty() {
+            let retained_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
+                retained.files.keys().map(PathBuf::as_path),
+            );
+            retained.created_directories = record
+                .created_directories
+                .iter()
+                .filter(|directory| retained_ancestors.contains(*directory))
+                .cloned()
+                .collect();
+            retained.dependencies.clear();
+            retained.skill_package_short = None;
+            retained.source = record.source.clone();
+            retained.required_by = record.required_by.clone();
+            retained.transitive = record.transitive;
+            // When the user explicitly removed this retained root package,
+            // release its `requiredBy` lock on other records so it cannot
+            // permanently deadlock removing its dependencies manually. During
+            // transitive cascade, keep the retained item's `requiredBy` edges
+            // intact so shared dependencies it still imports are never deleted.
+            if current_key == root_package_key {
+                for other_record in state.packages.values_mut() {
+                    other_record.required_by.remove(&current_key);
+                }
+            }
+            state.packages.insert(current_key, retained);
+        } else {
+            for (other_key, other_record) in &mut state.packages {
+                if other_record.required_by.remove(&current_key)
+                    && other_record.transitive
+                    && other_record.required_by.is_empty()
+                {
+                    queue.push_back(other_key.clone());
+                }
+            }
+        }
+    }
+
+    // Deduplicate `preserved` / `originals_elsewhere` across cascaded packages
+    // using identity-bucketed physical-file equivalence in O(N). Only a final
+    // `Delete` supersedes an `originals_elsewhere` notice (an upper-layer
+    // `Restore` into a lower-layer `Elsewhere` backup still leaves the lower
+    // layer's original missing).
+    let mut deleted_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut mutated_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for r in &all_file_removals {
+        let id =
+            crate::commands::add::shadcn::adapter::portable_manifest_identity(&r.manifest_path);
+        if matches!(r.operation, FileRemoval::Delete) {
+            deleted_by_id
+                .entry(id.clone())
+                .or_default()
+                .push(r.manifest_path.clone());
+        }
+        mutated_by_id
+            .entry(id)
+            .or_default()
+            .push(r.manifest_path.clone());
+    }
+    let matches_in_index = |cand_id: &str,
+                            cand_path: &Path,
+                            index: &HashMap<String, Vec<PathBuf>>|
+     -> Result<bool, LpmError> {
+        let Some(bucket) = index.get(cand_id) else {
+            return Ok(false);
+        };
+        for p in bucket {
+            if crate::commands::add::shadcn::adapter::same_physical_manifest_file(
+                &canonical_project,
+                p,
+                cand_path,
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut kept_elsewhere_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut deduped_elsewhere: Vec<String> = Vec::new();
+    for path in all_originals_elsewhere {
+        let cand_path = Path::new(&path);
+        let cand_id = crate::commands::add::shadcn::adapter::portable_manifest_identity(cand_path);
+        if matches_in_index(&cand_id, cand_path, &deleted_by_id)?
+            || matches_in_index(&cand_id, cand_path, &kept_elsewhere_by_id)?
+        {
+            continue;
+        }
+        kept_elsewhere_by_id
+            .entry(cand_id)
+            .or_default()
+            .push(PathBuf::from(&path));
+        deduped_elsewhere.push(path);
+    }
+    let all_originals_elsewhere = deduped_elsewhere;
+    let mut kept_preserved_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut deduped_preserved: Vec<String> = Vec::new();
+    for path in all_preserved {
+        let cand_path = Path::new(&path);
+        let cand_id = crate::commands::add::shadcn::adapter::portable_manifest_identity(cand_path);
+        if matches_in_index(&cand_id, cand_path, &mutated_by_id)?
+            || matches_in_index(&cand_id, cand_path, &kept_elsewhere_by_id)?
+            || matches_in_index(&cand_id, cand_path, &kept_preserved_by_id)?
+        {
+            continue;
+        }
+        kept_preserved_by_id
+            .entry(cand_id)
+            .or_default()
+            .push(PathBuf::from(&path));
+        deduped_preserved.push(path);
+    }
+    let all_preserved = deduped_preserved;
+
+    let dependency_plan =
+        plan_dependency_update(project_dir, &mut state, &combined_removed_record)?;
+    let mut kept_skills: Option<String> = None;
+    let mut skill_plans: Vec<SkillRemovalPlan> = Vec::new();
+    for (pkg_key, short) in skill_candidates {
+        let kept_skill_package = still_a_dependency(project_dir, dependency_plan.as_ref(), &short)?;
+        if kept_skill_package {
+            if kept_skills.is_none() && project_dir.join(".lpm/skills").join(&short).is_dir() {
+                kept_skills = Some(format!(".lpm/skills/{short}/"));
+            }
+        } else if let Some(plan) =
+            plan_skill_removal(project_dir, &canonical_project, &pkg_key, Some(&short))?
+        {
+            skill_plans.push(plan);
+        }
+    }
+
     let manifest_path = project_dir.join("package.json");
     let install_hash = project_dir.join(".lpm/install-hash");
     let (manifest_body, manifest_original, dependencies_removed) =
@@ -3172,36 +4754,19 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         } else {
             (None, None, Vec::new())
         };
-    let removable_files: HashSet<PathBuf> = file_removals
-        .iter()
-        .map(|planned| planned.manifest_path.clone())
-        .collect();
-    if !retained.files.is_empty() {
-        let retained_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
-            retained.files.keys().map(PathBuf::as_path),
-        );
-        retained.created_directories = record
-            .created_directories
-            .iter()
-            .filter(|directory| retained_ancestors.contains(*directory))
-            .cloned()
-            .collect();
-        retained.dependencies.clear();
-        retained.skill_package_short = None;
-        state.packages.insert(package_key.clone(), retained);
-    }
-    let owned_directory_cleanup =
-        plan_owned_directory_cleanup(&canonical_project, &record, &mut state, &removable_files)?;
+    let owned_directory_cleanup = plan_owned_directory_cleanup(
+        &canonical_project,
+        &combined_removed_record,
+        &mut state,
+        &all_removable_files,
+    )?;
 
     let mut removal_transaction = RemovalTransaction::new(project_dir)?;
-    let editor_link_count = skill_plan
-        .as_ref()
-        .map_or(0, |plan| plan.editor_links.len());
-    let mut removed = Vec::with_capacity(
-        file_removals.len() + usize::from(skill_plan.is_some()) + editor_link_count,
-    );
+    let editor_link_count: usize = skill_plans.iter().map(|plan| plan.editor_links.len()).sum();
+    let mut removed =
+        Vec::with_capacity(all_file_removals.len() + skill_plans.len() + editor_link_count);
 
-    for mutation in backup_mutations {
+    for mutation in all_backup_mutations {
         match mutation {
             PlannedBackupMutation::Delete { path, expected } => {
                 if !expected.matches_path(&path)? {
@@ -3245,16 +4810,16 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         }
     }
 
-    for planned in file_removals {
-        removed.push(apply_planned_file_removal(
-            &mut removal_transaction,
-            &canonical_project,
-            planned,
-        )?);
+    for planned in all_file_removals {
+        if let Some(display) =
+            apply_planned_file_removal(&mut removal_transaction, &canonical_project, planned)?
+        {
+            removed.push(display);
+        }
     }
 
-    let removed_package_skills = skill_plan.is_some();
-    if let Some(skill_plan) = skill_plan {
+    let removed_package_skills = !skill_plans.is_empty();
+    for skill_plan in skill_plans {
         if let Some(directory) = skill_plan.directory {
             verify_skill_directory(&directory)?;
             removal_transaction.quarantine_path(&directory.path)?;
@@ -3302,11 +4867,9 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             Err(error) => return Err(LpmError::Io(error)),
         }
     }
+    crate::commands::add::shadcn::adapter::strip_unneeded_native_layers(&mut state);
     let primary_state_bytes = crate::added_sources_state::serialize_primary_state(&state)?;
     let state_paths = crate::added_sources_state::state_paths(project_dir);
-    // Verify legacy state first, then verify primary state IMMEDIATELY before
-    // writing/removing `lpm-sources.json` so hashing a large legacy file does
-    // not widen the window before primary publication.
     manifest_transaction
         .verify_guarded_path(&state_paths[1])
         .map_err(|error| {
@@ -3378,8 +4941,8 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     directory_cleanup.commit();
     Ok(LockedRemoveResult {
         removed,
-        preserved,
-        originals_elsewhere,
+        preserved: all_preserved,
+        originals_elsewhere: all_originals_elsewhere,
         dependencies_removed,
         cleaned_directories,
         kept_skills,
@@ -3528,10 +5091,17 @@ mod tests {
             backup_path: Some(backup_path),
             backup_digest: Some(backup.digest),
             backup_mode: Some(0o10000),
+            layer: None,
         };
 
-        let error =
-            validate_file_record(project.path(), "source-pkg", &manifest_path, &file).unwrap_err();
+        let error = validate_file_record(
+            project.path(),
+            "source-pkg",
+            &manifest_path,
+            &file,
+            &HashMap::new(),
+        )
+        .unwrap_err();
 
         assert!(error.to_string().contains("invalid backup mode"));
     }
@@ -4404,19 +5974,25 @@ mod tests {
                 backup_path: None,
                 backup_digest: None,
                 backup_mode: None,
+                layer: None,
             },
         );
         let canonical_project = project.path().canonicalize().unwrap();
         let mut remaining = AddedSourcesState::default();
-        let removals = plan_file_removals(
+        let mut removals = Vec::new();
+        let mut pending = HashMap::new();
+        let mut pending_disk = HashMap::new();
+        plan_file_removals(
             project.path(),
             &canonical_project,
             "source-pkg",
             &mut remaining,
             &record,
+            &mut removals,
+            &mut pending,
+            &mut pending_disk,
         )
-        .unwrap()
-        .removals;
+        .unwrap();
         std::fs::write(&destination, b"external edit\n").unwrap();
 
         let mut transaction = RemovalTransaction::new(project.path()).unwrap();

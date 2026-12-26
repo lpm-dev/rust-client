@@ -2215,3 +2215,141 @@ fn json_remove_refuses_forged_directory_ownership_as_a_source_package_error() {
     assert_eq!(project.read_file("managed/Source.ts"), "managed\n");
     assert_eq!(source_record_text(&project), state_before);
 }
+
+#[tokio::test]
+async fn native_force_add_identical_tracked_file_removes_cleanly() {
+    let mock = MockRegistry::start().await;
+    for package in ["source-a", "source-b"] {
+        let tarball = make_source_pkg_tarball(
+            package,
+            "1.0.0",
+            json!({"ecosystem": "js", "files": [{"src": "Source.ts"}]}),
+            &[("Source.ts", b"export const SAME = true;\n")],
+        );
+        mock.with_package(package, "1.0.0", &tarball).await;
+    }
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "source-a",
+            "--path",
+            "custom",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "source-b",
+            "--path",
+            "custom",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    lpm(&project)
+        .args(["remove", "source-a"])
+        .assert()
+        .success();
+    lpm(&project)
+        .args(["remove", "source-b"])
+        .assert()
+        .success();
+
+    assert!(
+        !project.file_exists("custom/Source.ts"),
+        "removing both native owners of an identical tracked file must delete it"
+    );
+    assert!(!project.file_exists("lpm-sources.json"));
+}
+
+#[tokio::test]
+async fn native_force_add_identical_file_and_subsequent_update_restores_user_original() {
+    let mock = MockRegistry::start().await;
+    let a_tarball = make_source_pkg_tarball(
+        "source-a",
+        "1.0.0",
+        json!({"ecosystem": "js", "files": [{"src": "Source.ts"}]}),
+        &[("Source.ts", b"// X\n")],
+    );
+    let b1_tarball = make_source_pkg_tarball(
+        "source-b",
+        "1.0.0",
+        json!({"ecosystem": "js", "files": [{"src": "Source.ts"}]}),
+        &[("Source.ts", b"// X\n")],
+    );
+    let b2_tarball = make_source_pkg_tarball(
+        "source-b",
+        "2.0.0",
+        json!({"ecosystem": "js", "files": [{"src": "Source.ts"}]}),
+        &[("Source.ts", b"// Y\n")],
+    );
+    mock.with_package("source-a", "1.0.0", &a_tarball).await;
+    mock.with_package("source-b", "1.0.0", &b1_tarball).await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    project.write_file("custom/Source.ts", "// USER\n");
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "source-a",
+            "--path",
+            "custom",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "source-b",
+            "--path",
+            "custom",
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let mock2 = MockRegistry::start().await;
+    mock2.with_package("source-b", "2.0.0", &b2_tarball).await;
+    lpm_with_registry(&project, &mock2.url())
+        .args([
+            "add",
+            "source-b@2.0.0",
+            "--path",
+            "custom",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    lpm(&project)
+        .args(["remove", "source-b"])
+        .assert()
+        .success();
+    lpm(&project)
+        .args(["remove", "source-a"])
+        .assert()
+        .success();
+
+    assert_eq!(project.read_file("custom/Source.ts"), "// USER\n");
+    assert!(!project.file_exists("lpm-sources.json"));
+}

@@ -2908,6 +2908,32 @@ fn add_rejects_removed_pm_flag() {
 }
 
 #[test]
+fn add_accepts_shadcn_from_and_allow_registry_env_flags() {
+    let cli = Cli::try_parse_from([
+        "lpm",
+        "add",
+        "--shadcn",
+        "--allow-registry-env",
+        "ui.acme.com:ACME_TOKEN",
+        "button",
+        "dialog",
+    ])
+    .unwrap();
+    match cli.command.expect("test parse missing subcommand") {
+        Commands::Add(args) => {
+            assert!(args.shadcn);
+            assert_eq!(args.from, crate::commands::add::AddSourceOrigin::Auto);
+            assert_eq!(args.allow_registry_env, vec!["ui.acme.com:ACME_TOKEN"]);
+            assert_eq!(args.packages, vec!["button", "dialog"]);
+        }
+        _ => panic!("expected Add command"),
+    }
+
+    let conflict = Cli::try_parse_from(["lpm", "add", "--shadcn", "--from", "npm", "button"]);
+    assert!(conflict.is_err());
+}
+
+#[test]
 fn add_accepts_multiple_package_targets_in_order() {
     let cli = Cli::try_parse_from([
         "lpm",

@@ -231,6 +231,13 @@ impl RouteTable {
             .map(|entry| entry.value)
     }
 
+    /// Whether `.npmrc` explicitly maps `scope` (e.g. `"@acme"`) to a registry.
+    pub fn has_scoped_registry(&self, scope: &str) -> bool {
+        let normalized = scope.trim().to_ascii_lowercase();
+        self.npmrc.scope_registries.contains_key(&normalized)
+            || self.npmrc.scope_registries.contains_key(scope)
+    }
+
     /// Deterministic 16-hex-char fingerprint covering every routing decision
     /// that can change which upstream registry URL a package resolves to.
     pub fn routing_fingerprint(&self) -> String {

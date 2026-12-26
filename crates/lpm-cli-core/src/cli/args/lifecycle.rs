@@ -717,6 +717,18 @@ pub(crate) struct AddArgs {
     #[arg(long, conflicts_with = "skills")]
     pub(crate) no_skills: bool,
 
+    /// Resolve arguments as shadcn registry items (`@shadcn` or the shadcn registry directory).
+    #[arg(long, conflicts_with = "from")]
+    pub(crate) shadcn: bool,
+
+    /// Disambiguate target registry source (`auto`, `npm`, `shadcn`).
+    #[arg(long, value_enum, default_value_t = commands::add::AddSourceOrigin::Auto)]
+    pub(crate) from: commands::add::AddSourceOrigin,
+
+    /// Allow sending an environment variable to a shadcn registry host without prompting (`<host>:<ENV_VAR>`).
+    #[arg(long = "allow-registry-env", value_name = "HOST:ENV_VAR")]
+    pub(crate) allow_registry_env: Vec<String>,
+
     /// Import alias prefix (e.g., @/components). Overrides auto-detection.
     #[arg(long)]
     pub(crate) alias: Option<String>,

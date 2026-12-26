@@ -1,0 +1,70 @@
+---
+source: tests/workflows/tests/harnesses/../add_shadcn.rs
+expression: body
+---
+{
+  "success": true,
+  "items": [
+    {
+      "success": true,
+      "package": {
+        "name": "@shadcn/button",
+        "version": "sha256-<DIGEST>",
+        "ecosystem": "js",
+        "source": {
+          "kind": "shadcn",
+          "url": "<SHADCN_URL>/official/button.json",
+          "item_digest": "sha256-<DIGEST>"
+        }
+      },
+      "install_path": "src/components",
+      "files_copied": 1,
+      "files_skipped": 0,
+      "files": [
+        {
+          "src": "ui/button.tsx",
+          "dest": "src/components/ui/button.tsx",
+          "action": "create"
+        }
+      ],
+      "dependencies_installed": 1,
+      "warnings": [],
+      "errors": []
+    },
+    {
+      "success": true,
+      "package": {
+        "name": "@magicui/marquee",
+        "version": "sha256-<DIGEST>",
+        "ecosystem": "js",
+        "source": {
+          "kind": "shadcn",
+          "url": "<SHADCN_URL>/magicui/marquee.json",
+          "item_digest": "sha256-<DIGEST>"
+        }
+      },
+      "install_path": "src/components",
+      "files_copied": 1,
+      "files_skipped": 0,
+      "files": [
+        {
+          "src": "registry/magicui/marquee.tsx",
+          "dest": "src/components/ui/marquee.tsx",
+          "action": "create"
+        }
+      ],
+      "dependencies_installed": 0,
+      "warnings": [
+        "shadcn item 'marquee' declares CSS/Tailwind updates that require manual setup in your global CSS or Tailwind config:\n@theme inline {\n  --animate-marquee: marquee var(--duration) infinite linear;\n}\n\n@keyframes marquee {\n  from {\n    transform: translateX(0);\n  }\n  to {\n    transform: translateX(-100%);\n  }\n}"
+      ],
+      "errors": []
+    }
+  ],
+  "total_files_copied": 2,
+  "total_files_skipped": 0,
+  "total_dependencies_installed": 1,
+  "warnings": [
+    "shadcn item 'marquee' declares CSS/Tailwind updates that require manual setup in your global CSS or Tailwind config:\n@theme inline {\n  --animate-marquee: marquee var(--duration) infinite linear;\n}\n\n@keyframes marquee {\n  from {\n    transform: translateX(0);\n  }\n  to {\n    transform: translateX(-100%);\n  }\n}"
+  ],
+  "errors": []
+}

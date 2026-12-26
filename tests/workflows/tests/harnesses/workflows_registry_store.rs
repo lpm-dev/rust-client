@@ -3,6 +3,8 @@ mod support;
 
 #[path = "../add.rs"]
 mod add;
+#[path = "../add_shadcn.rs"]
+mod add_shadcn;
 #[path = "../cache.rs"]
 mod cache;
 #[path = "../cache_prune.rs"]

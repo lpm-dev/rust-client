@@ -1,20 +1,29 @@
+use super::shadcn::{
+    ShadcnTarget, redact_url_for_storage, split_namespaced_dep, validate_item_segment,
+    validate_namespace, validate_top_level_url,
+};
+use super::slots::ComponentsJson;
 use lpm_common::{LpmError, PackageName};
+use lpm_registry::RouteTable;
 use lpm_source_config::Answers;
+
+/// Explicit source disambiguation mode for `lpm add --from <auto|npm|shadcn>` / `--shadcn`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum AddSourceOrigin {
+    #[default]
+    Auto,
+    Npm,
+    Shadcn,
+}
 
 /// What `lpm add` resolved the user's input to.
 ///
 /// The `Lpm` variant flows through the lpm.dev metadata API and
-/// `PackageName`'s strict `owner.name` validation. The `Npm` variant
-/// flows through the npm metadata API (or `.npmrc`-declared registry per
-/// `RouteTable`) and carries the original input string verbatim: bare
-/// names, scoped names, and anything else npm accepts.
-///
-/// Encoding identity as an enum (rather than `Option<PackageName>` or a
-/// runtime `is_lpm` check) means anywhere we hand `&PackageName` off to
-/// a lpm.dev-only API (skills extraction, rich-config flow), the type
-/// system proves we have one — and anywhere we render output for a non-
-/// LPM target, the lpm.dev-prefixed `PackageName::scoped()` is statically
-/// out of reach.
+/// `PackageName`'s strict `owner.name` validation. The `Shadcn` variant
+/// resolves against a shadcn registry (`https://...`, `components.json >
+/// registries`, or explicit `shadcn:` / `--shadcn`). The `Npm` variant flows
+/// through the npm metadata API (or `.npmrc`-declared registry per
+/// `RouteTable`) and carries the original input string verbatim.
 #[derive(Debug, Clone)]
 pub(super) enum AddTarget {
     /// `@lpm.dev/owner.name` — the only form that means lpm.dev.
@@ -24,6 +33,9 @@ pub(super) enum AddTarget {
     /// Stored verbatim so output renders the user's spec, not a
     /// reconstruction.
     Npm { spec: String },
+    /// A shadcn registry item resolved via URL, `components.json`, or explicit
+    /// `shadcn:` / `--shadcn`.
+    Shadcn(ShadcnTarget),
 }
 
 impl AddTarget {
@@ -32,6 +44,7 @@ impl AddTarget {
         match self {
             Self::Lpm(pkg) => pkg.scoped(),
             Self::Npm { spec } => spec.clone(),
+            Self::Shadcn(target) => target.display(),
         }
     }
 
@@ -49,6 +62,197 @@ impl AddTarget {
     pub(super) fn route_name(&self) -> String {
         self.display()
     }
+}
+
+/// Disambiguates a raw CLI `lpm add` argument according to the 5-step rule:
+///
+/// 1. `@lpm.dev/<owner>.<pkg>` → always LPM.dev Registry.
+/// 2. `https://...` / `http://...` → shadcn `registry-item.json` URL (parsed
+///    before `split_inline_configuration` so query strings are preserved for
+///    fetching and stripped from logs/state).
+/// 3. Explicit `shadcn:<spec>` prefix or `--shadcn` / `--from shadcn` flag →
+///    official `@shadcn` or namespaced shadcn registry (with public directory
+///    lookup allowed).
+/// 4. `@<namespace>/<item>` declared in `components.json > registries` (unless
+///    `--from npm` is set) → shadcn registry item, failing explicitly if the
+///    same namespace is also mapped in `.npmrc`.
+/// 5. Everything else → npm / `.npmrc` route table.
+pub(super) fn resolve_command_line_target(
+    argument: &str,
+    source_origin: AddSourceOrigin,
+    components_json: Option<&ComponentsJson>,
+    components_json_error: Option<&str>,
+    route_table: Option<&RouteTable>,
+) -> Result<(AddTarget, Option<String>, Answers), LpmError> {
+    let trimmed = argument.trim();
+    if trimmed.is_empty() {
+        return Err(LpmError::InvalidPackageName(
+            "package name cannot be empty".to_string(),
+        ));
+    }
+
+    // Step 1: `@lpm.dev/*` always identifies an lpm.dev package.
+    let before_query = trimmed.split_once('?').map_or(trimmed, |(head, _)| head);
+    if before_query.to_ascii_lowercase().starts_with("@lpm.dev/") {
+        if source_origin == AddSourceOrigin::Shadcn {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message: format!(
+                    "'{}' is an @lpm.dev package and cannot be combined with `--shadcn` or `--from shadcn`",
+                    lpm_common::sanitize_terminal_inline(before_query)
+                ),
+            });
+        }
+        let (requested, inline_config) = split_inline_configuration(trimmed)?;
+        let (target, version) = parse_add_target(requested)?;
+        return Ok((target, version, inline_config));
+    }
+
+    // Step 2: HTTP(S) URLs are parsed before `split_inline_configuration`.
+    if starts_with_http_scheme(trimmed) {
+        if source_origin == AddSourceOrigin::Npm {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message:
+                    "URL targets are shadcn registry items and cannot be combined with `--from npm`"
+                        .to_string(),
+            });
+        }
+        let parsed = validate_top_level_url(trimmed)?;
+        let redacted_url = redact_url_for_storage(&parsed);
+        return Ok((
+            AddTarget::Shadcn(ShadcnTarget::Url {
+                raw_url: parsed.to_string(),
+                redacted_url,
+            }),
+            None,
+            Answers::new(),
+        ));
+    }
+
+    // Step 3: Explicit `shadcn:` prefix or `--shadcn` / `--from shadcn`.
+    if let Some(rest) = trimmed.strip_prefix("shadcn:") {
+        if source_origin == AddSourceOrigin::Npm {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message: "`shadcn:` targets cannot be combined with `--from npm`".to_string(),
+            });
+        }
+        return parse_explicit_shadcn_spec(rest)
+            .map(|t| (AddTarget::Shadcn(t), None, Answers::new()));
+    }
+    if source_origin == AddSourceOrigin::Shadcn {
+        return parse_explicit_shadcn_spec(trimmed)
+            .map(|t| (AddTarget::Shadcn(t), None, Answers::new()));
+    }
+
+    // Step 4: `@namespace/item` declared in `components.json > registries`.
+    // Fail closed if `components.json` exists but could not be parsed, or if
+    // the namespace is declared in `registries` (even with a malformed entry or
+    // inline `?query`), so scoped shadcn targets never silently fall through to
+    // public npm.
+    if source_origin == AddSourceOrigin::Auto
+        && let Some((namespace, item)) = split_namespaced_dep(before_query)
+    {
+        if components_json.is_none()
+            && let Some(err) = components_json_error
+        {
+            return Err(LpmError::ProjectFile(format!(
+                "cannot disambiguate scoped package '{}': {err}; fix components.json or pass `--from npm`",
+                lpm_common::sanitize_terminal_inline(before_query)
+            )));
+        }
+        if components_json.is_some_and(|cfg| cfg.registries_malformed) {
+            return Err(LpmError::ProjectFile(format!(
+                "cannot disambiguate scoped package '{}': components.json \"registries\" must be a JSON object; fix components.json or pass `--from npm`",
+                lpm_common::sanitize_terminal_inline(before_query)
+            )));
+        }
+        if components_json.is_some_and(|cfg| {
+            cfg.registries.contains_key(namespace) || cfg.raw_registry_keys.contains(namespace)
+        }) {
+            if trimmed.contains('?') {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidValue,
+                    message: format!(
+                        "shadcn registry target '{}' does not accept inline `?key=value` configuration; pass `--from npm` if you intended an npm package",
+                        lpm_common::sanitize_terminal_inline(before_query)
+                    ),
+                });
+            }
+            if route_table.is_some_and(|rt| rt.has_scoped_registry(namespace)) {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidValue,
+                    message: format!(
+                        "namespace '{}' is configured in both components.json (shadcn registry) and .npmrc (npm registry); pass `--from shadcn` or `--from npm` to disambiguate",
+                        lpm_common::sanitize_terminal_inline(namespace)
+                    ),
+                });
+            }
+            validate_namespace(namespace)?;
+            validate_item_segment(item, "item name")?;
+            return Ok((
+                AddTarget::Shadcn(ShadcnTarget::Namespaced {
+                    namespace: namespace.to_string(),
+                    item: item.to_string(),
+                    allow_public_index: false,
+                }),
+                None,
+                Answers::new(),
+            ));
+        }
+    }
+
+    // Step 5: Everything else falls through to npm / `.npmrc`.
+    let (requested, inline_config) = split_inline_configuration(trimmed)?;
+    let (target, version) = parse_add_target(requested)?;
+    Ok((target, version, inline_config))
+}
+
+fn starts_with_http_scheme(input: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn parse_explicit_shadcn_spec(raw: &str) -> Result<ShadcnTarget, LpmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "expected a shadcn item name, `@namespace/item`, or URL after `shadcn:`"
+                .to_string(),
+        });
+    }
+    if starts_with_http_scheme(trimmed) {
+        let parsed = validate_top_level_url(trimmed)?;
+        let redacted_url = redact_url_for_storage(&parsed);
+        return Ok(ShadcnTarget::Url {
+            raw_url: parsed.to_string(),
+            redacted_url,
+        });
+    }
+    if let Some((namespace, item)) = split_namespaced_dep(trimmed) {
+        validate_namespace(namespace)?;
+        validate_item_segment(item, "item name")?;
+        return Ok(ShadcnTarget::Namespaced {
+            namespace: namespace.to_string(),
+            item: item.to_string(),
+            allow_public_index: true,
+        });
+    }
+    if trimmed.starts_with('@') {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!(
+                "invalid namespaced shadcn target '{}'; expected `@namespace/item`",
+                lpm_common::sanitize_terminal_inline(trimmed)
+            ),
+        });
+    }
+    validate_item_segment(trimmed, "item name")?;
+    Ok(ShadcnTarget::Official {
+        item: trimmed.to_string(),
+    })
 }
 
 /// Splits the `lpm add` argument at its first `?` into the package request
@@ -221,7 +425,7 @@ mod tests {
             AddTarget::Lpm(pkg) => {
                 assert_eq!(pkg.scoped(), "@lpm.dev/tolga.sample-source-code1");
             }
-            AddTarget::Npm { spec } => panic!("expected Lpm variant, got Npm({spec})"),
+            other => panic!("expected Lpm variant, got {other:?}"),
         }
         assert!(version.is_none());
     }
@@ -233,7 +437,7 @@ mod tests {
                 .unwrap();
         match &target {
             AddTarget::Lpm(pkg) => assert_eq!(pkg.scoped(), "@lpm.dev/acme.design"),
-            AddTarget::Npm { .. } => panic!("expected Lpm variant"),
+            other => panic!("expected Lpm variant, got {other:?}"),
         }
         assert_eq!(version.as_deref(), Some("2.1.0"));
         assert_eq!(config.get("component").map(String::as_str), Some("dialog"));
@@ -245,7 +449,7 @@ mod tests {
         let (target, version, _config) = resolve_add_target("react").unwrap();
         match target {
             AddTarget::Npm { spec } => assert_eq!(spec, "react"),
-            AddTarget::Lpm(pkg) => panic!("expected Npm, got Lpm({})", pkg.scoped()),
+            other => panic!("expected Npm, got {other:?}"),
         }
         assert!(version.is_none());
     }
@@ -255,7 +459,7 @@ mod tests {
         let (target, _, _) = resolve_add_target("@juggle/resize-observer").unwrap();
         match target {
             AddTarget::Npm { spec } => assert_eq!(spec, "@juggle/resize-observer"),
-            AddTarget::Lpm(pkg) => panic!("expected Npm, got Lpm({})", pkg.scoped()),
+            other => panic!("expected Npm, got {other:?}"),
         }
     }
 
@@ -264,7 +468,7 @@ mod tests {
         let (target, version, _) = resolve_add_target("react@18.3.1").unwrap();
         match target {
             AddTarget::Npm { spec } => assert_eq!(spec, "react"),
-            AddTarget::Lpm(_) => panic!("expected Npm"),
+            other => panic!("expected Npm, got {other:?}"),
         }
         assert_eq!(version.as_deref(), Some("18.3.1"));
     }
@@ -274,7 +478,7 @@ mod tests {
         let (target, version, _) = resolve_add_target("react@beta").unwrap();
         match target {
             AddTarget::Npm { spec } => assert_eq!(spec, "react"),
-            AddTarget::Lpm(_) => panic!("expected Npm"),
+            other => panic!("expected Npm, got {other:?}"),
         }
         assert_eq!(version.as_deref(), Some("beta"));
     }
@@ -290,10 +494,9 @@ mod tests {
             let (target, _, _) = resolve_add_target(spec).unwrap();
             match target {
                 AddTarget::Npm { spec: s } => assert_eq!(s, spec),
-                AddTarget::Lpm(pkg) => panic!(
-                    "'{spec}' must resolve to Npm, not Lpm({}) — auto-prepend regression",
-                    pkg.scoped()
-                ),
+                other => {
+                    panic!("'{spec}' must resolve to Npm, not {other:?} — auto-prepend regression")
+                }
             }
         }
     }
@@ -303,7 +506,7 @@ mod tests {
         let (target, _, config) = resolve_add_target("react?theme=dark&variant=primary").unwrap();
         match target {
             AddTarget::Npm { spec } => assert_eq!(spec, "react"),
-            AddTarget::Lpm(_) => panic!("expected Npm"),
+            other => panic!("expected Npm, got {other:?}"),
         }
         assert_eq!(config.get("theme").map(String::as_str), Some("dark"));
         assert_eq!(config.get("variant").map(String::as_str), Some("primary"));
@@ -341,5 +544,150 @@ mod tests {
 
         let (target, _, _) = resolve_add_target("lodash.merge").unwrap();
         assert_eq!(target.display(), "lodash.merge");
+    }
+
+    #[test]
+    fn disambiguates_urls_before_inline_config_and_redacts_query() {
+        let (target, version, config) = resolve_command_line_target(
+            "https://ui.acme.com/r/button.json?token=secret&v=2",
+            AddSourceOrigin::Auto,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(version.is_none());
+        assert!(config.is_empty());
+        match target {
+            AddTarget::Shadcn(ShadcnTarget::Url {
+                raw_url,
+                redacted_url,
+            }) => {
+                assert_eq!(
+                    raw_url,
+                    "https://ui.acme.com/r/button.json?token=secret&v=2"
+                );
+                assert_eq!(redacted_url, "https://ui.acme.com/r/button.json");
+            }
+            other => panic!("expected Shadcn Url, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn disambiguates_components_json_and_errors_on_npmrc_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".npmrc"),
+            "@acme:registry=https://npm.acme.example/\n",
+        )
+        .unwrap();
+        let route_table = RouteTable::from_env_and_filesystem(dir.path()).unwrap();
+        let components: ComponentsJson = serde_json::from_value(serde_json::json!({
+            "registries": {
+                "@acme": "https://ui.acme.example/r/{name}.json",
+                "@magicui": "https://magicui.design/r/{name}"
+            }
+        }))
+        .unwrap();
+
+        // Non-colliding namespace resolves to shadcn from components.json.
+        let (target, _, _) = resolve_command_line_target(
+            "@magicui/marquee",
+            AddSourceOrigin::Auto,
+            Some(&components),
+            None,
+            Some(&route_table),
+        )
+        .unwrap();
+        assert!(matches!(
+            target,
+            AddTarget::Shadcn(ShadcnTarget::Namespaced {
+                ref namespace,
+                ref item,
+                allow_public_index: false
+            }) if namespace == "@magicui" && item == "marquee"
+        ));
+
+        // Colliding namespace fails explicitly under Auto.
+        let err = resolve_command_line_target(
+            "@acme/button",
+            AddSourceOrigin::Auto,
+            Some(&components),
+            None,
+            Some(&route_table),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--from shadcn"), "{err}");
+        assert!(err.to_string().contains("--from npm"), "{err}");
+
+        // Explicit --from npm and --from shadcn break the tie cleanly.
+        let (npm_target, _, _) = resolve_command_line_target(
+            "@acme/button",
+            AddSourceOrigin::Npm,
+            Some(&components),
+            None,
+            Some(&route_table),
+        )
+        .unwrap();
+        assert!(matches!(npm_target, AddTarget::Npm { ref spec } if spec == "@acme/button"));
+
+        let (shadcn_target, _, _) = resolve_command_line_target(
+            "@acme/button",
+            AddSourceOrigin::Shadcn,
+            Some(&components),
+            None,
+            Some(&route_table),
+        )
+        .unwrap();
+        assert!(matches!(
+            shadcn_target,
+            AddTarget::Shadcn(ShadcnTarget::Namespaced {
+                ref namespace,
+                ref item,
+                ..
+            }) if namespace == "@acme" && item == "button"
+        ));
+    }
+
+    #[test]
+    fn undeclared_scoped_package_stays_npm_without_explicit_shadcn_flag() {
+        let components: ComponentsJson = serde_json::from_value(serde_json::json!({
+            "registries": {}
+        }))
+        .unwrap();
+        let (target, _, _) = resolve_command_line_target(
+            "@private-corp/internal-ui",
+            AddSourceOrigin::Auto,
+            Some(&components),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            target,
+            AddTarget::Npm { ref spec } if spec == "@private-corp/internal-ui"
+        ));
+
+        let (explicit, _, _) = resolve_command_line_target(
+            "shadcn:@magicui/marquee",
+            AddSourceOrigin::Auto,
+            Some(&components),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            explicit,
+            AddTarget::Shadcn(ShadcnTarget::Namespaced {
+                ref namespace,
+                ref item,
+                allow_public_index: true
+            }) if namespace == "@magicui" && item == "marquee"
+        ));
     }
 }

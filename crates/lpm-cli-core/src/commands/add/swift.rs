@@ -200,6 +200,7 @@ pub(super) async fn handle_swift_lpm_deps(
             super::JsonOutputMode::Suppress,
             false,
             false,
+            false,
         ))
         .await?;
         completion.merge(outcome.completion);
