@@ -576,6 +576,7 @@ pub(crate) async fn run(
             bypass_lockfile_reuse: true,
             reuse_fresh_lockfile: false,
             pin_unchanged_locked_roots: args.strategy == DedupeStrategyCli::Locked,
+            is_update: false,
             preferred_versions,
             output_mode,
             captured_lockfile: Some(Arc::clone(&captured_slot)),

@@ -210,7 +210,10 @@ pub fn run_recursive_workspace_install<'fut>(
         if options.respect_focus
             && filters.is_empty()
             && filter_prod.is_empty()
-            && options.dedupe_options.is_none()
+            && options
+                .dedupe_options
+                .as_ref()
+                .is_none_or(|opts| opts.is_update)
             && crate::workspace_focus::has_potential_focus_near(cwd)
             && let Ok(workspace) = discover_recursive_workspace(cwd)
         {
@@ -244,6 +247,7 @@ pub fn run_recursive_workspace_install<'fut>(
                             bypass_lockfile_reuse: existing.bypass_lockfile_reuse,
                             reuse_fresh_lockfile: false,
                             pin_unchanged_locked_roots: existing.pin_unchanged_locked_roots,
+                            is_update: existing.is_update,
                             preferred_versions: existing.preferred_versions.clone(),
                             output_mode: super::InstallOutputMode::LockfileOnly,
                             captured_lockfile: existing.captured_lockfile.clone(),
@@ -254,6 +258,7 @@ pub fn run_recursive_workspace_install<'fut>(
                             bypass_lockfile_reuse: false,
                             reuse_fresh_lockfile: false,
                             pin_unchanged_locked_roots: false,
+                            is_update: false,
                             preferred_versions: None,
                             output_mode: super::InstallOutputMode::LockfileOnly,
                             captured_lockfile: None,
@@ -285,6 +290,7 @@ pub fn run_recursive_workspace_install<'fut>(
                             bypass_lockfile_reuse: false,
                             reuse_fresh_lockfile: true,
                             pin_unchanged_locked_roots: false,
+                            is_update: existing.is_update,
                             preferred_versions: None,
                             output_mode: super::InstallOutputMode::Full,
                             captured_lockfile: None,
@@ -296,6 +302,7 @@ pub fn run_recursive_workspace_install<'fut>(
                             bypass_lockfile_reuse: false,
                             reuse_fresh_lockfile: true,
                             pin_unchanged_locked_roots: false,
+                            is_update: false,
                             preferred_versions: None,
                             output_mode: super::InstallOutputMode::Full,
                             captured_lockfile: None,

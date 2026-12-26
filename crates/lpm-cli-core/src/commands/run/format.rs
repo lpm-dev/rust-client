@@ -215,6 +215,9 @@ pub(crate) fn build_rerun_argv(
     extra_args: &[String],
 ) -> Vec<String> {
     let mut argv = vec!["lpm".to_string(), "run".to_string()];
+    if lpm_runner::shell::explicit_strict_scrub_requested() {
+        argv.push("--scrub-env".to_string());
+    }
     if let Some(filter) = filter {
         argv.push("--filter".to_string());
         argv.push(filter.to_string());

@@ -1127,7 +1127,9 @@ impl CachedPackageInfo {
     }
 
     fn manifest_core_content_eq(&self, other: &Self) -> bool {
-        if self.versions.as_ref() != other.versions.as_ref() {
+        if self.versions.as_ref() != other.versions.as_ref()
+            || self.core.deprecated_versions != other.core.deprecated_versions
+        {
             return false;
         }
         for version in 0..self.versions.len() {
@@ -2797,6 +2799,19 @@ impl CachedPackageInfo {
     }
 
     fn core_version_merge_is_noop(&self, ex_id: usize, incoming: &Self, inc_id: usize) -> bool {
+        let ex_deprecated = self
+            .core
+            .deprecated_versions
+            .binary_search(&(ex_id as u32))
+            .is_ok();
+        let inc_deprecated = incoming
+            .core
+            .deprecated_versions
+            .binary_search(&(inc_id as u32))
+            .is_ok();
+        if ex_deprecated != inc_deprecated {
+            return false;
+        }
         let ex = self.core.versions[ex_id];
         let inc = incoming.core.versions[inc_id];
         if inc.node_engine.is_some()

@@ -237,15 +237,17 @@ fn find_version_satisfying_most<'a>(
     Some((chosen.clone(), misses))
 }
 
-enum PeerCandidateIter<A, B> {
+enum PeerCandidateIter<A, B, C> {
     Standard(A),
     Preferred(B),
+    DeprecationAware(C),
 }
 
-impl<A, B, T> Iterator for PeerCandidateIter<A, B>
+impl<A, B, C, T> Iterator for PeerCandidateIter<A, B, C>
 where
     A: Iterator<Item = T>,
     B: Iterator<Item = T>,
+    C: Iterator<Item = T>,
 {
     type Item = T;
 
@@ -254,6 +256,7 @@ where
         match self {
             Self::Standard(iter) => iter.next(),
             Self::Preferred(iter) => iter.next(),
+            Self::DeprecationAware(iter) => iter.next(),
         }
     }
 }
@@ -268,6 +271,43 @@ fn peer_versions_by_policy_preference<'a>(
         reqs.iter()
             .any(|requirement| info.range_satisfies(&requirement.range, latest))
     });
+    if info.has_deprecated_versions() {
+        let preferred = policy.preferred_versions_for(canonical);
+        let mut active = Vec::new();
+        let mut deprecated = Vec::new();
+        let mut ordered = Vec::with_capacity(info.versions.len());
+        if let Some(preferred) = preferred {
+            for version in preferred {
+                if info.contains_version(version) {
+                    ordered.push(version);
+                }
+            }
+        }
+        let already_preferred =
+            |version: &NpmVersion| preferred.is_some_and(|list| list.contains(version));
+        if let Some(latest) = preferred_latest
+            && !already_preferred(latest)
+        {
+            if info.is_version_deprecated(latest) {
+                deprecated.push(latest);
+            } else {
+                active.push(latest);
+            }
+        }
+        for version in info.versions.iter() {
+            if preferred_latest == Some(version) || already_preferred(version) {
+                continue;
+            }
+            if info.is_version_deprecated(version) {
+                deprecated.push(version);
+            } else {
+                active.push(version);
+            }
+        }
+        ordered.extend(active);
+        ordered.extend(deprecated);
+        return PeerCandidateIter::DeprecationAware(ordered.into_iter());
+    }
     let Some(preferred) = policy.preferred_versions_for(canonical) else {
         return PeerCandidateIter::Standard(
             preferred_latest.into_iter().chain(

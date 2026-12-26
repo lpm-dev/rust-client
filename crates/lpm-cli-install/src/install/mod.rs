@@ -266,9 +266,17 @@ fn locked_versions(
     client: &lpm_registry::RegistryClient,
 ) -> Arc<lpm_resolver::PreferredVersionSet> {
     struct LockedVersions(Arc<lpm_resolver::PreferredVersionSet>);
+    let active_path = workspace_lockfile::active_lockfile_path(project_dir);
+    let effective_path = if lockfile_path.exists() {
+        lockfile_path
+    } else {
+        active_path.as_path()
+    };
     let read = || {
         let mut versions = lpm_resolver::PreferredVersionMap::default();
-        if let Ok(lockfile) = lpm_lockfile::Lockfile::read_from_file(lockfile_path) {
+        let lockfile = lpm_lockfile::Lockfile::read_from_file(effective_path)
+            .or_else(|_| workspace_lockfile::read_project(project_dir));
+        if let Ok(lockfile) = lockfile {
             for package in lockfile
                 .packages
                 .iter()
@@ -291,7 +299,7 @@ fn locked_versions(
         Arc::new(lpm_resolver::PreferredVersionSet::new(versions))
     };
     match crate::workspace_discovery_cache::active_workspace(project_dir) {
-        Some(workspace) if lockfile_path == workspace.root.join(lpm_lockfile::LOCKFILE_NAME) => {
+        Some(workspace) if effective_path == workspace.root.join(lpm_lockfile::LOCKFILE_NAME) => {
             match crate::workspace_discovery_cache::memoized(&workspace, || {
                 Ok::<_, std::convert::Infallible>(LockedVersions(read()))
             }) {
@@ -301,6 +309,20 @@ fn locked_versions(
         }
         _ => read(),
     }
+}
+
+fn locked_importer_resolution_mode_matches(
+    project_dir: &Path,
+    resolution_mode: lpm_resolver::ResolutionMode,
+) -> bool {
+    let Ok(existing) = workspace_lockfile::read_project(project_dir) else {
+        return true;
+    };
+    let locked_mode = existing
+        .importers
+        .get(".")
+        .and_then(|importer| importer.resolution_mode.as_deref());
+    locked_mode == crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
 }
 
 fn release_age_policy_applies_to_install_package(
@@ -603,6 +625,7 @@ pub struct DedupeInstallOptions {
     pub bypass_lockfile_reuse: bool,
     pub reuse_fresh_lockfile: bool,
     pub pin_unchanged_locked_roots: bool,
+    pub is_update: bool,
     pub preferred_versions: Option<Arc<lpm_resolver::PreferredVersionSet>>,
     pub output_mode: InstallOutputMode,
     pub captured_lockfile: Option<Arc<std::sync::Mutex<Option<Arc<lpm_lockfile::Lockfile>>>>>,
@@ -618,6 +641,7 @@ impl DedupeInstallOptions {
             bypass_lockfile_reuse: true,
             reuse_fresh_lockfile: false,
             pin_unchanged_locked_roots: false,
+            is_update: true,
             preferred_versions: None,
             output_mode: InstallOutputMode::Full,
             captured_lockfile: None,
@@ -3301,7 +3325,8 @@ async fn run_with_options_under_store_lock(
         let needs_implicit_locked_preferred = !force
             && !bypass_lockfile_reuse
             && !resolver_policy.has_preferred_versions()
-            && workspace_lockfile::exists(&lockfile_path);
+            && workspace_lockfile::exists(&lockfile_path)
+            && locked_importer_resolution_mode_matches(project_dir, resolution_mode);
 
         if let Some(setting) = release_age_setting
             && resolver_min_age_secs > 0
@@ -3642,7 +3667,11 @@ async fn run_with_options_under_store_lock(
         .await?;
     }
     drop(packages_as_published);
-    if bypass_lockfile_reuse && !current_patches.is_empty() {
+    let is_update = expectations
+        .dedupe_options
+        .as_ref()
+        .is_some_and(|opts| opts.is_update);
+    if bypass_lockfile_reuse && !is_update && !current_patches.is_empty() {
         let lockfile_pkgs = packages_for_lockfile.as_deref().unwrap_or(&packages);
         for key in current_patches.keys() {
             let present = key.rsplit_once('@').is_some_and(|(name, version)| {
