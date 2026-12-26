@@ -1,0 +1,28 @@
+name: Check the live relay key
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 */2 * * *"
+  push:
+    branches: [main]
+    paths:
+      - security/relay-pins.json
+      - scripts/relay-trust.py
+      - .github/workflows/relay-key-check.yml
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: The live relay serves an approved key
+    if: github.repository == 'lpm-dev/rust-client'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the live key with the reviewed key list
+        run: python3 scripts/relay-trust.py security/relay-pins.json --check-live

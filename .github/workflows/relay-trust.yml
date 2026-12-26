@@ -29,6 +29,15 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A re-run checks out its original commit, whose list may name a retired key.
+      - name: Refuse a key list that main has since changed
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin main
+          if ! git diff --quiet HEAD FETCH_HEAD -- security/relay-pins.json; then
+            echo "::error::main has a newer security/relay-pins.json. Start a new run instead: gh workflow run relay-trust.yml --ref main"
+            exit 1
+          fi
       - name: Build the reviewed key list
         run: python3 scripts/relay-trust.py security/relay-pins.json relay-trust.json
       - name: Attest the key list
