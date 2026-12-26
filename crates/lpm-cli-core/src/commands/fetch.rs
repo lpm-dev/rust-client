@@ -1096,6 +1096,16 @@ fn render_platform(platform: &FetchPlatform) -> String {
 }
 
 impl FetchPlatform {
+    #[cfg(test)]
+    fn current() -> Self {
+        let target = lpm_common::platform::TargetPlatform::effective();
+        Self {
+            os: target.os.to_string(),
+            cpu: target.cpu.to_string(),
+            libc: target.libc.map(str::to_string),
+        }
+    }
+
     fn current_for_project(project_dir: &Path) -> Self {
         let target =
             lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
