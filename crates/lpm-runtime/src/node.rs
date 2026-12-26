@@ -410,6 +410,7 @@ pub fn uninstall(version: &str) -> Result<(), LpmError> {
         lpm_common::acquire_single_file_exclusive_lock(download::runtime_install_lock_path(&dir)?)?;
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?;
+        crate::effective_runtime::invalidate_effective_runtime_cache();
     }
     Ok(())
 }

@@ -91,6 +91,7 @@ enum WorkspaceFetchState {
 
 struct WorkspaceFetchRequest {
     timeline: tracing::Span,
+    target_platform: lpm_common::platform::TargetPlatform,
     package: InstallPackage,
     context: Arc<WorkspaceFetchRequestContext>,
     completion: tokio::sync::oneshot::Sender<WorkspaceFetchCompletion>,
@@ -116,6 +117,7 @@ impl WorkspaceFetchOverlapHub {
         let (completion, rx) = tokio::sync::oneshot::channel();
         let request = WorkspaceFetchRequest {
             timeline: tracing::debug_span!(target: "lpm_install_timeline", "workspace_fetch_task"),
+            target_platform: lpm_common::platform::TargetPlatform::effective(),
             package,
             context,
             completion,
@@ -133,6 +135,7 @@ impl WorkspaceFetchOverlapHub {
 
 struct PendingWorkspaceFetchPayload {
     identity: String,
+    target_platform: lpm_common::platform::TargetPlatform,
     package: InstallPackage,
     context: Arc<WorkspaceFetchRequestContext>,
     timeline: tracing::Span,
@@ -190,6 +193,7 @@ async fn run_workspace_fetch_overlap_hub(
          identities_by_task: &mut HashMap<tokio::task::Id, String>| {
             let PendingWorkspaceFetchPayload {
                 identity,
+                target_platform,
                 package,
                 context,
                 timeline,
@@ -204,22 +208,25 @@ async fn run_workspace_fetch_overlap_hub(
             let package_streaming_lane =
                 qualifies_for_streaming.then(|| Arc::clone(&streaming_lane));
             let abort_handle = tasks.spawn(
-                fetch_selected_package(
-                    package,
-                    package_streaming_lane,
-                    context.client.clone(),
-                    context.route_table.clone(),
-                    shared_pool.store.clone(),
-                    shared_pool.store_v2_handle.clone(),
-                    shared_pool.fetch_semaphore.clone(),
-                    shared_pool.fetch_coord.clone(),
-                    context.project_dir.clone(),
-                    context.gate_stats.clone(),
-                    shared_pool.fetch_extract_limiter.clone(),
-                    context.install_accounting,
-                    context.streaming_fetch,
-                    ArtifactSelection::FreshResolution,
-                    None,
+                lpm_common::platform::scope_target_platform(
+                    target_platform,
+                    fetch_selected_package(
+                        package,
+                        package_streaming_lane,
+                        context.client.clone(),
+                        context.route_table.clone(),
+                        shared_pool.store.clone(),
+                        shared_pool.store_v2_handle.clone(),
+                        shared_pool.fetch_semaphore.clone(),
+                        shared_pool.fetch_coord.clone(),
+                        context.project_dir.clone(),
+                        context.gate_stats.clone(),
+                        shared_pool.fetch_extract_limiter.clone(),
+                        context.install_accounting,
+                        context.streaming_fetch,
+                        ArtifactSelection::FreshResolution,
+                        None,
+                    ),
                 )
                 .instrument(timeline),
             );
@@ -267,6 +274,7 @@ async fn run_workspace_fetch_overlap_hub(
                             unpacked_size,
                             payload: Box::new(PendingWorkspaceFetchPayload {
                                 identity,
+                                target_platform: request.target_platform,
                                 package: request.package,
                                 context: request.context,
                                 timeline: request.timeline,
@@ -1105,23 +1113,27 @@ fn dispatch_install_package(
     stats: &mut FetchOverlapStats,
 ) {
     stats.dispatched_count = stats.dispatched_count.saturating_add(1);
+    let target_platform = lpm_common::platform::TargetPlatform::effective();
     tasks.spawn(
-        fetch_selected_package(
-            package,
-            streaming_lane,
-            client.clone(),
-            route_table.clone(),
-            store.clone(),
-            store_v2_handle.clone(),
-            fetch_semaphore.clone(),
-            fetch_coord.clone(),
-            project_dir.to_path_buf(),
-            gate_stats.clone(),
-            fetch_extract_limiter.clone(),
-            install_accounting,
-            streaming_fetch,
-            artifact_selection,
-            fused_spec,
+        lpm_common::platform::scope_target_platform(
+            target_platform,
+            fetch_selected_package(
+                package,
+                streaming_lane,
+                client.clone(),
+                route_table.clone(),
+                store.clone(),
+                store_v2_handle.clone(),
+                fetch_semaphore.clone(),
+                fetch_coord.clone(),
+                project_dir.to_path_buf(),
+                gate_stats.clone(),
+                fetch_extract_limiter.clone(),
+                install_accounting,
+                streaming_fetch,
+                artifact_selection,
+                fused_spec,
+            ),
         )
         .instrument(tracing::debug_span!(target: "lpm_install_timeline", "overlap_fetch_task")),
     );
@@ -2145,6 +2157,7 @@ mod tests {
                 unpacked_size: size,
                 payload: Box::new(PendingWorkspaceFetchPayload {
                     identity: name.to_string(),
+                    target_platform: lpm_common::platform::TargetPlatform::host(),
                     package,
                     context: Arc::clone(&context),
                     timeline: tracing::Span::none(),
@@ -2172,5 +2185,145 @@ mod tests {
                 "unknown-size",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_overlap_single_and_workspace_workers_preserve_scoped_cross_arch_target_platform()
+    {
+        use lpm_common::integrity::{HashAlgorithm, Integrity};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let host = lpm_common::platform::TargetPlatform::host();
+        let other_cpu = if host.cpu == "arm64" { "x64" } else { "arm64" };
+        let scoped_target =
+            lpm_common::platform::TargetPlatform::new(host.os, other_cpu, host.libc);
+
+        let server = MockServer::start().await;
+        let manifest = br#"{"name":"optional-cross-arch","version":"1.0.0"}"#;
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut archive = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, "package/package.json", &manifest[..])
+            .unwrap();
+        let body = archive.into_inner().unwrap().finish().unwrap();
+        let integrity = Integrity::from_bytes(HashAlgorithm::Sha512, &body).to_string();
+
+        Mock::given(method("GET"))
+            .and(path("/optional-cross-arch.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("package.json"),
+            r#"{"name":"overlap-cross-arch-test","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        );
+        let policy = Arc::new(
+            crate::engine_check::prepare_dependency_policy_reusing(
+                directory.path(),
+                true,
+                false,
+                crate::engine_check::NodeVersionReuse::default(),
+            )
+            .unwrap(),
+        );
+
+        let cross_arch_event = lpm_resolver::SelectedPackageEvent {
+            name: "optional-cross-arch".to_string(),
+            version: "1.0.0".to_string(),
+            tarball_url: Some(format!("{}/optional-cross-arch.tgz", server.uri())),
+            integrity: Some(integrity),
+            is_lpm: false,
+            optional: true,
+            platform: Some(lpm_resolver::PlatformMeta {
+                os: vec![host.os.to_string()],
+                cpu: vec![other_cpu.to_string()],
+                libc: host.libc.into_iter().map(str::to_string).collect(),
+            }),
+            node_engine: None,
+            unpacked_size: None,
+        };
+
+        lpm_common::platform::scope_target_platform(scoped_target, async {
+            // 1. Single-project overlap dispatcher -> `dispatch_install_package` worker task.
+            let (tx_single, rx_single) = tokio::sync::mpsc::channel(4);
+            let single_join = spawn_fetch_overlap_dispatcher(
+                rx_single,
+                Arc::clone(&client),
+                RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
+                PackageStore::at(directory.path().join("store-single")),
+                Some(Arc::new(lpm_store::v2::Store::at(
+                    directory.path().join("store-v2-single"),
+                ))),
+                Arc::new(Semaphore::new(4)),
+                Arc::new(FetchCoordinator::default()),
+                directory.path().to_path_buf(),
+                Arc::new(GateStats::default()),
+                None,
+                ManagedInstallAccounting,
+                Arc::clone(&policy),
+                false,
+                true,
+                None,
+                1,
+            );
+            tx_single.send(cross_arch_event.clone()).await.unwrap();
+            drop(tx_single);
+
+            let single_result = single_join.drain().await.unwrap();
+            assert_eq!(
+                single_result.stats.skipped_platform_count, 0,
+                "single-project overlap worker must inherit scoped cross-arch target platform"
+            );
+            assert_eq!(single_result.stats.completed_count, 1);
+
+            // 2. Workspace fetch overlap hub -> `spawn_one` worker task.
+            let hub = Arc::new(WorkspaceFetchOverlapHub::new(2));
+            let (tx_ws, rx_ws) = tokio::sync::mpsc::channel(4);
+            let ws_join = spawn_workspace_fetch_overlap_dispatcher(
+                hub,
+                rx_ws,
+                client,
+                RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
+                PackageStore::at(directory.path().join("store-ws")),
+                Some(Arc::new(lpm_store::v2::Store::at(
+                    directory.path().join("store-v2-ws"),
+                ))),
+                Arc::new(Semaphore::new(4)),
+                Arc::new(FetchCoordinator::default()),
+                directory.path().to_path_buf(),
+                Arc::new(GateStats::default()),
+                None,
+                ManagedInstallAccounting,
+                policy,
+                false,
+                true,
+            );
+            tx_ws.send(cross_arch_event).await.unwrap();
+            drop(tx_ws);
+
+            let ws_result = ws_join.drain().await.unwrap();
+            assert_eq!(
+                ws_result.stats.skipped_platform_count, 0,
+                "workspace fetch overlap hub worker must inherit scoped cross-arch target platform"
+            );
+            assert_eq!(ws_result.stats.completed_count, 1);
+        })
+        .await;
     }
 }

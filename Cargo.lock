@@ -4792,6 +4792,7 @@ dependencies = [
  "lpm-extractor",
  "lpm-http",
  "lpm-semver",
+ "lpm-workspace",
  "reqwest",
  "serde",
  "serde_json",

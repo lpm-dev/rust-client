@@ -1847,6 +1847,7 @@ async fn run_install_pipeline(
                     Ok(lpm_runner::bin_path::ManagedRuntimeHint::Resolved(bins))
                         if !bins.is_empty() =>
                     {
+                        lpm_runtime::effective_runtime::invalidate_effective_runtime_cache();
                         crate::engine_check::prepare_dependency_policy_in_context(
                             project_dir,
                             policy_project_dir,

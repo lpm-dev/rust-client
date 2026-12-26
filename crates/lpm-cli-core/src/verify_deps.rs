@@ -725,12 +725,16 @@ pub(crate) fn is_install_fresh_read_only(
         {
             return false;
         }
-        match crate::commands::install::sync_noop::check_workspace_fresh_fast_read_only_with_lpm_registry(
-            &ws.root,
-            &ws.root_package,
-            &global,
-            lpm_registry_url,
-        ) {
+        let target =
+            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(&ws.root).target;
+        match lpm_common::platform::with_sync_target_platform(target, || {
+            crate::commands::install::sync_noop::check_workspace_fresh_fast_read_only_with_lpm_registry(
+                &ws.root,
+                &ws.root_package,
+                &global,
+                lpm_registry_url,
+            )
+        }) {
             crate::commands::install::sync_noop::WorkspaceFastFreshness::Fresh => true,
             crate::commands::install::sync_noop::WorkspaceFastFreshness::Stale => false,
             crate::commands::install::sync_noop::WorkspaceFastFreshness::NeedsContentCheck {
@@ -1010,12 +1014,16 @@ fn evaluate_freshness(
             });
         }
 
-        match crate::commands::install::sync_noop::check_workspace_fresh_fast_with_lpm_registry(
-            ws_root,
-            ws_pkg,
-            global,
-            lpm_registry_url,
-        ) {
+        let target =
+            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(ws_root).target;
+        match lpm_common::platform::with_sync_target_platform(target, || {
+            crate::commands::install::sync_noop::check_workspace_fresh_fast_with_lpm_registry(
+                ws_root,
+                ws_pkg,
+                global,
+                lpm_registry_url,
+            )
+        }) {
             crate::commands::install::sync_noop::WorkspaceFastFreshness::Fresh => {
                 return Ok(FreshnessDecision::Fresh {
                     scope_root: ws_root.to_path_buf(),
@@ -1030,10 +1038,12 @@ fn evaluate_freshness(
                 let (all_fresh, omit_policy) =
                     check_workspace_targets_fresh(ws_root, &targets, workspace, global, false);
                 if all_fresh {
-                    crate::commands::install::sync_noop::restamp_workspace_sync_noop(
-                        ws_root,
-                        &verified_stamps,
-                    );
+                    lpm_common::platform::with_sync_target_platform(target, || {
+                        crate::commands::install::sync_noop::restamp_workspace_sync_noop(
+                            ws_root,
+                            &verified_stamps,
+                        );
+                    });
                     return Ok(FreshnessDecision::Fresh {
                         scope_root: ws_root.to_path_buf(),
                         scope_workspace_wide: true,
@@ -2133,5 +2143,182 @@ mod tests {
         );
         lpm_runner::script::clear_verified_deps_marker();
         assert!(shortcut_missing_bin_needs_install(ws.path(), None, None).unwrap());
+    }
+
+    #[tokio::test]
+    async fn workspace_fast_freshness_checks_respect_effective_cross_arch_runtime_platform() {
+        let host = lpm_common::platform::TargetPlatform::host();
+        let (other_cpu, other_mach_o_cpu): (&str, u32) = if host.cpu == "arm64" {
+            ("x64", 0x0100_0007)
+        } else {
+            ("arm64", 0x0100_000c)
+        };
+        let host_mach_o_cpu: u32 = if host.cpu == "arm64" {
+            0x0100_000c
+        } else {
+            0x0100_0007
+        };
+        let make_mach_o = |cpu_type: u32| {
+            let mut bytes = vec![0_u8; 64];
+            bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+            bytes[4..8].copy_from_slice(&cpu_type.to_le_bytes());
+            bytes
+        };
+        let write_fake_node = |bin_dir: &Path, cpu_type: u32| {
+            std::fs::create_dir_all(bin_dir).unwrap();
+            let node_path = bin_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+            std::fs::write(&node_path, make_mach_o(cpu_type)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&node_path, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+        };
+
+        let home = TempDir::new().unwrap();
+        let cross_bin = TempDir::new().unwrap();
+        let host_bin = TempDir::new().unwrap();
+        write_fake_node(cross_bin.path(), other_mach_o_cpu);
+        write_fake_node(host_bin.path(), host_mach_o_cpu);
+
+        let ws_dir = TempDir::new().unwrap();
+        let member_dir = ws_dir.path().join("packages/app");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            ws_dir.path().join("package.json"),
+            r#"{"name":"cross-ws","private":true,"workspaces":["packages/*"],"lpm":{"verifyDepsBeforeRun":"error"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_dir.join("package.json"),
+            r#"{"name":"@cross/app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+        let prepend_path = |dir: &Path| {
+            std::env::join_paths(
+                std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&inherited_path)),
+            )
+            .unwrap()
+        };
+
+        let _env = ScopedEnv::update([
+            (VERIFY_DEPS_BEFORE_RUN_ENV, None),
+            (lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None),
+            (INSTALL_LIFECYCLE_ACTIVE_ENV, None),
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("PATH", Some(prepend_path(cross_bin.path()))),
+        ]);
+        lpm_runtime::effective_runtime::invalidate_effective_runtime_cache();
+        lpm_runner::script::clear_verified_deps_marker();
+
+        let detected =
+            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(ws_dir.path());
+        assert_eq!(detected.target.cpu, other_cpu);
+
+        let client = lpm_registry::RegistryClient::new().with_cache_dir(None);
+        let options = crate::commands::install::RecursiveInstallOptions {
+            json_output: true,
+            emit_summary: false,
+            offline: false,
+            frozen_lockfile: crate::commands::install::FrozenLockfileMode::Never,
+            force: false,
+            allow_new: false,
+            strict_integrity: false,
+            no_engine_strict: true,
+            strict_peer_dependencies_override: None,
+            linker_override: None,
+            lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference::Config,
+            no_security_summary: true,
+            auto_build: false,
+            script_policy_override: Some(crate::script_policy_config::ScriptPolicy::Deny),
+            advisor_override: None,
+            min_release_age_override: None,
+            min_release_age_exclude: Vec::new(),
+            resolution_mode_override: None,
+            drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::default(),
+            verify_policy: crate::provenance_fetch::resolve_verify_policy_no_cli(),
+            omit_policy: InstallOmitPolicy::default(),
+            strict_sandbox: false,
+            no_sandbox: false,
+            verbose: false,
+            audit_after_install: false,
+            timing: false,
+            workspace_concurrency: None,
+            firewall_bypass_report: None,
+            skip_root_lifecycle: true,
+            dedupe_options: None,
+            before_cutoff_nanos: None,
+            respect_focus: true,
+        };
+        crate::commands::install::run_recursive_workspace_install(
+            &client,
+            ws_dir.path(),
+            &[],
+            &[],
+            &[],
+            &[],
+            false,
+            options,
+        )
+        .await
+        .unwrap()
+        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+        .unwrap();
+
+        let noop_raw =
+            std::fs::read_to_string(ws_dir.path().join(".lpm/workspace-sync-noop.json")).unwrap();
+        assert!(
+            noop_raw.contains(other_cpu),
+            "workspace-sync-noop.json must record the cross-arch platform ({other_cpu}), got: {noop_raw}"
+        );
+
+        let workspace = lpm_workspace::discover_workspace(ws_dir.path())
+            .unwrap()
+            .unwrap();
+        let lockfile_path = ws_dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        let lockfile_raw = std::fs::read_to_string(&lockfile_path).unwrap();
+        let validated_lockfile = lpm_lockfile::ValidatedLockfile::from_toml(&lockfile_raw).unwrap();
+
+        assert!(
+            is_install_fresh_read_only(
+                ws_dir.path(),
+                Some(&workspace),
+                &validated_lockfile,
+                None,
+                None
+            ),
+            "check_workspace_fresh_fast_read_only must run under effective cross-arch target"
+        );
+        lpm_runner::script::clear_verified_deps_marker();
+        let sync_outcome =
+            verify_deps_sync(VerifyDepsCommand::Run, ws_dir.path(), false, None, None).unwrap();
+        assert_eq!(sync_outcome, VerifyDepsSyncOutcome::Continue);
+
+        drop(_env);
+        let _host_env = ScopedEnv::update([
+            (VERIFY_DEPS_BEFORE_RUN_ENV, None),
+            (lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None),
+            (INSTALL_LIFECYCLE_ACTIVE_ENV, None),
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("PATH", Some(prepend_path(host_bin.path()))),
+        ]);
+        lpm_runtime::effective_runtime::invalidate_effective_runtime_cache();
+        lpm_runner::script::clear_verified_deps_marker();
+        assert!(
+            !is_install_fresh_read_only(
+                ws_dir.path(),
+                Some(&workspace),
+                &validated_lockfile,
+                None,
+                None
+            ),
+            "switching runtime arch must make read-only workspace fast check report stale"
+        );
+        let err =
+            verify_deps_sync(VerifyDepsCommand::Run, ws_dir.path(), false, None, None).unwrap_err();
+        assert!(matches!(err, LpmError::InstallPolicy(_)));
     }
 }

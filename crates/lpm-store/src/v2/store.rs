@@ -1730,9 +1730,11 @@ impl Store {
     /// tarballs and force link population to deep-verify objects and restage
     /// link entries (`lpm install --force`).
     pub fn with_force_reverify(mut self, force: bool) -> Self {
+        if !(self.force_reverify && force) {
+            self.verified_force_sris =
+                Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        }
         self.force_reverify = force;
-        self.verified_force_sris =
-            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         self
     }
 
@@ -5906,7 +5908,11 @@ impl Store {
                 super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities)
                     .with_clone_preserved(clone_preserved.clone()),
             );
-            let prepared_record = write_object_record_before_publish(&object_dir, &record)?;
+            let prepared_record = if self.force_reverify {
+                None
+            } else {
+                Some(write_object_record_before_publish(&object_dir, &record)?)
+            };
             let integrities = TreeIntegrities {
                 content: object_identity,
                 ..streamed_integrities
@@ -5957,7 +5963,8 @@ impl Store {
         // fallback path where the record disappeared or changed inode.
         let needs_eager_adopt_lock = record
             .as_ref()
-            .is_some_and(|(_, prepared)| !prepared.has_exclusive_identity());
+            .and_then(|(_, prepared)| prepared.as_ref())
+            .is_some_and(|prepared| !prepared.has_exclusive_identity());
         let _force_adopt_write_lock = if self.force_reverify {
             Some(self.acquire_object_adopt_write_lock(sri)?)
         } else {
@@ -5979,7 +5986,7 @@ impl Store {
             None
         };
         if publish_adopt_read_lock.is_some()
-            && let Some((record, prepared_record)) = &record
+            && let Some((record, Some(prepared_record))) = &record
             && !prepared_record.exclusively_created_record_intact()
             && !super::object_record::has_object_record(&object_dir)
         {
@@ -5994,7 +6001,7 @@ impl Store {
         impl ForceObjectBackupGuard {
             fn commit(mut self) {
                 if let Some(backup) = self.backup.take() {
-                    let _ = std::fs::remove_dir_all(&backup);
+                    let _ = lpm_common::remove_path_entry(&backup);
                 }
             }
         }
@@ -6005,7 +6012,7 @@ impl Store {
                         let _ =
                             rename_entry_with_retry(&backup, &self.object_dir, &[5, 15, 50, 150]);
                     } else {
-                        let _ = std::fs::remove_dir_all(&backup);
+                        let _ = lpm_common::remove_path_entry(&backup);
                     }
                 }
             }
@@ -6045,39 +6052,48 @@ impl Store {
             Ok(()) => {
                 let mut published_record_identity = None;
                 if let Some((record, prepared_record)) = &record {
-                    if prepared_record.has_exclusive_identity() {
-                        if prepared_record.exclusively_created_record_intact() {
-                            published_record_identity = prepared_record.created_identity();
-                        } else {
-                            if publish_adopt_read_lock.is_none() {
-                                publish_adopt_read_lock = self
-                                    .acquire_object_adopt_read_lock_or_readonly(sri)
-                                    .ok()
-                                    .flatten();
-                            }
-                            if super::integrity::is_real_directory(&object_dir) {
-                                settle_object_record_after_publish_prepared(
-                                    &object_dir,
-                                    record,
-                                    prepared_record,
-                                )?;
-                            } else if !read_object_record(&object_dir).is_some_and(|kept| {
-                                kept.source_sri == sri
-                                    && resolve_adopted_link_pkg_dir(self.paths.root(), &kept)
-                                        .is_some()
-                            }) {
-                                return Err(LpmError::Store(format!(
-                                    "virtual-store object directory disappeared during publish settlement at {}",
-                                    object_dir.display()
-                                )));
+                    match prepared_record {
+                        None => {
+                            published_record_identity =
+                                replace_object_record_with_identity(&object_dir, record)?;
+                        }
+                        Some(prepared_record) if prepared_record.has_exclusive_identity() => {
+                            if prepared_record.exclusively_created_record_intact() {
+                                published_record_identity = prepared_record.created_identity();
+                            } else {
+                                if publish_adopt_read_lock.is_none()
+                                    && _force_adopt_write_lock.is_none()
+                                {
+                                    publish_adopt_read_lock = self
+                                        .acquire_object_adopt_read_lock_or_readonly(sri)
+                                        .ok()
+                                        .flatten();
+                                }
+                                if super::integrity::is_real_directory(&object_dir) {
+                                    settle_object_record_after_publish_prepared(
+                                        &object_dir,
+                                        record,
+                                        prepared_record,
+                                    )?;
+                                } else if !read_object_record(&object_dir).is_some_and(|kept| {
+                                    kept.source_sri == sri
+                                        && resolve_adopted_link_pkg_dir(self.paths.root(), &kept)
+                                            .is_some()
+                                }) {
+                                    return Err(LpmError::Store(format!(
+                                        "virtual-store object directory disappeared during publish settlement at {}",
+                                        object_dir.display()
+                                    )));
+                                }
                             }
                         }
-                    } else {
-                        settle_object_record_after_publish_prepared(
-                            &object_dir,
-                            record,
-                            prepared_record,
-                        )?;
+                        Some(prepared_record) => {
+                            settle_object_record_after_publish_prepared(
+                                &object_dir,
+                                record,
+                                prepared_record,
+                            )?;
+                        }
                     }
                 }
                 #[cfg(unix)]
@@ -7104,15 +7120,20 @@ impl Store {
             drop(move_write_guard);
             (None, None)
         };
-        let _move_read_guard = if move_write_guard.is_none() && self.file_cas.is_none() {
-            Some(
-                self.object_move_lock(&source_sri)
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
-        } else {
-            None
-        };
+        let needs_force_deep_verify = self.force_reverify
+            && fresh_object_digest.is_none()
+            && !local_source
+            && !self.is_force_verified_sri(&source_sri);
+        let _move_read_guard =
+            if move_write_guard.is_none() && (self.file_cas.is_none() || needs_force_deep_verify) {
+                Some(
+                    self.object_move_lock(&source_sri)
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                )
+            } else {
+                None
+            };
         let mut _adopted_source_read_lock = None;
         let mut adopted_self_record: Option<ObjectRecord> = None;
         // Hold the blocking shared per-SRI adopt lock whenever we are NOT
@@ -7120,32 +7141,30 @@ impl Store {
         // exists — so another process cannot direct-rename `objects/<sri>` away
         // mid-copy, and so we wait cleanly if another process is mid-adoption.
         // Adopters only non-blocking `try_lock`, so no deadlock is possible.
-        let _adopt_wait_lock = if move_write_guard.is_none() && self.file_cas.is_none() {
-            self.acquire_object_adopt_read_lock_or_readonly(&source_sri)?
+        let _adopt_wait_lock =
+            if move_write_guard.is_none() && (self.file_cas.is_none() || needs_force_deep_verify) {
+                self.acquire_object_adopt_read_lock_or_readonly(&source_sri)?
+            } else {
+                None
+            };
+        let force_verify_segment = if needs_force_deep_verify {
+            self.paths
+                .relative_object_path(&source_sri)?
+                .strip_prefix("objects/")
+                .map(str::to_owned)
         } else {
             None
         };
-        if self.force_reverify
-            && fresh_object_digest.is_none()
-            && !local_source
-            && !self.is_force_verified_sri(&source_sri)
+        if let Some(segment) = force_verify_segment.as_deref()
+            && object_dir.symlink_metadata().is_ok()
         {
-            let relative = self.paths.relative_object_path(&source_sri)?;
-            if let Some(segment) = relative.strip_prefix("objects/") {
-                let outcome = if super::integrity::is_real_directory(&object_dir) {
-                    Some(self.verify_object_dir_deep(&object_dir, segment)?)
-                } else if has_object_record(&object_dir) {
-                    Some(self.verify_adopted_object_deep(segment)?)
-                } else {
-                    None
-                };
-                if let Some(issue) = outcome.and_then(|o| o.issue) {
-                    return Err(LpmError::Store(format!(
-                        "{issue} (re-run `lpm install --force` online to re-fetch)"
-                    )));
-                }
-                self.note_force_verified_sri(&source_sri);
+            let outcome = self.verify_object_dir_deep(&object_dir, segment)?;
+            if let Some(issue) = outcome.issue {
+                return Err(LpmError::Store(format!(
+                    "{issue} (re-run `lpm install --force` online to re-fetch)"
+                )));
             }
+            self.note_force_verified_sri(&source_sri);
         }
         let adopted_copy_source = if move_write_guard.is_none()
             && self.file_cas.is_none()
@@ -7199,6 +7218,17 @@ impl Store {
                 {
                     _adopted_source_read_lock =
                         self.acquire_build_entry_read_lock_or_readonly(&adopted_key_digest)?;
+                }
+                if let Some(segment) = force_verify_segment.as_deref()
+                    && !self.is_force_verified_sri(&source_sri)
+                {
+                    let outcome = self.verify_adopted_object_deep(segment)?;
+                    if let Some(issue) = outcome.issue {
+                        return Err(LpmError::Store(format!(
+                            "{issue} (re-run `lpm install --force` online to re-fetch)"
+                        )));
+                    }
+                    self.note_force_verified_sri(&source_sri);
                 }
                 let actual_metadata = compute_tree_metadata_integrities(&adopted_dir)?;
                 if actual_metadata.metadata != record.tree_snapshot.metadata_integrity {
@@ -7255,6 +7285,17 @@ impl Store {
         } else {
             None
         };
+        if let Some(segment) = force_verify_segment.as_deref()
+            && !self.is_force_verified_sri(&source_sri)
+        {
+            let outcome = self.verify_object_dir_deep(&object_dir, segment)?;
+            if let Some(issue) = outcome.issue {
+                return Err(LpmError::Store(format!(
+                    "{issue} (re-run `lpm install --force` online to re-fetch)"
+                )));
+            }
+            self.note_force_verified_sri(&source_sri);
+        }
         if self.file_cas.is_none()
             && adopted_copy_source.is_none()
             && !super::integrity::is_real_directory(&object_dir)

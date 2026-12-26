@@ -14020,14 +14020,13 @@ fn force_reverify_atomically_replaces_tampered_object_and_rejects_corrupt_offlin
 
     // 1. Offline force_reverify without fresh extract must fail closed.
     let force_store = store
-        .clone()
         .with_warm_link_index_bypassed(true)
         .with_force_reverify(true);
     let offline_err = force_store
         .populate_link_entry(LinkEntryRequest {
             graph_key: Arc::clone(&key),
             source_sri: sri.clone(),
-            object_dir: obj_path.clone(),
+            object_dir: obj_path,
             deps: vec![],
             platform: Arc::new(sample_meta_platform()),
         })
@@ -14062,4 +14061,309 @@ fn force_reverify_atomically_replaces_tampered_object_and_rejects_corrupt_offlin
             .unwrap(),
         authentic
     );
+}
+
+#[test]
+fn with_force_reverify_preserves_verified_sris_across_true_clones_and_resets_on_false() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"force-set","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let force_store = store.with_force_reverify(true);
+    force_store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    assert!(
+        force_store.is_force_verified_sri(&sri),
+        "extract under force_reverify must record verified SRI"
+    );
+
+    let cloned_force = force_store.clone().with_force_reverify(true);
+    assert!(
+        cloned_force.is_force_verified_sri(&sri),
+        "re-applying with_force_reverify(true) must preserve verified_force_sris Arc"
+    );
+    cloned_force.note_force_verified_sri("sha512-shared-arc-check");
+    assert!(
+        force_store.is_force_verified_sri("sha512-shared-arc-check"),
+        "cloned force store must share the same verified_force_sris Arc"
+    );
+
+    let cleared = cloned_force.with_force_reverify(false);
+    assert!(
+        !cleared.is_force_verified_sri(&sri),
+        "disabling force_reverify must reset verified_force_sris"
+    );
+}
+
+#[test]
+fn force_reverify_publish_preserves_existing_record_when_swap_fails_and_replaces_without_deadlock()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-swap","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'original';\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    let record_path = object_record_path(&obj_path).unwrap();
+    let original_record_bytes = std::fs::read(&record_path).unwrap();
+
+    // Force-publish with a missing staged tmp_dir fails the rename swap; the
+    // existing object directory and its `<sri>.json` record must remain intact.
+    let force_store = store.with_force_reverify(true);
+    let missing_tmp = dir.path().join("nonexistent-staged-tmp");
+    let fake_staged = StagedTreeDigests {
+        integrities: TreeIntegrities {
+            content: "sha512-fake-failed-swap".to_string(),
+            metadata: "sha512-fake-failed-meta".to_string(),
+            metadata_no_ctime: "sha512-fake-failed-meta-no-ctime".to_string(),
+            stats: ObjectTreeStats::default(),
+            content_schema: TreeContentSchema::EntryDigestV2,
+        },
+        clone_preserved: None,
+    };
+    let err = force_store
+        .publish_staged_object(
+            &missing_tmp,
+            obj_path.clone(),
+            &sri,
+            ObjectIntegrityPolicy::Source,
+            fake_staged,
+            None,
+            StageTimings::default(),
+        )
+        .expect_err("failed force swap must return an error");
+    assert!(err.to_string().contains("--force"), "unexpected err: {err}");
+    assert_eq!(
+        std::fs::read(obj_path.join("index.js")).unwrap(),
+        b"module.exports = 'original';\n"
+    );
+    assert_eq!(
+        std::fs::read(&record_path).unwrap(),
+        original_record_bytes,
+        "failed force swap must not rewrite <sri>.json before rename succeeds"
+    );
+
+    // Removing the existing record before a real force re-extract must settle
+    // atomically while holding the exclusive adopt lock without self-deadlock.
+    std::fs::remove_file(&record_path).unwrap();
+    let (replaced_path, _, _) = force_store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    assert_eq!(replaced_path, obj_path);
+    assert!(record_path.is_file());
+    assert_eq!(
+        std::fs::read(replaced_path.join("index.js")).unwrap(),
+        b"module.exports = 'original';\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_force_reverify_rejects_tampered_symlink_at_object_dir_without_record() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-symlink","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'real';\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    // Replace the object directory with a symlink and remove its ObjectRecord.
+    let decoy = dir.path().join("decoy");
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::fs::write(
+        decoy.join("package.json"),
+        br#"{"name":"force-symlink","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&obj_path).unwrap();
+    let _ = std::fs::remove_file(object_record_path(&obj_path).unwrap());
+    symlink(&decoy, &obj_path).unwrap();
+
+    let force_store = store
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+    let key = arc_key("force-symlink", "1.0.0");
+    let err = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: key,
+            source_sri: sri.clone(),
+            object_dir: obj_path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .expect_err("offline force_reverify must reject a symlink at object_dir");
+    assert!(
+        err.to_string().contains("expected a real directory"),
+        "expected symlink rejection, got: {err}"
+    );
+    assert!(
+        !force_store.is_force_verified_sri(&sri),
+        "rejected symlink object_dir must not be marked force-verified"
+    );
+}
+
+#[test]
+fn offline_force_reverify_deep_verifies_v3_object_and_rejects_tampering() {
+    let _trust = override_trust_restored_store_for_test(Some(false));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_v3(dir.path());
+    let authentic = b"v3-authentic-bytes-01";
+    let tampered = b"v3-corrupted-bytes-01";
+    assert_eq!(authentic.len(), tampered.len());
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"force-v3","version":"1.0.0"}"#),
+        ("index.js", authentic),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    std::fs::write(obj_path.join("index.js"), tampered).unwrap();
+
+    let force_store = store
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+    let key = arc_key("force-v3", "1.0.0");
+    let err = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: key,
+            source_sri: sri.clone(),
+            object_dir: obj_path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .expect_err("offline force_reverify must deep-verify and reject tampered v3 objects");
+    assert!(
+        err.to_string().contains("lpm install --force"),
+        "expected remediation hint for tampered v3 object, got: {err}"
+    );
+    assert!(!force_store.is_force_verified_sri(&sri));
+}
+
+#[test]
+fn offline_force_reverify_verifies_adopted_object_after_acquiring_source_read_lock() {
+    let _trust = override_trust_restored_store_for_test(Some(false));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let authentic = b"adopted-authentic-01";
+    let tampered = b"adopted-corrupted-01";
+    assert_eq!(authentic.len(), tampered.len());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-adopted","version":"1.0.0"}"#,
+        ),
+        ("index.js", authentic),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    let key1 = arc_key("force-adopted", "1.0.0");
+    let entry1 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key1),
+            source_sri: sri.clone(),
+            object_dir: obj_path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    // Synthesize an adopted object record even on reflink filesystems where
+    // direct rename did not move `objects/<sri>` automatically.
+    let adopted_pkg_dir = link_entry_package_dir(&entry1.link_dir, &key1);
+    let mut record = read_object_record(&obj_path).unwrap();
+    let adopted_tree = compute_object_tree_integrities(&adopted_pkg_dir).unwrap();
+    record.tree_snapshot = TreeSnapshot::of_object_tree(&adopted_tree);
+    if obj_path.exists() {
+        let rel = adopted_pkg_dir
+            .strip_prefix(store.paths().root())
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        record.adopted_link_pkg_dir = Some(rel);
+        record.adopted_link_graph_key_digest = Some(key1.digest_hex());
+        std::fs::remove_dir_all(&obj_path).unwrap();
+    }
+    replace_object_record(&obj_path, &record).unwrap();
+    assert!(!obj_path.exists());
+
+    // Untampered adopted object passes offline force_reverify under another key.
+    let key2 = arc_key("force-adopted", "1.0.1");
+    let force_ok = store
+        .clone()
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+    let entry2 = force_ok
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key2),
+            source_sri: sri.clone(),
+            object_dir: obj_path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(force_ok.is_force_verified_sri(&sri));
+    assert_eq!(
+        std::fs::read(link_entry_package_dir(&entry2.link_dir, &key2).join("index.js")).unwrap(),
+        authentic
+    );
+
+    // Tampered adopted object fails closed on a fresh force_reverify store.
+    std::fs::write(adopted_pkg_dir.join("index.js"), tampered).unwrap();
+    let force_bad = store
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+    let err = force_bad
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: key2,
+            source_sri: sri.clone(),
+            object_dir: obj_path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .expect_err("tampered adopted object must fail closed under offline force_reverify");
+    assert!(
+        err.to_string().contains("lpm install --force"),
+        "expected remediation hint, got: {err}"
+    );
+    assert!(!force_bad.is_force_verified_sri(&sri));
 }

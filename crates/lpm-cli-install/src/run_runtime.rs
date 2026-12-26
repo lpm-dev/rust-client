@@ -1694,6 +1694,9 @@ fn finalize_runtime_statuses_with_warn_fallback_inner(
                 source,
                 bin_dir,
             } => {
+                if runtime == lpm_runtime::detect::RuntimeKind::Node {
+                    lpm_runtime::effective_runtime::invalidate_effective_runtime_cache();
+                }
                 install_ui::done_line(crate::install_ui::terminal_line!(
                     "Auto-installed {} {} (from {})",
                     runtime_display_name(runtime.as_str()),
