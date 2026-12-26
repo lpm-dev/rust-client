@@ -1191,6 +1191,42 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     matches!((path_identity(a), path_identity(b)), (Ok(a), Ok(b)) if a == b)
 }
 
+/// Case-folded, Unicode-NFC path key with `/` separators for O(1) candidate
+/// alias indexing across case-insensitive and NFD-normalizing filesystems.
+pub fn folded_path_key(path: &Path) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if raw.is_ascii() {
+        raw.to_ascii_uppercase()
+    } else {
+        raw.nfc().collect::<String>().to_uppercase()
+    }
+}
+
+/// Whether `directory` looks up names without regard to case.
+pub fn directory_ignores_case(directory: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::io::AsRawFd as _;
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(directory)
+        {
+            // SAFETY: `file.as_raw_fd()` is a live open directory descriptor.
+            let val = unsafe { libc::fpathconf(file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
+            if val >= 0 {
+                return val == 0;
+            }
+        }
+    }
+    match ignores_case_in(directory) {
+        Ok(Some(value)) => value,
+        _ => cfg!(windows),
+    }
+}
+
 /// `name` in Unicode canonical decomposition, the form in which canonically
 /// equivalent names are equal.
 fn canonical(name: &str) -> String {

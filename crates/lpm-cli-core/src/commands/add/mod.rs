@@ -2381,9 +2381,18 @@ async fn run_locked(
     let lpm_config = read_lpm_config(temp_dir.path())?;
 
     // Load committed source state early so a remembered `installPath`
-    // satisfies the non-interactive simple-path guard on re-runs.
+    // satisfies the non-interactive simple-path guard on re-runs. In dry-run,
+    // reuse any virtual state handed off from earlier targets in the batch so
+    // conflict and sensitive-root checks match real delivery.
     let (mut added_sources_state, added_sources_state_snapshot) =
-        crate::added_sources_state::load_state_with_snapshot(project_dir)?;
+        if dry_run && let Some(preview_state) = swift_traversal.preview.state() {
+            (
+                preview_state.clone(),
+                crate::added_sources_state::StateSnapshot { files: Vec::new() },
+            )
+        } else {
+            crate::added_sources_state::load_state_with_snapshot(project_dir)?
+        };
     if let Some(existing) = added_sources_state.package(&target.json_name())
         && existing.source.is_some()
     {
@@ -2994,13 +3003,21 @@ async fn run_locked(
                 if owned_elsewhere || previous_file.installed_digest.is_none() {
                     continue;
                 }
-                let current_digest = match std::fs::symlink_metadata(&stale_abs) {
-                    Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() => {
-                        Some(crate::added_sources_state::digest_file(&stale_abs)?)
+                let current_digest = if dry_run
+                    && let Some(planned) = swift_traversal.preview.planned_digest(&stale_abs)
+                {
+                    planned.map(str::to_string)
+                } else {
+                    match std::fs::symlink_metadata(&stale_abs) {
+                        Ok(meta)
+                            if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() =>
+                        {
+                            Some(crate::added_sources_state::digest_file(&stale_abs)?)
+                        }
+                        Ok(_) => Some(String::new()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(LpmError::Io(error)),
                     }
-                    Ok(_) => Some(String::new()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => return Err(LpmError::Io(error)),
                 };
                 match plan::stale_file_action(
                     owned_elsewhere,
@@ -3017,14 +3034,20 @@ async fn run_locked(
                         )?;
                     }
                     plan::StaleFileAction::Restore => {
-                        let has_local_backup = if let Some(bp) =
-                            previous_file.backup_path.as_deref()
+                        let has_local_backup = if dry_run
+                            && let Some(v) = swift_traversal
+                                .preview
+                                .virtual_has_local_backup(&this_package, stale_rel)
+                        {
+                            v
+                        } else if let Some(bp) = previous_file.backup_path.as_deref()
                             && let Ok(rel) =
                                 crate::added_sources_state::validate_recorded_backup_path(
                                     &this_package,
                                     stale_rel,
                                     bp,
-                                ) {
+                                )
+                        {
                             crate::added_sources_state::local_backup(
                                 &project_root_canonical,
                                 &rel,

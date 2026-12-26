@@ -20346,3 +20346,844 @@ async fn shadcn_backfill_multi_strategy_scc_scale_and_mixed_dry_run_handoff_pari
         }
     }
 }
+
+#[tokio::test]
+async fn shadcn_backfill_bridge_priority_mode_tiebreak_orphan_parity_and_alias_rollback() {
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let shadcn_server = MockServer::start().await;
+    for (name, files) in [
+        (
+            "top",
+            json!([{ "path": "ui/shared.tsx", "type": "registry:ui", "content": "// TOP\n" }]),
+        ),
+        (
+            "top-upper",
+            json!([{ "path": "ui/Shared.tsx", "type": "registry:ui", "content": "// TOP-UPPER\n" }]),
+        ),
+        (
+            "s-parent-drop",
+            json!([{ "path": "ui/parent.tsx", "type": "registry:ui", "content": "// PARENT\n" }]),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/r/{name}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": name,
+                "type": "registry:ui",
+                "dependencies": [],
+                "files": files
+            })))
+            .mount(&shadcn_server)
+            .await;
+    }
+
+    let mp = "src/components/ui/shared.tsx";
+    let digest_of = |s: &str| {
+        use sha2::{Digest as _, Sha256};
+        format!("sha256-{}", hex::encode(Sha256::digest(s.as_bytes())))
+    };
+    let backup_rel = |pkg: &str, rel: &str| {
+        use sha2::{Digest as _, Sha256};
+        let mut h = Sha256::new();
+        h.update(pkg.as_bytes());
+        h.update(b"\0");
+        h.update(rel.as_bytes());
+        format!(
+            ".lpm/added-source-backups/{}.bak",
+            hex::encode(h.finalize())
+        )
+    };
+    let make_ow_mode =
+        |p: &TempProject, pkg: &str, bak: &str, inst: &str, layer: Option<u64>, mode: u32| {
+            let bp = backup_rel(pkg, mp);
+            p.write_file(&bp, bak);
+            let mut f = json!({
+                "source": "shared.tsx",
+                "digest": digest_of(inst),
+                "action": "overwrite",
+                "originalDigest": digest_of(bak),
+                "originalMode": mode,
+            });
+            if let Some(l) = layer {
+                f["layer"] = json!(l);
+            }
+            json!({ "version": "1.0.0", "files": { mp: f } })
+        };
+    let make_ow = |p: &TempProject, pkg: &str, bak: &str, inst: &str, layer: Option<u64>| {
+        make_ow_mode(p, pkg, bak, inst, layer, 0o644)
+    };
+    let make_cr = |inst: &str, layer: Option<u64>| {
+        let mut f = json!({
+            "source": "shared.tsx",
+            "digest": digest_of(inst),
+            "action": "create",
+        });
+        if let Some(l) = layer {
+            f["layer"] = json!(l);
+        }
+        json!({ "version": "1.0.0", "files": { mp: f } })
+    };
+    let setup = || {
+        let p = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+        write_shadcn_project_configs(
+            &p,
+            json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+        );
+        p
+    };
+
+    // Part 1: Equal-length interior bridge competes with prefix + tail
+    // (`g:U->D, f:D->B, e:B->D@3, d:D->C, c:C->A, b:A->B@6, a:B->A`, disk=`A`).
+    {
+        let p = setup();
+        p.write_file(mp, "// A\n");
+        p.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "g": make_ow(&p, "g", "// U\n", "// D\n", None),
+                    "f": make_ow(&p, "f", "// D\n", "// B\n", None),
+                    "e": make_ow(&p, "e", "// B\n", "// D\n", Some(3)),
+                    "d": make_ow(&p, "d", "// D\n", "// C\n", None),
+                    "c": make_ow(&p, "c", "// C\n", "// A\n", None),
+                    "b": make_ow(&p, "b", "// A\n", "// B\n", Some(6)),
+                    "a": make_ow(&p, "a", "// B\n", "// A\n", None),
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st: serde_json::Value = serde_json::from_str(&p.read_file("lpm-sources.json")).unwrap();
+        for (pkg, expected) in [
+            ("g", 1u64),
+            ("f", 2),
+            ("e", 3),
+            ("d", 4),
+            ("c", 5),
+            ("b", 6),
+            ("a", 7),
+        ] {
+            assert_eq!(
+                st["packages"][pkg]["files"][mp]["layer"].as_u64(),
+                Some(expected)
+            );
+        }
+    }
+
+    // Part 2: Non-default mode `0600` wins parallel overwrite tie-break in Eulerian ordering.
+    {
+        let p = setup();
+        p.write_file(mp, "// C\n");
+        p.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "z": make_ow_mode(&p, "z", "// A\n", "// B\n", None, 0o600),
+                    "y": make_ow(&p, "y", "// B\n", "// A\n", None),
+                    "x": make_ow(&p, "x", "// A\n", "// B\n", None),
+                    "pin": make_ow(&p, "pin", "// B\n", "// C\n", Some(4)),
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        for pkg in ["@t/top", "pin", "x", "y", "z"] {
+            lpm(&p).args(["remove", pkg]).assert().success();
+        }
+        assert_eq!(p.read_file(mp), "// A\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(p.path().join(mp))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    // Part 3: Mixed-layer edge cases (pinned[0]@1 + live Create, multi-hop rootless
+    // prefix + live Create, full budget prefix + live Create, preferred_start vs Create,
+    // buried pre-pinned edge not merged via fwd_from_last_pinned, Pass 4b before tail).
+    {
+        // 3a: p1@1(U->A, 0600), u2(Create U), disk=U -> p1@1, u2@2.
+        let p = setup();
+        p.write_file(mp, "// U\n");
+        p.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "p1": make_ow_mode(&p, "p1", "// U\n", "// A\n", Some(1), 0o600),
+                    "u2": make_cr("// U\n", None),
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st: serde_json::Value = serde_json::from_str(&p.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(st["packages"]["p1"]["files"][mp]["layer"].as_u64(), Some(1));
+        assert_eq!(st["packages"]["u2"]["files"][mp]["layer"].as_u64(), Some(2));
+
+        // 3b: u0(Z->X, 0600), u1(X->U), p1(U->A@3), u2(Create U), disk=U -> 1,2,3,4.
+        let p2 = setup();
+        p2.write_file(mp, "// U\n");
+        p2.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "u0": make_ow_mode(&p2, "u0", "// Z\n", "// X\n", None, 0o600),
+                    "u1": make_ow(&p2, "u1", "// X\n", "// U\n", None),
+                    "p1": make_ow(&p2, "p1", "// U\n", "// A\n", Some(3)),
+                    "u2": make_cr("// U\n", None),
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p2)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st2: serde_json::Value =
+            serde_json::from_str(&p2.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st2["packages"]["u0"]["files"][mp]["layer"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            st2["packages"]["u1"]["files"][mp]["layer"].as_u64(),
+            Some(2)
+        );
+        assert_eq!(
+            st2["packages"]["p1"]["files"][mp]["layer"].as_u64(),
+            Some(3)
+        );
+        assert_eq!(
+            st2["packages"]["u2"]["files"][mp]["layer"].as_u64(),
+            Some(4)
+        );
+
+        // 3c: pkg1(A->B), pkg2(B->C@2), pkg3(Create A), disk=A -> 1,2,3.
+        let p3 = setup();
+        p3.write_file(mp, "// A\n");
+        p3.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "pkg1": make_ow(&p3, "pkg1", "// A\n", "// B\n", None),
+                    "pkg2": make_ow(&p3, "pkg2", "// B\n", "// C\n", Some(2)),
+                    "pkg3": make_cr("// A\n", None),
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p3)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st3: serde_json::Value =
+            serde_json::from_str(&p3.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st3["packages"]["pkg1"]["files"][mp]["layer"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            st3["packages"]["pkg2"]["files"][mp]["layer"].as_u64(),
+            Some(2)
+        );
+        assert_eq!(
+            st3["packages"]["pkg3"]["files"][mp]["layer"].as_u64(),
+            Some(3)
+        );
+
+        // 3d: pkg1(Create A@1), pkg2(A->D), pkg3(Create D), pkg4(D->E@4), disk=E -> 1,2,3,4.
+        let p4 = setup();
+        p4.write_file(mp, "// E\n");
+        p4.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "pkg1": make_cr("// A\n", Some(1)),
+                    "pkg2": make_ow(&p4, "pkg2", "// A\n", "// D\n", None),
+                    "pkg3": make_cr("// D\n", None),
+                    "pkg4": make_ow(&p4, "pkg4", "// D\n", "// E\n", Some(4)),
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p4)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st4: serde_json::Value =
+            serde_json::from_str(&p4.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st4["packages"]["pkg1"]["files"][mp]["layer"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            st4["packages"]["pkg2"]["files"][mp]["layer"].as_u64(),
+            Some(2)
+        );
+        assert_eq!(
+            st4["packages"]["pkg3"]["files"][mp]["layer"].as_u64(),
+            Some(3)
+        );
+        assert_eq!(
+            st4["packages"]["pkg4"]["files"][mp]["layer"].as_u64(),
+            Some(4)
+        );
+
+        // 3e: u1(Create D), u2(D->A), u3(A->D), p4(D->E@4), u5(E->A), u6(Create D), disk=D.
+        let p5 = setup();
+        p5.write_file(mp, "// D\n");
+        p5.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "u1": make_cr("// D\n", None),
+                    "u2": make_ow(&p5, "u2", "// D\n", "// A\n", None),
+                    "u3": make_ow(&p5, "u3", "// A\n", "// D\n", None),
+                    "p4": make_ow(&p5, "p4", "// D\n", "// E\n", Some(4)),
+                    "u5": make_ow(&p5, "u5", "// E\n", "// A\n", None),
+                    "u6": make_cr("// D\n", None),
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p5)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st5: serde_json::Value =
+            serde_json::from_str(&p5.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st5["packages"]["u2"]["files"][mp]["layer"].as_u64(),
+            Some(2)
+        );
+        assert_eq!(
+            st5["packages"]["u3"]["files"][mp]["layer"].as_u64(),
+            Some(3)
+        );
+        assert_eq!(
+            st5["packages"]["p4"]["files"][mp]["layer"].as_u64(),
+            Some(4)
+        );
+        assert_eq!(
+            st5["packages"]["u5"]["files"][mp]["layer"].as_u64(),
+            Some(5)
+        );
+        let cr_layers = [
+            st5["packages"]["u1"]["files"][mp]["layer"]
+                .as_u64()
+                .unwrap(),
+            st5["packages"]["u6"]["files"][mp]["layer"]
+                .as_u64()
+                .unwrap(),
+        ];
+        assert!(cr_layers.contains(&1) && cr_layers.contains(&6));
+
+        // 3f: pa(Create T@1), pb(T->B), pc(EDIT->T@3), disk=T -> pa@1, pb@2, pc@3.
+        let p6 = setup();
+        p6.write_file(mp, "// T\n");
+        p6.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "pa": make_cr("// T\n", Some(1)),
+                    "pb": make_ow(&p6, "pb", "// T\n", "// B\n", None),
+                    "pc": make_ow(&p6, "pc", "// EDIT\n", "// T\n", Some(3)),
+                }
+            }))
+            .unwrap(),
+        );
+        lpm(&p6)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let st6: serde_json::Value =
+            serde_json::from_str(&p6.read_file("lpm-sources.json")).unwrap();
+        assert_eq!(
+            st6["packages"]["pa"]["files"][mp]["layer"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            st6["packages"]["pb"]["files"][mp]["layer"].as_u64(),
+            Some(2)
+        );
+        assert_eq!(
+            st6["packages"]["pc"]["files"][mp]["layer"].as_u64(),
+            Some(3)
+        );
+    }
+
+    // Part 4: Performance guard — 1,000 consecutive pinned seams each with its own
+    // disjoint 2-edge unlayered cycle must NOT rebuild SCCs per seam (< 3s in debug).
+    {
+        let p = setup();
+        p.write_file(mp, "// EDITED\n");
+        let mut pkgs = serde_json::Map::new();
+        let n = 1_000usize;
+        for i in 0..n {
+            let d_prev = digest_of(&format!("// F{i}\n"));
+            let d_cur = digest_of(&format!("// F{}\n", i + 1));
+            let d_mid = digest_of(&format!("// C{i}\n"));
+            pkgs.insert(
+                format!("pin-{i:04}"),
+                json!({
+                    "version": "1.0.0",
+                    "files": { mp: {
+                        "source": "shared.tsx",
+                        "digest": d_cur,
+                        "action": "overwrite",
+                        "originalDigest": d_prev,
+                        "layer": (3 * i + 1) as u64
+                    }}
+                }),
+            );
+            pkgs.insert(
+                format!("cyc-a-{i:04}"),
+                json!({
+                    "version": "1.0.0",
+                    "files": { mp: {
+                        "source": "shared.tsx",
+                        "digest": d_mid,
+                        "action": "overwrite",
+                        "originalDigest": d_cur,
+                    }}
+                }),
+            );
+            pkgs.insert(
+                format!("cyc-b-{i:04}"),
+                json!({
+                    "version": "1.0.0",
+                    "files": { mp: {
+                        "source": "shared.tsx",
+                        "digest": d_cur,
+                        "action": "overwrite",
+                        "originalDigest": d_mid,
+                    }}
+                }),
+            );
+        }
+        p.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string(&json!({ "schemaVersion": 4, "packages": pkgs })).unwrap(),
+        );
+        let start = std::time::Instant::now();
+        lpm(&p)
+            .args([
+                "add",
+                "@t/top",
+                "--force",
+                "--dry-run",
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "1,000-seam disjoint-SCC backfill took {elapsed:?}"
+        );
+    }
+
+    // Part 5: Mixed dry-run orphan pruning parity (dead dep absent from package.json,
+    // mismatched dep spec/section, corrupt orphan backup, sensitive-root rejection)
+    // and failed case-alias rollback with non-0644 file mode.
+    {
+        let lpm_mock = MockRegistry::start().await;
+        let t2 = crate::support::mock_registry::make_tarball_with_files(
+            "native-b",
+            "2.0.0",
+            &[
+                (
+                    "lpm.config.json",
+                    br#"{"ecosystem":"js","files":[{"src":"shared.tsx"}]}"#,
+                ),
+                ("shared.tsx", b"// NAT2\n"),
+            ],
+        );
+        let t3 = crate::support::mock_registry::make_tarball_with_files(
+            "native-b",
+            "3.0.0",
+            &[
+                (
+                    "lpm.config.json",
+                    br#"{"ecosystem":"js","files":[{"src":"other-n.tsx"}]}"#,
+                ),
+                ("other-n.tsx", b"// OTHER-N\n"),
+            ],
+        );
+        lpm_mock
+            .with_package_metadata_and_tarballs(
+                "native-b",
+                json!({
+                    "name": "native-b",
+                    "dist-tags": { "latest": "3.0.0" },
+                    "versions": {
+                        "2.0.0": {
+                            "name": "native-b",
+                            "version": "2.0.0",
+                            "dist": {
+                                "tarball": lpm_mock.tarball_url("native-b", "2.0.0"),
+                                "integrity": crate::support::mock_registry::compute_integrity(&t2)
+                            }
+                        },
+                        "3.0.0": {
+                            "name": "native-b",
+                            "version": "3.0.0",
+                            "dist": {
+                                "tarball": lpm_mock.tarball_url("native-b", "3.0.0"),
+                                "integrity": crate::support::mock_registry::compute_integrity(&t3)
+                            }
+                        }
+                    }
+                }),
+                &[("2.0.0", t2), ("3.0.0", t3)],
+            )
+            .await;
+
+        let parent_rec = json!({
+            "version": "sha256-old",
+            "source": {
+                "kind": "shadcn",
+                "url": format!("{}/r/s-parent-drop.json", shadcn_server.uri()),
+                "itemDigest": "sha256-old",
+                "itemName": "s-parent-drop"
+            },
+            "files": {}
+        });
+
+        // 5a: Orphan has `inserted: true` dep absent from `package.json` -> dry-run
+        // prunes orphan and predicts `remove` (matching real delivery).
+        {
+            let p = setup();
+            p.write_file(mp, "// V1\n");
+            let mut orphan = make_cr("// V1\n", Some(1));
+            orphan["source"] = json!({
+                "kind": "shadcn",
+                "url": format!("{}/r/orphan.json", shadcn_server.uri()),
+                "itemDigest": "sha256-old",
+                "itemName": "orphan"
+            });
+            orphan["transitive"] = json!(true);
+            orphan["requiredBy"] = json!(["@t/s-parent-drop"]);
+            orphan["dependencies"] = json!({
+                "clsx": { "spec": "^2.0.0", "section": "dependencies", "inserted": true }
+            });
+            p.write_file(
+                "lpm-sources.json",
+                &serde_json::to_string_pretty(&json!({
+                    "schemaVersion": 4,
+                    "packages": {
+                        "@t/s-parent-drop": parent_rec,
+                        "@t/orphan": orphan,
+                        "native-b": make_cr("// V1\n", Some(1)),
+                    }
+                }))
+                .unwrap(),
+            );
+            let dry = crate::support::lpm_with_registry(&p, &lpm_mock.url())
+                .args([
+                    "add",
+                    "@t/s-parent-drop",
+                    "native-b@3.0.0",
+                    "--path",
+                    "src/components/ui",
+                    "--dry-run",
+                    "--json",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .output()
+                .unwrap();
+            assert!(dry.status.success());
+            let j: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+            assert_eq!(j["items"][1]["stale_files"][0]["action"], "remove");
+        }
+
+        // 5b: Orphan has `inserted: true` dep still in `package.json` while survivor
+        // records a different spec/section -> dry-run keeps orphan (`preserve`).
+        {
+            let p = TempProject::empty(
+                r#"{"name":"app","version":"1.0.0","dependencies":{"clsx":"^1.0.0"},"devDependencies":{"clsx":"^2.0.0"}}"#,
+            );
+            write_shadcn_project_configs(
+                &p,
+                json!({ "@t": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+            );
+            p.write_file(mp, "// V1\n");
+            let mut orphan = make_cr("// V1\n", Some(1));
+            orphan["source"] = json!({
+                "kind": "shadcn",
+                "url": format!("{}/r/orphan.json", shadcn_server.uri()),
+                "itemDigest": "sha256-old",
+                "itemName": "orphan"
+            });
+            orphan["transitive"] = json!(true);
+            orphan["requiredBy"] = json!(["@t/s-parent-drop"]);
+            orphan["dependencies"] = json!({
+                "clsx": { "spec": "^1.0.0", "section": "dependencies", "inserted": true }
+            });
+            let mut nat = make_cr("// V1\n", Some(1));
+            nat["dependencies"] = json!({
+                "clsx": { "spec": "^2.0.0", "section": "devDependencies", "inserted": false }
+            });
+            p.write_file(
+                "lpm-sources.json",
+                &serde_json::to_string_pretty(&json!({
+                    "schemaVersion": 4,
+                    "packages": {
+                        "@t/s-parent-drop": parent_rec,
+                        "@t/orphan": orphan,
+                        "native-b": nat,
+                    }
+                }))
+                .unwrap(),
+            );
+            let dry = crate::support::lpm_with_registry(&p, &lpm_mock.url())
+                .args([
+                    "add",
+                    "@t/s-parent-drop",
+                    "native-b@3.0.0",
+                    "--path",
+                    "src/components/ui",
+                    "--dry-run",
+                    "--json",
+                    "--yes",
+                    "--no-skills",
+                ])
+                .output()
+                .unwrap();
+            assert!(dry.status.success());
+            let j: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+            assert_eq!(j["items"][1]["stale_files"][0]["action"], "preserve");
+        }
+
+        // 5c: Corrupt orphan backup fails in `--dry-run` just like real delivery.
+        {
+            let p = setup();
+            p.write_file(mp, "// V1\n");
+            let mut orphan = make_ow(&p, "@t/orphan", "// U\n", "// V1\n", Some(1));
+            p.write_file(&backup_rel("@t/orphan", mp), "// TAMPERED\n");
+            orphan["source"] = json!({
+                "kind": "shadcn",
+                "url": format!("{}/r/orphan.json", shadcn_server.uri()),
+                "itemDigest": "sha256-old",
+                "itemName": "orphan"
+            });
+            orphan["transitive"] = json!(true);
+            orphan["requiredBy"] = json!(["@t/s-parent-drop"]);
+            p.write_file(
+                "lpm-sources.json",
+                &serde_json::to_string_pretty(&json!({
+                    "schemaVersion": 4,
+                    "packages": {
+                        "@t/s-parent-drop": parent_rec,
+                        "@t/orphan": orphan,
+                        "native-b": make_cr("// V1\n", Some(1)),
+                    }
+                }))
+                .unwrap(),
+            );
+            crate::support::lpm_with_registry(&p, &lpm_mock.url())
+                .args([
+                    "add",
+                    "@t/s-parent-drop",
+                    "native-b@3.0.0",
+                    "--path",
+                    "src/components/ui",
+                    "--dry-run",
+                    "--json",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .assert()
+                .failure();
+        }
+
+        // 5d: Mixed `--dry-run` rejects sensitive-root stale removal after orphan pruning.
+        {
+            let p = setup();
+            p.write_file("next.config.ts", "export default {};\n");
+            let d_next = digest_of("export default {};\n");
+            p.write_file(
+                "lpm-sources.json",
+                &serde_json::to_string_pretty(&json!({
+                    "schemaVersion": 4,
+                    "packages": {
+                        "@t/s-parent-drop": parent_rec,
+                        "@t/orphan": {
+                            "version": "sha256-old",
+                            "source": {
+                                "kind": "shadcn",
+                                "url": format!("{}/r/orphan.json", shadcn_server.uri()),
+                                "itemDigest": "sha256-old",
+                                "itemName": "orphan"
+                            },
+                            "transitive": true,
+                            "requiredBy": ["@t/s-parent-drop"],
+                            "files": {
+                                "next.config.ts": {
+                                    "source": "next.config.ts",
+                                    "digest": d_next,
+                                    "action": "create",
+                                    "layer": 1
+                                }
+                            }
+                        },
+                        "native-b": {
+                            "version": "2.0.0",
+                            "files": {
+                                "next.config.ts": {
+                                    "source": "next.config.ts",
+                                    "digest": d_next,
+                                    "action": "create",
+                                    "layer": 1
+                                }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+            crate::support::lpm_with_registry(&p, &lpm_mock.url())
+                .args([
+                    "add",
+                    "@t/s-parent-drop",
+                    "native-b@3.0.0",
+                    "--path",
+                    "src/components/ui",
+                    "--dry-run",
+                    "--json",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .assert()
+                .failure();
+        }
+
+        // 5e: Failed mixed case-alias batch with mode `0600` rolls back cleanly to
+        // original bytes + `0600` mode without wedging `.lpm/install-recovery`.
+        {
+            let p = setup();
+            p.write_file(mp, "// USER-ORIG-600\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(p.path().join(mp), std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+            crate::support::lpm_with_registry(&p, &lpm_mock.url())
+                .args([
+                    "add",
+                    "@t/top-upper",
+                    "native-b@2.0.0",
+                    "nonexistent-pkg@1.0.0",
+                    "--path",
+                    "src/components/ui",
+                    "--force",
+                    "--yes",
+                    "--no-install-deps",
+                    "--no-skills",
+                ])
+                .assert()
+                .failure();
+            assert_eq!(p.read_file(mp), "// USER-ORIG-600\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(p.path().join(mp))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            assert!(!p.file_exists(".lpm/install-recovery"));
+            assert!(!p.file_exists("lpm-sources.json"));
+        }
+    }
+}

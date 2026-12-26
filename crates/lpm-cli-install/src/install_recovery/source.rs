@@ -57,6 +57,7 @@ impl Record {
 #[derive(Default)]
 pub(super) struct Sources {
     records: BTreeMap<PathBuf, Record>,
+    folded_records: HashMap<String, Vec<PathBuf>>,
     directories: BTreeSet<PathBuf>,
     limits: Limits,
     record_sizes: HashMap<OsString, usize>,
@@ -273,27 +274,138 @@ impl Sources {
         )
     }
 
-    fn existing_physical_alias(&self, parent: &Dir, path: &Path, name: &OsStr) -> Option<PathBuf> {
-        let Ok(target_file) = open_regular(parent, name) else {
-            return None;
+    fn dir_ignores_case(dir: &Dir) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            // SAFETY: `dir.as_raw_fd()` is a live open directory descriptor.
+            let val = unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
+            if val >= 0 {
+                return val == 0;
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use cap_std::fs::MetadataExt as _;
+            if let Ok(entries) = dir.entries() {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(s) = name.to_str() else {
+                        continue;
+                    };
+                    let swapped: String = s
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_lowercase() {
+                                c.to_ascii_uppercase()
+                            } else {
+                                c.to_ascii_lowercase()
+                            }
+                        })
+                        .collect();
+                    if swapped == s {
+                        continue;
+                    }
+                    let Ok(m1) = dir.symlink_metadata(&name) else {
+                        continue;
+                    };
+                    match dir.symlink_metadata(&swapped) {
+                        Ok(m2) => return m1.dev() == m2.dev() && m1.ino() == m2.ino(),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+                        Err(_) => continue,
+                    }
+                }
+            }
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            return true;
+        }
+        #[allow(unreachable_code)]
+        false
+    }
+
+    fn same_dir_in_root(root: &Dir, parent_a: &Dir, path_a: &Path, path_b: &Path) -> bool {
+        if path_a.parent() == path_b.parent() {
+            return true;
+        }
+        let Ok(parent_b) = parent(root, path_b) else {
+            return false;
         };
-        let Ok(target_id) = lpm_common::atomic_write::file_identity(&target_file.into_std()) else {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt as _;
+            matches!(
+                (parent_a.dir_metadata(), parent_b.dir_metadata()),
+                (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+            )
+        }
+        #[cfg(windows)]
+        {
+            let _ = (parent_a, parent_b);
+            lpm_common::project_git::folded_path_key(path_a.parent().unwrap_or(Path::new("")))
+                == lpm_common::project_git::folded_path_key(
+                    path_b.parent().unwrap_or(Path::new("")),
+                )
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (parent_a, parent_b);
+            false
+        }
+    }
+
+    fn existing_physical_alias(
+        &self,
+        root: &Dir,
+        dir: &Dir,
+        path: &Path,
+        name: &OsStr,
+        exists: bool,
+    ) -> Option<PathBuf> {
+        let folded = lpm_common::project_git::folded_path_key(path);
+        let cands = self.folded_records.get(&folded)?;
+        if exists {
+            let target_file = open_regular(dir, name).ok()?;
+            let target_id =
+                lpm_common::atomic_write::file_identity(&target_file.into_std()).ok()?;
+            for existing_path in cands {
+                if existing_path == path {
+                    continue;
+                }
+                let Some(existing_name) = existing_path.file_name() else {
+                    continue;
+                };
+                let existing_file = if existing_path.parent() == path.parent() {
+                    open_regular(dir, existing_name).ok()
+                } else {
+                    parent(root, existing_path)
+                        .ok()
+                        .and_then(|ep| open_regular(&ep, existing_name).ok())
+                };
+                if let Some(ef) = existing_file
+                    && lpm_common::atomic_write::file_identity(&ef.into_std()).ok()
+                        == Some(target_id)
+                {
+                    return Some(existing_path.clone());
+                }
+            }
             return None;
-        };
-        let path_parent = path.parent();
-        for existing_path in self.records.keys() {
-            if existing_path == path || existing_path.parent() != path_parent {
+        }
+        let mut cached_ci: Option<bool> = None;
+        for existing_path in cands {
+            if existing_path == path {
                 continue;
             }
-            let Some(existing_name) = existing_path.file_name() else {
+            if !Self::same_dir_in_root(root, dir, path, existing_path) {
                 continue;
-            };
-            let Ok(existing_file) = open_regular(parent, existing_name) else {
-                continue;
-            };
-            if lpm_common::atomic_write::file_identity(&existing_file.into_std()).ok()
-                == Some(target_id)
-            {
+            }
+            if existing_path.file_name() == path.file_name() {
+                return Some(existing_path.clone());
+            }
+            let ignores_case = *cached_ci.get_or_insert_with(|| Self::dir_ignores_case(dir));
+            if ignores_case {
                 return Some(existing_path.clone());
             }
         }
@@ -315,13 +427,13 @@ impl Sources {
         let expected = current(&parent, name)?;
         let record_path = if self.records.contains_key(&path) {
             path.clone()
-        } else if expected.is_some() {
-            self.existing_physical_alias(&parent, &path, name)
-                .unwrap_or_else(|| path.clone())
         } else {
-            path.clone()
+            self.existing_physical_alias(root, &parent, &path, name, expected.is_some())
+                .unwrap_or_else(|| path.clone())
         };
-        let created_new_record = !self.records.contains_key(&record_path);
+        if record_path != path {
+            self.limits.files.insert(path.clone());
+        }
         self.prepare(&parent, state, &record_path, expected)?;
         let record = self
             .records
@@ -356,33 +468,6 @@ impl Sources {
         }
         state.rename(&stage, &parent, name)?;
         sync_directory(&parent)?;
-        if expected.is_none()
-            && created_new_record
-            && let Some(alias_path) = self.existing_physical_alias(&parent, &record_path, name)
-        {
-            if let Some(alias_record) = self.records.get_mut(&alias_path) {
-                if !alias_record.written.contains(&Some(written)) {
-                    alias_record.written.push(Some(written));
-                }
-                if alias_record.written.len() > 128 {
-                    return Err(invalid("too many source writes in one transaction"));
-                }
-                let alias_key = alias_record.key();
-                let alias_bytes = serde_json::to_vec(alias_record)?;
-                self.write_metadata(
-                    state,
-                    OsStr::new(&format!("{alias_key}.json")),
-                    &alias_bytes,
-                )?;
-            }
-            if let Some(removed) = self.records.remove(&record_path) {
-                let removed_name = OsString::from(format!("{}.json", removed.key()));
-                remove_optional(state, &removed_name)?;
-                if let Some(size) = self.record_sizes.remove(&removed_name) {
-                    self.limits.metadata_bytes = self.limits.metadata_bytes.saturating_sub(size);
-                }
-            }
-        }
         if cfg!(debug_assertions)
             && std::env::var_os("LPM_TEST_SOURCE_RECOVERY_PATH")
                 .is_some_and(|value| Path::new(&value) == path)
@@ -400,12 +485,13 @@ impl Sources {
         let expected = current(&parent, name)?;
         let record_path = if self.records.contains_key(&path) {
             path.clone()
-        } else if expected.is_some() {
-            self.existing_physical_alias(&parent, &path, name)
-                .unwrap_or_else(|| path.clone())
         } else {
-            path.clone()
+            self.existing_physical_alias(root, &parent, &path, name, expected.is_some())
+                .unwrap_or_else(|| path.clone())
         };
+        if record_path != path {
+            self.limits.files.insert(path.clone());
+        }
         self.prepare(&parent, state, &record_path, expected)?;
         let record = self
             .records
@@ -463,6 +549,10 @@ impl Sources {
             &serde_json::to_vec(&record)?,
         )?;
         self.records.insert(path.to_path_buf(), record);
+        self.folded_records
+            .entry(lpm_common::project_git::folded_path_key(path))
+            .or_default()
+            .push(path.to_path_buf());
         Ok(())
     }
 
@@ -491,6 +581,11 @@ impl Sources {
                 {
                     return Err(invalid("invalid source recovery record"));
                 }
+                result
+                    .folded_records
+                    .entry(lpm_common::project_git::folded_path_key(&record.path))
+                    .or_default()
+                    .push(record.path.clone());
                 result.records.insert(record.path.clone(), record);
             } else if !name.to_str().is_some_and(|name| {
                 name.ends_with(".original")
@@ -861,5 +956,46 @@ mod tests {
                 .is_err()
         );
         assert!(!root.try_exists("new.js").unwrap());
+    }
+
+    #[test]
+    fn case_alias_writes_and_removals_coalesce_write_ahead_and_track_all_aliases_in_limits() {
+        let (temp, root, state) = fixture();
+        if !lpm_common::project_git::directory_ignores_case(temp.path()) {
+            return;
+        }
+        root.create_dir_all("src/ui").unwrap();
+        std::fs::write(temp.path().join("src/ui/Foo.tsx"), b"orig").unwrap();
+
+        let mut sources = Sources::default();
+        sources
+            .remove(&root, &state, PathBuf::from("src/ui/Foo.tsx"))
+            .unwrap();
+        // Second removal on the case alias while missing must coalesce into the
+        // single existing record rather than creating a conflicting duplicate.
+        sources
+            .remove(&root, &state, PathBuf::from("src/ui/foo.tsx"))
+            .unwrap();
+        assert_eq!(sources.records.len(), 1);
+        assert!(sources.contains(Path::new("src/ui/foo.tsx")));
+
+        // Recreating via the case alias (and via a parent-dir case alias) must
+        // coalesce write-ahead into the single record and preserve `orig` on restore.
+        sources
+            .write(&root, &state, PathBuf::from("src/UI/foo.tsx"), None, |f| {
+                f.write_all(b"orig")
+            })
+            .unwrap();
+        assert_eq!(sources.records.len(), 1);
+        assert!(sources.contains(Path::new("src/UI/foo.tsx")));
+
+        let loaded = Sources::load(&state).unwrap();
+        assert_eq!(loaded.records.len(), 1);
+        loaded.validate(&root, &state).unwrap();
+        loaded.restore(&root, &state).unwrap();
+        assert_eq!(
+            std::fs::read(temp.path().join("src/ui/Foo.tsx")).unwrap(),
+            b"orig"
+        );
     }
 }

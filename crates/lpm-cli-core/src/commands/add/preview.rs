@@ -63,6 +63,22 @@ fn digest_if_present(path: &Path) -> Result<Option<String>, LpmError> {
 }
 
 impl PreviewState {
+    pub(super) fn state(&self) -> Option<&AddedSourcesState> {
+        self.state.as_ref()
+    }
+
+    pub(super) fn planned_digest(&self, path: &Path) -> Option<Option<&str>> {
+        self.paths
+            .get(&super::paths::portable_destination_identity(path))
+            .map(Option::as_deref)
+    }
+
+    pub(super) fn virtual_has_local_backup(&self, pkg_key: &str, path: &Path) -> Option<bool> {
+        self.virtual_local_backups
+            .get(&(pkg_key.to_string(), path.to_path_buf()))
+            .copied()
+    }
+
     pub(super) fn seed_from_shadcn(
         &mut self,
         handoff: super::shadcn::adapter::ShadcnDryRunHandoff,
@@ -446,18 +462,34 @@ pub(super) fn plan_package(
                     )?;
                 }
                 let renamed_managed = managed && prev_manifest_path != manifest_path.as_path();
+                let old_prev_path = prev_manifest_path.to_path_buf();
                 let kept_path = if managed {
                     manifest_path
                 } else {
-                    prev_manifest_path.to_path_buf()
+                    old_prev_path.clone()
                 };
                 let mut kept = previous_file.clone();
                 if renamed_managed && kept.action == Some(AddedSourceFileAction::Overwrite) {
+                    let old_has_local = if let Some(&v) = preview
+                        .virtual_local_backups
+                        .get(&(key.clone(), old_prev_path))
+                    {
+                        v
+                    } else if let Some(backup_rel) = previous_file.backup_path.as_deref() {
+                        added_sources_state::local_backup(
+                            &canonical_project,
+                            backup_rel,
+                            previous_file.backup_digest.as_deref(),
+                        )?
+                        .is_some()
+                    } else {
+                        false
+                    };
                     kept.backup_path =
                         Some(added_sources_state::backup_path_for_file(&key, &kept_path));
-                    preview
-                        .mutated_relink_targets
-                        .insert((key.clone(), kept_path.clone()));
+                    let tk = (key.clone(), kept_path.clone());
+                    preview.mutated_relink_targets.insert(tk.clone());
+                    preview.virtual_local_backups.insert(tk, old_has_local);
                 }
                 tracked_files.push((kept_path, kept));
             }
@@ -796,13 +828,28 @@ pub(super) fn plan_package(
                 if prev_manifest_path != manifest_path.as_path()
                     && kept.action == Some(AddedSourceFileAction::Overwrite)
                 {
+                    let old_has_local = if let Some(&v) = preview
+                        .virtual_local_backups
+                        .get(&(key.clone(), prev_manifest_path.to_path_buf()))
+                    {
+                        v
+                    } else if let Some(backup_rel) = previous_file.backup_path.as_deref() {
+                        added_sources_state::local_backup(
+                            &canonical_project,
+                            backup_rel,
+                            previous_file.backup_digest.as_deref(),
+                        )?
+                        .is_some()
+                    } else {
+                        false
+                    };
                     kept.backup_path = Some(added_sources_state::backup_path_for_file(
                         &key,
                         &manifest_path,
                     ));
-                    preview
-                        .mutated_relink_targets
-                        .insert((key.clone(), manifest_path.clone()));
+                    let tk = (key.clone(), manifest_path.clone());
+                    preview.mutated_relink_targets.insert(tk.clone());
+                    preview.virtual_local_backups.insert(tk, old_has_local);
                 }
                 kept
             } else {

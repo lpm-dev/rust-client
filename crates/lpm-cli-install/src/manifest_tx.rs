@@ -69,6 +69,7 @@ pub struct ManifestTransaction {
     /// it did not (rollback removes the file in that case).
     snapshots: Vec<SnapshotEntry>,
     snapshot_indices: HashMap<PathBuf, usize>,
+    folded_snapshot_indices: HashMap<String, Vec<usize>>,
     in_memory_snapshot_bytes: usize,
     /// Files deleted on rollback, regardless of their pre-snapshot state.
     /// Cache files where stale data is worse than no data.
@@ -422,6 +423,8 @@ impl ManifestTransaction {
     ) -> std::io::Result<Self> {
         let mut snapshots = Vec::with_capacity(required.len() + optional.len());
         let mut snapshot_indices = HashMap::with_capacity(required.len() + optional.len());
+        let mut folded_snapshot_indices: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(required.len() + optional.len());
         let mut in_memory_snapshot_bytes = 0;
 
         for path in required {
@@ -450,11 +453,16 @@ impl ManifestTransaction {
                 restore_guard: None,
             });
             snapshot_indices.entry(path.to_path_buf()).or_insert(idx);
+            folded_snapshot_indices
+                .entry(lpm_common::project_git::folded_path_key(path))
+                .or_default()
+                .push(idx);
         }
 
         Self::finish_install_state_snapshot(
             snapshots,
             snapshot_indices,
+            folded_snapshot_indices,
             in_memory_snapshot_bytes,
             optional,
             invalidate,
@@ -470,10 +478,13 @@ impl ManifestTransaction {
     ) -> std::io::Result<Self> {
         let mut snapshots = Vec::with_capacity(required.len() + optional.len());
         let mut snapshot_indices = HashMap::with_capacity(required.len() + optional.len());
+        let mut folded_snapshot_indices: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(required.len() + optional.len());
         let mut in_memory_snapshot_bytes = 0;
         Self::snapshot_optional_paths(
             &mut snapshots,
             &mut snapshot_indices,
+            &mut folded_snapshot_indices,
             &mut in_memory_snapshot_bytes,
             optional,
         )?;
@@ -511,11 +522,16 @@ impl ManifestTransaction {
                 restore_guard: None,
             });
             snapshot_indices.entry(path.to_path_buf()).or_insert(idx);
+            folded_snapshot_indices
+                .entry(lpm_common::project_git::folded_path_key(path))
+                .or_default()
+                .push(idx);
         }
 
         Ok(Self {
             snapshots,
             snapshot_indices,
+            folded_snapshot_indices,
             in_memory_snapshot_bytes,
             invalidate,
             rollback_dirs: Vec::new(),
@@ -527,6 +543,7 @@ impl ManifestTransaction {
     fn finish_install_state_snapshot(
         mut snapshots: Vec<SnapshotEntry>,
         mut snapshot_indices: HashMap<PathBuf, usize>,
+        mut folded_snapshot_indices: HashMap<String, Vec<usize>>,
         mut in_memory_snapshot_bytes: usize,
         optional: &[&Path],
         invalidate: &[&Path],
@@ -534,6 +551,7 @@ impl ManifestTransaction {
         Self::snapshot_optional_paths(
             &mut snapshots,
             &mut snapshot_indices,
+            &mut folded_snapshot_indices,
             &mut in_memory_snapshot_bytes,
             optional,
         )?;
@@ -541,6 +559,7 @@ impl ManifestTransaction {
         Ok(Self {
             snapshots,
             snapshot_indices,
+            folded_snapshot_indices,
             in_memory_snapshot_bytes,
             invalidate: invalidate.iter().map(|p| p.to_path_buf()).collect(),
             rollback_dirs: Vec::new(),
@@ -552,6 +571,7 @@ impl ManifestTransaction {
     fn snapshot_optional_paths(
         snapshots: &mut Vec<SnapshotEntry>,
         snapshot_indices: &mut HashMap<PathBuf, usize>,
+        folded_snapshot_indices: &mut HashMap<String, Vec<usize>>,
         in_memory_snapshot_bytes: &mut usize,
         optional: &[&Path],
     ) -> std::io::Result<()> {
@@ -571,6 +591,10 @@ impl ManifestTransaction {
                 restore_guard: None,
             });
             snapshot_indices.insert(path.to_path_buf(), idx);
+            folded_snapshot_indices
+                .entry(lpm_common::project_git::folded_path_key(path))
+                .or_default()
+                .push(idx);
         }
         Ok(())
     }
@@ -591,6 +615,10 @@ impl ManifestTransaction {
             restore_guard: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
+        self.folded_snapshot_indices
+            .entry(lpm_common::project_git::folded_path_key(path))
+            .or_default()
+            .push(idx);
         Ok(())
     }
 
@@ -611,6 +639,10 @@ impl ManifestTransaction {
             restore_guard: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
+        self.folded_snapshot_indices
+            .entry(lpm_common::project_git::folded_path_key(path))
+            .or_default()
+            .push(idx);
         Ok(())
     }
 
@@ -671,6 +703,10 @@ impl ManifestTransaction {
             restore_guard: Some(PathFingerprint::Missing),
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
+        self.folded_snapshot_indices
+            .entry(lpm_common::project_git::folded_path_key(path))
+            .or_default()
+            .push(idx);
         Ok(())
     }
 
@@ -702,6 +738,10 @@ impl ManifestTransaction {
             restore_guard: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
+        self.folded_snapshot_indices
+            .entry(lpm_common::project_git::folded_path_key(path))
+            .or_default()
+            .push(idx);
         Ok(())
     }
 
@@ -779,13 +819,35 @@ impl ManifestTransaction {
                 continue;
             };
             let mut handed_off = false;
+            let mut folded_entry: Option<String> = None;
             for later in later_transactions {
                 let idx = match later.snapshot_indices.get(&entry.path).copied() {
                     Some(idx) => Some(idx),
-                    None => later.snapshots.iter().position(|candidate| {
-                        candidate.path.parent() == entry.path.parent()
-                            && lpm_common::project_git::same_file(&entry.path, &candidate.path)
-                    }),
+                    None => {
+                        let key = folded_entry.get_or_insert_with(|| {
+                            lpm_common::project_git::folded_path_key(&entry.path)
+                        });
+                        later.folded_snapshot_indices.get(key).and_then(|cands| {
+                            cands.iter().copied().find(|&cand_idx| {
+                                let cand_path = &later.snapshots[cand_idx].path;
+                                if lpm_common::project_git::same_file(&entry.path, cand_path) {
+                                    return true;
+                                }
+                                let (Some(parent_a), Some(parent_b)) =
+                                    (entry.path.parent(), cand_path.parent())
+                                else {
+                                    return false;
+                                };
+                                let same_parent = parent_a == parent_b
+                                    || lpm_common::project_git::same_file(parent_a, parent_b);
+                                same_parent
+                                    && (entry.path.file_name() == cand_path.file_name()
+                                        || lpm_common::project_git::directory_ignores_case(
+                                            parent_a,
+                                        ))
+                            })
+                        })
+                    }
                 };
                 let Some(idx) = idx else {
                     continue;
@@ -1543,5 +1605,33 @@ mod tests {
             ino_before,
             "untouched pre-guarded file should not be rewritten on rollback"
         );
+    }
+
+    #[test]
+    fn verify_guarded_paths_hands_off_deleted_and_parent_case_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        if !lpm_common::project_git::directory_ignores_case(dir.path()) {
+            return;
+        }
+        let ui_lower = dir.path().join("src/ui");
+        fs::create_dir_all(&ui_lower).unwrap();
+        let file_upper = ui_lower.join("Foo.tsx");
+        let file_lower_parent_upper = dir.path().join("src/UI/foo.tsx");
+
+        // tx1 creates Foo.tsx (`v1`), tx2 deletes src/UI/foo.tsx.
+        let mut tx1 = ManifestTransaction::snapshot_install_state(&[], &[], &[]).unwrap();
+        tx1.snapshot_optional_path(&file_upper).unwrap();
+        write(&file_upper, b"v1");
+        tx1.restore_only_if_unchanged(&file_upper, b"v1").unwrap();
+
+        let mut tx2 = ManifestTransaction::snapshot_install_state(&[], &[], &[]).unwrap();
+        tx2.snapshot_optional_path(&file_lower_parent_upper)
+            .unwrap();
+        fs::remove_file(&file_lower_parent_upper).unwrap();
+        tx2.restore_only_if_missing(&file_lower_parent_upper)
+            .unwrap();
+
+        tx1.verify_guarded_paths_against_next(&[tx2]).unwrap();
+        tx1.commit();
     }
 }
