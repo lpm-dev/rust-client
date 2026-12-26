@@ -551,6 +551,16 @@ pub(super) async fn handle_dependencies(
                     | crate::save_spec::UserSaveIntent::Bare
             )
         });
+        // Fail closed before hitting the network when `package.json` is a
+        // symlink and an owned or new bare/dist-tag dependency requires
+        // resolution, matching dry-run's offline symlink refusal.
+        if needs_metadata_fetch
+            && std::fs::symlink_metadata(&pkg_json_path).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(LpmError::PackageJson(
+                "refusing to write package.json through a symbolic link".to_string(),
+            ));
+        }
         let resolved = if needs_metadata_fetch {
             let resolver_policy = crate::release_age_selection::resolver_policy_for_project(
                 project_dir,

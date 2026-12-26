@@ -24242,6 +24242,15 @@ async fn dry_run_matches_real_delivery_for_bom_missing_and_symlink_package_json(
                 "files": [{"path": "ui/other.tsx", "type": "registry:ui", "content": "// OTHER\n"}]
             }),
         ),
+        (
+            "/r/withbare.json",
+            json!({
+                "name": "withbare",
+                "type": "registry:ui",
+                "dependencies": ["clsx"],
+                "files": [{"path": "ui/other.tsx", "type": "registry:ui", "content": "// OTHER\n"}]
+            }),
+        ),
     ] {
         Mock::given(method("GET"))
             .and(path(route))
@@ -24571,6 +24580,165 @@ async fn dry_run_matches_real_delivery_for_bom_missing_and_symlink_package_json(
             real_dang.status.success(),
             "dangling package.json symlink real must succeed: {}",
             String::from_utf8_lossy(&real_dang.stderr)
+        );
+
+        // 4e: Bare owned dependency update on symlinked package.json -> both dry-run and real
+        // delivery fail closed with `package_json` even when resolved latest matches existing spec.
+        let p_bare = setup();
+        p_bare.write_file(
+            "real-package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"clsx":"^2.0.0"}}"#,
+        );
+        std::fs::remove_file(p_bare.path().join("package.json")).unwrap();
+        std::os::unix::fs::symlink(
+            p_bare.path().join("real-package.json"),
+            p_bare.path().join("package.json"),
+        )
+        .unwrap();
+        p_bare.write_file("src/components/ui/other.tsx", "// OTHER\n");
+        p_bare.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "@t/withbare": {
+                        "source": {
+                            "kind": "shadcn",
+                            "url": format!("{}/r/withbare.json", shadcn_server.uri()),
+                            "itemDigest": "sha256:old",
+                            "itemName": "withbare",
+                        },
+                        "files": {
+                            "src/components/ui/other.tsx": {
+                                "source": "other.tsx",
+                                "digest": sha("// OTHER\n"),
+                                "action": "create",
+                                "layer": 1
+                            }
+                        },
+                        "dependencies": {
+                            "clsx": {
+                                "section": "dependencies",
+                                "spec": "^2.0.0",
+                                "inserted": true
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let dry_bare = crate::support::lpm_with_registry(&p_bare, &lpm_mock.url())
+            .args([
+                "add",
+                "@t/withbare",
+                "--dry-run",
+                "--json",
+                "--yes",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        let real_bare = crate::support::lpm_with_registry(&p_bare, &lpm_mock.url())
+            .args(["add", "@t/withbare", "--json", "--yes", "--no-skills"])
+            .output()
+            .unwrap();
+        assert!(
+            !dry_bare.status.success(),
+            "bare owned update over symlinked package.json dry-run must fail"
+        );
+        assert!(
+            !real_bare.status.success(),
+            "bare owned update over symlinked package.json real must fail"
+        );
+        let dry_bare_json: serde_json::Value = serde_json::from_slice(&dry_bare.stdout).unwrap();
+        let real_bare_json: serde_json::Value = serde_json::from_slice(&real_bare.stdout).unwrap();
+        assert_eq!(dry_bare_json["error_code"].as_str(), Some("package_json"));
+        assert_eq!(real_bare_json["error_code"].as_str(), Some("package_json"));
+
+        // 4f: Orphan pruning on symlinked package.json fails closed and retains the orphan
+        // in both dry-run and real delivery even when real-package.json no longer lists the dep.
+        let p_orph = setup();
+        std::fs::rename(
+            p_orph.path().join("package.json"),
+            p_orph.path().join("real-package.json"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            p_orph.path().join("real-package.json"),
+            p_orph.path().join("package.json"),
+        )
+        .unwrap();
+        p_orph.write_file(
+            "lpm-sources.json",
+            &serde_json::to_string_pretty(&json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "@t/orphan": {
+                        "source": {
+                            "kind": "shadcn",
+                            "url": format!("{}/r/orphan.json", shadcn_server.uri()),
+                            "itemDigest": "sha256:old",
+                            "itemName": "orphan",
+                        },
+                        "files": {
+                            "src/components/ui/other.tsx": {
+                                "source": "other.tsx",
+                                "digest": sha("// OLD\n"),
+                                "action": "create",
+                                "layer": 1
+                            }
+                        },
+                        "dependencies": {
+                            "clsx": {
+                                "section": "dependencies",
+                                "spec": "^1.0.0",
+                                "inserted": true
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let dry_orph = crate::support::lpm_with_registry(&p_orph, &lpm_mock.url())
+            .args([
+                "add",
+                "@t/nodeps",
+                "--dry-run",
+                "--force",
+                "--json",
+                "--yes",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            dry_orph.status.success(),
+            "orphan symlink dry-run failed: {}",
+            String::from_utf8_lossy(&dry_orph.stderr)
+        );
+        let real_orph = crate::support::lpm_with_registry(&p_orph, &lpm_mock.url())
+            .args([
+                "add",
+                "@t/nodeps",
+                "--force",
+                "--json",
+                "--yes",
+                "--no-skills",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            real_orph.status.success(),
+            "orphan symlink real failed: {}",
+            String::from_utf8_lossy(&real_orph.stderr)
+        );
+        let st_orph: serde_json::Value =
+            serde_json::from_str(&p_orph.read_file("lpm-sources.json")).unwrap();
+        assert!(
+            st_orph["packages"].get("@t/orphan").is_some(),
+            "orphan owning a dependency must be retained when package.json is a symlink"
         );
     }
 }

@@ -9670,10 +9670,20 @@ fn retire_validated_backup(
     Ok(())
 }
 
-/// Backfills deterministic monotonic `layer` numbers (`1..`) on any active
-/// records lacking `layer` for physical files touched by the current shadcn
-/// graph (or mixed native/shadcn updates), leaving untouched native packages
-/// without `layer` so their schema version stays unchanged.
+/// Backfills deterministic monotonic `layer` numbers (`1..`) in `O(N log N)`
+/// time on any active records lacking `layer` for physical files touched by
+/// the current shadcn graph (or mixed native/shadcn updates), leaving
+/// untouched native packages without `layer` so their schema version stays
+/// unchanged.
+///
+/// Guarantees exact chain reconstruction — zero broken links, top layer
+/// matching the on-disk file, and Layer-1 non-default (`0600`/`0755`) backup
+/// mode or Layer-1 `Create` preservation — for clean, unbroken legacy
+/// schema-v3 histories. For broken or out-of-band-edited legacy histories
+/// (whose schema-v3 records carry no timestamps), ordering is deterministic
+/// and best-effort for non-default backup modes while still assigning valid
+/// contiguous layers, matching the on-disk digest when possible, and filling
+/// delete-and-recreate `Create` gaps.
 pub(crate) fn backfill_layers_for_touched_files(
     project_root_canonical: &Path,
     touched_ids: &HashSet<String>,
@@ -9926,7 +9936,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                 to_v: &[usize],
                 absent_vid: Option<usize>,
                 create_start_vids: &HashSet<usize>,
-                non_default_loop_vids: &HashSet<usize>,
                 preferred_end: Option<usize>,
                 allow_split_at_pref: bool,
                 reach_hints: Option<(&[bool], &[bool])>,
@@ -9980,17 +9989,19 @@ pub(crate) fn backfill_layers_for_touched_files(
                 }
                 dead_comps.sort_by_cached_key(|c| {
                     c.iter()
-                        .map(|&ei| {
+                        .copied()
+                        .min_by_key(|&ei| {
                             (
                                 u8::from(units[ei].backup_digest.is_some()),
-                                u8::from(
-                                    !(units[ei].has_non_default_backup_mode
-                                        || non_default_loop_vids.contains(&from_v[ei])),
-                                ),
+                                &units[ei].sort_key,
+                            )
+                        })
+                        .map(|ei| {
+                            (
+                                u8::from(units[ei].backup_digest.is_some()),
                                 units[ei].sort_key.clone(),
                             )
                         })
-                        .min()
                 });
 
                 let mut result: Vec<usize> = Vec::with_capacity(edge_indices.len());
@@ -10031,20 +10042,13 @@ pub(crate) fn backfill_layers_for_touched_files(
                                         (
                                             u8::from(units[a].backup_digest.is_some()),
                                             u8::from(!create_start_vids.contains(&from_v[a])),
-                                            u8::from(
-                                                !(units[a].has_non_default_backup_mode
-                                                    || non_default_loop_vids.contains(&from_v[a])),
-                                            ),
+                                            u8::from(!units[a].has_non_default_backup_mode),
                                             &units[a].sort_key,
                                         )
                                             .cmp(&(
                                                 u8::from(units[b].backup_digest.is_some()),
                                                 u8::from(!create_start_vids.contains(&from_v[b])),
-                                                u8::from(
-                                                    !(units[b].has_non_default_backup_mode
-                                                        || non_default_loop_vids
-                                                            .contains(&from_v[b])),
-                                                ),
+                                                u8::from(!units[b].has_non_default_backup_mode),
                                                 &units[b].sort_key,
                                             ))
                                     })
@@ -10168,14 +10172,11 @@ pub(crate) fn backfill_layers_for_touched_files(
                         super_starts.sort_by(|&(la, _), &(lb, _)| {
                             let start_key = |lv: usize| {
                                 let top_e = real_out[lv].last().map(|&(_, ei)| ei);
-                                let is_non_default = non_default_loop_vids
-                                    .contains(&local_to_global[lv])
-                                    || top_e
-                                        .is_some_and(|ei| units[ei].has_non_default_backup_mode);
                                 (
-                                    u8::from(!is_non_default),
                                     dist_from_create[lv],
                                     top_e.map(|ei| u8::from(units[ei].backup_digest.is_some())),
+                                    top_e
+                                        .map(|ei| u8::from(!units[ei].has_non_default_backup_mode)),
                                     top_e.map(|ei| &units[ei].sort_key),
                                 )
                             };
@@ -10255,55 +10256,39 @@ pub(crate) fn backfill_layers_for_touched_files(
                                     result.extend(t);
                                 }
                             } else if allow_split_at_pref {
-                                let edge_is_non_default = |ei: usize| {
-                                    units[ei].has_non_default_backup_mode
-                                        || non_default_loop_vids.contains(&from_v[ei])
-                                };
                                 let best_split = other_trails
                                     .iter()
                                     .enumerate()
-                                    .filter(|(_, t)| !edge_is_non_default(t[0]))
                                     .filter_map(|(ti, t)| {
                                         t.iter().rposition(|&ei| to_v[ei] == pref_v).map(|pos| {
                                             let first_reach = t
                                                 .iter()
                                                 .position(|&ei| to_v[ei] == pref_v)
                                                 .unwrap_or(pos);
-                                            let suffix_non_default = t
-                                                .get(pos + 1)
-                                                .is_some_and(|&ei| edge_is_non_default(ei));
-                                            (ti, pos, first_reach < pos, suffix_non_default)
+                                            (ti, pos, first_reach < pos)
                                         })
                                     })
-                                    .max_by(
-                                        |&(tia, posa, keep_a, nd_a), &(tib, posb, keep_b, nd_b)| {
-                                            let not_create_a = u8::from(
-                                                units[other_trails[tia][0]].backup_digest.is_some(),
-                                            );
-                                            let not_create_b = u8::from(
-                                                units[other_trails[tib][0]].backup_digest.is_some(),
-                                            );
-                                            (
-                                                u8::from(nd_a),
-                                                u8::from(keep_a),
-                                                not_create_a,
-                                                posa,
-                                                std::cmp::Reverse(trail_key(&other_trails[tia])),
-                                            )
-                                                .cmp(
-                                                    &(
-                                                        u8::from(nd_b),
-                                                        u8::from(keep_b),
-                                                        not_create_b,
-                                                        posb,
-                                                        std::cmp::Reverse(trail_key(
-                                                            &other_trails[tib],
-                                                        )),
-                                                    ),
-                                                )
-                                        },
-                                    );
-                                if let Some((ti, split_pos, _, _)) = best_split {
+                                    .max_by(|&(tia, posa, keep_a), &(tib, posb, keep_b)| {
+                                        let not_create_a = u8::from(
+                                            units[other_trails[tia][0]].backup_digest.is_some(),
+                                        );
+                                        let not_create_b = u8::from(
+                                            units[other_trails[tib][0]].backup_digest.is_some(),
+                                        );
+                                        (
+                                            u8::from(keep_a),
+                                            not_create_a,
+                                            posa,
+                                            std::cmp::Reverse(trail_key(&other_trails[tia])),
+                                        )
+                                            .cmp(&(
+                                                u8::from(keep_b),
+                                                not_create_b,
+                                                posb,
+                                                std::cmp::Reverse(trail_key(&other_trails[tib])),
+                                            ))
+                                    });
+                                if let Some((ti, split_pos, _)) = best_split {
                                     let chosen = other_trails.remove(ti);
                                     let (prefix, suffix) = chosen.split_at(split_pos + 1);
                                     other_trails.sort_by(|a, b| trail_key(a).cmp(&trail_key(b)));
@@ -10381,21 +10366,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                             .collect()
                     } else {
                         create_start_digests
-                            .iter()
-                            .filter_map(|d| vertex_ids.get(&Some(d.as_str())).copied())
-                            .collect()
-                    };
-                let non_default_loop_vids: HashSet<usize> =
-                    if vertex_ids.len() <= non_default_loop_digests.len() {
-                        vertex_ids
-                            .iter()
-                            .filter_map(|(k, &vid)| {
-                                k.filter(|d| non_default_loop_digests.contains(*d))
-                                    .map(|_| vid)
-                            })
-                            .collect()
-                    } else {
-                        non_default_loop_digests
                             .iter()
                             .filter_map(|d| vertex_ids.get(&Some(d.as_str())).copied())
                             .collect()
@@ -10520,7 +10490,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                             &to_v,
                             absent_vid,
                             &create_start_vids,
-                            &non_default_loop_vids,
                             None,
                             false,
                             None,
@@ -10532,7 +10501,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                             &to_v,
                             absent_vid,
                             &create_start_vids,
-                            &non_default_loop_vids,
                             Some(tv),
                             out_deg[tv] >= in_deg[tv]
                                 && (target_on_cycle || tv_is_unreached_create),
@@ -10548,7 +10516,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                             &to_v,
                             absent_vid,
                             &create_start_vids,
-                            &non_default_loop_vids,
                             Some(tv),
                             false,
                             None,
@@ -10563,7 +10530,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                         &to_v,
                         absent_vid,
                         &create_start_vids,
-                        &non_default_loop_vids,
                         None,
                         false,
                         None,
@@ -10588,7 +10554,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                     let mut first_producer: HashMap<String, usize> = HashMap::new();
                     let mut last_producer: HashMap<String, usize> = HashMap::new();
                     let mut first_consumer: HashMap<String, usize> = HashMap::new();
-                    let mut broken_consumers_by_digest: HashMap<&str, Vec<usize>> = HashMap::new();
                     for (idx, u) in ordered_core.iter().enumerate() {
                         if let Some(ref id) = u.installed_digest {
                             first_producer.entry(id.clone()).or_insert(idx);
@@ -10596,22 +10561,16 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                         if let Some(ref bd) = u.backup_digest {
                             first_consumer.entry(bd.clone()).or_insert(idx);
-                            if idx > 0
-                                && ordered_core[idx - 1].installed_digest.as_deref()
-                                    != Some(bd.as_str())
-                            {
-                                broken_consumers_by_digest
-                                    .entry(bd.as_str())
-                                    .or_default()
-                                    .push(idx);
-                            }
                         }
                     }
+                    let core_top_digest: Option<&str> = ordered_core
+                        .last()
+                        .and_then(|u| u.installed_digest.as_deref());
                     let mut insert_before: Vec<Vec<LayerUnit>> =
                         (0..core_len).map(|_| Vec::new()).collect();
                     let mut insert_after: Vec<Vec<LayerUnit>> =
                         (0..core_len).map(|_| Vec::new()).collect();
-                    let mut dead_standalone: Vec<LayerUnit> = Vec::new();
+                    let mut dead_standalone_groups: Vec<Vec<LayerUnit>> = Vec::new();
                     let mut live_standalone: Vec<LayerUnit> = Vec::new();
                     for (d, loops) in loops_map {
                         let can_splice_before_fc = first_consumer
@@ -10635,38 +10594,30 @@ pub(crate) fn backfill_layers_for_touched_files(
                         if !remaining.is_empty() {
                             if let Some(&pos) = last_producer.get(d) {
                                 insert_after[pos].extend(remaining);
+                            } else if disk_digest.as_deref() == Some(d.as_str())
+                                && core_top_digest != Some(d.as_str())
+                            {
+                                live_standalone.extend(remaining);
                             } else if let Some(&pos) = first_consumer.get(d) {
-                                let later_broken = ordered_core[pos]
-                                    .has_non_default_backup_mode
-                                    .then(|| {
-                                        broken_consumers_by_digest.get(d.as_str()).and_then(
-                                            |indices| {
-                                                let p = indices.partition_point(|&i| i <= pos);
-                                                indices.get(p).copied()
-                                            },
-                                        )
-                                    })
-                                    .flatten();
-                                if let Some(c_idx) = later_broken {
-                                    insert_before[c_idx].extend(remaining);
-                                } else {
-                                    insert_before[pos].extend(remaining);
-                                }
+                                insert_before[pos].extend(remaining);
                             } else if disk_digest.as_deref() == Some(d.as_str()) {
                                 live_standalone.extend(remaining);
                             } else {
-                                dead_standalone.extend(remaining);
+                                dead_standalone_groups.push(remaining);
                             }
                         }
                     }
-                    dead_standalone.sort_by(|a, b| {
-                        (u8::from(!a.has_non_default_backup_mode), &a.sort_key)
-                            .cmp(&(u8::from(!b.has_non_default_backup_mode), &b.sort_key))
+                    dead_standalone_groups.sort_by(|a, b| {
+                        (u8::from(!a[0].has_non_default_backup_mode), &a[0].sort_key)
+                            .cmp(&(u8::from(!b[0].has_non_default_backup_mode), &b[0].sort_key))
                     });
-                    let mut final_ordered = Vec::with_capacity(
-                        core_len + dead_standalone.len() + live_standalone.len(),
-                    );
-                    final_ordered.extend(dead_standalone);
+                    let dead_standalone_len: usize =
+                        dead_standalone_groups.iter().map(Vec::len).sum();
+                    let mut final_ordered =
+                        Vec::with_capacity(core_len + dead_standalone_len + live_standalone.len());
+                    for group in dead_standalone_groups {
+                        final_ordered.extend(group);
+                    }
                     for (idx, u) in ordered_core.into_iter().enumerate() {
                         final_ordered.extend(std::mem::take(&mut insert_before[idx]));
                         final_ordered.push(u);
@@ -10730,17 +10681,64 @@ pub(crate) fn backfill_layers_for_touched_files(
                                 && current_top_digest != disk_digest)
                             || last_seq_producer.contains_key(bd))
                 };
-                let mut broken_gaps_by_digest: HashMap<String, std::collections::VecDeque<usize>> =
-                    HashMap::new();
+                #[derive(Default)]
+                struct BrokenGapQueues {
+                    has_default_gap: bool,
+                    default_shadcn_ok: std::collections::VecDeque<usize>,
+                    default_native_only: std::collections::VecDeque<usize>,
+                    non_default_shadcn_ok: std::collections::VecDeque<usize>,
+                    non_default_native_only: std::collections::VecDeque<usize>,
+                }
+                impl BrokenGapQueues {
+                    fn push(&mut self, idx: usize, non_default: bool, shadcn_self_same: bool) {
+                        if !non_default {
+                            self.has_default_gap = true;
+                        }
+                        match (non_default, shadcn_self_same) {
+                            (false, false) => self.default_shadcn_ok.push_back(idx),
+                            (false, true) => self.default_native_only.push_back(idx),
+                            (true, false) => self.non_default_shadcn_ok.push_back(idx),
+                            (true, true) => self.non_default_native_only.push_back(idx),
+                        }
+                    }
+                    fn pop_for(&mut self, is_native: bool) -> Option<usize> {
+                        let pop_pair = |a: &mut std::collections::VecDeque<usize>,
+                                        b: &mut std::collections::VecDeque<usize>| {
+                            if !is_native {
+                                return a.pop_front();
+                            }
+                            match (a.front(), b.front()) {
+                                (Some(&ia), Some(&ib)) if ia <= ib => a.pop_front(),
+                                (Some(_), Some(_)) => b.pop_front(),
+                                (Some(_), None) => a.pop_front(),
+                                (None, Some(_)) => b.pop_front(),
+                                (None, None) => None,
+                            }
+                        };
+                        pop_pair(&mut self.default_shadcn_ok, &mut self.default_native_only)
+                            .or_else(|| {
+                                (!self.has_default_gap).then(|| {
+                                    pop_pair(
+                                        &mut self.non_default_shadcn_ok,
+                                        &mut self.non_default_native_only,
+                                    )
+                                })?
+                            })
+                    }
+                }
+                let mut broken_gaps_by_digest: HashMap<String, BrokenGapQueues> = HashMap::new();
                 for idx in 1..seq_len {
                     if let Some(bd) = seq[idx].backup_digest.as_deref()
                         && seq[idx - 1].installed_digest.as_deref() != Some(bd)
                         && !non_default_has_alt_home(&seq[idx], bd)
                     {
+                        let u = &seq[idx];
+                        let is_shadcn_self_same =
+                            !u.all_native && u.backup_digest == u.installed_digest;
                         broken_gaps_by_digest
                             .entry(bd.to_string())
                             .or_default()
-                            .push_back(idx);
+                            .push(idx, u.has_non_default_backup_mode, is_shadcn_self_same);
                     }
                 }
                 // Protect a non-default-mode bottom overwrite whenever a
@@ -10798,26 +10796,15 @@ pub(crate) fn backfill_layers_for_touched_files(
                     }
                     if let Some(d_str) = ce.installed_digest.as_deref()
                         && let Some(q) = broken_gaps_by_digest.get_mut(d_str)
+                        && let Some(gap_idx) = q.pop_for(ce.is_native)
                     {
-                        let chosen_gap = if ce.is_native {
-                            q.pop_front()
-                        } else {
-                            q.iter()
-                                .position(|&gi| {
-                                    let u = &seq[gi];
-                                    !(!u.all_native && u.backup_digest == u.installed_digest)
-                                })
-                                .and_then(|pos| q.remove(pos))
-                        };
-                        if let Some(gap_idx) = chosen_gap {
-                            let vi = insert_before[gap_idx].len();
-                            insert_before[gap_idx].push(make_unit(ce));
-                            let rank = (1u8, gap_idx * 3);
-                            let target = CreateTarget::Before(gap_idx, vi);
-                            update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
-                            update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
-                            continue;
-                        }
+                        let vi = insert_before[gap_idx].len();
+                        insert_before[gap_idx].push(make_unit(ce));
+                        let rank = (1u8, gap_idx * 3);
+                        let target = CreateTarget::Before(gap_idx, vi);
+                        update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
+                        update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
+                        continue;
                     }
                     if disk_digest.is_some()
                         && ce.installed_digest == disk_digest
@@ -12790,13 +12777,9 @@ mod tests {
                 make_rec("p6", false, Some("A"), "D", Some(6), 0o644),
             );
             backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
-            let mut create_layers = [
-                pkgs["c1"].files[&rel].layer.unwrap(),
-                pkgs["c2"].files[&rel].layer.unwrap(),
-                pkgs["c3"].files[&rel].layer.unwrap(),
-            ];
-            create_layers.sort_unstable();
-            assert_eq!(create_layers, [1, 3, 5]);
+            assert_eq!(pkgs["c1"].files[&rel].layer, Some(1));
+            assert_eq!(pkgs["c2"].files[&rel].layer, Some(3));
+            assert_eq!(pkgs["c3"].files[&rel].layer, Some(5));
             assert_eq!(pkgs["p2"].files[&rel].layer, Some(2));
             assert_eq!(pkgs["p4"].files[&rel].layer, Some(4));
             assert_eq!(pkgs["p6"].files[&rel].layer, Some(6));
@@ -13024,47 +13007,129 @@ mod tests {
             assert_eq!(pkgs["c1"].files[&rel].layer, Some(3));
             assert_eq!(pkgs["p3"].files[&rel].layer, Some(4));
 
-            // 6d: Converging `super_starts`: `z1(A->B, 0600)` precedes `a3(D->B, 0644)`.
-            std::fs::write(&abs, "// B\n").unwrap();
+            // 6d: Converging recreate chain keeps 0600 bottom overwrite at Layer 1
+            // and leaves zero broken links on the recreate chain.
+            std::fs::write(&abs, "// D3\n").unwrap();
+            let mut pkgs = BTreeMap::new();
+            pkgs.insert(
+                "x".into(),
+                make_rec("x", false, Some("D0"), "D1", None, 0o600),
+            );
+            pkgs.insert("c".into(), make_rec("c", false, None, "D2", None, 0o644));
+            pkgs.insert(
+                "p".into(),
+                make_rec("p", false, Some("D2"), "D1", None, 0o644),
+            );
+            pkgs.insert(
+                "q".into(),
+                make_rec("q", false, Some("D1"), "D3", None, 0o644),
+            );
+            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
+            assert_eq!(pkgs["x"].files[&rel].layer, Some(1));
+            assert_eq!(pkgs["c"].files[&rel].layer, Some(2));
+            assert_eq!(pkgs["p"].files[&rel].layer, Some(3));
+            assert_eq!(pkgs["q"].files[&rel].layer, Some(4));
+
+            // 6e: Interior 0600 overwrite does not steal Create(A) from a later 0644 gap.
+            std::fs::write(&abs, "// C\n").unwrap();
+            let mut pkgs = BTreeMap::new();
+            pkgs.insert(
+                "dead".into(),
+                make_rec("dead", false, Some("X"), "Y", None, 0o644),
+            );
+            pkgs.insert(
+                "p1".into(),
+                make_rec("p1", false, Some("A"), "B", None, 0o600),
+            );
+            pkgs.insert("c1".into(), make_rec("c1", false, None, "A", None, 0o644));
+            pkgs.insert(
+                "p2".into(),
+                make_rec("p2", false, Some("A"), "C", None, 0o644),
+            );
+            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
+            assert_eq!(pkgs["dead"].files[&rel].layer, Some(1));
+            assert_eq!(pkgs["p1"].files[&rel].layer, Some(2));
+            assert_eq!(pkgs["c1"].files[&rel].layer, Some(3));
+            assert_eq!(pkgs["p2"].files[&rel].layer, Some(4));
+
+            // 6f: Default-mode self-loop matching disk_digest stays at top instead of
+            // going below an overwrite whose installed_digest != disk_digest.
+            std::fs::write(&abs, "// A\n").unwrap();
+            let mut pkgs = BTreeMap::new();
+            pkgs.insert(
+                "p1".into(),
+                make_rec("p1", false, Some("A"), "B", None, 0o600),
+            );
+            pkgs.insert("c1".into(), make_rec("c1", false, None, "A", None, 0o644));
+            pkgs.insert(
+                "p2".into(),
+                make_rec("p2", false, Some("A"), "A", None, 0o644),
+            );
+            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
+            assert_eq!(pkgs["p1"].files[&rel].layer, Some(1));
+            assert_eq!(pkgs["c1"].files[&rel].layer, Some(2));
+            assert_eq!(pkgs["p2"].files[&rel].layer, Some(3));
+
+            // 6g: Standalone dead self-loops stay grouped by digest (no interleaving)
+            // and interleaved shadcn self-same gaps stay O(N) during Create placement.
+            std::fs::write(&abs, "// Z\n").unwrap();
             let mut pkgs = BTreeMap::new();
             pkgs.insert(
                 "z1".into(),
-                make_rec("z1", false, Some("A"), "B", None, 0o600),
+                make_rec("z1", false, Some("A"), "A", None, 0o600),
             );
             pkgs.insert(
-                "p2".into(),
-                make_rec("p2", false, Some("B"), "C", None, 0o644),
+                "a1".into(),
+                make_rec("a1", false, Some("B"), "B", None, 0o644),
             );
             pkgs.insert(
-                "a3".into(),
-                make_rec("a3", false, Some("D"), "B", None, 0o644),
+                "z2".into(),
+                make_rec("z2", false, Some("A"), "A", None, 0o644),
             );
             backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
             assert_eq!(pkgs["z1"].files[&rel].layer, Some(1));
-            assert_eq!(pkgs["p2"].files[&rel].layer, Some(2));
-            assert_eq!(pkgs["a3"].files[&rel].layer, Some(3));
+            assert_eq!(pkgs["z2"].files[&rel].layer, Some(2));
+            assert_eq!(pkgs["a1"].files[&rel].layer, Some(3));
 
-            // 6e: Default-mode self-loop goes into later broken consumer gap instead of below 0600.
-            std::fs::write(&abs, "// D2\n").unwrap();
-            let mut pkgs = BTreeMap::new();
-            pkgs.insert(
-                "p03".into(),
-                make_rec("p03", false, Some("D1"), "D0", None, 0o600),
+            let mut perf_pkgs = BTreeMap::new();
+            for i in 0..2_000usize {
+                perf_pkgs.insert(
+                    format!("@t/a-{:04}", i * 2),
+                    make_rec(
+                        &format!("@t/a-{:04}", i * 2),
+                        true,
+                        Some("A"),
+                        "A",
+                        None,
+                        0o644,
+                    ),
+                );
+                perf_pkgs.insert(
+                    format!("@t/b-{:04}", i * 2 + 1),
+                    make_rec(
+                        &format!("@t/b-{:04}", i * 2 + 1),
+                        true,
+                        Some("B"),
+                        "B",
+                        None,
+                        0o644,
+                    ),
+                );
+                perf_pkgs.insert(
+                    format!("@t/ca-{i:04}"),
+                    make_rec(&format!("@t/ca-{i:04}"), true, None, "A", None, 0o644),
+                );
+            }
+            let start = std::time::Instant::now();
+            backfill_layers_for_touched_files(&root, &touched, &mut perf_pkgs, &[], &mut [])
+                .unwrap();
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "interleaved shadcn self-loop + create backfill took {:?}",
+                start.elapsed()
             );
-            pkgs.insert(
-                "p05".into(),
-                make_rec("p05", false, Some("D1"), "D1", None, 0o644),
-            );
-            pkgs.insert(
-                "p07".into(),
-                make_rec("p07", false, Some("D1"), "D2", None, 0o644),
-            );
-            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
-            assert_eq!(pkgs["p03"].files[&rel].layer, Some(1));
-            assert_eq!(pkgs["p05"].files[&rel].layer, Some(2));
-            assert_eq!(pkgs["p07"].files[&rel].layer, Some(3));
 
-            // 6f: `dead_comps` with one large component and 2,000 disconnected singletons runs in O(N log N).
+            // 6h: `dead_comps` with one large component and 2,000 disconnected singletons runs in O(N log N).
             std::fs::write(&abs, "// LIVE\n").unwrap();
             let mut pkgs = BTreeMap::new();
             for i in 0..2_000usize {
