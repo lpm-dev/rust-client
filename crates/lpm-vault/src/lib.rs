@@ -1267,6 +1267,10 @@ pub fn has_existing_keyring_vault_state() -> Result<bool, String> {
     if fallback::has_existing_keyring_vault_files_or_key()? {
         return Ok(true);
     }
+    #[cfg(target_os = "macos")]
+    if keychain::has_existing_macos_keychain_vault_state() {
+        return Ok(true);
+    }
     Ok(crypto::has_existing_keyring_wrapping_key())
 }
 

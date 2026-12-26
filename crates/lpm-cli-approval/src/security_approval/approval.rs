@@ -624,13 +624,10 @@ pub fn record_project_scope_candidate_narrowing(
     Ok(())
 }
 
-pub fn record_strict_committed_project_approvals(
+fn build_strict_committed_project_state(
     project_dir: &Path,
     summary: &super::committed_approvals::CommittedApprovalsSummary,
-    json_output: bool,
-    reviewed_by_prompt: bool,
-    source: ApprovalSource,
-) -> Result<(), LpmError> {
+) -> ApprovedProjectPolicyState {
     let mut bindings = BTreeMap::new();
     for entry in &summary.entries {
         bindings.insert(
@@ -641,14 +638,87 @@ pub fn record_strict_committed_project_approvals(
             },
         );
     }
-    let state = ApprovedProjectPolicyState {
+    ApprovedProjectPolicyState {
         schema_version: APPROVED_PROJECT_STATE_SCHEMA_VERSION,
         updated_at: Timestamp::now(),
         project_root: canonical_project_root(project_dir),
         trusted_dependencies: bindings,
         trusted_scopes: Vec::new(),
         capability_request_hash: None,
-    };
+    }
+}
+
+/// Validates existing signed state and unlock authorization for a strict
+/// committed approval target without persisting any approval files, so callers
+/// syncing multi-member workspaces can preflight every member before writing.
+pub fn preflight_strict_committed_project_approvals(
+    project_dir: &Path,
+    summary: &super::committed_approvals::CommittedApprovalsSummary,
+    json_output: bool,
+    reviewed_by_prompt: bool,
+    source: ApprovalSource,
+) -> Result<(), LpmError> {
+    let state = build_strict_committed_project_state(project_dir, summary);
+    let approved = load_approved_project_policy_state(project_dir)?;
+    if reviewed_by_prompt {
+        return Ok(());
+    }
+    let required_scopes = project_policy_required_scopes(&state, &approved);
+    if required_scopes.is_empty() {
+        return Ok(());
+    }
+    let mut missing_scopes = Vec::new();
+    for scope in &required_scopes {
+        if !has_active_project_unlock(*scope, project_dir, None, &[])? {
+            missing_scopes.push(*scope);
+        }
+    }
+    if missing_scopes.is_empty() {
+        return Ok(());
+    }
+    let message = "project trust or capability state changed outside an LPM-managed approval flow";
+    record_audit_event(
+        AuditRecord::new(
+            "guarded-attempt",
+            false,
+            missing_scopes
+                .iter()
+                .map(|scope| scope.as_str().to_string())
+                .collect(),
+        )
+        .project_root(canonical_project_root(project_dir))
+        .source(source)
+        .detail(message),
+    );
+    if matches!(source, ApprovalSource::CliFlag) && !is_automation(json_output) {
+        for scope in &missing_scopes {
+            prompt_for_unlock(
+                *scope,
+                project_dir,
+                DEFAULT_UNLOCK_TTL_SECS,
+                None,
+                &[],
+                message,
+            )?;
+        }
+        Ok(())
+    } else {
+        Err(approval_required_for_scopes(
+            message,
+            &missing_scopes,
+            Some(canonical_project_root(project_dir)),
+        ))
+    }
+}
+
+pub fn record_strict_committed_project_approvals(
+    project_dir: &Path,
+    summary: &super::committed_approvals::CommittedApprovalsSummary,
+    json_output: bool,
+    reviewed_by_prompt: bool,
+    source: ApprovalSource,
+) -> Result<(), LpmError> {
+    let state = build_strict_committed_project_state(project_dir, summary);
     if reviewed_by_prompt {
         let approved = load_approved_project_policy_state(project_dir)?;
         let required_scopes = project_policy_required_scopes(&state, &approved);

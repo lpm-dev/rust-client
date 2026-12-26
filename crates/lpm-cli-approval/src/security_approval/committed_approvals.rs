@@ -1,5 +1,5 @@
 use super::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const COMMITTED_MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -11,10 +11,10 @@ pub struct CommittedApprovalScope {
     pub managed_policy_allowed: bool,
     pub locked_integrities: Arc<HashSet<(String, String, String)>>,
     /// When `Some`, the workspace-wide manifest hash was already validated
-    /// upfront across root + all declared members; individual member checks
-    /// must still validate their own strict entries + lockfile SRI, and only
-    /// project dirs in this set skip per-member hash equality.
-    pub prevalidated_workspace_dirs: Option<Arc<HashSet<PathBuf>>>,
+    /// upfront across root + all declared members; maps each canonical project
+    /// directory to its upfront-validated `manifest_hash` so member validation
+    /// still rejects mid-install manifest mutations.
+    pub prevalidated_workspace_dirs: Option<Arc<HashMap<PathBuf, String>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -344,7 +344,7 @@ pub fn validate_workspace_committed_approvals_for_scope(
 
     let mut importers: BTreeMap<String, Vec<CommittedApprovalEntry>> = BTreeMap::new();
     let mut all_entries = Vec::new();
-    let mut validated_dirs = HashSet::new();
+    let mut validated_dirs = HashMap::new();
 
     let mut targets: Vec<(String, PathBuf)> = Vec::with_capacity(member_dirs.len() + 1);
     targets.push((".".to_string(), root_dir.to_path_buf()));
@@ -352,12 +352,13 @@ pub fn validate_workspace_committed_approvals_for_scope(
 
     let mut per_dir_scope = scope.clone();
     per_dir_scope.expected_manifest_hash = None;
+    per_dir_scope.prevalidated_workspace_dirs = None;
 
     for (rel, dir) in &targets {
         let current = current_project_policy_state(dir)?;
         let summary = validate_committed_approvals_state_for_scope(dir, &current, &per_dir_scope)?;
         let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        validated_dirs.insert(canon);
+        validated_dirs.insert(canon, summary.manifest_hash.clone());
         all_entries.extend(summary.entries.iter().cloned());
         importers.insert(rel.clone(), summary.entries);
     }
@@ -448,16 +449,19 @@ pub(super) fn validate_committed_approvals_state_for_scope(
     }
 
     let manifest_hash = hash_committed_entries(&entries);
-    let covered_by_workspace_prevalidation = scope
-        .prevalidated_workspace_dirs
-        .as_ref()
-        .is_some_and(|dirs| {
-            let canon =
-                std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
-            dirs.contains(&canon)
-        });
-    if !covered_by_workspace_prevalidation
-        && let Some(expected) = &scope.expected_manifest_hash
+    let prevalidated_dir_hash = scope.prevalidated_workspace_dirs.as_ref().and_then(|dirs| {
+        let canon =
+            std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        dirs.get(&canon)
+    });
+    if let Some(expected_member_hash) = prevalidated_dir_hash {
+        if *expected_member_hash != manifest_hash {
+            return Err(LpmError::Config(format!(
+                "committed approval manifest hash mismatch for {}: expected `{expected_member_hash}`, computed `{manifest_hash}`",
+                project_dir.display()
+            )));
+        }
+    } else if let Some(expected) = &scope.expected_manifest_hash
         && *expected != manifest_hash
     {
         return Err(LpmError::Config(format!(
@@ -681,5 +685,138 @@ mod tests {
             );
             validate_committed_approvals_for_scope(&project, &matching_scope(None)).unwrap();
         });
+    }
+
+    #[test]
+    fn workspace_prevalidation_rejects_mid_install_member_manifest_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        let member_a = root.join("packages/a");
+        std::fs::create_dir_all(&member_a).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        write_strict_manifest(&member_a);
+
+        let second_sri = "sha512-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==";
+        let mut locked = HashSet::new();
+        locked.insert((
+            "native-addon".to_string(),
+            "1.2.3".to_string(),
+            VALID_SRI.to_string(),
+        ));
+        locked.insert((
+            "other-addon".to_string(),
+            "2.0.0".to_string(),
+            second_sri.to_string(),
+        ));
+
+        with_test_env(temp.path(), || {
+            let members = vec![("packages/a".to_string(), member_a.clone())];
+            let (ws_summary, _) = inspect_workspace_committed_approvals(&root, &members).unwrap();
+            let mut scope = CommittedApprovalScope {
+                explicit_cli_opt_in: true,
+                expected_manifest_hash: Some(ws_summary.manifest_hash),
+                managed_policy_allowed: false,
+                locked_integrities: Arc::new(locked),
+                prevalidated_workspace_dirs: None,
+            };
+            validate_workspace_committed_approvals_for_scope(&root, &members, &mut scope).unwrap();
+
+            // Unchanged member passes per-member validation under workspace scope.
+            validate_committed_approvals_for_scope(&member_a, &scope).unwrap();
+
+            // Mutating member_a's package.json after upfront validation (even to another
+            // lockfile-matching strict entry) must be rejected by per-dir manifest hash check.
+            std::fs::write(
+                member_a.join("package.json"),
+                format!(
+                    r#"{{
+  "name": "ci-demo",
+  "version": "1.0.0",
+  "lpm": {{
+    "trustedDependencies": {{
+      "native-addon@1.2.3": {{
+        "integrity": "{VALID_SRI}",
+        "scriptHash": "{VALID_SCRIPT_HASH}"
+      }},
+      "other-addon@2.0.0": {{
+        "integrity": "{second_sri}",
+        "scriptHash": "{VALID_SCRIPT_HASH}"
+      }}
+    }}
+  }}
+}}"#
+                ),
+            )
+            .unwrap();
+            let err = validate_committed_approvals_for_scope(&member_a, &scope).unwrap_err();
+            assert!(
+                err.to_string().contains("manifest hash mismatch"),
+                "expected per-dir manifest hash mismatch after mid-install edit, got: {err}"
+            );
+        });
+    }
+
+    #[test]
+    fn preflight_strict_committed_approvals_rejects_unapproved_second_member_without_persisting_first()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let member_a = temp.path().join("packages/a");
+        let member_b = temp.path().join("packages/b");
+        std::fs::create_dir_all(&member_a).unwrap();
+        std::fs::create_dir_all(&member_b).unwrap();
+        write_strict_manifest(&member_a);
+        write_strict_manifest(&member_b);
+
+        // Unlock member_a only; member_b has no active unlock.
+        with_test_env(temp.path(), || {
+            crate::security_approval::unlock_scopes_command(
+                "trust-bulk-approve",
+                &[ApprovalScope::TrustBulkApprove],
+                &member_a,
+                UnlockTtl::from_secs(300).unwrap(),
+                true,
+                None,
+                &[],
+            )
+            .unwrap();
+        });
+
+        // Unattended (--json, no interactive native approval) preflight passes member_a
+        // and rejects member_b before any approval state is persisted.
+        let _unattended =
+            crate::security_approval::test_support::test_env_answering(temp.path(), None);
+        let summary_a = inspect_project_committed_approvals(&member_a).unwrap();
+        let summary_b = inspect_project_committed_approvals(&member_b).unwrap();
+
+        crate::security_approval::preflight_strict_committed_project_approvals(
+            &member_a,
+            &summary_a,
+            true,
+            false,
+            ApprovalSource::CliFlag,
+        )
+        .expect("unlocked member_a passes preflight");
+        let err = crate::security_approval::preflight_strict_committed_project_approvals(
+            &member_b,
+            &summary_b,
+            true,
+            false,
+            ApprovalSource::CliFlag,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+
+        // Neither member_a nor member_b should have persisted project approvals.
+        let approved_a = load_approved_project_policy_state(&member_a).unwrap();
+        let approved_b = load_approved_project_policy_state(&member_b).unwrap();
+        assert!(
+            approved_a.trusted_dependencies.is_empty(),
+            "preflight must not persist approvals for earlier members before all members pass"
+        );
+        assert!(approved_b.trusted_dependencies.is_empty());
     }
 }

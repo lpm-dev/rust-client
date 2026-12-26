@@ -70,6 +70,7 @@ pub use approval::{
     resolve_runtime_trust_policy, resolve_runtime_trust_policy_ignore_after,
 };
 pub use approval::{
+    preflight_strict_committed_project_approvals,
     record_project_trust_candidate_authorized_from_managed_flow,
     record_strict_committed_project_approvals,
 };

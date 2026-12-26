@@ -26,15 +26,18 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
 fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
     use std::io::IsTerminal as _;
 
-    let resolved =
-        lpm_common::key_storage::resolve_key_storage().map_err(LpmError::SecurityApprovalStore)?;
     let file_allowed = lpm_common::key_storage::use_file_key_storage_checked()
+        .map_err(LpmError::SecurityApprovalStore)?;
+    let config_persists_file = lpm_common::key_storage::config_persists_file_key_storage()
         .map_err(LpmError::SecurityApprovalStore)?;
     let managed_allows = lpm_common::key_storage::managed_policy_file_key_storage_setting()
         .map_err(LpmError::SecurityApprovalStore)?
         == Some(true);
-    let file_key_storage_persisted = file_allowed
-        && (resolved.source == lpm_common::key_storage::KeyStorageSource::Config || managed_allows);
+    let file_key_storage_persisted = headless_linux_file_key_storage_persisted(
+        file_allowed,
+        config_persists_file,
+        managed_allows,
+    );
     let pkexec_cmd = linux_native_auth_command(PKEXEC_PATHS);
     let interactive_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let automated = super::helpers::is_automation(false);
@@ -49,6 +52,15 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
     }
 
     run_native_auth_command(pkexec_cmd?)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn headless_linux_file_key_storage_persisted(
+    file_allowed: bool,
+    config_persists_file: bool,
+    managed_allows: bool,
+) -> bool {
+    file_allowed && (config_persists_file || managed_allows)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -831,7 +843,7 @@ mod windows_runtime_apartment_tests {
 
 #[cfg(test)]
 mod headless_linux_tty_tests {
-    use super::should_use_headless_linux_tty_prompt;
+    use super::{headless_linux_file_key_storage_persisted, should_use_headless_linux_tty_prompt};
 
     #[test]
     fn headless_tty_prompt_requires_persisted_file_key_storage_no_pkexec_and_interactive_tty() {
@@ -854,5 +866,17 @@ mod headless_linux_tty_tests {
             !should_use_headless_linux_tty_prompt(true, false, true, true),
             "CI/automation mode must fail closed"
         );
+    }
+
+    #[test]
+    fn persisted_config_file_mode_remains_enabled_when_env_also_sets_file_mode() {
+        assert!(headless_linux_file_key_storage_persisted(true, true, false));
+        assert!(headless_linux_file_key_storage_persisted(true, false, true));
+        assert!(!headless_linux_file_key_storage_persisted(
+            true, false, false
+        ));
+        assert!(!headless_linux_file_key_storage_persisted(
+            false, true, true
+        ));
     }
 }

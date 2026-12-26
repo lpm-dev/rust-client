@@ -1065,22 +1065,20 @@ fn add_security_entries(
             DEFAULT_SOURCE,
         )
     };
-    let (effective_key_storage, effective_key_storage_source) = if candidate_key_storage
-        == lpm_common::key_storage::KeyStorageMode::File
-        && !lpm_common::key_storage::managed_policy_allows_file_key_storage()
-            .map_err(LpmError::Config)?
-    {
-        (
-            lpm_common::key_storage::KeyStorageMode::Keyring,
-            "managed security policy",
-        )
-    } else {
-        (candidate_key_storage, candidate_key_storage_source)
-    };
+    if candidate_key_storage == lpm_common::key_storage::KeyStorageMode::File {
+        let root = match global_path.parent() {
+            Some(dir) => lpm_common::LpmRoot::from_dir(dir.to_path_buf()),
+            None => lpm_common::LpmRoot::from_env()?,
+        };
+        lpm_common::key_storage::check_file_key_storage_allowed_for_root(&root)
+            .map_err(LpmError::Config)?;
+        lpm_common::key_storage::check_file_key_storage_platform_policy()
+            .map_err(LpmError::Config)?;
+    }
     entries.push(EffectiveConfigEntry::new(
         lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY,
-        effective_key_storage.as_str(),
-        effective_key_storage_source,
+        candidate_key_storage.as_str(),
+        candidate_key_storage_source,
         GROUP_SECURITY,
     ));
 

@@ -206,6 +206,17 @@ fn open(
     Ok(sealed)
 }
 
+pub(super) fn verify_sealed_marker_with_key(
+    key: &[u8; 32],
+    vault_id: &str,
+    sealed: Vec<u8>,
+) -> bool {
+    let marker = CompanionAccount::Marker {
+        vault_id: vault_id.to_owned(),
+    };
+    open(key, &marker, sealed).is_ok()
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     hex::encode(sha2::Sha256::digest(bytes))
@@ -443,9 +454,14 @@ impl<'directory> FileCompanion<'directory> {
         folder.entry_exists(&entry_name(account))
     }
 
-    fn data_key(&self) -> Result<[u8; 32], String> {
-        super::load_data_key_with_store_unlocked(self.directory, &super::KeyringNativeDataKeyStore)
-            .map(|key| key.bytes)
+    fn data_key(&self, vault_id: Option<&str>, create: bool) -> Result<[u8; 32], String> {
+        super::load_data_key_with_store_unlocked_for_vault(
+            self.directory,
+            &super::KeyringNativeDataKeyStore,
+            vault_id,
+            create,
+        )
+        .map(|key| key.bytes)
     }
 
     fn folder(&self, vault_id: &str) -> Result<Option<VaultStorageDirectory>, String> {
@@ -502,7 +518,7 @@ impl<'directory> FileCompanion<'directory> {
         journal: &FileJournal,
         stage: Option<&VaultStorageDirectory>,
     ) -> Result<(), RecoveryError> {
-        let key = self.data_key()?;
+        let key = self.data_key(Some(vault_id), false)?;
         let mut changes: Vec<(String, Option<Vec<u8>>)> = Vec::new();
         for (index, operation) in journal.operations.iter().enumerate() {
             let PhysicalTarget::Companion { account, .. } =
@@ -730,7 +746,7 @@ impl<'directory> FileCompanion<'directory> {
         if payload > MAX_TRANSACTION_PAYLOAD_BYTES {
             return Err("an env file transaction writes too many bytes".to_owned());
         }
-        let key = self.data_key()?;
+        let key = self.data_key(Some(vault_id), true)?;
         if checked {
             let companion: Vec<(String, Option<Vec<u8>>)> = changes
                 .iter()
@@ -973,7 +989,7 @@ impl LifecycleStore for FileCompanion<'_> {
         let Some(sealed) = self.read_sealed(&folder, &entry_name(account))? else {
             return Ok(None);
         };
-        let key = self.data_key()?;
+        let key = self.data_key(Some(account.vault_id()), false)?;
         open(&key, account, sealed).map(Some)
     }
 
@@ -1040,7 +1056,7 @@ impl CompanionBackend for FileCompanion<'_> {
             }
             Some(Ok(sealed)) => sealed,
         };
-        let key = self.data_key()?;
+        let key = self.data_key(Some(account.vault_id()), false)?;
         Ok(match open(&key, account, sealed) {
             Ok(bytes) => Checked::Present(zeroize::Zeroizing::new(bytes)),
             Err(reason) => Checked::Unreadable(reason),
@@ -1222,7 +1238,7 @@ pub(crate) fn any_project_protected_readonly() -> Result<bool, String> {
             Err(_) => return Ok(true),
         };
         if cached_key.is_none() {
-            match super::load_data_key_readonly_no_cache(&directory) {
+            match super::load_data_key_readonly_no_cache(&directory, Some(&vault_id)) {
                 Ok(Some(key)) => cached_key = Some(key),
                 Ok(None) | Err(_) => return Ok(true),
             }
@@ -1533,7 +1549,7 @@ pub(crate) fn read_marker_protection_unlocked(
         }
         Err(error) => return crate::ProjectMarkerProtection::Damaged(error),
     };
-    let key = match super::load_data_key_readonly_no_cache(directory) {
+    let key = match super::load_data_key_readonly_no_cache(directory, Some(vault_id)) {
         Ok(Some(key)) => key,
         Ok(None) => {
             return crate::ProjectMarkerProtection::Damaged(
@@ -1912,7 +1928,9 @@ pub(crate) fn review_companion_data_unlocked(
         let unreadable = match sealed {
             None => None,
             Some(Err(over)) => Some(over.describe("companion entry")),
-            Some(Ok(sealed)) => open(&companion.data_key()?, &marker, sealed).err(),
+            Some(Ok(sealed)) => {
+                open(&companion.data_key(Some(vault_id), false)?, &marker, sealed).err()
+            }
         };
         if let Some(error) = unreadable {
             return discard_or_vault_only(&companion, error);
@@ -2016,7 +2034,11 @@ impl FileCompanion<'_> {
             MAX_SEALED_ENTRY_BYTES,
         )?;
         if let Some(Ok(sealed)) = sealed
-            && let Ok(bytes) = open(&self.data_key()?, &marker_account, sealed)
+            && let Ok(bytes) = open(
+                &self.data_key(Some(vault_id), false)?,
+                &marker_account,
+                sealed,
+            )
         {
             match crate::companion::marker::Marker::parse(vault_id, &bytes) {
                 Ok(parsed) => {

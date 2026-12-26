@@ -4101,8 +4101,33 @@ fn member_level_lpm_toml_emits_deprecation_warning_pointing_to_workspace_root() 
 fn config_set_key_storage_file_persists_and_enforces_managed_policy_and_anti_downgrade() {
     let project = TempProject::empty(r#"{"name":"key-storage-test","version":"1.0.0"}"#);
 
-    let set_file = lpm(&project)
-        .env_remove("LPM_KEY_STORAGE")
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let rejected = lpm(&project)
+            .env_remove("LPM_KEY_STORAGE")
+            .env_remove("LPM_SECURITY_POLICY_PATH")
+            .args(["config", "set", "key-storage", "file"])
+            .output()
+            .expect("run lpm config set key-storage file without managed policy");
+        assert!(
+            !rejected.status.success(),
+            "macOS/Windows must reject key-storage=file without managed allow-file-key-storage=true"
+        );
+        let rejected_err = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            rejected_err.contains("allow-file-key-storage = true"),
+            "expected managed policy requirement diagnostic, got:\n{rejected_err}"
+        );
+    }
+
+    let allow_policy_path = project.path().join("allow-file-policy.toml");
+    std::fs::write(&allow_policy_path, "allow-file-key-storage = true\n").unwrap();
+
+    let mut set_file_cmd = lpm(&project);
+    set_file_cmd.env_remove("LPM_KEY_STORAGE");
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    set_file_cmd.env("LPM_SECURITY_POLICY_PATH", &allow_policy_path);
+    let set_file = set_file_cmd
         .args(["config", "set", "key-storage", "file"])
         .output()
         .expect("run lpm config set key-storage file");
@@ -4119,8 +4144,11 @@ fn config_set_key_storage_file_persists_and_enforces_managed_policy_and_anti_dow
         "file"
     );
 
-    let list_from_cfg = lpm(&project)
-        .env_remove("LPM_KEY_STORAGE")
+    let mut list_from_cfg_cmd = lpm(&project);
+    list_from_cfg_cmd.env_remove("LPM_KEY_STORAGE");
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    list_from_cfg_cmd.env("LPM_SECURITY_POLICY_PATH", &allow_policy_path);
+    let list_from_cfg = list_from_cfg_cmd
         .args(["config", "list", "--json"])
         .output()
         .expect("list config after setting key-storage");
@@ -4150,7 +4178,8 @@ fn config_set_key_storage_file_persists_and_enforces_managed_policy_and_anti_dow
     assert_eq!(env_entry["value"], serde_json::json!("keyring"));
     assert_eq!(env_entry["source"], serde_json::json!("LPM_KEY_STORAGE"));
 
-    // Managed policy forbidding file key storage must block setting key-storage=file.
+    // Managed policy forbidding file key storage must block setting key-storage=file and
+    // make `lpm config list` hard-error rather than claiming a silent fallback.
     let policy_project = TempProject::empty(r#"{"name":"policy-forbid","version":"1.0.0"}"#);
     let policy_path = policy_project.path().join("managed-policy.toml");
     std::fs::write(&policy_path, "allow-file-key-storage = false\n").unwrap();
@@ -4167,6 +4196,16 @@ fn config_set_key_storage_file_persists_and_enforces_managed_policy_and_anti_dow
     assert!(
         forbidden_err.contains("allow-file-key-storage"),
         "expected managed policy refusal message, got:\n{forbidden_err}"
+    );
+    let forbidden_list = lpm(&policy_project)
+        .env("LPM_SECURITY_POLICY_PATH", &policy_path)
+        .env("LPM_KEY_STORAGE", "file")
+        .args(["config", "list", "--json"])
+        .output()
+        .expect("list config under forbidding managed policy");
+    assert!(
+        !forbidden_list.status.success(),
+        "lpm config list must hard-error when file key-storage is forbidden by managed policy"
     );
 
     // Anti-downgrade: an LPM home with a keyring sticky marker must reject switching to file.

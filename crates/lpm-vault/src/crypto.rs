@@ -96,7 +96,15 @@ pub(crate) fn has_existing_keyring_wrapping_key() -> bool {
     if force_file_wrapping_key() {
         return false;
     }
-    matches!(try_read_wrapping_key_from_keyring(), Ok(Some(_)))
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_keychain::item_exists_non_interactive(&vault_key_service(), VAULT_KEY_ACCOUNT)
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        matches!(try_read_wrapping_key_from_keyring(), Ok(Some(_)))
+    }
 }
 
 fn get_or_create_wrapping_key_unlocked(
@@ -146,7 +154,16 @@ fn get_or_insert_wrapping_key_in_keyring(candidate: &[u8; 32]) -> Result<[u8; 32
         VAULT_KEY_ACCOUNT,
         &encoded,
     )?;
-    decode_wrapping_key(&stored)
+    let key = decode_wrapping_key(&stored)?;
+    if !force_file_wrapping_key()
+        && let Ok(root) = lpm_common::LpmRoot::from_env()
+    {
+        let _ = lpm_common::key_storage::record_sticky_mode(
+            &root,
+            lpm_common::key_storage::KeyStorageMode::Keyring,
+        );
+    }
+    Ok(key)
 }
 
 fn force_file_wrapping_key() -> bool {
@@ -176,7 +193,16 @@ fn try_read_wrapping_key_from_keyring() -> Result<Option<[u8; 32]>, String> {
         }
     };
 
-    Ok(Some(decode_wrapping_key(&hex_key)?))
+    let key = decode_wrapping_key(&hex_key)?;
+    if !force_file_wrapping_key()
+        && let Ok(root) = lpm_common::LpmRoot::from_env()
+    {
+        let _ = lpm_common::key_storage::record_sticky_mode(
+            &root,
+            lpm_common::key_storage::KeyStorageMode::Keyring,
+        );
+    }
+    Ok(Some(key))
 }
 
 fn decode_wrapping_key(encoded: &str) -> Result<[u8; 32], String> {

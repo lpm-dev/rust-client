@@ -1265,6 +1265,20 @@ pub async fn run_sync_committed(
     };
     for (target_dir, target_manifest_text, target_summary) in &target_summaries {
         let target_pkg_json = target_dir.join("package.json");
+        ensure_manifest_unchanged(&target_pkg_json, target_manifest_text)?;
+        crate::security_approval::preflight_strict_committed_project_approvals(
+            target_dir,
+            target_summary,
+            json_output,
+            reviewed_by_prompt,
+            source,
+        )?;
+    }
+    for (target_dir, target_manifest_text, _) in &target_summaries {
+        ensure_manifest_unchanged(&target_dir.join("package.json"), target_manifest_text)?;
+    }
+    for (target_dir, target_manifest_text, target_summary) in &target_summaries {
+        let target_pkg_json = target_dir.join("package.json");
         crate::commands::install::workspace_lockfile::scope_member_project_mutation(
             target_dir,
             async {

@@ -3153,15 +3153,33 @@ async fn async_main(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
             );
-            let committed_scope = build_committed_approval_scope(
+            let mut committed_scope = build_committed_approval_scope(
                 &cwd,
                 trust_committed_approvals,
                 trust_manifest_hash.as_deref(),
             )?;
-            if let Some(scope) = committed_scope.as_ref()
+            if let Some(scope) = committed_scope.as_mut()
                 && scope.explicit_cli_opt_in
             {
-                security_approval::validate_committed_approvals_for_scope(&cwd, scope)?;
+                let is_workspace_root = match lpm_workspace::find_workspace_root(&cwd) {
+                    Ok(Some(root)) => lpm_workspace::is_same_directory(&root, &cwd),
+                    Ok(None) => false,
+                    Err(error) => {
+                        return Err(lpm_common::LpmError::Workspace(format!(
+                            "failed to inspect workspace layout before running `lpm rebuild`: {error}"
+                        )));
+                    }
+                };
+                if is_workspace_root {
+                    let member_dirs = discover_workspace_member_dirs(&cwd)?;
+                    security_approval::validate_workspace_committed_approvals_for_scope(
+                        &cwd,
+                        &member_dirs,
+                        scope,
+                    )?;
+                } else {
+                    security_approval::validate_committed_approvals_for_scope(&cwd, scope)?;
+                }
             }
             // engines.* enforcement: rebuild executes lifecycle scripts
             // under the project's engine constraints, so the gate runs

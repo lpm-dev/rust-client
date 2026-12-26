@@ -61,6 +61,42 @@ fn random_signing_secret() -> [u8; SIGNING_SECRET_BYTES] {
 static SIGNING_SECRET_CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
     std::sync::OnceLock::new();
 
+fn has_keyring_signing_secret_with(
+    account: &str,
+    earlier: Option<&str>,
+    mut read_secret: impl FnMut(&str) -> Result<Vec<u8>, SigningSecretReadError>,
+) -> bool {
+    if read_secret(account).is_ok() {
+        return true;
+    }
+    earlier
+        .filter(|earlier| *earlier != account)
+        .is_some_and(|earlier| read_secret(earlier).is_ok())
+}
+
+fn has_keyring_signing_secret() -> bool {
+    if force_file_audit_head_backend() {
+        return false;
+    }
+    let Ok(account) = keyring_account(KEYRING_ACCOUNT) else {
+        return false;
+    };
+    let earlier = earlier_keyring_account(
+        KEYRING_ACCOUNT,
+        std::env::var_os("LPM_HOME").as_deref(),
+        dirs::home_dir().as_deref(),
+    );
+    has_keyring_signing_secret_with(&account, earlier.as_deref(), read_keyring_signing_secret)
+}
+
+fn sticky_mode_is_file() -> bool {
+    lpm_common::LpmRoot::from_env().ok().and_then(|root| {
+        lpm_common::key_storage::read_sticky_mode(&root)
+            .ok()
+            .flatten()
+    }) == Some(lpm_common::key_storage::KeyStorageMode::File)
+}
+
 fn use_file_signing_secret_backend() -> Result<bool, SigningSecretReadError> {
     if force_file_audit_head_backend() {
         return Ok(true);
@@ -70,33 +106,22 @@ fn use_file_signing_secret_backend() -> Result<bool, SigningSecretReadError> {
     {
         return Ok(false);
     }
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        let managed_allows = lpm_common::key_storage::managed_policy_file_key_storage_setting()
-            .map_err(SigningSecretReadError::Unavailable)?;
-        if managed_allows != Some(true) {
-            return Err(SigningSecretReadError::Unavailable(
-                "file-backed security approval signing secrets are disabled on macOS and Windows unless explicitly permitted by managed security policy (`allow-file-key-storage = true`)"
-                    .to_string(),
-            ));
-        }
-    }
+    lpm_common::key_storage::check_file_key_storage_platform_policy()
+        .map_err(SigningSecretReadError::Unavailable)?;
     let secret_path =
         signing_secret_path().map_err(|e| SigningSecretReadError::Unavailable(e.to_string()))?;
-    if !secret_path.try_exists().unwrap_or(false) {
-        if has_existing_signed_security_state()
-            .map_err(|e| SigningSecretReadError::Unavailable(e.to_string()))?
-        {
+    let has_signed_state = has_existing_signed_security_state()
+        .map_err(|e| SigningSecretReadError::Unavailable(e.to_string()))?;
+    if has_signed_state {
+        if !secret_path.try_exists().unwrap_or(false) {
             return Err(SigningSecretReadError::Unavailable(
                 "refusing to switch signing secret to file mode while existing signed security state exists without a file signing secret; unlock the OS keyring or run `lpm security repair`"
                     .to_string(),
             ));
         }
-        if let Ok(account) = keyring_account(KEYRING_ACCOUNT)
-            && read_keyring_signing_secret(&account).is_ok()
-        {
+        if !sticky_mode_is_file() && has_keyring_signing_secret() {
             return Err(SigningSecretReadError::Unavailable(
-                "refusing to switch signing secret to file mode while a signing secret already exists in the OS keyring"
+                "refusing to switch signing secret to file mode while existing signed security state and a signing secret in the OS keyring both exist; unlock the OS keyring or run `lpm security repair`"
                     .to_string(),
             ));
         }
@@ -446,6 +471,24 @@ fn parse_signed_json_file(path: &Path) -> Result<Option<ParsedSignedJson>, LpmEr
     }))
 }
 
+fn read_signed_json_with_secret<T>(path: &Path, secret: &[u8]) -> Result<Option<T>, LpmError>
+where
+    T: for<'de> Deserialize<'de> + Serialize,
+{
+    let Some(parsed) = parse_signed_json_file(path)? else {
+        return Ok(None);
+    };
+    if !verify_payload_value_with_secret(&parsed.payload, &parsed.signature, secret)? {
+        return Err(signed_state_file_error(
+            path,
+            "failed signature verification",
+        ));
+    }
+    let envelope: SignedEnvelope<T> = serde_json::from_value(parsed.parsed)
+        .map_err(|e| signed_state_file_error(path, format!("has invalid payload: {e}")))?;
+    Ok(Some(envelope.payload))
+}
+
 pub(super) fn read_signed_json<T>(path: &Path) -> Result<Option<T>, LpmError>
 where
     T: for<'de> Deserialize<'de> + Serialize,
@@ -510,13 +553,13 @@ pub fn has_existing_signed_security_state() -> Result<bool, LpmError> {
 }
 
 pub fn has_existing_keyring_signed_security_state() -> Result<bool, LpmError> {
-    if has_existing_signed_security_state()? && !signing_secret_path()?.try_exists()? {
+    if !has_existing_signed_security_state()? {
+        return Ok(false);
+    }
+    if !signing_secret_path()?.try_exists()? {
         return Ok(true);
     }
-    if !force_file_audit_head_backend()
-        && let Ok(account) = keyring_account(KEYRING_ACCOUNT)
-        && read_keyring_signing_secret(&account).is_ok()
-    {
+    if !sticky_mode_is_file() && has_keyring_signing_secret() {
         return Ok(true);
     }
     Ok(false)
@@ -722,6 +765,35 @@ pub fn repair_security_state() -> Result<SecurityRepairReport, LpmError> {
     lpm_common::with_exclusive_lock(audit_lock_path()?, repair_security_state_locked)
 }
 
+fn explicit_file_mode_allowed_for_repair() -> bool {
+    !force_file_audit_head_backend()
+        && lpm_common::key_storage::use_file_key_storage_checked().unwrap_or(false)
+        && lpm_common::key_storage::check_file_key_storage_platform_policy().is_ok()
+}
+
+fn resolve_repair_secret_with(
+    stored: Result<Vec<u8>, SigningSecretReadError>,
+    force_file_backend: bool,
+    file_secret_exists: bool,
+    explicit_file_mode_allowed: bool,
+    keychain_fallback: impl FnOnce() -> Result<Vec<u8>, SigningSecretReadError>,
+) -> Result<Vec<u8>, SigningSecretReadError> {
+    match stored {
+        Ok(secret) => Ok(secret),
+        Err(SigningSecretReadError::Unavailable(_))
+            if !force_file_backend && !file_secret_exists =>
+        {
+            match keychain_fallback() {
+                Err(SigningSecretReadError::Unavailable(_)) if explicit_file_mode_allowed => {
+                    Err(SigningSecretReadError::Missing)
+                }
+                other => other,
+            }
+        }
+        other => other,
+    }
+}
+
 fn repair_security_state_locked() -> Result<SecurityRepairReport, LpmError> {
     let security_dir = security_dir()?;
     let paths = signed_security_state_paths()?;
@@ -735,22 +807,23 @@ fn repair_security_state_locked() -> Result<SecurityRepairReport, LpmError> {
     }
 
     let bypass_path = firewall_bypass_path()?;
-    let repair_secret = match stored_signing_secret() {
-        Ok(secret) => Ok(secret),
-        Err(SigningSecretReadError::Unavailable(_))
-            if !force_file_audit_head_backend() && !signing_secret_path()?.try_exists()? =>
-        {
-            stored_keychain_signing_secret()
-        }
-        other => other,
-    };
+    let repair_secret = resolve_repair_secret_with(
+        stored_signing_secret(),
+        force_file_audit_head_backend(),
+        signing_secret_path()?.try_exists()?,
+        explicit_file_mode_allowed_for_repair(),
+        stored_keychain_signing_secret,
+    );
     match repair_secret {
         Ok(secret) => {
             for path in paths {
                 let reason = match signed_json_unverified_reason(&path, &secret)? {
                     Some(reason) => Some(reason),
-                    None if path == bypass_path => read_signed_json::<serde_json::Value>(&path)?
-                        .and_then(super::firewall_bypass::firewall_bypass_store_quarantine_reason),
+                    None if path == bypass_path => {
+                        read_signed_json_with_secret::<serde_json::Value>(&path, &secret)?.and_then(
+                            super::firewall_bypass::firewall_bypass_store_quarantine_reason,
+                        )
+                    }
                     None => None,
                 };
                 if let Some(reason) = reason {
@@ -765,7 +838,7 @@ fn repair_security_state_locked() -> Result<SecurityRepairReport, LpmError> {
             let head_path = audit_head_path()?;
             let log_path = super::paths::audit_log_path()?;
             if audit_reason.is_none()
-                && let Some(head) = read_signed_json::<AuditHead>(&head_path)?
+                && let Some(head) = read_signed_json_with_secret::<AuditHead>(&head_path, &secret)?
             {
                 let (tail, count) = super::audit::read_audit_log_tail(&log_path)?;
                 if head.last_entry_hash != tail.as_deref().unwrap_or_default()
@@ -843,5 +916,95 @@ mod tests {
             ),
             Some(digest(home_lpm))
         );
+    }
+
+    #[test]
+    fn keyring_signing_secret_check_includes_earlier_keyring_account() {
+        let mut checked = Vec::new();
+        let found = has_keyring_signing_secret_with("current-acct", Some("earlier-acct"), |acct| {
+            checked.push(acct.to_owned());
+            if acct == "earlier-acct" {
+                Ok(vec![0xAB; SIGNING_SECRET_BYTES])
+            } else {
+                Err(SigningSecretReadError::Missing)
+            }
+        });
+        assert!(found);
+        assert_eq!(checked, vec!["current-acct", "earlier-acct"]);
+    }
+
+    #[test]
+    fn repair_secret_resolution_treats_unavailable_keyring_as_missing_in_explicit_file_mode_only() {
+        let err = resolve_repair_secret_with(
+            Err(SigningSecretReadError::Unavailable(
+                "missing file secret".to_string(),
+            )),
+            false,
+            false,
+            true,
+            || {
+                Err(SigningSecretReadError::Unavailable(
+                    "D-Bus unavailable".to_string(),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, SigningSecretReadError::Missing));
+
+        let locked = resolve_repair_secret_with(
+            Err(SigningSecretReadError::Unavailable(
+                "anti-downgrade".to_string(),
+            )),
+            false,
+            false,
+            false,
+            || {
+                Err(SigningSecretReadError::Unavailable(
+                    "keyring locked".to_string(),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(locked, SigningSecretReadError::Unavailable(_)));
+
+        let recovered = resolve_repair_secret_with(
+            Err(SigningSecretReadError::Unavailable(
+                "anti-downgrade".to_string(),
+            )),
+            false,
+            false,
+            false,
+            || Ok(vec![0x42; SIGNING_SECRET_BYTES]),
+        )
+        .unwrap();
+        assert_eq!(recovered, vec![0x42; SIGNING_SECRET_BYTES]);
+    }
+
+    #[test]
+    fn read_signed_json_with_secret_verifies_without_reloading_backend_secret() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("audit-head.json");
+        let secret = vec![0x5Au8; SIGNING_SECRET_BYTES];
+        let payload = AuditHead {
+            schema_version: 1,
+            entry_count: 3,
+            last_entry_hash: "abc123".to_string(),
+            updated_at: Timestamp::now(),
+        };
+        let payload_value = serde_json::to_value(&payload).unwrap();
+        let envelope = SignedEnvelope {
+            payload,
+            signature: sign_payload_value_with_secret(&payload_value, &secret).unwrap(),
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&envelope).unwrap()).unwrap();
+
+        let decoded: AuditHead = read_signed_json_with_secret(&path, &secret)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.entry_count, 3);
+        assert_eq!(decoded.last_entry_hash, "abc123");
+
+        let wrong_secret = vec![0x11u8; SIGNING_SECRET_BYTES];
+        assert!(read_signed_json_with_secret::<AuditHead>(&path, &wrong_secret).is_err());
     }
 }

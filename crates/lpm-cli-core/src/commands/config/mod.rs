@@ -643,6 +643,8 @@ pub async fn run(
                             let root = lpm_common::LpmRoot::from_env()?;
                             lpm_common::key_storage::check_file_key_storage_allowed_for_root(&root)
                                 .map_err(LpmError::Config)?;
+                            lpm_common::key_storage::check_file_key_storage_platform_policy()
+                                .map_err(LpmError::Config)?;
                             if lpm_auth::has_active_keychain_credentials()
                                 .map_err(LpmError::CredentialStorage)?
                             {

@@ -105,13 +105,41 @@ struct CachedResolution {
     key: CacheKey,
     resolved: ResolvedKeyStorage,
     managed_allow_file: Option<bool>,
-    sticky_mode: Option<KeyStorageMode>,
+    sticky_mode: Result<Option<KeyStorageMode>, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VaultKeyFileCacheKey {
+    canonical_path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    content_sha256: [u8; 32],
+}
+
+struct CachedVaultKeyDerivation {
+    key: VaultKeyFileCacheKey,
+    derived: [u8; 32],
 }
 
 static RESOLUTION_CACHE: OnceLock<Mutex<Option<CachedResolution>>> = OnceLock::new();
+static VAULT_KEY_DERIVATION_CACHE: OnceLock<Mutex<Option<CachedVaultKeyDerivation>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+static VAULT_KEY_PBKDF2_DERIVATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 pub fn invalidate_key_storage_cache() {
     if let Some(cache) = RESOLUTION_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = None;
+    }
+    if let Some(cache) = VAULT_KEY_DERIVATION_CACHE.get()
         && let Ok(mut guard) = cache.lock()
     {
         *guard = None;
@@ -141,7 +169,7 @@ fn load_cached_state(root: &LpmRoot) -> Result<CachedResolution, String> {
 
     let resolved = resolve_key_storage_uncached(root, &config_path)?;
     let managed_allow_file = managed_policy_file_key_storage_setting_at(&policy_path)?;
-    let sticky_mode = read_sticky_mode(root)?;
+    let sticky_mode = read_sticky_mode(root);
 
     let entry = CachedResolution {
         key,
@@ -185,12 +213,29 @@ fn resolve_key_storage_uncached(
 }
 
 pub fn resolve_key_storage_for_root(root: &LpmRoot) -> Result<ResolvedKeyStorage, String> {
-    Ok(load_cached_state(root)?.resolved)
+    let state = load_cached_state(root)?;
+    if state.resolved.mode == KeyStorageMode::File {
+        let _ = state.sticky_mode?;
+    }
+    Ok(state.resolved)
 }
 
 pub fn resolve_key_storage() -> Result<ResolvedKeyStorage, String> {
     let root = LpmRoot::from_env().map_err(|e| e.to_string())?;
     resolve_key_storage_for_root(&root)
+}
+
+pub fn config_persists_file_key_storage_for_root(root: &LpmRoot) -> Result<bool, String> {
+    let config_path = root.root().join("config.toml");
+    match read_config_key_storage(&config_path)? {
+        Some(raw) => Ok(KeyStorageMode::parse(&raw)? == KeyStorageMode::File),
+        None => Ok(false),
+    }
+}
+
+pub fn config_persists_file_key_storage() -> Result<bool, String> {
+    let root = LpmRoot::from_env().map_err(|e| e.to_string())?;
+    config_persists_file_key_storage_for_root(&root)
 }
 
 pub fn explicit_file_mode_configured() -> bool {
@@ -212,13 +257,20 @@ pub fn read_sticky_mode(root: &LpmRoot) -> Result<Option<KeyStorageMode>, String
 }
 
 pub fn record_sticky_mode(root: &LpmRoot, mode: KeyStorageMode) -> Result<(), String> {
-    if let Some(existing) = read_sticky_mode(root)? {
-        if existing == mode {
-            return Ok(());
+    match read_sticky_mode(root) {
+        Ok(Some(existing)) => {
+            if existing == mode {
+                return Ok(());
+            }
+            if existing == KeyStorageMode::Keyring && mode == KeyStorageMode::File {
+                return Err(anti_downgrade_error(root));
+            }
         }
-        if existing == KeyStorageMode::Keyring && mode == KeyStorageMode::File {
-            return Err(anti_downgrade_error(root));
+        Ok(None) => {}
+        Err(_) if mode == KeyStorageMode::Keyring => {
+            // Heal a corrupt marker when recording the stronger keyring mode.
         }
+        Err(err) => return Err(err),
     }
     ensure_owner_only_state_dir(root.root(), root.root()).map_err(|e| e.to_string())?;
     let path = root.root().join(KEY_STORAGE_STICKY_MARKER_FILE);
@@ -265,8 +317,20 @@ pub fn check_file_key_storage_allowed_for_root(root: &LpmRoot) -> Result<(), Str
             state.key.policy_path.display()
         ));
     }
-    if state.sticky_mode == Some(KeyStorageMode::Keyring) {
+    if state.sticky_mode? == Some(KeyStorageMode::Keyring) {
         return Err(anti_downgrade_error(root));
+    }
+    Ok(())
+}
+
+pub fn check_file_key_storage_platform_policy() -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        if managed_policy_file_key_storage_setting()? != Some(true) {
+            return Err(format!(
+                "file-backed key storage is disabled on macOS and Windows unless explicitly permitted by managed security policy (`{ALLOW_FILE_KEY_STORAGE_POLICY_KEY} = true`)"
+            ));
+        }
     }
     Ok(())
 }
@@ -280,7 +344,7 @@ pub fn use_file_key_storage_checked_for_root(root: &LpmRoot) -> Result<bool, Str
                 state.key.policy_path.display()
             ));
         }
-        if state.sticky_mode == Some(KeyStorageMode::Keyring) {
+        if state.sticky_mode? == Some(KeyStorageMode::Keyring) {
             return Err(anti_downgrade_error(root));
         }
         return Ok(true);
@@ -749,11 +813,41 @@ pub fn read_optional_vault_key_file() -> Result<Option<[u8; 32]>, String> {
         ));
     }
 
-    Ok(Some(pbkdf2_hmac_sha256_32(
-        trimmed_bytes,
-        VAULT_KEY_PBKDF2_SALT,
-        PBKDF2_ITERATIONS,
-    )))
+    let cache_key = VaultKeyFileCacheKey {
+        canonical_path: std::fs::canonicalize(&path).unwrap_or(path),
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        dev: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev()
+        },
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino()
+        },
+        content_sha256: Sha256::digest(trimmed_bytes).into(),
+    };
+
+    let cache = VAULT_KEY_DERIVATION_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.key == cache_key
+    {
+        return Ok(Some(cached.derived));
+    }
+
+    #[cfg(test)]
+    VAULT_KEY_PBKDF2_DERIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let derived = pbkdf2_hmac_sha256_32(trimmed_bytes, VAULT_KEY_PBKDF2_SALT, PBKDF2_ITERATIONS);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedVaultKeyDerivation {
+            key: cache_key,
+            derived,
+        });
+    }
+    Ok(Some(derived))
 }
 
 fn trim_trailing_newlines(mut bytes: &[u8]) -> &[u8] {
@@ -766,14 +860,14 @@ fn trim_trailing_newlines(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     const BLOCK_LEN: usize = 64;
     let mut key_block = [0u8; BLOCK_LEN];
-    if key.len() > BLOCK_LEN {
-        let digest = Sha256::digest(key);
+    if password.len() > BLOCK_LEN {
+        let digest = Sha256::digest(password);
         key_block[..32].copy_from_slice(&digest);
     } else {
-        key_block[..key.len()].copy_from_slice(key);
+        key_block[..password.len()].copy_from_slice(password);
     }
 
     let mut ipad = [0x36u8; BLOCK_LEN];
@@ -783,29 +877,32 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
         opad[i] ^= key_block[i];
     }
 
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
+    let mut inner_base = Sha256::new();
+    inner_base.update(ipad);
+    let mut outer_base = Sha256::new();
+    outer_base.update(opad);
 
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let outer_hash = outer.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer_hash);
-    out
-}
+    let hmac_with_bases = |data: &[u8]| -> [u8; 32] {
+        let mut inner = inner_base.clone();
+        inner.update(data);
+        let inner_hash = inner.finalize();
 
-fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+        let mut outer = outer_base.clone();
+        outer.update(inner_hash);
+        let outer_hash = outer.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&outer_hash);
+        out
+    };
+
     let mut salt_block = Vec::with_capacity(salt.len() + 4);
     salt_block.extend_from_slice(salt);
     salt_block.extend_from_slice(&1u32.to_be_bytes());
 
-    let mut u = hmac_sha256(password, &salt_block);
+    let mut u = hmac_with_bases(&salt_block);
     let mut out = u;
     for _ in 1..iterations {
-        u = hmac_sha256(password, &u);
+        u = hmac_with_bases(&u);
         for (o, b) in out.iter_mut().zip(u.iter()) {
             *o ^= *b;
         }
@@ -979,5 +1076,149 @@ mod tests {
         let with_nl = read_optional_vault_key_file().unwrap().unwrap();
         assert_eq!(without_nl, with_nl);
         assert_ne!(without_nl, parsed);
+    }
+
+    #[test]
+    fn corrupt_sticky_marker_does_not_break_keyring_mode_but_fails_file_mode() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(temp.path().to_path_buf());
+        let policy_missing = temp.path().join("no-policy.toml");
+        std::fs::write(
+            temp.path().join(KEY_STORAGE_STICKY_MARKER_FILE),
+            "corrupted-mode\n",
+        )
+        .unwrap();
+
+        let _default_env = EnvReset::set(&[
+            (KEY_STORAGE_ENV, None),
+            (
+                SECURITY_POLICY_PATH_ENV,
+                Some(policy_missing.to_str().unwrap()),
+            ),
+        ]);
+        let resolved = resolve_key_storage_for_root(&root).unwrap();
+        assert_eq!(resolved.mode, KeyStorageMode::Keyring);
+        assert!(!use_file_key_storage_checked_for_root(&root).unwrap());
+
+        let _explicit_keyring = EnvReset::set(&[
+            (KEY_STORAGE_ENV, Some("keyring")),
+            (
+                SECURITY_POLICY_PATH_ENV,
+                Some(policy_missing.to_str().unwrap()),
+            ),
+        ]);
+        assert_eq!(
+            resolve_key_storage_for_root(&root).unwrap().mode,
+            KeyStorageMode::Keyring
+        );
+        assert!(!use_file_key_storage_checked_for_root(&root).unwrap());
+
+        let _file_env = EnvReset::set(&[
+            (KEY_STORAGE_ENV, Some("file")),
+            (
+                SECURITY_POLICY_PATH_ENV,
+                Some(policy_missing.to_str().unwrap()),
+            ),
+        ]);
+        assert!(
+            resolve_key_storage_for_root(&root)
+                .unwrap_err()
+                .contains("corrupt key-storage marker")
+        );
+        assert!(
+            use_file_key_storage_checked_for_root(&root)
+                .unwrap_err()
+                .contains("corrupt key-storage marker")
+        );
+        assert!(
+            check_file_key_storage_allowed_for_root(&root)
+                .unwrap_err()
+                .contains("corrupt key-storage marker")
+        );
+
+        // Recording Keyring heals the corrupt marker.
+        record_sticky_mode(&root, KeyStorageMode::Keyring).unwrap();
+        assert_eq!(
+            read_sticky_mode(&root).unwrap(),
+            Some(KeyStorageMode::Keyring)
+        );
+    }
+
+    #[test]
+    fn config_persists_file_key_storage_reports_true_even_when_env_also_sets_file() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(temp.path().to_path_buf());
+        std::fs::write(temp.path().join("config.toml"), "key-storage = \"file\"\n").unwrap();
+
+        let _env = EnvReset::set(&[(KEY_STORAGE_ENV, Some("file"))]);
+        assert_eq!(
+            resolve_key_storage_for_root(&root).unwrap().source,
+            KeyStorageSource::Env
+        );
+        assert!(config_persists_file_key_storage_for_root(&root).unwrap());
+    }
+
+    #[test]
+    fn pbkdf2_hmac_sha256_matches_standard_vectors_for_short_and_long_passwords() {
+        // RFC 7914 / standard PBKDF2-HMAC-SHA256 test vectors (dkLen = 32):
+        let short = pbkdf2_hmac_sha256_32(b"password", b"salt", 1);
+        assert_eq!(
+            short,
+            [
+                0x12, 0x0f, 0xb6, 0xcf, 0xfc, 0xf8, 0xb3, 0x2c, 0x43, 0xe7, 0x22, 0x52, 0x56, 0xc4,
+                0xf8, 0x37, 0xa8, 0x65, 0x48, 0xc9, 0x2c, 0xcc, 0x35, 0x48, 0x08, 0x05, 0x98, 0x7c,
+                0xb7, 0x0b, 0xe1, 0x7b,
+            ]
+        );
+        let iter2 = pbkdf2_hmac_sha256_32(b"password", b"salt", 2);
+        assert_eq!(
+            iter2,
+            [
+                0xae, 0x4d, 0x0c, 0x95, 0xaf, 0x6b, 0x46, 0xd3, 0x2d, 0x0a, 0xdf, 0xf9, 0x28, 0xf0,
+                0x6d, 0xd0, 0x2a, 0x30, 0x3f, 0x8e, 0xf3, 0xc2, 0x51, 0xdf, 0xd6, 0xe2, 0xd8, 0x5a,
+                0x95, 0x47, 0x4c, 0x43,
+            ]
+        );
+        // Password longer than SHA-256 64-byte block size must match pre-hashed key.
+        let long_pw = vec![b'a'; 131];
+        let long_derived = pbkdf2_hmac_sha256_32(&long_pw, b"salt-long", 5);
+        let hashed_pw = Sha256::digest(&long_pw);
+        let hashed_derived = pbkdf2_hmac_sha256_32(&hashed_pw, b"salt-long", 5);
+        assert_eq!(long_derived, hashed_derived);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_key_file_caches_pbkdf2_derivation_and_invalidates_on_content_change() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let key_path = temp.path().join("cached-vault.key");
+        std::fs::write(&key_path, "cached-container-passphrase-v1\n").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let _env = EnvReset::set(&[(VAULT_KEY_FILE_ENV, Some(key_path.to_str().unwrap()))]);
+        let before = VAULT_KEY_PBKDF2_DERIVATIONS.load(Ordering::Relaxed);
+        let first = read_optional_vault_key_file().unwrap().unwrap();
+        let second = read_optional_vault_key_file().unwrap().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            VAULT_KEY_PBKDF2_DERIVATIONS.load(Ordering::Relaxed) - before,
+            1,
+            "repeated reads of unchanged LPM_VAULT_KEY_FILE must reuse cached PBKDF2 key"
+        );
+
+        std::fs::write(&key_path, "cached-container-passphrase-v2\n").unwrap();
+        let third = read_optional_vault_key_file().unwrap().unwrap();
+        assert_ne!(first, third);
+        assert_eq!(
+            VAULT_KEY_PBKDF2_DERIVATIONS.load(Ordering::Relaxed) - before,
+            2,
+            "modified LPM_VAULT_KEY_FILE content must invalidate the PBKDF2 cache"
+        );
     }
 }

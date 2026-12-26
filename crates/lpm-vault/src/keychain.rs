@@ -686,28 +686,80 @@ pub(crate) fn recover_project_transaction_unlocked() -> Result<(), String> {
     recover_project_transaction(&mut KeychainProjectStorage).map(|_| ())
 }
 
+fn record_keyring_sticky_mode() {
+    if !crate::force_file_vault_env_flag()
+        && let Ok(root) = lpm_common::LpmRoot::from_env()
+    {
+        let _ = lpm_common::key_storage::record_sticky_mode(
+            &root,
+            lpm_common::key_storage::KeyStorageMode::Keyring,
+        );
+    }
+}
+
+pub(crate) fn has_existing_macos_keychain_vault_state() -> bool {
+    if crate::force_file_vault_env_flag() {
+        return false;
+    }
+    has_existing_macos_keychain_vault_state_with(|| {
+        crate::macos_keychain::accounts_with_access_non_interactive(&service())
+    })
+}
+
+fn has_existing_macos_keychain_vault_state_with(
+    probe_accounts: impl FnOnce() -> Result<Option<Vec<(String, ClaimedAccess)>>, String>,
+) -> bool {
+    if let Ok(root) = lpm_common::LpmRoot::from_env()
+        && matches!(
+            lpm_common::key_storage::read_sticky_mode(&root),
+            Ok(Some(lpm_common::key_storage::KeyStorageMode::Keyring))
+        )
+    {
+        return true;
+    }
+    match probe_accounts() {
+        Ok(Some(accounts)) => !accounts.is_empty(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 pub(crate) struct KeychainProjectStorage;
 
 impl ProjectStorage for KeychainProjectStorage {
     fn read(&mut self, account: &str) -> Result<Option<Vec<u8>>, String> {
-        crate::macos_keychain::read_bytes(&service(), account)
+        let value = crate::macos_keychain::read_bytes(&service(), account)?;
+        if value.is_some() {
+            record_keyring_sticky_mode();
+        }
+        Ok(value)
     }
 
     fn write(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
-        crate::macos_keychain::write_bytes(&service(), account, value)
+        crate::macos_keychain::write_bytes(&service(), account, value)?;
+        record_keyring_sticky_mode();
+        Ok(())
     }
 
     fn add_new_verified(&mut self, account: &str, value: &[u8]) -> Result<bool, String> {
-        crate::macos_keychain::add_new_bytes(&service(), account, value)
-            .map(|outcome| outcome == crate::macos_keychain::AddNewOutcome::Added)
+        let added = crate::macos_keychain::add_new_bytes(&service(), account, value)
+            .map(|outcome| outcome == crate::macos_keychain::AddNewOutcome::Added)?;
+        if added {
+            record_keyring_sticky_mode();
+        }
+        Ok(added)
     }
 
     fn write_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
-        crate::macos_keychain::write_bytes(&service(), account, value)
+        crate::macos_keychain::write_bytes(&service(), account, value)?;
+        record_keyring_sticky_mode();
+        Ok(())
     }
 
     fn write_existing_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
-        crate::macos_keychain::write_bytes_update_first(&service(), account, value)
+        crate::macos_keychain::write_bytes_update_first(&service(), account, value)?;
+        record_keyring_sticky_mode();
+        Ok(())
     }
 
     fn write_verified_with_access_from(
@@ -718,10 +770,14 @@ impl ProjectStorage for KeychainProjectStorage {
     ) -> Result<Option<CliAccess>, String> {
         if !carries_values_access(account) && !carries_values_access(source) {
             crate::macos_keychain::write_bytes(&service(), account, value)?;
+            record_keyring_sticky_mode();
             return Ok(Some(CliAccess::Automatic));
         }
-        crate::macos_keychain::write_bytes_with_access_from(&service(), account, value, source)
-            .map(Some)
+        let access =
+            crate::macos_keychain::write_bytes_with_access_from(&service(), account, value, source)
+                .map(Some)?;
+        record_keyring_sticky_mode();
+        Ok(access)
     }
 
     fn write_existing_verified_with_access_from(
@@ -732,18 +788,23 @@ impl ProjectStorage for KeychainProjectStorage {
         known_access: Option<CliAccess>,
     ) -> Result<(), String> {
         if !carries_values_access(account) && !carries_values_access(source) {
-            return crate::macos_keychain::write_bytes_update_first(&service(), account, value);
+            crate::macos_keychain::write_bytes_update_first(&service(), account, value)?;
+            record_keyring_sticky_mode();
+            return Ok(());
         }
         if let Some(access) = known_access {
-            return crate::macos_keychain::write_bytes_with_access_update_first(
+            crate::macos_keychain::write_bytes_with_access_update_first(
                 &service(),
                 account,
                 value,
                 access,
-            );
+            )?;
+            record_keyring_sticky_mode();
+            return Ok(());
         }
-        crate::macos_keychain::write_bytes_with_access_from(&service(), account, value, source)
-            .map(|_| ())
+        crate::macos_keychain::write_bytes_with_access_from(&service(), account, value, source)?;
+        record_keyring_sticky_mode();
+        Ok(())
     }
 
     fn write_verified_with_access(
@@ -752,7 +813,9 @@ impl ProjectStorage for KeychainProjectStorage {
         value: &[u8],
         access: CliAccess,
     ) -> Result<(), String> {
-        crate::macos_keychain::write_bytes_with_access(&service(), account, value, access)
+        crate::macos_keychain::write_bytes_with_access(&service(), account, value, access)?;
+        record_keyring_sticky_mode();
+        Ok(())
     }
 
     fn delete(&mut self, account: &str) -> Result<bool, String> {
@@ -772,14 +835,22 @@ impl ProjectStorage for KeychainProjectStorage {
         &mut self,
         account: &str,
     ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
-        crate::macos_keychain::read_bytes_with_access(&service(), account)
+        let value = crate::macos_keychain::read_bytes_with_access(&service(), account)?;
+        if value.is_some() {
+            record_keyring_sticky_mode();
+        }
+        Ok(value)
     }
 
     fn read_batch_with_access(
         &mut self,
         accounts: &[&str],
     ) -> Result<Vec<crate::macos_keychain::KeychainItemWithAccess>, String> {
-        crate::macos_keychain::read_bytes_batch_with_access(&service(), accounts)
+        let values = crate::macos_keychain::read_bytes_batch_with_access(&service(), accounts)?;
+        if values.iter().any(Option::is_some) {
+            record_keyring_sticky_mode();
+        }
+        Ok(values)
     }
 
     fn claimed_access(&mut self, account: &str) -> Result<Option<ClaimedAccess>, String> {
@@ -3148,7 +3219,9 @@ fn write_x25519_private_key_for_account_unlocked(
     private_key: &[u8; 32],
 ) -> Result<(), String> {
     let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, private_key);
-    write_keychain_password(&service(), account, &encoded)
+    write_keychain_password(&service(), account, &encoded)?;
+    record_keyring_sticky_mode();
+    Ok(())
 }
 
 pub(crate) fn get_or_create_x25519_keypair_for_account(
@@ -3156,6 +3229,7 @@ pub(crate) fn get_or_create_x25519_keypair_for_account(
 ) -> Result<([u8; 32], [u8; 32]), String> {
     with_keychain_transaction(|| {
         if let Some(private) = try_read_x25519_private_key_for_account_unlocked(account)? {
+            record_keyring_sticky_mode();
             let public = crate::crypto::x25519_public_from_private(&private);
             return Ok((private, public));
         }
@@ -3163,6 +3237,7 @@ pub(crate) fn get_or_create_x25519_keypair_for_account(
         let (candidate, _) = crate::crypto::generate_x25519_keypair();
         let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, candidate);
         let stored = crate::macos_keychain::get_or_insert_string(&service(), account, &encoded)?;
+        record_keyring_sticky_mode();
         let private = decode_x25519_private_key(&stored)?;
         let public = crate::crypto::x25519_public_from_private(&private);
         Ok((private, public))
@@ -6083,5 +6158,71 @@ mod tests {
             drop(agent_dev);
             drop(agent_prod);
         });
+    }
+
+    #[test]
+    fn macos_keychain_vault_state_reports_sticky_marker_and_non_interactive_probes() {
+        let _env_guard = crate::test_env_lock::acquire_env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let lpm_home = temp.path().join(".lpm");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let prev_home = std::env::var_os("LPM_HOME");
+        let prev_force = std::env::var_os("LPM_FORCE_FILE_VAULT");
+        unsafe {
+            std::env::set_var("LPM_HOME", &lpm_home);
+            std::env::remove_var("LPM_FORCE_FILE_VAULT");
+        }
+        lpm_common::key_storage::invalidate_key_storage_cache();
+
+        // Empty isolated home with empty Keychain listing reports false.
+        assert!(!has_existing_macos_keychain_vault_state_with(|| Ok(Some(
+            Vec::new()
+        ))));
+
+        // Non-empty Keychain listing reports true.
+        assert!(has_existing_macos_keychain_vault_state_with(|| {
+            Ok(Some(vec![(
+                PROJECT_INDEX_MARKER_ACCOUNT.to_owned(),
+                ClaimedAccess::Automatic,
+            )]))
+        }));
+
+        // Locked Keychain (InteractionNotAllowed => Ok(None)) fails closed as true.
+        assert!(has_existing_macos_keychain_vault_state_with(|| Ok(None)));
+
+        // Missing entitlement / unsigned probe error reports false when no sticky marker exists.
+        assert!(!has_existing_macos_keychain_vault_state_with(|| Err(
+            "missing entitlement".to_owned()
+        )));
+
+        // Recording keyring sticky mode writes `.key-storage-mode = keyring` and makes detection return true without probing.
+        record_keyring_sticky_mode();
+        assert_eq!(
+            std::fs::read_to_string(lpm_home.join(".key-storage-mode"))
+                .unwrap()
+                .trim(),
+            "keyring"
+        );
+        let mut probed = false;
+        assert!(has_existing_macos_keychain_vault_state_with(|| {
+            probed = true;
+            Ok(Some(Vec::new()))
+        }));
+        assert!(
+            !probed,
+            "sticky keyring marker should short-circuit Keychain probing"
+        );
+
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("LPM_HOME", v),
+                None => std::env::remove_var("LPM_HOME"),
+            }
+            match prev_force {
+                Some(v) => std::env::set_var("LPM_FORCE_FILE_VAULT", v),
+                None => std::env::remove_var("LPM_FORCE_FILE_VAULT"),
+            }
+        }
+        lpm_common::key_storage::invalidate_key_storage_cache();
     }
 }
