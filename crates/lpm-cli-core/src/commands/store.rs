@@ -130,12 +130,29 @@ fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
     remove(&owners, maintenance::entry_exists(&owners)?)?;
 
     let bytes_before = v1_bytes + v2_bytes + v3_bytes;
-    let affected_global_tools = if v2_existed || v3_existed {
+    let affected_global_tools = if !json_output && (v2_existed || v3_existed) {
+        let global_root = root.global_root();
         lpm_global::read_for(root).ok().map_or(0, |manifest| {
             manifest
                 .packages
                 .values()
-                .filter(|entry| entry.source != lpm_global::PackageSource::LocalLink)
+                .filter(|entry| {
+                    entry.source != lpm_global::PackageSource::LocalLink
+                        && lpm_global::validated_install_root_absolute(
+                            &global_root,
+                            &global_root.join(&entry.root),
+                        )
+                        .ok()
+                        .is_none_or(|install_root| {
+                            !matches!(
+                                lpm_global::validate_install_root(
+                                    &install_root,
+                                    Some(&entry.commands),
+                                ),
+                                Ok(lpm_global::InstallRootStatus::Ready { .. })
+                            )
+                        })
+                })
                 .count()
         })
     } else {

@@ -209,9 +209,14 @@ impl Recovery {
         }
     }
 
-    fn conflict(&self, path: &Path) -> io::Error {
+    fn conflict(&self, path: &Path, can_force_discard: bool) -> io::Error {
+        let advice = if can_force_discard {
+            "Reconcile the manifest with that backup, or run `lpm install --force` to keep your current edits and clear recovery."
+        } else {
+            "Reconcile the manifest with that backup before running `lpm install` again."
+        };
         invalid(format!(
-            "Interrupted install recovery found later edits in {}. Your edits were preserved. Original manifests are saved in {}. Reconcile the manifest with that backup, or run `lpm install --force` to keep your current edits and clear recovery.",
+            "Interrupted install recovery found later edits in {}. Your edits were preserved. Original manifests are saved in {}. {advice}",
             self.root.join(path).display(),
             self.root.join(".lpm").join(DIRECTORY).display(),
         ))
@@ -296,10 +301,9 @@ impl Recovery {
             records.push((record, parent));
         }
         if !committed {
-            let allow_manifest_discard = discard_manifest_conflicts
-                && source_directory.is_none()
-                && checkpoints.is_empty()
-                && move_journal.is_none();
+            let manifest_only =
+                source_directory.is_none() && checkpoints.is_empty() && move_journal.is_none();
+            let allow_manifest_discard = discard_manifest_conflicts && manifest_only;
             if !allow_manifest_discard {
                 for (record, parent) in &records {
                     let current = read_regular(
@@ -308,7 +312,7 @@ impl Recovery {
                         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
                     )?;
                     if !record.accepts(&current) {
-                        return Err(self.conflict(&record.path));
+                        return Err(self.conflict(&record.path, manifest_only));
                     }
                 }
             }
@@ -343,17 +347,26 @@ impl Recovery {
                 journal.undo(&self.directory, directory)?;
             }
             for (record, parent) in &records {
-                let current = read_regular(
+                let current = match read_regular(
                     parent,
                     OsStr::new("package.json"),
                     lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-                )?;
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error)
+                        if allow_manifest_discard && error.kind() == io::ErrorKind::NotFound =>
+                    {
+                        invalidate_hash(parent)?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if !record.accepts(&current) {
                     if allow_manifest_discard {
                         invalidate_hash(parent)?;
                         continue;
                     }
-                    return Err(self.conflict(&record.path));
+                    return Err(self.conflict(&record.path, manifest_only));
                 }
                 if current != record.original.as_bytes() {
                     lpm_common::write_file_atomic_in_dir_with(
@@ -429,7 +442,7 @@ impl Recovery {
                     .is_some_and(|expected| *expected != digest(&current))
             })
         {
-            return Err(self.conflict(&relative));
+            return Err(self.conflict(&relative, false));
         }
         if !self.records.contains_key(&relative) {
             self.total_bytes = self.total_bytes.saturating_add(current.len());

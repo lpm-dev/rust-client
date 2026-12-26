@@ -560,17 +560,30 @@ async fn plan_upgrade(
             active.resolved, target.name
         ))
     })?;
-    let root_healthy = lpm_global::validated_install_root_absolute(
-        global_root,
-        std::path::Path::new(&active.root),
-    )
-    .ok()
-    .is_some_and(|install_root| {
-        matches!(
-            lpm_global::validate_install_root(&install_root, Some(&active.commands)),
-            Ok(lpm_global::InstallRootStatus::Ready { .. })
-        )
-    });
+    let root_healthy =
+        lpm_global::validated_install_root_absolute(global_root, &global_root.join(&active.root))
+            .ok()
+            .is_some_and(|install_root| {
+                matches!(
+                    lpm_global::validate_install_root(&install_root, Some(&active.commands)),
+                    Ok(lpm_global::InstallRootStatus::Ready { .. })
+                )
+            });
+    // Preserve implicit downgrade protection even when repairing a broken root:
+    // if the registry rolled back below the installed version, never downgrade
+    // implicitly; repair at the installed version when still available.
+    let (new_version, new_version_str) =
+        if target.new_intent.is_none() && new_version < current_version {
+            if root_healthy || !metadata.versions.contains_key(&active.resolved) {
+                return Ok(UpgradePlan::AlreadyCurrent {
+                    package: target.name.clone(),
+                    version: active.resolved.clone(),
+                });
+            }
+            (current_version.clone(), active.resolved.clone())
+        } else {
+            (new_version, new_version_str)
+        };
     if root_healthy && target.new_intent.is_none() && new_version <= current_version {
         return Ok(UpgradePlan::AlreadyCurrent {
             package: target.name.clone(),

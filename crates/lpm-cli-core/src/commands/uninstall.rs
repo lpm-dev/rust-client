@@ -47,7 +47,7 @@ fn remove_from_manifest(doc: &mut Value, packages: &[String]) -> UninstallResult
         for key in &["dependencies", "devDependencies"] {
             if let Some(deps) = doc.get_mut(*key)
                 && let Some(obj) = deps.as_object_mut()
-                && obj.remove(name).is_some()
+                && obj.shift_remove(name).is_some()
             {
                 found = true;
             }
@@ -754,7 +754,7 @@ fn prune_lockfile_with_state(
         .filter(|name| name.starts_with("@lpm.dev/") && !retained_skill_packages.contains(name))
         .collect::<HashSet<_>>();
     let Some(mut lockfile) = lockfile else {
-        let _ = prune_stale_patched_dependencies(project_dir, removed, &[], &[], false)?;
+        warn_retained_patches_without_lockfile(project_dir, removed);
         return Ok(LockfilePruneReport {
             retained_roots,
             removed_skill_packages,
@@ -1142,35 +1142,79 @@ fn prune_stale_patched_dependencies(
                 .and_then(Value::as_object_mut)
             {
                 for key in &keys_to_remove {
-                    patches_map.remove(key);
+                    patches_map.shift_remove(key);
                 }
                 if patches_map.is_empty() {
-                    lpm_obj.remove("patchedDependencies");
+                    lpm_obj.shift_remove("patchedDependencies");
                 }
             }
             if lpm_obj.is_empty()
                 && let Some(root_obj) = doc.as_object_mut()
             {
-                root_obj.remove("lpm");
+                root_obj.shift_remove("lpm");
             }
         }
         let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
             .map_err(|e| LpmError::PackageJson(e.to_string()))?;
         lpm_common::write_file_atomic(&pkg_json_path, updated)?;
-    }
-
-    let remaining_patches: HashMap<String, lpm_workspace::PatchedDependencyEntry> =
-        <lpm_workspace::PackageJson as serde::Deserialize>::deserialize(&doc)
-            .ok()
-            .and_then(|pkg| pkg.lpm)
-            .map(|lpm| lpm.patched_dependencies)
-            .unwrap_or_default();
-
-    if !keys_to_remove.is_empty() && remaining_patches.is_empty() {
         let _ = lpm_cli_install::patch_state::delete_state(project_dir);
+        let list = keys_to_remove
+            .iter()
+            .map(|k| lpm_common::sanitize_terminal_inline(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::info!("removed unused patch registration(s) from package.json: {list}");
     }
+
+    let remaining_patches: HashMap<String, lpm_workspace::PatchedDependencyEntry> = doc
+        .get("lpm")
+        .and_then(|lpm| lpm.get("patchedDependencies"))
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
 
     Ok(Some((remaining_patches, allow_unused_patches)))
+}
+
+fn warn_retained_patches_without_lockfile(project_dir: &Path, removed: &[String]) {
+    if removed.is_empty() {
+        return;
+    }
+    let pkg_json_path = project_dir.join("package.json");
+    let Ok(content) =
+        lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    else {
+        return;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(lpm_common::strip_utf8_bom_str(&content)) else {
+        return;
+    };
+    let Some(patched_obj) = doc
+        .get("lpm")
+        .and_then(|lpm| lpm.get("patchedDependencies"))
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    let removed_names: HashSet<&str> = removed.iter().map(String::as_str).collect();
+    let matching: Vec<String> = patched_obj
+        .keys()
+        .filter(|key| {
+            lpm_cli_install::patch_engine::parse_persisted_patch_key(key)
+                .ok()
+                .is_some_and(|parsed| removed_names.contains(parsed.name()))
+        })
+        .cloned()
+        .collect();
+    if !matching.is_empty() {
+        let list = matching
+            .iter()
+            .map(|k| lpm_common::sanitize_terminal_inline(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::output::warn(&format!(
+            "kept lpm.patchedDependencies entry ({list}) because lpm.lock is unavailable to verify whether another dependency still requires it"
+        ));
+    }
 }
 
 fn reconcile_lockfile_patches(

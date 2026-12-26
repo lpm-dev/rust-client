@@ -191,6 +191,7 @@ fn doctor_list_auto_fix_metadata_matches_every_supported_runtime_action() {
         ("lockfile_missing", "lpm install"),
         ("node_missing_pinned", "lpm use node@<spec>"),
         ("node_missing_unpinned", "lpm use node@22"),
+        ("node_modules_incomplete", "lpm install"),
         ("node_modules_legacy_layout", "lpm install"),
         ("node_modules_missing", "lpm install"),
         ("node_modules_mixed_layout", "lpm install"),

@@ -460,7 +460,7 @@ fn stage_errors_on_malformed_input_without_overwriting() {
 fn stage_writes_atomic_pretty_json_with_trailing_newline() {
     let dir = tempfile::tempdir().unwrap();
     let pkg_path = dir.path().join("package.json");
-    write_manifest(&pkg_path, &serde_json::json!({"name": "demo"}));
+    std::fs::write(&pkg_path, "{\n  \"name\": \"demo\"\n}\n").unwrap();
 
     stage_packages_to_manifest(
         &pkg_path,
@@ -475,6 +475,20 @@ fn stage_writes_atomic_pretty_json_with_trailing_newline() {
     assert!(raw.contains("  \"dependencies\""));
     // Trailing newline.
     assert!(raw.ends_with('\n'));
+
+    // Empty `{}` has no style and must also write pretty 2-space JSON with trailing newline.
+    let empty_pkg = dir.path().join("empty-package.json");
+    std::fs::write(&empty_pkg, "{}").unwrap();
+    stage_packages_to_manifest(
+        &empty_pkg,
+        &["foo".to_string()],
+        false,
+        crate::save_spec::SaveFlags::default(),
+    )
+    .unwrap();
+    let empty_raw = std::fs::read_to_string(&empty_pkg).unwrap();
+    assert!(empty_raw.contains("  \"dependencies\""));
+    assert!(empty_raw.ends_with('\n'));
 }
 
 // ── finalize_packages_in_manifest behavior ──────────────────

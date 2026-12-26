@@ -313,7 +313,13 @@ fn find_broken_package_link(node_modules_dir: &Path) -> Result<Option<String>, L
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(LpmError::Io(error)),
             };
-            if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) {
+            if lpm_common::is_symlink_or_junction(&meta) {
+                if !path.exists() {
+                    return Ok(Some(name_str.to_string()));
+                }
+                continue;
+            }
+            if meta.is_dir() {
                 let scoped_entries = match std::fs::read_dir(&path) {
                     Ok(entries) => entries,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,

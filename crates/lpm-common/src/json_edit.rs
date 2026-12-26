@@ -29,11 +29,25 @@ impl JsonStyle {
     fn detect(original: &str) -> Self {
         let has_bom = original.starts_with('\u{FEFF}');
         let stripped = strip_utf8_bom_str(original);
-        let crlf = stripped.contains("\r\n");
-        let trailing_newline =
-            stripped.is_empty() || stripped.ends_with('\n') || stripped.ends_with('\r');
+        let crlf = stripped
+            .find('\n')
+            .is_some_and(|idx| idx > 0 && stripped.as_bytes()[idx - 1] == b'\r');
         let trimmed = stripped.trim_end_matches(['\r', '\n']);
-        let compact = !trimmed.is_empty() && !trimmed.contains('\n') && !trimmed.contains('\r');
+        let is_empty_object = trimmed
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .is_some_and(|inner| inner.trim().is_empty());
+        if trimmed.is_empty() || is_empty_object {
+            return Self {
+                has_bom,
+                compact: false,
+                indent: "  ".to_string(),
+                crlf,
+                trailing_newline: true,
+            };
+        }
+        let trailing_newline = stripped.ends_with('\n') || stripped.ends_with('\r');
+        let compact = !trimmed.contains('\n') && !trimmed.contains('\r');
         let indent = if compact {
             "  ".to_string()
         } else {

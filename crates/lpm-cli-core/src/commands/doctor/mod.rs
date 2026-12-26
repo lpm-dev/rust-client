@@ -1597,7 +1597,11 @@ fn is_safe_direct_dep_name(name: &str) -> bool {
     let mut parts = name.split('/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(pkg), None, None) => {
-            !pkg.is_empty() && pkg != "." && pkg != ".." && !pkg.contains('\\')
+            !pkg.is_empty()
+                && pkg != "."
+                && pkg != ".."
+                && !pkg.contains('\\')
+                && !pkg.contains(':')
         }
         (Some(scope), Some(pkg), None) => {
             scope.starts_with('@')
@@ -1606,7 +1610,9 @@ fn is_safe_direct_dep_name(name: &str) -> bool {
                 && pkg != "."
                 && pkg != ".."
                 && !scope.contains('\\')
+                && !scope.contains(':')
                 && !pkg.contains('\\')
+                && !pkg.contains(':')
         }
         _ => false,
     }
@@ -1648,7 +1654,7 @@ fn check_direct_deps_materialized(
     );
 
     for name in deps_iter {
-        if !is_safe_direct_dep_name(name) {
+        if !is_safe_direct_dep_name(name) || pkg.optional_dependencies.contains_key(name) {
             continue;
         }
         let present = local_nm.join(name).is_dir()

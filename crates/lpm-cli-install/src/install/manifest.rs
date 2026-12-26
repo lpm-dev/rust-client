@@ -375,8 +375,8 @@ fn stage_packages_with_catalog_policy(
     use crate::save_spec::UserSaveIntent;
 
     let content = read_manifest_text(pkg_json_path)?;
-    let mut doc: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
+    let mut doc: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
+        .map_err(|e| LpmError::PackageJson(e.to_string()))?;
 
     let force_rewrite = flags.forces_rewrite();
     let mut entries: Vec<StagedEntry> = Vec::with_capacity(package_specs.len());
@@ -866,8 +866,8 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
     }
 
     let content = read_manifest_text(&staged.pkg_json_path)?;
-    let mut doc: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
+    let mut doc: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
+        .map_err(|e| LpmError::PackageJson(e.to_string()))?;
 
     let mut doc_mutated = false;
 
@@ -1247,8 +1247,8 @@ async fn preflight_catalog_policy_rejection_cached(
     }
 
     let content = read_manifest_text(&staged.pkg_json_path)?;
-    let doc: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
+    let doc: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
+        .map_err(|e| LpmError::PackageJson(e.to_string()))?;
     let discovered_workspace = if preloaded_workspace.is_none() {
         crate::workspace_discovery_cache::discover_workspace(
             staged.pkg_json_path.parent().unwrap_or(Path::new(".")),
@@ -1393,8 +1393,8 @@ async fn pin_staged_dist_tags_for_resolution_cached(
     }
 
     let content = read_manifest_text(&staged.pkg_json_path)?;
-    let mut doc: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| LpmError::PackageJson(e.to_string()))?;
+    let mut doc: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
+        .map_err(|e| LpmError::PackageJson(e.to_string()))?;
 
     for (name, dep_key, tag) in dist_tag_entries {
         let cache_key = (name.to_string(), tag.to_string());
@@ -3267,7 +3267,7 @@ pub(super) async fn refresh_finalized_manifest_lockfile_state(
         ))
     })?;
     let mut package: lpm_workspace::PackageJson =
-        serde_json::from_str(&package_json).map_err(|e| {
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&package_json)).map_err(|e| {
             LpmError::PackageJson(format!(
                 "failed to parse finalized {}: {e}",
                 package_json_path.display(),
@@ -3425,7 +3425,7 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
         ))
     })?;
     let mut package: lpm_workspace::PackageJson =
-        serde_json::from_str(&package_json).map_err(|e| {
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&package_json)).map_err(|e| {
             LpmError::PackageJson(format!(
                 "failed to parse finalized {}: {e}",
                 package_json_path.display(),

@@ -133,13 +133,14 @@ pub fn prune_unused_package_json_catalogs(
         return Ok(false);
     }
 
-    let updated = serde_json::to_string_pretty(&doc).map_err(|e| {
-        WorkspaceError::Parse(format!(
-            "failed to serialize package manifest {}: {e}",
-            path.display()
-        ))
-    })?;
-    lpm_common::write_file_atomic(path, format!("{updated}\n"))
+    let updated =
+        lpm_common::json_edit::format_json_like_original(&content, &doc).map_err(|e| {
+            WorkspaceError::Parse(format!(
+                "failed to serialize package manifest {}: {e}",
+                path.display()
+            ))
+        })?;
+    lpm_common::write_file_atomic(path, updated)
         .map_err(|e| WorkspaceError::Io(format!("failed to write {}: {e}", path.display())))?;
     Ok(true)
 }

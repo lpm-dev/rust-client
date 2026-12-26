@@ -1731,9 +1731,10 @@ async fn apply_fix(
             })?;
 
         let removed = remove_unused_from_manifest(manifest, &fixable);
-        let updated = serde_json::to_string_pretty(manifest)
+        let original_text = String::from_utf8_lossy(original_manifest);
+        let updated = lpm_common::json_edit::format_json_like_original(&original_text, manifest)
             .map_err(|error| LpmError::PackageJson(error.to_string()))?;
-        write_file_atomic(manifest_path, format!("{updated}\n")).map_err(LpmError::Io)?;
+        write_file_atomic(manifest_path, updated).map_err(LpmError::Io)?;
 
         let (firewall_bypassed, completion) =
             reconcile_install(client, project_dir, json_output).await?;

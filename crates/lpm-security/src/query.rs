@@ -2451,6 +2451,9 @@ fn tokenize(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
                 }
             }
             '(' => {
+                if matches!(tokens.last(), Some((Token::Space, _))) {
+                    tokens.pop();
+                }
                 const {
                     assert!(MAX_SELECTOR_DEPTH < 63);
                 }

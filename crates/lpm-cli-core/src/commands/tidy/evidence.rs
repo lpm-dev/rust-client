@@ -201,10 +201,7 @@ struct EvidenceFile {
     is_tsconfig: bool,
     is_component: bool,
     runs_commands: bool,
-    /// Regular JS/TS source file already scanned by the AST import scanner;
-    /// inspected only for dynamic runtime plugin conventions (`view engine`,
-    /// Pino `transport.target`).
-    runtime_plugin_hooks_only: bool,
+    strip_shell_comments: bool,
 }
 
 /// Finds candidates in the files of a package, or of several in turn.
@@ -283,23 +280,19 @@ impl<'a> CandidateScanner<'a> {
                     Scope::Unscanned { unparsed } => unparsed.contains(&relative),
                     Scope::EveryFile => is_source_extension(extension),
                 };
-                let (mention, runtime_plugin_hooks_only) = if is_tsconfig {
-                    (Mention::Anywhere, false)
-                } else if let Some(mention) = mention_in(&relative, extension)
-                    .or_else(|| has_unseen_imports().then_some(Mention::StartsAString))
-                {
-                    (mention, false)
-                } else if is_source_extension(extension) {
-                    (Mention::StartsAString, true)
+                let mention = if is_tsconfig {
+                    Mention::Anywhere
                 } else {
-                    return None;
+                    mention_in(&relative, extension)
+                        .or_else(|| has_unseen_imports().then_some(Mention::StartsAString))?
                 };
                 Some(EvidenceFile {
                     mention,
                     is_tsconfig,
                     is_component: matches!(extension, "vue" | "svelte" | "astro"),
                     runs_commands: runs_commands(&relative, extension),
-                    runtime_plugin_hooks_only,
+                    strip_shell_comments: is_git_hook(&relative)
+                        || matches!(extension, "sh" | "bash" | "zsh"),
                     relative,
                 })
             })
@@ -362,26 +355,12 @@ impl<'a> CandidateScanner<'a> {
                 self.mark(&[&types], wanted, used);
             }
         }
-        if file.runtime_plugin_hooks_only {
-            if memchr::memmem::find(&content, b"view engine").is_some()
-                || memchr::memmem::find(&content, b"target").is_some()
-            {
-                let text = String::from_utf8_lossy(&content);
-                for line in text.lines() {
-                    if is_runtime_plugin_hook_line(line) {
-                        self.finder
-                            .find_as(line.as_bytes(), Mention::StartsAString, |pattern| {
-                                let (index, is_command) = self.owners[pattern];
-                                if wanted[index] && !is_command {
-                                    used[index].store(true, Ordering::Relaxed);
-                                }
-                            });
-                    }
-                }
-            }
-            return Ok(true);
-        }
-        self.finder.find_as(&content, file.mention, |pattern| {
+        let scan_bytes: std::borrow::Cow<'_, [u8]> = if file.strip_shell_comments {
+            std::borrow::Cow::Owned(strip_shell_comment_lines(&content))
+        } else {
+            std::borrow::Cow::Borrowed(&content)
+        };
+        self.finder.find_as(&scan_bytes, file.mention, |pattern| {
             let (index, is_command) = self.owners[pattern];
             if wanted[index] && (!is_command || file.runs_commands) {
                 used[index].store(true, Ordering::Relaxed);
@@ -548,12 +527,45 @@ fn listed_types(tsconfig: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_runtime_plugin_hook_line(line: &str) -> bool {
-    line.contains("view engine")
-        || (line.contains("target")
-            && (line.contains("target:")
-                || line.contains("\"target\"")
-                || line.contains("'target'")))
+fn strip_shell_comment_lines(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let trimmed = line.iter().copied().find(|b| !matches!(b, b' ' | b'\t'));
+        if trimmed == Some(b'#') {
+            out.push(b'\n');
+            continue;
+        }
+        // Strip unquoted trailing `# comment` (preceded by whitespace) so
+        // comments like `# enable debug output` do not mark `debug` as used.
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut cut = line.len();
+        for (i, &b) in line.iter().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\\' if !in_single => escaped = true,
+                b'\'' if !in_double => in_single = !in_single,
+                b'"' if !in_single => in_double = !in_double,
+                b'#' if !in_single
+                    && !in_double
+                    && (i == 0 || matches!(line[i - 1], b' ' | b'\t')) =>
+                {
+                    cut = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        out.extend_from_slice(&line[..cut]);
+        if cut < line.len() && line.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+    out
 }
 
 /// Whether a file mostly lists commands to run, so a package's command in it
@@ -914,18 +926,18 @@ mod tests {
     }
 
     #[test]
-    fn evidence_detects_shell_scripts_express_view_engine_and_pino_transport_targets() {
+    fn evidence_detects_shell_scripts_ignores_comments_and_ast_detects_runtime_plugin_hooks() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(
             dir.path().join("scripts/build.sh"),
-            "#!/usr/bin/env bash\nesbuild src/index.ts --bundle\n",
+            "#!/usr/bin/env bash\n# enable debug output\nesbuild src/index.ts --bundle # unused-pkg\n",
         )
         .unwrap();
         std::fs::write(
             dir.path().join("src/server.js"),
-            "app.set('view engine', 'ejs');\nconst logger = pino({ transport: { target: 'pino-pretty' } });\n",
+            "import { createRequire as cr } from 'node:module';\nlet req; req = cr(import.meta.url);\nreq('lodash');\nrequire['resolve']('chalk');\napp.set('view engine', 'ejs');\nconst logger = pino({ transport: { target: 'pino-pretty' } });\n",
         )
         .unwrap();
 
@@ -935,11 +947,7 @@ mod tests {
                 commands: vec!["esbuild"],
             },
             Candidate {
-                name: "ejs",
-                commands: vec![],
-            },
-            Candidate {
-                name: "pino-pretty",
+                name: "debug",
                 commands: vec![],
             },
             Candidate {
@@ -957,6 +965,23 @@ mod tests {
             &|_| false,
         )
         .unwrap();
-        assert_eq!(evidence.used, vec![true, true, true, false]);
+        assert_eq!(evidence.used, vec![true, false, false]);
+
+        let (ast_imports, _) =
+            lpm_ast::scan_dependency_imports_checked(dir.path(), None, &[], None).unwrap();
+        let ast_pkgs: HashSet<&str> = ast_imports
+            .iter()
+            .filter_map(|imp| imp.package_name.as_deref())
+            .collect();
+        assert!(ast_pkgs.contains("ejs"), "expected ejs in {ast_pkgs:?}");
+        assert!(
+            ast_pkgs.contains("pino-pretty"),
+            "expected pino-pretty in {ast_pkgs:?}"
+        );
+        assert!(
+            ast_pkgs.contains("lodash"),
+            "expected lodash in {ast_pkgs:?}"
+        );
+        assert!(ast_pkgs.contains("chalk"), "expected chalk in {ast_pkgs:?}");
     }
 }

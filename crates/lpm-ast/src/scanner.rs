@@ -22,14 +22,17 @@ use dashmap::DashMap;
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    CallExpression, Expression, ImportExpression, TSImportEqualsDeclaration, TSImportType,
-    TSModuleReference, VariableDeclarator,
+    AssignmentExpression, AssignmentTarget, BlockStatement, CallExpression, Expression, Function,
+    ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ObjectExpression,
+    ObjectPropertyKind, PropertyKey, TSImportEqualsDeclaration, TSImportType, TSModuleReference,
+    VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
-    walk_call_expression, walk_expression, walk_import_expression, walk_jsx_member_expression,
-    walk_statement, walk_ts_import_equals_declaration, walk_ts_import_type, walk_ts_type,
-    walk_ts_type_name, walk_variable_declarator,
+    walk_assignment_expression, walk_block_statement, walk_call_expression, walk_expression,
+    walk_function, walk_import_declaration, walk_import_expression, walk_jsx_member_expression,
+    walk_object_expression, walk_statement, walk_ts_import_equals_declaration, walk_ts_import_type,
+    walk_ts_type, walk_ts_type_name, walk_variable_declarator,
 };
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
@@ -103,7 +106,7 @@ pub(crate) const SOURCE_SCAN_BATCH_MAX_FILES: usize = 256;
 pub(crate) const SOURCE_SCAN_BATCH_MAX_DIRS: usize = 32;
 pub(crate) const SOURCE_SCAN_BATCH_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SOURCE_SCAN_MAX_WORKERS: usize = 8;
-const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC03";
+const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC04";
 pub(crate) const SOURCE_IMPORT_SCANNER_VERSION: &str = match option_env!("LPM_BUILD_VERSION") {
     Some(version) if !version.is_empty() => version,
     _ => env!("CARGO_PKG_VERSION"),
@@ -207,6 +210,7 @@ enum CachedImportKind {
     Runtime = 0,
     TypeOnly = 1,
     TypeReference = 2,
+    RuntimePluginHint = 3,
 }
 
 impl CachedImportKind {
@@ -215,6 +219,7 @@ impl CachedImportKind {
             0 => Some(Self::Runtime),
             1 => Some(Self::TypeOnly),
             2 => Some(Self::TypeReference),
+            3 => Some(Self::RuntimePluginHint),
             _ => None,
         }
     }
@@ -1248,7 +1253,7 @@ fn materialize_cached_imports(
     for item in raw {
         let type_reference = match item.kind {
             CachedImportKind::Runtime => false,
-            CachedImportKind::TypeOnly => {
+            CachedImportKind::TypeOnly | CachedImportKind::RuntimePluginHint => {
                 if !include_declarations {
                     continue;
                 }
@@ -1704,13 +1709,18 @@ fn parse_imports_from_source_inner(
     }
 
     let content_bytes = content.as_bytes();
+    let needs_plugin_hint_walk = include_declarations
+        && (memchr::memmem::find(content_bytes, b"view engine").is_some()
+            || memchr::memmem::find(content_bytes, b"transport").is_some());
     if !parsed.module_record.dynamic_imports.is_empty()
         || needs_runtime_import_ast_walk(content_bytes)
+        || needs_plugin_hint_walk
     {
         let mut runtime_imports = RuntimeImportCollector {
             imports: &mut found,
             include_types: include_declarations,
-            create_require_bindings: Vec::new(),
+            create_require_callees: vec!["createRequire".to_owned()],
+            create_require_scopes: vec![Vec::new()],
             stack_floor,
             stopped: false,
         };
@@ -1866,7 +1876,7 @@ fn filter_external_specifier<'a>(
 pub(crate) fn needs_runtime_import_ast_walk(bytes: &[u8]) -> bool {
     contains_require_call_candidate(bytes, false)
         || contains_keyword_before_any(bytes, b"import", b"(<-")
-        || memchr::memmem::find(bytes, b".resolve").is_some()
+        || memchr::memmem::find(bytes, b"import.meta").is_some()
         || memchr::memmem::find(bytes, b"createRequire").is_some()
         || memchr::memmem::find(bytes, b"\\u").is_some()
 }
@@ -1952,7 +1962,7 @@ fn contains_require_call_candidate(bytes: &[u8], include_member_require: bool) -
                 continue;
             }
             if (b == b'/' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'*'))
-                || matches!(b, b'(' | b'!' | b'<' | b'?' | b')' | b'-')
+                || matches!(b, b'(' | b'!' | b'<' | b'?' | b')' | b'-' | b'.' | b'[')
                 || (include_member_require && matches!(b, b'\'' | b'"' | b'`'))
                 || starts_with_keyword(bytes, i, b"as")
                 || starts_with_keyword(bytes, i, b"satisfies")
@@ -1992,7 +2002,8 @@ fn contains_keyword_before_any(bytes: &[u8], keyword: &[u8], targets: &[u8]) -> 
 struct RuntimeImportCollector<'a, 'b> {
     imports: &'b mut Vec<(u32, Cow<'a, str>, CachedImportKind)>,
     include_types: bool,
-    create_require_bindings: Vec<String>,
+    create_require_callees: Vec<String>,
+    create_require_scopes: Vec<Vec<String>>,
     stack_floor: usize,
     stopped: bool,
 }
@@ -2012,6 +2023,21 @@ impl RuntimeImportCollector<'_, '_> {
             self.imports
                 .push((offset, Cow::Owned(source.to_owned()), kind));
         }
+    }
+
+    fn add_create_require_binding(&mut self, name: &str) {
+        if let Some(scope) = self.create_require_scopes.last_mut()
+            && !scope.iter().any(|b| b == name)
+        {
+            scope.push(name.to_owned());
+        }
+    }
+
+    fn has_create_require_binding(&self, name: &str) -> bool {
+        self.create_require_scopes
+            .iter()
+            .rev()
+            .any(|scope| scope.iter().any(|b| b == name))
     }
 }
 
@@ -2079,17 +2105,53 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
         walk_ts_import_equals_declaration(self, import);
     }
 
-    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
-        if let Some(init) = &declarator.init
-            && is_create_require_call(init)
-            && let oxc_ast::ast::BindingPattern::BindingIdentifier(ident) = &declarator.id
+    fn visit_import_declaration(&mut self, decl: &ImportDeclaration<'a>) {
+        if matches!(decl.source.value.as_str(), Some("module" | "node:module"))
+            && let Some(specifiers) = &decl.specifiers
         {
-            let name = ident.name.as_str();
-            if !self.create_require_bindings.iter().any(|b| b == name) {
-                self.create_require_bindings.push(name.to_owned());
+            for spec in specifiers {
+                if let ImportDeclarationSpecifier::ImportSpecifier(named) = spec
+                    && named.imported.name().as_str() == "createRequire"
+                {
+                    let local = named.local.name.as_str();
+                    if !self.create_require_callees.iter().any(|c| c == local) {
+                        self.create_require_callees.push(local.to_owned());
+                    }
+                }
             }
         }
+        walk_import_declaration(self, decl);
+    }
+
+    fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
+        self.create_require_scopes.push(Vec::new());
+        walk_block_statement(self, block);
+        self.create_require_scopes.pop();
+    }
+
+    fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+        self.create_require_scopes.push(Vec::new());
+        walk_function(self, func, flags);
+        self.create_require_scopes.pop();
+    }
+
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        if let Some(init) = &declarator.init
+            && is_create_require_call(init, &self.create_require_callees)
+            && let oxc_ast::ast::BindingPattern::BindingIdentifier(ident) = &declarator.id
+        {
+            self.add_create_require_binding(ident.name.as_str());
+        }
         walk_variable_declarator(self, declarator);
+    }
+
+    fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'a>) {
+        if is_create_require_call(&expr.right, &self.create_require_callees)
+            && let AssignmentTarget::AssignmentTargetIdentifier(ident) = &expr.left
+        {
+            self.add_create_require_binding(ident.name.as_str());
+        }
+        walk_assignment_expression(self, expr);
     }
 
     fn visit_call_expression(&mut self, expression: &CallExpression<'a>) {
@@ -2097,12 +2159,39 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
             && let Some(source) = specifier.value.as_str()
         {
             self.record(expression.span.start, source, CachedImportKind::Runtime);
-        } else if let Some(source) =
-            extract_resolve_or_create_require_specifier(expression, &self.create_require_bindings)
-        {
+        } else if let Some(source) = extract_resolve_or_create_require_specifier(
+            expression,
+            &self.create_require_callees,
+            |name| self.has_create_require_binding(name),
+        ) {
             self.record(expression.span.start, source, CachedImportKind::Runtime);
+        } else if self.include_types
+            && let Some(engine) = extract_express_view_engine(expression)
+        {
+            self.record(
+                expression.span.start,
+                engine,
+                CachedImportKind::RuntimePluginHint,
+            );
         }
         walk_call_expression(self, expression);
+    }
+
+    fn visit_object_expression(&mut self, obj: &ObjectExpression<'a>) {
+        if self.include_types {
+            for prop in &obj.properties {
+                let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+                    continue;
+                };
+                if property_key_name(&prop.key) != Some("transport") {
+                    continue;
+                }
+                collect_pino_transport_targets(&prop.value, &mut |span_start, target| {
+                    self.record(span_start, target, CachedImportKind::RuntimePluginHint);
+                });
+            }
+        }
+        walk_object_expression(self, obj);
     }
 
     fn visit_import_expression(&mut self, expression: &ImportExpression<'a>) {
@@ -2115,13 +2204,13 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
     }
 }
 
-fn is_create_require_call(expr: &Expression<'_>) -> bool {
+fn is_create_require_call(expr: &Expression<'_>, callees: &[String]) -> bool {
     let expr = expr.get_inner_expression();
     let Expression::CallExpression(call) = expr else {
         return false;
     };
     match call.callee.get_inner_expression() {
-        Expression::Identifier(ident) => ident.name.as_str() == "createRequire",
+        Expression::Identifier(ident) => callees.iter().any(|c| c == ident.name.as_str()),
         Expression::StaticMemberExpression(member) => {
             member.property.name.as_str() == "createRequire"
         }
@@ -2137,38 +2226,122 @@ fn first_string_literal_arg<'a>(call: &'a CallExpression<'a>) -> Option<&'a str>
     lit.value.as_str()
 }
 
+fn is_resolve_receiver(
+    obj: &Expression<'_>,
+    callees: &[String],
+    has_binding: &impl Fn(&str) -> bool,
+) -> bool {
+    match obj {
+        Expression::Identifier(ident) => {
+            let name = ident.name.as_str();
+            name == "require" || has_binding(name)
+        }
+        Expression::ImportMeta(_) => true,
+        _ => is_create_require_call(obj, callees),
+    }
+}
+
 fn extract_resolve_or_create_require_specifier<'a>(
     call: &'a CallExpression<'a>,
-    create_require_bindings: &[String],
+    callees: &[String],
+    has_binding: impl Fn(&str) -> bool,
 ) -> Option<&'a str> {
     let callee = call.callee.get_inner_expression();
     match callee {
         Expression::StaticMemberExpression(member)
             if member.property.name.as_str() == "resolve" =>
         {
-            let obj = member.object.get_inner_expression();
-            let is_supported = match obj {
-                Expression::Identifier(ident) => {
-                    let name = ident.name.as_str();
-                    name == "require" || create_require_bindings.iter().any(|b| b == name)
-                }
-                Expression::ImportMeta(_) => true,
-                _ => is_create_require_call(obj),
-            };
-            if is_supported {
+            if is_resolve_receiver(member.object.get_inner_expression(), callees, &has_binding) {
                 return first_string_literal_arg(call);
             }
             None
         }
-        Expression::Identifier(ident)
-            if create_require_bindings
-                .iter()
-                .any(|b| b == ident.name.as_str()) =>
-        {
+        Expression::ComputedMemberExpression(member) => {
+            let Expression::StringLiteral(prop) = member.expression.get_inner_expression() else {
+                return None;
+            };
+            if prop.value.as_str() == Some("resolve")
+                && is_resolve_receiver(member.object.get_inner_expression(), callees, &has_binding)
+            {
+                return first_string_literal_arg(call);
+            }
+            None
+        }
+        Expression::Identifier(ident) if has_binding(ident.name.as_str()) => {
             first_string_literal_arg(call)
         }
-        _ if is_create_require_call(callee) => first_string_literal_arg(call),
+        _ if is_create_require_call(callee, callees) => first_string_literal_arg(call),
         _ => None,
+    }
+}
+
+fn extract_express_view_engine<'a>(call: &'a CallExpression<'a>) -> Option<&'a str> {
+    let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else {
+        return None;
+    };
+    if member.property.name.as_str() != "set" || call.arguments.len() < 2 {
+        return None;
+    }
+    let key = call
+        .arguments
+        .first()?
+        .as_expression()?
+        .get_inner_expression();
+    let Expression::StringLiteral(key_lit) = key else {
+        return None;
+    };
+    if key_lit.value.as_str() != Some("view engine") {
+        return None;
+    }
+    let val = call
+        .arguments
+        .get(1)?
+        .as_expression()?
+        .get_inner_expression();
+    let Expression::StringLiteral(val_lit) = val else {
+        return None;
+    };
+    val_lit.value.as_str()
+}
+
+fn property_key_name<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
+    match key {
+        PropertyKey::StaticIdentifier(ident) => Some(ident.name.as_str()),
+        PropertyKey::StringLiteral(lit) => lit.value.as_str(),
+        _ => None,
+    }
+}
+
+fn collect_pino_transport_targets<'a>(
+    expr: &'a Expression<'a>,
+    record: &mut impl FnMut(u32, &'a str),
+) {
+    let Expression::ObjectExpression(obj) = expr.get_inner_expression() else {
+        return;
+    };
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+            continue;
+        };
+        match property_key_name(&prop.key) {
+            Some("target") => {
+                if let Expression::StringLiteral(lit) = prop.value.get_inner_expression()
+                    && let Some(target) = lit.value.as_str()
+                {
+                    record(lit.span.start, target);
+                }
+            }
+            Some("targets") => {
+                if let Expression::ArrayExpression(arr) = prop.value.get_inner_expression() {
+                    for elem in &arr.elements {
+                        if let Some(elem_expr) = elem.as_expression() {
+                            collect_pino_transport_targets(elem_expr, record);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -4009,7 +4182,8 @@ mod tests {
             let mut collector = RuntimeImportCollector {
                 imports: &mut always_walk,
                 include_types: true,
-                create_require_bindings: Vec::new(),
+                create_require_callees: vec!["createRequire".to_owned()],
+                create_require_scopes: vec![Vec::new()],
                 stack_floor: 0,
                 stopped: false,
             };
@@ -4027,6 +4201,18 @@ mod tests {
 
     #[test]
     fn runtime_import_prescan_skips_prose_and_member_access_require() {
+        assert!(!needs_runtime_import_ast_walk(
+            b"const p = Promise.resolve(1); const d = path.resolve('a', 'b');"
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            b"const p = require.resolve('foo');"
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            b"const p = require['resolve']('foo');"
+        ));
+        assert!(needs_runtime_import_ast_walk(
+            b"const p = import.meta.resolve('foo');"
+        ));
         assert!(
             !needs_runtime_import_ast_walk(
                 b"// We require a valid config here\nexport const x = obj.require('foo');\n"

@@ -3359,7 +3359,9 @@ fn resolve_installed_dependency(
 
         // Virtual-store packages store their dependency links as siblings in
         // their enclosing `<store_entry>/node_modules/` rather than nested
-        // inside `<pkg>/node_modules/`.
+        // inside `<pkg>/node_modules/`. Keep `package_local = false` so shared
+        // diamond dependencies hoist cleanly to `node_modules/<name>` and only
+        // nest on real version conflicts.
         if let Some(enclosing_entry) =
             enclosing_virtual_store_entry_dir(parent_path, canonical_project_root, links_roots)
         {
@@ -3371,7 +3373,7 @@ fn resolve_installed_dependency(
                 name,
                 canonical_project_root,
                 links_roots,
-                true,
+                false,
             )? {
                 return Ok(Some(source));
             }
@@ -3862,10 +3864,16 @@ impl BundledDependencyCollector<'_> {
                 }
                 continue;
             };
-            let nested_archive = if source.package_local {
+            let flat_archive = format!("node_modules/{child}");
+            let nested_archive = if source.package_local
+                || self
+                    .packed
+                    .get(&flat_archive)
+                    .is_some_and(|existing| existing != &source.package_root)
+            {
                 format!("{archive_root}/node_modules/{child}")
             } else {
-                format!("node_modules/{child}")
+                flat_archive
             };
             self.pack(
                 &source.package_root,
@@ -9684,8 +9692,8 @@ mod tests {
             "expected direct bundled dep in tarball: {archive_paths:?}"
         );
         assert!(
-            archive_paths.contains(&"node_modules/parent/node_modules/child/index.js"),
-            "expected transitive sibling dep from virtual store in tarball: {archive_paths:?}"
+            archive_paths.contains(&"node_modules/child/index.js"),
+            "expected transitive sibling dep from virtual store to be hoisted into bundled node_modules: {archive_paths:?}"
         );
     }
 }
