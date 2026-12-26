@@ -2068,6 +2068,7 @@ pub(crate) mod linux_copy {
     }
 
     static NO_REFLINK_DEVICES: DeviceFlagSet = DeviceFlagSet::new();
+    static REFLINK_SUPPORTED_DEVICES: DeviceFlagSet = DeviceFlagSet::new();
     static REFLINK_BLOCKED_PAIRS: DeviceFlagSet = DeviceFlagSet::new();
     static NO_COPY_FILE_RANGE_PAIRS: DeviceFlagSet = DeviceFlagSet::new();
     static LOCAL_LINUX_FS_DEVICES: DeviceFlagSet = DeviceFlagSet::new();
@@ -2264,6 +2265,116 @@ pub(crate) mod linux_copy {
         copied.map(|_| ())
     }
 
+    /// Return `true` when `dir` lives on a Linux filesystem that supports
+    /// `FICLONE` reflinks (e.g. XFS with `reflink=1`, Btrfs, ZFS, F2FS).
+    /// Returns `false` immediately on ext4 and tmpfs without creating files.
+    pub fn dir_supports_reflink(dir: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(dir) else {
+            return false;
+        };
+        let dev = meta.dev();
+        if NO_REFLINK_DEVICES.contains(dev) {
+            return false;
+        }
+        if REFLINK_SUPPORTED_DEVICES.contains(dev) {
+            return true;
+        }
+        if let Some(fs_type) = statfs_type_cached(dir)
+            && matches!(fs_type, EXT4_SUPER_MAGIC | TMPFS_MAGIC)
+        {
+            NO_REFLINK_DEVICES.insert(dev);
+            return false;
+        }
+        let supported = probe_dir_reflink(dir).unwrap_or(false);
+        if supported {
+            REFLINK_SUPPORTED_DEVICES.insert(dev);
+        } else {
+            NO_REFLINK_DEVICES.insert(dev);
+        }
+        supported
+    }
+
+    fn probe_dir_reflink(dir: &Path) -> std::io::Result<bool> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir_fd = open_dir_fd(dir)?;
+        let open_tmp = |suffix: &str| -> std::io::Result<(File, Option<std::path::PathBuf>)> {
+            let dot = std::ffi::CString::new(".").unwrap();
+            // SAFETY: `dir_fd` is a live directory descriptor and `dot` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    dot.as_ptr(),
+                    libc::O_RDWR | libc::O_TMPFILE | libc::O_CLOEXEC,
+                    0o600 as libc::mode_t,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: `fd` is an exclusively owned file descriptor.
+                return Ok((unsafe { File::from_raw_fd(fd) }, None));
+            }
+            let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(
+                ".lpm-reflink-probe-{}-{seq}-{suffix}",
+                std::process::id()
+            ));
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            Ok((file, Some(path)))
+        };
+
+        let (mut src, src_path) = open_tmp("src")?;
+        let dst_res = open_tmp("dst");
+        let (dst, dst_path) = match dst_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Some(p) = src_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(e);
+            }
+        };
+        let res = (|| -> std::io::Result<bool> {
+            let buf = [0xA5u8; 4096];
+            src.write_all(&buf)?;
+            const FICLONE: libc::Ioctl = 0x4004_9409;
+            // SAFETY: both descriptors are live regular files.
+            Ok(unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) } == 0)
+        })();
+        drop(src);
+        drop(dst);
+        if let Some(p) = src_path {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(p) = dst_path {
+            let _ = std::fs::remove_file(p);
+        }
+        res
+    }
+
+    pub fn copy_file_at_writable_io(
+        src_dir_fd: RawFd,
+        dst_dir_fd: RawFd,
+        name: &CStr,
+        warm_source: bool,
+        known_dst_dev: Option<u64>,
+    ) -> std::io::Result<()> {
+        copy_file_at_io_with_mode(
+            src_dir_fd,
+            dst_dir_fd,
+            name,
+            warm_source,
+            known_dst_dev,
+            true,
+        )
+        .map(|_| ())
+        .map_err(|(_, error)| error)
+    }
+
     pub fn copy_file_plain_io(src: &Path, dst: &Path) -> std::io::Result<()> {
         copy_file_io(src, dst, false, None)
             .map(|_| ())
@@ -2346,6 +2457,24 @@ pub(crate) mod linux_copy {
         warm_source: bool,
         known_dst_dev: Option<u64>,
     ) -> Result<Option<Metadata>, (&'static str, std::io::Error)> {
+        copy_file_at_io_with_mode(
+            src_dir_fd,
+            dst_dir_fd,
+            name,
+            warm_source,
+            known_dst_dev,
+            false,
+        )
+    }
+
+    fn copy_file_at_io_with_mode(
+        src_dir_fd: RawFd,
+        dst_dir_fd: RawFd,
+        name: &CStr,
+        warm_source: bool,
+        known_dst_dev: Option<u64>,
+        ensure_owner_writable: bool,
+    ) -> Result<Option<Metadata>, (&'static str, std::io::Error)> {
         // SAFETY: `src_dir_fd` is an open directory descriptor and `name` is NUL-terminated.
         let src_fd = unsafe {
             libc::openat(
@@ -2366,7 +2495,10 @@ pub(crate) mod linux_copy {
                 std::io::Error::other("the source is not a regular file"),
             ));
         }
-        let mode = source_metadata.permissions().mode() & 0o7777;
+        let mut mode = source_metadata.permissions().mode() & 0o7777;
+        if ensure_owner_writable {
+            mode |= 0o200;
+        }
         // SAFETY: `dst_dir_fd` is an open directory descriptor and `name` is NUL-terminated.
         let dst_fd = unsafe {
             libc::openat(

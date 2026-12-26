@@ -2564,6 +2564,7 @@ pub(super) async fn run_offline_install_phase(
             object_integrity_policy,
             security_analysis_policy,
         )
+        .with_readonly_hardlink_objects(true)
     });
     let checked_pins = store_v2
         .as_ref()

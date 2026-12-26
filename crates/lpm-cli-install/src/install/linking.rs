@@ -1498,6 +1498,7 @@ pub(super) async fn run_link_and_finish(
                 object_integrity_policy,
                 security_analysis_policy,
             )
+            .with_readonly_hardlink_objects(true)
             .with_warm_link_index_bypassed(force)
             .with_force_reverify(force),
         )

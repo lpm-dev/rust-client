@@ -351,7 +351,8 @@ fn configured_v2_store_for_fetch(
             lpm_root,
             store_version,
             object_integrity_policy,
-        ),
+        )
+        .with_readonly_hardlink_objects(true),
     ))
 }
 

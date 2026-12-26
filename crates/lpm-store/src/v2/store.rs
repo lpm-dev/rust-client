@@ -1153,6 +1153,10 @@ pub struct Store {
     /// Force deep verification / atomic replacement of existing store objects
     /// and link entries (`lpm install --force`).
     force_reverify: bool,
+    /// Extract regular files as read-only (`0o444 | exec_bits`) with BLAKE3
+    /// tree digests on non-reflink Linux volumes so project-local virtual
+    /// stores can safely hardlink immutable global objects.
+    readonly_hardlink_objects: bool,
     /// SRIs already freshly published or deeply verified during this `Store`
     /// handle's `--force` run, avoiding repeated tree walks across shared link
     /// entries and workspace members.
@@ -1469,6 +1473,7 @@ impl Store {
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
+            readonly_hardlink_objects: false,
             verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
@@ -1540,6 +1545,7 @@ impl Store {
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
+            readonly_hardlink_objects: false,
             verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
@@ -1607,6 +1613,7 @@ impl Store {
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
+            readonly_hardlink_objects: false,
             verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
@@ -1667,6 +1674,7 @@ impl Store {
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
+            readonly_hardlink_objects: false,
             verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
@@ -1747,6 +1755,14 @@ impl Store {
     #[inline]
     pub fn force_reverify(&self) -> bool {
         self.force_reverify
+    }
+
+    /// Enable read-only (`0o444`/`0o555`) object extraction with BLAKE3 tree
+    /// digests on Linux non-CoW volumes so project-local virtual stores can
+    /// safely hardlink global CAS files without writable shared inodes.
+    pub fn with_readonly_hardlink_objects(mut self, enabled: bool) -> Self {
+        self.readonly_hardlink_objects = enabled;
+        self
     }
 
     /// Record a layout-content tree snapshot on a patched project-local virtual
@@ -1938,6 +1954,13 @@ fn trees_match_ignoring_top_level_node_modules(object_dir: &Path, pkg_dir: &Path
             } else if om.is_file() && lm.is_file() {
                 if om.len() != lm.len() {
                     return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if om.dev() == lm.dev() && om.ino() == lm.ino() {
+                        continue;
+                    }
                 }
                 let (Ok(ob), Ok(lb)) = (std::fs::read(&obj_path), std::fs::read(live_path)) else {
                     return false;
@@ -5753,11 +5776,21 @@ impl Store {
                     path, size,
                 )
         };
-        let compute_entry_digests =
-            self.file_cas.is_some() || policy != ObjectIntegrityPolicy::Source;
-        let extract_result = if !source_analysis_enabled {
-            let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
-            match &mut tarball_input {
+        #[cfg(target_os = "linux")]
+        let use_read_only_hardlink_objects = self.readonly_hardlink_objects
+            && self.file_cas.is_none()
+            && !super::fs_util::linux_copy::dir_supports_reflink(tmp_dir);
+        #[cfg(not(target_os = "linux"))]
+        let use_read_only_hardlink_objects = false;
+        let compute_entry_digests = self.file_cas.is_some()
+            || policy != ObjectIntegrityPolicy::Source
+            || use_read_only_hardlink_objects;
+        let extract_result = lpm_extractor::with_read_only_file_mode(
+            use_read_only_hardlink_objects,
+            || {
+                if !source_analysis_enabled {
+                    let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
+                    match &mut tarball_input {
                 TarballInput::Bytes(bytes) => {
                     lpm_extractor::extract_tarball_private_staging_with_digest_mode(
                         bytes,
@@ -5825,9 +5858,9 @@ impl Store {
                     cancel_input,
                 ),
             }
-        } else {
-            let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
-            match &mut tarball_input {
+                } else {
+                    let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
+                    match &mut tarball_input {
                 TarballInput::Bytes(bytes) => {
                     lpm_extractor::extract_tarball_private_staging_with_in_memory_inspector_and_digest_mode(
                         bytes,
@@ -5911,7 +5944,9 @@ impl Store {
                     cancel_input,
                 ),
             }
-        };
+                }
+            },
+        );
         let mut extracted = match extract_result {
             Ok(tree) => tree,
             Err(extract_err) => {

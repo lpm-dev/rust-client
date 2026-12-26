@@ -1,6 +1,8 @@
 use crate::platform::create_fs_symlink;
 use lpm_common::LpmError;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 /// Materialize a `Source::Directory`
 /// (file: directory dep) into the consumer's `.lpm/<wrapper>/...`
@@ -157,6 +159,200 @@ pub(crate) fn copy_dir_recursive_excluding(
     excluded_root_names: &[&str],
 ) -> Result<(), LpmError> {
     materialize_dir_recursive(src, dst, false, warm_source, excluded_root_names)
+}
+
+/// Materialize a package tree from the global store into a project-local
+/// virtual store entry (`<virtual_store_root>/<key>/node_modules/<pkg>/`).
+///
+/// Strategy priority:
+/// - macOS APFS: single-syscall `clonefile()` CoW directory clone (writable).
+/// - Linux CoW (XFS/Btrfs/ZFS/F2FS): `FICLONE` CoW file clones (writable).
+/// - Linux non-CoW (ext4/tmpfs/overlayfs): `linkat(2)` hardlinks for strictly
+///   read-only (`mode & 0o222 == 0`) store files when `allow_hardlinks` is true
+///   and `src`/`dst` share a filesystem; falls back to detached owner-writable
+///   copies for scripted, patched, project-scoped, writable, or cross-device files.
+/// - Windows: ReFS block clone when supported, else detached file copy.
+pub(crate) fn materialize_project_package_dir(
+    src: &Path,
+    dst: &Path,
+    allow_hardlinks: bool,
+    excluded_root_names: &[&str],
+) -> Result<(), LpmError> {
+    #[cfg(target_os = "linux")]
+    {
+        materialize_project_package_dir_linux(src, dst, allow_hardlinks, excluded_root_names)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = allow_hardlinks;
+        materialize_dir_recursive(src, dst, false, false, excluded_root_names)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn materialize_project_package_dir_linux(
+    src: &Path,
+    dst: &Path,
+    allow_hardlinks: bool,
+    excluded_root_names: &[&str],
+) -> Result<(), LpmError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    fn open_dir_fd(path: &Path) -> Result<OwnedFd, LpmError> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            LpmError::Store(format!("invalid NUL byte in path: {}", path.display()))
+        })?;
+        // SAFETY: `c_path` is NUL-terminated.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(LpmError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `fd` is an exclusively owned open directory descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn stat_fd(fd: libc::c_int) -> std::io::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fd` is a live descriptor and `st` is writable.
+        if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` succeeded and initialized `st`.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    fn walk_fds(
+        src_path: &Path,
+        dst_path: &Path,
+        dst_dev: u64,
+        use_hardlinks: &mut bool,
+        excluded_root_names: &[&str],
+    ) -> Result<(), LpmError> {
+        // Scope `src_fd`, `dst_fd`, and `read_dir` inside this block so all
+        // directory descriptors are closed BEFORE descending into `subdirs`,
+        // bounding open file descriptors to O(1) regardless of tree depth.
+        let subdirs = {
+            let src_fd = open_dir_fd(src_path)?;
+            let dst_fd = open_dir_fd(dst_path)?;
+            let mut subdirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+            for entry in std::fs::read_dir(src_path)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                if !excluded_root_names.is_empty()
+                    && file_name
+                        .to_str()
+                        .is_some_and(|name| excluded_root_names.contains(&name))
+                {
+                    continue;
+                }
+                let file_type = entry.file_type()?;
+                let c_name = CString::new(file_name.as_bytes()).map_err(|_| {
+                    LpmError::Store(format!(
+                        "invalid NUL byte in filename under {}",
+                        src_path.display()
+                    ))
+                })?;
+                if file_type.is_dir() {
+                    // SAFETY: `dst_fd` is a live directory fd and `c_name` is NUL-terminated.
+                    let rc = unsafe { libc::mkdirat(dst_fd.as_raw_fd(), c_name.as_ptr(), 0o755) };
+                    if rc != 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() != std::io::ErrorKind::AlreadyExists {
+                            return Err(err.into());
+                        }
+                    }
+                    subdirs.push((entry.path(), dst_path.join(file_name)));
+                } else if file_type.is_symlink() {
+                    return Err(LpmError::Store(format!(
+                        "refusing to follow symlink while linking package store entry: {}",
+                        entry.path().display()
+                    )));
+                } else if file_type.is_file() {
+                    let mut linked = false;
+                    if *use_hardlinks {
+                        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                        // SAFETY: `src_fd` is live, `c_name` is NUL-terminated, `st` is writable.
+                        let stat_ok = unsafe {
+                            libc::fstatat(
+                                src_fd.as_raw_fd(),
+                                c_name.as_ptr(),
+                                st.as_mut_ptr(),
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        } == 0;
+                        if stat_ok {
+                            // SAFETY: `fstatat` initialized `st`.
+                            let st = unsafe { st.assume_init() };
+                            let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+                            let is_readonly = (st.st_mode & 0o222) == 0;
+                            if is_reg && is_readonly {
+                                // SAFETY: both directory fds are live and `c_name` is NUL-terminated.
+                                let rc = unsafe {
+                                    libc::linkat(
+                                        src_fd.as_raw_fd(),
+                                        c_name.as_ptr(),
+                                        dst_fd.as_raw_fd(),
+                                        c_name.as_ptr(),
+                                        0,
+                                    )
+                                };
+                                if rc == 0 {
+                                    linked = true;
+                                } else {
+                                    let err = std::io::Error::last_os_error();
+                                    if err.raw_os_error() == Some(libc::EXDEV) {
+                                        *use_hardlinks = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !linked {
+                        lpm_store::v2::linux_copy_file_at_writable_io(
+                            src_fd.as_raw_fd(),
+                            dst_fd.as_raw_fd(),
+                            &c_name,
+                            false,
+                            Some(dst_dev),
+                        )?;
+                    }
+                }
+            }
+            subdirs
+        };
+        for (child_src_path, child_dst_path) in subdirs {
+            walk_fds(
+                &child_src_path,
+                &child_dst_path,
+                dst_dev,
+                use_hardlinks,
+                &[],
+            )?;
+        }
+        Ok(())
+    }
+
+    std::fs::create_dir_all(dst)?;
+    let (src_dev, dst_dev) = {
+        let src_fd = open_dir_fd(src)?;
+        let dst_fd = open_dir_fd(dst)?;
+        (
+            stat_fd(src_fd.as_raw_fd())?.st_dev as u64,
+            stat_fd(dst_fd.as_raw_fd())?.st_dev as u64,
+        )
+    };
+    let _ = std::fs::metadata(src).map(|m| m.dev());
+    let mut use_hardlinks =
+        allow_hardlinks && src_dev == dst_dev && !lpm_store::v2::linux_dir_supports_reflink(src);
+    walk_fds(src, dst, dst_dev, &mut use_hardlinks, excluded_root_names)
 }
 
 fn materialize_dir_recursive(

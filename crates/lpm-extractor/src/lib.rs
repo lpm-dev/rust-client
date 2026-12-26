@@ -2626,6 +2626,33 @@ enum ArchiveEnd {
     EndOfInput,
 }
 
+thread_local! {
+    static READ_ONLY_EXTRACTED_FILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with regular files extracted as `0o444 | exec_bits` on Unix
+/// (instead of `0o644 | exec_bits`) so immutable content-addressed store
+/// objects can be hardlinked without exposing writable shared inodes.
+pub fn with_read_only_file_mode<R>(read_only: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            READ_ONLY_EXTRACTED_FILES.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = READ_ONLY_EXTRACTED_FILES.with(|cell| cell.replace(read_only));
+    let _guard = Guard(previous);
+    f()
+}
+
+fn current_extracted_file_base_mode() -> u32 {
+    if READ_ONLY_EXTRACTED_FILES.with(std::cell::Cell::get) {
+        0o444
+    } else {
+        0o644
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
@@ -2723,6 +2750,7 @@ where
         compute_blake3 || !inspection_mode.is_private_staging(),
     )?;
     let mut seen_archive_paths = CaseFoldPathIndex::new();
+    let file_base_mode = current_extracted_file_base_mode();
 
     let tar_limits = TarArchiveLimits {
         max_entry_bytes: limits.max_file_size,
@@ -2804,6 +2832,7 @@ where
                                 buffer: &mut copy_buffer,
                             },
                         },
+                        file_base_mode,
                         exec_bits,
                         compute_blake3,
                     )?;
@@ -2864,6 +2893,7 @@ where
                         sequence: pending.next_sequence(),
                         target: output.new_file(&relative_path)?,
                         bytes,
+                        base_mode: file_base_mode,
                         exec_bits,
                         compute_blake3,
                     })?;
@@ -2895,6 +2925,7 @@ where
                         buffer: &mut copy_buffer,
                     },
                 },
+                file_base_mode,
                 exec_bits,
                 compute_blake3,
             )?;
@@ -2995,16 +3026,22 @@ enum EntryBytes<'a> {
 }
 
 /// Create, write and set the mode of an entry on the calling thread.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Inline extraction forwards output handle, mode bits, and hashing flags."
+)]
 fn write_entry_here(
     output: &OutputTree,
     relative_path: &Path,
     duplicate_path: bool,
     entry: &mut BoundedTarEntry<'_, Box<dyn std::io::Read + '_>>,
     bytes: EntryBytes<'_>,
+    base_mode: u32,
     exec_bits: u32,
     compute_blake3: bool,
 ) -> Result<(output::PendingFile, Option<[u8; 32]>), LpmError> {
-    let mut pending = output.create_file(relative_path, duplicate_path, 0o644 | exec_bits)?;
+    let desired = base_mode | exec_bits;
+    let mut pending = output.create_file(relative_path, duplicate_path, desired)?;
     let digest = match bytes {
         EntryBytes::Buffered(bytes) => {
             use std::io::Write;
@@ -3016,9 +3053,8 @@ fn write_entry_here(
         }
     };
     #[cfg(unix)]
-    if exec_bits != 0 {
+    if exec_bits != 0 || base_mode != 0o644 {
         use std::os::unix::fs::PermissionsExt;
-        let desired = 0o644 | exec_bits;
         let current_mode = pending
             .file
             .metadata()
@@ -3031,7 +3067,7 @@ fn write_entry_here(
         }
     }
     #[cfg(not(unix))]
-    let _ = exec_bits;
+    let _ = (base_mode, exec_bits);
     Ok((pending, digest))
 }
 

@@ -8071,11 +8071,11 @@ mod tests {
         let on_disk = fs::read_to_string(p.join(".lpm").join("install-hash"))
             .expect("install-hash must exist after auto_install_if_stale");
         let lines: Vec<&str> = on_disk.lines().collect();
-        let expected_lines = if cfg!(any(unix, windows)) { 16 } else { 15 };
+        let expected_lines = if cfg!(any(unix, windows)) { 18 } else { 17 };
         assert_eq!(
             lines.len(),
             expected_lines,
-            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + u: + optional t: + v: + o:), got:\n{on_disk}\n\
+            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + u: + h: + vs: + optional t: + v: + o:), got:\n{on_disk}\n\
              A bare-hash overwrite anywhere in the dev path would fail here."
         );
         assert_eq!(
@@ -8086,11 +8086,26 @@ mod tests {
             ],
             "the record ends with the store generation and automatic install's deny script policy"
         );
+        assert!(
+            lines[12].starts_with("h:"),
+            "line 13 must record hoist mode, got {:?}",
+            lines[12]
+        );
+        assert!(
+            lines[13].starts_with("vs:"),
+            "line 14 must record virtual store identity, got {:?}",
+            lines[13]
+        );
+        assert!(
+            lines[14].starts_with("u:"),
+            "line 15 must record unshared packages, got {:?}",
+            lines[14]
+        );
         if cfg!(any(unix, windows)) {
             assert!(
-                lines[13].starts_with("t:"),
-                "line 14 must record verified descriptor stamps, got {:?}",
-                lines[13]
+                lines[15].starts_with("t:"),
+                "line 16 must record verified descriptor stamps, got {:?}",
+                lines[15]
             );
         }
         assert_eq!(lines[0].len(), 64, "line 1 must be a SHA-256 hex hash");

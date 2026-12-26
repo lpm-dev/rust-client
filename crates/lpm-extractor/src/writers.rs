@@ -447,6 +447,7 @@ pub(super) struct Job {
     pub sequence: usize,
     pub target: NewFile,
     pub bytes: Vec<u8>,
+    pub base_mode: u32,
     pub exec_bits: u32,
     pub compute_blake3: bool,
 }
@@ -457,18 +458,20 @@ pub(super) struct OpenedJob {
     pub sequence: usize,
     pub output: PendingFile,
     pub bytes: Vec<u8>,
+    pub base_mode: u32,
     pub exec_bits: u32,
     pub compute_blake3: bool,
 }
 
 impl Job {
     fn open(self) -> Result<OpenedJob, LpmError> {
-        let mode = 0o644 | self.exec_bits;
+        let mode = self.base_mode | self.exec_bits;
         Ok(OpenedJob {
             #[cfg(test)]
             sequence: self.sequence,
             output: self.target.create_with_mode(mode)?,
             bytes: self.bytes,
+            base_mode: self.base_mode,
             exec_bits: self.exec_bits,
             compute_blake3: self.compute_blake3,
         })
@@ -982,9 +985,9 @@ fn write(mut job: OpenedJob) -> Result<Written, LpmError> {
         .compute_blake3
         .then(|| *blake3::hash(&job.bytes).as_bytes());
     #[cfg(unix)]
-    if job.exec_bits != 0 {
+    if job.exec_bits != 0 || job.base_mode != 0o644 {
         use std::os::unix::fs::PermissionsExt;
-        let desired = 0o644 | job.exec_bits;
+        let desired = job.base_mode | job.exec_bits;
         let current_mode = job
             .output
             .file
@@ -1127,6 +1130,7 @@ mod tests {
                 sequence: seq,
                 target: tree.new_file(rel).unwrap(),
                 bytes: b"ok".to_vec(),
+                base_mode: 0o644,
                 exec_bits: 0,
                 compute_blake3: false,
             }

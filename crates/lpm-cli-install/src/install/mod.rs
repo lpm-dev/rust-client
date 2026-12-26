@@ -3174,6 +3174,7 @@ async fn run_with_options_under_store_lock(
                             object_integrity_policy,
                             security_analysis_policy,
                         )
+                        .with_readonly_hardlink_objects(true)
                         .with_warm_link_index_bypassed(force)
                         .with_force_reverify(force),
                     )

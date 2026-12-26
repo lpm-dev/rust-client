@@ -1719,7 +1719,13 @@ fn script_free_project_local_package_files_do_not_share_writable_store_inodes() 
 
     let store_file = store.paths().object_dir(&sri).unwrap().join("index.js");
     let project_file = project.join("node_modules/plain/index.js");
-    std::fs::write(&project_file, b"mutated in project").unwrap();
+    if let Err(err) = std::fs::write(&project_file, b"mutated in project") {
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "read-only hardlink must reject in-place writes with PermissionDenied, got: {err}"
+        );
+    }
     assert_eq!(
         std::fs::read(&store_file).unwrap(),
         b"original plain bytes",
@@ -3252,14 +3258,15 @@ fn link_packages_v2_reuses_up_to_date_bin_shim_on_warm_rerun() {
 
     let shim = project.join("node_modules").join(".bin").join("a");
     let package_bin = first.materialized[0].destination.join("cli.js");
+    let bin_mode = std::fs::metadata(&package_bin)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
     assert_eq!(
-        std::fs::metadata(&package_bin)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o644,
-        "virtual-store bin shim creation must not chmod the shared link entry target"
+        bin_mode & 0o111,
+        0,
+        "virtual-store bin shim creation must not chmod +x the shared link entry target (mode={bin_mode:o})"
     );
     let first_content = std::fs::read_to_string(&shim).expect("shim should be a wrapper file");
     let first_inode = shim.symlink_metadata().expect("shim metadata").ino();
@@ -3676,13 +3683,12 @@ fn refresh_links_after_mutated_packages_skips_untouched_compat_island_and_refres
         "module.exports = 'before';\n"
     );
 
-    // Mutating a package inside the project-local virtual store is immediately visible
+    // Mutating a package inside the project-local virtual store (replacing the
+    // file so read-only hardlinked store entries stay intact) is immediately visible
     // through relative symlinks without needing a compatibility island copy.
-    std::fs::write(
-        dep_link_dir.join("index.js"),
-        b"module.exports = 'after';\n",
-    )
-    .unwrap();
+    let dep_index = dep_link_dir.join("index.js");
+    let _ = std::fs::remove_file(&dep_index);
+    std::fs::write(&dep_index, b"module.exports = 'after';\n").unwrap();
     assert_eq!(
         std::fs::read_to_string(&tool_dep_file).unwrap(),
         "module.exports = 'after';\n",
@@ -4555,5 +4561,127 @@ fn a_workspace_member_bin_the_member_drops_is_removed() {
             .join("node_modules/.lpm/.workspace-member-bins")
             .symlink_metadata()
             .is_err()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_cow_linux_project_local_hardlinks_readonly_objects_verifies_deep_and_detaches_writable() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    if lpm_store::v2::linux_dir_supports_reflink(tmp.path()) {
+        return;
+    }
+
+    let store = V2Store::at(tmp.path().join("store")).with_readonly_hardlink_objects(true);
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    // Build a real gzipped npm tarball so Store::extract_object_from_bytes
+    // exercises read-only extraction + BLAKE3 tree baseline recording.
+    let mut tar_bytes = Vec::new();
+    {
+        let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        for (rel, content, mode) in [
+            (
+                "package/package.json",
+                br#"{"name":"fast-pkg","version":"1.0.0"}"#.as_slice(),
+                0o644u32,
+            ),
+            (
+                "package/index.js",
+                b"module.exports = 42;\n".as_slice(),
+                0o644u32,
+            ),
+            (
+                "package/bin/cli.js",
+                b"#!/usr/bin/env node\n".as_slice(),
+                0o755u32,
+            ),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(mode);
+            header.set_cksum();
+            tar.append_data(&mut header, rel, content).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    let (extracted, sri, _) = store.extract_object_from_bytes(&tar_bytes, None).unwrap();
+    let store_index = extracted.join("index.js");
+    let store_bin = extracted.join("bin/cli.js");
+    assert_eq!(
+        std::fs::metadata(&store_index)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444,
+        "non-CoW Linux store object regular file must be 0o444 read-only"
+    );
+    assert_eq!(
+        std::fs::metadata(&store_bin).unwrap().permissions().mode() & 0o777,
+        0o555,
+        "non-CoW Linux store object executable file must be 0o555 read-only"
+    );
+
+    let t = target("fast-pkg", "1.0.0", &sri, true);
+    let result = link_packages_v2(&project, vec![t], &store, LinkerMode::Isolated, None).unwrap();
+    let live_dir = &result.materialized[0].destination;
+    let live_index = live_dir.join("index.js");
+
+    let store_meta = std::fs::metadata(&store_index).unwrap();
+    let live_meta = std::fs::metadata(&live_index).unwrap();
+    assert_eq!(
+        (store_meta.dev(), store_meta.ino()),
+        (live_meta.dev(), live_meta.ino()),
+        "pristine read-only package on non-CoW Linux must hardlink the global store inode"
+    );
+    assert!(
+        store_meta.nlink() >= 2,
+        "hardlinked store object must report nlink >= 2"
+    );
+    let write_err = std::fs::write(&live_index, b"attempted corruption").unwrap_err();
+    assert_eq!(
+        write_err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "in-place writes to hardlinked read-only files must fail closed with EACCES"
+    );
+    assert_eq!(
+        std::fs::read(&store_index).unwrap(),
+        b"module.exports = 42;\n"
+    );
+
+    // Deep verification must succeed even though linkat(2) advanced st_ctime on objects/<sri>.
+    let rel_obj = store.paths().relative_object_path(&sri).unwrap();
+    let segment = rel_obj.strip_prefix("objects/").unwrap();
+    let verify = store.verify_object_dir_deep(&extracted, segment).unwrap();
+    assert!(
+        verify.issue.is_none(),
+        "deep verification must pass after hardlinking bumps st_ctime: {:?}",
+        verify.issue
+    );
+
+    // Detaching hardlinks (as rebuild does before lifecycle scripts) must
+    // produce fresh owner-writable inodes without modifying the global store.
+    let detached = crate::platform::detach_package_hardlinks(live_dir).unwrap();
+    assert!(detached >= 3);
+    let detached_meta = std::fs::metadata(&live_index).unwrap();
+    assert_ne!(
+        (store_meta.dev(), store_meta.ino()),
+        (detached_meta.dev(), detached_meta.ino()),
+        "detached file must have a fresh inode"
+    );
+    assert_ne!(
+        detached_meta.permissions().mode() & 0o200,
+        0,
+        "detached file must restore owner write permission"
+    );
+    std::fs::write(&live_index, b"post-detach mutation").unwrap();
+    assert_eq!(
+        std::fs::read(&store_index).unwrap(),
+        b"module.exports = 42;\n"
     );
 }

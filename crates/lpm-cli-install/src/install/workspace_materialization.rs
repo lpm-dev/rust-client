@@ -825,7 +825,8 @@ impl WorkspaceMaterializationCoordinator {
                     store_version,
                     object_integrity_policy,
                     security_analysis_policy,
-                ),
+                )
+                .with_readonly_hardlink_objects(true),
             )
         }))
     }

@@ -79,19 +79,26 @@ pub(crate) fn make_bin_target_executable(target: &Path) -> Result<(), LpmError> 
 
 #[cfg(target_os = "linux")]
 fn detach_single_hardlinked_file(path: &Path) -> Result<(), LpmError> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() || metadata.nlink() <= 1 {
         return Ok(());
     }
+    let writable_mode = (metadata.permissions().mode() & 0o777) | 0o200;
 
-    lpm_common::write_file_atomic_with(path, lpm_common::AtomicWriteOptions::new(), |destination| {
-        let mut source = std::fs::File::open(path)?;
-        std::io::copy(&mut source, destination)?;
-        Ok(())
-    })
-    .map_err(LpmError::Io)
+    lpm_common::write_file_atomic_with(
+        path,
+        lpm_common::AtomicWriteOptions::new(),
+        |destination| {
+            let mut source = std::fs::File::open(path)?;
+            std::io::copy(&mut source, destination)?;
+            Ok(())
+        },
+    )
+    .map_err(LpmError::Io)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(writable_mode))?;
+    Ok(())
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -200,6 +207,7 @@ fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
             continue;
         }
 
+        let writable_mode = (metadata.mode() & 0o777) | 0o200;
         lpm_common::write_file_atomic_with(
             &path,
             lpm_common::AtomicWriteOptions::new(),
@@ -209,6 +217,10 @@ fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
                 Ok(())
             },
         )?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(writable_mode))?;
+        }
         detached += 1;
     }
     Ok(detached)

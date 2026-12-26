@@ -61,8 +61,9 @@ pub use build_cache::{
 pub use fs_util::is_staging_dir_name;
 #[cfg(target_os = "linux")]
 pub use fs_util::linux_copy::{
-    copy_file as linux_copy_file, copy_file_plain_io as linux_copy_file_io,
-    copy_file_warm_plain_io as linux_copy_file_warm_io,
+    copy_file as linux_copy_file, copy_file_at_writable_io as linux_copy_file_at_writable_io,
+    copy_file_plain_io as linux_copy_file_io, copy_file_warm_plain_io as linux_copy_file_warm_io,
+    dir_supports_reflink as linux_dir_supports_reflink,
 };
 #[cfg(windows)]
 pub use fs_util::windows_copy::{

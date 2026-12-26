@@ -1007,7 +1007,13 @@ fn store_verify_deep_detects_tampered_v2_object_files() {
     // Remove the link so no link-vs-object comparison masks the object-level check,
     // then tamper with the v2 object directly without touching package.json.
     let _ = std::fs::remove_dir_all(store_root(&project).join("v2").join("links"));
-    std::fs::write(object_dir.join("index.js"), "module.exports = 'pwned';\n")
+    let target_file = object_dir.join("index.js");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o644));
+    }
+    std::fs::write(&target_file, "module.exports = 'pwned';\n")
         .expect("tamper with v2 object index.js");
 
     let output = lpm(&project)

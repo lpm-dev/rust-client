@@ -1424,9 +1424,16 @@ async fn install_force_heals_tampered_v2_store_object_and_rejects_corrupt_offlin
         for entry in entries.flatten() {
             let index = entry.path().join("index.js");
             if index.is_file() {
-                // Same-length in-place tamper so shallow checks miss it.
+                // Same-length in-place tamper so shallow checks miss it (make
+                // read-only ext4 store files writable before simulating tamper).
                 let corrupted = "corrupted-registry-payload";
                 assert_eq!(corrupted.len(), payload.len());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o644));
+                }
                 std::fs::write(&index, corrupted).unwrap();
                 tampered_any_object = true;
             }
@@ -1438,6 +1445,7 @@ async fn install_force_heals_tampered_v2_store_object_and_rejects_corrupt_offlin
         .canonicalize()
         .unwrap()
         .join("index.js");
+    let _ = std::fs::remove_file(&linked_index);
     std::fs::write(&linked_index, "corrupted-registry-payload").unwrap();
 
     // 1. Offline --force must refuse to reuse a tampered store object.
@@ -2417,7 +2425,9 @@ async fn tampered_project_local_package_repaired_on_reinstall_without_state_and_
         .unwrap()
         .join("index.js");
 
-    // 1. Tamper with installed bytes and remove `.lpm` (simulating committed/copied node_modules).
+    // 1. Tamper with installed bytes (unlink+replace so read-only hardlinked
+    //    ext4 store objects stay intact) and remove `.lpm`.
+    let _ = std::fs::remove_file(&pkg_index);
     std::fs::write(&pkg_index, "module.exports = 'tampered';").unwrap();
     std::fs::remove_dir_all(project.path().join(".lpm")).unwrap();
 

@@ -287,7 +287,6 @@ pub fn ensure_virtual_store_id(virtual_store_root: &Path) -> Result<String, LpmE
                 tmp_path.display()
             ))
         })?;
-        let _ = file.sync_data();
     }
     let mut used_rename = false;
     let publish_result = if replace_corrupt_file {
@@ -878,13 +877,16 @@ pub(super) fn populate_project_link_entry(
         false
     } else {
         let source_dir = resolve_package_source_dir(store, v2t)?;
-        // Always materialize detached copies (APFS clonefile on macOS, FICLONE/copy_file_range
-        // on Linux, ReFS/copy on Windows) so mutations inside `<project>/node_modules/.lpm/`
-        // can never corrupt `~/.lpm/store/v2/objects/<sri>/` across projects.
-        crate::materialize::copy_dir_recursive_excluding(
+        let allow_hardlinks = v2t.target.materialization == Materialization::CasBacked
+            && post_stage.is_none()
+            && v2t.target.patch_fingerprint.is_none()
+            && v2t.project_scope.is_none()
+            && package_import_method_allows_hardlinks()
+            && !package_has_lifecycle_scripts(&source_dir);
+        crate::materialize::materialize_project_package_dir(
             &source_dir,
             &staging_pkg_dir,
-            false,
+            allow_hardlinks,
             STORE_INTERNAL_MARKERS,
         )?;
 
@@ -1125,6 +1127,52 @@ fn resolve_package_source_dir(store: &Store, v2t: &V2Target) -> Result<PathBuf, 
         "project-local virtual store: missing extracted store object for {}@{} ({})",
         v2t.target.name, v2t.target.version, v2t.source_sri
     )))
+}
+
+fn package_import_method_allows_hardlinks() -> bool {
+    !std::env::var("LPM_PACKAGE_IMPORT_METHOD")
+        .ok()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"))
+}
+
+fn package_has_lifecycle_scripts(source_dir: &Path) -> bool {
+    if source_dir.join("binding.gyp").symlink_metadata().is_ok() {
+        return true;
+    }
+    let Ok(raw) =
+        lpm_common::read_text_file_capped_nofollow(&source_dir.join("package.json"), 512 * 1024)
+    else {
+        return false;
+    };
+    if !raw.contains("\"scripts\"") {
+        return false;
+    }
+    #[derive(Deserialize)]
+    struct LifecycleScriptsOnly {
+        #[serde(default)]
+        scripts: Option<LifecycleScriptFields>,
+    }
+    #[derive(Deserialize)]
+    struct LifecycleScriptFields {
+        preinstall: Option<String>,
+        install: Option<String>,
+        postinstall: Option<String>,
+        prepare: Option<String>,
+    }
+    let Ok(parsed) = serde_json::from_str::<LifecycleScriptsOnly>(&raw) else {
+        return true;
+    };
+    parsed.scripts.is_some_and(|scripts| {
+        [
+            scripts.preinstall,
+            scripts.install,
+            scripts.postinstall,
+            scripts.prepare,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|cmd| !cmd.trim().is_empty())
+    })
 }
 
 fn create_internal_dep_symlinks(
