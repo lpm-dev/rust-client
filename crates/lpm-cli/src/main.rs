@@ -62,7 +62,9 @@ fn configure_process_allocator() {
     // unsupported options safely.
     unsafe {
         if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-            libc::mallopt(libc::M_ARENA_MAX, 8);
+            let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+            let arenas = if cpus <= 4 { cpus.clamp(2, 4) } else { 8 } as libc::c_int;
+            libc::mallopt(libc::M_ARENA_MAX, arenas);
         }
         if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
             libc::mallopt(libc::M_MMAP_THRESHOLD, FIXED_MMAP_THRESHOLD_BYTES);

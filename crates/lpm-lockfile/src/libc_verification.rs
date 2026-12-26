@@ -68,6 +68,10 @@ fn ledger() -> MutexGuard<'static, Ledger> {
     LEDGER.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+pub fn libc_verification_generation() -> u64 {
+    generation()
+}
+
 pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
@@ -346,7 +350,11 @@ pub(crate) fn fill_after_parse(lockfile: &mut Lockfile) {
         return;
     }
     let mut ledger = ledger();
+    let prev_unverified = ledger.unverified.len();
     fill_rows(lockfile, &mut ledger, true);
+    if ledger.unverified.len() != prev_unverified {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The lockfile to serialize: recorded answers filled into rows parsed before

@@ -534,10 +534,10 @@ pub const MAX_HYBRID_BUFFERED_COMPRESSED_SIZE: u64 = 8 * 1024 * 1024;
 const MAX_BUFFERED_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
 
 /// Largest decoded size [`file_fits_buffered_extraction`] admits on constrained
-/// hosts. Hosts with at least 4 GiB of effective memory admit up to 32 MiB so
-/// mid-sized archives stay on `libdeflate` rather than falling back to streaming.
+/// hosts. Hosts with at least 4 GiB of effective memory admit up to 16 MiB so
+/// mid-sized archives stay on `libdeflate` while bounding 4-way peak decode RSS.
 const MAX_ROUTED_BUFFERED_DECODE_SIZE: usize = 8 * 1024 * 1024;
-const LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 32 * 1024 * 1024;
+const LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 16 * 1024 * 1024;
 
 fn effective_routed_buffered_decode_size() -> usize {
     const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
@@ -1510,6 +1510,39 @@ pub fn extract_tarball_private_staging_with_digest_mode(
     }
 }
 
+/// Owned-buffer variant of [`extract_tarball_private_staging_with_digest_mode`]
+/// that drops `data` immediately after `libdeflate` decompression finishes,
+/// before the tar file-write walk starts.
+pub fn extract_tarball_owned_private_staging_with_digest_mode(
+    data: Vec<u8>,
+    target_dir: &Path,
+    compute_blake3: bool,
+) -> Result<ExtractedTree, LpmError> {
+    if compute_blake3 {
+        extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
+            data,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            true,
+            |_, _| false,
+            |_| {},
+            InspectionMode::PrivateStagingWithoutCallback,
+        )
+        .map(ExtractedTree::from)
+    } else {
+        extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
+            data,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            false,
+            |_, _| false,
+            |_| {},
+            InspectionMode::PrivateStagingWithoutCallback,
+        )
+        .map(ExtractedTree::from_metadata)
+    }
+}
+
 /// Extract an in-memory tarball into a fresh, empty, owner-only staging
 /// directory while running an in-memory inspector callback and keeping
 /// parallel writers enabled.
@@ -1562,6 +1595,45 @@ where
         .map(ExtractedTree::from)
     } else {
         extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
+            data,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            false,
+            buffer_predicate,
+            inspector,
+            InspectionMode::PrivateStagingInMemory,
+        )
+        .map(ExtractedTree::from_metadata)
+    }
+}
+
+/// Owned-buffer variant of
+/// [`extract_tarball_private_staging_with_in_memory_inspector_and_digest_mode`]
+/// that drops `data` right after decompression finishes.
+pub fn extract_tarball_owned_private_staging_with_in_memory_inspector_and_digest_mode<P, I>(
+    data: Vec<u8>,
+    target_dir: &Path,
+    compute_blake3: bool,
+    buffer_predicate: P,
+    inspector: I,
+) -> Result<ExtractedTree, LpmError>
+where
+    P: Fn(&Path, u64) -> bool,
+    I: for<'a> FnMut(EntryInfo<'a>),
+{
+    if compute_blake3 {
+        extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
+            data,
+            target_dir,
+            DEFAULT_EXTRACTION_LIMITS,
+            true,
+            buffer_predicate,
+            inspector,
+            InspectionMode::PrivateStagingInMemory,
+        )
+        .map(ExtractedTree::from)
+    } else {
+        extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
             data,
             target_dir,
             DEFAULT_EXTRACTION_LIMITS,
@@ -2036,6 +2108,47 @@ where
     )
 }
 
+fn extract_tarball_from_owned_bytes_with_inspector_with_limits<P, I, E>(
+    data: Vec<u8>,
+    target_dir: &Path,
+    limits: ExtractionLimits,
+    compute_blake3: bool,
+    buffer_predicate: P,
+    inspector: I,
+    inspection_mode: InspectionMode,
+) -> Result<Extraction<E>, LpmError>
+where
+    P: Fn(&Path, u64) -> bool,
+    I: for<'a> FnMut(EntryInfo<'a>),
+    E: ExtractionRecord,
+{
+    let _span = tracing::info_span!("extractor.extract").entered();
+    let mut inspector = inspector;
+    if data.len() as u64 > limits.max_buffered_compressed_size {
+        let mut cursor = std::io::Cursor::new(data);
+        return extract_streaming_gzip_tarball(
+            &mut cursor,
+            target_dir,
+            limits,
+            compute_blake3,
+            &buffer_predicate,
+            &mut inspector,
+            inspection_mode,
+        );
+    }
+
+    extract_buffered_gzip_tarball(
+        CompressedBytes::OwnedVec(data),
+        target_dir,
+        limits,
+        &EXTRACT_BUDGET,
+        compute_blake3,
+        &buffer_predicate,
+        &mut inspector,
+        inspection_mode,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The decode paths forward independent limits, hashing, and inspection controls."
@@ -2060,7 +2173,10 @@ where
     }?;
     match decoded {
         BufferedGzipDecode::Decoded(mut decompressed) => {
-            if matches!(compressed, CompressedBytes::Owned(_)) {
+            if matches!(
+                compressed,
+                CompressedBytes::Owned(_) | CompressedBytes::OwnedVec(_)
+            ) {
                 drop(compressed);
                 decompressed
                     ._budget
@@ -2102,6 +2218,7 @@ where
 /// A whole compressed tarball, read into memory or borrowed from the caller.
 enum CompressedBytes<'a> {
     Owned(system_buffer::SystemBuffer),
+    OwnedVec(Vec<u8>),
     Borrowed(&'a [u8]),
 }
 
@@ -2115,6 +2232,7 @@ impl AsRef<[u8]> for CompressedBytes<'_> {
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Owned(bytes) => bytes,
+            Self::OwnedVec(bytes) => bytes,
             Self::Borrowed(bytes) => bytes,
         }
     }
@@ -2413,6 +2531,7 @@ where
         extraction_root,
         target_dir.to_path_buf(),
         inspection_mode.is_private_staging(),
+        compute_blake3 || !inspection_mode.is_private_staging(),
     )?;
     let mut seen_archive_paths = CaseFoldPathIndex::new();
 

@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lpm_common::LpmError;
-use rayon::prelude::*;
 
 struct CachedProjectionContent {
     revision: u64,
+    libc_generation: u64,
+    version_ok: bool,
+    has_dep_node_engines: bool,
     content: Option<Arc<String>>,
 }
 
@@ -590,13 +592,16 @@ impl WorkspaceLockfileCoordinator {
         importer: &str,
     ) -> Result<Arc<String>, lpm_lockfile::LockfileError> {
         loop {
+            let libc_generation = lpm_lockfile::libc_verification_generation();
             let revision = {
                 let cache = self
                     .projection_content
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(entry) = cache.get(importer) {
-                    if let Some(content) = &entry.content {
+                    if entry.libc_generation == libc_generation
+                        && let Some(content) = &entry.content
+                    {
                         return Ok(Arc::clone(content));
                     }
                     entry.revision
@@ -611,12 +616,19 @@ impl WorkspaceLockfileCoordinator {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(importer)
                 .map(Arc::clone);
-            let content = if let Some(lockfile) = staged {
+            let (content, version_ok, has_dep_node_engines) = if let Some(lockfile) = staged {
+                let v_ok = lockfile.metadata.lockfile_version
+                    >= lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES;
+                let has_engines = v_ok
+                    && lockfile
+                        .packages
+                        .iter()
+                        .any(|pkg| pkg.node_engine.is_some());
                 let mut toml = lockfile.to_toml()?;
                 if toml.capacity() > toml.len() + (toml.len() / 4).max(4096) {
                     toml.shrink_to_fit();
                 }
-                Arc::new(toml)
+                (Arc::new(toml), v_ok, has_engines)
             } else {
                 let existing = self.existing.as_ref().ok_or_else(|| {
                     lpm_lockfile::LockfileError::NotFound(
@@ -626,11 +638,17 @@ impl WorkspaceLockfileCoordinator {
                 #[cfg(test)]
                 self.projection_materializations
                     .fetch_add(1, Ordering::Relaxed);
+                let v_ok = existing.as_lockfile().metadata.lockfile_version
+                    >= lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES;
+                let has_engines = v_ok
+                    && existing
+                        .importer_packages(importer)
+                        .is_ok_and(|pkgs| pkgs.iter().any(|pkg| pkg.node_engine.is_some()));
                 let mut toml = existing.project_importer_to_toml(importer)?;
                 if toml.capacity() > toml.len() + (toml.len() / 4).max(4096) {
                     toml.shrink_to_fit();
                 }
-                Arc::new(toml)
+                (Arc::new(toml), v_ok, has_engines)
             };
 
             let mut cache = self
@@ -638,14 +656,22 @@ impl WorkspaceLockfileCoordinator {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let current_revision = cache.get(importer).map_or(0, |entry| entry.revision);
-            if current_revision == revision {
+            if current_revision == revision
+                && lpm_lockfile::libc_verification_generation() == libc_generation
+            {
                 cache.insert(
                     importer.to_string(),
                     CachedProjectionContent {
                         revision,
+                        libc_generation,
+                        version_ok,
+                        has_dep_node_engines,
                         content: Some(Arc::clone(&content)),
                     },
                 );
+                return Ok(content);
+            }
+            if current_revision == revision {
                 return Ok(content);
             }
         }
@@ -1021,31 +1047,20 @@ impl WorkspaceLockfileCoordinator {
                 .filter(|importer| !existing_projection_metadata.contains_key(*importer))
                 .collect::<Vec<_>>()
         };
-        let projections = if missing.len() >= 4 {
-            missing
-                .into_par_iter()
-                .map(|importer| {
-                    #[cfg(test)]
-                    self.projection_materializations
-                        .fetch_add(1, Ordering::Relaxed);
-                    existing
-                        .project_importer_metadata(importer)
-                        .map(|lockfile| (importer.to_string(), Arc::new(lockfile)))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            missing
-                .into_iter()
-                .map(|importer| {
-                    #[cfg(test)]
-                    self.projection_materializations
-                        .fetch_add(1, Ordering::Relaxed);
-                    existing
-                        .project_importer_metadata(importer)
-                        .map(|lockfile| (importer.to_string(), Arc::new(lockfile)))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        // Project importer metadata serially: each projection is a lightweight
+        // metadata slice (<0.1 ms), so avoiding Rayon here prevents spawning
+        // the global Rayon thread pool and extra glibc arenas on warm installs.
+        let projections = missing
+            .into_iter()
+            .map(|importer| {
+                #[cfg(test)]
+                self.projection_materializations
+                    .fetch_add(1, Ordering::Relaxed);
+                existing
+                    .project_importer_metadata(importer)
+                    .map(|lockfile| (importer.to_string(), Arc::new(lockfile)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         self.existing_projection_metadata
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1082,6 +1097,9 @@ impl WorkspaceLockfileCoordinator {
             .entry(importer.to_string())
             .or_insert(CachedProjectionContent {
                 revision: 0,
+                libc_generation: 0,
+                version_ok: false,
+                has_dep_node_engines: false,
                 content: None,
             });
         entry.revision = entry.revision.wrapping_add(1);
@@ -2913,6 +2931,124 @@ pub(super) fn release_active_projection_content() {
             .coordinator
             .release_projection_content(&target.importer);
     });
+}
+
+pub(super) type StreamProjectionFn =
+    Box<dyn FnOnce(&mut sha2::Sha256) -> Result<(), lpm_lockfile::LockfileError>>;
+
+pub(super) struct ActiveWorkspaceProjectionHash {
+    pub(super) path: PathBuf,
+    pub(super) version_ok: bool,
+    pub(super) has_dep_node_engines: bool,
+    pub(super) stream_projection: StreamProjectionFn,
+}
+
+/// When inside a multi-importer workspace target, captures a single immutable
+/// snapshot (reusing an already-cached projection string when present, or the
+/// staged/existing lockfile otherwise) and returns both its engine flags and a
+/// fallible streaming closure that hashes the exact same revision into `Sha256`
+/// without allocating a full TOML string on cache misses.
+pub(super) fn active_workspace_projection_for_hash() -> Option<ActiveWorkspaceProjectionHash> {
+    ACTIVE_TARGET
+        .try_with(|target| {
+            if !target.coordinator.is_multi_importer() {
+                return None;
+            }
+            let path = target.coordinator.root.join(lpm_lockfile::LOCKFILE_NAME);
+            let coordinator = Arc::clone(&target.coordinator);
+            let importer = target.importer.clone();
+
+            // Reuse already-materialized cached projection content if present
+            // and still current for the active libc verification generation;
+            // `version_ok` and `has_dep_node_engines` were captured from the
+            // exact same revision as `content`.
+            let libc_generation = lpm_lockfile::libc_verification_generation();
+            let cached = coordinator
+                .projection_content
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(importer.as_ref())
+                .filter(|entry| entry.libc_generation == libc_generation)
+                .and_then(|entry| {
+                    entry
+                        .content
+                        .as_ref()
+                        .map(|c| (Arc::clone(c), entry.version_ok, entry.has_dep_node_engines))
+                });
+            if let Some((content, version_ok, has_dep_node_engines)) = cached {
+                return Some(ActiveWorkspaceProjectionHash {
+                    path,
+                    version_ok,
+                    has_dep_node_engines,
+                    stream_projection: Box::new(move |hasher: &mut sha2::Sha256| {
+                        use sha2::Digest as _;
+                        hasher.update(content.as_bytes());
+                        Ok(())
+                    }),
+                });
+            }
+
+            // Snapshot staged lockfile once so flags and streamed bytes come
+            // from the exact same immutable revision.
+            let staged = coordinator
+                .staged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(importer.as_ref())
+                .map(Arc::clone);
+            if let Some(lockfile) = staged {
+                let version_ok = lockfile.metadata.lockfile_version
+                    >= lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES;
+                let has_dep_node_engines = version_ok
+                    && lockfile
+                        .packages
+                        .iter()
+                        .any(|pkg| pkg.node_engine.is_some());
+                return Some(ActiveWorkspaceProjectionHash {
+                    path,
+                    version_ok,
+                    has_dep_node_engines,
+                    stream_projection: Box::new(move |hasher: &mut sha2::Sha256| {
+                        use sha2::Digest as _;
+                        let toml = lockfile.to_toml()?;
+                        hasher.update(toml.as_bytes());
+                        Ok(())
+                    }),
+                });
+            }
+
+            if let Some(existing) = coordinator.existing.as_ref() {
+                let version_ok = existing.as_lockfile().metadata.lockfile_version
+                    >= lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES;
+                let has_dep_node_engines = version_ok
+                    && existing
+                        .importer_packages(&importer)
+                        .is_ok_and(|pkgs| pkgs.iter().any(|pkg| pkg.node_engine.is_some()));
+                return Some(ActiveWorkspaceProjectionHash {
+                    path,
+                    version_ok,
+                    has_dep_node_engines,
+                    stream_projection: Box::new(move |hasher: &mut sha2::Sha256| {
+                        use sha2::Digest as _;
+                        let existing = coordinator.existing.as_ref().ok_or_else(|| {
+                            lpm_lockfile::LockfileError::NotFound(
+                                "workspace lockfile does not exist".to_string(),
+                            )
+                        })?;
+                        #[cfg(test)]
+                        coordinator
+                            .projection_materializations
+                            .fetch_add(1, Ordering::Relaxed);
+                        existing.stream_projected_importer_toml(&importer, |chunk| {
+                            hasher.update(chunk);
+                        })
+                    }),
+                });
+            }
+            None
+        })
+        .ok()
+        .flatten()
 }
 
 pub(super) fn active_lockfile_snapshot(project_dir: &Path) -> ActiveLockfileSnapshot {

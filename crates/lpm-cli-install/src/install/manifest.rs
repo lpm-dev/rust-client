@@ -2550,7 +2550,16 @@ pub fn run_install_filtered_add<'fut>(
                         let staged = Arc::clone(&staged_arcs[idx]);
                         let install_root = member_install_roots[idx].clone();
                         let lockfile_scope =
-                            super::workspace_lockfile::capture_spawned_member_scope(&install_root)?;
+                            match super::workspace_lockfile::capture_spawned_member_scope(
+                                &install_root,
+                            ) {
+                                Ok(scope) => scope,
+                                Err(err) => {
+                                    first_err = Some(err);
+                                    in_flight.abort_all();
+                                    break;
+                                }
+                            };
                         let recovery_scope = crate::install_recovery::capture_spawned_scope();
                         let trust_snapshot_scope = crate::trust_snapshot::capture_spawned_scope();
                         let managed_policy_shared = Arc::clone(&shared_managed_policy);
@@ -2690,6 +2699,14 @@ pub fn run_install_filtered_add<'fut>(
                             resolution.keep_failure(&mut first_err, idx, error);
                         }
                     }
+                }
+
+                {
+                    let coordinator = Arc::clone(&materialization);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        coordinator.flush_shared_warm_link_indexes();
+                    })
+                    .await;
                 }
 
                 let _ = tokio::time::timeout(

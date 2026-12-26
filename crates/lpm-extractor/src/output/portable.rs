@@ -243,18 +243,21 @@ pub(crate) struct OutputTree {
     parent: Option<Parent>,
     recent_parents: ParentCache,
     private_staging: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    skip_source_stamp: bool,
 }
 
 impl OutputTree {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(root_path: PathBuf, visible_root_path: PathBuf) -> Result<Self, LpmError> {
-        Self::new_with_private_staging(root_path, visible_root_path, false)
+        Self::new_with_private_staging(root_path, visible_root_path, false, true)
     }
 
     pub(crate) fn new_with_private_staging(
         root_path: PathBuf,
         visible_root_path: PathBuf,
         private_staging: bool,
+        needs_source_stamp: bool,
     ) -> Result<Self, LpmError> {
         let root = Dir::open_ambient_dir(&root_path, ambient_authority())?;
         let root_identity = Identity::from_dir(&root)?;
@@ -279,6 +282,7 @@ impl OutputTree {
             parent: None,
             recent_parents: ParentCache::with_capacity(MAX_CACHED_PARENTS),
             private_staging: effective_private_staging,
+            skip_source_stamp: effective_private_staging && !needs_source_stamp,
         })
     }
 
@@ -398,6 +402,7 @@ impl OutputTree {
             name: PathBuf::from(name),
             path: path.to_path_buf(),
             private_staging: self.private_staging,
+            skip_source_stamp: self.skip_source_stamp,
         })
     }
 
@@ -570,6 +575,8 @@ pub(crate) struct NewFile {
     name: PathBuf,
     path: PathBuf,
     private_staging: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    skip_source_stamp: bool,
 }
 
 impl NewFile {
@@ -625,6 +632,7 @@ impl NewFile {
             name: self.name,
             committed: false,
             private_staging: self.private_staging,
+            skip_source_stamp: self.skip_source_stamp,
         })
     }
 }
@@ -635,6 +643,8 @@ pub(crate) struct PendingFile {
     name: PathBuf,
     committed: bool,
     private_staging: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    skip_source_stamp: bool,
 }
 
 impl PendingFile {
@@ -656,19 +666,29 @@ impl PendingFile {
         #[cfg(windows)]
         {
             let mut pending = self;
-            // Open a non-write pin handle before closing the write handle so the
-            // file identity stays pinned until commit while NTFS flushes timestamps
-            // on write-handle cleanup.
-            let pin = open_read_pin_nofollow(&pending.directory, &pending.name, identity)?;
+            let private_staging = pending.private_staging;
+            let skip_source_stamp = pending.skip_source_stamp;
+            // Under private staging when the caller does not consume
+            // `source_stamp` (v2 default Source-policy store), skip the extra
+            // read-pin open/close/query (~6 filtered NTFS ops/file under
+            // Defender) while preserving stamps for v3 CAS and digest callers.
+            let pin = if skip_source_stamp {
+                None
+            } else {
+                Some(open_read_pin_nofollow(
+                    &pending.directory,
+                    &pending.name,
+                    identity,
+                )?)
+            };
             let directory = Arc::clone(&pending.directory);
             let name = std::mem::take(&mut pending.name);
-            let private_staging = pending.private_staging;
             pending.committed = true;
             drop(pending);
             Ok(CompletedFile {
                 directory,
                 name,
-                pin: Some(pin),
+                pin,
                 identity,
                 committed: false,
                 private_staging,
@@ -691,7 +711,11 @@ impl PendingFile {
     ) -> Result<(Identity, Option<ExtractedFileStamp>), LpmError> {
         let identity = self.identity()?;
         #[cfg(windows)]
-        let stamp = {
+        let stamp = if self.skip_source_stamp {
+            self.committed = true;
+            drop(self);
+            None
+        } else {
             // Only capture a post-close stamp when the path still resolves to
             // the written file identity; otherwise commit the original identity
             // with `None` (matching Unix) so callers rehash and rollback never

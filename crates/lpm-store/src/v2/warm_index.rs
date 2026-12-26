@@ -20,7 +20,7 @@ use super::link_meta::LINK_META_SCHEMA_VERSION;
 use super::store::{DepLink, LINK_NODE_MODULES, link_entry_package_dir};
 
 const WARM_INDEX_MAGIC: &[u8; 8] = b"LPMWLI04";
-const WARM_INDEX_FILENAME: &str = "warm-link-index.bin";
+pub(crate) const WARM_INDEX_FILENAME: &str = "warm-link-index.bin";
 const WARM_INDEX_LOCK_FILENAME: &str = "warm-link-index.lock";
 const WARM_INDEX_HEADER_BYTES: usize = 16;
 const WARM_INDEX_MAX_ENTRIES: usize = 38_000;
@@ -96,22 +96,26 @@ type DigestSet = HashSet<[u8; 32], DigestBuildHasher>;
 pub(crate) struct FileStamp {
     pub(crate) size: u64,
     pub(crate) mtime_secs: i64,
-    pub(crate) mtime_nanos: u32,
     pub(crate) ctime_secs: i64,
-    pub(crate) ctime_nanos: u32,
     pub(crate) dev: u64,
-    pub(crate) ino: u128,
+    pub(crate) ino_lo: u64,
+    #[cfg(not(unix))]
+    pub(crate) ino_hi: u64,
+    pub(crate) mtime_nanos: u32,
+    pub(crate) ctime_nanos: u32,
 }
 
 impl FileStamp {
     pub(crate) const ZERO: Self = Self {
         size: 0,
         mtime_secs: 0,
-        mtime_nanos: 0,
         ctime_secs: 0,
-        ctime_nanos: 0,
         dev: 0,
-        ino: 0,
+        ino_lo: 0,
+        #[cfg(not(unix))]
+        ino_hi: 0,
+        mtime_nanos: 0,
+        ctime_nanos: 0,
     };
 
     #[cfg(not(windows))]
@@ -173,11 +177,13 @@ impl FileStamp {
         Some(Self {
             size: stamp.len,
             mtime_secs,
-            mtime_nanos,
             ctime_secs,
-            ctime_nanos,
             dev: stamp.identity.volume,
-            ino: stamp.identity.file_id,
+            ino_lo: stamp.identity.file_id as u64,
+            #[cfg(not(unix))]
+            ino_hi: (stamp.identity.file_id >> 64) as u64,
+            mtime_nanos,
+            ctime_nanos,
         })
     }
 
@@ -205,11 +211,11 @@ impl FileStamp {
         Some(Self {
             size,
             mtime_secs: st.st_mtime as i64,
-            mtime_nanos: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
             ctime_secs: st.st_ctime as i64,
-            ctime_nanos: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
             dev: u64::try_from(st.st_dev).ok()?,
-            ino: u128::from(u64::try_from(st.st_ino).ok()?),
+            ino_lo: u64::try_from(st.st_ino).ok()?,
+            mtime_nanos: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+            ctime_nanos: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
         })
     }
 
@@ -218,25 +224,27 @@ impl FileStamp {
         let modified = meta.modified().ok()?;
         let (mtime_secs, mtime_nanos) = system_time_parts(modified)?;
         #[cfg(unix)]
-        let (ctime_secs, ctime_nanos, dev, ino) = {
+        let (ctime_secs, ctime_nanos, dev, ino_lo) = {
             use std::os::unix::fs::MetadataExt as _;
             (
                 meta.ctime(),
                 u32::try_from(meta.ctime_nsec()).unwrap_or(0),
                 meta.dev(),
-                u128::from(meta.ino()),
+                meta.ino(),
             )
         };
         #[cfg(not(unix))]
-        let (ctime_secs, ctime_nanos, dev, ino) = (0, 0, 0, 0u128);
+        let (ctime_secs, ctime_nanos, dev, ino_lo) = (0, 0, 0, 0u64);
         Some(Self {
             size,
             mtime_secs,
-            mtime_nanos,
             ctime_secs,
-            ctime_nanos,
             dev,
-            ino,
+            ino_lo,
+            #[cfg(not(unix))]
+            ino_hi: 0,
+            mtime_nanos,
+            ctime_nanos,
         })
     }
 
@@ -252,6 +260,18 @@ impl FileStamp {
         }
     }
 
+    #[inline]
+    pub(crate) fn ino_u128(&self) -> u128 {
+        #[cfg(unix)]
+        {
+            u128::from(self.ino_lo)
+        }
+        #[cfg(not(unix))]
+        {
+            u128::from(self.ino_lo) | (u128::from(self.ino_hi) << 64)
+        }
+    }
+
     fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.size.to_le_bytes());
         out.extend_from_slice(&self.mtime_secs.to_le_bytes());
@@ -259,7 +279,7 @@ impl FileStamp {
         out.extend_from_slice(&self.ctime_secs.to_le_bytes());
         out.extend_from_slice(&self.ctime_nanos.to_le_bytes());
         out.extend_from_slice(&self.dev.to_le_bytes());
-        out.extend_from_slice(&self.ino.to_le_bytes());
+        out.extend_from_slice(&self.ino_u128().to_le_bytes());
     }
 
     fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {
@@ -269,14 +289,27 @@ impl FileStamp {
             *pos = end;
             Some(slice)
         };
+        let size = u64::from_le_bytes(take(pos, 8)?.try_into().ok()?);
+        let mtime_secs = i64::from_le_bytes(take(pos, 8)?.try_into().ok()?);
+        let mtime_nanos = u32::from_le_bytes(take(pos, 4)?.try_into().ok()?);
+        let ctime_secs = i64::from_le_bytes(take(pos, 8)?.try_into().ok()?);
+        let ctime_nanos = u32::from_le_bytes(take(pos, 4)?.try_into().ok()?);
+        let dev = u64::from_le_bytes(take(pos, 8)?.try_into().ok()?);
+        let ino = u128::from_le_bytes(take(pos, 16)?.try_into().ok()?);
+        #[cfg(unix)]
+        if (ino >> 64) != 0 {
+            return None;
+        }
         Some(Self {
-            size: u64::from_le_bytes(take(pos, 8)?.try_into().ok()?),
-            mtime_secs: i64::from_le_bytes(take(pos, 8)?.try_into().ok()?),
-            mtime_nanos: u32::from_le_bytes(take(pos, 4)?.try_into().ok()?),
-            ctime_secs: i64::from_le_bytes(take(pos, 8)?.try_into().ok()?),
-            ctime_nanos: u32::from_le_bytes(take(pos, 4)?.try_into().ok()?),
-            dev: u64::from_le_bytes(take(pos, 8)?.try_into().ok()?),
-            ino: u128::from_le_bytes(take(pos, 16)?.try_into().ok()?),
+            size,
+            mtime_secs,
+            ctime_secs,
+            dev,
+            ino_lo: ino as u64,
+            #[cfg(not(unix))]
+            ino_hi: (ino >> 64) as u64,
+            mtime_nanos,
+            ctime_nanos,
         })
     }
 }
@@ -366,7 +399,9 @@ pub(crate) struct WarmLinkIndex {
     path: PathBuf,
     lock_path: PathBuf,
     entries: DigestMap<WarmLinkRecord>,
-    baseline_entries: DigestMap<WarmLinkRecord>,
+    /// Lazily populated only for keys mutated since load/last flush so
+    /// read-only warm installs avoid cloning the entire `entries` map.
+    overwritten_baselines: DigestMap<Option<WarmLinkRecord>>,
     pending_inserts: DigestMap<WarmLinkRecord>,
     pending_updates: DigestMap<(WarmLinkRecord, WarmLinkRecord)>,
     pending_removals: DigestSet,
@@ -387,12 +422,11 @@ impl WarmLinkIndex {
         } else {
             DigestMap::default()
         };
-        let baseline_entries = entries.clone();
         Self {
             path,
             lock_path,
             entries,
-            baseline_entries,
+            overwritten_baselines: DigestMap::default(),
             pending_inserts: DigestMap::default(),
             pending_updates: DigestMap::default(),
             pending_removals: DigestSet::default(),
@@ -431,7 +465,14 @@ impl WarmLinkIndex {
         if self.entries.get(&key) == Some(&record) {
             return;
         }
-        evict_if_full(&mut self.entries, &key);
+        self.overwritten_baselines
+            .entry(key)
+            .or_insert_with(|| self.entries.get(&key).copied());
+        evict_if_full(
+            &mut self.entries,
+            Some(&mut self.overwritten_baselines),
+            &key,
+        );
         self.entries.insert(key, record);
         self.pending_removals.remove(&key);
         self.pending_updates.remove(&key);
@@ -469,6 +510,9 @@ impl WarmLinkIndex {
     }
 
     pub(crate) fn remove(&mut self, key: &[u8; 32]) {
+        self.overwritten_baselines
+            .entry(*key)
+            .or_insert_with(|| self.entries.get(key).copied());
         self.pending_inserts.remove(key);
         self.pending_updates.remove(key);
         self.pending_removals.insert(*key);
@@ -494,10 +538,7 @@ impl WarmLinkIndex {
         let pending_inserts = std::mem::take(&mut self.pending_inserts);
         let pending_updates = std::mem::take(&mut self.pending_updates);
         let pending_removals = std::mem::take(&mut self.pending_removals);
-        let baseline_entries = pending_inserts
-            .keys()
-            .filter_map(|key| self.baseline_entries.get(key).map(|rec| (*key, *rec)))
-            .collect();
+        let overwritten_baselines = std::mem::take(&mut self.overwritten_baselines);
         self.dirty = false;
         Some(WarmLinkFlushSnapshot {
             path: self.path.clone(),
@@ -505,14 +546,23 @@ impl WarmLinkIndex {
             pending_inserts,
             pending_updates,
             pending_removals,
-            baseline_entries,
+            overwritten_baselines,
         })
     }
 
     pub(crate) fn finish_flush_snapshot(&mut self, merged: DigestMap<WarmLinkRecord>) {
         // Re-apply any concurrent local edits made while the disk flush ran
         // outside the RwLock, keeping in-memory state consistent with disk.
-        self.baseline_entries = merged.clone();
+        self.overwritten_baselines.clear();
+        for &key in &self.pending_removals {
+            self.overwritten_baselines
+                .insert(key, merged.get(&key).copied());
+        }
+        for &key in self.pending_inserts.keys() {
+            self.overwritten_baselines
+                .entry(key)
+                .or_insert_with(|| merged.get(&key).copied());
+        }
         let mut next = merged;
         for key in &self.pending_removals {
             next.remove(key);
@@ -535,6 +585,12 @@ impl WarmLinkIndex {
     }
 
     pub(crate) fn restore_failed_flush_snapshot(&mut self, snapshot: WarmLinkFlushSnapshot) {
+        // Overwrite with the original pre-flush baselines (including `None` for
+        // keys that did not exist before the failed flush) so subsequent edits
+        // or retries never mistake an uncommitted local insert for a disk baseline.
+        for (key, baseline) in snapshot.overwritten_baselines {
+            self.overwritten_baselines.insert(key, baseline);
+        }
         for key in snapshot.pending_removals {
             if !self.pending_inserts.contains_key(&key) {
                 self.pending_removals.insert(key);
@@ -619,7 +675,7 @@ pub(crate) struct WarmLinkFlushSnapshot {
     pending_inserts: DigestMap<WarmLinkRecord>,
     pending_updates: DigestMap<(WarmLinkRecord, WarmLinkRecord)>,
     pending_removals: HashSet<[u8; 32], DigestBuildHasher>,
-    baseline_entries: DigestMap<WarmLinkRecord>,
+    overwritten_baselines: DigestMap<Option<WarmLinkRecord>>,
 }
 
 impl WarmLinkFlushSnapshot {
@@ -660,14 +716,15 @@ impl WarmLinkFlushSnapshot {
                     changed = true;
                 }
             } else if self
-                .baseline_entries
+                .overwritten_baselines
                 .get(&key)
+                .and_then(Option::as_ref)
                 .is_some_and(|base| base.same_content_identity(&record))
             {
                 // Another writer tombstoned this exact version on disk after we loaded it.
                 continue;
             } else {
-                evict_if_full(&mut merged, &key);
+                evict_if_full(&mut merged, None, &key);
                 merged.insert(key, record);
                 changed = true;
             }
@@ -690,7 +747,11 @@ impl WarmLinkFlushSnapshot {
     }
 }
 
-fn evict_if_full(entries: &mut DigestMap<WarmLinkRecord>, incoming_key: &[u8; 32]) {
+fn evict_if_full(
+    entries: &mut DigestMap<WarmLinkRecord>,
+    mut overwritten_baselines: Option<&mut DigestMap<Option<WarmLinkRecord>>>,
+    incoming_key: &[u8; 32],
+) {
     if entries.len() < WARM_INDEX_MAX_ENTRIES || entries.contains_key(incoming_key) {
         return;
     }
@@ -703,7 +764,11 @@ fn evict_if_full(entries: &mut DigestMap<WarmLinkRecord>, incoming_key: &[u8; 32
     if drop_count > 0 && drop_count < ages.len() {
         ages.select_nth_unstable_by(drop_count, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         for &(_, _, k) in &ages[..drop_count] {
-            entries.remove(&k);
+            if let Some(evicted) = entries.remove(&k)
+                && let Some(baselines) = overwritten_baselines.as_deref_mut()
+            {
+                baselines.entry(k).or_insert(Some(evicted));
+            }
         }
     }
 }
@@ -996,7 +1061,7 @@ fn hash_dir_stamp(hasher: &mut blake3::Hasher, label: &[u8], stamp: &FileStamp) 
     hasher.update(label);
     hasher.update(b"\0");
     hasher.update(&stamp.dev.to_le_bytes());
-    hasher.update(&stamp.ino.to_le_bytes());
+    hasher.update(&stamp.ino_u128().to_le_bytes());
     hasher.update(&stamp.mtime_secs.to_le_bytes());
     hasher.update(&stamp.mtime_nanos.to_le_bytes());
     hasher.update(&stamp.ctime_secs.to_le_bytes());
@@ -1176,11 +1241,13 @@ mod tests {
         FileStamp {
             size,
             mtime_secs,
-            mtime_nanos: 123_456_789,
             ctime_secs: mtime_secs,
-            ctime_nanos: 123_456_789,
             dev: 42,
-            ino,
+            ino_lo: ino as u64,
+            #[cfg(not(unix))]
+            ino_hi: (ino >> 64) as u64,
+            mtime_nanos: 123_456_789,
+            ctime_nanos: 123_456_789,
         }
     }
 

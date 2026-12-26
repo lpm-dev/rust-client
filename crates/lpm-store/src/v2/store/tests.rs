@@ -2055,6 +2055,8 @@ fn populate_link_entry_with_fresh_object_rejects_digest_transplant() {
         path: fresh_b.path.clone(),
         source_sri: fresh_a.source_sri.clone(),
         object_integrity: fresh_a.object_integrity.clone(),
+        published_record: None,
+        published_record_identity: None,
     };
     assert!(!fresh_a.object_integrity.as_str().is_empty());
 
@@ -12608,6 +12610,7 @@ fn strict_non_racy_shallow_guard_reuses_without_fine_ctime_volume_and_does_not_d
         coarse_trusted,
         false,
         false,
+        None,
     )
     .unwrap();
     assert!(
@@ -12640,6 +12643,7 @@ fn strict_non_racy_shallow_guard_reuses_without_fine_ctime_volume_and_does_not_d
         distrusted,
         false,
         false,
+        None,
     )
     .unwrap();
     assert!(hit.is_some());

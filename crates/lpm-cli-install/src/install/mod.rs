@@ -4018,25 +4018,28 @@ async fn run_with_options_under_store_lock(
         link_workspace_members(project_dir, &workspace_member_deps, &own_workspace_peers)?;
     }
     drop(v2_plan);
-    let baseline_index = store_version.uses_virtual_store().then(|| {
-        linking::build_materialized_baseline_index(
-            &packages,
-            &link_result.materialized,
-            store_v2_handle.as_deref(),
-            !applied_patches.is_empty(),
-        )
-    });
+    let uses_virtual_store = store_version.uses_virtual_store();
+    let baseline_index_cell: std::sync::OnceLock<lpm_store::V2BaselineIndex> =
+        std::sync::OnceLock::new();
+    let get_baseline_index = || -> Option<&lpm_store::V2BaselineIndex> {
+        uses_virtual_store.then(|| {
+            baseline_index_cell.get_or_init(|| {
+                linking::build_materialized_baseline_index(
+                    &packages,
+                    &link_result.materialized,
+                    store_v2_handle.as_deref(),
+                    !applied_patches.is_empty(),
+                )
+            })
+        })
+    };
 
     drop(post_union_materialization_permit);
 
-    let verified_scriptless_pkg_dirs = if applied_patches.is_empty() {
-        store_v2_handle
-            .as_deref()
-            .map(lpm_store::v2::Store::verified_scriptless_pkg_dirs)
-            .filter(|set| !set.is_empty())
-    } else {
-        None
-    };
+    let scriptless_store = applied_patches
+        .is_empty()
+        .then_some(store_v2_handle.as_deref())
+        .flatten();
 
     let OnlineLifecyclePrepareResult {
         policy,
@@ -4059,7 +4062,8 @@ async fn run_with_options_under_store_lock(
         materialized: &link_result.materialized,
         package: policy_package,
         store: &store,
-        baseline_index: baseline_index.as_ref(),
+        uses_virtual_store,
+        baseline_index: &get_baseline_index,
         used_lockfile,
         script_policy_override,
         advisor_override: advisor_override.as_deref(),
@@ -4067,7 +4071,7 @@ async fn run_with_options_under_store_lock(
         auto_build,
         json_output,
         lpm_root,
-        scriptless_pkg_dirs: verified_scriptless_pkg_dirs.as_ref(),
+        scriptless_store,
         blocked_set_prefetch: blocked_set_prefetch.as_deref(),
     })
     .await?;
@@ -4608,6 +4612,9 @@ async fn run_with_options_under_store_lock(
     }
 
     if !reserve_stdout && policy_project_dir == project_dir {
+        let hint_baseline = (!json_output && !blocked_capture.state.blocked_packages.is_empty())
+            .then(get_baseline_index)
+            .flatten();
         maybe_emit_post_install_lifecycle_hint(
             lpm_root,
             &packages,
@@ -4617,7 +4624,7 @@ async fn run_with_options_under_store_lock(
             &install_requested_capabilities,
             &install_user_bound,
             &blocked_capture,
-            baseline_index.as_ref(),
+            hint_baseline,
             json_output,
         )?;
     }

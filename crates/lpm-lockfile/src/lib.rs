@@ -31,7 +31,7 @@ pub use io::{
 };
 pub use libc_verification::{
     LibcVerification, LibcVerificationCandidate, forget_libc_verification_attempts,
-    record_libc_verification_attempts, record_libc_verifications,
+    libc_verification_generation, record_libc_verification_attempts, record_libc_verifications,
 };
 pub use model::{
     CatalogSnapshotEntry, CatalogSnapshots, DEFAULT_RESOLVED_WITH, ImporterSnapshot,

@@ -820,6 +820,115 @@ pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
     out
 }
 
+pub(crate) fn serialize_projected_importer_to_sink<F: FnMut(&[u8])>(
+    metadata: &LockfileMetadata,
+    snapshot: &ImporterSnapshot,
+    packages: &[&LockedPackage],
+    runtimes: &LockfileRuntimes,
+    mut sink: F,
+) {
+    let mut out = String::with_capacity(4096);
+    let mut path = String::with_capacity(128);
+    let mut wrote_any = false;
+    fn flush_buf<F: FnMut(&[u8])>(buf: &mut String, wrote_any: &mut bool, sink: &mut F) {
+        if !buf.is_empty() {
+            sink(buf.as_bytes());
+            buf.clear();
+            *wrote_any = true;
+        }
+    }
+
+    if packages.is_empty() {
+        out.push_str("packages = []\n");
+    }
+    if !snapshot.ambient_peer_installs.is_empty() {
+        write_kv_bare_str_array(
+            &mut out,
+            "ambient-peer-installs",
+            &snapshot.ambient_peer_installs,
+        );
+    }
+
+    write_metadata(&mut out, metadata);
+
+    path.push_str("importers.\".\"");
+    write_importer_snapshot(
+        &mut out,
+        &mut path,
+        snapshot,
+        false,
+        metadata.lockfile_version,
+    );
+    path.clear();
+
+    if !snapshot.patches.is_empty() {
+        path.push_str("patches");
+        write_patches(&mut out, &mut path, &snapshot.patches);
+        path.clear();
+    }
+
+    if !snapshot.catalog_resolutions.is_empty() {
+        path.push_str("catalogs");
+        write_catalogs(&mut out, &mut path, &snapshot.catalog_resolutions);
+        path.clear();
+    }
+
+    if !snapshot.provenance.is_empty() {
+        path.push_str("provenance");
+        write_provenance_map(&mut out, &mut path, &snapshot.provenance);
+        path.clear();
+    }
+    flush_buf(&mut out, &mut wrote_any, &mut sink);
+
+    if !packages.is_empty() {
+        path.push_str("packages");
+        for pkg in packages {
+            if wrote_any {
+                sink(b"\n");
+            }
+            write_locked_package(&mut out, &mut path, pkg, true);
+            flush_buf(&mut out, &mut wrote_any, &mut sink);
+        }
+        path.clear();
+    }
+
+    if !snapshot.root_aliases.is_empty() {
+        if wrote_any && out.is_empty() {
+            sink(b"\n");
+        }
+        write_string_map_table(&mut out, "root-aliases", &snapshot.root_aliases);
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !snapshot.root_resolutions.is_empty() {
+        if wrote_any && out.is_empty() {
+            sink(b"\n");
+        }
+        path.push_str("root-resolutions");
+        write_root_resolutions(&mut out, &mut path, &snapshot.root_resolutions);
+        path.clear();
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !snapshot.removed_peers.is_empty() {
+        if wrote_any && out.is_empty() {
+            sink(b"\n");
+        }
+        write_removed_peers_table(&mut out, "removed-peers", &snapshot.removed_peers);
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !runtimes.is_empty() {
+        if wrote_any && out.is_empty() {
+            sink(b"\n");
+        }
+        path.push_str("runtimes");
+        write_runtimes(&mut out, &mut path, runtimes);
+        path.clear();
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+}
+
 pub(crate) fn serialize_projected_importer_to_toml(
     metadata: &LockfileMetadata,
     snapshot: &ImporterSnapshot,
@@ -1309,5 +1418,11 @@ mod tests {
         let projected_struct = validated.project_importer("apps/web").unwrap();
         let projected_reference = toml::to_string_pretty(&projected_struct).unwrap();
         assert_eq!(projected_fast, projected_reference);
+
+        let mut streamed = Vec::new();
+        validated
+            .stream_projected_importer_toml("apps/web", |chunk| streamed.extend_from_slice(chunk))
+            .unwrap();
+        assert_eq!(String::from_utf8(streamed).unwrap(), projected_fast);
     }
 }

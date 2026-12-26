@@ -827,6 +827,32 @@ impl WorkspaceMaterializationCoordinator {
         }))
     }
 
+    /// Returns `true` iff `store` is one of this coordinator's shared v2
+    /// stores whose `WarmLinkIndex` flush is deferred to
+    /// [`Self::flush_shared_warm_link_indexes`].
+    pub(super) fn owns_shared_v2_store(&self, store: &Arc<lpm_store::v2::Store>) -> bool {
+        self.shared_v2_stores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|shared| Arc::ptr_eq(shared, store))
+    }
+
+    /// Flush every shared v2 store's `WarmLinkIndex` once at the end of a
+    /// recursive workspace install instead of once per member.
+    pub(super) fn flush_shared_warm_link_indexes(&self) {
+        let stores: Vec<Arc<lpm_store::v2::Store>> = self
+            .shared_v2_stores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for store in stores {
+            store.flush_warm_link_index();
+        }
+    }
+
     pub(super) fn record_fresh_object(
         &self,
         store: &lpm_store::v2::Store,

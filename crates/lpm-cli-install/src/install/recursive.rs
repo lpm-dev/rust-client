@@ -1418,6 +1418,11 @@ async fn run_selected_workspace_install(
             match scheduler.await {
                 Ok(result) => result,
                 Err(error) => {
+                    let coordinator = Arc::clone(&materialization_coordinator);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        coordinator.flush_shared_warm_link_indexes();
+                    })
+                    .await;
                     return Err(rollback_workspace_project_state(
                         &workspace_project_state_coordinator,
                         error,
@@ -1445,6 +1450,16 @@ async fn run_selected_workspace_install(
             }
             None => None,
         };
+        // Flush every shared v2 store's `WarmLinkIndex` once now that all
+        // workspace members have finished linking, instead of 13 concurrent
+        // read-merge-write flushes inside `link_v2_finalize`.
+        {
+            let coordinator = Arc::clone(&materialization_coordinator);
+            let _ = tokio::task::spawn_blocking(move || {
+                coordinator.flush_shared_warm_link_indexes();
+            })
+            .await;
+        }
         let required_importers = outcomes
             .iter()
             .map(|outcome| outcome.importer.clone())
@@ -2232,18 +2247,29 @@ pub fn explicit_workspace_install_concurrency(cli_override: Option<NonZeroUsize>
     })
 }
 
-/// Automatic lockfile-replay lane count, tiered by host memory limit.
-/// CPU and disk I/O are already bounded by `v2_link_task_semaphore`,
-/// `fetch_semaphore`, and `fetch_extract_limiter`; keeping replay lanes
-/// open prevents heavy workspace members (e.g. `@acme/expo`, `@acme/auth`)
-/// from stalling for >1s behind 4 lanes on 4-vCPU CI runners.
+/// Automatic lockfile-replay lane count, bounded by host CPU and memory.
+///
+/// Targets are already scheduled in LPT order (`importer_replay_weight`
+/// descending), so heavy members (e.g. `@acme/expo`, `@acme/auth`) launch
+/// first without needing 16 simultaneous live member graphs in RAM on low-vCPU
+/// runners, while large hosts (`> 4` CPUs) retain full 16-lane parallelism.
 fn automatic_workspace_replay_concurrency(target_count: usize) -> usize {
     const ONE_GIB: u64 = 1024 * 1024 * 1024;
     const FOUR_GIB: u64 = 4 * ONE_GIB;
-    let max_lanes = match lpm_common::resources::effective_memory_limit_bytes() {
-        Some(bytes) if bytes < ONE_GIB => 4,
-        Some(bytes) if bytes < FOUR_GIB => 8,
-        _ => 16,
+    let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+    let max_lanes = if cpus <= 4 {
+        let mem_cap = match lpm_common::resources::effective_memory_limit_bytes() {
+            Some(bytes) if bytes < ONE_GIB => 2,
+            Some(bytes) if bytes < FOUR_GIB => 4,
+            _ => 6,
+        };
+        cpus.clamp(2, mem_cap)
+    } else {
+        match lpm_common::resources::effective_memory_limit_bytes() {
+            Some(bytes) if bytes < ONE_GIB => 4,
+            Some(bytes) if bytes < FOUR_GIB => 8,
+            _ => 16,
+        }
     };
     max_lanes.min(target_count.max(1))
 }

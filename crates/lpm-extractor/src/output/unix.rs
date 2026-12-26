@@ -188,13 +188,14 @@ pub(crate) struct OutputTree {
 impl OutputTree {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(root_path: PathBuf, visible_root_path: PathBuf) -> Result<Self, LpmError> {
-        Self::new_with_private_staging(root_path, visible_root_path, false)
+        Self::new_with_private_staging(root_path, visible_root_path, false, true)
     }
 
     pub(crate) fn new_with_private_staging(
         root_path: PathBuf,
         visible_root_path: PathBuf,
         private_staging: bool,
+        _needs_source_stamp: bool,
     ) -> Result<Self, LpmError> {
         let root = open_directory(libc::AT_FDCWD, &c_path(&root_path)?)?;
         let root_meta = root.metadata()?;
