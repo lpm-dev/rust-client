@@ -5,6 +5,24 @@ use lpm_common::LpmError;
 use std::path::{Path, PathBuf};
 
 #[test]
+fn macos_launchctl_kickstart_omits_kill_flag_to_avoid_throttle_delay() {
+    let args = macos_launchctl_kickstart_args("gui/501/dev.lpm.proxy");
+    assert_eq!(args, ["kickstart", "gui/501/dev.lpm.proxy"]);
+    assert!(!args.contains(&"-k"));
+}
+
+#[test]
+fn summarize_detached_stderr_strips_ansi_and_surfaces_bind_failure() {
+    let raw = "\n\x1b[31merror:\x1b[0m bind TLS proxy on 127.0.0.1:443: Permission denied.\nUse `lpm proxy install --privileged-ports` or set `proxy.port` to 9443.\n";
+    let summary = summarize_detached_stderr(raw).expect("non-empty summary");
+    assert!(!summary.contains("\x1b["));
+    assert!(summary.contains("127.0.0.1:443: Permission denied"));
+    assert!(summary.contains("lpm proxy install --privileged-ports"));
+    assert!(summary.contains("proxy.port"));
+    assert!(summarize_detached_stderr("   \n\t\n").is_none());
+}
+
+#[test]
 fn resolve_start_options_rejects_oversized_project_configuration() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lpm.json");

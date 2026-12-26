@@ -1912,12 +1912,16 @@ fn check_recorded_install_state(
     }
 
     let up_to_date = if paths.enforce_node_modules_mtime {
-        // Shallow mtime check: node_modules modified after hash file → external change
+        // Shallow mtime check: if node_modules was touched after install-hash
+        // (e.g. Vite writing node_modules/.vite), verify all LPM-owned root
+        // entries are still present and no foreign manager took over before
+        // treating the install as stale.
         match (
             std::fs::metadata(&nm).and_then(|m| m.modified()),
             std::fs::metadata(&hash_file).and_then(|m| m.modified()),
         ) {
-            (Ok(nm_t), Ok(hash_t)) => nm_t <= hash_t,
+            (Ok(nm_t), Ok(hash_t)) if nm_t <= hash_t => true,
+            (Ok(_), Ok(_)) => node_modules_entries_intact_after_cache_write(paths.project_dir, &nm),
             _ => false,
         }
     } else {
@@ -1928,6 +1932,19 @@ fn check_recorded_install_state(
         up_to_date,
         hash: Some(current_hash),
     }
+}
+
+fn node_modules_entries_intact_after_cache_write(project_dir: &Path, nm: &Path) -> bool {
+    if lpm_linker::v2::detect_foreign_package_manager(project_dir).is_some() {
+        return false;
+    }
+    let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir) else {
+        return false;
+    };
+    manifest
+        .root_entries
+        .iter()
+        .all(|entry| nm.join(entry).symlink_metadata().is_ok())
 }
 
 /// Whether the install recorded in `install_hash` wrote command shims the
@@ -4944,6 +4961,41 @@ mod tests {
         assert!(
             !state.up_to_date,
             "external mutation under node_modules must invalidate fast path"
+        );
+    }
+
+    #[test]
+    fn project_local_install_stays_fresh_after_vite_cache_write_and_invalidates_on_deleted_entry() {
+        let dir = setup_up_to_date_project_v2();
+        let _home = scoped_home_for(dir.path());
+        let nm = dir.path().join("node_modules");
+        fs::create_dir_all(nm.join("a")).unwrap();
+        let mut root_entries = std::collections::BTreeSet::new();
+        root_entries.insert("a".to_string());
+        let manifest = lpm_linker::v2::ProjectOwnershipManifest {
+            schema_version: 1,
+            layout: "project-local-v2".to_string(),
+            linker_mode: "isolated".to_string(),
+            strict_hoist: false,
+            virtual_store_rel: Some(".".to_string()),
+            root_entries,
+            store_keys: std::collections::BTreeSet::new(),
+        };
+        manifest.write_atomic(dir.path()).unwrap();
+
+        // Simulate Vite writing node_modules/.vite after install-hash was written.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::create_dir_all(nm.join(".vite")).unwrap();
+        assert!(
+            check_install_state(dir.path()).up_to_date,
+            "Vite cache directory inside node_modules must not invalidate a healthy project-local install"
+        );
+
+        // Removing an owned dependency must still mark the install stale.
+        fs::remove_dir_all(nm.join("a")).unwrap();
+        assert!(
+            !check_install_state(dir.path()).up_to_date,
+            "removing an owned dependency from node_modules must invalidate install state"
         );
     }
 
