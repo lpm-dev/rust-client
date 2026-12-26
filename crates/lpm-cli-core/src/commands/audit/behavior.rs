@@ -22,11 +22,21 @@ impl BehavioralSummary {
             coverage: BehavioralCoverage::new(),
         }
     }
+
+    pub(super) fn skipped() -> Self {
+        Self {
+            packages_scanned: 0,
+            packages_with_actionable_findings: 0,
+            coverage: BehavioralCoverage::skipped(),
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
 pub(super) struct BehavioralCoverage {
     pub(super) complete: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) skipped: bool,
     scanned_packages: usize,
     partial_packages: usize,
     unavailable_packages: usize,
@@ -51,6 +61,19 @@ impl BehavioralCoverage {
     fn new() -> Self {
         Self {
             complete: true,
+            skipped: false,
+            scanned_packages: 0,
+            partial_packages: 0,
+            unavailable_packages: 0,
+            not_installed_packages: 0,
+            packages: Vec::new(),
+        }
+    }
+
+    fn skipped() -> Self {
+        Self {
+            complete: false,
+            skipped: true,
             scanned_packages: 0,
             partial_packages: 0,
             unavailable_packages: 0,
@@ -396,6 +419,7 @@ mod tests {
             }],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -463,6 +487,7 @@ mod tests {
             }],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };

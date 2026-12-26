@@ -446,7 +446,8 @@ pub(in crate::commands::audit) fn print_summary(
         count => Some(format!("{count} not installed")),
     };
 
-    if osv_degraded || !behavioral.coverage.complete {
+    let behavioral_incomplete = !behavioral.coverage.complete && !behavioral.coverage.skipped;
+    if osv_degraded || behavioral_incomplete {
         let mut line = format!(
             "Audit incomplete · {total_scanned} {} scanned",
             install_ui::packages_word(total_scanned)
@@ -464,7 +465,9 @@ pub(in crate::commands::audit) fn print_summary(
         if checked_lpm > 0 {
             parts.push(format!("{checked_lpm} LPM audited"));
         }
-        if behavioral.packages_scanned > 0 {
+        if behavioral.coverage.skipped {
+            parts.push("source scan skipped (--fail-on vuln)".to_string());
+        } else if behavioral.packages_scanned > 0 {
             parts.push(format!("{} analyzed", behavioral.packages_scanned));
         }
         parts.extend(not_installed);
@@ -488,6 +491,11 @@ pub(in crate::commands::audit) fn print_summary(
             install_ui::warn_untrusted(&format!(
                 "Audit ignore policy failed · {} · {}",
                 ignore_eval.format_policy_failures(),
+                parts.join(" · ")
+            ));
+        } else if behavioral.coverage.skipped {
+            install_ui::done_untrusted(&format!(
+                "No vulnerabilities found · {}",
                 parts.join(" · ")
             ));
         } else {

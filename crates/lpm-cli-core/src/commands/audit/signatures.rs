@@ -222,6 +222,7 @@ sig = "MEQCIEvidence"
             }],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };

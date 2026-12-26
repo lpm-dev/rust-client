@@ -97,6 +97,7 @@ pub async fn run(
                 crate::commands::query::QueryEvalOptions {
                     keep_omitted_rows: true,
                     populate_lpm_dependencies: false,
+                    include_workspace_members: false,
                 },
             )
             .await?;

@@ -1554,7 +1554,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
             }
         }
     }
-    run_publish_secret_scan(final_secret_scans, json_output, allow_secrets)?;
+    run_publish_secret_scan(final_secret_scans, &pkg_json, json_output, allow_secrets)?;
 
     let tarball_data = release_or_spool_base_tarball(
         &targets,

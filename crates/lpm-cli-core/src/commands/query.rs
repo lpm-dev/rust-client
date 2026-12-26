@@ -918,6 +918,8 @@ pub(crate) struct QueryEvalOptions {
     /// Populate `@lpm.dev/*` direct npm dependencies during discovery so `audit`
     /// can reuse the returned inventory for OSV lookups without re-discovering.
     pub(crate) populate_lpm_dependencies: bool,
+    /// Merge workspace member lockfile projections when running at a workspace root.
+    pub(crate) include_workspace_members: bool,
 }
 
 /// Full result of evaluating a cross-command `--query` selector, retaining the
@@ -966,6 +968,7 @@ pub(crate) async fn evaluate_project_query_with_inventory(
         from_lockfile: false,
         keep_inventory_absent: options.keep_omitted_rows || requirements.inventory_fields.any(),
         include_workspace_root: selector.parsed.uses_workspace_root(),
+        include_workspace_members: options.include_workspace_members,
     };
     let mut baseline_cache = SharedBaselineCache::default();
     let (inv, mut evals) = evaluate_selector_bucket(
@@ -1001,6 +1004,7 @@ struct CheckBucketKey {
     from_lockfile: bool,
     keep_inventory_absent: bool,
     include_workspace_root: bool,
+    include_workspace_members: bool,
 }
 
 /// Caches the raw baseline input (avoiding duplicate `git show` / file reads)
@@ -1072,6 +1076,13 @@ async fn evaluate_selector_bucket(
                     PackageInventory::discover_from_lockfile_only(
                         &project_dir_owned,
                         bucket.include_workspace_root,
+                    )?
+                } else if bucket.include_workspace_members {
+                    PackageInventory::discover_for_query_with_members(
+                        &project_dir_owned,
+                        bucket.include_workspace_root,
+                        populate_lpm_dependencies,
+                        reachability,
                     )?
                 } else {
                     PackageInventory::discover_for_query(
@@ -1549,6 +1560,7 @@ pub(crate) async fn evaluate_named_checks(
             from_lockfile,
             keep_inventory_absent: requirements.inventory_fields.any() && !from_lockfile,
             include_workspace_root: parsed.parsed.uses_workspace_root(),
+            include_workspace_members: false,
         };
         prepared.push(PreparedCheck {
             output_index,

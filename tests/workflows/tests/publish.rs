@@ -2831,7 +2831,8 @@ fn publish_secret_scan_human_failure_uses_stderr_only() {
     assert!(
         stderr.contains("! Secret scan found")
             && stderr.contains("✗ Publish blocked. Remove secrets before publishing.")
-            && stderr.contains("hint If these are false positives, use --allow-secrets."),
+            && stderr.contains("lpm.secretScanAllow")
+            && stderr.contains("--allow-secrets"),
         "expected slim stderr secret-scan failure, got:\n{stderr}"
     );
     assert!(
@@ -8760,4 +8761,151 @@ async fn npm_publish_rejects_body_preserving_encoded_path_traversal_redirect() {
         requests.iter().map(|r| r.url.as_str()).collect::<Vec<_>>()
     );
     server.verify().await;
+}
+
+#[test]
+fn publish_downgrades_generic_password_in_docs_and_tests_and_honors_secret_scan_allowlist() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "doc-secret-example",
+            "version": "1.0.0",
+            "description": "Docs and test examples",
+            "main": "index.js",
+            "license": "MIT",
+            "files": ["index.js", "README.md", "test/auth.test.js"]
+        }"#,
+    );
+    project.write_file("index.js", "module.exports = {};\n");
+    project.write_file(
+        "README.md",
+        "# Usage\n```js\nconst password = \"super-duper-example-99\";\n```\n",
+    );
+    project.write_file(
+        "test/auth.test.js",
+        "const password = \"fixture-secret-value-1\";\n",
+    );
+
+    let doc_out = lpm(&project)
+        .args(["publish", "--check", "--npm"])
+        .output()
+        .expect("run publish with doc/test generic_password");
+    assert!(
+        doc_out.status.success(),
+        "generic_password in docs and tests must warn instead of blocking publish:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&doc_out.stdout),
+        String::from_utf8_lossy(&doc_out.stderr),
+    );
+    let doc_stderr = String::from_utf8_lossy(&doc_out.stderr);
+    assert!(
+        doc_stderr.contains("generic_password"),
+        "downgraded doc/test generic_password must still surface as a warning:\n{doc_stderr}"
+    );
+
+    // High-confidence provider token in README.md must STILL block publish.
+    project.write_file(
+        "README.md",
+        &format!("# Usage\nconst key = \"sk_live_{}\";\n", "A".repeat(24)),
+    );
+    let high_conf_out = lpm(&project)
+        .args(["publish", "--check", "--npm"])
+        .output()
+        .expect("run publish with stripe key in README");
+    assert!(
+        !high_conf_out.status.success(),
+        "high-confidence secrets in docs must still block publish:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&high_conf_out.stdout),
+        String::from_utf8_lossy(&high_conf_out.stderr),
+    );
+
+    // Scoped lpm.secretScanAllow in package.json allows an explicit (path, pattern) pair.
+    project.write_file("README.md", "# Clean\n");
+    project.write_file(
+        "index.js",
+        "const password = \"fixture-value-in-source\";\n",
+    );
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "doc-secret-example",
+            "version": "1.0.0",
+            "description": "Scoped allowlist",
+            "main": "index.js",
+            "license": "MIT",
+            "files": ["index.js", "README.md"],
+            "lpm": {
+                "secretScanAllow": [
+                    {
+                        "path": "index.js",
+                        "pattern": "generic_password",
+                        "reason": "Intentional test constant"
+                    }
+                ]
+            }
+        }"#,
+    );
+    let allowed_out = lpm(&project)
+        .args(["publish", "--check", "--npm"])
+        .output()
+        .expect("run publish with scoped secretScanAllow");
+    assert!(
+        allowed_out.status.success(),
+        "scoped lpm.secretScanAllow entry must allow the matching path and pattern:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&allowed_out.stdout),
+        String::from_utf8_lossy(&allowed_out.stderr),
+    );
+
+    let allowed_stderr = String::from_utf8_lossy(&allowed_out.stderr);
+    assert!(
+        allowed_stderr.contains("lpm.secretScanAllow"),
+        "allowed findings must be transparently reported:\n{allowed_stderr}"
+    );
+
+    // Wildcards, unknown pattern names, and blocked_file in lpm.secretScanAllow must be rejected.
+    project.write_file("index.js", "module.exports = 'clean';\n");
+    for (label, rule_json, expected_msg) in [
+        (
+            "wildcard path",
+            r#"{ "path": "*.js", "pattern": "generic_password" }"#,
+            "exact package-relative path without wildcards",
+        ),
+        (
+            "unknown pattern",
+            r#"{ "path": "index.js", "pattern": "generic-password" }"#,
+            "not a recognized secret pattern",
+        ),
+        (
+            "blocked_file",
+            r#"{ "path": ".env", "pattern": "blocked_file" }"#,
+            "cannot allowlist `blocked_file`",
+        ),
+    ] {
+        project.write_file(
+            "package.json",
+            &format!(
+                r#"{{
+                    "name": "doc-secret-example",
+                    "version": "1.0.0",
+                    "main": "index.js",
+                    "license": "MIT",
+                    "files": ["index.js"],
+                    "lpm": {{
+                        "secretScanAllow": [{rule_json}]
+                    }}
+                }}"#
+            ),
+        );
+        let rejected = lpm(&project)
+            .args(["publish", "--check", "--npm"])
+            .output()
+            .expect("run publish with invalid secretScanAllow");
+        assert!(
+            !rejected.status.success(),
+            "{label} in lpm.secretScanAllow must be rejected"
+        );
+        let rejected_stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            rejected_stderr.contains(expected_msg),
+            "{label} rejection must explain why ({expected_msg}):\n{rejected_stderr}"
+        );
+    }
 }

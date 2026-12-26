@@ -362,12 +362,12 @@ fn store_verify_human_uses_slim_status_lines() {
         "store verify must report v2 link/object counts, got:\n{stderr}"
     );
     assert!(
-        stderr.contains("✓ Checked every referenced object hash"),
-        "store verify must report the referenced-object check, got:\n{stderr}"
+        stderr.contains("✓ Checked every referenced object path is present"),
+        "store verify must report the referenced-object presence check, got:\n{stderr}"
     );
     assert!(
-        stderr.contains("✓ Store verified ·"),
-        "store verify must report a slim completion line, got:\n{stderr}"
+        stderr.contains("✓ Store presence checked ·") && stderr.contains("lpm store verify --deep"),
+        "store verify must report a slim presence-check completion line, got:\n{stderr}"
     );
     assert!(
         !stderr.contains('●') && !stderr.contains('│'),
@@ -968,6 +968,78 @@ fn store_help_scopes_verify_flags_to_verify_subcommand() {
     assert!(
         verify_stdout.contains("--deep") && verify_stdout.contains("--fix"),
         "verify help must advertise both verification flags:\n{verify_stdout}"
+    );
+}
+
+#[test]
+fn store_verify_deep_detects_tampered_v2_object_files() {
+    let project = TempProject::empty(r#"{"name":"store-verify-v2-obj","version":"1.0.0"}"#);
+    seed_v2_entry(&project, "tampered-pkg", "1.0.0");
+
+    // Plain `lpm store verify` must NOT claim it checked object hashes or verified contents.
+    let plain_out = lpm(&project)
+        .args(["store", "verify"])
+        .output()
+        .expect("run plain lpm store verify");
+    assert!(plain_out.status.success());
+    let plain_stderr = String::from_utf8_lossy(&plain_out.stderr);
+    assert!(
+        !plain_stderr.contains("Checked every referenced object hash")
+            && !plain_stderr.contains("Store verified ·")
+            && plain_stderr.contains("Store presence checked ·"),
+        "plain store verify must honestly report presence-only checking:\n{plain_stderr}"
+    );
+
+    let objects_dir = store_root(&project).join("v2").join("objects");
+    let object_dir = std::fs::read_dir(&objects_dir)
+        .expect("read v2 objects dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+        })
+        .expect("seeded v2 object directory");
+
+    // Remove the link so no link-vs-object comparison masks the object-level check,
+    // then tamper with the v2 object directly without touching package.json.
+    let _ = std::fs::remove_dir_all(store_root(&project).join("v2").join("links"));
+    std::fs::write(object_dir.join("index.js"), "module.exports = 'pwned';\n")
+        .expect("tamper with v2 object index.js");
+
+    let output = lpm(&project)
+        .args(["--json", "store", "verify", "--deep"])
+        .output()
+        .expect("run lpm store verify --deep --json");
+
+    assert!(
+        !output.status.success(),
+        "store verify --deep must fail when a v2 object file was modified:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON envelope");
+    assert_eq!(envelope["success"], serde_json::json!(false));
+    assert!(
+        envelope["corrupted"].as_u64().unwrap_or(0) >= 1,
+        "tampered v2 object must increment corrupted count: {envelope:#}"
+    );
+
+    // Deleting package.json from an object directory must ALSO be caught (not silently skipped).
+    std::fs::remove_file(object_dir.join("package.json"))
+        .expect("delete package.json from v2 object");
+    let missing_pkg_out = lpm(&project)
+        .args(["--json", "store", "verify", "--deep"])
+        .output()
+        .expect("run lpm store verify --deep after deleting package.json");
+    assert!(
+        !missing_pkg_out.status.success(),
+        "store verify --deep must fail when package.json is deleted from a v2 object:\nstdout: {}",
+        String::from_utf8_lossy(&missing_pkg_out.stdout)
     );
 }
 
