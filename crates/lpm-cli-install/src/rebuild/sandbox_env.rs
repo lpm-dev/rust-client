@@ -96,7 +96,7 @@ pub(super) fn unix_socket_connect_allow<'a>(
     sandbox_mode: lpm_sandbox::SandboxMode,
     options: &lpm_sandbox::SandboxOptions,
 ) -> Vec<std::path::PathBuf> {
-    if !cfg!(target_os = "macos")
+    if !cfg!(any(target_os = "macos", target_os = "linux"))
         || sandbox_mode == lpm_sandbox::SandboxMode::Disabled
         || options.deny_outbound_network
     {

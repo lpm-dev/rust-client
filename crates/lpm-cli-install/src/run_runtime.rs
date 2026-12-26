@@ -652,32 +652,62 @@ pub fn prepare_node_runtime_for_engine_fallback<'fut>(
     })
 }
 
-/// Resolve managed runtime selectors for dependency lifecycle rebuilds without
-/// re-running `engines.node` strictness checks that `lpm install` already handles.
-pub fn resolve_managed_runtimes_for_rebuild<'fut>(
-    project_dir: &'fut Path,
-) -> lpm_common::BoxFuture<'fut, Result<ManagedRuntimeHint, LpmError>> {
-    Box::pin(async move {
-        let ws_root = find_parent_workspace_root(project_dir);
-        let constraints =
-            detect_dev_engine_runtime_constraints_with_root(project_dir, ws_root.as_deref())?;
-        let detected = detect_runtime_selectors_with_root(project_dir, ws_root.as_deref())?;
-        if !detected.iter().any(|entry| entry.is_runtime_selector()) {
-            return Ok(ManagedRuntimeHint::Absent);
-        }
-        let locked_runtimes = load_locked_runtimes(project_dir)?;
-        let mut node_versions = crate::engine_check::path_node_versions();
-        let mut bun_versions = PathBunVersionCache::default();
-        ensure_detected_runtimes_with_locked(
-            project_dir,
-            detected,
-            &locked_runtimes,
-            Some(&constraints),
-            Some(&mut node_versions),
-            Some(&mut bun_versions),
-        )
-        .await
-    })
+/// Resolve already-installed managed runtimes for dependency lifecycle rebuilds
+/// without initiating outbound downloads or emitting UI noise. Safe under
+/// `--offline`, `--frozen-lockfile`, and `--json`, and falls back to the host
+/// `PATH` when no pinned runtime is installed locally.
+pub fn resolve_managed_runtimes_for_rebuild(project_dir: &Path) -> ManagedRuntimeHint {
+    let ws_root = find_parent_workspace_root(project_dir);
+    let Ok(detected) = detect_runtime_selectors_with_root(project_dir, ws_root.as_deref()) else {
+        return ManagedRuntimeHint::Absent;
+    };
+    let selectors: Vec<_> = detected
+        .into_iter()
+        .filter(|entry| entry.is_runtime_selector())
+        .collect();
+    if selectors.is_empty() {
+        return ManagedRuntimeHint::Absent;
+    }
+    let locked_runtimes = match load_locked_runtimes(project_dir) {
+        Ok(locked) => locked,
+        Err(_) => return ManagedRuntimeHint::Absent,
+    };
+    let options = lpm_runtime::RuntimeEnsureOptions {
+        allow_auto_download: false,
+        locked_runtimes,
+    };
+    let Some(statuses) =
+        lpm_runtime::try_ensure_detected_runtimes_sync_with_options(&selectors, &options)
+    else {
+        return ManagedRuntimeHint::Absent;
+    };
+    let bins: Vec<ManagedRuntimeBin> = statuses
+        .into_iter()
+        .filter_map(|status| match status {
+            lpm_runtime::RuntimeStatus::Installed {
+                runtime,
+                version,
+                bin_dir,
+                ..
+            }
+            | lpm_runtime::RuntimeStatus::Ready {
+                runtime,
+                version,
+                bin_dir,
+                ..
+            } => Some(ManagedRuntimeBin {
+                runtime,
+                version,
+                bin_dir,
+            }),
+            _ => None,
+        })
+        .collect();
+    if bins.is_empty() {
+        ManagedRuntimeHint::Absent
+    } else {
+        ManagedRuntimeHint::Resolved(bins)
+    }
 }
 
 /// Apply managed runtime selectors, then validate the selected runtimes against

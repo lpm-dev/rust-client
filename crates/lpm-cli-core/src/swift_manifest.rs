@@ -1661,36 +1661,59 @@ fn find_direct_argument_label(
     None
 }
 
-fn find_first_direct_argument_label_other_than(
-    content: &str,
+fn find_first_direct_argument_label_other_than<'a>(
+    content: &'a str,
     call_open: usize,
     call_close: usize,
-    excluded_label: &str,
-) -> Option<usize> {
+    excluded_labels: &[&str],
+) -> Option<(usize, &'a str)> {
     let bytes = content.as_bytes();
     let mut index = call_open + 1;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
+    let mut at_arg_start = true;
     while index < call_close {
         if bytes[index] == b'"'
             || (bytes[index] == b'/' && matches!(bytes.get(index + 1), Some(b'/' | b'*')))
         {
             index = skip_non_code(bytes, index);
+            if paren_depth == 0
+                && bracket_depth == 0
+                && brace_depth == 0
+                && bytes[index.saturating_sub(1)] == b'"'
+            {
+                at_arg_start = false;
+            }
             continue;
         }
-        if paren_depth == 0
-            && bracket_depth == 0
-            && brace_depth == 0
-            && (bytes[index].is_ascii_alphabetic() || bytes[index] == b'_')
-        {
-            let word_end = identifier_end(bytes, index, call_close);
-            let colon = skip_space_and_comments(content, word_end, call_close);
-            if bytes.get(colon) == Some(&b':') && &content[index..word_end] != excluded_label {
-                return Some(index);
-            }
-            index = word_end;
+        if bytes[index].is_ascii_whitespace() {
+            index += 1;
             continue;
+        }
+        if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+            if bytes[index] == b',' {
+                at_arg_start = true;
+                index += 1;
+                continue;
+            }
+            if at_arg_start && (bytes[index].is_ascii_alphabetic() || bytes[index] == b'_') {
+                let word_end = identifier_end(bytes, index, call_close);
+                let colon = skip_space_and_comments(content, word_end, call_close);
+                let label = &content[index..word_end];
+                if bytes.get(colon) == Some(&b':') {
+                    if !excluded_labels.contains(&label) {
+                        return Some((index, label));
+                    }
+                    at_arg_start = false;
+                    index = colon + 1;
+                    continue;
+                }
+                at_arg_start = false;
+                index = word_end;
+                continue;
+            }
+            at_arg_start = false;
         }
         match bytes[index] {
             b'(' => paren_depth += 1,
@@ -1711,10 +1734,18 @@ fn plan_new_target_dependencies_insert(
     target_open: usize,
     target_close: usize,
     entries: &[String],
-) -> (std::ops::Range<usize>, String) {
-    if let Some(kw_pos) =
-        find_first_direct_argument_label_other_than(content, target_open, target_close, "name")
-    {
+) -> Result<(std::ops::Range<usize>, String), LpmError> {
+    if let Some((kw_pos, label)) = find_first_direct_argument_label_other_than(
+        content,
+        target_open,
+        target_close,
+        &["name", "capability"],
+    ) {
+        if label == "dependencies" {
+            return Err(LpmError::Swift(
+                "Target 'dependencies:' in Package.swift is not an inline array literal; update it manually".into(),
+            ));
+        }
         let line_start = content[..kw_pos].rfind('\n').map_or(0, |i| i + 1);
         let on_own_line = content[line_start..kw_pos].trim().is_empty();
         if on_own_line {
@@ -1728,11 +1759,11 @@ fn plan_new_target_dependencies_insert(
             }
             new_deps.push_str(&kw_indent);
             new_deps.push_str("],\n");
-            return (line_start..line_start, new_deps);
+            return Ok((line_start..line_start, new_deps));
         }
         let joined = entries.join(", ");
         let new_deps = format!("dependencies: [{joined}], ");
-        return (kw_pos..kw_pos, new_deps);
+        return Ok((kw_pos..kw_pos, new_deps));
     }
 
     let target_indent =
@@ -1755,10 +1786,10 @@ fn plan_new_target_dependencies_insert(
     let trailing_whitespace_start = content[..target_close]
         .rfind(|character: char| !character.is_whitespace())
         .map_or(target_open + 1, |position| position + 1);
-    (
+    Ok((
         trailing_whitespace_start..trailing_whitespace_start,
         new_deps,
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -2236,7 +2267,7 @@ pub fn reconcile_registry_dependencies(
                 target.open,
                 target.close,
                 &new_target_entries,
-            )
+            )?
         };
         byte_edits.push(target_edit);
     }
@@ -2484,7 +2515,7 @@ fn insert_into_target_deps(
             target_call_open,
             target_call_close,
             &[entry.to_string()],
-        );
+        )?;
         return Ok(apply_byte_edits(content, vec![edit]));
     };
 
@@ -5540,5 +5571,81 @@ let package = Package(
         let observed = std::fs::read_to_string(&marker)
             .expect("flooding setsid descendant should have recorded write outcome");
         assert_eq!(observed, "EPIPE");
+    }
+
+    #[test]
+    fn target_dependency_insert_handles_plugin_capability_ternary_and_rejects_non_array_deps() {
+        let plugin_manifest = r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    targets: [
+        .plugin(
+            name: "MyPlugin",
+            capability: .buildTool(),
+            path: "Plugins/MyPlugin"
+        )
+    ]
+)
+"#;
+        let updated = insert_into_target_deps(
+            plugin_manifest,
+            "MyPlugin",
+            r#".product(name: "Tool", package: "acme.tool")"#,
+        )
+        .unwrap();
+        let cap_idx = updated.find("capability:").unwrap();
+        let deps_idx = updated.find("dependencies:").unwrap();
+        let path_idx = updated.find("path:").unwrap();
+        assert!(
+            cap_idx < deps_idx && deps_idx < path_idx,
+            "plugin dependencies must come after capability and before path:\n{updated}"
+        );
+
+        let ternary_manifest = r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    targets: [
+        .target(
+            name: "App",
+            path: useAlt ? foo : bar
+        )
+    ]
+)
+"#;
+        let updated_ternary = insert_into_target_deps(
+            ternary_manifest,
+            "App",
+            r#".product(name: "Kit", package: "acme.kit")"#,
+        )
+        .unwrap();
+        assert!(
+            updated_ternary.contains("path: useAlt ? foo : bar"),
+            "ternary colon must not split expression:\n{updated_ternary}"
+        );
+
+        let non_array_manifest = r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    targets: [
+        .target(
+            name: "App",
+            dependencies: sharedDeps
+        )
+    ]
+)
+"#;
+        let err = insert_into_target_deps(
+            non_array_manifest,
+            "App",
+            r#".product(name: "Kit", package: "acme.kit")"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("inline array literal"),
+            "non-array dependencies must fail cleanly: {err}"
+        );
     }
 }

@@ -106,11 +106,7 @@ fn update_local_firewall_bypass_rules_if<T, E: From<LpmError>>(
     change: impl FnOnce(&mut Vec<FirewallBypassRule>, Timestamp) -> T,
 ) -> Result<(T, usize), E> {
     let dir = security_dir()?;
-    if let Ok(root) = lpm_common::paths::LpmRoot::from_env() {
-        lpm_common::ensure_owner_only_state_dir(root.root(), &dir).map_err(LpmError::from)?;
-    } else {
-        lpm_common::ensure_owner_only_dir(&dir).map_err(LpmError::from)?;
-    }
+    lpm_common::ensure_owner_only_state_dir_from_env(&dir).map_err(LpmError::from)?;
     lpm_common::with_exclusive_lock(firewall_bypass_lock_path()?, || {
         if let Err(refusal) = still_allowed() {
             return Ok(Err(refusal));

@@ -1716,16 +1716,6 @@ fn blocked_rebuild_hints_route_to_approve_scripts_without_manual_trusted_deps_ed
 }
 
 #[test]
-fn triage_pointer_routes_to_approve_scripts() {
-    let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rebuild/mod.rs"));
-    const APPROVE_POINTER: &str = "lpm approve-scripts";
-    assert!(
-        src.contains(APPROVE_POINTER),
-        "`{APPROVE_POINTER}` pointer must appear in rebuild::run"
-    );
-}
-
-#[test]
 fn auto_build_call_site_threads_effective_policy() {
     // Pin the install → auto-build handoff: both the trust predicate
     // and the `rebuild::run` call must carry the same resolved
@@ -5795,12 +5785,22 @@ fn managed_runtime_bins_prepend_before_host_path_and_expand_bin_read_roots() {
     );
 
     let read_roots =
-        managed_runtime_sandbox_read_roots(&[managed_unix_bin, managed_flat_bin.clone()]);
+        managed_runtime_sandbox_read_roots(&[managed_unix_bin.clone(), managed_flat_bin.clone()]);
     assert_eq!(
         read_roots,
         vec![
             PathBuf::from("/home/u/.lpm/runtimes/node/v20.18.0"),
             managed_flat_bin,
         ]
+    );
+
+    let mut no_path_env = sandbox_env::ChildEnvironment::new();
+    prepend_managed_runtime_bins_to_env(&mut no_path_env, std::slice::from_ref(&managed_unix_bin));
+    let fallback_paths: Vec<PathBuf> =
+        std::env::split_paths(no_path_env.get(std::ffi::OsStr::new("PATH")).unwrap()).collect();
+    assert_eq!(fallback_paths[0], managed_unix_bin);
+    assert!(
+        fallback_paths.len() > 1,
+        "absent PATH must retain system fallback dirs after managed runtime bins: {fallback_paths:?}"
     );
 }

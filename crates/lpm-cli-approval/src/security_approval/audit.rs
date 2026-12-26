@@ -106,11 +106,7 @@ pub(super) fn append_audit_event(event: &AuditEvent) -> Result<(), LpmError> {
 fn append_audit_event_locked(event: &AuditEvent) -> Result<(), LpmError> {
     let path = audit_log_path()?;
     if let Some(parent) = path.parent() {
-        if let Ok(root) = lpm_common::paths::LpmRoot::from_env() {
-            lpm_common::ensure_owner_only_state_dir(root.root(), parent)?;
-        } else {
-            lpm_common::ensure_owner_only_dir(parent)?;
-        }
+        lpm_common::ensure_owner_only_state_dir_from_env(parent)?;
     }
     let (previous_entry_hash, entry_count) = read_audit_log_tail(&path)?;
     if let Some(head) = load_audit_head()?

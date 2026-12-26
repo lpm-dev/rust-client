@@ -2644,6 +2644,25 @@ mod tests {
     }
 
     #[test]
+    fn dependency_build_error_uses_its_own_headline_code_and_help() {
+        let error = lpm_common::LpmError::DependencyBuild("1 package(s) failed to build".into());
+
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(plain[0], "Dependency build error");
+        assert_eq!(plain[1], "  reason 1 package(s) failed to build");
+        assert!(
+            plain
+                .iter()
+                .all(|line| !line.contains("package.json scripts")),
+            "dependency build error must not point to project scripts: {plain:?}"
+        );
+        assert_eq!(error.error_code(), "dependency_build");
+    }
+
+    #[test]
     fn slim_error_lines_render_env_errors_without_script_guidance() {
         let error = lpm_common::LpmError::Env("env keys must match [A-Za-z_][A-Za-z0-9_]*".into());
 

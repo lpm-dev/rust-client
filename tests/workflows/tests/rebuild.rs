@@ -411,9 +411,8 @@ fn rebuild_deny_policy_keeps_trusted_only_filter() {
         "skipped-count warning must fire under deny; stderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("package.json > lpm > trustedDependencies")
-            || stderr.contains("lpm rebuild --all"),
-        "deny keeps the legacy manifest-edit pointer; stderr:\n{stderr}"
+        stderr.contains("lpm approve-scripts"),
+        "deny must route users to lpm approve-scripts; stderr:\n{stderr}"
     );
 }
 
@@ -553,7 +552,7 @@ fn rebuild_triage_default_build_requires_security_approval() {
 /// the legacy manifest-edit pointer fires (NOT the triage-specific
 /// approve-scripts pointer).
 #[test]
-fn rebuild_deny_skips_all_packages_and_keeps_legacy_pointer() {
+fn rebuild_deny_skips_all_packages_and_routes_to_approve_scripts() {
     let project = TempProject::empty("");
     write_policy_manifest(&project, "rebuild-deny-skips", Some("deny"), &[]);
     seed_scripted_package(&project, "green-native", "1.0.0", GREEN_POSTINSTALL);
@@ -573,13 +572,13 @@ fn rebuild_deny_skips_all_packages_and_keeps_legacy_pointer() {
         "rebuild must exit 0 under deny too; stderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("package.json > lpm > trustedDependencies")
-            || stderr.contains("lpm rebuild --all"),
-        "deny must keep the legacy manifest-edit pointer; stderr:\n{stderr}"
+        stderr.contains("Run lpm approve-scripts to review and approve blocked packages."),
+        "deny must route blocked packages to lpm approve-scripts; stderr:\n{stderr}"
     );
     assert!(
-        !stderr.contains("Run `lpm approve-scripts` to review"),
-        "deny must NOT emit the triage-specific approve-scripts pointer"
+        !stderr.contains("package.json > lpm > trustedDependencies")
+            && !stderr.contains("lpm rebuild --all"),
+        "deny must not suggest hand-editing trustedDependencies or running rebuild --all; stderr:\n{stderr}"
     );
 }
 
