@@ -1830,97 +1830,22 @@ async fn run_under_store_lock(
                     virtual_store.has_patched_link_snapshot(dir)
                         && virtual_store.verify_patched_link_snapshot(dir, &live_pkg_dir, integrity)
                 });
-                if !snapshot_matches {
-                    if let Err(error) = lpm_linker::v2::restore_pristine_project_package_dir(
+                if !snapshot_matches
+                    && let Err(reason) = restore_pristine_and_reapply_lockfile_patches(
+                        project_dir,
                         &live_pkg_dir,
                         &pkg.pristine_path,
-                    ) {
-                        result.failures.push(failed.package(
-                            pkg,
-                            &format_args!(
-                                "failed to restore pristine package files before re-applying patch: {error}"
-                            ),
-                        ));
-                        return result;
-                    }
-                    let mat = lpm_linker::MaterializedPackage {
-                        instance_id: pkg.instance_id,
-                        name: pkg.name.clone(),
-                        version: pkg.version.clone(),
-                        analysis_source: None,
-                        destination: live_pkg_dir.clone(),
-                    };
-                    let baseline = lpm_store::InstalledPackageBaseline {
-                        pristine_dir: pkg.pristine_path.clone(),
-                        package_dir: live_pkg_dir.clone(),
-                        integrity: integrity.to_string(),
-                        layout: lpm_store::PackageBaselineLayout::V2,
-                    };
-                    for (selector, _parsed, lockfile_patch) in matching_patches {
-                        let expected_orig = lockfile_patch
-                            .original_integrity
-                            .as_deref()
-                            .or_else(|| {
-                                lockfile_patch
-                                    .applied
-                                    .get(&pkg.version)
-                                    .map(|a| a.original_integrity.as_str())
-                            });
-                        if let Some(expected) = expected_orig
-                            && expected != integrity
-                        {
-                            result.failures.push(failed.package(
-                                pkg,
-                                &format_args!(
-                                    "patch baseline drift for {selector}: expected {expected}, found {integrity}"
-                                ),
-                            ));
-                            return result;
-                        }
-                        let artifact = match crate::patch_fs::load_patch_artifact(
-                            project_dir,
-                            &lockfile_patch.path,
-                        ) {
-                            Ok(artifact) => artifact,
-                            Err(error) => {
-                                result.failures.push(failed.package(
-                                    pkg,
-                                    &format_args!(
-                                        "failed to load patch {selector} before running lifecycle script: {error}"
-                                    ),
-                                ));
-                                return result;
-                            }
-                        };
-                        if artifact.sha256 != lockfile_patch.sha256 {
-                            result.failures.push(failed.package(
-                                pkg,
-                                &format_args!(
-                                    "patch file {} for {selector} changed since lockfile was written; run `lpm install` first",
-                                    lockfile_patch.path
-                                ),
-                            ));
-                            return result;
-                        }
-                        let patch_file = project_dir.join(&artifact.relative_path);
-                        let locations = [&mat];
-                        if let Err(error) = crate::patch_engine::apply_patch_bytes_from_baseline(
-                            &locations,
-                            &patch_file,
-                            &artifact.bytes,
-                            &baseline,
-                            &pkg.name,
-                            &pkg.version,
-                        ) {
-                            result.failures.push(failed.package(
-                                pkg,
-                                &format_args!(
-                                    "failed to re-apply patch {selector} before running lifecycle script: {error}"
-                                ),
-                            ));
-                            return result;
-                        }
-                    }
+                        pkg.instance_id,
+                        &pkg.name,
+                        &pkg.version,
+                        integrity,
+                        &matching_patches,
+                    )
+                {
+                    result
+                        .failures
+                        .push(failed.package(pkg, &format_args!("{reason}")));
+                    return result;
                 }
             } else if !virtual_store
                 .verify_project_link_tree_matches_object(&live_pkg_dir, integrity)
@@ -2199,6 +2124,89 @@ fn acquire_build_key_lock_for_root(
         lpm_common::ensure_owner_only_store_dir(root, paths.build_locks_root())?;
     }
     lpm_common::acquire_exclusive_lock(paths.build_lock_path_for_key(key))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_pristine_and_reapply_lockfile_patches(
+    project_dir: &Path,
+    live_pkg_dir: &Path,
+    pristine_path: &Path,
+    instance_id: Option<lpm_common::PackageInstanceId>,
+    pkg_name: &str,
+    pkg_version: &str,
+    integrity: &str,
+    matching_patches: &[(
+        &str,
+        &crate::patch_engine::ParsedPatchKey,
+        &&lpm_lockfile::LockfilePatch,
+    )],
+) -> Result<(), String> {
+    // Validate baseline integrity, load every patch artifact, and verify its
+    // checksum BEFORE replacing `live_pkg_dir` with pristine files so a bad or
+    // missing patch never wipes prior build outputs.
+    let mut validated_patches = Vec::with_capacity(matching_patches.len());
+    for &(selector, _parsed, lockfile_patch) in matching_patches {
+        let expected_orig = lockfile_patch.original_integrity.as_deref().or_else(|| {
+            lockfile_patch
+                .applied
+                .get(pkg_version)
+                .map(|a| a.original_integrity.as_str())
+        });
+        if let Some(expected) = expected_orig
+            && expected != integrity
+        {
+            return Err(format!(
+                "patch baseline drift for {selector}: expected {expected}, found {integrity}"
+            ));
+        }
+        let artifact = crate::patch_fs::load_patch_artifact(project_dir, &lockfile_patch.path)
+            .map_err(|error| {
+                format!("failed to load patch {selector} before running lifecycle script: {error}")
+            })?;
+        if artifact.sha256 != lockfile_patch.sha256 {
+            return Err(format!(
+                "patch file {} for {selector} changed since lockfile was written; run `lpm install` first",
+                lockfile_patch.path
+            ));
+        }
+        validated_patches.push((selector, artifact));
+    }
+
+    lpm_linker::v2::restore_pristine_project_package_dir(live_pkg_dir, pristine_path).map_err(
+        |error| {
+            format!("failed to restore pristine package files before re-applying patch: {error}")
+        },
+    )?;
+
+    let mat = lpm_linker::MaterializedPackage {
+        instance_id,
+        name: pkg_name.to_string(),
+        version: pkg_version.to_string(),
+        analysis_source: None,
+        destination: live_pkg_dir.to_path_buf(),
+    };
+    let baseline = lpm_store::InstalledPackageBaseline {
+        pristine_dir: pristine_path.to_path_buf(),
+        package_dir: live_pkg_dir.to_path_buf(),
+        integrity: integrity.to_string(),
+        layout: lpm_store::PackageBaselineLayout::V2,
+    };
+    for (selector, artifact) in validated_patches {
+        let patch_file = project_dir.join(&artifact.relative_path);
+        let locations = [&mat];
+        crate::patch_engine::apply_patch_bytes_from_baseline(
+            &locations,
+            &patch_file,
+            &artifact.bytes,
+            &baseline,
+            pkg_name,
+            pkg_version,
+        )
+        .map_err(|error| {
+            format!("failed to re-apply patch {selector} before running lifecycle script: {error}")
+        })?;
+    }
+    Ok(())
 }
 
 fn managed_runtime_bin_dirs(hint: &lpm_runner::bin_path::ManagedRuntimeHint) -> Vec<PathBuf> {

@@ -14178,6 +14178,111 @@ fn force_reverify_publish_preserves_existing_record_when_swap_fails_and_replaces
 
 #[cfg(unix)]
 #[test]
+fn verify_project_link_tree_accepts_owner_writable_copy_and_rejects_other_mode_or_sidecar_changes()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        temp.path().join("store"),
+        ObjectIntegrityPolicy::Tree,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"demo","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 42;\n"),
+        ("bin/cli.js", b"#!/usr/bin/env node\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_dir, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    // Simulate a read-only global store object (`0o444` / `0o555`) with matching tree record.
+    std::fs::set_permissions(
+        obj_dir.join("package.json"),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        obj_dir.join("index.js"),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        obj_dir.join("bin/cli.js"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    let updated_tree = crate::v2::tree_hash::compute_object_tree_integrities(&obj_dir).unwrap();
+    let mut record = read_object_record(&obj_dir).unwrap();
+    record.object_integrity = updated_tree.content.clone();
+    record.tree_snapshot = TreeSnapshot::of_object_tree(&updated_tree);
+    replace_object_record(&obj_dir, &record).unwrap();
+
+    let live_pkg = temp
+        .path()
+        .join("project/node_modules/.lpm/demo@1.0.0+0123456789abcdef/node_modules/demo");
+    std::fs::create_dir_all(live_pkg.join("bin")).unwrap();
+    std::fs::write(
+        live_pkg.join("package.json"),
+        br#"{"name":"demo","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(live_pkg.join("index.js"), b"module.exports = 42;\n").unwrap();
+    std::fs::write(live_pkg.join("bin/cli.js"), b"#!/usr/bin/env node\n").unwrap();
+    std::fs::set_permissions(
+        live_pkg.join("package.json"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        live_pkg.join("index.js"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        live_pkg.join("bin/cli.js"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    assert!(
+        store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "detached owner-writable copy (0o644/0o755) must match read-only store object (0o444/0o555)"
+    );
+
+    // Non-owner-write mode change (+x on a non-executable file) must fail verification.
+    std::fs::set_permissions(
+        live_pkg.join("index.js"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "unexpected execute bit on copied file must fail pristine verification"
+    );
+    std::fs::set_permissions(
+        live_pkg.join("index.js"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    // Arbitrary `.lpm-*` root file must NOT be silently ignored.
+    std::fs::write(live_pkg.join(".lpm-injected"), b"evil").unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "unknown .lpm-* root file must fail pristine verification"
+    );
+    std::fs::remove_file(live_pkg.join(".lpm-injected")).unwrap();
+
+    // Content tamper must fail verification.
+    std::fs::write(live_pkg.join("index.js"), b"module.exports = 99;\n").unwrap();
+    assert!(!store.verify_project_link_tree_matches_object(&live_pkg, &sri));
+}
+
+#[cfg(unix)]
+#[test]
 fn offline_force_reverify_rejects_tampered_symlink_at_object_dir_without_record() {
     use std::os::unix::fs::symlink;
 
@@ -14526,5 +14631,95 @@ fn force_reverify_publish_restores_backup_object_when_record_replacement_fails()
     assert!(
         leftover_tmps.is_empty(),
         "rollback must clean up temporary staging/backup directories, found: {leftover_tmps:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_project_link_tree_strictly_validates_nested_self_dep_node_modules() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::at(temp.path().join("store"));
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"selfpkg","version":"2.0.0"}"#),
+        ("index.js", b"module.exports = 2;\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (_obj_dir, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    let vstore = temp.path().join("project/node_modules/.lpm");
+    let dep_key = GraphKey::linked("selfpkg", "1.0.0", &[0x11; 32], &[0x11; 32]);
+    let self_key = GraphKey::linked("selfpkg", "2.0.0", &[0x22; 32], &[0x22; 32]);
+    let other_key = GraphKey::linked("other", "1.0.0", &[0x33; 32], &[0x33; 32]);
+
+    let dep_entry = vstore.join(dep_key.dir_name());
+    let self_entry = vstore.join(self_key.dir_name());
+    let other_entry = vstore.join(other_key.dir_name());
+    std::fs::create_dir_all(dep_entry.join("node_modules/selfpkg")).unwrap();
+    std::fs::create_dir_all(other_entry.join("node_modules/other")).unwrap();
+    let live_pkg = self_entry.join("node_modules/selfpkg");
+    std::fs::create_dir_all(&live_pkg).unwrap();
+    std::fs::write(
+        live_pkg.join("package.json"),
+        br#"{"name":"selfpkg","version":"2.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(live_pkg.join("index.js"), b"module.exports = 2;\n").unwrap();
+
+    let platform = Arc::new(sample_meta_platform());
+    LinkMeta::new(
+        &self_key,
+        &sri,
+        "objects/selfpkg".to_string(),
+        vec![super::LinkMetaDep {
+            local: "selfpkg".to_string(),
+            target_graph_key: dep_key.digest_hex(),
+            target_name: "selfpkg".to_string(),
+            target_version: "1.0.0".to_string(),
+        }],
+        platform,
+    )
+    .write_to(&self_entry)
+    .unwrap();
+
+    let nested_nm = live_pkg.join("node_modules");
+    std::fs::create_dir_all(&nested_nm).unwrap();
+    let valid_target = format!("../../../../{}/node_modules/selfpkg", dep_key.dir_name());
+    std::os::unix::fs::symlink(&valid_target, nested_nm.join("selfpkg")).unwrap();
+
+    assert!(
+        store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "single valid nested self-dep symlink must pass verification"
+    );
+
+    // Extra file inside nested node_modules must fail verification.
+    std::fs::write(nested_nm.join("payload.js"), b"evil").unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "extra file inside nested node_modules must fail verification"
+    );
+    std::fs::remove_file(nested_nm.join("payload.js")).unwrap();
+
+    // Extra arbitrary symlink inside nested node_modules must fail verification.
+    std::os::unix::fs::symlink(
+        format!("../../../../{}/node_modules/other", other_key.dir_name()),
+        nested_nm.join("other"),
+    )
+    .unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "extra symlink inside nested node_modules must fail verification"
+    );
+    std::fs::remove_file(nested_nm.join("other")).unwrap();
+
+    // Repointing self-named symlink outside the virtual store must fail verification.
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::remove_file(nested_nm.join("selfpkg")).unwrap();
+    std::os::unix::fs::symlink(&outside, nested_nm.join("selfpkg")).unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "nested self-dep symlink escaping virtual store must fail verification"
     );
 }

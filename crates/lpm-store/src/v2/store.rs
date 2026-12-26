@@ -1845,6 +1845,12 @@ impl Store {
         pkg_dir: &Path,
         source_sri: &str,
     ) -> bool {
+        if !pkg_dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+        {
+            return false;
+        }
         let Ok(object_dir) = self.paths.resolved_object_dir(source_sri) else {
             return false;
         };
@@ -1854,49 +1860,371 @@ impl Store {
         let Ok(expected) = super::integrity::object_integrity_for_link(
             &object_dir,
             source_sri,
-            super::ObjectIntegrityPolicy::Tree,
+            self.object_integrity_policy(),
         ) else {
             return false;
         };
-        let primary_schema = super::integrity::read_object_tree_snapshot(&object_dir).map_or(
-            super::tree_hash::TreeContentSchema::SequentialV1,
-            |snapshot| snapshot.content_schema(),
-        );
-        if super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, primary_schema)
-            .is_ok_and(|actual| actual.content == expected)
-        {
-            return true;
-        }
-        let alternate_schema = match primary_schema {
-            super::tree_hash::TreeContentSchema::SequentialV1 => {
-                super::tree_hash::TreeContentSchema::EntryDigestV2
+        if expected != super::integrity::source_object_integrity(source_sri) {
+            let primary_schema = super::integrity::read_object_tree_snapshot(&object_dir).map_or(
+                super::tree_hash::TreeContentSchema::SequentialV1,
+                |snapshot| snapshot.content_schema(),
+            );
+            if super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, primary_schema)
+                .is_ok_and(|actual| actual.content == expected)
+            {
+                return true;
             }
-            super::tree_hash::TreeContentSchema::EntryDigestV2 => {
-                super::tree_hash::TreeContentSchema::SequentialV1
-            }
-        };
-        if super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, alternate_schema)
+            let alternate_schema = match primary_schema {
+                super::tree_hash::TreeContentSchema::SequentialV1 => {
+                    super::tree_hash::TreeContentSchema::EntryDigestV2
+                }
+                super::tree_hash::TreeContentSchema::EntryDigestV2 => {
+                    super::tree_hash::TreeContentSchema::SequentialV1
+                }
+            };
+            if super::tree_hash::compute_object_tree_integrities_for_schema(
+                pkg_dir,
+                alternate_schema,
+            )
             .is_ok_and(|actual| actual.content == expected)
-        {
-            return true;
+            {
+                return true;
+            }
         }
-        // Self-named dependencies materialize a nested `<pkg>/node_modules/<self>`
-        // symlink inside the live package directory; tolerate only that symlink
-        // when the source object itself has no `node_modules` directory.
-        if object_dir.join("node_modules").symlink_metadata().is_err()
-            && pkg_dir
-                .join("node_modules")
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
-        {
-            return trees_match_ignoring_top_level_node_modules(&object_dir, pkg_dir);
-        }
-        false
+        // Fallback for detached owner-writable copies (`0o644`/`0o755`) of
+        // read-only store objects (`0o444`/`0o555`), Source-policy objects,
+        // and/or a validated nested self-named dependency symlink under
+        // `<pkg>/node_modules/<self>`.
+        trees_match_pristine_object(&object_dir, pkg_dir)
     }
 }
 
-fn trees_match_ignoring_top_level_node_modules(object_dir: &Path, pkg_dir: &Path) -> bool {
-    fn walk(obj: &Path, live: &Path, is_root: bool) -> bool {
+fn is_known_lpm_root_sidecar(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            ".integrity"
+                | ".lpm-local-source"
+                | ".lpm-security.json"
+                | ".lpm-tree-snapshot.json"
+                | ".lpm-object-integrity"
+        )
+    )
+}
+
+fn is_safe_virtual_store_key_dir(key: &str) -> bool {
+    if key.is_empty() || key.starts_with('.') || key.contains('/') || key.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(key).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+fn is_safe_pkg_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('.')
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && seg != "node_modules"
+}
+
+fn key_dir_matches_pkg_name(key_dir: &str, pkg_name: &str) -> bool {
+    let safe = pkg_name.replace(['/', '\\'], "+");
+    key_dir
+        .strip_prefix(&safe)
+        .is_some_and(|rest| rest.starts_with('@'))
+}
+
+fn parse_virtual_store_pkg_dir(pkg_dir: &Path) -> Option<(PathBuf, PathBuf, String)> {
+    let leaf = pkg_dir.file_name()?.to_str()?;
+    if !is_safe_pkg_segment(leaf) || leaf.starts_with('@') {
+        return None;
+    }
+    let parent = pkg_dir.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+    let (entry_dir, pkg_name) = if parent_name == "node_modules" {
+        (parent.parent()?.to_path_buf(), leaf.to_string())
+    } else if parent_name.starts_with('@') && is_safe_pkg_segment(parent_name) {
+        let nm = parent.parent()?;
+        if nm.file_name()?.to_str()? != "node_modules" {
+            return None;
+        }
+        (nm.parent()?.to_path_buf(), format!("{parent_name}/{leaf}"))
+    } else {
+        return None;
+    };
+    let entry_key = entry_dir.file_name()?.to_str()?;
+    if !is_safe_virtual_store_key_dir(entry_key) {
+        return None;
+    }
+    let virtual_store_root = entry_dir.parent()?.to_path_buf();
+    let root_ok = virtual_store_root
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m));
+    let entry_ok = entry_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m));
+    (root_ok && entry_ok).then_some((virtual_store_root, entry_dir, pkg_name))
+}
+
+fn validate_nested_self_dep_target(
+    virtual_store_root: &Path,
+    pkg_name: &str,
+    expected_target_pkg: &str,
+    raw_target: &Path,
+) -> Option<String> {
+    let expected_depth =
+        3 + usize::from(pkg_name.contains('/')) + 1 + usize::from(pkg_name.contains('/'));
+    let expected_pkg_parts: Vec<&str> = expected_target_pkg.split('/').collect();
+
+    if !raw_target.is_absolute() {
+        let comps: Vec<std::path::Component<'_>> = raw_target.components().collect();
+        let expected_len = expected_depth + 2 + expected_pkg_parts.len();
+        if comps.len() != expected_len {
+            return None;
+        }
+        if !comps[..expected_depth]
+            .iter()
+            .all(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        let std::path::Component::Normal(target_key) = comps[expected_depth] else {
+            return None;
+        };
+        let std::path::Component::Normal(nm) = comps[expected_depth + 1] else {
+            return None;
+        };
+        if nm != "node_modules" {
+            return None;
+        }
+        for (comp, expected_part) in comps[expected_depth + 2..].iter().zip(&expected_pkg_parts) {
+            let std::path::Component::Normal(seg) = comp else {
+                return None;
+            };
+            if seg.to_str() != Some(*expected_part) {
+                return None;
+            }
+        }
+        return target_key.to_str().map(str::to_string);
+    }
+
+    #[cfg(windows)]
+    {
+        let root_canon = virtual_store_root.canonicalize().ok()?;
+        let rel = match raw_target.strip_prefix(virtual_store_root) {
+            Ok(rel) => rel.to_path_buf(),
+            Err(_) => {
+                let canon_target = raw_target.canonicalize().ok()?;
+                canon_target.strip_prefix(&root_canon).ok()?.to_path_buf()
+            }
+        };
+        let comps: Vec<std::path::Component<'_>> = rel.components().collect();
+        if comps.len() != 2 + expected_pkg_parts.len() {
+            return None;
+        }
+        let std::path::Component::Normal(target_key) = comps[0] else {
+            return None;
+        };
+        let std::path::Component::Normal(nm) = comps[1] else {
+            return None;
+        };
+        if nm != "node_modules" {
+            return None;
+        }
+        for (comp, expected_part) in comps[2..].iter().zip(&expected_pkg_parts) {
+            let std::path::Component::Normal(seg) = comp else {
+                return None;
+            };
+            if seg.to_str() != Some(*expected_part) {
+                return None;
+            }
+        }
+        return target_key.to_str().map(str::to_string);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = virtual_store_root;
+        None
+    }
+}
+
+/// Validate that `<pkg_dir>/node_modules` contains ONLY the single expected
+/// self-named dependency symlink pointing to a valid virtual-store entry under
+/// the same virtual store root.
+///
+/// Returns `Some((rel_link_under_node_modules, raw_symlink_target))` when valid.
+pub fn valid_nested_self_dep_symlink(pkg_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (virtual_store_root, entry_dir, pkg_name) = parse_virtual_store_pkg_dir(pkg_dir)?;
+
+    let (expected_target_pkg, expected_target_key) = if entry_dir
+        .join(super::LINK_META_FILENAME)
+        .symlink_metadata()
+        .is_ok()
+    {
+        let meta = super::LinkMeta::read_from(&entry_dir).ok()?;
+        if meta.name != pkg_name {
+            return None;
+        }
+        let dep = meta.deps.iter().find(|d| d.local == pkg_name)?;
+        if dep.target_graph_key.len() < super::GraphKey::SHORT_HEX_LEN {
+            return None;
+        }
+        let safe_target = dep.target_name.replace(['/', '\\'], "+");
+        let expected_key = format!(
+            "{safe_target}@{}+{}",
+            dep.target_version,
+            &dep.target_graph_key[..super::GraphKey::SHORT_HEX_LEN]
+        );
+        (dep.target_name.clone(), Some(expected_key))
+    } else {
+        let entry_key = entry_dir.file_name()?.to_str()?;
+        if !key_dir_matches_pkg_name(entry_key, &pkg_name) {
+            return None;
+        }
+        (pkg_name.clone(), None)
+    };
+
+    let nested_nm = pkg_dir.join("node_modules");
+    if !nested_nm
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+    {
+        return None;
+    }
+
+    let mut top_entries = std::fs::read_dir(&nested_nm).ok()?;
+    let first = top_entries.next()?.ok()?;
+    if top_entries.next().is_some() {
+        return None;
+    }
+
+    let (rel_link, link_path) = if let Some((scope, name)) = pkg_name.split_once('/') {
+        if first.file_name().to_str() != Some(scope) {
+            return None;
+        }
+        let scope_dir = first.path();
+        if !scope_dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+        {
+            return None;
+        }
+        let mut scoped_entries = std::fs::read_dir(&scope_dir).ok()?;
+        let scoped_first = scoped_entries.next()?.ok()?;
+        if scoped_entries.next().is_some() {
+            return None;
+        }
+        if scoped_first.file_name().to_str() != Some(name) {
+            return None;
+        }
+        let link = scoped_first.path();
+        let meta = link.symlink_metadata().ok()?;
+        if !lpm_common::is_symlink_or_junction(&meta) {
+            return None;
+        }
+        (PathBuf::from(scope).join(name), link)
+    } else {
+        if first.file_name().to_str() != Some(pkg_name.as_str()) {
+            return None;
+        }
+        let link = first.path();
+        let meta = link.symlink_metadata().ok()?;
+        if !lpm_common::is_symlink_or_junction(&meta) {
+            return None;
+        }
+        (PathBuf::from(&pkg_name), link)
+    };
+
+    let raw_target = std::fs::read_link(&link_path).ok()?;
+    let target_key = validate_nested_self_dep_target(
+        &virtual_store_root,
+        &pkg_name,
+        &expected_target_pkg,
+        &raw_target,
+    )?;
+    if let Some(expected_key) = expected_target_key
+        && target_key != expected_key
+    {
+        return None;
+    }
+    if !is_safe_virtual_store_key_dir(&target_key)
+        || !key_dir_matches_pkg_name(&target_key, &expected_target_pkg)
+    {
+        return None;
+    }
+    let target_entry_dir = virtual_store_root.join(&target_key);
+    if !target_entry_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+    {
+        return None;
+    }
+    let target_nm = target_entry_dir.join("node_modules");
+    if !target_nm
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+    {
+        return None;
+    }
+    if let Some((scope, _)) = expected_target_pkg.split_once('/')
+        && !target_nm
+            .join(scope)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+    {
+        return None;
+    }
+    let target_pkg_dir = target_nm.join(&expected_target_pkg);
+    let target_pkg_meta = target_pkg_dir.symlink_metadata().ok()?;
+    let target_is_linked_dir =
+        super::LinkMeta::read_from(&target_entry_dir).is_ok_and(|m| m.linked_directory);
+    let target_pkg_ok = if target_is_linked_dir {
+        lpm_common::is_symlink_or_junction(&target_pkg_meta)
+    } else {
+        target_pkg_meta.is_dir() && !lpm_common::is_symlink_or_junction(&target_pkg_meta)
+    };
+    target_pkg_ok.then_some((rel_link, raw_target))
+}
+
+fn files_have_identical_bytes(left: &Path, right: &Path) -> bool {
+    use std::io::Read as _;
+    let (Ok(mut lf), Ok(mut rf)) = (std::fs::File::open(left), std::fs::File::open(right)) else {
+        return false;
+    };
+    let mut lbuf = [0u8; 64 * 1024];
+    let mut rbuf = [0u8; 64 * 1024];
+    loop {
+        let Ok(ln) = lf.read(&mut lbuf) else {
+            return false;
+        };
+        if ln == 0 {
+            let Ok(rn) = rf.read(&mut rbuf[..1]) else {
+                return false;
+            };
+            return rn == 0;
+        }
+        let mut filled = 0usize;
+        while filled < ln {
+            match rf.read(&mut rbuf[filled..ln]) {
+                Ok(0) => return false,
+                Ok(n) => filled += n,
+                Err(_) => return false,
+            }
+        }
+        if lbuf[..ln] != rbuf[..ln] {
+            return false;
+        }
+    }
+}
+
+fn trees_match_pristine_object(object_dir: &Path, pkg_dir: &Path) -> bool {
+    let allow_nested_self_nm = object_dir.join("node_modules").symlink_metadata().is_err()
+        && pkg_dir.join("node_modules").symlink_metadata().is_ok()
+        && valid_nested_self_dep_symlink(pkg_dir).is_some();
+
+    fn walk(obj: &Path, live: &Path, is_root: bool, allow_nested_self_nm: bool) -> bool {
         let Ok(obj_entries) = std::fs::read_dir(obj) else {
             return false;
         };
@@ -1908,9 +2236,8 @@ fn trees_match_ignoring_top_level_node_modules(object_dir: &Path, pkg_dir: &Path
             let Ok(entry) = entry else { return false };
             let name = entry.file_name();
             if is_root
-                && name
-                    .to_str()
-                    .is_some_and(|s| s == ".integrity" || s.starts_with(".lpm-"))
+                && (super::tree_hash::is_object_metadata_sidecar_file_name(&name)
+                    || is_known_lpm_root_sidecar(&name))
             {
                 continue;
             }
@@ -1921,9 +2248,8 @@ fn trees_match_ignoring_top_level_node_modules(object_dir: &Path, pkg_dir: &Path
             let Ok(entry) = entry else { return false };
             let name = entry.file_name();
             if is_root
-                && name.to_str().is_some_and(|s| {
-                    s == "node_modules" || s == ".integrity" || s.starts_with(".lpm-")
-                })
+                && (is_known_lpm_root_sidecar(&name)
+                    || (allow_nested_self_nm && name == "node_modules"))
             {
                 continue;
             }
@@ -1940,15 +2266,17 @@ fn trees_match_ignoring_top_level_node_modules(object_dir: &Path, pkg_dir: &Path
             else {
                 return false;
             };
-            if om.file_type().is_symlink() || lm.file_type().is_symlink() {
-                if !om.file_type().is_symlink() || !lm.file_type().is_symlink() {
+            let om_link = lpm_common::is_symlink_or_junction(&om);
+            let lm_link = lpm_common::is_symlink_or_junction(&lm);
+            if om_link || lm_link {
+                if !om_link || !lm_link {
                     return false;
                 }
                 if std::fs::read_link(&obj_path).ok() != std::fs::read_link(live_path).ok() {
                     return false;
                 }
             } else if om.is_dir() && lm.is_dir() {
-                if !walk(&obj_path, live_path, false) {
+                if !walk(&obj_path, live_path, false, false) {
                     return false;
                 }
             } else if om.is_file() && lm.is_file() {
@@ -1957,15 +2285,17 @@ fn trees_match_ignoring_top_level_node_modules(object_dir: &Path, pkg_dir: &Path
                 }
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::MetadataExt;
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let obj_mode = om.permissions().mode() & 0o7777;
+                    let live_mode = lm.permissions().mode() & 0o7777;
+                    if live_mode != obj_mode && live_mode != (obj_mode | 0o200) {
+                        return false;
+                    }
                     if om.dev() == lm.dev() && om.ino() == lm.ino() {
                         continue;
                     }
                 }
-                let (Ok(ob), Ok(lb)) = (std::fs::read(&obj_path), std::fs::read(live_path)) else {
-                    return false;
-                };
-                if ob != lb {
+                if !files_have_identical_bytes(&obj_path, live_path) {
                     return false;
                 }
             } else {
@@ -1974,7 +2304,7 @@ fn trees_match_ignoring_top_level_node_modules(object_dir: &Path, pkg_dir: &Path
         }
         true
     }
-    walk(object_dir, pkg_dir, true)
+    walk(object_dir, pkg_dir, true, allow_nested_self_nm)
 }
 
 impl Store {

@@ -199,7 +199,6 @@ fn materialize_project_package_dir_linux(
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
 
     fn open_dir_fd(path: &Path) -> Result<OwnedFd, LpmError> {
         let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
@@ -349,10 +348,29 @@ fn materialize_project_package_dir_linux(
             stat_fd(dst_fd.as_raw_fd())?.st_dev as u64,
         )
     };
-    let _ = std::fs::metadata(src).map(|m| m.dev());
+    // SAFETY: `geteuid` has no preconditions and is thread-safe.
+    let euid = unsafe { libc::geteuid() };
     let mut use_hardlinks =
-        allow_hardlinks && src_dev == dst_dev && !lpm_store::v2::linux_dir_supports_reflink(src);
+        should_use_linux_hardlinks(allow_hardlinks, src_dev, dst_dev, euid, dst);
     walk_fds(src, dst, dst_dev, &mut use_hardlinks, excluded_root_names)
+}
+
+#[cfg(target_os = "linux")]
+fn should_use_linux_hardlinks(
+    allow_hardlinks: bool,
+    src_dev: u64,
+    dst_dev: u64,
+    euid: libc::uid_t,
+    dst: &Path,
+) -> bool {
+    // Root ignores `0o444` via `CAP_DAC_OVERRIDE`, so hardlinking could let a
+    // root process mutate shared global CAS objects in place. Probe `dst` (the
+    // caller's private staging dir, already verified on the same device as
+    // `src`) so no probe file is ever created inside immutable CAS objects.
+    allow_hardlinks
+        && euid != 0
+        && src_dev == dst_dev
+        && !lpm_store::v2::linux_dir_supports_reflink(dst)
 }
 
 fn materialize_dir_recursive(
@@ -619,5 +637,83 @@ mod tests {
                 "materialization must not follow an existing directory symlink at destination"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hardlink_guard_disables_hardlinks_for_root_euid() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !should_use_linux_hardlinks(true, 1, 1, 0, dir.path()),
+            "root (UID 0) must never hardlink shared CAS objects"
+        );
+        assert!(
+            !should_use_linux_hardlinks(false, 1, 1, 1000, dir.path()),
+            "allow_hardlinks=false must disable hardlinks"
+        );
+        assert!(
+            !should_use_linux_hardlinks(true, 1, 2, 1000, dir.path()),
+            "cross-device src/dst must disable hardlinks"
+        );
+        let expected = !lpm_store::v2::linux_dir_supports_reflink(dir.path());
+        assert_eq!(
+            should_use_linux_hardlinks(true, 1, 1, 1000, dir.path()),
+            expected
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_materialize_project_package_dir_never_probes_readonly_source_and_writes_owner_writable_copies()
+     {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        struct RestoreDirMode(PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("readonly-object");
+        std::fs::create_dir_all(&src).unwrap();
+        let src_file = src.join("index.js");
+        let src_bin = src.join("cli.js");
+        std::fs::write(&src_file, b"module.exports = 1;\n").unwrap();
+        std::fs::write(&src_bin, b"#!/usr/bin/env node\n").unwrap();
+        std::fs::set_permissions(&src_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&src_bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestoreDirMode(src.clone());
+
+        let dst_copy = dir.path().join("dst-copy");
+        materialize_project_package_dir(&src, &dst_copy, false, &[]).unwrap();
+        let copy_file_meta = std::fs::symlink_metadata(dst_copy.join("index.js")).unwrap();
+        let copy_bin_meta = std::fs::symlink_metadata(dst_copy.join("cli.js")).unwrap();
+        assert_eq!(copy_file_meta.permissions().mode() & 0o777, 0o644);
+        assert_eq!(copy_bin_meta.permissions().mode() & 0o777, 0o755);
+        assert_ne!(
+            copy_file_meta.ino(),
+            std::fs::symlink_metadata(&src_file).unwrap().ino()
+        );
+
+        let dst_hl = dir.path().join("dst-hardlink");
+        materialize_project_package_dir(&src, &dst_hl, true, &[]).unwrap();
+        assert_eq!(
+            std::fs::read(dst_hl.join("index.js")).unwrap(),
+            b"module.exports = 1;\n"
+        );
+        // Verify no probe debris was ever created inside `src`.
+        let src_names: Vec<String> = std::fs::read_dir(&src)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !src_names
+                .iter()
+                .any(|n| n.starts_with(".lpm-reflink-probe-")),
+            "reflink probe must never write into source object dir: {src_names:?}"
+        );
     }
 }

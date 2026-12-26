@@ -1038,15 +1038,19 @@ fn link_v2_finalize_inner(
 
     let stage_timer = std::time::Instant::now();
     let _hidden_fallback_count = if !plan.is_shared_workspace_store {
-        let _s = tracing::info_span!("linker.finalize.hidden_fallback").entered();
-        project_store::reconcile_hidden_fallback_node_modules(
-            &plan.virtual_store_root,
-            augmented_slice,
-            &plan.key_map,
-            plan.linker_mode,
-            plan.strict_hoist,
-            !plan.defer_store_pruning,
-        )?
+        if plan.strict_hoist && plan.defer_store_pruning {
+            0
+        } else {
+            let _s = tracing::info_span!("linker.finalize.hidden_fallback").entered();
+            project_store::reconcile_hidden_fallback_node_modules(
+                &plan.virtual_store_root,
+                augmented_slice,
+                &plan.key_map,
+                plan.linker_mode,
+                plan.strict_hoist,
+                !plan.defer_store_pruning,
+            )?
+        }
     } else if !plan.strict_hoist {
         // Additively populate missing hidden-fallback links under the shared
         // store so dependency lifecycle scripts running before the final

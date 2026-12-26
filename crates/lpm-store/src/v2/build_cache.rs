@@ -7,8 +7,8 @@ use lpm_common::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::fs_util::{
-    create_tmp_dir_locked, ensure_store_tier_dir_locked, materialize_into, materialize_into_inner,
-    tmp_sibling,
+    create_tmp_dir_locked, ensure_store_tier_dir_locked, ensure_tree_regular_files_owner_writable,
+    materialize_into, materialize_into_inner, tmp_sibling,
 };
 use super::store::Store;
 use super::tree_hash::{ObjectTreeStats, compute_object_tree_integrities};
@@ -392,7 +392,12 @@ impl Store {
         destination: &Path,
     ) -> Result<(), LpmError> {
         let staged = tmp_sibling(destination);
-        materialize_into(pristine_object_dir, &staged)?;
+        if let Err(error) = materialize_into(pristine_object_dir, &staged)
+            .and_then(|()| ensure_tree_regular_files_owner_writable(&staged))
+        {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(error);
+        }
         replace_with_staged_tree(destination, &staged)
     }
 }
@@ -701,6 +706,52 @@ mod tests {
 
         assert!(destination.join("package.json").is_file());
         assert!(!destination.join("old-build.node").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pristine_restore_makes_readonly_store_files_owner_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::at(temp.path().join("store"));
+        let pristine = temp.path().join("pristine");
+        let destination = temp.path().join("destination");
+        std::fs::create_dir_all(pristine.join("bin")).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(pristine.join("package.json"), b"{\"name\":\"pkg\"}").unwrap();
+        std::fs::write(pristine.join("bin/run.sh"), b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            pristine.join("package.json"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            pristine.join("bin/run.sh"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+
+        store
+            .restore_pristine_package(&pristine, &destination)
+            .unwrap();
+
+        let pkg_mode = std::fs::symlink_metadata(destination.join("package.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let bin_mode = std::fs::symlink_metadata(destination.join("bin/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(pkg_mode, 0o644);
+        assert_eq!(bin_mode, 0o755);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(destination.join("package.json"))
+            .expect("restored pristine file must be owner-writable");
     }
 
     #[test]

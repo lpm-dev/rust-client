@@ -874,6 +874,22 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), LpmError> {
             copy_dir_filtered(&src_path, &dst_path)?;
         } else {
             std::fs::copy(&src_path, &dst_path).map_err(LpmError::Io)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::symlink_metadata(&dst_path)
+                    .map_err(LpmError::Io)?
+                    .permissions()
+                    .mode()
+                    & 0o7777;
+                if (mode & 0o200) == 0 {
+                    std::fs::set_permissions(
+                        &dst_path,
+                        std::fs::Permissions::from_mode(mode | 0o200),
+                    )
+                    .map_err(LpmError::Io)?;
+                }
+            }
         }
     }
     Ok(())
@@ -4291,5 +4307,48 @@ mod tests {
             matches!(err, LpmError::Ambiguous(_)),
             "expected Ambiguous error, got {err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_staging_copy_makes_readonly_store_files_owner_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("store-object");
+        let dst = dir.path().join("patch-staging");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::write(src.join("index.js"), b"export const x = 1;\n").unwrap();
+        std::fs::write(src.join("bin/cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        std::fs::set_permissions(src.join("index.js"), std::fs::Permissions::from_mode(0o444))
+            .unwrap();
+        std::fs::set_permissions(
+            src.join("bin/cli.js"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+
+        copy_dir_filtered(&src, &dst).unwrap();
+
+        assert_eq!(
+            std::fs::symlink_metadata(dst.join("index.js"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(dst.join("bin/cli.js"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dst.join("index.js"))
+            .expect("staged patch file must be owner-writable");
     }
 }

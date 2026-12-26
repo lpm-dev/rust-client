@@ -5861,3 +5861,103 @@ fn build_key_lock_acquires_through_symlinked_store_and_rejects_world_writable_ta
         "world-writable symlinked store must be refused for build key locks"
     );
 }
+
+#[test]
+fn patch_prevalidation_preserves_prior_build_outputs_when_patch_is_missing_corrupt_or_drifted() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let pristine = dir.path().join("pristine");
+    let live_pkg =
+        project.join("node_modules/.lpm/native@1.0.0+0123456789abcdef/node_modules/native");
+    std::fs::create_dir_all(project.join("patches")).unwrap();
+    std::fs::create_dir_all(&pristine).unwrap();
+    std::fs::create_dir_all(live_pkg.join("build")).unwrap();
+    std::fs::write(pristine.join("index.js"), b"pristine\n").unwrap();
+    std::fs::write(live_pkg.join("index.js"), b"patched\n").unwrap();
+    std::fs::write(live_pkg.join("build/addon.node"), b"compiled-binary").unwrap();
+
+    let parsed = crate::patch_engine::parse_persisted_patch_key("native@1.0.0").unwrap();
+
+    // 1. Baseline integrity drift must fail before touching live_pkg.
+    let drifted_patch = lpm_lockfile::LockfilePatch {
+        path: "patches/native.patch".to_string(),
+        sha256: "0000".to_string(),
+        original_integrity: Some("sha512-different".to_string()),
+        applied: std::collections::BTreeMap::new(),
+    };
+    let drifted_ref = &drifted_patch;
+    let err = restore_pristine_and_reapply_lockfile_patches(
+        &project,
+        &live_pkg,
+        &pristine,
+        None,
+        "native",
+        "1.0.0",
+        "sha512-actual",
+        &[("native@1.0.0", &parsed, &drifted_ref)],
+    )
+    .unwrap_err();
+    assert!(err.contains("patch baseline drift"));
+    assert_eq!(
+        std::fs::read(live_pkg.join("build/addon.node")).unwrap(),
+        b"compiled-binary",
+        "baseline drift must not wipe prior build outputs"
+    );
+
+    // 2. Missing patch file must fail before touching live_pkg.
+    let missing_patch = lpm_lockfile::LockfilePatch {
+        path: "patches/missing.patch".to_string(),
+        sha256: "0000".to_string(),
+        original_integrity: Some("sha512-actual".to_string()),
+        applied: std::collections::BTreeMap::new(),
+    };
+    let missing_ref = &missing_patch;
+    let err = restore_pristine_and_reapply_lockfile_patches(
+        &project,
+        &live_pkg,
+        &pristine,
+        None,
+        "native",
+        "1.0.0",
+        "sha512-actual",
+        &[("native@1.0.0", &parsed, &missing_ref)],
+    )
+    .unwrap_err();
+    assert!(err.contains("failed to load patch"));
+    assert_eq!(
+        std::fs::read(live_pkg.join("build/addon.node")).unwrap(),
+        b"compiled-binary",
+        "missing patch must not wipe prior build outputs"
+    );
+
+    // 3. Patch file with mismatched sha256 must fail before touching live_pkg.
+    std::fs::write(
+        project.join("patches/native.patch"),
+        b"--- a/index.js\n+++ b/index.js\n",
+    )
+    .unwrap();
+    let bad_checksum_patch = lpm_lockfile::LockfilePatch {
+        path: "patches/native.patch".to_string(),
+        sha256: "deadbeef".to_string(),
+        original_integrity: Some("sha512-actual".to_string()),
+        applied: std::collections::BTreeMap::new(),
+    };
+    let bad_checksum_ref = &bad_checksum_patch;
+    let err = restore_pristine_and_reapply_lockfile_patches(
+        &project,
+        &live_pkg,
+        &pristine,
+        None,
+        "native",
+        "1.0.0",
+        "sha512-actual",
+        &[("native@1.0.0", &parsed, &bad_checksum_ref)],
+    )
+    .unwrap_err();
+    assert!(err.contains("changed since lockfile was written"));
+    assert_eq!(
+        std::fs::read(live_pkg.join("build/addon.node")).unwrap(),
+        b"compiled-binary",
+        "mismatched patch checksum must not wipe prior build outputs"
+    );
+}

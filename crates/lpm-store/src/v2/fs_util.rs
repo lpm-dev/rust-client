@@ -460,6 +460,46 @@ pub(crate) fn materialize_into(src: &Path, dst: &Path) -> Result<(), LpmError> {
     materialize_into_inner(src, src, dst, allow_source_symlinks)
 }
 
+/// Ensure every regular file copied out of an immutable (possibly read-only)
+/// store object has owner-write permission (`0o200`) on Unix so lifecycle
+/// scripts and patch edits do not fail with `EACCES`.
+pub fn ensure_tree_regular_files_owner_writable(root: &Path) -> Result<(), LpmError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn walk(dir: &Path) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let ft = entry.file_type()?;
+                let path = entry.path();
+                if ft.is_dir() {
+                    walk(&path)?;
+                } else if ft.is_file() {
+                    let mode = entry.metadata()?.permissions().mode() & 0o7777;
+                    if (mode & 0o200) == 0 {
+                        std::fs::set_permissions(
+                            &path,
+                            std::fs::Permissions::from_mode(mode | 0o200),
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        walk(root).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to ensure owner-write permissions under {}: {error}",
+                root.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    Ok(())
+}
+
 #[tracing::instrument(
     target = "lpm_install_timeline",
     level = "debug",

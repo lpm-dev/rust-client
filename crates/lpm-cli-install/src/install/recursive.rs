@@ -1174,6 +1174,19 @@ async fn run_selected_workspace_install(
                 }
             }
         };
+        let restore_shared_store_on_rollback = |targets_changed: bool| {
+            cleanup_created_shared_store();
+            if shared_virtual_store_created.is_none()
+                && !dedupe_skip_workspace_mutation
+                && targets_changed
+            {
+                let _ = reconcile_workspace_hidden_fallback_before_commit(
+                    &workspace_root,
+                    &workspace.members,
+                    true,
+                );
+            }
+        };
         let scheduler = async {
             if has_workspace_replay_prefetch {
                 // Let the deduplicated LPT prefetch task enqueue the largest tarballs
@@ -1487,11 +1500,13 @@ async fn run_selected_workspace_install(
                         coordinator.flush_shared_warm_link_indexes();
                     })
                     .await;
+                    let targets_changed_before_rollback =
+                        workspace_project_state_coordinator.any_target_changed();
                     let rolled_back = rollback_workspace_project_state(
                         &workspace_project_state_coordinator,
                         error,
                     );
-                    cleanup_created_shared_store();
+                    restore_shared_store_on_rollback(targets_changed_before_rollback);
                     return Err(rolled_back);
                 }
             };
@@ -1539,7 +1554,7 @@ async fn run_selected_workspace_install(
                         &workspace_project_state_coordinator,
                         error,
                     );
-                    cleanup_created_shared_store();
+                    restore_shared_store_on_rollback(targets_changed_state);
                     return Err(rolled_back);
                 }
             }
@@ -1579,14 +1594,9 @@ async fn run_selected_workspace_install(
                         &workspace_project_state_coordinator,
                         error,
                     );
-                    cleanup_created_shared_store();
-                    if reconciled_hidden_fallback {
-                        let _ = reconcile_workspace_hidden_fallback_before_commit(
-                            &workspace_root,
-                            &workspace.members,
-                            true,
-                        );
-                    }
+                    restore_shared_store_on_rollback(
+                        targets_changed_state || reconciled_hidden_fallback,
+                    );
                     return Err(rolled_back);
                 }
             }

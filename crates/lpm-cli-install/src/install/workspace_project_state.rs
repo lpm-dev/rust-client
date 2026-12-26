@@ -16,7 +16,6 @@ const PROJECT_STATE_FILES: &[&str] = &[
     ".lpm/trust-snapshot.json",
     ".lpm/build-state.json",
     ".lpm/has-local-sources",
-    "node_modules/.lpm/.manifest.json",
 ];
 
 pub(super) struct WorkspaceProjectStateCoordinator {
@@ -137,6 +136,10 @@ pub(super) struct WorkspaceProjectStateTransaction {
     dot_lpm_nm_existed_before: bool,
     backup_completed: bool,
     file_snapshots: Vec<FileSnapshot>,
+    /// Snapshot of `node_modules/.lpm/.manifest.json` captured ONLY when both
+    /// `node_modules` and `node_modules/.lpm` were verified real non-symlink
+    /// directories at transaction start.
+    manifest_snapshot: Option<Option<Vec<u8>>>,
     dot_lpm_existed: bool,
     finalized: bool,
 }
@@ -193,11 +196,31 @@ impl WorkspaceProjectStateTransaction {
 
         let nm = project_dir.join("node_modules");
         let nm_meta = nm.symlink_metadata();
+        let nm_is_real_dir = nm_meta
+            .as_ref()
+            .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(meta));
         let nm_existed_before = nm_meta.is_ok();
-        let dot_lpm_nm_existed_before = nm
-            .join(lpm_linker::v2::PROJECT_VIRTUAL_STORE_DIR)
-            .symlink_metadata()
-            .is_ok();
+        let nm_dot_lpm = nm.join(lpm_linker::v2::PROJECT_VIRTUAL_STORE_DIR);
+        let nm_dot_lpm_meta = nm_dot_lpm.symlink_metadata();
+        let dot_lpm_nm_existed_before = nm_dot_lpm_meta.is_ok();
+        let nm_dot_lpm_is_real_dir = nm_is_real_dir
+            && nm_dot_lpm_meta
+                .as_ref()
+                .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(meta));
+        let manifest_snapshot = if nm_dot_lpm_is_real_dir {
+            let manifest_path = nm_dot_lpm.join(lpm_linker::v2::PROJECT_MANIFEST_FILENAME);
+            let original = match lpm_common::read_file_capped_nofollow(
+                &manifest_path,
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            ) {
+                Ok(bytes) => Some(bytes),
+                Err(lpm_common::BoundedReadError::NotFound { .. }) => None,
+                Err(error) => return Err(std::io::Error::other(error)),
+            };
+            Some(original)
+        } else {
+            None
+        };
         let mut transaction = Self {
             project_dir: project_dir.to_path_buf(),
             backup_root: None,
@@ -208,6 +231,7 @@ impl WorkspaceProjectStateTransaction {
             dot_lpm_nm_existed_before,
             backup_completed: false,
             file_snapshots,
+            manifest_snapshot,
             dot_lpm_existed,
             finalized: false,
         };
@@ -542,6 +566,14 @@ impl WorkspaceProjectStateTransaction {
                 ));
             }
         }
+        if let Some(original) = &self.manifest_snapshot
+            && let Err(error) = restore_manifest_snapshot(&self.project_dir, original.as_deref())
+        {
+            errors.push(format!(
+                "failed to restore {}: {error}",
+                lpm_linker::v2::project_manifest_path(&self.project_dir).display()
+            ));
+        }
         // Only delete the rollback backup directory once every restoration
         // succeeded so a partial restore never destroys the remaining backup.
         if errors.is_empty()
@@ -616,6 +648,59 @@ fn rollback_dir_pid(name: &str) -> Option<u32> {
     let (pid, transaction_id) = name.strip_prefix(ROLLBACK_DIR_PREFIX)?.split_once('-')?;
     transaction_id.parse::<u64>().ok()?;
     pid.parse().ok()
+}
+
+fn restore_manifest_snapshot(project_dir: &Path, original: Option<&[u8]>) -> std::io::Result<()> {
+    let nm = project_dir.join("node_modules");
+    let nm_is_real = nm
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta));
+    if !nm_is_real {
+        return Err(std::io::Error::other(format!(
+            "refusing to restore manifest because {} is not a real directory",
+            nm.display()
+        )));
+    }
+    let nm_dot_lpm = nm.join(lpm_linker::v2::PROJECT_VIRTUAL_STORE_DIR);
+    let nm_dot_lpm_is_real = nm_dot_lpm
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta));
+    if !nm_dot_lpm_is_real {
+        return Err(std::io::Error::other(format!(
+            "refusing to restore manifest because {} is not a real directory",
+            nm_dot_lpm.display()
+        )));
+    }
+    let manifest_path = nm_dot_lpm.join(lpm_linker::v2::PROJECT_MANIFEST_FILENAME);
+    match manifest_path.symlink_metadata() {
+        Ok(meta) if lpm_common::is_symlink_or_junction(&meta) || !meta.is_file() => {
+            return Err(std::io::Error::other(format!(
+                "refusing to restore manifest over non-regular/symlink path {}",
+                manifest_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    match original {
+        Some(original_bytes) => {
+            if lpm_common::read_file_capped_nofollow(
+                &manifest_path,
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            )
+            .is_ok_and(|current| current == original_bytes)
+            {
+                return Ok(());
+            }
+            lpm_common::write_file_atomic(&manifest_path, original_bytes)
+        }
+        None => match std::fs::remove_file(&manifest_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+    }
 }
 
 fn restore_file(snapshot: &FileSnapshot) -> std::io::Result<()> {
@@ -819,6 +904,72 @@ mod tests {
             lpm_linker::v2::ProjectOwnershipManifest::read_from(project),
             Some(original_manifest),
             "rollback must restore the pre-install ownership manifest"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transaction_never_reads_or_restores_manifest_through_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(outside.join(".lpm")).unwrap();
+        std::fs::write(outside.join(".manifest.json"), b"external-lpm-secret").unwrap();
+        std::fs::write(outside.join(".lpm/.manifest.json"), b"external-nm-secret").unwrap();
+
+        // Case 1: `node_modules/.lpm` is a symlink -> manifest must NOT be snapshotted or clobbered.
+        let proj_sym_lpm = directory.path().join("proj-sym-lpm");
+        std::fs::create_dir_all(proj_sym_lpm.join("node_modules")).unwrap();
+        std::fs::write(proj_sym_lpm.join("package.json"), b"{\"name\":\"a\"}").unwrap();
+        std::os::unix::fs::symlink(&outside, proj_sym_lpm.join("node_modules/.lpm")).unwrap();
+        let tx = WorkspaceProjectStateTransaction::begin(&proj_sym_lpm).unwrap();
+        assert!(tx.manifest_snapshot.is_none());
+        std::fs::write(outside.join(".manifest.json"), b"external-modified").unwrap();
+        assert!(tx.rollback().is_empty());
+        assert_eq!(
+            std::fs::read(outside.join(".manifest.json")).unwrap(),
+            b"external-modified",
+            "rollback must not overwrite external manifest through symlinked node_modules/.lpm"
+        );
+
+        // Case 2: `node_modules` itself is a symlink -> manifest must NOT be snapshotted or clobbered.
+        let proj_sym_nm = directory.path().join("proj-sym-nm");
+        std::fs::create_dir_all(&proj_sym_nm).unwrap();
+        std::fs::write(proj_sym_nm.join("package.json"), b"{\"name\":\"b\"}").unwrap();
+        std::os::unix::fs::symlink(&outside, proj_sym_nm.join("node_modules")).unwrap();
+        let tx = WorkspaceProjectStateTransaction::begin(&proj_sym_nm).unwrap();
+        assert!(tx.manifest_snapshot.is_none());
+        assert!(tx.rollback().is_empty());
+        assert_eq!(
+            std::fs::read(outside.join(".lpm/.manifest.json")).unwrap(),
+            b"external-nm-secret"
+        );
+
+        // Case 3: Both real dirs at begin(), then `.manifest.json` is replaced with a symlink before rollback.
+        let proj_real = directory.path().join("proj-real");
+        std::fs::create_dir_all(proj_real.join("node_modules/.lpm")).unwrap();
+        std::fs::write(proj_real.join("package.json"), b"{\"name\":\"c\"}").unwrap();
+        std::fs::write(
+            proj_real.join("node_modules/.lpm/.manifest.json"),
+            b"original-manifest",
+        )
+        .unwrap();
+        let tx = WorkspaceProjectStateTransaction::begin(&proj_real).unwrap();
+        assert!(tx.manifest_snapshot.is_some());
+        std::fs::remove_file(proj_real.join("node_modules/.lpm/.manifest.json")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join(".manifest.json"),
+            proj_real.join("node_modules/.lpm/.manifest.json"),
+        )
+        .unwrap();
+        let errs = tx.rollback();
+        assert!(
+            !errs.is_empty(),
+            "rollback must refuse restoring over a symlinked .manifest.json"
+        );
+        assert_eq!(
+            std::fs::read(outside.join(".manifest.json")).unwrap(),
+            b"external-modified",
+            "symlink target outside project must remain untouched"
         );
     }
 }
