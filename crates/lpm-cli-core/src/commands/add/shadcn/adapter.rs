@@ -10734,10 +10734,10 @@ pub(crate) fn backfill_layers_for_touched_files(
                             && core_top_digest != Some(d.as_str());
                         let can_splice_before_fc = (!force_live_top)
                             .then(|| {
-                                first_consumer
-                                    .get(d)
-                                    .copied()
-                                    .filter(|&fc| first_producer.get(d).is_none_or(|&fp| fc < fp))
+                                first_consumer.get(d).copied().filter(|&fc| {
+                                    first_producer.get(d).is_none_or(|&fp| fc < fp)
+                                        && !ordered_core[fc].has_non_default_backup_mode
+                                })
                             })
                             .flatten();
                         let (non_default_loops, remaining): (Vec<LayerUnit>, Vec<LayerUnit>) =
@@ -10833,18 +10833,12 @@ pub(crate) fn backfill_layers_for_touched_files(
                 }
                 let mut current_top_digest: Option<String> =
                     seq.last().and_then(|u| u.installed_digest.clone());
-                let non_default_has_alt_home = |u: &LayerUnit, bd: &str| -> bool {
-                    u.has_non_default_backup_mode
-                        && (u.backup_digest == u.installed_digest
-                            || (disk_digest.as_deref() == Some(bd)
-                                && current_top_digest != disk_digest)
-                            || last_seq_producer.contains_key(bd))
-                };
                 #[derive(Default)]
                 struct BrokenGapQueues {
                     default_shadcn_ok: std::collections::VecDeque<usize>,
                     default_native_only: std::collections::VecDeque<usize>,
                     non_default_shadcn_ok: std::collections::VecDeque<usize>,
+                    non_default_native_only: std::collections::VecDeque<usize>,
                 }
                 impl BrokenGapQueues {
                     fn is_empty_for(&self, is_native: bool) -> bool {
@@ -10852,54 +10846,69 @@ pub(crate) fn backfill_layers_for_touched_files(
                             self.default_shadcn_ok.is_empty()
                                 && self.default_native_only.is_empty()
                                 && self.non_default_shadcn_ok.is_empty()
+                                && self.non_default_native_only.is_empty()
                         } else {
                             self.default_shadcn_ok.is_empty()
                                 && self.non_default_shadcn_ok.is_empty()
                         }
                     }
-                    fn push(&mut self, idx: usize, non_default: bool, shadcn_self_same: bool) {
-                        if non_default {
-                            self.non_default_shadcn_ok.push_back(idx);
-                        } else if shadcn_self_same {
-                            self.default_native_only.push_back(idx);
-                        } else {
-                            self.default_shadcn_ok.push_back(idx);
+                    fn push(&mut self, idx: usize, non_default: bool, native_only: bool) {
+                        match (non_default, native_only) {
+                            (false, false) => self.default_shadcn_ok.push_back(idx),
+                            (false, true) => self.default_native_only.push_back(idx),
+                            (true, false) => self.non_default_shadcn_ok.push_back(idx),
+                            (true, true) => self.non_default_native_only.push_back(idx),
                         }
                     }
                     fn pop_for(&mut self, is_native: bool) -> Option<usize> {
-                        if !is_native {
-                            return self
-                                .default_shadcn_ok
-                                .pop_front()
-                                .or_else(|| self.non_default_shadcn_ok.pop_front());
-                        }
-                        match (
-                            self.default_shadcn_ok.front(),
-                            self.default_native_only.front(),
-                        ) {
-                            (Some(&ia), Some(&ib)) if ia <= ib => {
-                                self.default_shadcn_ok.pop_front()
+                        let pop_pair = |a: &mut std::collections::VecDeque<usize>,
+                                        b: &mut std::collections::VecDeque<usize>| {
+                            if !is_native {
+                                return a.pop_front();
                             }
-                            (Some(_), Some(_)) => self.default_native_only.pop_front(),
-                            (Some(_), None) => self.default_shadcn_ok.pop_front(),
-                            (None, Some(_)) => self.default_native_only.pop_front(),
-                            (None, None) => self.non_default_shadcn_ok.pop_front(),
-                        }
+                            match (a.front(), b.front()) {
+                                (Some(&ia), Some(&ib)) if ia <= ib => a.pop_front(),
+                                (Some(_), Some(_)) => b.pop_front(),
+                                (Some(_), None) => a.pop_front(),
+                                (None, Some(_)) => b.pop_front(),
+                                (None, None) => None,
+                            }
+                        };
+                        pop_pair(&mut self.default_shadcn_ok, &mut self.default_native_only)
+                            .or_else(|| {
+                                pop_pair(
+                                    &mut self.non_default_shadcn_ok,
+                                    &mut self.non_default_native_only,
+                                )
+                            })
                     }
                 }
                 let mut broken_gaps_by_digest: HashMap<String, BrokenGapQueues> = HashMap::new();
                 for idx in 1..seq_len {
                     if let Some(bd) = seq[idx].backup_digest.as_deref()
                         && seq[idx - 1].installed_digest.as_deref() != Some(bd)
-                        && !non_default_has_alt_home(&seq[idx], bd)
                     {
                         let u = &seq[idx];
-                        let is_shadcn_self_same =
-                            !u.all_native && u.backup_digest == u.installed_digest;
-                        broken_gaps_by_digest
-                            .entry(bd.to_string())
-                            .or_default()
-                            .push(idx, u.has_non_default_backup_mode, is_shadcn_self_same);
+                        if u.has_non_default_backup_mode {
+                            if disk_digest.as_deref() == Some(bd)
+                                && current_top_digest != disk_digest
+                            {
+                                continue;
+                            }
+                            let shadcn_has_coowner_home = u.backup_digest == u.installed_digest
+                                || last_seq_producer.contains_key(bd);
+                            broken_gaps_by_digest
+                                .entry(bd.to_string())
+                                .or_default()
+                                .push(idx, true, shadcn_has_coowner_home);
+                        } else {
+                            let is_shadcn_self_same =
+                                !u.all_native && u.backup_digest == u.installed_digest;
+                            broken_gaps_by_digest
+                                .entry(bd.to_string())
+                                .or_default()
+                                .push(idx, false, is_shadcn_self_same);
+                        }
                     }
                 }
                 let seq0_is_non_default = seq
@@ -10932,10 +10941,10 @@ pub(crate) fn backfill_layers_for_touched_files(
                     // Protect a non-default-mode bottom overwrite whenever this
                     // `Create` has an alternate valid home: an open interior
                     // gap, an unmatched live top, or (for shadcn co-owners
-                    // only) an existing producer/self-loop in `seq`. Native
-                    // `Create` records never co-own an overwrite, so a clean
-                    // `Create(A) -> Overwrite(A->..., 0600/0755)` cycle keeps
-                    // the native `Create` at Layer 1.
+                    // only) an existing producer/self-loop in `seq` or
+                    // `best_any_producer`. Native `Create` records never co-own
+                    // an overwrite, so a clean `Create(A) -> Overwrite(A->...,
+                    // 0600/0755)` cycle keeps the native `Create` at Layer 1.
                     let bottom_protected = seq0_is_non_default
                         && ce.installed_digest.as_deref().is_some_and(|bd| {
                             let has_live_top_home = disk_digest.as_deref() == Some(bd)
@@ -10944,7 +10953,9 @@ pub(crate) fn backfill_layers_for_touched_files(
                                 .get(bd)
                                 .is_some_and(|q| !q.is_empty_for(ce.is_native));
                             let has_coowner_home = !ce.is_native
-                                && (seq0_is_self_same || last_seq_producer.contains_key(bd));
+                                && (seq0_is_self_same
+                                    || last_seq_producer.contains_key(bd)
+                                    || best_any_producer.contains_key(&ce.installed_digest));
                             has_live_top_home || has_interior_gap || has_coowner_home
                         });
                     let is_shadcn_self_same_bottom = !ce.is_native
@@ -13529,6 +13540,51 @@ mod tests {
                         assert!(f.layer.is_some());
                     }
                 }
+            }
+
+            // 6m: Clean unbroken `A->B (0600) -> B->A (0644) -> A->A (0755)` keeps
+            // the original `0600` overwrite at Layer 1 instead of pulling `0755` below it.
+            {
+                std::fs::write(&abs, "// A\n").unwrap();
+                let mut pkgs = BTreeMap::new();
+                pkgs.insert(
+                    "p1".into(),
+                    make_rec("p1", false, Some("A"), "B", None, 0o600),
+                );
+                pkgs.insert(
+                    "p2".into(),
+                    make_rec("p2", false, Some("B"), "A", None, 0o644),
+                );
+                pkgs.insert(
+                    "p3".into(),
+                    make_rec("p3", false, Some("A"), "A", None, 0o755),
+                );
+                backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut [])
+                    .unwrap();
+                assert_eq!(pkgs["p1"].files[&rel].layer, Some(1));
+                assert_eq!(pkgs["p2"].files[&rel].layer, Some(2));
+                assert_eq!(pkgs["p3"].files[&rel].layer, Some(3));
+            }
+
+            // 6n: Native `Create(A)` fills the recreate gap ahead of an interior
+            // non-default self-loop `A->A (0600)` after `X->Y`.
+            {
+                std::fs::write(&abs, "// A\n").unwrap();
+                let mut pkgs = BTreeMap::new();
+                pkgs.insert(
+                    "dead".into(),
+                    make_rec("dead", false, Some("X"), "Y", None, 0o644),
+                );
+                pkgs.insert("c1".into(), make_rec("c1", false, None, "A", None, 0o644));
+                pkgs.insert(
+                    "p1".into(),
+                    make_rec("p1", false, Some("A"), "A", None, 0o600),
+                );
+                backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut [])
+                    .unwrap();
+                assert_eq!(pkgs["dead"].files[&rel].layer, Some(1));
+                assert_eq!(pkgs["c1"].files[&rel].layer, Some(2));
+                assert_eq!(pkgs["p1"].files[&rel].layer, Some(3));
             }
         }
     }

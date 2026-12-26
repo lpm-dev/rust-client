@@ -1238,8 +1238,6 @@ pub fn folded_path_key(path: &Path) -> String {
     fold_unicode_name(&raw, true)
 }
 
-/// Whether two missing filename components in the same directory refer to the
-/// same filesystem entry under this platform's lookup rules.
 /// Canonical comparison key for a single missing path component under a
 /// directory's case-folding and mark-ignoring rules. Two components have equal
 /// keys iff [`missing_names_alias`] returns `true` for them.
@@ -1295,6 +1293,8 @@ pub fn canonical_missing_name(
     }
 }
 
+/// Whether two missing filename components in the same directory refer to the
+/// same filesystem entry under this platform's lookup rules.
 pub fn missing_names_alias(
     a: &std::ffi::OsStr,
     b: &std::ffi::OsStr,
