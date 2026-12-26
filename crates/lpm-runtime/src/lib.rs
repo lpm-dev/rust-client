@@ -23,10 +23,13 @@ pub mod bun;
 pub mod detect;
 pub mod download;
 pub mod effective;
+pub mod effective_runtime;
 pub mod node;
 mod node_identity;
 pub mod platform;
 pub mod task_identity;
+
+pub use binary_target::BinaryTarget;
 
 /// Result of ensuring a runtime is available before script execution.
 ///

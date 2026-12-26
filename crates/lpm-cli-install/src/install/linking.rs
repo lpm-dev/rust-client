@@ -1260,7 +1260,8 @@ pub(super) async fn run_online_link_phase(
             let store_for_link = store_v2
                 .as_ref()
                 .clone()
-                .with_warm_link_index_bypassed(force);
+                .with_warm_link_index_bypassed(force)
+                .with_force_reverify(force);
             let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
                 project_dir,
                 v2_targets,
@@ -1458,7 +1459,8 @@ pub(super) async fn run_link_and_finish(
                 object_integrity_policy,
                 security_analysis_policy,
             )
-            .with_warm_link_index_bypassed(force),
+            .with_warm_link_index_bypassed(force)
+            .with_force_reverify(force),
         )
     });
     let mut link_result = if let Some(store_v2) = store_v2_for_offline.as_ref() {

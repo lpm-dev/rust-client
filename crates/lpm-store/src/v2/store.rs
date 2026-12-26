@@ -1145,6 +1145,9 @@ pub struct Store {
     stream_staging_swept: Arc<std::sync::atomic::AtomicBool>,
     warm_index: Arc<WarmIndexCell>,
     bypass_warm_index: bool,
+    /// Force deep verification / atomic replacement of existing store objects
+    /// and link entries (`lpm install --force`).
+    force_reverify: bool,
     /// Copies of objects published during this install that link entries
     /// can adopt; shared by every clone of this store.
     #[cfg(unix)]
@@ -1456,6 +1459,7 @@ impl Store {
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
+            force_reverify: false,
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1525,6 +1529,7 @@ impl Store {
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
+            force_reverify: false,
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1590,6 +1595,7 @@ impl Store {
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
+            force_reverify: false,
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1648,6 +1654,7 @@ impl Store {
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
+            force_reverify: false,
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1708,6 +1715,14 @@ impl Store {
     /// index, and replaces an unshared one that its project's tools changed.
     pub fn with_warm_link_index_bypassed(mut self, bypass: bool) -> Self {
         self.bypass_warm_index = bypass;
+        self
+    }
+
+    /// Force object extraction to replace existing store objects from verified
+    /// tarballs and force link population to deep-verify objects and restage
+    /// link entries (`lpm install --force`).
+    pub fn with_force_reverify(mut self, force: bool) -> Self {
+        self.force_reverify = force;
         self
     }
 
@@ -5101,6 +5116,9 @@ impl Store {
         sri: &str,
         policy: ObjectIntegrityPolicy,
     ) -> Result<Option<ExtractedObject>, LpmError> {
+        if self.force_reverify {
+            return Ok(None);
+        }
         let _move_read_guard = self
             .object_move_lock(sri)
             .read()
@@ -5801,10 +5819,16 @@ impl Store {
     ) -> Result<(ExtractedObject, StageTimings), LpmError> {
         let early_finalize_ms = timings.finalize_tree_integrity_ms;
         let finalize_start = std::time::Instant::now();
-        let _move_read_guard = self
-            .object_move_lock(sri)
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _move_read_guard = (!self.force_reverify).then(|| {
+            self.object_move_lock(sri)
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let _move_write_guard = self.force_reverify.then(|| {
+            self.object_move_lock(sri)
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         tracing::event!(name: "sidecars_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let object_integrity_start = std::time::Instant::now();
         let StagedTreeDigests {
@@ -5898,6 +5922,24 @@ impl Store {
         }
         tracing::event!(name: "rename_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let rename_start = std::time::Instant::now();
+        let mut force_replaced_backup: Option<PathBuf> = None;
+        if self.force_reverify {
+            if publish_adopt_read_lock.is_none() && record.is_some() {
+                publish_adopt_read_lock = self
+                    .acquire_object_adopt_read_lock_or_readonly(sri)
+                    .ok()
+                    .flatten();
+            }
+            if object_dir.symlink_metadata().is_ok() {
+                let backup = tmp_sibling(&object_dir);
+                if rename_entry_with_retry(&object_dir, &backup, &[5, 15, 50, 150]).is_ok() {
+                    force_replaced_backup = Some(backup);
+                    if let Some((rec, _)) = &record {
+                        write_object_record_before_publish(&object_dir, rec)?;
+                    }
+                }
+            }
+        }
         let mut rename_result = rename_entry_with_retry(tmp_dir, &object_dir, &[5, 15, 50, 150]);
         // If an unlocked publish lost the rename race, synchronize on the
         // shared adopt lock and retry once before collision recovery so a
@@ -5908,6 +5950,13 @@ impl Store {
                 .ok()
                 .flatten();
             rename_result = rename_entry_with_retry(tmp_dir, &object_dir, &[5, 15, 50, 150]);
+        }
+        if let Some(backup) = force_replaced_backup {
+            if rename_result.is_ok() {
+                let _ = std::fs::remove_dir_all(&backup);
+            } else if !object_dir.exists() {
+                let _ = rename_entry_with_retry(&backup, &object_dir, &[5, 15, 50, 150]);
+            }
         }
         timings.finalize_rename_ms = rename_start.elapsed().as_millis();
         tracing::event!(name: "rename_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = rename_result.is_ok());
@@ -6620,6 +6669,25 @@ impl Store {
             .transpose()?;
         let require_layout_snapshot = post_stage.is_some();
         let keeps_tool_output = graph_key.is_unshared() && !self.bypass_warm_index;
+        let force_restage = force_restage || self.force_reverify;
+
+        if self.force_reverify && !has_local_source_sentinel(&object_dir) {
+            let relative = self.paths.relative_object_path(&source_sri)?;
+            if let Some(segment) = relative.strip_prefix("objects/") {
+                let outcome = if object_dir.exists() {
+                    Some(self.verify_object_dir_deep(&object_dir, segment)?)
+                } else if has_object_record(&object_dir) {
+                    Some(self.verify_adopted_object_deep(segment)?)
+                } else {
+                    None
+                };
+                if let Some(issue) = outcome.and_then(|o| o.issue) {
+                    return Err(LpmError::Store(format!(
+                        "{issue} (re-run `lpm install --force` online to re-fetch)"
+                    )));
+                }
+            }
+        }
 
         if force_restage {
             self.invalidate_warm_link_entry(&graph_key);
