@@ -37,6 +37,31 @@ use super::helpers::{
 
 struct CliEnvHost;
 
+fn announce_stripped_inherited_env_once(json_output: bool) {
+    if json_output {
+        return;
+    }
+    static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+    ANNOUNCED.call_once(|| {
+        let stripped = lpm_common::child_env::stripped_inherited_env_names_for_policy(
+            lpm_runner::shell::active_child_env_policy(),
+        );
+        if stripped.is_empty() {
+            return;
+        }
+        let formatted: Vec<String> = stripped
+            .iter()
+            .map(|name| lpm_common::sanitize_terminal_inline(name).into_owned())
+            .collect();
+        crate::install_ui::detail_line(crate::install_ui::terminal_line!(
+            "{} stripped inherited env var{}: {}",
+            crate::install_ui::dim("note:"),
+            if formatted.len() == 1 { "" } else { "s" },
+            formatted.join(", ")
+        ));
+    });
+}
+
 impl commands::env::EnvHost for CliEnvHost {
     fn json_error_value(&self, error: &lpm_common::LpmError) -> serde_json::Value {
         crate::cli::json_error_value(error)
@@ -775,6 +800,10 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             )
         }
         Commands::Run(args) => {
+            lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
+            if !args.scripts.is_empty() {
+                announce_stripped_inherited_env_once(cli.json);
+            }
             let invocation_dir = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(error) => {
@@ -812,6 +841,8 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             }
         }
         Commands::Exec(args) => {
+            lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
+            announce_stripped_inherited_env_once(cli.json);
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(error) => {
@@ -833,6 +864,8 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             }
         }
         Commands::RunFile(args) if !args.watch => {
+            lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
+            announce_stripped_inherited_env_once(cli.json);
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(error) => {
@@ -956,6 +989,8 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             Some(commands::pack::pack_sync(&cwd, &options, cli.json))
         }
         Commands::Test(args) => {
+            lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
+            announce_stripped_inherited_env_once(cli.json);
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(error) => {
@@ -1395,6 +1430,7 @@ async fn async_main(
                 frozen_lockfile,
                 no_frozen_lockfile,
                 force,
+                update,
                 allow_new,
                 strict_integrity,
                 strict_peer_dependencies,
@@ -1878,7 +1914,8 @@ async fn async_main(
                                 workspace_concurrency,
                                 firewall_bypass_report: None,
                                 skip_root_lifecycle: false,
-                                dedupe_options: None,
+                                dedupe_options: update
+                                    .then(commands::install::DedupeInstallOptions::for_update),
                                 before_cutoff_nanos,
                                 respect_focus: filter.is_empty() && filter_prod.is_empty(),
                             },
@@ -1915,41 +1952,96 @@ async fn async_main(
                         }
 
                         commands::install::with_deferred_report(async {
-                        let completion = commands::install::run_with_options(
-                            client,
-                            &cwd,
-                            cli.json,
-                            offline,
-                            frozen_lockfile_mode,
-                            force,
-                            eff_allow_new,
-                            strict_integrity,
-                            no_engine_strict,
-                            cli_strict_peer_dependencies,
-                            cli_linker,
-                            lpm_skills_preference,
-                            eff_no_sec,
-                            eff_auto_build,
-                            None,
-                            None,
-                            None,
-                            cli_script_policy_override,
-                            advisor.clone(),
-                            min_release_age_override,
-                            &min_release_age_exclude,
-                            drift_ignore_policy,
-                            verify_policy,
-                            omit_policy,
-                            strict_sandbox || paranoid,
-                            no_sandbox,
-                            cli.verbose,
-                            eff_audit_after_install,
-                            eff_timing,
-                            &[],
-                            resolution_mode,
-                            before_cutoff_nanos,
-                        )
-                        .await?;
+                        let completion = if update {
+                            let lpm_root = lpm_common::LpmRoot::from_env()?;
+                            commands::install::run_with_options_with_lpm_root(
+                                client,
+                                &cwd,
+                                cli.json,
+                                offline,
+                                frozen_lockfile_mode,
+                                force,
+                                eff_allow_new,
+                                strict_integrity,
+                                no_engine_strict,
+                                cli_strict_peer_dependencies,
+                                cli_linker,
+                                lpm_skills_preference,
+                                eff_no_sec,
+                                eff_auto_build,
+                                None,
+                                None,
+                                None,
+                                cli_script_policy_override,
+                                advisor.clone(),
+                                min_release_age_override,
+                                &min_release_age_exclude,
+                                drift_ignore_policy,
+                                verify_policy,
+                                omit_policy,
+                                strict_sandbox || paranoid,
+                                no_sandbox,
+                                cli.verbose,
+                                eff_audit_after_install,
+                                eff_timing,
+                                &[],
+                                true,
+                                false,
+                                Some(commands::install::InstallCallerContext {
+                                    route_table: None,
+                                    policy_project_dir: None,
+                                    expected_root: None,
+                                    integrity_source: commands::install::IntegritySource::Detect,
+                                    firewall_bypass_root: None,
+                                    firewall_bypass_report: None,
+                                    manifest_finalizer: None,
+                                    skip_root_lifecycle: false,
+                                    dedupe_options: Some(
+                                        commands::install::DedupeInstallOptions::for_update(),
+                                    ),
+                                    resolution_mode_override: resolution_mode,
+                                    before_cutoff_nanos,
+                                }),
+                                lpm_root,
+                            )
+                            .await?
+                        } else {
+                            commands::install::run_with_options(
+                                client,
+                                &cwd,
+                                cli.json,
+                                offline,
+                                frozen_lockfile_mode,
+                                force,
+                                eff_allow_new,
+                                strict_integrity,
+                                no_engine_strict,
+                                cli_strict_peer_dependencies,
+                                cli_linker,
+                                lpm_skills_preference,
+                                eff_no_sec,
+                                eff_auto_build,
+                                None,
+                                None,
+                                None,
+                                cli_script_policy_override,
+                                advisor.clone(),
+                                min_release_age_override,
+                                &min_release_age_exclude,
+                                drift_ignore_policy,
+                                verify_policy,
+                                omit_policy,
+                                strict_sandbox || paranoid,
+                                no_sandbox,
+                                cli.verbose,
+                                eff_audit_after_install,
+                                eff_timing,
+                                &[],
+                                resolution_mode,
+                                before_cutoff_nanos,
+                            )
+                            .await?
+                        };
 
                         commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?
                             .with_no_engine_strict(no_engine_strict)
@@ -3107,9 +3199,14 @@ async fn async_main(
                 no_cache,
                 no_env_check,
                 no_verify_deps,
+                scrub_env,
                 watch,
                 args,
             } = *args;
+            lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            if !scripts.is_empty() {
+                announce_stripped_inherited_env_once(cli.json);
+            }
             lpm_runner::script::set_skip_env_validation(no_env_check);
             let invocation_dir = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let workspace_mode = all || !filter.is_empty() || !filter_prod.is_empty() || affected;
@@ -3219,9 +3316,12 @@ async fn async_main(
                 env,
                 no_env_check,
                 no_verify_deps,
+                scrub_env,
                 command,
                 args,
             } = args;
+            lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            announce_stripped_inherited_env_once(cli.json);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
@@ -3242,10 +3342,13 @@ async fn async_main(
                 file,
                 no_env_check,
                 no_verify_deps,
+                scrub_env,
                 plain_node,
                 watch,
                 args,
             } = args;
+            lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            announce_stripped_inherited_env_once(cli.json);
             lpm_runner::script::set_skip_env_validation(no_env_check);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             commands::run::check_file_target_within_focus(&cwd, &file)?;
@@ -3735,9 +3838,12 @@ async fn async_main(
                 test_pattern,
                 fail_if_no_match,
                 no_verify_deps,
+                scrub_env,
                 workspace_concurrency,
                 args,
             } = *args;
+            lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            announce_stripped_inherited_env_once(cli.json);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let workspace_mode = all || !filter.is_empty() || !filter_prod.is_empty() || affected;
             preflight_focus_before_verify_deps(
@@ -4126,6 +4232,7 @@ async fn async_main(
                 no_tunnel,
                 no_https,
                 no_env_check,
+                scrub_env,
                 tunnel_auth,
                 quiet,
                 dashboard,
@@ -4136,6 +4243,8 @@ async fn async_main(
                 allow_ca_bootstrap,
                 args,
             } = *args;
+            lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            announce_stripped_inherited_env_once(cli.json);
             lpm_runner::script::set_skip_env_validation(no_env_check);
             let cwd = project_root_for_state(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,

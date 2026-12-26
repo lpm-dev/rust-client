@@ -468,7 +468,8 @@ pub fn build_dlx_command(
     let path = build_dlx_path(&bin_dir, &project_bin_dirs, existing_path.as_deref())?;
 
     let mut command = Command::new(&bin_path);
-    crate::shell::strip_inherited_env_hooks(&mut command);
+    // `lpm dlx` runs downloaded third-party packages; always apply strict scrubbing.
+    lpm_common::child_env::strip_inherited_env_hooks(&mut command);
     command
         .args(extra_args)
         .current_dir(project_dir)

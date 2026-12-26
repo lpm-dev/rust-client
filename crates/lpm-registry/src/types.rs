@@ -718,6 +718,17 @@ impl VersionMetadata {
         self.dist.as_ref()?.tarball.as_deref()
     }
 
+    /// Whether the registry marks this version deprecated (a non-empty string
+    /// or `true`; `false`, `null`, and empty strings are treated as active).
+    #[inline]
+    pub fn is_deprecated(&self) -> bool {
+        match self.deprecated.as_ref() {
+            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+            Some(serde_json::Value::Bool(b)) => *b,
+            _ => false,
+        }
+    }
+
     /// Whether this record may be a Linux native build whose `libc` an
     /// abbreviated packument dropped; see
     /// [`lpm_common::platform::libc_restriction_may_be_missing`].

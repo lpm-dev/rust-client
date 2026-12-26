@@ -277,11 +277,27 @@ pub(super) fn versions_by_npm_preference<'a>(
         let start = tail.partition_point(|version| version > latest);
         tail = &tail[start..];
     }
-    preferred_version
+    let prefer_non_deprecated = info.has_deprecated_versions()
+        && range.exact_version_ref().is_none()
+        && range.dist_tag().is_none();
+    let base_first = preferred_version
         .into_iter()
         .chain(tail.iter().filter(move |version| {
             preferred_version != Some(*version) && info.range_satisfies(range, version)
         }))
+        .filter(move |version| !prefer_non_deprecated || !info.is_version_deprecated(version));
+    let deprecated_fallback = prefer_non_deprecated
+        .then(move || {
+            preferred_version
+                .into_iter()
+                .chain(tail.iter().filter(move |version| {
+                    preferred_version != Some(*version) && info.range_satisfies(range, version)
+                }))
+                .filter(move |version| info.is_version_deprecated(version))
+        })
+        .into_iter()
+        .flatten();
+    base_first.chain(deprecated_fallback)
 }
 
 #[inline]
@@ -289,8 +305,20 @@ pub(super) fn versions_by_lowest_preference<'a>(
     info: &'a CachedPackageInfo,
     range: &'a NpmRange,
 ) -> impl Iterator<Item = &'a NpmVersion> {
-    info.versions
-        .iter()
-        .rev()
-        .filter(move |version| info.range_satisfies(range, version))
+    let prefer_non_deprecated = info.has_deprecated_versions()
+        && range.exact_version_ref().is_none()
+        && range.dist_tag().is_none();
+    let non_deprecated = info.versions.iter().rev().filter(move |version| {
+        info.range_satisfies(range, version)
+            && (!prefer_non_deprecated || !info.is_version_deprecated(version))
+    });
+    let deprecated_fallback = prefer_non_deprecated
+        .then(move || {
+            info.versions.iter().rev().filter(move |version| {
+                info.range_satisfies(range, version) && info.is_version_deprecated(version)
+            })
+        })
+        .into_iter()
+        .flatten();
+    non_deprecated.chain(deprecated_fallback)
 }

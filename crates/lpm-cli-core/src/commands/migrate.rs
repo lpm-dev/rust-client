@@ -73,6 +73,7 @@ pub async fn run(
         completion,
         turbo_tasks_translated,
         turbo_warnings,
+        locked_retention,
     )) = migrated
     else {
         return Ok(());
@@ -136,8 +137,19 @@ pub async fn run(
         if !turbo_warnings.is_empty() {
             output["turbo_warnings"] = serde_json::json!(turbo_warnings);
         }
+        if let Some((kept, changed)) = locked_retention {
+            output["locked_versions_kept"] = serde_json::json!(kept);
+            output["locked_versions_changed"] = serde_json::json!(changed);
+        }
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
+        if let Some((kept, changed)) = locked_retention
+            && (kept > 0 || changed > 0)
+        {
+            install_ui::done_untrusted(&format!(
+                "Locked versions · {kept} kept, {changed} changed"
+            ));
+        }
         if !result.skipped.is_empty() {
             install_ui::skipped_untrusted(&format!(
                 "{} packages skipped (unsupported dependency protocols)",
@@ -203,6 +215,7 @@ async fn migrate_and_install(
         super::install::InstallCompletion,
         usize,
         Vec<String>,
+        Option<(usize, usize)>,
     )>,
     LpmError,
 > {
@@ -553,7 +566,8 @@ async fn migrate_and_install(
     migration_backup.backup_files(cwd, &backup_paths)?;
     // Every exit that keeps the migration records what it wrote, so a later
     // `--rollback` can tell LPM's writes from the user's.
-    let applied: Result<super::install::InstallCompletion, LpmError> = async {
+    let applied: Result<(super::install::InstallCompletion, Option<(usize, usize)>), LpmError> =
+        async {
         // Copy patch files and record lockfile patch hashes before writing
         // lpm.lock once so patch migrations never write the lockfile twice.
         if patches_plan.has_entries()
@@ -662,7 +676,9 @@ async fn migrate_and_install(
         }
 
         // Step N: Install (optional, default on)
+        let mut locked_retention = None;
         if !no_install {
+            let pre_install_locked = read_locked_version_set(&lockfile_path);
             if !json {
                 install_ui::phase_line(crate::install_ui::terminal_line!(
                     "Running {}…",
@@ -771,7 +787,14 @@ async fn migrate_and_install(
                         super::root_lifecycle::RootProjectLifecycle::load(cwd)?
                             .run_after_successful_install(cwd, json)?;
                     }
-                    return Ok(completion);
+                    let post_install_locked = read_locked_version_set(&lockfile_path);
+                    let kept = pre_install_locked
+                        .iter()
+                        .filter(|entry| post_install_locked.contains(*entry))
+                        .count();
+                    let changed = pre_install_locked.len().saturating_sub(kept);
+                    locked_retention = Some((kept, changed));
+                    return Ok((completion, locked_retention));
                 }
                 Err(e) => {
                     if !json {
@@ -789,11 +812,11 @@ async fn migrate_and_install(
             }
         }
 
-        Ok(super::install::InstallCompletion::confirmed())
+        Ok((super::install::InstallCompletion::confirmed(), locked_retention))
     }
     .await;
     let sealed = migration_backup.seal();
-    let completion = applied?;
+    let (completion, locked_retention) = applied?;
     sealed?;
 
     let turbo_tasks_translated = turbo_plan.task_count();
@@ -804,7 +827,20 @@ async fn migrate_and_install(
         completion,
         turbo_tasks_translated,
         turbo_plan.warnings,
+        locked_retention,
     )))
+}
+
+fn read_locked_version_set(lockfile_path: &Path) -> std::collections::BTreeSet<(String, String)> {
+    let Ok(lockfile) = lpm_lockfile::Lockfile::read_from_file(lockfile_path) else {
+        return std::collections::BTreeSet::new();
+    };
+    lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+        .map(|pkg| (pkg.name.clone(), pkg.version.clone()))
+        .collect()
 }
 
 fn render_detected_source(result: &lpm_migrate::MigrateResult, dry_run: bool) {
