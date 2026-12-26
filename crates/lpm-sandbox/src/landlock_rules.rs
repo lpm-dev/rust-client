@@ -212,13 +212,13 @@ pub(crate) fn describe_rules_with_isolation(
     rules.push((PathBuf::from("/dev/null"), RuleAccess::ReadWrite));
     rules.push((PathBuf::from("/dev/tty"), RuleAccess::ReadWrite));
 
-    for sock in &spec.unix_socket_connect_allow {
-        rules.push((sock.clone(), RuleAccess::ResolveUnix));
-    }
-
-    // Per-project extras from `package.json > lpm > scripts >
-    // sandboxWriteDirs`. Loader guarantees absolute paths.
     if !build_cache_isolation {
+        for sock in &spec.unix_socket_connect_allow {
+            rules.push((sock.clone(), RuleAccess::ResolveUnix));
+        }
+
+        // Per-project extras from `package.json > lpm > scripts >
+        // sandboxWriteDirs`. Loader guarantees absolute paths.
         for p in &spec.extra_write_dirs {
             rules.push((p.clone(), RuleAccess::ReadWrite));
         }
@@ -652,6 +652,26 @@ mod tests {
             &rules,
             "/home/u/.node-gyp",
             RuleAccess::ReadWrite
+        ));
+    }
+
+    #[test]
+    fn build_cache_isolation_omits_approved_unix_socket_resolve_rules() {
+        let mut s = spec();
+        s.unix_socket_connect_allow = vec![PathBuf::from("/run/user/1000/ssh-agent.sock")];
+
+        let default_rules = describe_rules_with_isolation(&s, false);
+        assert!(contains_rule(
+            &default_rules,
+            "/run/user/1000/ssh-agent.sock",
+            RuleAccess::ResolveUnix,
+        ));
+
+        let isolated_rules = describe_rules_with_isolation(&s, true);
+        assert!(!contains_rule(
+            &isolated_rules,
+            "/run/user/1000/ssh-agent.sock",
+            RuleAccess::ResolveUnix,
         ));
     }
 

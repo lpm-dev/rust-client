@@ -1176,7 +1176,7 @@ async fn run_under_store_lock(
     // `scrub_env=false` covers BOTH paths so the contract is
     // symmetric.
     let managed_runtime_hint =
-        crate::run_runtime::resolve_managed_runtimes_for_rebuild(project_dir);
+        crate::run_runtime::resolve_managed_runtimes_for_rebuild(project_dir)?;
     let managed_runtime_bins = managed_runtime_bin_dirs(&managed_runtime_hint);
     let managed_runtime_read_roots = managed_runtime_sandbox_read_roots(&managed_runtime_bins);
 

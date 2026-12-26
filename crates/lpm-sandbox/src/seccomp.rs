@@ -252,6 +252,36 @@ fn build_socket_rules() -> Result<Vec<SeccompRule>, seccompiler::Error> {
     ])
 }
 
+/// Build the deny rule vector for `socketpair(2)`.
+///
+/// Denies `AF_UNIX` `SOCK_DGRAM` and `SOCK_RAW` (Linux silently maps `AF_UNIX`
+/// `SOCK_RAW` to `SOCK_DGRAM`), blocking `sendto()` to external pathname
+/// sockets on kernels before Landlock V9 while keeping `SOCK_STREAM` and
+/// `SOCK_SEQPACKET` for IPC.
+fn build_socketpair_rules() -> Result<Vec<SeccompRule>, seccompiler::Error> {
+    fn unix_type(ty: i32) -> Result<SeccompRule, seccompiler::Error> {
+        Ok(SeccompRule::new(vec![
+            SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                libc::AF_UNIX as u64,
+            )?,
+            SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::MaskedEq(TYPE_MASK),
+                ty as u64,
+            )?,
+        ])?)
+    }
+
+    Ok(vec![
+        unix_type(libc::SOCK_DGRAM)?,
+        unix_type(libc::SOCK_RAW)?,
+    ])
+}
+
 /// Build the socket() deny filter. Called on the
 /// parent process before fork; the resulting [`BpfProgram`] is
 /// moved into the spawn's `pre_exec` closure and installed via
@@ -265,26 +295,7 @@ pub fn build_socket_deny_filter() -> Result<BpfProgram, seccompiler::Error> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
 
     rules.insert(libc::SYS_socket, build_socket_rules()?);
-    // Deny `socketpair(AF_UNIX, SOCK_DGRAM, ...)` so scripts cannot use a
-    // datagram socketpair with `sendto()` to reach outside pathname sockets on
-    // kernels before Landlock V9, while keeping `SOCK_STREAM` for Node IPC.
-    rules.insert(
-        libc::SYS_socketpair,
-        vec![SeccompRule::new(vec![
-            SeccompCondition::new(
-                0,
-                SeccompCmpArgLen::Dword,
-                SeccompCmpOp::Eq,
-                libc::AF_UNIX as u64,
-            )?,
-            SeccompCondition::new(
-                1,
-                SeccompCmpArgLen::Dword,
-                SeccompCmpOp::MaskedEq(TYPE_MASK),
-                libc::SOCK_DGRAM as u64,
-            )?,
-        ])?],
-    );
+    rules.insert(libc::SYS_socketpair, build_socketpair_rules()?);
 
     let filter = SeccompFilter::new(
         rules,
@@ -359,6 +370,12 @@ mod tests {
             "expected 13 socket deny rules (8 family/type + 2 SCTP-stream + 3 family-only); \
              a regression that dropped SOCK_SEQPACKET, SOCK_DCCP, IPPROTO_SCTP, or AF_UNIX \
              surfaces here",
+        );
+        let pair_rules = build_socketpair_rules().expect("socketpair rule construction infallible");
+        assert_eq!(
+            pair_rules.len(),
+            2,
+            "expected 2 socketpair deny rules (AF_UNIX SOCK_DGRAM and SOCK_RAW)",
         );
     }
 
@@ -612,32 +629,40 @@ mod containment_filter_tests {
                 return 2;
             }
             let mut fds = [-1_i32; 2];
-            let dgram_rc =
-                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
-            if dgram_rc == 0 {
+            for (ty, fail_open, fail_errno) in [
+                (libc::SOCK_DGRAM, 4, 5),
+                (libc::SOCK_RAW, 6, 7),
+                (libc::SOCK_RAW | libc::SOCK_CLOEXEC, 8, 9),
+            ] {
+                let rc = unsafe { libc::socketpair(libc::AF_UNIX, ty, 0, fds.as_mut_ptr()) };
+                if rc == 0 {
+                    unsafe {
+                        libc::close(fds[0]);
+                        libc::close(fds[1]);
+                    }
+                    return fail_open;
+                }
+                if errno() != libc::EACCES {
+                    return fail_errno;
+                }
+            }
+            for (ty, fail_code) in [(libc::SOCK_STREAM, 3), (libc::SOCK_SEQPACKET, 10)] {
+                let pair_rc = unsafe { libc::socketpair(libc::AF_UNIX, ty, 0, fds.as_mut_ptr()) };
+                if pair_rc != 0 {
+                    return fail_code;
+                }
                 unsafe {
                     libc::close(fds[0]);
                     libc::close(fds[1]);
                 }
-                return 4;
-            }
-            if errno() != libc::EACCES {
-                return 5;
-            }
-            let pair_rc =
-                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
-            if pair_rc != 0 {
-                return 3;
-            }
-            unsafe {
-                libc::close(fds[0]);
-                libc::close(fds[1]);
             }
             0
         });
         assert_eq!(
             status, 0,
-            "1: AF_UNIX socket succeeded; 2: wrong errno; 3: stream socketpair failed; 4: dgram socketpair succeeded; 5: dgram wrong errno"
+            "1: AF_UNIX socket succeeded; 2: wrong errno; 3: stream socketpair failed; \
+             4/5: dgram socketpair; 6/7: raw socketpair; 8/9: raw|cloexec socketpair; \
+             10: seqpacket socketpair failed"
         );
     }
 

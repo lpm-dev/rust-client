@@ -1149,10 +1149,14 @@ pub(crate) fn validate_project_state_boundary(
         .chain(std::fs::canonicalize(&spec.project_dir).ok())
         .map(|project| lpm_common::project_state_dir(&project))
         .collect();
-    let roots = HOME_WRITABLE_CACHES
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut roots: Vec<PathBuf> = HOME_WRITABLE_CACHES
         .iter()
         .map(|name| spec.home_dir.join(name))
-        .chain(spec.extra_write_dirs.iter().cloned());
+        .chain(spec.extra_write_dirs.iter().cloned())
+        .collect();
+    #[cfg(target_os = "macos")]
+    roots.extend(crate::macos_tool_cache_dirs(spec));
     for root in roots {
         let spellings = std::iter::once(root.clone()).chain(std::fs::canonicalize(&root).ok());
         let holds_state = spellings
@@ -1219,6 +1223,21 @@ pub(crate) fn validate_lpm_home_outside_script_grants(
         let granted = lpm_common::canonical_identity(&spec.home_dir.join(grant));
         if lpm_home.starts_with(&granted) {
             return Err(SandboxError::LpmHomeReachable { lpm_home, grant });
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if !build_cache_isolation {
+        for dir in crate::macos_tool_cache_dirs(spec) {
+            let granted = lpm_common::canonical_identity(&dir);
+            if lpm_home.starts_with(&granted) {
+                let grant = match dir.file_name().and_then(|name| name.to_str()) {
+                    Some("electron") => "Library/Caches/electron",
+                    Some("Cypress") => "Library/Caches/Cypress",
+                    Some("ms-playwright") => "Library/Caches/ms-playwright",
+                    _ => "Library/Caches",
+                };
+                return Err(SandboxError::LpmHomeReachable { lpm_home, grant });
+            }
         }
     }
     Ok(())

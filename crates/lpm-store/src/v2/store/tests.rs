@@ -8284,6 +8284,104 @@ fn ensure_store_tier_dir_locked_once_detects_symlink_replacement_after_caching()
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn ensure_store_tier_dir_locked_validates_ancestors_before_creating_missing_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let lpm_root = parent.path().join("lpm-home");
+    let victim = parent.path().join("victim");
+    std::fs::create_dir_all(lpm_root.join("store/v2")).unwrap();
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&victim, lpm_root.join("store/v2/poison")).unwrap();
+
+    let escaped_leaf = lpm_root.join("store/v2/poison/nested");
+    let err =
+        crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &escaped_leaf)
+            .expect_err("symlinked intermediate store directory must be refused before creation");
+    assert!(
+        matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)),
+        "expected ELOOP/ENOTDIR, got: {err:?}"
+    );
+    assert!(
+        !victim.join("nested").exists(),
+        "DirBuilder must never traverse an intermediate symlink before ancestor validation"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&victim)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn invalidate_hardened_store_tier_clears_ancestor_cache_for_recovery_retries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let lpm_root = parent.path().join("lpm-home");
+    let tier = lpm_root.join("store/v2/locks");
+    crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &tier).unwrap();
+
+    let v2 = lpm_root.join("store/v2");
+    std::fs::set_permissions(&v2, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Without invalidation, the ancestor cache skips re-walking `store/v2`.
+    crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &tier).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(&v2).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // After invalidation, recovery retries must re-validate and re-tighten ancestors.
+    crate::v2::fs_util::invalidate_hardened_store_tier(&tier);
+    crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &tier).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(&v2).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_store_tier_dir_locked_allows_user_owned_symlinked_store_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let lpm_root = parent.path().join("lpm-home");
+    let external_store = parent.path().join("external-store");
+    std::fs::create_dir_all(&lpm_root).unwrap();
+    std::fs::create_dir_all(&external_store).unwrap();
+    std::fs::set_permissions(&external_store, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&external_store, lpm_root.join("store")).unwrap();
+
+    let objects = lpm_root.join("store/v2/objects");
+    crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &objects).unwrap();
+
+    assert_eq!(
+        std::fs::symlink_metadata(&external_store)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(external_store.join("v2/objects"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+}
+
 #[test]
 fn shallow_guard_refresh_skips_rewriting_snapshot_while_mtimes_are_racily_clean() {
     let dir = tempfile::tempdir().unwrap();

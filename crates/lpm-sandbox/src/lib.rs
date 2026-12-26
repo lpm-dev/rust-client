@@ -1092,11 +1092,22 @@ pub(crate) fn hoisted_prisma_client_dir(
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn macos_tool_cache_dirs(spec: &SandboxSpec) -> Vec<PathBuf> {
     let name = spec.package_name.as_str();
-    let rel_leaf = if name == "electron" || name.starts_with("@electron/") {
+    let rel_leaf = if matches!(
+        name,
+        "electron" | "electron-chromedriver" | "electron-mksnapshot" | "electron-nightly"
+    ) || name.starts_with("@electron/")
+    {
         "electron"
     } else if name == "cypress" || name.starts_with("@cypress/") {
         "Cypress"
-    } else if name == "playwright" || name == "playwright-core" || name.starts_with("@playwright/")
+    } else if matches!(
+        name,
+        "playwright"
+            | "playwright-core"
+            | "playwright-chromium"
+            | "playwright-firefox"
+            | "playwright-webkit"
+    ) || name.starts_with("@playwright/")
     {
         "ms-playwright"
     } else {
@@ -2204,6 +2215,79 @@ mod tests {
             false,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn macos_tool_cache_allowlist_covers_playwright_and_electron_companion_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        for (pkg, expected_leaf) in [
+            ("electron", "electron"),
+            ("electron-chromedriver", "electron"),
+            ("electron-mksnapshot", "electron"),
+            ("electron-nightly", "electron"),
+            ("playwright", "ms-playwright"),
+            ("playwright-core", "ms-playwright"),
+            ("playwright-chromium", "ms-playwright"),
+            ("playwright-firefox", "ms-playwright"),
+            ("playwright-webkit", "ms-playwright"),
+            ("cypress", "Cypress"),
+        ] {
+            let mut spec = spec_with_lpm_home(&home, &home.join(".lpm"));
+            spec.package_name = pkg.into();
+            assert_eq!(
+                macos_tool_cache_dirs(&spec),
+                vec![home.join("Library").join("Caches").join(expected_leaf)],
+                "{pkg}"
+            );
+        }
+        let mut unrelated = spec_with_lpm_home(&home, &home.join(".lpm"));
+        unrelated.package_name = "playwright-extra-thirdparty".into();
+        assert!(macos_tool_cache_dirs(&unrelated).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tool_cache_boundaries_reject_lpm_home_and_project_state_inside_tool_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        for (pkg, leaf, expected_grant) in [
+            (
+                "playwright-chromium",
+                "ms-playwright",
+                "Library/Caches/ms-playwright",
+            ),
+            ("electron-nightly", "electron", "Library/Caches/electron"),
+            ("cypress", "Cypress", "Library/Caches/Cypress"),
+        ] {
+            let cache_root = home.join("Library").join("Caches").join(leaf);
+            std::fs::create_dir_all(&cache_root).unwrap();
+
+            let mut lpm_in_cache = spec_with_lpm_home(&home, &cache_root.join("lpm"));
+            lpm_in_cache.package_name = pkg.into();
+            let err = config::validate_lpm_home_outside_script_grants(&lpm_in_cache, false)
+                .expect_err("LPM_HOME inside a granted macOS tool cache must be rejected");
+            assert!(
+                matches!(&err, SandboxError::LpmHomeReachable { grant, .. } if *grant == expected_grant),
+                "{pkg}: {err}"
+            );
+            config::validate_lpm_home_outside_script_grants(&lpm_in_cache, true)
+                .expect("build-cache isolation does not grant macOS tool caches");
+
+            let project_in_cache = cache_root.join("project");
+            std::fs::create_dir_all(&project_in_cache).unwrap();
+            let mut project_spec = spec_with_lpm_home(&home, &home.join(".lpm"));
+            project_spec.package_name = pkg.into();
+            project_spec.project_dir = project_in_cache;
+            let proj_err = config::validate_project_state_boundary(&project_spec, false)
+                .expect_err("project/.lpm inside a granted macOS tool cache must be rejected");
+            assert!(
+                matches!(proj_err, SandboxError::InvalidSpec { .. }),
+                "{pkg}: {proj_err}"
+            );
+            config::validate_project_state_boundary(&project_spec, true)
+                .expect("build-cache isolation skips macOS tool cache project boundary");
+        }
     }
 
     fn hoisted_spec(project: &Path, name: &str) -> SandboxSpec {

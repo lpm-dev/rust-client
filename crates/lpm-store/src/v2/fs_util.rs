@@ -65,33 +65,68 @@ pub(crate) fn create_tmp_dir_locked(path: &Path) -> std::io::Result<()> {
 /// No-op on platforms without POSIX modes, where the perms knob does
 /// not apply.
 pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() && !is_symlink_or_junction(&metadata) => metadata,
+    #[cfg(unix)]
+    let lpm_root = lpm_common::paths::LpmRoot::from_env()
+        .ok()
+        .map(|root| root.root().to_path_buf());
+    #[cfg(not(unix))]
+    let lpm_root: Option<PathBuf> = None;
+    ensure_store_tier_dir_locked_for_root(lpm_root.as_deref(), path)
+}
+
+pub(crate) fn ensure_store_tier_dir_locked_for_root(
+    lpm_root: Option<&Path>,
+    path: &Path,
+) -> std::io::Result<()> {
+    let pre_metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !is_symlink_or_junction(&metadata) => Some(metadata),
         Ok(_) => {
             return Err(std::io::Error::other(format!(
                 "refusing non-directory store tier at {}",
                 path.display()
             )));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut builder = std::fs::DirBuilder::new();
-                builder.recursive(true);
-                builder.mode(0o700);
-                builder.create(path)?;
-            }
-            #[cfg(not(unix))]
-            std::fs::create_dir_all(path)?;
-            #[cfg(windows)]
-            if matches!(
-                path.file_name().and_then(std::ffi::OsStr::to_str),
-                Some("objects" | "links")
-            ) && let Ok(dir) =
-                cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
-            {
-                let _ = lpm_common::owner_only::protect_owner_only_directory(&dir);
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+
+    // Validate and tighten store ancestors before any recursive creation so a
+    // symlinked intermediate directory cannot be traversed outside `LPM_HOME`.
+    #[cfg(unix)]
+    let handled_by_lpm_root = if let Some(root) = lpm_root {
+        ensure_store_ancestors_tightened_once_for_root(root, path, pre_metadata.is_none())?
+    } else {
+        false
+    };
+    #[cfg(not(unix))]
+    let handled_by_lpm_root = {
+        let _ = lpm_root;
+        false
+    };
+
+    let metadata = match pre_metadata {
+        Some(metadata) if !handled_by_lpm_root => metadata,
+        _ => {
+            if !handled_by_lpm_root {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true);
+                    builder.mode(0o700);
+                    builder.create(path)?;
+                }
+                #[cfg(not(unix))]
+                std::fs::create_dir_all(path)?;
+                #[cfg(windows)]
+                if matches!(
+                    path.file_name().and_then(std::ffi::OsStr::to_str),
+                    Some("objects" | "links")
+                ) && let Ok(dir) =
+                    cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+                {
+                    let _ = lpm_common::owner_only::protect_owner_only_directory(&dir);
+                }
             }
             let metadata = std::fs::symlink_metadata(path)?;
             if !metadata.is_dir() || is_symlink_or_junction(&metadata) {
@@ -102,7 +137,6 @@ pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
             }
             metadata
         }
-        Err(error) => return Err(error),
     };
 
     // Only enforce owner-only DACL on existing `"objects"` dirs: Windows
@@ -116,9 +150,6 @@ pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
     {
         let _ = lpm_common::owner_only::protect_owner_only_directory(&dir);
     }
-
-    #[cfg(unix)]
-    ensure_store_ancestors_tightened_once(path)?;
 
     #[cfg(target_os = "macos")]
     drop_inherited_access(path)?;
@@ -138,30 +169,49 @@ pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Tighten `LPM_HOME` store ancestors at most once per `(lpm_root, path)` per
-/// process so cold installs do not incur repeated open/fstat/close syscalls on
-/// every streamed tarball while still closing loose-umask parent directories.
 #[cfg(unix)]
-fn ensure_store_ancestors_tightened_once(path: &Path) -> std::io::Result<()> {
+fn tightened_store_ancestors()
+-> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, PathBuf)>> {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
 
     static TIGHTENED: OnceLock<Mutex<HashSet<(PathBuf, PathBuf)>>> = OnceLock::new();
-    let Ok(root) = lpm_common::paths::LpmRoot::from_env() else {
-        return Ok(());
-    };
-    let key = (root.root().to_path_buf(), path.to_path_buf());
-    let cache = TIGHTENED.get_or_init(|| Mutex::new(HashSet::new()));
-    if let Ok(guard) = cache.lock()
-        && guard.contains(&key)
+    TIGHTENED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Tighten `LPM_HOME` store ancestors at most once per `(lpm_root, path)` per
+/// process so cold installs do not incur repeated open/fstat/close syscalls on
+/// every streamed tarball while still closing loose-umask parent directories.
+#[cfg(unix)]
+fn ensure_store_ancestors_tightened_once_for_root(
+    lpm_root: &Path,
+    path: &Path,
+    force_revalidate: bool,
+) -> std::io::Result<bool> {
+    use std::sync::PoisonError;
+
+    let key = (lpm_root.to_path_buf(), path.to_path_buf());
+    let cache = tightened_store_ancestors();
+    if force_revalidate {
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+    } else if cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&key)
     {
-        return Ok(());
+        return Ok(true);
     }
-    lpm_common::ensure_owner_only_state_dir(&key.0, &key.1)?;
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(key);
+    let handled = lpm_common::ensure_owner_only_store_dir(&key.0, &key.1)?;
+    if handled {
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key);
     }
-    Ok(())
+    Ok(handled)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +254,16 @@ fn ensured_store_tiers()
     &ENSURED
 }
 
+fn hardened_store_tiers()
+-> &'static std::sync::RwLock<std::collections::HashMap<PathBuf, StoreTierDirIdentity>> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, RwLock};
+
+    static HARDENED: LazyLock<RwLock<HashMap<PathBuf, StoreTierDirIdentity>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    &HARDENED
+}
+
 /// [`ensure_store_tier_dir_locked`] memoized per directory identity so hot
 /// per-package callers avoid repeating macOS `acl_get_link_np` and
 /// `set_permissions` on the same unchanged tier directory. Every hit still
@@ -244,6 +304,15 @@ pub(crate) fn invalidate_hardened_store_tier(path: &Path) {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(path);
+    hardened_store_tiers()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(path);
+    #[cfg(unix)]
+    tightened_store_ancestors()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|(_, cached_path)| cached_path != path && !cached_path.starts_with(path));
 }
 
 /// [`ensure_store_tier_dir_locked`] for an existing tier a reuse reads,
@@ -255,12 +324,9 @@ pub(crate) fn harden_store_tier_once(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn harden_store_tier_once_if_present(path: &Path) -> std::io::Result<bool> {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, PoisonError, RwLock};
+    use std::sync::PoisonError;
 
-    static HARDENED: LazyLock<RwLock<HashMap<PathBuf, StoreTierDirIdentity>>> =
-        LazyLock::new(|| RwLock::new(HashMap::new()));
-    let cached_identity = HARDENED
+    let cached_identity = hardened_store_tiers()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .get(path)
@@ -269,7 +335,7 @@ pub(crate) fn harden_store_tier_once_if_present(path: &Path) -> std::io::Result<
         if read_verified_tier_identity(path) == Some(expected) {
             return Ok(true);
         }
-        HARDENED
+        hardened_store_tiers()
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(path);
@@ -280,7 +346,7 @@ pub(crate) fn harden_store_tier_once_if_present(path: &Path) -> std::io::Result<
     }
     ensure_store_tier_dir_locked(path)?;
     if let Some(identity) = read_verified_tier_identity(path) {
-        HARDENED
+        hardened_store_tiers()
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(path.to_path_buf(), identity);

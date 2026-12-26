@@ -727,19 +727,46 @@ fn build_parent_side_ruleset(
         builder = builder.scope(Scope::AbstractUnixSocket | Scope::Signal)?;
     }
     let mut ruleset = builder.create()?;
+    let writable_roots: Vec<std::path::PathBuf> = rules
+        .iter()
+        .filter(|(_, access)| access.is_writable())
+        .map(|(path, _)| lpm_common::canonical_identity(path))
+        .collect();
     for (path, access) in rules {
-        if *access == RuleAccess::ResolveUnix && posture.enforces_network() {
-            continue;
-        }
+        let target_path: std::borrow::Cow<'_, std::path::Path> =
+            if *access == RuleAccess::ResolveUnix {
+                if posture.enforces_network() {
+                    continue;
+                }
+                match resolve_approved_unix_socket_path(path, &writable_roots) {
+                    Ok(resolved) => std::borrow::Cow::Owned(resolved),
+                    Err(reason) => {
+                        tracing::warn!(
+                            "lifecycle scripts can't reach the approved socket {}: {reason}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                std::borrow::Cow::Borrowed(path.as_path())
+            };
         use std::os::unix::fs::OpenOptionsExt;
         let fd = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(path)
+            .open(&*target_path)
         {
             Ok(fd) => fd,
             Err(e) => {
-                tracing::debug!("landlock: skip {} ({e})", path.display());
+                if *access == RuleAccess::ResolveUnix {
+                    tracing::warn!(
+                        "lifecycle scripts can't reach the approved socket {}: {e}",
+                        path.display()
+                    );
+                } else {
+                    tracing::debug!("landlock: skip {} ({e})", path.display());
+                }
                 continue;
             }
         };
@@ -757,6 +784,51 @@ fn build_parent_side_ruleset(
         ruleset = ruleset.add_rule(PathBeneath::new(fd, access_bits))?;
     }
     Ok(ruleset)
+}
+
+/// Resolve an approved Unix socket path for Landlock `ResolveUnix` while
+/// refusing relative paths or symlinks under script-writable directories.
+fn resolve_approved_unix_socket_path(
+    socket: &std::path::Path,
+    writable_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    if !socket.is_absolute() {
+        return Err("only an absolute path names a socket".to_owned());
+    }
+    if let Some(link) = symlink_under_writable_root(socket, writable_roots) {
+        return Err(format!(
+            "it resolves through {}, a link lifecycle scripts can change",
+            link.display()
+        ));
+    }
+    std::fs::canonicalize(socket).map_err(|error| error.to_string())
+}
+
+fn symlink_under_writable_root(
+    path: &std::path::Path,
+    writable_roots: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    let mut prefix = std::path::PathBuf::with_capacity(path.as_os_str().len());
+    for component in path.components() {
+        prefix.push(component);
+        let is_link = std::fs::symlink_metadata(&prefix)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if !is_link {
+            continue;
+        }
+        let location = prefix
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .zip(prefix.file_name())
+            .map(|(parent, name)| parent.join(name));
+        if location
+            .as_ref()
+            .is_some_and(|location| writable_roots.iter().any(|root| location.starts_with(root)))
+        {
+            return location;
+        }
+    }
+    None
 }
 
 fn rule_access_bits(access: RuleAccess, abi: ABI, is_file: bool) -> BitFlags<AccessFs> {
@@ -1446,9 +1518,12 @@ mod tests {
             "isolated gyp scratch write failed: {status:?}"
         );
 
-        // Non-isolated strict mode must allow renaming a file from ~/.cache into package_dir (no EXDEV).
+        // Non-isolated strict mode must allow rename(2) from ~/.cache into package_dir (no EXDEV).
+        use std::os::unix::fs::MetadataExt as _;
         let cache_file = home.join(".cache").join("artifact.bin");
         std::fs::write(&cache_file, b"ok").unwrap();
+        let src_meta = std::fs::metadata(&cache_file).unwrap();
+        let src_id = (src_meta.dev(), src_meta.ino());
         let sb_strict = match crate::new_for_platform_with_options(
             spec,
             SandboxMode::Enforce,
@@ -1464,17 +1539,66 @@ mod tests {
             Err(e) => panic!("strict factory failed: {e:?}"),
         };
         let dst = pkg_dir.join("moved.bin");
-        let mut mv_cmd = SandboxedCommand::new("/bin/sh")
-            .arg("-c")
-            .arg(format!("mv {} {}", cache_file.display(), dst.display()))
-            .current_dir(&pkg_dir)
-            .envs_cleared([("PATH", "/usr/bin:/bin")]);
-        mv_cmd.stdout = SandboxStdio::Null;
-        mv_cmd.stderr = SandboxStdio::Null;
-        let mv_status = sb_strict.spawn(mv_cmd).unwrap().wait().unwrap();
+        let mut rename_cmd = if std::path::Path::new("/usr/bin/python3").is_file() {
+            SandboxedCommand::new("/usr/bin/python3")
+                .arg("-c")
+                .arg("import os, sys; os.rename(sys.argv[1], sys.argv[2])")
+                .arg(&cache_file)
+                .arg(&dst)
+                .current_dir(&pkg_dir)
+                .envs_cleared([("PATH", "/usr/bin:/bin")])
+        } else {
+            SandboxedCommand::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("mv {} {}", cache_file.display(), dst.display()))
+                .current_dir(&pkg_dir)
+                .envs_cleared([("PATH", "/usr/bin:/bin")])
+        };
+        rename_cmd.stdout = SandboxStdio::Null;
+        rename_cmd.stderr = SandboxStdio::Null;
+        let rename_status = sb_strict.spawn(rename_cmd).unwrap().wait().unwrap();
         assert!(
-            mv_status.success() && dst.is_file(),
-            "rename from ~/.cache into package_dir must succeed in strict mode: {mv_status:?}"
+            rename_status.success() && dst.is_file(),
+            "rename(2) from ~/.cache into package_dir must succeed in strict mode: {rename_status:?}"
         );
+        let dst_meta = std::fs::metadata(&dst).unwrap();
+        assert_eq!(
+            (dst_meta.dev(), dst_meta.ino()),
+            src_id,
+            "rename(2) must preserve inode rather than falling back to copy+unlink on EXDEV"
+        );
+    }
+
+    #[test]
+    fn approved_unix_socket_resolves_safe_symlink_and_rejects_writable_root_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let outside = root.join("agent-runtime");
+        let writable = root.join("writable-cache");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&writable).unwrap();
+
+        let real_socket = outside.join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&real_socket).unwrap();
+
+        let safe_link = root.join("ssh-auth.sock");
+        std::os::unix::fs::symlink(&real_socket, &safe_link).unwrap();
+        let resolved =
+            resolve_approved_unix_socket_path(&safe_link, std::slice::from_ref(&writable))
+                .expect("safe symlinked socket outside writable roots must resolve");
+        assert_eq!(resolved, real_socket);
+
+        let unsafe_link = writable.join("poisoned.sock");
+        std::os::unix::fs::symlink(&real_socket, &unsafe_link).unwrap();
+        let err = resolve_approved_unix_socket_path(&unsafe_link, std::slice::from_ref(&writable))
+            .expect_err("symlinked socket under a script-writable root must be refused");
+        assert!(
+            err.contains("a link lifecycle scripts can change"),
+            "unexpected error: {err}"
+        );
+
+        let rel_err = resolve_approved_unix_socket_path(std::path::Path::new("rel.sock"), &[])
+            .expect_err("relative socket path must be refused");
+        assert!(rel_err.contains("absolute"), "unexpected error: {rel_err}");
     }
 }

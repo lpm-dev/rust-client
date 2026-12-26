@@ -1677,12 +1677,9 @@ fn find_first_direct_argument_label_other_than<'a>(
         if bytes[index] == b'"'
             || (bytes[index] == b'/' && matches!(bytes.get(index + 1), Some(b'/' | b'*')))
         {
+            let is_string = bytes[index] == b'"';
             index = skip_non_code(bytes, index);
-            if paren_depth == 0
-                && bracket_depth == 0
-                && brace_depth == 0
-                && bytes[index.saturating_sub(1)] == b'"'
-            {
+            if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 && is_string {
                 at_arg_start = false;
             }
             continue;
@@ -1769,27 +1766,60 @@ fn plan_new_target_dependencies_insert(
     let target_indent =
         indent_one_level_from_context(content, &get_line_indent(content, target_open));
     let entry_indent = indent_one_level_from_context(content, &target_indent);
-    let arguments = content[target_open + 1..target_close].trim_end();
-    let leading_comma = if arguments.is_empty() || arguments.ends_with(',') {
-        ""
-    } else {
-        ","
+    let last_code = last_code_token_end(content, target_open + 1, target_close);
+    let leading_comma = match last_code {
+        None | Some((_, b',')) => "",
+        Some(_) => ",",
     };
-    let mut new_deps = format!("{leading_comma}\n{target_indent}dependencies: [\n");
-    for entry in entries {
-        new_deps.push_str(&entry_indent);
-        new_deps.push_str(entry);
-        new_deps.push_str(",\n");
+    let close_line_start = content[..target_close].rfind('\n').map_or(0, |i| i + 1);
+    let close_on_own_line = content[close_line_start..target_close].trim().is_empty();
+    let tail_end = if close_on_own_line {
+        close_line_start
+    } else {
+        target_close
+    };
+
+    let format_deps_block = |out: &mut String| {
+        out.push_str(&target_indent);
+        out.push_str("dependencies: [\n");
+        for entry in entries {
+            out.push_str(&entry_indent);
+            out.push_str(entry);
+            out.push_str(",\n");
+        }
+        out.push_str(&target_indent);
+        out.push(']');
+    };
+
+    if let Some((last_code_end, _)) = last_code {
+        let between = &content[last_code_end..tail_end];
+        if !between.trim().is_empty() {
+            let mut new_deps = String::new();
+            new_deps.push_str(leading_comma);
+            new_deps.push_str(between);
+            if !between.ends_with('\n') {
+                new_deps.push('\n');
+            }
+            format_deps_block(&mut new_deps);
+            if close_on_own_line {
+                new_deps.push('\n');
+            }
+            return Ok((last_code_end..tail_end, new_deps));
+        }
+        let mut new_deps = format!("{leading_comma}\n");
+        format_deps_block(&mut new_deps);
+        return Ok((last_code_end..last_code_end, new_deps));
     }
-    new_deps.push_str(&target_indent);
-    new_deps.push(']');
-    let trailing_whitespace_start = content[..target_close]
-        .rfind(|character: char| !character.is_whitespace())
-        .map_or(target_open + 1, |position| position + 1);
-    Ok((
-        trailing_whitespace_start..trailing_whitespace_start,
-        new_deps,
-    ))
+
+    let mut new_deps = String::new();
+    if !close_on_own_line {
+        new_deps.push('\n');
+    }
+    format_deps_block(&mut new_deps);
+    if close_on_own_line {
+        new_deps.push('\n');
+    }
+    Ok((tail_end..tail_end, new_deps))
 }
 
 #[cfg(test)]
@@ -5646,6 +5676,88 @@ let package = Package(
         assert!(
             err.to_string().contains("inline array literal"),
             "non-array dependencies must fail cleanly: {err}"
+        );
+    }
+
+    #[test]
+    fn target_dependency_insert_handles_line_comment_ending_in_quote_and_utf8_trailing_comments() {
+        let quoted_comment_manifest = r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    targets: [
+        .plugin(
+            name: "MyPlugin",
+            capability: .buildTool(),
+            // keep "path"
+            path: "Plugins/MyPlugin"
+        )
+    ]
+)
+"#;
+        let updated_quoted = insert_into_target_deps(
+            quoted_comment_manifest,
+            "MyPlugin",
+            r#".product(name: "Tool", package: "acme.tool")"#,
+        )
+        .unwrap();
+        let cap_idx = updated_quoted.find("capability:").unwrap();
+        let deps_idx = updated_quoted.find("dependencies:").unwrap();
+        let path_idx = updated_quoted.find("path:").unwrap();
+        assert!(
+            cap_idx < deps_idx && deps_idx < path_idx,
+            "comment ending in quote must not hide following argument label:\n{updated_quoted}"
+        );
+
+        let trailing_utf8_manifest = r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    targets: [
+        .plugin(
+            name: "MyPlugin",
+            capability: .buildTool() // generate café 🚀
+        )
+    ]
+)
+"#;
+        let updated_trailing = insert_into_target_deps(
+            trailing_utf8_manifest,
+            "MyPlugin",
+            r#".product(name: "Tool", package: "acme.tool")"#,
+        )
+        .unwrap();
+        assert!(
+            updated_trailing.contains("capability: .buildTool(), // generate café 🚀\n"),
+            "separator comma must land before trailing UTF-8 comment:\n{updated_trailing}"
+        );
+        assert!(
+            updated_trailing.contains("dependencies: [\n"),
+            "dependencies block must be inserted after trailing comment:\n{updated_trailing}"
+        );
+
+        let trailing_comma_utf8_manifest = r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    targets: [
+        .plugin(
+            name: "MyPlugin",
+            capability: .buildTool(), // déjà vu
+        )
+    ]
+)
+"#;
+        let updated_comma = insert_into_target_deps(
+            trailing_comma_utf8_manifest,
+            "MyPlugin",
+            r#".product(name: "Tool", package: "acme.tool")"#,
+        )
+        .unwrap();
+        assert!(
+            updated_comma.contains("capability: .buildTool(), // déjà vu\n")
+                && !updated_comma.contains("capability: .buildTool(),,"),
+            "existing comma before trailing UTF-8 comment must not be duplicated:\n{updated_comma}"
         );
     }
 }
