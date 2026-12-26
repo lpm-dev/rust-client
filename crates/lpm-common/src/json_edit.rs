@@ -9,7 +9,147 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
+use serde::Serialize as _;
+
 use crate::utf8_bom::strip_utf8_bom_str;
+
+const MAX_DETECTED_SPACE_INDENT: usize = 16;
+const MAX_DETECTED_TAB_INDENT: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JsonStyle {
+    has_bom: bool,
+    compact: bool,
+    indent: String,
+    crlf: bool,
+    trailing_newline: bool,
+}
+
+impl JsonStyle {
+    fn detect(original: &str) -> Self {
+        let has_bom = original.starts_with('\u{FEFF}');
+        let stripped = strip_utf8_bom_str(original);
+        let crlf = stripped.contains("\r\n");
+        let trailing_newline =
+            stripped.is_empty() || stripped.ends_with('\n') || stripped.ends_with('\r');
+        let trimmed = stripped.trim_end_matches(['\r', '\n']);
+        let compact = !trimmed.is_empty() && !trimmed.contains('\n') && !trimmed.contains('\r');
+        let indent = if compact {
+            "  ".to_string()
+        } else {
+            detect_bounded_indent(trimmed)
+        };
+        Self {
+            has_bom,
+            compact,
+            indent,
+            crlf,
+            trailing_newline,
+        }
+    }
+}
+
+fn detect_bounded_indent(trimmed: &str) -> String {
+    for line in trimmed.lines().skip(1) {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with('\t') {
+            let tabs = line
+                .bytes()
+                .take_while(|&b| b == b'\t')
+                .count()
+                .min(MAX_DETECTED_TAB_INDENT);
+            return "\t".repeat(tabs.max(1));
+        }
+        if line.starts_with(' ') {
+            let spaces = line
+                .bytes()
+                .take_while(|&b| b == b' ')
+                .count()
+                .min(MAX_DETECTED_SPACE_INDENT);
+            return " ".repeat(spaces.max(1));
+        }
+    }
+    "  ".to_string()
+}
+
+struct CrlfWriter<'a, W: std::io::Write + ?Sized> {
+    inner: &'a mut W,
+}
+
+impl<W: std::io::Write + ?Sized> std::io::Write for CrlfWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut start = 0usize;
+        for (idx, &byte) in buf.iter().enumerate() {
+            if byte == b'\n' {
+                if idx > start {
+                    self.inner.write_all(&buf[start..idx])?;
+                }
+                self.inner.write_all(b"\r\n")?;
+                start = idx + 1;
+            }
+        }
+        if start < buf.len() {
+            self.inner.write_all(&buf[start..])?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Write `value` as JSON matching the formatting style of `original`
+/// (UTF-8 BOM, compact vs pretty layout, bounded space/tab indentation,
+/// CRLF vs LF line endings, and trailing newline presence).
+pub fn write_json_like_original<W: std::io::Write>(
+    writer: &mut W,
+    original: &str,
+    value: &serde_json::Value,
+) -> Result<(), serde_json::Error> {
+    let style = JsonStyle::detect(original);
+    if style.has_bom {
+        writer
+            .write_all("\u{FEFF}".as_bytes())
+            .map_err(serde_json::Error::io)?;
+    }
+    if style.compact {
+        serde_json::to_writer(&mut *writer, value)?;
+    } else {
+        let formatter = serde_json::ser::PrettyFormatter::with_indent(style.indent.as_bytes());
+        if style.crlf {
+            let mut crlf_writer = CrlfWriter { inner: writer };
+            let mut serializer =
+                serde_json::Serializer::with_formatter(&mut crlf_writer, formatter);
+            value.serialize(&mut serializer)?;
+        } else {
+            let mut serializer = serde_json::Serializer::with_formatter(&mut *writer, formatter);
+            value.serialize(&mut serializer)?;
+        }
+    }
+    if style.trailing_newline {
+        let eol: &[u8] = if style.crlf { b"\r\n" } else { b"\n" };
+        writer.write_all(eol).map_err(serde_json::Error::io)?;
+    }
+    Ok(())
+}
+
+/// Format `value` as a JSON string matching the formatting style of `original`
+/// (UTF-8 BOM, compact vs pretty layout, bounded space/tab indentation,
+/// CRLF vs LF line endings, and trailing newline presence).
+pub fn format_json_like_original(
+    original: &str,
+    value: &serde_json::Value,
+) -> Result<String, serde_json::Error> {
+    let mut buf = Vec::with_capacity(original.len().max(64));
+    write_json_like_original(&mut buf, original, value)?;
+    String::from_utf8(buf).map_err(|error| {
+        serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonEditError(String);
@@ -980,5 +1120,32 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("recursion limit"));
         assert_eq!(doc.as_str(), raw);
+    }
+
+    #[test]
+    fn format_json_like_original_preserves_indent_eol_bom_compact_and_trailing_newline() {
+        let value = serde_json::json!({
+            "name": "demo",
+            "version": "1.0.1"
+        });
+
+        let four_spaces = "{\n    \"name\": \"demo\",\n    \"version\": \"1.0.0\"\n}\n";
+        let out_four = format_json_like_original(four_spaces, &value).unwrap();
+        assert_eq!(
+            out_four,
+            "{\n    \"name\": \"demo\",\n    \"version\": \"1.0.1\"\n}\n"
+        );
+
+        let tabs_crlf_bom_no_eol =
+            "\u{FEFF}{\r\n\t\"name\": \"demo\",\r\n\t\"version\": \"1.0.0\"\r\n}";
+        let out_tabs = format_json_like_original(tabs_crlf_bom_no_eol, &value).unwrap();
+        assert_eq!(
+            out_tabs,
+            "\u{FEFF}{\r\n\t\"name\": \"demo\",\r\n\t\"version\": \"1.0.1\"\r\n}"
+        );
+
+        let compact = "{\"name\":\"demo\",\"version\":\"1.0.0\"}";
+        let out_compact = format_json_like_original(compact, &value).unwrap();
+        assert_eq!(out_compact, "{\"name\":\"demo\",\"version\":\"1.0.1\"}");
     }
 }

@@ -983,7 +983,7 @@ pub enum LpmError {
     #[diagnostic(
         code(lpm::store),
         help(
-            "The global package store at ~/.lpm/store may be corrupted. Try `lpm cache prune --apply` or `lpm store clean`."
+            "The global package store at ~/.lpm/store may be corrupted or missing entries. Run `lpm store verify --deep` to inspect it, `lpm install --force` to repair a project, or `lpm store clean` to wipe and rebuild the store."
         )
     )]
     Store(String),

@@ -672,6 +672,18 @@ pub static STORE_ORPHAN_ANALYSIS_UNAVAILABLE: CheckEntry = CheckEntry {
     auto_fix: None,
 };
 
+pub static NODE_MODULES_INCOMPLETE: CheckEntry = CheckEntry {
+    code: "node_modules_incomplete",
+    name: "node_modules",
+    category: Category::ProjectState,
+    tier: Tier::Fast,
+    description: "One or more declared direct dependencies are missing or broken in `node_modules/`.",
+    when_fires: "A dependency listed in `package.json` is absent or a dangling link under `node_modules/`.",
+    remediation: "Run `lpm install` (or `lpm doctor --fix`) to restore the missing dependencies.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: Some(DoctorFix::InstallProject),
+};
+
 pub static NODE_MODULES_MIXED_LAYOUT: CheckEntry = CheckEntry {
     code: "node_modules_mixed_layout",
     name: "node_modules",
@@ -2260,6 +2272,7 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &NODE_MODULES_ISOLATED_HEALTHY,
     &NODE_MODULES_HOISTED_HEALTHY,
     &NODE_MODULES_VIRTUAL_HEALTHY,
+    &NODE_MODULES_INCOMPLETE,
     &NODE_MODULES_SYMLINKED,
     &NODE_MODULES_MIXED_LAYOUT,
     &NODE_MODULES_NO_STORE,

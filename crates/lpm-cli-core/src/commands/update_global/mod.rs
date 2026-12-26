@@ -169,9 +169,12 @@ pub async fn run(
     let release_age_policy_ref = &release_age_policy;
     let aliases_by_package_ref = &aliases_by_package;
     let routes = &read_context.route_table;
+    let global_root = root.global_root();
+    let global_root_ref = &global_root;
     let planning = futures::stream::iter(targets.into_iter().enumerate().map(
         move |(target_index, target)| async move {
             let result = plan_upgrade(
+                global_root_ref,
                 manifest_ref,
                 planning_registry_ref,
                 &target,
@@ -465,6 +468,7 @@ enum UpgradePlan {
 }
 
 async fn plan_upgrade(
+    global_root: &std::path::Path,
     manifest: &GlobalManifest,
     registry: &RegistryClient,
     target: &Target,
@@ -556,7 +560,18 @@ async fn plan_upgrade(
             active.resolved, target.name
         ))
     })?;
-    if target.new_intent.is_none() && new_version <= current_version {
+    let root_healthy = lpm_global::validated_install_root_absolute(
+        global_root,
+        std::path::Path::new(&active.root),
+    )
+    .ok()
+    .is_some_and(|install_root| {
+        matches!(
+            lpm_global::validate_install_root(&install_root, Some(&active.commands)),
+            Ok(lpm_global::InstallRootStatus::Ready { .. })
+        )
+    });
+    if root_healthy && target.new_intent.is_none() && new_version <= current_version {
         return Ok(UpgradePlan::AlreadyCurrent {
             package: target.name.clone(),
             version: active.resolved.clone(),
@@ -590,7 +605,7 @@ async fn plan_upgrade(
     //   resolved differs            → Upgrade
     //   resolved same, saved_spec differs → SaveSpecRewrite
     //   both unchanged              → AlreadyCurrent
-    if new_version.to_string() == active.resolved {
+    if root_healthy && new_version.to_string() == active.resolved {
         if new_saved_spec != active.saved_spec {
             return Ok(UpgradePlan::SaveSpecRewrite {
                 package: target.name.clone(),

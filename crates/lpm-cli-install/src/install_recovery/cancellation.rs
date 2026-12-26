@@ -26,6 +26,15 @@ pub(super) struct SignalCancellation {
     listener: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(unix)]
+pub(super) fn hangup_is_ignored() -> bool {
+    let mut current = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: a null new action reads the current SIGHUP disposition without modifying it.
+    let read = unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), current.as_mut_ptr()) };
+    // SAFETY: `current` was zero-initialized and populated by `sigaction` on success.
+    read == 0 && unsafe { current.assume_init() }.sa_sigaction == libc::SIG_IGN
+}
+
 impl SignalCancellation {
     #[cfg_attr(
         not(unix),
@@ -40,11 +49,17 @@ impl SignalCancellation {
         {
             let mut guard = Self {
                 flag,
-                registrations: Vec::with_capacity(2),
+                registrations: Vec::with_capacity(3),
             };
             for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
                 guard.registrations.push(signal_hook::flag::register(
                     signal,
+                    Arc::clone(&guard.flag),
+                )?);
+            }
+            if !hangup_is_ignored() {
+                guard.registrations.push(signal_hook::flag::register(
+                    signal_hook::consts::SIGHUP,
                     Arc::clone(&guard.flag),
                 )?);
             }

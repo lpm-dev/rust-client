@@ -577,9 +577,9 @@ fn stage_packages_with_catalog_policy(
     // thereof). This is what the row 12 no-churn workflow test asserts
     // byte-for-byte.
     if doc_mutated {
-        let updated =
-            serde_json::to_string_pretty(&doc).map_err(|e| LpmError::PackageJson(e.to_string()))?;
-        crate::install_recovery::write_manifest(pkg_json_path, &content, format!("{updated}\n"))?;
+        let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
+            .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+        crate::install_recovery::write_manifest(pkg_json_path, &content, updated)?;
     }
 
     Ok(StagedManifest {
@@ -993,13 +993,9 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
     }
 
     if doc_mutated {
-        let updated =
-            serde_json::to_string_pretty(&doc).map_err(|e| LpmError::PackageJson(e.to_string()))?;
-        crate::install_recovery::write_manifest(
-            &staged.pkg_json_path,
-            &content,
-            format!("{updated}\n"),
-        )?;
+        let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
+            .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+        crate::install_recovery::write_manifest(&staged.pkg_json_path, &content, updated)?;
     }
     Ok(doc_mutated)
 }
@@ -1436,13 +1432,9 @@ async fn pin_staged_dist_tags_for_resolution_cached(
         doc[dep_key][name] = serde_json::Value::String(resolved_version);
     }
 
-    let updated =
-        serde_json::to_string_pretty(&doc).map_err(|e| LpmError::PackageJson(e.to_string()))?;
-    crate::install_recovery::write_manifest(
-        &staged.pkg_json_path,
-        &content,
-        format!("{updated}\n"),
-    )?;
+    let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
+        .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+    crate::install_recovery::write_manifest(&staged.pkg_json_path, &content, updated)?;
     Ok(())
 }
 
@@ -2246,9 +2238,12 @@ pub fn run_add_packages<'fut>(
                 Ok(completion)
             };
 
-            workspace_lockfile::scope_member_project_mutation(project_dir, mutation)
-                .await?
-                .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+            crate::install_recovery::with_discard_manifest_conflicts(
+                force,
+                workspace_lockfile::scope_member_project_mutation(project_dir, mutation),
+            )
+            .await?
+            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
         },
     ))
 }
@@ -3213,10 +3208,13 @@ pub fn run_install_filtered_add<'fut>(
             super::scope_lockfile_libc_verification(
                 client,
                 json_output,
-                workspace_lockfile::scope_workspace_mutation(
-                    &workspace_root_for_config,
-                    &member_install_roots,
-                    mutation,
+                crate::install_recovery::with_discard_manifest_conflicts(
+                    force,
+                    workspace_lockfile::scope_workspace_mutation(
+                        &workspace_root_for_config,
+                        &member_install_roots,
+                        mutation,
+                    ),
                 ),
             )
             .await?
@@ -3224,10 +3222,13 @@ pub fn run_install_filtered_add<'fut>(
             super::scope_lockfile_libc_verification(
                 client,
                 json_output,
-                workspace_lockfile::scope_workspace_mutation_if_present(
-                    &workspace_root_for_config,
-                    &member_install_roots,
-                    mutation,
+                crate::install_recovery::with_discard_manifest_conflicts(
+                    force,
+                    workspace_lockfile::scope_workspace_mutation_if_present(
+                        &workspace_root_for_config,
+                        &member_install_roots,
+                        mutation,
+                    ),
                 ),
             )
             .await?

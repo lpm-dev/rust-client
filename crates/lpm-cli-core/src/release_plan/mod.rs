@@ -707,7 +707,7 @@ impl ReleasePlan {
             let updated_bytes = serialize_updated_manifest(
                 &path,
                 &manifest.json,
-                manifest.original_bytes.len(),
+                &manifest.original_bytes,
                 remaining_updated_bytes,
             )?;
             total_updated_bytes =
@@ -744,7 +744,7 @@ impl ReleasePlan {
 fn serialize_updated_manifest(
     path: &Path,
     manifest: &serde_json::Value,
-    estimated_size: usize,
+    original_bytes: &[u8],
     aggregate_remaining: usize,
 ) -> Result<Vec<u8>, LpmError> {
     let manifest_limit = lpm_common::CONFIG_FILE_SIZE_CAP_BYTES as usize;
@@ -752,8 +752,11 @@ fn serialize_updated_manifest(
     if output_limit == 0 {
         return Err(updated_manifest_size_error());
     }
-    let mut writer = CappedManifestWriter::new(estimated_size, output_limit - 1);
-    if let Err(error) = serde_json::to_writer_pretty(&mut writer, manifest) {
+    let original = std::str::from_utf8(original_bytes).unwrap_or("");
+    let mut writer = CappedManifestWriter::new(original_bytes.len(), output_limit);
+    if let Err(error) =
+        lpm_common::json_edit::write_json_like_original(&mut writer, original, manifest)
+    {
         if writer.limit_exceeded {
             if output_limit < manifest_limit {
                 return Err(updated_manifest_size_error());
@@ -762,7 +765,6 @@ fn serialize_updated_manifest(
         }
         return Err(error.into());
     }
-    writer.bytes.push(b'\n');
     Ok(writer.bytes)
 }
 
@@ -1031,14 +1033,14 @@ mod tests {
     fn planned_manifests_reject_pretty_json_that_exceeds_the_manifest_limit() {
         let tmp = TempDir::new().unwrap();
         let mut manifest = String::with_capacity(5_100_000);
-        manifest.push_str(r#"{"name":"demo","version":"1.0.0","data":["#);
+        manifest.push_str("{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0\",\n  \"data\": [");
         for index in 0..2_500_000 {
             if index != 0 {
                 manifest.push(',');
             }
             manifest.push('0');
         }
-        manifest.push_str("]}");
+        manifest.push_str("]\n}\n");
         assert!(manifest.len() as u64 <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES);
         std::fs::write(tmp.path().join("package.json"), manifest).unwrap();
         let plan = plan_single_package(tmp.path(), &VersionBump::Patch).unwrap();

@@ -1394,105 +1394,121 @@ fn run_with_options_with_discovery_bypasses<'fut>(
         let effective_target =
             lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
                 .target;
-        lpm_common::platform::scope_target_platform(effective_target, async move {
-            let member_installs = workspace::MemberInstallScope::enter();
-            workspace::note_installed_project(project_dir);
-            let closure_options = member_closure::MemberClosureOptions {
-                json_output: json_output || reserve_stdout,
-                offline,
-                frozen_lockfile,
-                force,
-                allow_new,
-                strict_integrity,
-                no_engine_strict: cli_no_engine_strict,
-                strict_peer_dependencies_override,
-                linker_override,
-                lpm_skills_preference,
-                no_security_summary,
-                auto_build,
-                script_policy_override,
-                advisor_override: advisor_override.clone(),
-                min_release_age_override,
-                min_release_age_exclude,
-                drift_ignore_policy: drift_ignore_policy.clone(),
-                verify_policy: verify_policy.clone(),
-                omit_policy,
-                strict_sandbox,
-                no_sandbox,
-                verbose,
-                audit_after_install,
-                skip_root_lifecycle: caller_context
-                    .as_ref()
-                    .is_some_and(|context| context.skip_root_lifecycle),
-                resolution_mode_override: caller_context
-                    .as_ref()
-                    .and_then(|context| context.resolution_mode_override),
-                before_cutoff_nanos: caller_context
-                    .as_ref()
-                    .and_then(|context| context.before_cutoff_nanos),
-            };
-            member_closure::validate_frozen_member_install(
-                project_dir,
-                FrozenPreflight {
-                    frozen_lockfile,
-                    omit_policy,
-                    force,
-                    // The caller runs the project's own hook, before this.
-                    dev_preinstall_follows: false,
-                    resolution_mode_override: closure_options.resolution_mode_override,
-                },
-            )
-            .await?;
-            boxed_future(|| {
-                member_closure::install_workspace_dependency_members(
-                    client,
-                    project_dir,
-                    closure_options.clone(),
-                )
-            })
-            .await?;
-            let pipeline = workspace_lockfile::scope_standalone_repaired(boxed_future(|| {
-                run_install_pipeline(
-                    client,
-                    project_dir,
-                    json_output,
+        lpm_common::platform::scope_target_platform(
+            effective_target,
+            crate::install_recovery::with_discard_manifest_conflicts(force, async move {
+                let member_installs = workspace::MemberInstallScope::enter();
+                workspace::note_installed_project(project_dir);
+                let closure_options = member_closure::MemberClosureOptions {
+                    json_output: json_output || reserve_stdout,
                     offline,
                     frozen_lockfile,
                     force,
                     allow_new,
                     strict_integrity,
-                    cli_no_engine_strict,
+                    no_engine_strict: cli_no_engine_strict,
                     strict_peer_dependencies_override,
                     linker_override,
                     lpm_skills_preference,
                     no_security_summary,
                     auto_build,
-                    target_set,
-                    direct_versions_out,
-                    requested_add_count,
                     script_policy_override,
-                    advisor_override,
+                    advisor_override: advisor_override.clone(),
                     min_release_age_override,
                     min_release_age_exclude,
-                    drift_ignore_policy,
-                    verify_policy,
+                    drift_ignore_policy: drift_ignore_policy.clone(),
+                    verify_policy: verify_policy.clone(),
                     omit_policy,
                     strict_sandbox,
                     no_sandbox,
                     verbose,
                     audit_after_install,
-                    timing,
-                    compatibility_bin_names,
-                    emit_install_report,
-                    reserve_stdout,
-                    caller_context,
-                    lpm_root,
-                    discovery_firewall_bypasses,
+                    skip_root_lifecycle: caller_context
+                        .as_ref()
+                        .is_some_and(|context| context.skip_root_lifecycle),
+                    resolution_mode_override: caller_context
+                        .as_ref()
+                        .and_then(|context| context.resolution_mode_override),
+                    before_cutoff_nanos: caller_context
+                        .as_ref()
+                        .and_then(|context| context.before_cutoff_nanos),
+                };
+                member_closure::validate_frozen_member_install(
+                    project_dir,
+                    FrozenPreflight {
+                        frozen_lockfile,
+                        omit_policy,
+                        force,
+                        // The caller runs the project's own hook, before this.
+                        dev_preinstall_follows: false,
+                        resolution_mode_override: closure_options.resolution_mode_override,
+                    },
                 )
-            }));
-            if dependency_skills_deferred() {
-                let result = pipeline.await;
-                return boxed_future(|| {
+                .await?;
+                boxed_future(|| {
+                    member_closure::install_workspace_dependency_members(
+                        client,
+                        project_dir,
+                        closure_options.clone(),
+                    )
+                })
+                .await?;
+                let pipeline = workspace_lockfile::scope_standalone_repaired(boxed_future(|| {
+                    run_install_pipeline(
+                        client,
+                        project_dir,
+                        json_output,
+                        offline,
+                        frozen_lockfile,
+                        force,
+                        allow_new,
+                        strict_integrity,
+                        cli_no_engine_strict,
+                        strict_peer_dependencies_override,
+                        linker_override,
+                        lpm_skills_preference,
+                        no_security_summary,
+                        auto_build,
+                        target_set,
+                        direct_versions_out,
+                        requested_add_count,
+                        script_policy_override,
+                        advisor_override,
+                        min_release_age_override,
+                        min_release_age_exclude,
+                        drift_ignore_policy,
+                        verify_policy,
+                        omit_policy,
+                        strict_sandbox,
+                        no_sandbox,
+                        verbose,
+                        audit_after_install,
+                        timing,
+                        compatibility_bin_names,
+                        emit_install_report,
+                        reserve_stdout,
+                        caller_context,
+                        lpm_root,
+                        discovery_firewall_bypasses,
+                    )
+                }));
+                if dependency_skills_deferred() {
+                    let result = pipeline.await;
+                    return boxed_future(|| {
+                        install_graph_linked_members_after(
+                            client,
+                            project_dir,
+                            &member_installs,
+                            closure_options,
+                            result,
+                        )
+                    })
+                    .await;
+                }
+                let capture = report_capture::new_capture();
+                let result = report_capture::scope(capture.clone(), pipeline).await;
+                let installed = result.is_ok();
+                let result = boxed_future(|| {
                     install_graph_linked_members_after(
                         client,
                         project_dir,
@@ -1502,48 +1518,35 @@ fn run_with_options_with_discovery_bypasses<'fut>(
                     )
                 })
                 .await;
-            }
-            let capture = report_capture::new_capture();
-            let result = report_capture::scope(capture.clone(), pipeline).await;
-            let installed = result.is_ok();
-            let result = boxed_future(|| {
-                install_graph_linked_members_after(
-                    client,
-                    project_dir,
-                    &member_installs,
-                    closure_options,
-                    result,
-                )
-            })
-            .await;
-            let report = report_capture::take(&capture);
-            if let Ok(completion) = &result {
-                let reconciled = host::install_host().reconcile_dependency_skills(
-                    project_dir,
-                    lpm_skills_preference,
-                    omit_policy,
-                    offline,
-                );
-                if completion.is_confirmed() {
-                    match report {
-                        Some(mut report) => {
-                            reconciled.attach_to_json(&mut report);
-                            report_capture::emit_install_json(&report);
+                let report = report_capture::take(&capture);
+                if let Ok(completion) = &result {
+                    let reconciled = host::install_host().reconcile_dependency_skills(
+                        project_dir,
+                        lpm_skills_preference,
+                        omit_policy,
+                        offline,
+                    );
+                    if completion.is_confirmed() {
+                        match report {
+                            Some(mut report) => {
+                                reconciled.attach_to_json(&mut report);
+                                report_capture::emit_install_json(&report);
+                            }
+                            None if !json_output => reconciled.print(),
+                            None => {}
                         }
-                        None if !json_output => reconciled.print(),
-                        None => {}
                     }
+                } else if let Some(report) = report
+                    && !installed
+                {
+                    // A failed install reports itself; when the members it reached fail
+                    // instead, their error is the command's one outcome.
+                    report_capture::emit_install_json(&report);
                 }
-            } else if let Some(report) = report
-                && !installed
-            {
-                // A failed install reports itself; when the members it reached fail
-                // instead, their error is the command's one outcome.
-                report_capture::emit_install_json(&report);
-            }
-            report_capture::print_unreported_warnings(&capture);
-            result
-        })
+                report_capture::print_unreported_warnings(&capture);
+                result
+            }),
+        )
         .await
     })
 }

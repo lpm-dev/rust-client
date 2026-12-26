@@ -1922,6 +1922,7 @@ fn add_canonical_link_to_store(
     let canonical = match std::fs::canonicalize(candidate) {
         Ok(canonical) => canonical,
         Err(_) if add_named_entry(outputs) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(prune_inspection_error(candidate, error)),
     };
     let mut found = false;

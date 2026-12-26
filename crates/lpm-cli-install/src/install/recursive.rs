@@ -491,7 +491,9 @@ async fn run_selected_workspace_install(
         None
     };
 
-    workspace_lockfile::with_project_install_lock(
+    crate::install_recovery::with_discard_manifest_conflicts(
+        options.force,
+        workspace_lockfile::with_project_install_lock(
         &workspace_root,
         crate::security_approval::scope_managed_policy_cache(
             Arc::clone(&shared_managed_policy),
@@ -1754,6 +1756,7 @@ async fn run_selected_workspace_install(
             ),
             ),
         ),
+    ),
     )
     .await
 }

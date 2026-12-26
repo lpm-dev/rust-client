@@ -130,6 +130,17 @@ fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
     remove(&owners, maintenance::entry_exists(&owners)?)?;
 
     let bytes_before = v1_bytes + v2_bytes + v3_bytes;
+    let affected_global_tools = if v2_existed || v3_existed {
+        lpm_global::read_for(root).ok().map_or(0, |manifest| {
+            manifest
+                .packages
+                .values()
+                .filter(|entry| entry.source != lpm_global::PackageSource::LocalLink)
+                .count()
+        })
+    } else {
+        0
+    };
 
     if json_output {
         println!(
@@ -148,6 +159,18 @@ fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
             "  {}",
             install_ui::dim("Use `lpm install` to repopulate from lockfiles.")
         );
+        if affected_global_tools > 0 {
+            let noun = if affected_global_tools == 1 {
+                "global tool"
+            } else {
+                "global tools"
+            };
+            crate::output::warn_line(install_ui::terminal_line!(
+                "{} installed {} may have links pointing into the cleared store — run `lpm global update` to repair them.",
+                affected_global_tools,
+                noun
+            ));
+        }
     }
 
     Ok(())

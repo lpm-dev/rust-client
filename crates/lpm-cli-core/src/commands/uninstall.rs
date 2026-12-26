@@ -754,6 +754,7 @@ fn prune_lockfile_with_state(
         .filter(|name| name.starts_with("@lpm.dev/") && !retained_skill_packages.contains(name))
         .collect::<HashSet<_>>();
     let Some(mut lockfile) = lockfile else {
+        let _ = prune_stale_patched_dependencies(project_dir, removed, &[], &[], false)?;
         return Ok(LockfilePruneReport {
             retained_roots,
             removed_skill_packages,
@@ -763,7 +764,7 @@ fn prune_lockfile_with_state(
     reconcile_importer_dependencies(&mut lockfile, manifest);
 
     if direct_specs.is_empty() {
-        let removed_packages = lockfile
+        let removed_packages: Vec<PackageVersion> = lockfile
             .packages
             .iter()
             .map(|pkg| PackageVersion {
@@ -776,6 +777,15 @@ fn prune_lockfile_with_state(
         lockfile.root_resolutions.clear();
         lockfile.ambient_peer_installs.clear();
         lockfile.removed_peers.clear();
+        if let Some((remaining_patches, allow_unused_patches)) = prune_stale_patched_dependencies(
+            project_dir,
+            removed,
+            &removed_packages,
+            &lockfile.packages,
+            true,
+        )? {
+            reconcile_lockfile_patches(&mut lockfile, &remaining_patches, allow_unused_patches);
+        }
         workspace_lockfile::write(project_dir, lockfile)
             .map_err(|e| LpmError::Lockfile(e.to_string()))?;
         return Ok(LockfilePruneReport {
@@ -881,6 +891,16 @@ fn prune_lockfile_with_state(
         lockfile
             .removed_peers
             .retain(|instance_id, _| kept_instances.contains(instance_id));
+    }
+
+    if let Some((remaining_patches, allow_unused_patches)) = prune_stale_patched_dependencies(
+        project_dir,
+        removed,
+        &removed_packages,
+        &lockfile.packages,
+        true,
+    )? {
+        reconcile_lockfile_patches(&mut lockfile, &remaining_patches, allow_unused_patches);
     }
 
     workspace_lockfile::write(project_dir, lockfile)
@@ -1023,10 +1043,150 @@ fn uninstall_from_manifest(
         return Ok((result, None));
     }
 
-    let updated =
-        serde_json::to_string_pretty(&doc).map_err(|e| LpmError::PackageJson(e.to_string()))?;
-    lpm_common::write_file_atomic(pkg_json_path, format!("{updated}\n"))?;
+    let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
+        .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+    lpm_common::write_file_atomic(pkg_json_path, updated)?;
     Ok((result, Some(doc)))
+}
+
+fn manifest_allows_unused_patches(project_dir: &Path, doc: &Value) -> bool {
+    if let Some(flag) = doc
+        .get("lpm")
+        .and_then(|lpm| lpm.get("allowUnusedPatches"))
+        .and_then(Value::as_bool)
+    {
+        return flag;
+    }
+    if let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(project_dir)
+        && !lpm_workspace::is_same_directory(&ws_root, project_dir)
+        && let Ok(root_content) = lpm_common::read_text_file_capped(
+            &ws_root.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        && let Ok(root_doc) =
+            serde_json::from_str::<Value>(lpm_common::strip_utf8_bom_str(&root_content))
+        && let Some(flag) = root_doc
+            .get("lpm")
+            .and_then(|lpm| lpm.get("allowUnusedPatches"))
+            .and_then(Value::as_bool)
+    {
+        return flag;
+    }
+    false
+}
+
+type RemainingPatchState = (HashMap<String, lpm_workspace::PatchedDependencyEntry>, bool);
+
+fn prune_stale_patched_dependencies(
+    project_dir: &Path,
+    removed: &[String],
+    removed_packages: &[PackageVersion],
+    remaining_packages: &[lpm_lockfile::LockedPackage],
+    had_lockfile: bool,
+) -> Result<Option<RemainingPatchState>, LpmError> {
+    let pkg_json_path = project_dir.join("package.json");
+    let content = match lpm_common::read_text_file_capped(
+        &pkg_json_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(content) => content,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut doc: Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
+        .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+
+    let allow_unused_patches = manifest_allows_unused_patches(project_dir, &doc);
+    let Some(patched_obj) = doc
+        .get("lpm")
+        .and_then(|lpm| lpm.get("patchedDependencies"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(None);
+    };
+    if patched_obj.is_empty() {
+        return Ok(None);
+    }
+
+    let mut keys_to_remove = Vec::new();
+    if !allow_unused_patches {
+        let removed_names: HashSet<&str> = removed.iter().map(String::as_str).collect();
+        for key in patched_obj.keys() {
+            let Ok(parsed) = lpm_cli_install::patch_engine::parse_persisted_patch_key(key) else {
+                continue;
+            };
+            let matches_remaining = remaining_packages
+                .iter()
+                .any(|pkg| parsed.matches(&pkg.name, &pkg.version));
+            if had_lockfile && matches_remaining {
+                continue;
+            }
+            let matches_removed = if had_lockfile {
+                removed_packages
+                    .iter()
+                    .any(|pkg| parsed.matches(&pkg.name, &pkg.version))
+                    || removed_names.contains(parsed.name())
+            } else {
+                removed_names.contains(parsed.name())
+            };
+            if matches_removed {
+                keys_to_remove.push(key.clone());
+            }
+        }
+    }
+
+    if !keys_to_remove.is_empty() {
+        if let Some(lpm_obj) = doc.get_mut("lpm").and_then(Value::as_object_mut) {
+            if let Some(patches_map) = lpm_obj
+                .get_mut("patchedDependencies")
+                .and_then(Value::as_object_mut)
+            {
+                for key in &keys_to_remove {
+                    patches_map.remove(key);
+                }
+                if patches_map.is_empty() {
+                    lpm_obj.remove("patchedDependencies");
+                }
+            }
+            if lpm_obj.is_empty()
+                && let Some(root_obj) = doc.as_object_mut()
+            {
+                root_obj.remove("lpm");
+            }
+        }
+        let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
+            .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+        lpm_common::write_file_atomic(&pkg_json_path, updated)?;
+    }
+
+    let remaining_patches: HashMap<String, lpm_workspace::PatchedDependencyEntry> =
+        <lpm_workspace::PackageJson as serde::Deserialize>::deserialize(&doc)
+            .ok()
+            .and_then(|pkg| pkg.lpm)
+            .map(|lpm| lpm.patched_dependencies)
+            .unwrap_or_default();
+
+    if !keys_to_remove.is_empty() && remaining_patches.is_empty() {
+        let _ = lpm_cli_install::patch_state::delete_state(project_dir);
+    }
+
+    Ok(Some((remaining_patches, allow_unused_patches)))
+}
+
+fn reconcile_lockfile_patches(
+    lockfile: &mut lpm_lockfile::Lockfile,
+    remaining_patches: &HashMap<String, lpm_workspace::PatchedDependencyEntry>,
+    allow_unused_patches: bool,
+) {
+    lockfile
+        .patches
+        .retain(|key, _| remaining_patches.contains_key(key));
+    if let Some(importer) = lockfile.importers.get_mut(".") {
+        importer.patches_fingerprint = (!remaining_patches.is_empty())
+            .then(|| lpm_cli_install::patch_state::compute_fingerprint(remaining_patches));
+        importer.allow_unused_patches =
+            (allow_unused_patches && !remaining_patches.is_empty()).then_some(true);
+    }
 }
 
 /// Legacy single-project uninstall — thin wrapper around
@@ -2737,5 +2897,105 @@ mod tests {
 
         let mask = legacy_reachable_mask(&lockfile, &direct_specs);
         assert_eq!(mask, vec![false, true, false, true, true, true, false]);
+    }
+
+    #[test]
+    fn uninstall_prunes_stale_patched_dependencies_and_updates_lockfile_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path();
+        let pkg_json = "{\r\n    \"name\": \"demo\",\r\n    \"version\": \"1.0.0\",\r\n    \"dependencies\": {\r\n        \"ms\": \"^2.1.3\",\r\n        \"keep\": \"^1.0.0\"\r\n    },\r\n    \"lpm\": {\r\n        \"patchedDependencies\": {\r\n            \"ms@2.1.3\": {\r\n                \"path\": \"patches/ms@2.1.3.patch\",\r\n                \"originalIntegrity\": \"sha512-ms\"\r\n            }\r\n        }\r\n    }\r\n}\r\n";
+        std::fs::write(project_dir.join("package.json"), pkg_json).unwrap();
+        std::fs::create_dir_all(project_dir.join("patches")).unwrap();
+        std::fs::write(
+            project_dir.join("patches/ms@2.1.3.patch"),
+            "diff --git a/x b/x\n",
+        )
+        .unwrap();
+
+        let ms_id =
+            lpm_common::PackageInstanceId::derive("ms", "2.1.3", "registry", "node_modules/ms");
+        let keep_id =
+            lpm_common::PackageInstanceId::derive("keep", "1.0.0", "registry", "node_modules/keep");
+        let mut lockfile = lpm_lockfile::Lockfile::default();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+        lockfile.packages = vec![
+            lpm_lockfile::LockedPackage {
+                name: "keep".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(keep_id),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "ms".into(),
+                version: "2.1.3".into(),
+                instance_id: Some(ms_id),
+                ..Default::default()
+            },
+        ];
+        lockfile.root_resolutions.insert(
+            "ms".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "ms".into(),
+                version: "2.1.3".into(),
+                instance_id: Some(ms_id),
+                source: None,
+            },
+        );
+        lockfile.root_resolutions.insert(
+            "keep".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "keep".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(keep_id),
+                source: None,
+            },
+        );
+        lockfile.patches.insert(
+            "ms@2.1.3".into(),
+            lpm_lockfile::LockfilePatch {
+                path: "patches/ms@2.1.3.patch".into(),
+                sha256: "abc".into(),
+                original_integrity: Some("sha512-ms".into()),
+                applied: BTreeMap::new(),
+            },
+        );
+        let root_importer = lpm_lockfile::ImporterSnapshot {
+            dependencies: BTreeMap::from([
+                ("keep".into(), "^1.0.0".into()),
+                ("ms".into(), "^2.1.3".into()),
+            ]),
+            patches_fingerprint: Some("sha256-old".into()),
+            ..Default::default()
+        };
+        lockfile.importers.insert(".".into(), root_importer);
+        workspace_lockfile::write(project_dir, lockfile).unwrap();
+
+        let result = uninstall_from_project(project_dir, &["ms".to_string()], false).unwrap();
+        assert_eq!(result.removed, vec!["ms"]);
+
+        let updated_raw = std::fs::read_to_string(project_dir.join("package.json")).unwrap();
+        assert!(
+            updated_raw.contains("\r\n    \"name\""),
+            "uninstall should preserve CRLF and 4-space indentation: {updated_raw:?}"
+        );
+        let updated_json: Value = serde_json::from_str(&updated_raw).unwrap();
+        assert!(
+            updated_json.get("lpm").is_none(),
+            "stale patchedDependencies entry should be pruned from package.json: {updated_json}"
+        );
+        assert!(
+            project_dir.join("patches/ms@2.1.3.patch").is_file(),
+            "patch file on disk should be preserved"
+        );
+
+        let updated_lock = workspace_lockfile::read_project(project_dir).unwrap();
+        assert!(updated_lock.patches.is_empty());
+        assert_eq!(
+            updated_lock
+                .importers
+                .get(".")
+                .and_then(|imp| imp.patches_fingerprint.as_deref()),
+            None
+        );
     }
 }

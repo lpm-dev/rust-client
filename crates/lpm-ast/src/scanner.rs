@@ -23,13 +23,13 @@ use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     CallExpression, Expression, ImportExpression, TSImportEqualsDeclaration, TSImportType,
-    TSModuleReference,
+    TSModuleReference, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
     walk_call_expression, walk_expression, walk_import_expression, walk_jsx_member_expression,
     walk_statement, walk_ts_import_equals_declaration, walk_ts_import_type, walk_ts_type,
-    walk_ts_type_name,
+    walk_ts_type_name, walk_variable_declarator,
 };
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
@@ -103,7 +103,7 @@ pub(crate) const SOURCE_SCAN_BATCH_MAX_FILES: usize = 256;
 pub(crate) const SOURCE_SCAN_BATCH_MAX_DIRS: usize = 32;
 pub(crate) const SOURCE_SCAN_BATCH_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SOURCE_SCAN_MAX_WORKERS: usize = 8;
-const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC02";
+const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC03";
 pub(crate) const SOURCE_IMPORT_SCANNER_VERSION: &str = match option_env!("LPM_BUILD_VERSION") {
     Some(version) if !version.is_empty() => version,
     _ => env!("CARGO_PKG_VERSION"),
@@ -1710,6 +1710,7 @@ fn parse_imports_from_source_inner(
         let mut runtime_imports = RuntimeImportCollector {
             imports: &mut found,
             include_types: include_declarations,
+            create_require_bindings: Vec::new(),
             stack_floor,
             stopped: false,
         };
@@ -1739,22 +1740,37 @@ fn parse_imports_from_source_inner(
         }
     }
 
-    if include_declarations && memchr::memmem::find(content_bytes, b"<reference").is_some() {
+    let has_reference_comment =
+        include_declarations && memchr::memmem::find(content_bytes, b"<reference").is_some();
+    let has_jsx_import_source = memchr::memmem::find(content_bytes, b"@jsxImportSource").is_some();
+    if has_reference_comment || has_jsx_import_source {
         for comment in &parsed.program.comments {
-            if comment.is_line() {
-                let span = comment.content_span();
-                if let Some(specifier) =
-                    type_reference_directive(&content[span.start as usize..span.end as usize])
-                    && !specifier.starts_with('.')
-                    && !specifier.starts_with('/')
-                    && !specifier.starts_with('#')
-                {
-                    found.push((
-                        span.start,
-                        Cow::Borrowed(specifier),
-                        CachedImportKind::TypeReference,
-                    ));
-                }
+            let span = comment.content_span();
+            let text = &content[span.start as usize..span.end as usize];
+            if has_reference_comment
+                && comment.is_line()
+                && let Some(specifier) = type_reference_directive(text)
+                && !specifier.starts_with('.')
+                && !specifier.starts_with('/')
+                && !specifier.starts_with('#')
+            {
+                found.push((
+                    span.start,
+                    Cow::Borrowed(specifier),
+                    CachedImportKind::TypeReference,
+                ));
+            }
+            if has_jsx_import_source
+                && let Some(specifier) = jsx_import_source_directive(text)
+                && !specifier.starts_with('.')
+                && !specifier.starts_with('/')
+                && !specifier.starts_with('#')
+            {
+                found.push((
+                    span.start,
+                    Cow::Borrowed(specifier),
+                    CachedImportKind::Runtime,
+                ));
             }
         }
     }
@@ -1850,6 +1866,8 @@ fn filter_external_specifier<'a>(
 pub(crate) fn needs_runtime_import_ast_walk(bytes: &[u8]) -> bool {
     contains_require_call_candidate(bytes, false)
         || contains_keyword_before_any(bytes, b"import", b"(<-")
+        || memchr::memmem::find(bytes, b".resolve").is_some()
+        || memchr::memmem::find(bytes, b"createRequire").is_some()
         || memchr::memmem::find(bytes, b"\\u").is_some()
 }
 
@@ -1974,6 +1992,7 @@ fn contains_keyword_before_any(bytes: &[u8], keyword: &[u8], targets: &[u8]) -> 
 struct RuntimeImportCollector<'a, 'b> {
     imports: &'b mut Vec<(u32, Cow<'a, str>, CachedImportKind)>,
     include_types: bool,
+    create_require_bindings: Vec<String>,
     stack_floor: usize,
     stopped: bool,
 }
@@ -2060,9 +2079,26 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
         walk_ts_import_equals_declaration(self, import);
     }
 
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        if let Some(init) = &declarator.init
+            && is_create_require_call(init)
+            && let oxc_ast::ast::BindingPattern::BindingIdentifier(ident) = &declarator.id
+        {
+            let name = ident.name.as_str();
+            if !self.create_require_bindings.iter().any(|b| b == name) {
+                self.create_require_bindings.push(name.to_owned());
+            }
+        }
+        walk_variable_declarator(self, declarator);
+    }
+
     fn visit_call_expression(&mut self, expression: &CallExpression<'a>) {
         if let Some(specifier) = expression.common_js_require()
             && let Some(source) = specifier.value.as_str()
+        {
+            self.record(expression.span.start, source, CachedImportKind::Runtime);
+        } else if let Some(source) =
+            extract_resolve_or_create_require_specifier(expression, &self.create_require_bindings)
         {
             self.record(expression.span.start, source, CachedImportKind::Runtime);
         }
@@ -2077,6 +2113,78 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
         }
         walk_import_expression(self, expression);
     }
+}
+
+fn is_create_require_call(expr: &Expression<'_>) -> bool {
+    let expr = expr.get_inner_expression();
+    let Expression::CallExpression(call) = expr else {
+        return false;
+    };
+    match call.callee.get_inner_expression() {
+        Expression::Identifier(ident) => ident.name.as_str() == "createRequire",
+        Expression::StaticMemberExpression(member) => {
+            member.property.name.as_str() == "createRequire"
+        }
+        _ => false,
+    }
+}
+
+fn first_string_literal_arg<'a>(call: &'a CallExpression<'a>) -> Option<&'a str> {
+    let first = call.arguments.first()?.as_expression()?;
+    let Expression::StringLiteral(lit) = first.get_inner_expression() else {
+        return None;
+    };
+    lit.value.as_str()
+}
+
+fn extract_resolve_or_create_require_specifier<'a>(
+    call: &'a CallExpression<'a>,
+    create_require_bindings: &[String],
+) -> Option<&'a str> {
+    let callee = call.callee.get_inner_expression();
+    match callee {
+        Expression::StaticMemberExpression(member)
+            if member.property.name.as_str() == "resolve" =>
+        {
+            let obj = member.object.get_inner_expression();
+            let is_supported = match obj {
+                Expression::Identifier(ident) => {
+                    let name = ident.name.as_str();
+                    name == "require" || create_require_bindings.iter().any(|b| b == name)
+                }
+                Expression::ImportMeta(_) => true,
+                _ => is_create_require_call(obj),
+            };
+            if is_supported {
+                return first_string_literal_arg(call);
+            }
+            None
+        }
+        Expression::Identifier(ident)
+            if create_require_bindings
+                .iter()
+                .any(|b| b == ident.name.as_str()) =>
+        {
+            first_string_literal_arg(call)
+        }
+        _ if is_create_require_call(callee) => first_string_literal_arg(call),
+        _ => None,
+    }
+}
+
+fn jsx_import_source_directive(comment: &str) -> Option<&str> {
+    for line in comment.lines() {
+        let trimmed = line.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '*');
+        if let Some(rest) = trimmed.strip_prefix("@jsxImportSource")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let specifier = rest.split_whitespace().next()?;
+            if !specifier.is_empty() {
+                return Some(specifier);
+            }
+        }
+    }
+    None
 }
 
 fn type_reference_directive(comment: &str) -> Option<&str> {
@@ -3901,6 +4009,7 @@ mod tests {
             let mut collector = RuntimeImportCollector {
                 imports: &mut always_walk,
                 include_types: true,
+                create_require_bindings: Vec::new(),
                 stack_floor: 0,
                 stopped: false,
             };
@@ -4362,5 +4471,42 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["pkg-cccc"]
         );
+    }
+
+    #[test]
+    fn scanner_detects_require_resolve_import_meta_resolve_create_require_and_jsx_import_source() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.tsx"),
+            r#"
+/** @jsxImportSource @emotion/react */
+import { createRequire } from 'node:module';
+const req = createRequire(import.meta.url);
+const a = require.resolve('pkg-require-resolve/sub');
+const b = import.meta.resolve('pkg-meta-resolve');
+const c = req('pkg-create-require');
+const d = req.resolve('pkg-create-require-resolve');
+export { a, b, c, d };
+"#,
+        )
+        .unwrap();
+
+        let imports = scan_source_imports(dir.path());
+        let pkgs: HashSet<&str> = imports
+            .iter()
+            .filter_map(|imp| imp.package_name.as_deref())
+            .collect();
+        for expected in [
+            "@emotion/react",
+            "pkg-require-resolve",
+            "pkg-meta-resolve",
+            "pkg-create-require",
+            "pkg-create-require-resolve",
+        ] {
+            assert!(
+                pkgs.contains(expected),
+                "expected `{expected}` to be detected in scanned imports: {pkgs:?}"
+            );
+        }
     }
 }

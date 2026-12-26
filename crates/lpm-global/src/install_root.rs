@@ -257,6 +257,13 @@ pub fn validate_install_root(
         }
     }
 
+    let node_modules_dir = as_extended_path(&install_root.join("node_modules"));
+    if let Some(broken_pkg) = find_broken_package_link(&node_modules_dir)? {
+        return Ok(InstallRootStatus::MissingBinTarget {
+            command: broken_pkg,
+        });
+    }
+
     let lockfile = as_extended_path(&install_root.join("lpm.lock"));
     if !lockfile.is_file() {
         return Ok(InstallRootStatus::MissingLockfile);
@@ -282,6 +289,64 @@ pub fn validate_install_root(
     Ok(InstallRootStatus::Ready {
         commands: marker.commands,
     })
+}
+
+fn find_broken_package_link(node_modules_dir: &Path) -> Result<Option<String>, LpmError> {
+    let entries = match std::fs::read_dir(node_modules_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(LpmError::Io(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(LpmError::Io)?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if name_str.starts_with('@') {
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(LpmError::Io(error)),
+            };
+            if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) {
+                let scoped_entries = match std::fs::read_dir(&path) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(LpmError::Io(error)),
+                };
+                for scoped in scoped_entries {
+                    let scoped = scoped.map_err(LpmError::Io)?;
+                    let scoped_path = scoped.path();
+                    let scoped_meta = match std::fs::symlink_metadata(&scoped_path) {
+                        Ok(meta) => meta,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(LpmError::Io(error)),
+                    };
+                    if lpm_common::is_symlink_or_junction(&scoped_meta) && !scoped_path.exists() {
+                        return Ok(Some(format!(
+                            "{name_str}/{}",
+                            scoped.file_name().to_string_lossy()
+                        )));
+                    }
+                }
+            }
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(LpmError::Io(error)),
+        };
+        if lpm_common::is_symlink_or_junction(&meta) && !path.exists() {
+            return Ok(Some(name_str.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// Minimal TOML body that the lockfile crate's strict parser accepts.
@@ -656,5 +721,26 @@ mod tests {
         std::fs::write(tmp.path().join(INSTALL_READY_MARKER), &huge).unwrap();
         let status = validate_install_root(tmp.path(), Some(&one("eslint"))).unwrap();
         assert_eq!(status, InstallRootStatus::MissingMarker);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_install_root_detects_dangling_package_symlink_in_node_modules() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = make_complete_root(&["tool"]);
+        symlink(
+            "/nonexistent/wiped-store/tool",
+            tmp.path().join("node_modules").join("tool"),
+        )
+        .unwrap();
+
+        let status = validate_install_root(tmp.path(), Some(&["tool".to_string()])).unwrap();
+        assert_eq!(
+            status,
+            InstallRootStatus::MissingBinTarget {
+                command: "tool".to_string(),
+            }
+        );
     }
 }

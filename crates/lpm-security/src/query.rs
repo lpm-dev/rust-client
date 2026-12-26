@@ -2002,6 +2002,8 @@ enum Token {
     Gt,
     /// `>>` (transitive descendant combinator)
     GtGt,
+    /// Whitespace separating selectors (CSS-style descendant combinator)
+    Space,
     /// `(` opening paren
     LParen,
     /// `)` closing paren
@@ -2220,6 +2222,19 @@ fn tokenize(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
 
         match current {
             ' ' | '\t' => {
+                if matches!(
+                    tokens.last(),
+                    Some((
+                        Token::Colon(_)
+                            | Token::Hash(_)
+                            | Token::Star
+                            | Token::RBracket
+                            | Token::RParen,
+                        _
+                    ))
+                ) {
+                    push_token(&mut tokens, Token::Space, char_pos, max_tokens)?;
+                }
                 byte_pos += 1;
                 char_pos += 1;
             }
@@ -2414,11 +2429,17 @@ fn tokenize(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
                 char_pos += 1;
             }
             ',' => {
+                if matches!(tokens.last(), Some((Token::Space, _))) {
+                    tokens.pop();
+                }
                 push_token(&mut tokens, Token::Comma, char_pos, max_tokens)?;
                 byte_pos += 1;
                 char_pos += 1;
             }
             '>' => {
+                if matches!(tokens.last(), Some((Token::Space, _))) {
+                    tokens.pop();
+                }
                 if bytes.get(byte_pos + 1) == Some(&b'>') {
                     push_token(&mut tokens, Token::GtGt, char_pos, max_tokens)?;
                     byte_pos += 2;
@@ -2461,6 +2482,9 @@ fn tokenize(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
                 char_pos += 1;
             }
             ')' => {
+                if matches!(tokens.last(), Some((Token::Space, _))) {
+                    tokens.pop();
+                }
                 if paren_depth > 0 {
                     paren_depth -= 1;
                     raw_arg_mask &= !(1u64 << paren_depth);
@@ -2481,6 +2505,10 @@ fn tokenize(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
                 });
             }
         }
+    }
+
+    if matches!(tokens.last(), Some((Token::Space, _))) {
+        tokens.pop();
     }
 
     Ok(tokens)
@@ -2671,14 +2699,14 @@ impl Parser {
         }
     }
 
-    /// Parse child/descendant combinators: `and_expr (('>' | '>>') and_expr)*`
+    /// Parse child/descendant combinators: `and_expr (('>' | '>>' | ' ') and_expr)*`
     fn parse_child(&mut self) -> Result<Selector, ParseError> {
         let mut left = self.parse_and()?;
         let mut chain_depth = 0usize;
 
-        while matches!(self.peek(), Some(Token::Gt | Token::GtGt)) {
+        while matches!(self.peek(), Some(Token::Gt | Token::GtGt | Token::Space)) {
             let pos = self.position();
-            let is_descendant = matches!(self.advance(), Some((Token::GtGt, _)));
+            let is_descendant = matches!(self.advance(), Some((Token::GtGt | Token::Space, _)));
             self.enter_depth(pos)?;
             chain_depth += 1;
             let right = match self.parse_and() {
@@ -9306,5 +9334,25 @@ mod tests {
                 vec!["node_modules/a", "node_modules/b", "node_modules/target"]
             ))
         );
+    }
+
+    #[test]
+    fn space_combinator_parses_as_descendant_while_contiguous_atoms_remain_and() {
+        let space_desc = parse_selector("#express #qs").unwrap();
+        let explicit_desc = parse_selector("#express >> #qs").unwrap();
+        assert_eq!(space_desc, explicit_desc);
+
+        let root_desc = parse_selector(":root :eval").unwrap();
+        assert_eq!(root_desc, parse_selector(":root >> :eval").unwrap());
+
+        let child = parse_selector("#express > #qs").unwrap();
+        assert!(matches!(child, Selector::DirectChild { .. }));
+        assert_eq!(child, parse_selector("#express>#qs").unwrap());
+
+        let and_sel = parse_selector("#express:eval[license=MIT]").unwrap();
+        assert!(matches!(and_sel, Selector::And(_)));
+
+        let nested = parse_selector(":has(#a #b), #c  #d").unwrap();
+        assert_eq!(nested, parse_selector(":has(#a >> #b), #c >> #d").unwrap());
     }
 }

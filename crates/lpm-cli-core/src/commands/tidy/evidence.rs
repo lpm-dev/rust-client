@@ -201,6 +201,10 @@ struct EvidenceFile {
     is_tsconfig: bool,
     is_component: bool,
     runs_commands: bool,
+    /// Regular JS/TS source file already scanned by the AST import scanner;
+    /// inspected only for dynamic runtime plugin conventions (`view engine`,
+    /// Pino `transport.target`).
+    runtime_plugin_hooks_only: bool,
 }
 
 /// Finds candidates in the files of a package, or of several in turn.
@@ -279,17 +283,23 @@ impl<'a> CandidateScanner<'a> {
                     Scope::Unscanned { unparsed } => unparsed.contains(&relative),
                     Scope::EveryFile => is_source_extension(extension),
                 };
-                let mention = if is_tsconfig {
-                    Mention::Anywhere
+                let (mention, runtime_plugin_hooks_only) = if is_tsconfig {
+                    (Mention::Anywhere, false)
+                } else if let Some(mention) = mention_in(&relative, extension)
+                    .or_else(|| has_unseen_imports().then_some(Mention::StartsAString))
+                {
+                    (mention, false)
+                } else if is_source_extension(extension) {
+                    (Mention::StartsAString, true)
                 } else {
-                    mention_in(&relative, extension)
-                        .or_else(|| has_unseen_imports().then_some(Mention::StartsAString))?
+                    return None;
                 };
                 Some(EvidenceFile {
                     mention,
                     is_tsconfig,
                     is_component: matches!(extension, "vue" | "svelte" | "astro"),
                     runs_commands: runs_commands(&relative, extension),
+                    runtime_plugin_hooks_only,
                     relative,
                 })
             })
@@ -351,6 +361,25 @@ impl<'a> CandidateScanner<'a> {
             for types in listed_types(&String::from_utf8_lossy(&content)) {
                 self.mark(&[&types], wanted, used);
             }
+        }
+        if file.runtime_plugin_hooks_only {
+            if memchr::memmem::find(&content, b"view engine").is_some()
+                || memchr::memmem::find(&content, b"target").is_some()
+            {
+                let text = String::from_utf8_lossy(&content);
+                for line in text.lines() {
+                    if is_runtime_plugin_hook_line(line) {
+                        self.finder
+                            .find_as(line.as_bytes(), Mention::StartsAString, |pattern| {
+                                let (index, is_command) = self.owners[pattern];
+                                if wanted[index] && !is_command {
+                                    used[index].store(true, Ordering::Relaxed);
+                                }
+                            });
+                    }
+                }
+            }
+            return Ok(true);
         }
         self.finder.find_as(&content, file.mention, |pattern| {
             let (index, is_command) = self.owners[pattern];
@@ -519,11 +548,22 @@ fn listed_types(tsconfig: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_runtime_plugin_hook_line(line: &str) -> bool {
+    line.contains("view engine")
+        || (line.contains("target")
+            && (line.contains("target:")
+                || line.contains("\"target\"")
+                || line.contains("'target'")))
+}
+
 /// Whether a file mostly lists commands to run, so a package's command in it
 /// is a use of the package.
 fn runs_commands(relative: &Path, extension: &str) -> bool {
     is_git_hook(relative)
-        || matches!(extension, "yaml" | "yml" | "sh")
+        || matches!(
+            extension,
+            "yaml" | "yml" | "sh" | "bash" | "zsh" | "ps1" | "cmd" | "bat"
+        )
         || relative
             .file_name()
             .and_then(|name| name.to_str())
@@ -636,6 +676,7 @@ fn mention_in(relative: &Path, extension: &str) -> Option<Mention> {
                 depth == 1 || hidden || name.contains("config") || name.contains("rc.");
             (is_settings && !names_packages_without_using_them(name)).then_some(Mention::Anywhere)
         }
+        "sh" | "bash" | "zsh" | "ps1" | "cmd" | "bat" => Some(Mention::Anywhere),
         _ => (is_command_file(name)
             || is_git_hook(relative)
             || (depth == 1 && name.starts_with('.') && name.ends_with("rc")))
@@ -870,5 +911,52 @@ mod tests {
         ] {
             assert_eq!(started_programs(script), programs, "{script}");
         }
+    }
+
+    #[test]
+    fn evidence_detects_shell_scripts_express_view_engine_and_pino_transport_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("scripts/build.sh"),
+            "#!/usr/bin/env bash\nesbuild src/index.ts --bundle\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/server.js"),
+            "app.set('view engine', 'ejs');\nconst logger = pino({ transport: { target: 'pino-pretty' } });\n",
+        )
+        .unwrap();
+
+        let candidates = vec![
+            Candidate {
+                name: "esbuild",
+                commands: vec!["esbuild"],
+            },
+            Candidate {
+                name: "ejs",
+                commands: vec![],
+            },
+            Candidate {
+                name: "pino-pretty",
+                commands: vec![],
+            },
+            Candidate {
+                name: "unused-pkg",
+                commands: vec![],
+            },
+        ];
+        let unparsed = HashSet::new();
+        let evidence = used_in_files(
+            dir.path(),
+            candidates,
+            Scope::Unscanned {
+                unparsed: &unparsed,
+            },
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(evidence.used, vec![true, true, true, false]);
     }
 }

@@ -3344,8 +3344,8 @@ fn resolve_installed_dependency(
     canonical_project_root: &Path,
     links_roots: &[PathBuf],
 ) -> Result<Option<ResolvedDependency>, LpmError> {
-    if let Some((parent_path, parent_dir)) = parent_package
-        && let Some(source) = resolve_dependency_candidate(
+    if let Some((parent_path, parent_dir)) = parent_package {
+        if let Some(source) = resolve_dependency_candidate(
             parent_dir,
             parent_path,
             project_source_dir,
@@ -3353,11 +3353,32 @@ fn resolve_installed_dependency(
             canonical_project_root,
             links_roots,
             true,
-        )?
-    {
-        return Ok(Some(source));
+        )? {
+            return Ok(Some(source));
+        }
+
+        // Virtual-store packages store their dependency links as siblings in
+        // their enclosing `<store_entry>/node_modules/` rather than nested
+        // inside `<pkg>/node_modules/`.
+        if let Some(enclosing_entry) =
+            enclosing_virtual_store_entry_dir(parent_path, canonical_project_root, links_roots)
+        {
+            let entry_dir = open_tarball_source_root(enclosing_entry)?;
+            if let Some(source) = resolve_dependency_candidate(
+                &entry_dir,
+                enclosing_entry,
+                project_source_dir,
+                name,
+                canonical_project_root,
+                links_roots,
+                true,
+            )? {
+                return Ok(Some(source));
+            }
+        }
     }
-    resolve_dependency_candidate(
+
+    if let Some(source) = resolve_dependency_candidate(
         project_source_dir,
         project_dir,
         project_source_dir,
@@ -3365,7 +3386,58 @@ fn resolve_installed_dependency(
         canonical_project_root,
         links_roots,
         false,
-    )
+    )? {
+        return Ok(Some(source));
+    }
+
+    if let Some((parent_path, _)) = parent_package {
+        for virtual_root in links_roots {
+            if parent_path.starts_with(virtual_root) {
+                let root_dir = open_tarball_source_root(virtual_root)?;
+                if let Some(source) = resolve_dependency_candidate(
+                    &root_dir,
+                    virtual_root,
+                    project_source_dir,
+                    name,
+                    canonical_project_root,
+                    links_roots,
+                    false,
+                )? {
+                    return Ok(Some(source));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn enclosing_virtual_store_entry_dir<'a>(
+    parent_path: &'a Path,
+    canonical_project_root: &Path,
+    links_roots: &[PathBuf],
+) -> Option<&'a Path> {
+    let mut cursor = parent_path.parent()?;
+    while let Some(file_name) = cursor.file_name() {
+        if file_name == std::ffi::OsStr::new("node_modules") {
+            let entry_dir = cursor.parent()?;
+            if entry_dir == canonical_project_root {
+                return None;
+            }
+            let in_links_root = links_roots
+                .iter()
+                .any(|root| entry_dir.starts_with(root) && entry_dir != root.as_path());
+            let in_wrappers = entry_dir
+                .strip_prefix(canonical_project_root)
+                .is_ok_and(|rel| rel.starts_with(Path::new(".lpm/wrappers")));
+            if in_links_root || in_wrappers {
+                return Some(entry_dir);
+            }
+            return None;
+        }
+        cursor = cursor.parent()?;
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9557,6 +9629,63 @@ mod tests {
         assert!(
             !files.iter().any(|f| f.path == "unlisted.js"),
             "files: [\"/\"] must not widen to matching every file: {files:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_dependencies_resolve_transitive_siblings_from_project_virtual_store() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+        let parent_entry = vstore.join("parent@1.0.0/node_modules");
+        let child_entry = vstore.join("child@1.0.0/node_modules");
+        std::fs::create_dir_all(parent_entry.join("parent")).unwrap();
+        std::fs::create_dir_all(child_entry.join("child")).unwrap();
+
+        std::fs::write(
+            parent_entry.join("parent/package.json"),
+            r#"{"name":"parent","version":"1.0.0","dependencies":{"child":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(parent_entry.join("parent/index.js"), "require('child');\n").unwrap();
+        std::fs::write(
+            child_entry.join("child/package.json"),
+            r#"{"name":"child","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(child_entry.join("child/index.js"), "module.exports = 42;\n").unwrap();
+
+        symlink(
+            "../../child@1.0.0/node_modules/child",
+            parent_entry.join("child"),
+        )
+        .unwrap();
+        symlink(".lpm/parent@1.0.0/node_modules/parent", nm.join("parent")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "parent": "^1.0.0" },
+            "bundledDependencies": ["parent"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        let mut files = Vec::new();
+        collect_bundled_dependencies(&source, &pkg, &root_canon, &mut files).unwrap();
+
+        let archive_paths: Vec<&str> = files.iter().map(|f| f.archive_path.as_str()).collect();
+        assert!(
+            archive_paths.contains(&"node_modules/parent/index.js"),
+            "expected direct bundled dep in tarball: {archive_paths:?}"
+        );
+        assert!(
+            archive_paths.contains(&"node_modules/parent/node_modules/child/index.js"),
+            "expected transitive sibling dep from virtual store in tarball: {archive_paths:?}"
         );
     }
 }
