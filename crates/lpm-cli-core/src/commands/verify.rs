@@ -255,6 +255,7 @@ fn normalize_display_path(path: &Path) -> String {
 }
 
 pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
+    lpm_runner::shell::set_strict_scrub_env(false);
     let total_start = Instant::now();
     let workspace = lpm_workspace::discover_workspace(cwd)
         .map_err(|error| LpmError::Workspace(error.to_string()))?;

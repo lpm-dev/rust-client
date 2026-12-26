@@ -72,14 +72,23 @@ pub(crate) fn strip_inherited_env_hooks(cmd: &mut Command) {
 pub fn inherited_child_env_with_policy(
     policy: ChildEnvPolicy,
 ) -> HashMap<std::ffi::OsString, std::ffi::OsString> {
-    let strip_ts_node_options = lpm_common::child_env::has_lpm_ts_runtime_env();
     std::env::vars_os()
-        .filter(|(key, _)| {
-            if strip_ts_node_options && key.as_encoded_bytes().eq_ignore_ascii_case(b"NODE_OPTIONS")
-            {
-                return false;
+        .filter_map(|(key, value)| {
+            if lpm_common::child_env::inherited_env_key_is_stripped_with_policy(&key, policy) {
+                return None;
             }
-            !lpm_common::child_env::inherited_env_key_is_stripped_with_policy(key, policy)
+            if policy == ChildEnvPolicy::ProjectCommand
+                && key.as_encoded_bytes().eq_ignore_ascii_case(b"NODE_OPTIONS")
+            {
+                return match lpm_common::child_env::sanitize_inherited_node_options(&value) {
+                    lpm_common::child_env::SanitizedNodeOptions::Unchanged => Some((key, value)),
+                    lpm_common::child_env::SanitizedNodeOptions::Remove => None,
+                    lpm_common::child_env::SanitizedNodeOptions::Replace(cleaned) => {
+                        Some((key, std::ffi::OsString::from(cleaned)))
+                    }
+                };
+            }
+            Some((key, value))
         })
         .collect()
 }
@@ -3417,6 +3426,47 @@ mod tests {
             result.stdout.contains("NO=--require=./project-allowed"),
             "project-supplied envs map must overwrite the scrub: {}",
             result.stdout
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_child_env_with_project_command_keeps_user_node_options_and_strips_lpm_ts_loader() {
+        const SUB_CHILD: &str = "LPM_TEST_SHELL_SELECTIVE_NODE_OPTIONS";
+        if std::env::var_os(SUB_CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shell::tests::inherited_child_env_with_project_command_keeps_user_node_options_and_strips_lpm_ts_loader",
+                    "--nocapture",
+                ])
+                .env(SUB_CHILD, "1")
+                .env("LPM_TS_RUNTIME_TRACE", "1")
+                .env(
+                    "NODE_OPTIONS",
+                    r#"--max-old-space-size=1234 --disable-warning=ExperimentalWarning --require="/cache/lpm-ts-runtime-loader.cjs""#,
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let inherited = inherited_child_env_with_policy(ChildEnvPolicy::ProjectCommand);
+        assert_eq!(
+            inherited
+                .get(std::ffi::OsStr::new("NODE_OPTIONS"))
+                .and_then(|v| v.to_str()),
+            Some("--max-old-space-size=1234")
+        );
+        assert!(
+            !inherited.contains_key(std::ffi::OsStr::new("LPM_TS_RUNTIME_TRACE")),
+            "LPM_TS_RUNTIME_TRACE must be stripped from inherited env"
         );
     }
 

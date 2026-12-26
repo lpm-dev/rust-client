@@ -535,9 +535,9 @@ fn compute_non_fs_contract_digest(
     };
     hash_field(&mut hasher, b"non-fs-contract-v1");
     if lpm_runner::shell::active_child_env_policy()
-        == lpm_common::child_env::ChildEnvPolicy::StrictScrub
+        == lpm_common::child_env::ChildEnvPolicy::ProjectCommand
     {
-        hash_field(&mut hasher, b"strict-scrub-env");
+        hash_field(&mut hasher, b"project-command-env");
     }
     hash_field(&mut hasher, command.as_bytes());
     hasher.update((extra_args.len() as u64).to_le_bytes());
@@ -1059,9 +1059,9 @@ fn evaluate_non_fs_cache_contract(
         task_config.canonical_cache_identity_json(),
     ));
     if lpm_runner::shell::active_child_env_policy()
-        == lpm_common::child_env::ChildEnvPolicy::StrictScrub
+        == lpm_common::child_env::ChildEnvPolicy::ProjectCommand
     {
-        dependency_pairs.push(("lpm-child-env-policy:v1".into(), "strict-scrub".into()));
+        dependency_pairs.push(("lpm-child-env-policy:v1".into(), "project-command".into()));
     }
 
     let non_fs_contract_digest = compute_non_fs_contract_digest(
@@ -2433,6 +2433,88 @@ mod tests {
         assert_eq!(
             ctx_a.cache_key, ctx_b.cache_key,
             "per-run LPM_DEPS_VERIFIED / LPM_PM_POLICY_WARNED markers must not split task cache keys"
+        );
+    }
+
+    #[test]
+    fn task_cache_key_attaches_policy_marker_to_project_command_and_omits_it_under_strict_scrub() {
+        struct PolicyGuard(bool);
+        impl Drop for PolicyGuard {
+            fn drop(&mut self) {
+                lpm_runner::shell::set_strict_scrub_env(self.0);
+            }
+        }
+
+        let _env_lock = crate::test_env::ScopedEnv::set(std::iter::empty::<(
+            &'static str,
+            std::ffi::OsString,
+        )>());
+        let _policy_guard = PolicyGuard(
+            lpm_runner::shell::active_child_env_policy()
+                == lpm_common::child_env::ChildEnvPolicy::StrictScrub,
+        );
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"cache-policy-test","version":"1.0.0","scripts":{"build":"echo ok"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("lpm.json"),
+            r#"{"tasks":{"build":{"cache":true,"cacheEnv":[],"outputs":["dist/**"],"inputs":["package.json"]}}}"#,
+        )
+        .unwrap();
+        let hint = lpm_runner::bin_path::ManagedRuntimeHint::default();
+
+        lpm_runner::shell::set_strict_scrub_env(true);
+        let strict_contract = evaluate_non_fs_cache_contract(
+            project.path(),
+            None,
+            &[],
+            "build",
+            None,
+            &[],
+            &hint,
+            None,
+            CommandPreference::PackageScript,
+            false,
+        )
+        .unwrap()
+        .expect("strict contract");
+        assert!(
+            !strict_contract
+                .dependency_pairs
+                .iter()
+                .any(|(k, _)| k == "lpm-child-env-policy:v1"),
+            "StrictScrub must omit policy marker so legacy strict cache entries remain reusable"
+        );
+
+        lpm_runner::shell::set_strict_scrub_env(false);
+        let relaxed_contract = evaluate_non_fs_cache_contract(
+            project.path(),
+            None,
+            &[],
+            "build",
+            None,
+            &[],
+            &hint,
+            None,
+            CommandPreference::PackageScript,
+            false,
+        )
+        .unwrap()
+        .expect("relaxed contract");
+        assert!(
+            relaxed_contract
+                .dependency_pairs
+                .iter()
+                .any(|(k, v)| { k == "lpm-child-env-policy:v1" && v == "project-command" }),
+            "ProjectCommand must attach policy marker so relaxed runs never collide with legacy strict entries"
+        );
+        assert_ne!(
+            strict_contract.non_fs_contract_digest, relaxed_contract.non_fs_contract_digest,
+            "StrictScrub and ProjectCommand non-fs contract digests must differ"
         );
     }
 }

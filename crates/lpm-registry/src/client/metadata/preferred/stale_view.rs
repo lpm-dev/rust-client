@@ -24,6 +24,7 @@ impl RegistryClient {
         let mutations = Arc::clone(&self.metadata_cache_mutations);
         let target_name = name.to_owned();
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
+        let force_revalidate = self.force_revalidate_metadata;
         tokio::task::spawn_blocking(move || {
             let open = |path: &Option<std::path::PathBuf>| {
                 path.as_deref()
@@ -33,14 +34,15 @@ impl RegistryClient {
             let complete = open(&complete_path);
             let latest = open(&latest_path);
             // Any usable entry answers demand's own fetch at once.
-            if [&preferred, &complete, &latest]
-                .into_iter()
-                .flatten()
-                .any(|entry| {
-                    entry
-                        .effective_remaining_freshness(prefer_offline_max_staleness)
-                        .is_some()
-                })
+            if !force_revalidate
+                && [&preferred, &complete, &latest]
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry
+                            .effective_remaining_freshness(prefer_offline_max_staleness)
+                            .is_some()
+                    })
             {
                 return None;
             }

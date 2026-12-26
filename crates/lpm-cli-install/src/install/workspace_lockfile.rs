@@ -2986,17 +2986,26 @@ pub(super) fn with_existing_workspace_packages<R>(
     fallback_path: &Path,
     inspect: impl FnOnce(&[&lpm_lockfile::LockedPackage]) -> R,
 ) -> Option<R> {
+    fn collect_packages(lockfile: &lpm_lockfile::Lockfile) -> Vec<&lpm_lockfile::LockedPackage> {
+        lockfile
+            .packages
+            .iter()
+            .chain(lockfile.workspace_packages.values())
+            .collect()
+    }
     let mut inspect = Some(inspect);
     if let Ok(result) = ACTIVE_TARGET.try_with(|target| {
         let existing = target.coordinator.existing.as_ref()?;
-        let lockfile = existing.as_lockfile();
+        let packages = collect_packages(existing.as_lockfile());
         let inspect = inspect.take().expect("inspect closure available");
-        let packages: Vec<&lpm_lockfile::LockedPackage> = if !lockfile.workspace_packages.is_empty()
-        {
-            lockfile.workspace_packages.values().collect()
-        } else {
-            lockfile.packages.iter().collect()
-        };
+        Some(inspect(&packages))
+    }) {
+        return result;
+    }
+    if let Ok(result) = ACTIVE_TRANSACTION.try_with(|transaction| {
+        let existing = transaction.coordinator.existing.as_ref()?;
+        let packages = collect_packages(existing.as_lockfile());
+        let inspect = inspect.take().expect("inspect closure available");
         Some(inspect(&packages))
     }) {
         return result;
@@ -3007,11 +3016,7 @@ pub(super) fn with_existing_workspace_packages<R>(
     } else {
         lpm_lockfile::Lockfile::read_shared(fallback_path).ok()?
     };
-    let packages: Vec<&lpm_lockfile::LockedPackage> = if !lockfile.workspace_packages.is_empty() {
-        lockfile.workspace_packages.values().collect()
-    } else {
-        lockfile.packages.iter().collect()
-    };
+    let packages = collect_packages(&lockfile);
     Some(inspect(&packages))
 }
 

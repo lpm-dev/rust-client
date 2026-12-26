@@ -345,6 +345,9 @@ pub(crate) struct BenchArgs {
     /// Skip checking whether installed dependencies are up to date before running benchmarks.
     #[arg(long)]
     pub(crate) no_verify_deps: bool,
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long)]
+    pub(crate) scrub_env: bool,
     /// Limit concurrently running workspace packages.
     #[arg(
         long = "workspace-concurrency",

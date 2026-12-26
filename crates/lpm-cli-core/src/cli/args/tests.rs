@@ -1545,6 +1545,21 @@ fn bench_workspace_concurrency_flag_parses() {
 }
 
 #[test]
+fn bench_scrub_env_flag_parses_and_defaults_to_false() {
+    let default_cli = Cli::try_parse_from(["lpm", "bench"]).unwrap();
+    match default_cli.command.expect("bench parse missing subcommand") {
+        Commands::Bench(boxed) => assert!(!boxed.scrub_env),
+        _ => panic!("expected Bench command"),
+    }
+
+    let strict_cli = Cli::try_parse_from(["lpm", "bench", "--scrub-env"]).unwrap();
+    match strict_cli.command.expect("bench parse missing subcommand") {
+        Commands::Bench(boxed) => assert!(boxed.scrub_env),
+        _ => panic!("expected Bench command"),
+    }
+}
+
+#[test]
 fn test_and_bench_workspace_concurrency_require_a_workspace_selection() {
     for command in ["test", "bench"] {
         let error = Cli::try_parse_from(["lpm", command, "--workspace-concurrency", "2"])

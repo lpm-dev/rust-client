@@ -153,6 +153,7 @@ pub(super) struct FetchedMetadata {
     pub(super) info: Arc<CachedPackageInfo>,
     pub(super) shared_fact: Option<Arc<CachedPackageInfo>>,
     pub(super) latest_version: Option<NpmVersion>,
+    pub(super) refused_exact_version: Option<String>,
 }
 
 pub(super) type FetchResult = Result<FetchedMetadata, ResolveError>;
@@ -1459,6 +1460,7 @@ pub(super) fn parse_borrowed_fetched_metadata(
         shared_fact: Some(Arc::clone(&info)),
         info,
         latest_version,
+        refused_exact_version: None,
     }
 }
 
@@ -1502,6 +1504,7 @@ fn parse_fetched_metadata_with_cache_completeness(
         shared_fact: Some(Arc::clone(&info)),
         info,
         latest_version,
+        refused_exact_version: None,
     }
 }
 
@@ -1557,6 +1560,7 @@ fn fetched_metadata_from_arc(
         info,
         shared_fact: None,
         latest_version,
+        refused_exact_version: None,
     }
 }
 
@@ -1823,6 +1827,7 @@ async fn hydrate_cached_manifest_for_edge_inner(
             latest_version: info.latest_version.clone(),
             info,
             shared_fact: None,
+            refused_exact_version: None,
         });
     }
     if !needs_trust && !(revalidate_full_metadata && client.prefer_offline()) {
@@ -2424,7 +2429,16 @@ pub(super) fn complete_metadata_fetch(
                 info,
                 shared_fact,
                 latest_version,
+                refused_exact_version,
             } = fetched;
+            if let Some(refused) = refused_exact_version
+                && let Ok(version) = NpmVersion::parse(&refused)
+            {
+                completion
+                    .state
+                    .refused_exact_versions
+                    .insert((canonical.clone(), version));
+            }
             publish_direct_base_fact(
                 completion.shared_fact_cache,
                 completion.route_table,
@@ -2498,6 +2512,14 @@ pub(super) fn complete_metadata_fetch(
                         }
                     )
                 });
+                if let Some(version) = refused_version
+                    && let Ok(parsed) = NpmVersion::parse(version)
+                {
+                    completion
+                        .state
+                        .refused_exact_versions
+                        .insert((canonical, parsed));
+                }
                 let mut waiting_ranges = Vec::new();
                 for edge in edges {
                     if let Some(version) = refused_version

@@ -567,12 +567,13 @@ fn process_edge_inner(
         Some(selection) => selection,
         None => {
             let prefer_lowest = edge_prefers_lowest(edge, state);
-            let version = match find_best_version_with_policy_for_edge(
+            let version = match super::version::find_best_version_with_policy_for_edge_excluding(
                 &edge.canonical,
                 info,
                 &edge.range,
                 &state.policy,
                 prefer_lowest,
+                &state.refused_exact_versions,
             ) {
                 VersionPick::Picked(v) => v,
                 VersionPick::NoSatisfying => {

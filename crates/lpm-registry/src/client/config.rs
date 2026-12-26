@@ -560,6 +560,7 @@ impl RegistryClient {
             worker_metadata_http3_enabled: Self::worker_metadata_http3_enabled_from_env(),
             worker_metadata_http3_client: Arc::new(tokio::sync::Mutex::new(None)),
             prefer_offline_max_staleness: None,
+            force_revalidate_metadata: false,
         }
     }
 
@@ -1215,6 +1216,7 @@ impl RegistryClient {
             u8::from(self.metadata_memory_cache.is_some()),
             u8::from(self.worker_metadata_http3_enabled),
             u8::from(self.synchronous_cache_writes),
+            u8::from(self.force_revalidate_metadata),
         ]);
         match self.prefer_offline_max_staleness {
             Some(window) => {
@@ -1287,7 +1289,38 @@ impl RegistryClient {
             worker_metadata_http3_enabled: self.worker_metadata_http3_enabled,
             worker_metadata_http3_client: Arc::clone(&self.worker_metadata_http3_client),
             prefer_offline_max_staleness: self.prefer_offline_max_staleness,
+            force_revalidate_metadata: self.force_revalidate_metadata,
         }
+    }
+
+    /// Enable or disable forced conditional revalidation for disk metadata
+    /// cache reads. When enabled, cached entries are treated as TTL-expired on
+    /// read so the client sends conditional validators and writes updated
+    /// metadata back to disk. Changing the flag detaches command-scoped memory
+    /// and history caches so sibling clients stay isolated.
+    pub fn with_force_revalidate_metadata(mut self, enabled: bool) -> Self {
+        let clears_prefer_offline = enabled && self.prefer_offline_max_staleness.is_some();
+        if self.force_revalidate_metadata != enabled || clears_prefer_offline {
+            self.history_cache = Arc::new(super::history_cache::HistoryCache::default());
+            if self.metadata_memory_cache.is_some() {
+                self.metadata_memory_cache = Some(Arc::new(std::sync::Mutex::new(HashMap::new())));
+            }
+            if self.release_time_memory_cache.is_some() {
+                self.release_time_memory_cache =
+                    Some(Arc::new(std::sync::Mutex::new(HashMap::new())));
+            }
+        }
+        self.force_revalidate_metadata = enabled;
+        if enabled {
+            self.prefer_offline_max_staleness = None;
+        }
+        self
+    }
+
+    /// Whether disk metadata cache entries are treated as TTL-expired on read
+    /// so conditional revalidation always runs.
+    pub fn force_revalidate_metadata(&self) -> bool {
+        self.force_revalidate_metadata
     }
 
     /// Enable or disable bounded stale-cache preference for `UseFresh` metadata lookups.
@@ -1306,7 +1339,11 @@ impl RegistryClient {
         max_staleness: Option<std::time::Duration>,
     ) -> Self {
         let normalized = max_staleness.filter(|window| !window.is_zero());
-        if self.prefer_offline_max_staleness != normalized {
+        let clears_force_revalidate = normalized.is_some() && self.force_revalidate_metadata;
+        if self.prefer_offline_max_staleness != normalized || clears_force_revalidate {
+            if clears_force_revalidate {
+                self.history_cache = Arc::new(super::history_cache::HistoryCache::default());
+            }
             if self.metadata_memory_cache.is_some() {
                 self.metadata_memory_cache = Some(Arc::new(std::sync::Mutex::new(HashMap::new())));
             }
@@ -1316,6 +1353,9 @@ impl RegistryClient {
             }
         }
         self.prefer_offline_max_staleness = normalized;
+        if normalized.is_some() {
+            self.force_revalidate_metadata = false;
+        }
         self
     }
 

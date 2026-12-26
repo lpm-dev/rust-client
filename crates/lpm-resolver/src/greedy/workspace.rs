@@ -2015,6 +2015,9 @@ fn select_union_peer_candidate<'a>(
             .iter()
             .any(|requirement| info.range_satisfies(&requirement.2, latest))
     });
+    let preserve_deprecated_latest = requirements
+        .iter()
+        .any(|requirement| requirement.2.is_latest_tag());
     // Versions known from partial metadata can be chosen only where nothing
     // the history holds could rank above them or change what's allowed.
     let policy_allows_partial = !policy.trust_policy_applies_to_package(&canonical_key)
@@ -2039,10 +2042,13 @@ fn select_union_peer_candidate<'a>(
                     .find(|version| satisfies(reqs, version) && accept(version))
                     .is_some_and(|top| info.contains_version(top) && usable(top))
             });
-        let registry_version =
-            find_union_registry_version(info, preferred_locked, preferred_latest, |version| {
-                satisfies(reqs, version) && usable(version) && accept(version)
-            });
+        let registry_version = find_union_registry_version(
+            info,
+            preferred_locked,
+            preferred_latest,
+            preserve_deprecated_latest,
+            |version| satisfies(reqs, version) && usable(version) && accept(version),
+        );
         if partial
             && ((!known_versions_settle && !preferred_settles_tier) || registry_version.is_none())
         {
@@ -2053,21 +2059,28 @@ fn select_union_peer_candidate<'a>(
         }
     }
     let mut best = None::<(&crate::NpmVersion, usize)>;
-    for_each_union_registry_version(info, preferred_locked, preferred_latest, |candidate| {
-        if !usable(candidate) {
-            return;
-        }
-        let hits = required
-            .iter()
-            .filter(|requirement| info.range_satisfies(&requirement.2, candidate))
-            .count();
-        if hits == 0 {
-            return;
-        }
-        if best.as_ref().is_none_or(|(_, best_hits)| hits > *best_hits) {
-            best = Some((candidate, hits));
-        }
-    });
+    let _ = for_each_union_registry_version(
+        info,
+        preferred_locked,
+        preferred_latest,
+        preserve_deprecated_latest,
+        |candidate| {
+            if !usable(candidate) {
+                return std::ops::ControlFlow::<()>::Continue(());
+            }
+            let hits = required
+                .iter()
+                .filter(|requirement| info.range_satisfies(&requirement.2, candidate))
+                .count();
+            if hits == 0 {
+                return std::ops::ControlFlow::Continue(());
+            }
+            if best.as_ref().is_none_or(|(_, best_hits)| hits > *best_hits) {
+                best = Some((candidate, hits));
+            }
+            std::ops::ControlFlow::Continue(())
+        },
+    );
     match best {
         Some((version, _)) => UnionPeerCandidate::Selected {
             version: version.to_string(),
@@ -2085,27 +2098,38 @@ fn find_union_registry_version<'a>(
     info: &'a CachedPackageInfo,
     preferred_locked: Option<&'a [crate::NpmVersion]>,
     preferred_latest: Option<&'a crate::NpmVersion>,
+    preserve_deprecated_latest: bool,
     mut pred: impl FnMut(&crate::NpmVersion) -> bool,
 ) -> Option<&'a crate::NpmVersion> {
-    let mut found = None;
-    for_each_union_registry_version(info, preferred_locked, preferred_latest, |candidate| {
-        if found.is_none() && pred(candidate) {
-            found = Some(candidate);
-        }
-    });
-    found
+    match for_each_union_registry_version(
+        info,
+        preferred_locked,
+        preferred_latest,
+        preserve_deprecated_latest,
+        |candidate| {
+            if pred(candidate) {
+                std::ops::ControlFlow::Break(candidate)
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        },
+    ) {
+        std::ops::ControlFlow::Break(found) => Some(found),
+        std::ops::ControlFlow::Continue(()) => None,
+    }
 }
 
-fn for_each_union_registry_version<'a>(
+fn for_each_union_registry_version<'a, B>(
     info: &'a CachedPackageInfo,
     preferred_locked: Option<&'a [crate::NpmVersion]>,
     preferred_latest: Option<&'a crate::NpmVersion>,
-    mut visit: impl FnMut(&'a crate::NpmVersion),
-) {
+    preserve_deprecated_latest: bool,
+    mut visit: impl FnMut(&'a crate::NpmVersion) -> std::ops::ControlFlow<B>,
+) -> std::ops::ControlFlow<B> {
     if let Some(preferred) = preferred_locked {
         for candidate in preferred {
             if info.contains_version(candidate) {
-                visit(candidate);
+                visit(candidate)?;
             }
         }
     }
@@ -2116,32 +2140,37 @@ fn for_each_union_registry_version<'a>(
         if let Some(latest) = preferred_latest
             && !already_preferred(latest)
         {
-            visit(latest);
+            visit(latest)?;
         }
         for candidate in info.versions.iter() {
             if preferred_latest != Some(candidate) && !already_preferred(candidate) {
-                visit(candidate);
+                visit(candidate)?;
             }
         }
-        return;
+        return std::ops::ControlFlow::Continue(());
     }
+    let is_demoted_deprecated = |candidate: &crate::NpmVersion| {
+        info.is_version_deprecated(candidate)
+            && !(preserve_deprecated_latest && preferred_latest == Some(candidate))
+    };
     // Non-deprecated versions first, deprecated versions as fallback.
     for pass_deprecated in [false, true] {
         if let Some(latest) = preferred_latest
             && !already_preferred(latest)
-            && info.is_version_deprecated(latest) == pass_deprecated
+            && is_demoted_deprecated(latest) == pass_deprecated
         {
-            visit(latest);
+            visit(latest)?;
         }
         for candidate in info.versions.iter() {
             if preferred_latest != Some(candidate)
                 && !already_preferred(candidate)
-                && info.is_version_deprecated(candidate) == pass_deprecated
+                && is_demoted_deprecated(candidate) == pass_deprecated
             {
-                visit(candidate);
+                visit(candidate)?;
             }
         }
     }
+    std::ops::ControlFlow::Continue(())
 }
 
 fn normalize_peer_bindings(
@@ -4514,5 +4543,54 @@ mod tests {
         // app's edge in the final union selects 1.7.0; importer A must be re-projected
         // from the final union rather than keeping its stale pass-0 edge to 1.0.0.
         assert_eq!(app_runtime_pkg.version.to_string(), "1.7.0");
+    }
+
+    #[test]
+    fn find_union_registry_version_preserves_explicit_latest_and_short_circuits_on_first_match() {
+        let meta: lpm_registry::PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "peer-pkg",
+            "dist-tags": { "latest": "3.0.0" },
+            "versions": {
+                "1.0.0": { "name": "peer-pkg", "version": "1.0.0", "dependencies": {} },
+                "2.0.0": { "name": "peer-pkg", "version": "2.0.0", "dependencies": {} },
+                "3.0.0": {
+                    "name": "peer-pkg",
+                    "version": "3.0.0",
+                    "deprecated": "use replacement",
+                    "dependencies": {}
+                }
+            }
+        }))
+        .unwrap();
+        let info = crate::provider::parse_owned_metadata_to_cache_info(meta);
+        let latest = info.latest_version.as_ref();
+
+        let mut range_evals = 0usize;
+        let range_pick = find_union_registry_version(&info, None, latest, false, |_| {
+            range_evals += 1;
+            true
+        });
+        assert_eq!(
+            range_pick.map(ToString::to_string).as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            range_evals, 1,
+            "find_union_registry_version must short-circuit on the first matching candidate"
+        );
+
+        let mut latest_evals = 0usize;
+        let latest_pick = find_union_registry_version(&info, None, latest, true, |_| {
+            latest_evals += 1;
+            true
+        });
+        assert_eq!(
+            latest_pick.map(ToString::to_string).as_deref(),
+            Some("3.0.0")
+        );
+        assert_eq!(
+            latest_evals, 1,
+            "explicit latest dist-tag must pick deprecated latest on the very first check"
+        );
     }
 }

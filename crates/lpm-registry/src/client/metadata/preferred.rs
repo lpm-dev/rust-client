@@ -17,10 +17,28 @@ struct PreferredCoverageHeader {
 }
 
 #[derive(serde::Deserialize)]
+struct PreferredCoverageVersion {
+    #[serde(default)]
+    deprecated: Option<serde_json::Value>,
+}
+
+impl PreferredCoverageVersion {
+    fn is_deprecated(&self) -> bool {
+        match self.deprecated.as_ref() {
+            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+            Some(serde_json::Value::Bool(b)) => *b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
 struct PreferredCoverageMetadata {
     name: String,
     #[serde(default, rename = "dist-tags")]
     dist_tags: HashMap<String, String>,
+    #[serde(default)]
+    versions: HashMap<String, PreferredCoverageVersion>,
 }
 
 pub(super) enum StalePreferredCoverage {
@@ -54,6 +72,13 @@ pub(super) fn read_stale_preferred_coverage_from_entry(
             .metadata
             .dist_tags
             .get("latest")
+            .filter(|latest| {
+                header
+                    .metadata
+                    .versions
+                    .get(*latest)
+                    .is_some_and(|version| !version.is_deprecated())
+            })
             .cloned()
             .map(StalePreferredCoverage::LatestOnly)
     }
@@ -114,11 +139,14 @@ impl PreferredMetadata {
 
     fn covers(&self, accepts: &impl Fn(&str) -> bool) -> bool {
         self.versions_complete
-            || self
-                .metadata
-                .dist_tags
-                .get("latest")
-                .is_some_and(|latest| accepts(latest))
+            || self.metadata.dist_tags.get("latest").is_some_and(|latest| {
+                accepts(latest)
+                    && self
+                        .metadata
+                        .versions
+                        .get(latest)
+                        .is_some_and(|manifest| !manifest.is_deprecated())
+            })
     }
 }
 
@@ -519,7 +547,10 @@ fn parse_preferred(
     ) {
         let manifest: VersionMetadata =
             serde_json::from_str::<resolver_cache::ResolverVersion>(record.get())?.0;
-        if manifest.name != name || manifest.version != version {
+        if manifest.name != name
+            || manifest.version != version
+            || (version == latest && manifest.is_deprecated())
+        {
             return full(
                 raw_fallback,
                 parsed_name,
@@ -593,9 +624,20 @@ impl<P: MetadataProjection> CachedHistory<P> {
         versions_complete: bool,
         source: Option<ProjectionSource>,
     ) -> Self {
+        let latest = metadata
+            .dist_tags
+            .get("latest")
+            .filter(|latest| {
+                versions_complete
+                    || metadata
+                        .versions
+                        .get(*latest)
+                        .is_some_and(|manifest| !manifest.is_deprecated())
+            })
+            .cloned();
         let facts = ProjectionFacts {
             versions_complete,
-            latest: metadata.dist_tags.get("latest").cloned(),
+            latest,
         };
         let projection = source.and_then(|source| source.slot::<P>(facts.clone()));
         Self {
@@ -2851,5 +2893,165 @@ mod tests {
         let doc = seed.deserialize(&mut de).unwrap();
         assert_eq!(doc.name, "pkg");
         assert!(doc.versions.contains_key("2.0.0"));
+    }
+
+    #[test]
+    fn parse_preferred_falls_back_to_complete_history_when_latest_is_deprecated() {
+        let raw = serde_json::json!({
+            "name": "pkg",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.0.0": { "name": "pkg", "version": "1.0.0", "dependencies": {} },
+                "2.0.0": {
+                    "name": "pkg",
+                    "version": "2.0.0",
+                    "deprecated": "use another package",
+                    "dependencies": {}
+                }
+            }
+        });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        let parsed = parse_preferred(&bytes, "pkg", &|_| true).unwrap();
+        assert!(
+            parsed.versions_complete,
+            "deprecated latest must fall back to complete history instead of writing a deprecated-only partial record"
+        );
+        assert!(parsed.metadata.versions.contains_key("1.0.0"));
+        assert!(parsed.metadata.versions.contains_key("2.0.0"));
+    }
+
+    #[test]
+    fn preferred_metadata_covers_rejects_deprecated_latest_in_partial_record() {
+        let metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "pkg",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "2.0.0": {
+                    "name": "pkg",
+                    "version": "2.0.0",
+                    "deprecated": "deprecated release",
+                    "dependencies": {}
+                }
+            }
+        }))
+        .unwrap();
+        let partial = PreferredMetadata {
+            metadata: metadata.clone(),
+            versions_complete: false,
+        };
+        assert!(
+            !partial.covers(&|_| true),
+            "partial preferred record whose latest is deprecated must not cover range queries"
+        );
+        let cached_history = CachedHistory::<NoProjection>::document(metadata, false, None);
+        assert!(
+            !cached_history.covers(&|_| true),
+            "CachedHistory built from a deprecated-only partial record must not cover range queries"
+        );
+    }
+
+    #[tokio::test]
+    async fn force_revalidate_metadata_revalidates_within_ttl_sends_etag_and_updates_disk_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_for_mock = Arc::clone(&phase);
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(move |req: &wiremock::Request| {
+                let inm = req
+                    .headers
+                    .get("if-none-match")
+                    .and_then(|v| v.to_str().ok());
+                match phase_for_mock.load(Ordering::SeqCst) {
+                    0 => ResponseTemplate::new(200)
+                        .insert_header("etag", "\"v1\"")
+                        .insert_header("cache-control", "public, max-age=300")
+                        .set_body_json(serde_json::json!({
+                            "name": "pkg",
+                            "dist-tags": { "latest": "1.0.0" },
+                            "versions": {
+                                "1.0.0": { "name": "pkg", "version": "1.0.0", "dependencies": {} }
+                            }
+                        })),
+                    1 => {
+                        assert_eq!(inm, Some("\"v1\""));
+                        ResponseTemplate::new(304)
+                            .insert_header("etag", "\"v1\"")
+                            .insert_header("cache-control", "public, max-age=300")
+                    }
+                    _ => {
+                        assert_eq!(inm, Some("\"v1\""));
+                        ResponseTemplate::new(200)
+                            .insert_header("etag", "\"v2\"")
+                            .insert_header("cache-control", "public, max-age=300")
+                            .set_body_json(serde_json::json!({
+                                "name": "pkg",
+                                "dist-tags": { "latest": "1.1.0" },
+                                "versions": {
+                                    "1.0.0": { "name": "pkg", "version": "1.0.0", "dependencies": {} },
+                                    "1.1.0": { "name": "pkg", "version": "1.1.0", "dependencies": {} }
+                                }
+                            }))
+                    }
+                }
+            })
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let cache = tempfile::tempdir().unwrap();
+        let normal = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true);
+
+        let initial = normal.get_npm_metadata_direct("pkg").await.unwrap();
+        assert_eq!(
+            initial.dist_tags.get("latest").map(String::as_str),
+            Some("1.0.0")
+        );
+
+        // Within TTL, force-revalidate still sends conditional ETag and accepts 304.
+        phase.store(1, Ordering::SeqCst);
+        let revalidating = normal
+            .clone_with_config()
+            .with_force_revalidate_metadata(true);
+        let revalidated = revalidating.get_npm_metadata_direct("pkg").await.unwrap();
+        assert_eq!(
+            revalidated.dist_tags.get("latest").map(String::as_str),
+            Some("1.0.0")
+        );
+
+        // Once upstream publishes 1.1.0, force-revalidate fetches 1.1.0 and writes it to disk.
+        phase.store(2, Ordering::SeqCst);
+        let updated = revalidating.get_npm_metadata_direct("pkg").await.unwrap();
+        assert_eq!(
+            updated.dist_tags.get("latest").map(String::as_str),
+            Some("1.1.0")
+        );
+
+        // Subsequent normal and --prefer-offline clients must observe 1.1.0 from disk with zero HTTP calls.
+        let followup = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()));
+        let from_cache = followup.get_npm_metadata_direct("pkg").await.unwrap();
+        assert_eq!(
+            from_cache.dist_tags.get("latest").map(String::as_str),
+            Some("1.1.0")
+        );
+        let prefer_offline = followup.clone_with_config().with_prefer_offline(true);
+        let from_prefer_offline = prefer_offline.get_npm_metadata_direct("pkg").await.unwrap();
+        assert_eq!(
+            from_prefer_offline
+                .dist_tags
+                .get("latest")
+                .map(String::as_str),
+            Some("1.1.0")
+        );
+        server.verify().await;
     }
 }

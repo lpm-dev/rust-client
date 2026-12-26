@@ -193,17 +193,160 @@ pub fn strip_inherited_credentials(cmd: &mut Command) {
     }
 }
 
-/// Whether the current process inherited any `LPM_TS_RUNTIME_*` variables from
-/// an outer LPM TypeScript runtime invocation. When true, nested child spawns
-/// must also strip `NODE_OPTIONS` so the outer `--require=<ts-loader>` does not
-/// start without its stripped `LPM_TS_RUNTIME_TRANSFORMER`.
-pub fn has_lpm_ts_runtime_env() -> bool {
-    std::env::vars_os().any(|(key, _)| {
-        let upper = key.as_encoded_bytes().to_ascii_uppercase();
-        STRIPPED_INHERITED_ENV_PREFIXES
-            .iter()
-            .any(|prefix| upper.starts_with(prefix.as_bytes()))
-    })
+/// Result of selectively removing LPM's own TypeScript runtime preload tokens
+/// from an inherited `NODE_OPTIONS` value while preserving user-specified flags.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SanitizedNodeOptions {
+    /// No LPM TS runtime loader token was present; preserve `NODE_OPTIONS` as-is.
+    Unchanged,
+    /// Only LPM's TS runtime loader tokens were present; remove `NODE_OPTIONS`.
+    Remove,
+    /// LPM's loader tokens were stripped and the remaining user flags are kept.
+    Replace(String),
+}
+
+fn is_lpm_ts_runtime_loader_path(spec: &str) -> bool {
+    let trimmed = spec.trim_matches(['"', '\'']);
+    let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    file_name.eq_ignore_ascii_case("lpm-ts-runtime-loader.cjs")
+        || file_name.eq_ignore_ascii_case("lpm_ts_runtime_loader.cjs")
+}
+
+struct NodeOptionsToken<'a> {
+    raw: &'a str,
+    unquoted: String,
+}
+
+fn tokenize_node_options(input: &str) -> Vec<NodeOptionsToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut chars = input.char_indices().peekable();
+    while let Some(&(idx, ch)) = chars.peek() {
+        if ch.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        let start = idx;
+        let mut end = idx;
+        let mut in_quote = false;
+        let mut unquoted = String::new();
+        while let Some(&(i, c)) = chars.peek() {
+            if !in_quote && c.is_ascii_whitespace() {
+                break;
+            }
+            chars.next();
+            end = i + c.len_utf8();
+            if in_quote {
+                if c == '\\' {
+                    if let Some(&(next_i, next_c)) = chars.peek() {
+                        chars.next();
+                        end = next_i + next_c.len_utf8();
+                        unquoted.push(next_c);
+                    } else {
+                        unquoted.push(c);
+                    }
+                } else if c == '"' {
+                    in_quote = false;
+                } else {
+                    unquoted.push(c);
+                }
+            } else if c == '"' {
+                in_quote = true;
+            } else {
+                unquoted.push(c);
+            }
+        }
+        tokens.push(NodeOptionsToken {
+            raw: &input[start..end],
+            unquoted,
+        });
+    }
+    tokens
+}
+
+fn token_is_lpm_loader_require_eq(unquoted: &str) -> bool {
+    if let Some(spec) = unquoted
+        .strip_prefix("--require=")
+        .or_else(|| unquoted.strip_prefix("-r="))
+    {
+        return is_lpm_ts_runtime_loader_path(spec);
+    }
+    false
+}
+
+/// Remove only LPM's own `--require=<...lpm-ts-runtime-loader.cjs>` (and its
+/// immediately preceding companion `--disable-warning=ExperimentalWarning`, if
+/// present) from an inherited `NODE_OPTIONS` value so nested child spawns do
+/// not fail without LPM's stripped `LPM_TS_RUNTIME_*` vars while keeping all
+/// user-specified `NODE_OPTIONS` flags intact.
+pub fn sanitize_inherited_node_options(raw: &OsStr) -> SanitizedNodeOptions {
+    let Some(text) = raw.to_str() else {
+        let lossy = raw.to_string_lossy().to_ascii_lowercase();
+        if lossy.contains("lpm-ts-runtime-loader.cjs")
+            || lossy.contains("lpm_ts_runtime_loader.cjs")
+        {
+            return SanitizedNodeOptions::Remove;
+        }
+        return SanitizedNodeOptions::Unchanged;
+    };
+    let tokens = tokenize_node_options(text);
+    if tokens.is_empty() {
+        return SanitizedNodeOptions::Unchanged;
+    }
+
+    let mut remove = vec![false; tokens.len()];
+    let mut removed_any = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let loader_span_end = if token_is_lpm_loader_require_eq(&tokens[i].unquoted) {
+            Some(i + 1)
+        } else if matches!(tokens[i].unquoted.as_str(), "--require" | "-r")
+            && i + 1 < tokens.len()
+            && is_lpm_ts_runtime_loader_path(&tokens[i + 1].unquoted)
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+
+        if let Some(span_end) = loader_span_end {
+            removed_any = true;
+            for flag in &mut remove[i..span_end] {
+                *flag = true;
+            }
+            if i >= 1
+                && !remove[i - 1]
+                && tokens[i - 1].unquoted == "--disable-warning=ExperimentalWarning"
+            {
+                remove[i - 1] = true;
+            } else if i >= 2
+                && !remove[i - 2]
+                && !remove[i - 1]
+                && tokens[i - 2].unquoted == "--disable-warning"
+                && tokens[i - 1].unquoted == "ExperimentalWarning"
+            {
+                remove[i - 2] = true;
+                remove[i - 1] = true;
+            }
+            i = span_end;
+        } else {
+            i += 1;
+        }
+    }
+
+    if !removed_any {
+        return SanitizedNodeOptions::Unchanged;
+    }
+
+    let kept: Vec<&str> = tokens
+        .iter()
+        .zip(remove.iter())
+        .filter_map(|(token, &is_removed)| (!is_removed).then_some(token.raw))
+        .collect();
+    if kept.is_empty() {
+        SanitizedNodeOptions::Remove
+    } else {
+        SanitizedNodeOptions::Replace(kept.join(" "))
+    }
 }
 
 /// Strip inherited env vars from `cmd` according to `policy` before spawn.
@@ -219,21 +362,22 @@ pub fn strip_inherited_env_with_policy(cmd: &mut Command, policy: ChildEnvPolicy
     {
         cmd.env_remove(pattern);
     }
-    let mut saw_ts_runtime_env = false;
-    for (key, _value) in std::env::vars_os() {
-        let upper = key.as_encoded_bytes().to_ascii_uppercase();
-        if STRIPPED_INHERITED_ENV_PREFIXES
-            .iter()
-            .any(|prefix| upper.starts_with(prefix.as_bytes()))
-        {
-            saw_ts_runtime_env = true;
-        }
+    for (key, value) in std::env::vars_os() {
         if inherited_env_key_is_stripped_with_policy(&key, policy) {
             cmd.env_remove(&key);
+        } else if policy == ChildEnvPolicy::ProjectCommand
+            && key.as_encoded_bytes().eq_ignore_ascii_case(b"NODE_OPTIONS")
+        {
+            match sanitize_inherited_node_options(&value) {
+                SanitizedNodeOptions::Unchanged => {}
+                SanitizedNodeOptions::Remove => {
+                    cmd.env_remove(&key);
+                }
+                SanitizedNodeOptions::Replace(cleaned) => {
+                    cmd.env(&key, cleaned);
+                }
+            }
         }
-    }
-    if saw_ts_runtime_env {
-        cmd.env_remove("NODE_OPTIONS");
     }
 }
 
@@ -300,6 +444,79 @@ mod tests {
                 .any(|line| line.starts_with(b"LPM_TEST_\xff_TOKEN="))
         );
         assert!(lines.contains(&b"LPM_TEST_PLAIN=value-\xff".as_slice()));
+    }
+
+    #[test]
+    fn project_command_preserves_node_options_with_ts_trace_and_strips_only_lpm_loader_tokens() {
+        const SUB_CHILD: &str = "LPM_TEST_SELECTIVE_NODE_OPTIONS_CHILD";
+        let mode = std::env::var(SUB_CHILD).ok();
+        match mode.as_deref() {
+            None => {
+                for (case, node_opts, expected) in [
+                    (
+                        "trace_only",
+                        "--max-old-space-size=1234",
+                        "NODE_OPTIONS=--max-old-space-size=1234",
+                    ),
+                    (
+                        "mixed_loader",
+                        r#"--max-old-space-size=1234 --disable-warning=ExperimentalWarning --require="/cache/exec-ts-runtime/v4/lpm-ts-runtime-loader.cjs" --trace-warnings"#,
+                        "NODE_OPTIONS=--max-old-space-size=1234 --trace-warnings",
+                    ),
+                    (
+                        "loader_only",
+                        r#"--disable-warning=ExperimentalWarning --require="/cache/exec-ts-runtime/v4/lpm-ts-runtime-loader.cjs""#,
+                        "",
+                    ),
+                ] {
+                    let output = Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "child_env::tests::project_command_preserves_node_options_with_ts_trace_and_strips_only_lpm_loader_tokens",
+                            "--nocapture",
+                        ])
+                        .env(SUB_CHILD, case)
+                        .env("LPM_TS_RUNTIME_TRACE", "1")
+                        .env("NODE_OPTIONS", node_opts)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success()
+                            && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                        "case={case} expected={expected}\nstdout: {}\nstderr: {}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+            }
+            Some(case) => {
+                let mut command = Command::new("/usr/bin/env");
+                strip_inherited_env_with_policy(&mut command, ChildEnvPolicy::ProjectCommand);
+                let listed =
+                    String::from_utf8_lossy(&command.output().unwrap().stdout).into_owned();
+                let node_opt_line = listed
+                    .lines()
+                    .find(|line| line.starts_with("NODE_OPTIONS="))
+                    .unwrap_or("");
+                assert!(
+                    !listed
+                        .lines()
+                        .any(|line| line.starts_with("LPM_TS_RUNTIME_")),
+                    "LPM_TS_RUNTIME_* must still be stripped from inherited env"
+                );
+                match case {
+                    "trace_only" => {
+                        assert_eq!(node_opt_line, "NODE_OPTIONS=--max-old-space-size=1234")
+                    }
+                    "mixed_loader" => assert_eq!(
+                        node_opt_line,
+                        "NODE_OPTIONS=--max-old-space-size=1234 --trace-warnings"
+                    ),
+                    "loader_only" => assert_eq!(node_opt_line, ""),
+                    other => panic!("unexpected case {other}"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -450,5 +667,45 @@ mod policy_tests {
                 "StrictScrub must strip {strict_only}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_inherited_node_options_strips_only_lpm_ts_loader_and_companion_flag() {
+        assert_eq!(
+            sanitize_inherited_node_options(OsStr::new("--max-old-space-size=1234")),
+            SanitizedNodeOptions::Unchanged
+        );
+        assert_eq!(
+            sanitize_inherited_node_options(OsStr::new(
+                "--disable-warning=ExperimentalWarning --max-old-space-size=1234"
+            )),
+            SanitizedNodeOptions::Unchanged
+        );
+        assert_eq!(
+            sanitize_inherited_node_options(OsStr::new(
+                r#"--disable-warning=ExperimentalWarning --require="/Users/me/.lpm/cache/exec-ts-runtime/v4/lpm-ts-runtime-loader.cjs""#
+            )),
+            SanitizedNodeOptions::Remove
+        );
+        assert_eq!(
+            sanitize_inherited_node_options(OsStr::new(
+                r#"--max-old-space-size=1234 --disable-warning=ExperimentalWarning --require="/Users/me/path with spaces/lpm-ts-runtime-loader.cjs" --trace-warnings"#
+            )),
+            SanitizedNodeOptions::Replace("--max-old-space-size=1234 --trace-warnings".to_string())
+        );
+        assert_eq!(
+            sanitize_inherited_node_options(OsStr::new(
+                r#"--max-old-space-size=1234 --require="C:\\Users\\me\\.lpm\\cache\\lpm_ts_runtime_loader.cjs""#
+            )),
+            SanitizedNodeOptions::Replace("--max-old-space-size=1234".to_string())
+        );
+        assert_eq!(
+            sanitize_inherited_node_options(OsStr::new(
+                r#"--disable-warning=ExperimentalWarning --max-old-space-size=1234 --require="/cache/lpm-ts-runtime-loader.cjs""#
+            )),
+            SanitizedNodeOptions::Replace(
+                "--disable-warning=ExperimentalWarning --max-old-space-size=1234".to_string()
+            )
+        );
     }
 }

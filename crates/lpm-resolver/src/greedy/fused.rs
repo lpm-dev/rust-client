@@ -874,6 +874,7 @@ struct PendingMetadataFetch {
     route_table: RouteTable,
     policy: ResolverPolicy,
     exact_version: Option<String>,
+    exact_is_preferred_only: bool,
     preferred_range: Option<NpmRange>,
     include_speculation: bool,
     trace_metadata_fetches: bool,
@@ -1671,6 +1672,7 @@ impl MetadataFetchScheduler {
             dispatch,
             canonical,
             exact_version,
+            false,
             include_speculation,
             None,
             false,
@@ -1689,6 +1691,7 @@ impl MetadataFetchScheduler {
             dispatch,
             canonical,
             exact_version,
+            false,
             include_speculation,
             None,
             true,
@@ -1708,17 +1711,20 @@ impl MetadataFetchScheduler {
             dispatch,
             canonical,
             exact_version,
+            false,
             include_speculation,
             preferred_range,
             false,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_with_options(
         &mut self,
         dispatch: &MetadataFetchDispatch<'_>,
         canonical: CanonicalKey,
         exact_version: Option<String>,
+        exact_is_preferred_only: bool,
         include_speculation: bool,
         preferred_range: Option<NpmRange>,
         defer_to_background: bool,
@@ -1783,6 +1789,7 @@ impl MetadataFetchScheduler {
                 route_table,
                 policy,
                 exact_version,
+                exact_is_preferred_only,
                 preferred_range,
                 include_speculation,
                 trace_metadata_fetches: dispatch.trace_metadata_fetches,
@@ -1822,6 +1829,7 @@ impl MetadataFetchScheduler {
             route_table,
             policy,
             exact_version,
+            exact_is_preferred_only,
             preferred_range,
             include_speculation,
             trace_metadata_fetches: dispatch.trace_metadata_fetches,
@@ -1915,7 +1923,9 @@ impl MetadataFetchScheduler {
                         drop(permit);
                         Ok(fetched)
                     }
-                    ExactMetadataFetchOutcome::Refused(error) => {
+                    ExactMetadataFetchOutcome::Refused(error)
+                        if !pending.exact_is_preferred_only =>
+                    {
                         drop(permit);
                         Err(error)
                     }
@@ -1952,7 +1962,12 @@ impl MetadataFetchScheduler {
                         drop(exact_permit);
                         result
                     }
-                    ExactMetadataFetchOutcome::Fallback => {
+                    outcome @ (ExactMetadataFetchOutcome::Fallback
+                    | ExactMetadataFetchOutcome::Refused(_)) => {
+                        let refused_version =
+                            matches!(outcome, ExactMetadataFetchOutcome::Refused(_))
+                                .then(|| pending.exact_version.clone())
+                                .flatten();
                         drop(active_fetch);
                         let mut exact_permit = Some(permit);
                         let fallback = fallback_metadata.package(&pending.canonical);
@@ -1975,7 +1990,13 @@ impl MetadataFetchScheduler {
                                 .await
                             })
                             .await
-                            .cloned();
+                            .cloned()
+                            .map(|mut fetched| {
+                                if refused_version.is_some() {
+                                    fetched.refused_exact_version = refused_version;
+                                }
+                                fetched
+                            });
                         drop(exact_permit);
                         result
                     }
@@ -4183,10 +4204,16 @@ pub(super) async fn resolve_fused_pass(
                         policy
                             .preferred_versions_for(&edge.canonical)
                             .and_then(|list| {
+                                let is_usable = |v: &&NpmVersion| {
+                                    edge.range.satisfies(v)
+                                        && !state
+                                            .refused_exact_versions
+                                            .contains(&(edge.canonical.clone(), (*v).clone()))
+                                };
                                 if prefer_lowest_edge {
-                                    list.iter().rev().find(|v| edge.range.satisfies(v))
+                                    list.iter().rev().find(is_usable)
                                 } else {
-                                    list.iter().find(|v| edge.range.satisfies(v))
+                                    list.iter().find(is_usable)
                                 }
                             })
                     } else {
@@ -4333,6 +4360,7 @@ pub(super) async fn resolve_fused_pass(
                             &metadata_dispatch,
                             canonical,
                             exact_version,
+                            false,
                             spec_tx.is_some(),
                             partial_miss_preferred_range,
                             defer_foreign_optional,
@@ -4408,6 +4436,7 @@ pub(super) async fn resolve_fused_pass(
                                 latest_version: info_arc.latest_version.clone(),
                                 info: Arc::clone(&info_arc),
                                 shared_fact: None,
+                                refused_exact_version: None,
                             }),
                         )?;
                         let mut completion = MetadataFetchCompletion {
@@ -4498,6 +4527,8 @@ pub(super) async fn resolve_fused_pass(
             let canonical = edge.canonical.clone();
             let overrides_match = !state.overrides.is_empty()
                 && state.overrides.may_match_package(&canonical.to_string());
+            let prefer_lowest_edge =
+                super::edge::edge_prefers_lowest(&edge, &state) && edge.range.dist_tag().is_none();
             let preferred_locked_edge = policy.has_preferred_versions()
                 && edge.range.dist_tag().is_none()
                 && policy.preferred_versions_for(&canonical).is_some();
@@ -4517,13 +4548,22 @@ pub(super) async fn resolve_fused_pass(
                 policy
                     .preferred_versions_for(&canonical)
                     .and_then(|preferred| {
-                        preferred
-                            .iter()
-                            .find(|version| edge.range.satisfies(version))
-                            .map(ToString::to_string)
+                        let is_usable = |version: &&NpmVersion| {
+                            edge.range.satisfies(version)
+                                && !state
+                                    .refused_exact_versions
+                                    .contains(&(canonical.clone(), (*version).clone()))
+                        };
+                        let picked = if prefer_lowest_edge {
+                            preferred.iter().rev().find(is_usable)
+                        } else {
+                            preferred.iter().find(is_usable)
+                        };
+                        picked.map(ToString::to_string)
                     })
             })
             .flatten();
+            let exact_is_preferred_only = preferred_locked_exact.is_some();
             let exact_version = edge
                 .range
                 .exact_version()
@@ -4548,8 +4588,6 @@ pub(super) async fn resolve_fused_pass(
                     counted_metadata_edge_misses.insert(request.clone());
                 }
             }
-            let prefer_lowest_edge =
-                super::edge::edge_prefers_lowest(&edge, &state) && edge.range.dist_tag().is_none();
             let preferred_range = (exact_version.is_none()
                 && !overrides_match
                 && !preferred_locked_edge
@@ -4603,6 +4641,7 @@ pub(super) async fn resolve_fused_pass(
                         &metadata_dispatch,
                         canonical,
                         exact_version,
+                        exact_is_preferred_only,
                         include_speculation,
                         preferred_range,
                         defer_foreign_optional,
@@ -6058,6 +6097,7 @@ mod metadata_timeline_bound_tests {
                 speculation: None,
                 shared_fact: None,
                 latest_version: Some(NpmVersion::parse("2.0.0").unwrap()),
+                refused_exact_version: None,
             }),
         );
 
@@ -6437,5 +6477,167 @@ mod metadata_timeline_bound_tests {
             "promoted plain demand must fall back to full packument instead of inheriting /latest prefetch failure",
         );
         assert!(fetched.info.version_view("1.0.0").is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn preferred_locked_exact_firewall_refusal_falls_back_to_history_without_looping() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/shared/1.0.0"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "error": "blocked_by_lpm_firewall",
+                "package": "shared@1.0.0",
+                "verdict": "malicious",
+                "reason": "the registry policy refused this download"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/shared"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "shared",
+                "dist-tags": { "latest": "1.1.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "shared",
+                        "version": "1.0.0",
+                        "dependencies": {},
+                        "dist": {
+                            "tarball": "https://example.invalid/shared-1.0.0.tgz",
+                            "integrity": "sha512-blocked"
+                        }
+                    },
+                    "1.1.0": {
+                        "name": "shared",
+                        "version": "1.1.0",
+                        "dependencies": {},
+                        "dist": {
+                            "tarball": "https://example.invalid/shared-1.1.0.tgz",
+                            "integrity": "sha512-allowed"
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("shared"),
+            vec![NpmVersion::parse("1.0.0").unwrap()],
+        );
+        let policy = ResolverPolicy::default()
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)));
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_base_url(server.uri())
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        );
+        let result = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([("shared".to_string(), "^1.0.0".to_string())]),
+            OverrideSet::empty(),
+            RouteTable::from_mode_only(RouteMode::Direct),
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            policy,
+        )
+        .await
+        .expect("firewall refusal on preferred locked exact must fall back to packument");
+
+        let versions: Vec<String> = result
+            .packages
+            .iter()
+            .filter(|pkg| pkg.package.canonical_name() == "shared")
+            .map(|pkg| pkg.version.to_string())
+            .collect();
+        assert_eq!(versions, vec!["1.1.0".to_string()]);
+        server.verify().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn preferred_locked_exact_picks_lowest_preferred_version_under_lowest_direct() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pkg/1.0.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "pkg",
+                "version": "1.0.0",
+                "dependencies": {},
+                "dist": {
+                    "tarball": "https://example.invalid/pkg-1.0.0.tgz",
+                    "integrity": "sha512-lowest"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pkg/1.5.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "pkg",
+                "version": "1.5.0",
+                "dependencies": {},
+                "dist": {
+                    "tarball": "https://example.invalid/pkg-1.5.0.tgz",
+                    "integrity": "sha512-highest"
+                }
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("pkg"),
+            vec![
+                NpmVersion::parse("1.5.0").unwrap(),
+                NpmVersion::parse("1.0.0").unwrap(),
+            ],
+        );
+        let policy = ResolverPolicy::default()
+            .with_resolution_mode(crate::ResolutionMode::LowestDirect)
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)));
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_base_url(server.uri())
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        );
+        let result = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([("pkg".to_string(), "^1.0.0".to_string())]),
+            OverrideSet::empty(),
+            RouteTable::from_mode_only(RouteMode::Direct),
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            policy,
+        )
+        .await
+        .expect("lowest-direct preferred locked exact must resolve lowest preferred version");
+
+        let versions: Vec<String> = result
+            .packages
+            .iter()
+            .filter(|pkg| pkg.package.canonical_name() == "pkg")
+            .map(|pkg| pkg.version.to_string())
+            .collect();
+        assert_eq!(versions, vec!["1.0.0".to_string()]);
+        server.verify().await;
     }
 }

@@ -237,30 +237,6 @@ fn find_version_satisfying_most<'a>(
     Some((chosen.clone(), misses))
 }
 
-enum PeerCandidateIter<A, B, C> {
-    Standard(A),
-    Preferred(B),
-    DeprecationAware(C),
-}
-
-impl<A, B, C, T> Iterator for PeerCandidateIter<A, B, C>
-where
-    A: Iterator<Item = T>,
-    B: Iterator<Item = T>,
-    C: Iterator<Item = T>,
-{
-    type Item = T;
-
-    #[inline]
-    fn next(&mut self) -> Option<T> {
-        match self {
-            Self::Standard(iter) => iter.next(),
-            Self::Preferred(iter) => iter.next(),
-            Self::DeprecationAware(iter) => iter.next(),
-        }
-    }
-}
-
 fn peer_versions_by_policy_preference<'a>(
     canonical: &CanonicalKey,
     info: &'a CachedPackageInfo,
@@ -271,65 +247,45 @@ fn peer_versions_by_policy_preference<'a>(
         reqs.iter()
             .any(|requirement| info.range_satisfies(&requirement.range, latest))
     });
-    if info.has_deprecated_versions() {
-        let preferred = policy.preferred_versions_for(canonical);
-        let mut active = Vec::new();
-        let mut deprecated = Vec::new();
-        let mut ordered = Vec::with_capacity(info.versions.len());
-        if let Some(preferred) = preferred {
-            for version in preferred {
-                if info.contains_version(version) {
-                    ordered.push(version);
-                }
-            }
-        }
-        let already_preferred =
-            |version: &NpmVersion| preferred.is_some_and(|list| list.contains(version));
-        if let Some(latest) = preferred_latest
-            && !already_preferred(latest)
-        {
-            if info.is_version_deprecated(latest) {
-                deprecated.push(latest);
-            } else {
-                active.push(latest);
-            }
-        }
-        for version in info.versions.iter() {
-            if preferred_latest == Some(version) || already_preferred(version) {
-                continue;
-            }
-            if info.is_version_deprecated(version) {
-                deprecated.push(version);
-            } else {
-                active.push(version);
-            }
-        }
-        ordered.extend(active);
-        ordered.extend(deprecated);
-        return PeerCandidateIter::DeprecationAware(ordered.into_iter());
-    }
-    let Some(preferred) = policy.preferred_versions_for(canonical) else {
-        return PeerCandidateIter::Standard(
-            preferred_latest.into_iter().chain(
-                info.versions
-                    .iter()
-                    .filter(move |v| preferred_latest != Some(*v)),
-            ),
-        );
+    let preserve_deprecated_latest = reqs
+        .iter()
+        .any(|requirement| requirement.range.is_latest_tag());
+    let preferred = policy.preferred_versions_for(canonical);
+    let prefer_non_deprecated = info.has_deprecated_versions();
+
+    let preferred_iter = preferred
+        .into_iter()
+        .flatten()
+        .filter(move |version| info.contains_version(version));
+
+    let base_candidates = move || {
+        preferred_latest
+            .into_iter()
+            .filter(move |latest| !preferred.is_some_and(|list| list.contains(*latest)))
+            .chain(info.versions.iter().filter(move |version| {
+                preferred_latest != Some(*version)
+                    && !preferred.is_some_and(|list| list.contains(*version))
+            }))
     };
-    PeerCandidateIter::Preferred(
-        preferred
-            .iter()
-            .filter(move |version| info.contains_version(version))
-            .chain(
-                preferred_latest
-                    .into_iter()
-                    .filter(move |latest| !preferred.contains(*latest))
-                    .chain(info.versions.iter().filter(move |version| {
-                        preferred_latest != Some(*version) && !preferred.contains(*version)
-                    })),
-            ),
-    )
+
+    let primary_candidates = base_candidates().filter(move |version| {
+        !prefer_non_deprecated
+            || !info.is_version_deprecated(version)
+            || (preserve_deprecated_latest && preferred_latest == Some(*version))
+    });
+    let deprecated_fallback = prefer_non_deprecated
+        .then(move || {
+            base_candidates().filter(move |version| {
+                info.is_version_deprecated(version)
+                    && !(preserve_deprecated_latest && preferred_latest == Some(*version))
+            })
+        })
+        .into_iter()
+        .flatten();
+
+    preferred_iter
+        .chain(primary_candidates)
+        .chain(deprecated_fallback)
 }
 
 fn newest_existing_version_for_requirement(
@@ -1384,4 +1340,63 @@ where
         .peer_work_stats
         .record_manifest_wait(started.elapsed());
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::parse_owned_metadata_to_cache_info;
+
+    fn deprecated_latest_info() -> CachedPackageInfo {
+        let meta: lpm_registry::PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "peer-pkg",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.0.0": { "name": "peer-pkg", "version": "1.0.0", "dependencies": {} },
+                "2.0.0": {
+                    "name": "peer-pkg",
+                    "version": "2.0.0",
+                    "deprecated": "moved to another package",
+                    "dependencies": {}
+                }
+            }
+        }))
+        .unwrap();
+        parse_owned_metadata_to_cache_info(meta)
+    }
+
+    #[test]
+    fn peer_versions_by_policy_preference_preserves_explicit_latest_dist_tag_when_deprecated() {
+        let info = deprecated_latest_info();
+        let canonical = CanonicalKey::npm("peer-pkg");
+        let policy = ResolverPolicy::default();
+
+        let latest_req = PeerRequirement {
+            consumer: 1,
+            peer_name: "peer-pkg".to_string(),
+            canonical: canonical.clone(),
+            range: NpmRange::parse_registry_spec("latest").unwrap(),
+            optional: false,
+            range_overridden: false,
+        };
+        let latest_order: Vec<String> =
+            peer_versions_by_policy_preference(&canonical, &info, &[&latest_req], &policy)
+                .map(ToString::to_string)
+                .collect();
+        assert_eq!(latest_order, vec!["2.0.0", "1.0.0"]);
+
+        let range_req = PeerRequirement {
+            consumer: 1,
+            peer_name: "peer-pkg".to_string(),
+            canonical: canonical.clone(),
+            range: NpmRange::parse("*").unwrap(),
+            optional: false,
+            range_overridden: false,
+        };
+        let range_order: Vec<String> =
+            peer_versions_by_policy_preference(&canonical, &info, &[&range_req], &policy)
+                .map(ToString::to_string)
+                .collect();
+        assert_eq!(range_order, vec!["1.0.0", "2.0.0"]);
+    }
 }

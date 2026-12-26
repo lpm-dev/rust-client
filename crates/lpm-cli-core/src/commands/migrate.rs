@@ -81,6 +81,9 @@ pub async fn run(
 
     // Step N: Verify build+test (optional)
     if !skip_verify {
+        // Install and root lifecycle hooks run under StrictScrub; switch to
+        // ProjectCommand before running user build/test verification scripts.
+        lpm_runner::shell::set_strict_scrub_env(false);
         run_verification(cwd, json, client.session().cloned()).await?;
     }
 

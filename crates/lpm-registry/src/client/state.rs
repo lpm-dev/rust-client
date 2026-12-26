@@ -771,6 +771,10 @@ pub struct RegistryClient {
     /// Bounded staleness window for `--prefer-offline` `UseFresh` metadata reads.
     /// `Revalidate` / `Reload` requests and security gates always bypass this.
     pub(super) prefer_offline_max_staleness: Option<std::time::Duration>,
+    /// Treat disk metadata cache TTLs as expired on read so conditional
+    /// revalidation (ETag / If-Modified-Since) always runs while keeping
+    /// disk cache writes enabled.
+    pub(super) force_revalidate_metadata: bool,
 }
 
 // ============================================================================

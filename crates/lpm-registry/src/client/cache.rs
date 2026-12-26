@@ -2300,6 +2300,9 @@ impl RegistryClient {
     /// Used by the resolver's batch-prefetch logic to skip HTTP requests for
     /// packages already on disk from a prior batch.
     pub fn is_metadata_fresh(&self, package_name: &str) -> bool {
+        if self.force_revalidate_metadata {
+            return false;
+        }
         let cache_key = match self.batch_metadata_cache_key(package_name) {
             Some(key) => key,
             None => return false,
@@ -2435,6 +2438,9 @@ impl RegistryClient {
     }
 
     pub(super) async fn read_fresh_metadata_cache_content_id(&self, key: &str) -> Option<u128> {
+        if self.force_revalidate_metadata {
+            return None;
+        }
         let path = self.existing_cache_path(key)?;
         tokio::task::spawn_blocking(move || {
             let opened = open_metadata_cache_entry(&path)?;
@@ -2462,6 +2468,9 @@ impl RegistryClient {
         &self,
         key: &str,
     ) -> Option<MetadataCacheEntry<T>> {
+        if self.force_revalidate_metadata {
+            return None;
+        }
         let path = self.existing_cache_path(key)?;
         tokio::task::spawn_blocking(move || {
             Self::read_metadata_cache_path_entry_with_staleness_as::<T>(&path, None)
@@ -2487,6 +2496,9 @@ impl RegistryClient {
         &self,
         key: &str,
     ) -> Option<MetadataCacheEntry<T>> {
+        if self.force_revalidate_metadata {
+            return None;
+        }
         let path = self.existing_cache_path(key)?;
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         let span = tracing::debug_span!(target: "lpm_install_timeline", "metadata_cache_read");
@@ -2611,6 +2623,9 @@ impl RegistryClient {
         &self,
         key: &str,
     ) -> Option<MetadataCacheEntry<CachedResolution<T, P>>> {
+        if self.force_revalidate_metadata {
+            return None;
+        }
         let path = self.existing_cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
@@ -2658,6 +2673,9 @@ impl RegistryClient {
         key: &str,
         freshness: MetadataFreshness,
     ) -> Option<(CachedResolution<T, P>, ResolutionCacheFreshness)> {
+        if self.force_revalidate_metadata {
+            return None;
+        }
         let path = self.existing_cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;

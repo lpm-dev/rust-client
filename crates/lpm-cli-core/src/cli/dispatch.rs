@@ -1026,6 +1026,8 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             }
         }
         Commands::Bench(args) => {
+            lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
+            announce_stripped_inherited_env_once(cli.json);
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(error) => {
@@ -1668,7 +1670,11 @@ async fn async_main(
                     Some(&cfg),
                 )?;
             let install_client_override = if update {
-                Some(client.clone_with_config().with_cache_dir(None))
+                Some(
+                    client
+                        .clone_with_config()
+                        .with_force_revalidate_metadata(true),
+                )
             } else if eff_prefer_offline {
                 Some(client.clone_with_config().with_prefer_offline(true))
             } else {
@@ -3919,9 +3925,12 @@ async fn async_main(
                 test_pattern,
                 fail_if_no_match,
                 no_verify_deps,
+                scrub_env,
                 workspace_concurrency,
                 args,
             } = *args;
+            lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            announce_stripped_inherited_env_once(cli.json);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let workspace_mode = all || !filter.is_empty() || !filter_prod.is_empty() || affected;
             preflight_focus_before_verify_deps(
@@ -4681,6 +4690,8 @@ async fn async_main(
             }
         }
         Commands::Verify(args) => {
+            lpm_runner::shell::set_strict_scrub_env(false);
+            announce_stripped_inherited_env_once(cli.json);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let bare_verify = args.affected.is_none()
                 && args.base.is_none()

@@ -258,38 +258,32 @@ fn apply_preferred_versions_with_patches<V>(
 }
 
 /// The version of each package the lockfile has from its registry, read once
-/// for all members of a workspace that share it.
+/// per routing/registry configuration for all members of a workspace that share it.
 fn locked_versions(
     project_dir: &Path,
     lockfile_path: &Path,
     routes: &RouteTable,
     client: &lpm_registry::RegistryClient,
 ) -> Arc<lpm_resolver::PreferredVersionSet> {
-    struct LockedVersions(Arc<lpm_resolver::PreferredVersionSet>);
+    struct LockedVersionsCache(
+        std::sync::Mutex<HashMap<String, Arc<lpm_resolver::PreferredVersionSet>>>,
+    );
     let active_path = workspace_lockfile::active_lockfile_path(project_dir);
     let effective_path = if lockfile_path.exists() {
         lockfile_path
     } else {
         active_path.as_path()
     };
-    let read = || {
+    let collect_from_packages = |packages: &[&lpm_lockfile::LockedPackage]| {
         let mut versions = lpm_resolver::PreferredVersionMap::default();
-        let lockfile = lpm_lockfile::Lockfile::read_from_file(effective_path)
-            .or_else(|_| workspace_lockfile::read_project(project_dir));
-        if let Ok(lockfile) = lockfile {
-            for package in lockfile
-                .packages
-                .iter()
-                .chain(lockfile.workspace_packages.values())
+        for &package in packages {
+            if is_from_its_registry(package, routes, client)
+                && let Ok(version) = lpm_resolver::NpmVersion::parse(&package.version)
             {
-                if is_from_its_registry(package, routes, client)
-                    && let Ok(version) = lpm_resolver::NpmVersion::parse(&package.version)
-                {
-                    versions
-                        .entry(lpm_resolver::CanonicalKey::from_dep_name(&package.name))
-                        .or_default()
-                        .push(version);
-                }
+                versions
+                    .entry(lpm_resolver::CanonicalKey::from_dep_name(&package.name))
+                    .or_default()
+                    .push(version);
             }
         }
         for versions in versions.values_mut() {
@@ -298,16 +292,68 @@ fn locked_versions(
         }
         Arc::new(lpm_resolver::PreferredVersionSet::new(versions))
     };
+    let read_workspace_full = || {
+        workspace_lockfile::with_existing_workspace_packages(effective_path, collect_from_packages)
+            .unwrap_or_else(|| {
+                Arc::new(lpm_resolver::PreferredVersionSet::new(
+                    lpm_resolver::PreferredVersionMap::default(),
+                ))
+            })
+    };
+    let read_standalone = || {
+        let lockfile = lpm_lockfile::Lockfile::read_from_file(effective_path)
+            .or_else(|_| workspace_lockfile::read_project(project_dir));
+        match lockfile {
+            Ok(lockfile) => {
+                let packages: Vec<&lpm_lockfile::LockedPackage> = lockfile
+                    .packages
+                    .iter()
+                    .chain(lockfile.workspace_packages.values())
+                    .collect();
+                collect_from_packages(&packages)
+            }
+            Err(_) => Arc::new(lpm_resolver::PreferredVersionSet::new(
+                lpm_resolver::PreferredVersionMap::default(),
+            )),
+        }
+    };
     match crate::workspace_discovery_cache::active_workspace(project_dir) {
         Some(workspace) if effective_path == workspace.root.join(lpm_lockfile::LOCKFILE_NAME) => {
-            match crate::workspace_discovery_cache::memoized(&workspace, || {
-                Ok::<_, std::convert::Infallible>(LockedVersions(read()))
+            let cache_key = format!(
+                "{}\0{}\0{}",
+                routes.routing_fingerprint(),
+                client.base_url(),
+                client.npm_registry_url(),
+            );
+            let cache = match crate::workspace_discovery_cache::memoized(&workspace, || {
+                Ok::<_, std::convert::Infallible>(LockedVersionsCache(std::sync::Mutex::new(
+                    HashMap::new(),
+                )))
             }) {
-                Ok(locked) => Arc::clone(&locked.0),
+                Ok(cache) => cache,
                 Err(never) => match never {},
+            };
+            if let Some(cached) = cache
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&cache_key)
+                .cloned()
+            {
+                return cached;
             }
+            let computed = read_workspace_full();
+            let mut guard = cache
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                guard
+                    .entry(cache_key)
+                    .or_insert_with(|| Arc::clone(&computed)),
+            )
         }
-        _ => read(),
+        _ => read_standalone(),
     }
 }
 
@@ -315,7 +361,7 @@ fn locked_importer_resolution_mode_matches(
     project_dir: &Path,
     resolution_mode: lpm_resolver::ResolutionMode,
 ) -> bool {
-    let Ok(existing) = workspace_lockfile::read_project(project_dir) else {
+    let Ok(existing) = workspace_lockfile::read_project_metadata_shared(project_dir) else {
         return true;
     };
     let locked_mode = existing
@@ -3687,6 +3733,15 @@ async fn run_with_options_under_store_lock(
         }
     }
     if skip_node_modules_mutation {
+        if !current_patches.is_empty() {
+            let lockfile_pkgs = packages_for_lockfile.as_deref().unwrap_or(&packages);
+            check_unused_patches_for_lockfile(
+                &current_patches,
+                lockfile_pkgs.iter(),
+                allow_unused_patches,
+                json_output,
+            )?;
+        }
         if let Some(check) = deferred_engine_check {
             for warning in check.verdict().await? {
                 dependency_engine_policy.warn_dependency_mismatch(&warning);

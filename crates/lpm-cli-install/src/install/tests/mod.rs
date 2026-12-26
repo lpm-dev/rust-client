@@ -188,7 +188,7 @@ fn read_manifest(path: &Path) -> serde_json::Value {
 /// Helper to construct an `InstallPackage` with the fields the
 /// `collect_direct_versions` helper actually reads. Other fields are
 /// stubbed because they don't affect the result.
-fn fake_pkg(name: &str, version: &str, is_direct: bool) -> InstallPackage {
+pub(super) fn fake_pkg(name: &str, version: &str, is_direct: bool) -> InstallPackage {
     InstallPackage {
         instance_id: None,
         dependency_targets: HashMap::new(),

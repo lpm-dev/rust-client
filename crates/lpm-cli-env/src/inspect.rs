@@ -15,6 +15,7 @@ pub(super) fn env_inspect(
     project_dir: &Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    lpm_runner::shell::set_strict_scrub_env(false);
     let effective_stage = scope.stage.unwrap_or_else(|| {
         script.map_or_else(lpm_env::EnvStage::default, lpm_env::EnvStage::for_script)
     });
@@ -461,5 +462,82 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
 
     if opened && let Some(url) = &result.vault_url {
         println!("  {} {}", "Opened in Vault:".dimmed(), url.dimmed());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_inspect_configures_project_command_policy_for_inherited_app_vars() {
+        const CHILD: &str = "LPM_TEST_ENV_INSPECT_PROJECT_CMD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "inspect::tests::env_inspect_configures_project_command_policy_for_inherited_app_vars",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("VITE_MAPS_KEY", "shell-maps-key")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"env-inspect-test","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lpm_runner::shell::active_child_env_policy(),
+            lpm_common::child_env::ChildEnvPolicy::StrictScrub,
+            "fresh process starts in StrictScrub before env_inspect runs"
+        );
+        env_inspect(
+            None,
+            &super::super::arguments::Scope {
+                stage: None,
+                service: None,
+            },
+            None,
+            false,
+            "VITE_MAPS_KEY",
+            dir.path(),
+            true,
+        )
+        .expect("env_inspect must succeed");
+        assert_eq!(
+            lpm_runner::shell::active_child_env_policy(),
+            lpm_common::child_env::ChildEnvPolicy::ProjectCommand
+        );
+        let inspected = inspect_project_env_key(
+            dir.path(),
+            "VITE_MAPS_KEY",
+            InspectEnvOptions {
+                env: None,
+                stage: lpm_env::EnvStage::default(),
+                service: None,
+                script: None,
+            },
+        )
+        .expect("inspect_project_env_key must observe inherited VITE_MAPS_KEY");
+        assert!(inspected.present);
+        assert_eq!(
+            inspected.winning_source,
+            lpm_runner::inspect::WinningSource::ProcessEnv
+        );
+        assert_eq!(inspected.value.as_deref(), Some("shell-maps-key"));
     }
 }

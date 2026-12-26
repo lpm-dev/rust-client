@@ -5536,3 +5536,107 @@ fn enforce_block_exotic_subdeps_rejects_tampered_lockfile_transitive_exotic_entr
     )
     .expect("workspace member declaring file: tarball and sibling git dep must allow both rows");
 }
+
+#[test]
+fn locked_versions_partitions_workspace_memo_by_route_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let member_a = root.join("packages/a");
+    let member_b = root.join("packages/b");
+    std::fs::create_dir_all(&member_a).unwrap();
+    std::fs::create_dir_all(&member_b).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        member_a.join("package.json"),
+        r#"{"name":"a","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        member_b.join("package.json"),
+        r#"{"name":"b","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let lockfile_path = root.join(lpm_lockfile::LOCKFILE_NAME);
+    let mut lockfile = current_leaf_lockfile(
+        "pkg-npm",
+        "1.0.0",
+        &format!("registry+{}", lpm_common::NPM_REGISTRY_URL),
+    );
+    let mut custom =
+        current_leaf_lockfile("pkg-custom", "2.0.0", "registry+https://custom.example");
+    lockfile.root_resolutions.extend(custom.root_resolutions);
+    lockfile.add_package(custom.packages.remove(0));
+    lockfile.write_all(&lockfile_path).unwrap();
+
+    let client = RegistryClient::new();
+    let default_routes = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+    let custom_npmrc =
+        lpm_registry::NpmrcConfig::parse("registry=https://custom.example\n", "test", &|_| None);
+    let custom_routes = RouteTable::new(lpm_registry::RouteMode::Direct, custom_npmrc).unwrap();
+
+    let versions_a =
+        super::super::locked_versions(&member_a, &lockfile_path, &default_routes, &client);
+    let versions_b =
+        super::super::locked_versions(&member_b, &lockfile_path, &custom_routes, &client);
+
+    assert_eq!(
+        versions_a
+            .get(&lpm_resolver::CanonicalKey::npm("pkg-npm"))
+            .map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()),
+        Some(vec!["1.0.0".to_string()])
+    );
+    assert!(
+        versions_a
+            .get(&lpm_resolver::CanonicalKey::npm("pkg-custom"))
+            .is_none(),
+        "default routes must filter out custom-registry packages"
+    );
+    assert_eq!(
+        versions_b
+            .get(&lpm_resolver::CanonicalKey::npm("pkg-custom"))
+            .map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()),
+        Some(vec!["2.0.0".to_string()]),
+        "custom routes must keep custom-registry packages instead of reusing member A's memoized set"
+    );
+    assert!(
+        versions_b
+            .get(&lpm_resolver::CanonicalKey::npm("pkg-npm"))
+            .is_none(),
+        "custom routes must filter out public-npm packages"
+    );
+}
+
+#[test]
+fn locked_importer_resolution_mode_matches_reads_metadata_shared() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"mode-test","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let mut lockfile = lpm_lockfile::Lockfile::default();
+    lockfile.importers.insert(
+        ".".into(),
+        lpm_lockfile::ImporterSnapshot {
+            resolution_mode: Some("lowest-direct".into()),
+            ..Default::default()
+        },
+    );
+    lockfile
+        .write_all(&dir.path().join(lpm_lockfile::LOCKFILE_NAME))
+        .unwrap();
+
+    assert!(super::super::locked_importer_resolution_mode_matches(
+        dir.path(),
+        lpm_resolver::ResolutionMode::LowestDirect,
+    ));
+    assert!(!super::super::locked_importer_resolution_mode_matches(
+        dir.path(),
+        lpm_resolver::ResolutionMode::Highest,
+    ));
+}
