@@ -1129,15 +1129,42 @@ async fn run_selected_workspace_install(
         );
         let has_workspace_replay_prefetch = workspace_replay_prefetch.is_some();
         let root_selected = targets.iter().any(|target| target.kind == "root");
-        let shared_virtual_store_created =
-            if root_selected && !workspace_root.join("node_modules/.lpm").exists() {
-                let root_had_node_modules = workspace_root.join("node_modules").exists();
-                std::fs::create_dir_all(workspace_root.join("node_modules/.lpm"))
-                    .ok()
-                    .map(|()| root_had_node_modules)
+        let shared_virtual_store_created = if root_selected && !dedupe_skip_workspace_mutation {
+            let root_nm = workspace_root.join("node_modules");
+            let root_lpm = root_nm.join(".lpm");
+            if let Ok(meta) = root_nm.symlink_metadata()
+                && (!meta.is_dir() || lpm_common::is_symlink_or_junction(&meta))
+            {
+                return Err(LpmError::Store(format!(
+                    "project-local virtual store: refusing unsafe workspace node_modules at {} (not a real directory)",
+                    root_nm.display()
+                )));
+            }
+            if let Ok(meta) = root_lpm.symlink_metadata()
+                && (!meta.is_dir() || lpm_common::is_symlink_or_junction(&meta))
+            {
+                return Err(LpmError::Store(format!(
+                    "project-local virtual store: refusing unsafe workspace virtual store at {} (not a real directory)",
+                    root_lpm.display()
+                )));
+            }
+            if root_lpm.symlink_metadata().is_err() {
+                let root_had_node_modules = root_nm.symlink_metadata().is_ok();
+                std::fs::create_dir_all(&root_lpm).map_err(|e| {
+                    LpmError::Store(format!(
+                        "project-local virtual store: failed to create {}: {e}",
+                        root_lpm.display()
+                    ))
+                })?;
+                let _ = lpm_linker::v2::ensure_virtual_store_id(&root_lpm)?;
+                Some(root_had_node_modules)
             } else {
+                let _ = lpm_linker::v2::ensure_virtual_store_id(&root_lpm)?;
                 None
-            };
+            }
+        } else {
+            None
+        };
         let cleanup_created_shared_store = || {
             if let Some(root_had_node_modules) = shared_virtual_store_created {
                 if !root_had_node_modules {
@@ -1453,6 +1480,8 @@ async fn run_selected_workspace_install(
             match scheduler.await {
                 Ok(result) => result,
                 Err(error) => {
+                    drop(workspace_replay_prefetch);
+                    materialization_coordinator.cancel_and_drain_links().await;
                     let coordinator = Arc::clone(&materialization_coordinator);
                     let _ = tokio::task::spawn_blocking(move || {
                         coordinator.flush_shared_warm_link_indexes();
@@ -1549,6 +1578,25 @@ async fn run_selected_workspace_install(
             }
         }
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
+        if !dedupe_skip_workspace_mutation {
+            let all_member_dirs: Vec<PathBuf> = workspace
+                .members
+                .iter()
+                .map(|member| member.path.clone())
+                .collect();
+            let root_strict_hoist =
+                crate::linker_config::resolve_effective_strict_hoist_for_project(&workspace_root);
+            if let Err(error) = lpm_linker::v2::reconcile_shared_workspace_virtual_store(
+                &workspace_root,
+                &all_member_dirs,
+                root_strict_hoist,
+            ) {
+                let rolled_back =
+                    rollback_workspace_project_state(&workspace_project_state_coordinator, error);
+                cleanup_created_shared_store();
+                return Err(rolled_back);
+            }
+        }
         workspace_project_state_coordinator.commit();
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
             workspace_lockfile::remove_member_lockfiles(&legacy_importers);
@@ -2509,9 +2557,18 @@ fn package_allows_resolution_ahead(
 }
 
 fn workspace_targets_need_materialization(targets: &[WorkspaceInstallTarget]) -> bool {
-    targets
-        .iter()
-        .any(|target| !target.path.join("node_modules").is_dir())
+    targets.iter().any(|target| {
+        if !target.path.join("node_modules").is_dir() {
+            return true;
+        }
+        let Ok(cached) = lpm_common::read_text_file_capped(
+            &target.path.join(".lpm").join("install-hash"),
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+        ) else {
+            return true;
+        };
+        !crate::install_state::virtual_store_current_for_project(&cached, &target.path)
+    })
 }
 
 /// For each target, whether it links a target with lifecycle scripts (any

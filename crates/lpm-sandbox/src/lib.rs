@@ -1087,7 +1087,13 @@ pub(crate) fn hoisted_prisma_client_dir(
     // Project-local virtual store (standalone or shared workspace root):
     // `<root>/node_modules/.lpm/<key>/node_modules/@prisma/client` generates into
     // sibling `<root>/node_modules/.lpm/<key>/node_modules/.prisma`.
-    for ancestor in project_dir.ancestors() {
+    for (depth, ancestor) in project_dir.ancestors().enumerate() {
+        if depth > 0
+            && !ancestor.join("package.json").is_file()
+            && !ancestor.join("pnpm-workspace.yaml").is_file()
+        {
+            continue;
+        }
         let local_links = ancestor.join("node_modules").join(".lpm");
         if let Some((pkg_key_dir, _)) = package_links_root(&local_links, package_dir) {
             let entry_nm = pkg_key_dir.join("node_modules");
@@ -1243,8 +1249,7 @@ fn prepare_package_write_dirs(
         if let Some(dir) =
             hoisted_prisma_client_dir(&spec.project_dir, &spec.package_dir, &spec.package_name)
         {
-            let fallback_rel = Path::new("node_modules").join(PRISMA_GENERATED_DIR);
-            let relative = dir
+            if let Some(relative) = dir
                 .strip_prefix(&spec.project_dir)
                 .ok()
                 .map(Path::to_path_buf)
@@ -1252,10 +1257,59 @@ fn prepare_package_write_dirs(
                     let canon_proj = std::fs::canonicalize(&spec.project_dir).ok()?;
                     dir.strip_prefix(&canon_proj).ok().map(Path::to_path_buf)
                 })
-                .unwrap_or(fallback_rel);
-            config::validate_project_write_dir(spec, &relative)?;
-            ensure_writable_dir_exists(&dir)?;
-            config::validate_project_write_dir(spec, &relative)?;
+            {
+                config::validate_project_write_dir(spec, &relative)?;
+                ensure_writable_dir_exists(&dir)?;
+                config::validate_project_write_dir(spec, &relative)?;
+            } else {
+                // Shared workspace root virtual store lives in an ancestor
+                // workspace root outside `spec.project_dir`. Validate the
+                // target directly without falling back to `<member>/node_modules/.prisma`.
+                if let Some(parent) = dir.parent() {
+                    let parent_meta = std::fs::symlink_metadata(parent).map_err(|e| {
+                        SandboxError::InvalidSpec {
+                            reason: format!(
+                                "failed to inspect prisma write parent {}: {e}",
+                                parent.display()
+                            ),
+                        }
+                    })?;
+                    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                        return Err(SandboxError::InvalidSpec {
+                            reason: format!(
+                                "refusing prisma write parent that is not a real directory: {}",
+                                parent.display()
+                            ),
+                        });
+                    }
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(&dir)
+                    && (meta.file_type().is_symlink() || !meta.is_dir())
+                {
+                    return Err(SandboxError::InvalidSpec {
+                        reason: format!(
+                            "refusing prisma write directory that is not a real directory: {}",
+                            dir.display()
+                        ),
+                    });
+                }
+                ensure_writable_dir_exists(&dir)?;
+                let meta =
+                    std::fs::symlink_metadata(&dir).map_err(|e| SandboxError::InvalidSpec {
+                        reason: format!(
+                            "failed to verify prisma write directory {}: {e}",
+                            dir.display()
+                        ),
+                    })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(SandboxError::InvalidSpec {
+                        reason: format!(
+                            "refusing prisma write directory that is not a real directory: {}",
+                            dir.display()
+                        ),
+                    });
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         if !macos_tool_cache_dirs(spec).is_empty() {

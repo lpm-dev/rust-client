@@ -236,12 +236,13 @@ impl V2BaselineIndex {
             };
             for version in store_versions {
                 let store = crate::v2::Store::from_lpm_root_for_version(lpm_root, version);
-                merge_partial(Self::for_project_links_root(
-                    project_dir,
-                    &resolved_links_root,
-                    &store,
-                    false,
-                ));
+                let partial =
+                    Self::for_project_links_root(project_dir, &resolved_links_root, &store, false);
+                let populated = !partial.by_graph_digest.is_empty();
+                merge_partial(partial);
+                if populated {
+                    return merged;
+                }
             }
         }
 

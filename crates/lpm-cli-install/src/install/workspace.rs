@@ -2720,7 +2720,7 @@ fn recursive_target() -> Option<RecursiveTarget> {
 }
 
 /// Whether this install runs as a target of a recursive install.
-pub(super) fn in_recursive_install() -> bool {
+pub(crate) fn in_recursive_install() -> bool {
     RECURSIVE_TARGET.try_with(|_| ()).is_ok()
 }
 

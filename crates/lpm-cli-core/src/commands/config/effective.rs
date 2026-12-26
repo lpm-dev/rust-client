@@ -1450,6 +1450,16 @@ fn add_install_entries(
         GROUP_INSTALL,
     ));
     let global_strict_hoist = read_optional_bool(global, "strict-hoist", global_path)?;
+    let workspace_strict_hoist =
+        lpm_workspace::find_workspace_location_with_package(project_dir_for_verify)
+            .ok()
+            .flatten()
+            .and_then(|(location, root_pkg)| {
+                (location.undeclared_project.is_none()
+                    && !lpm_workspace::is_same_directory(&location.root, project_dir_for_verify))
+                .then(|| root_pkg.lpm.and_then(|lpm| lpm.strict_hoist))
+                .flatten()
+            });
     let npmrc_hoist = {
         let home = lpm_common::npm_home_dir();
         lpm_registry::NpmrcConfig::read_setting(project_dir_for_verify, home.as_deref(), "hoist")
@@ -1465,6 +1475,7 @@ fn add_install_entries(
     };
     let strict_hoist = lpm
         .and_then(|lpm| lpm.strict_hoist)
+        .or(workspace_strict_hoist)
         .or(npmrc_hoist)
         .or(global_strict_hoist)
         .unwrap_or(false);
@@ -1473,6 +1484,8 @@ fn add_install_entries(
         strict_hoist,
         if lpm.and_then(|lpm| lpm.strict_hoist).is_some() {
             PACKAGE_JSON_SOURCE
+        } else if workspace_strict_hoist.is_some() {
+            "workspace package.json"
         } else if npmrc_hoist.is_some() {
             ".npmrc"
         } else if global_strict_hoist.is_some() {

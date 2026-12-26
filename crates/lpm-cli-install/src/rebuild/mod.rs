@@ -142,7 +142,7 @@ fn rebuild_store_version(
     if package_path.starts_with(v2_root) {
         return Ok(lpm_store::StoreVersion::V2);
     }
-    let (project_links, _) = lpm_linker::v2::resolve_virtual_store_root(project_dir);
+    let (project_links, _) = lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
     let in_project_links = package_path.starts_with(&project_links)
         || project_links
             .canonicalize()
@@ -1600,7 +1600,8 @@ async fn run_under_store_lock(
             } else {
                 lifecycle_tools::ToolScope::Dependencies
             };
-            let (project_links_root, _) = lpm_linker::v2::resolve_virtual_store_root(project_dir);
+            let (project_links_root, _) =
+                lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
             let active_links_root = if live_pkg_dir
                 .canonicalize()
                 .ok()
@@ -1785,6 +1786,52 @@ async fn run_under_store_lock(
             }
             result.build_cache.rematerialize_ms +=
                 elapsed_millis(rematerialize_start.elapsed());
+        } else if let Some(integrity) = pkg.integrity.as_deref().filter(|s| !s.is_empty())
+            && pkg.pristine_path != live_pkg_dir
+            && pkg.pristine_path.is_dir()
+        {
+            // Non-cached lifecycle scripts running from a project-local virtual
+            // store must still execute pristine SRI-verified package bytes rather
+            // than files modified inside `<project>/node_modules/.lpm/`.
+            let link_entry_dir = if pkg.name.contains('/') {
+                live_pkg_dir
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+            } else {
+                live_pkg_dir.parent().and_then(Path::parent)
+            };
+            let is_patched_entry = link_entry_dir
+                .is_some_and(|dir| dir.join(".lpm-tree-snapshot.json").is_file());
+            if is_patched_entry {
+                if let Some(link_dir) = link_entry_dir
+                    && !virtual_store.verify_patched_link_snapshot(
+                        link_dir,
+                        &live_pkg_dir,
+                        integrity,
+                    )
+                {
+                    result.failures.push(failed.package(
+                        pkg,
+                        &"patched package files were modified outside LPM; run `lpm install --force` before running lifecycle scripts",
+                    ));
+                    return result;
+                }
+            } else if !virtual_store
+                .verify_project_link_tree_matches_object(&live_pkg_dir, integrity)
+                && let Err(error) = lpm_linker::v2::restore_pristine_project_package_dir(
+                    &live_pkg_dir,
+                    &pkg.pristine_path,
+                )
+            {
+                result.failures.push(failed.package(
+                    pkg,
+                    &format_args!(
+                        "failed to restore pristine package files before running lifecycle script: {error}"
+                    ),
+                ));
+                return result;
+            }
         }
 
         let mut package_sandbox_options = sandbox_options.clone();

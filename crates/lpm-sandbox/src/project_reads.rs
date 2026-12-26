@@ -5,12 +5,13 @@ pub(crate) fn allowed_project_reads(spec: &SandboxSpec) -> Vec<PathBuf> {
     if spec.read_project_full {
         return vec![spec.project_dir.clone()];
     }
-    let mut paths =
-        project_reads_with_capacity(&spec.project_dir, spec.secret_read_allow.len() + 2);
-    if has_project_local_virtual_store(&spec.project_dir)
-        && let Some(link_nm) =
-            own_project_local_link_node_modules(&spec.project_dir, &spec.package_dir)
-    {
+    let own_link_nm = own_project_local_link_node_modules(&spec.project_dir, &spec.package_dir);
+    let mut paths = project_reads_with_capacity(
+        &spec.project_dir,
+        spec.secret_read_allow.len() + 2,
+        own_link_nm.is_some(),
+    );
+    if let Some(link_nm) = own_link_nm {
         paths.push(link_nm);
     }
     paths.extend_from_slice(&spec.secret_read_allow);
@@ -23,8 +24,8 @@ fn has_project_local_virtual_store(project_dir: &Path) -> bool {
     project_dir
         .join("node_modules")
         .join(".lpm")
-        .join(".manifest.json")
-        .is_file()
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
 }
 
 /// If `package_dir` lives inside `<root>/node_modules/.lpm/<key>/node_modules/<pkg>`
@@ -66,14 +67,18 @@ fn own_project_local_link_node_modules(project_dir: &Path, package_dir: &Path) -
 /// files at its top, sorted. The files that hold a project's secrets, such
 /// as `.env`, are never among them.
 pub fn project_reads(project_dir: &Path) -> Vec<PathBuf> {
-    let mut paths = project_reads_with_capacity(project_dir, 0);
+    let mut paths = project_reads_with_capacity(project_dir, 0, false);
     paths.sort_unstable();
     paths
 }
 
-fn project_reads_with_capacity(project_dir: &Path, additional: usize) -> Vec<PathBuf> {
+fn project_reads_with_capacity(
+    project_dir: &Path,
+    additional: usize,
+    package_in_local_virtual_store: bool,
+) -> Vec<PathBuf> {
     let mut paths = Vec::with_capacity(12 + additional);
-    if has_project_local_virtual_store(project_dir) {
+    if package_in_local_virtual_store || has_project_local_virtual_store(project_dir) {
         // Under the project-local virtual store (`node_modules/.lpm/`), never
         // grant recursive read access to `node_modules/`, which would expose
         // sibling packages in `node_modules/.lpm/<other-key>/`. Declared
@@ -203,5 +208,26 @@ mod tests {
         );
         assert!(allowed.contains(&bin_dir));
         assert!(allowed.contains(&root.join("package.json")));
+    }
+
+    #[test]
+    fn project_local_virtual_store_without_manifest_still_withholds_node_modules() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let store_root = root.join("node_modules/.lpm");
+        let own_nm = store_root.join("evil@1.0.0+aaaaaaaaaaaaaaaa/node_modules");
+        let own_pkg = own_nm.join("evil");
+        let sibling_pkg = store_root.join("sibling@1.0.0+bbbbbbbbbbbbbbbb/node_modules/sibling");
+        for dir in [&own_pkg, &sibling_pkg] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        // Deliberately omit `.manifest.json` so we prove absence of the
+        // manifest never fails open to granting recursive read on `node_modules/`.
+        let allowed = project_reads(root);
+        assert!(
+            !allowed.contains(&root.join("node_modules")),
+            "missing .manifest.json must not expose node_modules/.lpm sibling packages"
+        );
     }
 }

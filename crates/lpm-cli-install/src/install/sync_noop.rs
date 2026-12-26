@@ -864,6 +864,10 @@ struct WorkspaceSyncNoopState {
     install_script_rules: String,
     workspace_link_layout: String,
     linker: String,
+    #[serde(default)]
+    strict_hoist: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    virtual_store_id: Option<String>,
     integrity: String,
     store_version: String,
     platform: String,
@@ -1106,7 +1110,18 @@ fn check_workspace_fresh_fast_inner(
         return WorkspaceFastFreshness::Stale;
     };
     let auto_install_peers = super::setup::resolve_auto_install_peers(root_package, global);
+    let strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
+        crate::linker_config::current_strict_hoist_override(),
+        Some(root_package),
+        global,
+        workspace_root,
+    );
+    let current_virtual_store_id = lpm_linker::v2::read_virtual_store_id(
+        &lpm_linker::v2::project_virtual_store_root(workspace_root),
+    );
     if linker.as_str() != state.linker
+        || strict_hoist != state.strict_hoist
+        || current_virtual_store_id != state.virtual_store_id
         || integrity.as_str() != state.integrity
         || auto_install_peers != state.auto_install_peers
     {
@@ -2050,6 +2065,15 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         }
 
         let canonical = canonical_root(root);
+        let strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
+            crate::linker_config::current_strict_hoist_override(),
+            Some(&watch_snapshot.root_package),
+            &global,
+            root,
+        );
+        let virtual_store_id = lpm_linker::v2::read_virtual_store_id(
+            &lpm_linker::v2::project_virtual_store_root(root),
+        );
         Ok(WorkspaceSyncNoopState {
             schema: WORKSPACE_SYNC_NOOP_SCHEMA,
             unshared_packages: WorkspaceRecord::of(&canonical, workspace),
@@ -2060,6 +2084,8 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
             workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
             linker: linker.as_str().to_string(),
+            strict_hoist,
+            virtual_store_id,
             integrity: integrity.as_str().to_string(),
             store_version: store_version.to_string(),
             platform,
@@ -2289,7 +2315,18 @@ pub fn try_workspace_up_to_date(
     let store_version = lpm_store::StoreVersion::from_env();
     let platform = current_platform_key();
     let auto_install_peers = super::setup::resolve_auto_install_peers(&package, &global);
+    let strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
+        crate::linker_config::current_strict_hoist_override(),
+        Some(&package),
+        &global,
+        workspace_root,
+    );
+    let current_virtual_store_id = lpm_linker::v2::read_virtual_store_id(
+        &lpm_linker::v2::project_virtual_store_root(workspace_root),
+    );
     if linker.as_str() != state.linker
+        || strict_hoist != state.strict_hoist
+        || current_virtual_store_id != state.virtual_store_id
         || integrity.as_str() != state.integrity
         || store_version.to_string() != state.store_version
         || platform != state.platform

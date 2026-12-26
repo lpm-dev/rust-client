@@ -1914,11 +1914,20 @@ pub(super) async fn run_empty_dependency_install_phase(
             store_version,
             object_integrity_policy,
         );
-        let strict_hoist =
-            crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir);
-        let plan = lpm_linker::v2::link_v2_prepare(project_dir, Vec::new(), &store, linker_mode)?
-            .with_strict_hoist(strict_hoist);
+        let base_plan =
+            lpm_linker::v2::link_v2_prepare(project_dir, Vec::new(), &store, linker_mode)?;
+        let trust_local_store = project_dir.join(".lpm").join("install-hash").is_file();
+        let plan = crate::linker_config::configure_link_plan_for_project(
+            project_dir,
+            base_plan,
+            trust_local_store,
+        )?;
+        let is_shared = plan.is_shared_workspace_store;
         lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, &store, None)?;
+        crate::linker_config::reconcile_shared_workspace_store_if_standalone(
+            project_dir,
+            is_shared,
+        )?;
     } else {
         match linker_mode {
             lpm_linker::LinkerMode::Isolated => {

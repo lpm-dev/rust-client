@@ -74,6 +74,7 @@ mod tests;
 mod timing;
 mod validation;
 mod workspace;
+pub(crate) use workspace::in_recursive_install;
 pub mod workspace_lockfile;
 pub mod workspace_materialization;
 mod workspace_project_state;

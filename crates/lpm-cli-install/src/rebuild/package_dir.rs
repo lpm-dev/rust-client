@@ -87,7 +87,8 @@ pub(super) fn live_package_dir_with_v2(
     // lookup below.
     let hoisted = nm.join(name);
     if hoisted.is_dir() {
-        let (virtual_links_root, _) = lpm_linker::v2::resolve_virtual_store_root(project_dir);
+        let (virtual_links_root, _) =
+            lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
         let compatibility_root = nm.join(".lpm").join("compat");
         if (path_resolves_under(&hoisted, &virtual_links_root)
             || path_resolves_under(&hoisted, &nm.join(".lpm")))
@@ -243,7 +244,7 @@ fn find_project_local_link_package_dir(
     name: &str,
     version: &str,
 ) -> Option<PathBuf> {
-    let (links_root, _) = lpm_linker::v2::resolve_virtual_store_root(project_dir);
+    let (links_root, _) = lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
     let entries = std::fs::read_dir(&links_root).ok()?;
     for entry in entries.flatten() {
         let entry_path = entry.path();
@@ -264,7 +265,7 @@ fn find_project_local_link_package_dir(
 }
 
 fn path_is_virtual_link_entry(path: &Path, project_dir: &Path, store_root: &Path) -> bool {
-    let (resolved_links, _) = lpm_linker::v2::resolve_virtual_store_root(project_dir);
+    let (resolved_links, _) = lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
     let project_links = lpm_linker::v2::project_virtual_store_root(project_dir);
     path_resolves_under(path, &resolved_links)
         || path_resolves_under(path, &project_links)

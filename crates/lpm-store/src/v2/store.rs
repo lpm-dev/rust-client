@@ -1756,7 +1756,7 @@ impl Store {
         pkg_dir: &Path,
         source_sri: &str,
     ) -> Result<(), LpmError> {
-        let object_dir = self.paths.object_dir(source_sri)?;
+        let object_dir = self.paths.resolved_object_dir(source_sri)?;
         let expected_source = super::integrity::object_integrity_for_link(
             &object_dir,
             source_sri,
@@ -1778,7 +1778,7 @@ impl Store {
         pkg_dir: &Path,
         source_sri: &str,
     ) -> bool {
-        let Ok(object_dir) = self.paths.object_dir(source_sri) else {
+        let Ok(object_dir) = self.paths.resolved_object_dir(source_sri) else {
             return false;
         };
         let Ok(expected_source) = super::integrity::object_integrity_for_link(
@@ -1801,6 +1801,32 @@ impl Store {
             return false;
         };
         actual.content == expected_layout
+    }
+
+    /// Verify that an unpatched project-local package directory's tree content
+    /// matches the trusted immutable global store object for `source_sri`.
+    pub fn verify_project_link_tree_matches_object(
+        &self,
+        pkg_dir: &Path,
+        source_sri: &str,
+    ) -> bool {
+        let Ok(object_dir) = self.paths.resolved_object_dir(source_sri) else {
+            return false;
+        };
+        if !object_dir.is_dir() {
+            return false;
+        }
+        let Ok(expected) = super::integrity::object_integrity_for_link(
+            &object_dir,
+            source_sri,
+            super::ObjectIntegrityPolicy::Tree,
+        ) else {
+            return false;
+        };
+        let Ok(actual) = super::tree_hash::compute_object_tree_integrities(pkg_dir) else {
+            return false;
+        };
+        actual.content == expected
     }
 
     /// Deep-verify an existing store object (or adopted object) under `source_sri`

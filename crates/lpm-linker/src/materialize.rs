@@ -133,7 +133,7 @@ fn walk_directory_source(
 /// 2. Hardlink (same filesystem, zero disk cost, shared inode)
 /// 3. Copy (fallback for cross-device or permissions)
 pub(crate) fn link_dir_recursive(src: &Path, dst: &Path) -> Result<(), LpmError> {
-    materialize_dir_recursive(src, dst, true, false)
+    materialize_dir_recursive(src, dst, true, false, &[])
 }
 
 /// Recursively copy a directory without sharing writable file inodes.
@@ -144,7 +144,19 @@ pub(crate) fn copy_dir_recursive(
     dst: &Path,
     warm_source: bool,
 ) -> Result<(), LpmError> {
-    materialize_dir_recursive(src, dst, false, warm_source)
+    copy_dir_recursive_excluding(src, dst, warm_source, &[])
+}
+
+/// Recursively copy a directory without sharing writable file inodes,
+/// skipping any top-level entries whose names appear in `excluded_root_names`
+/// (except on macOS directory `clonefile`, where callers strip markers afterward).
+pub(crate) fn copy_dir_recursive_excluding(
+    src: &Path,
+    dst: &Path,
+    warm_source: bool,
+    excluded_root_names: &[&str],
+) -> Result<(), LpmError> {
+    materialize_dir_recursive(src, dst, false, warm_source, excluded_root_names)
 }
 
 fn materialize_dir_recursive(
@@ -152,6 +164,7 @@ fn materialize_dir_recursive(
     dst: &Path,
     allow_hardlinks: bool,
     warm_source: bool,
+    excluded_root_names: &[&str],
 ) -> Result<(), LpmError> {
     let mut allow_hardlinks = allow_hardlinks;
     #[cfg(windows)]
@@ -169,9 +182,11 @@ fn materialize_dir_recursive(
         refs_capable,
         true,
         true,
+        excluded_root_names,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_dir_recursive_inner(
     src: &Path,
     dst: &Path,
@@ -180,10 +195,21 @@ fn materialize_dir_recursive_inner(
     refs_capable: bool,
     allow_clonefile: bool,
     create_parents: bool,
+    excluded_root_names: &[&str],
 ) -> Result<(), LpmError> {
-    // On macOS, try clonefile first (copies entire directory tree as CoW in one syscall)
+    // On macOS, try clonefile first (copies entire directory tree as CoW in one syscall).
+    // Reset the cloned root directory mode to 0o755 so project-local packages do not
+    // inherit the owner-only 0o700 mode of `~/.lpm/store/v2/objects/<sri>/`.
     #[cfg(target_os = "macos")]
     if allow_clonefile && try_clonefile(src, dst) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755));
+        for &marker in excluded_root_names {
+            let path = dst.join(marker);
+            if path.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
         return Ok(());
     }
     #[cfg(not(target_os = "macos"))]
@@ -208,8 +234,16 @@ fn materialize_dir_recursive_inner(
     let mut subdirs = Vec::new();
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let file_name = entry.file_name();
+        if !excluded_root_names.is_empty()
+            && file_name
+                .to_str()
+                .is_some_and(|name| excluded_root_names.contains(&name))
+        {
+            continue;
+        }
         let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
+        let dst_path = dst.join(file_name);
 
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
@@ -256,6 +290,7 @@ fn materialize_dir_recursive_inner(
             refs_capable,
             false,
             false,
+            &[],
         )?;
     }
 
@@ -353,7 +388,14 @@ mod tests {
         std::fs::write(dst_file.join("empty-sub"), b"not a directory").unwrap();
         assert!(
             materialize_dir_recursive_inner(
-                &src, &dst_file, &mut false, false, false, false, false
+                &src,
+                &dst_file,
+                &mut false,
+                false,
+                false,
+                false,
+                false,
+                &[]
             )
             .is_err(),
             "empty source directory must not materialize over an existing regular file"
@@ -368,7 +410,14 @@ mod tests {
             std::os::unix::fs::symlink(&real_dir, dst_link.join("empty-sub")).unwrap();
             assert!(
                 materialize_dir_recursive_inner(
-                    &src, &dst_link, &mut false, false, false, false, false
+                    &src,
+                    &dst_link,
+                    &mut false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &[]
                 )
                 .is_err(),
                 "materialization must not follow an existing directory symlink at destination"

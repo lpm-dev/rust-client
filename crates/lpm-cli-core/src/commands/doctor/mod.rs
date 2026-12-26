@@ -548,9 +548,14 @@ async fn run_inner(
             lpm_linker::InstallHealth::Healthy {
                 layout: lpm_linker::LinkerLayout::Virtual,
             } => {
+                let detail = if lpm_linker::v2::project_manifest_path(project_dir).is_file() {
+                    "uses project-local virtual store"
+                } else {
+                    "symlinks into the global virtual store"
+                };
                 checks.push(Check::pass(
                     &doctor_catalog::NODE_MODULES_VIRTUAL_HEALTHY,
-                    "symlinks into the global virtual store",
+                    detail,
                 ));
             }
             lpm_linker::InstallHealth::Healthy {
