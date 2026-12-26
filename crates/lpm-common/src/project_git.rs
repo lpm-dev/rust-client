@@ -1469,7 +1469,7 @@ fn ignores_case_in(directory: &Path) -> Result<Option<bool>, GitProbeError> {
                 #[cfg(unix)]
                 let maybe_hardlinked = {
                     use std::os::unix::fs::MetadataExt as _;
-                    std::fs::symlink_metadata(&path).is_ok_and(|m| m.nlink() > 1)
+                    std::fs::symlink_metadata(&path).map_or(true, |m| m.nlink() > 1)
                 };
                 #[cfg(not(unix))]
                 let maybe_hardlinked = true;

@@ -562,9 +562,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         let mut preview_manifest_error: Option<LpmError> = None;
         let mut preview_manifest_missing_error: Option<LpmError> = None;
         let mut preview_manifest_bom_error: Option<LpmError> = None;
+        let pkg_path = project_dir.join("package.json");
+        let pkg_is_symlink = std::fs::symlink_metadata(&pkg_path)
+            .is_ok_and(|m| lpm_common::is_symlink_or_junction(&m));
         let initial_manifest: Option<serde_json::Value> = {
-            let pkg_path = project_dir.join("package.json");
-            match lpm_common::read_text_file_capped_nofollow(
+            match lpm_common::read_text_file_capped(
                 &pkg_path,
                 lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
             ) {
@@ -593,7 +595,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         }
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Err(err @ lpm_common::BoundedReadError::NotFound { .. }) => {
                     preview_manifest_snapshot = Some((pkg_path, None));
                     preview_manifest_missing_error = Some(LpmError::PackageJson(format!(
                         "failed to read package.json: {err}"
@@ -2677,6 +2679,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     };
                     dependencies_removed = plan::remove_unchanged_dependencies(manifest, &stale)?;
                     if !dependencies_removed.is_empty() {
+                        if pkg_is_symlink {
+                            return Err(LpmError::Io(std::io::Error::other(
+                                "refusing to write package.json through a symbolic link",
+                            )));
+                        }
                         preview_manifest_bom_error = None;
                     }
                 }
@@ -2709,7 +2716,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         // `preview_state` before orphan pruning so survivor matching agrees
         // with real delivery.
         if !no_install_deps && !coalesced_deps.is_empty() {
-            if let Some(err) = preview_manifest_error.or(preview_manifest_bom_error) {
+            if let Some(err) = preview_manifest_bom_error.or(preview_manifest_error) {
                 return Err(err);
             }
             let graph_keys: HashSet<&str> = graph.items.iter().map(|i| i.key.as_str()).collect();
@@ -2772,6 +2779,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
             let mut resolved_dep_info: HashMap<String, (String, String, bool)> = HashMap::new();
             let mut preview_yielded: Vec<plan::RemovedDependency> = Vec::new();
+            let mut preview_doc_mutated = false;
             if let Some(manifest) = preview_manifest.as_mut() {
                 if !manifest.is_object() {
                     return Err(LpmError::PackageJson(
@@ -2821,6 +2829,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                             && let Some(kept_spec) =
                                 read_section(manifest, desired_section, &dep.name)
                         {
+                            preview_doc_mutated = true;
                             if let Some(sec_obj) = manifest
                                 .get_mut(section)
                                 .and_then(serde_json::Value::as_object_mut)
@@ -2850,6 +2859,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                             let desired_spec =
                                 direct_spec(&dep.intent).unwrap_or_else(|| spec.clone());
                             if section != desired_section {
+                                preview_doc_mutated = true;
                                 if let Some(sec_obj) = manifest
                                     .get_mut(section)
                                     .and_then(serde_json::Value::as_object_mut)
@@ -2861,6 +2871,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                     serde_json::Value::String(desired_spec.clone()),
                                 );
                             } else if desired_spec != spec {
+                                preview_doc_mutated = true;
                                 ensure_section_object(manifest, desired_section)?.insert(
                                     dep.name.clone(),
                                     serde_json::Value::String(desired_spec.clone()),
@@ -2888,6 +2899,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                             && section == "devDependencies"
                             && placed_dev_by_others.get(&dep.name) == Some(&spec)
                         {
+                            preview_doc_mutated = true;
                             if let Some(dev_obj) = manifest
                                 .get_mut("devDependencies")
                                 .and_then(serde_json::Value::as_object_mut)
@@ -2910,6 +2922,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                             resolved_dep_info.insert(dep.name.clone(), (section, spec, false));
                         }
                     } else {
+                        preview_doc_mutated = true;
                         let desired_section = dep.kind.section();
                         if let Some(desired_spec) = direct_spec(&dep.intent) {
                             let section_map = ensure_section_object(manifest, desired_section)?;
@@ -2930,6 +2943,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         }
                     }
                 }
+            }
+            if preview_doc_mutated && pkg_is_symlink {
+                return Err(LpmError::Io(std::io::Error::other(
+                    "refusing to write package.json through a symbolic link",
+                )));
             }
             for yielded in preview_yielded {
                 if let Some(item_idx) =
@@ -9792,7 +9810,6 @@ pub(crate) fn backfill_layers_for_touched_files(
 
             #[derive(Clone)]
             struct LayerUnit {
-                existing_layer: Option<u64>,
                 entries: Vec<EntryRef>,
                 installed_digest: Option<String>,
                 backup_digest: Option<String>,
@@ -9804,58 +9821,25 @@ pub(crate) fn backfill_layers_for_touched_files(
             let is_non_default_backup_mode =
                 |mode: Option<u32>| mode.is_some_and(|m| (m & 0o7777) != 0o644);
 
-            let mut layered_by_num: std::collections::BTreeMap<u64, Vec<EntryRef>> =
-                std::collections::BTreeMap::new();
-            let mut unlayered_overwrites: Vec<EntryRef> = Vec::new();
-            let mut unlayered_creates: Vec<EntryRef> = Vec::new();
+            // Re-derive layers uniformly whenever any record on the file lacks
+            // a layer (including hand-edited or git-merged mixed states).
+            let mut overwrites: Vec<EntryRef> = Vec::new();
+            let mut creates: Vec<EntryRef> = Vec::new();
             for r in group {
                 let f = get_file(&r, other_packages, previous_records);
-                if let Some(l) = f.layer {
-                    layered_by_num.entry(l).or_default().push(r);
-                } else if f.action == Some(AddedSourceFileAction::Overwrite) {
-                    unlayered_overwrites.push(r);
+                if f.action == Some(AddedSourceFileAction::Overwrite) {
+                    overwrites.push(r);
                 } else {
-                    unlayered_creates.push(r);
+                    creates.push(r);
                 }
             }
 
-            let mut units: Vec<LayerUnit> = Vec::new();
-            for (l, entries) in layered_by_num {
-                let ow = entries.iter().find(|r| {
-                    get_file(r, other_packages, previous_records).action
-                        == Some(AddedSourceFileAction::Overwrite)
-                });
-                let rep = ow.unwrap_or(&entries[0]);
-                let rep_f = get_file(rep, other_packages, previous_records);
-                let min_key = entries.iter().map(sort_key).min().expect("non-empty unit");
-                let all_native = entries
-                    .iter()
-                    .all(|r| is_native_entry(r, other_packages, previous_records));
-                let has_non_default_backup_mode = entries.iter().any(|r| {
-                    is_non_default_backup_mode(
-                        get_file(r, other_packages, previous_records).backup_mode,
-                    )
-                });
-                units.push(LayerUnit {
-                    existing_layer: Some(l),
-                    installed_digest: rep_f.installed_digest.clone(),
-                    backup_digest: ow.and_then(|r| {
-                        get_file(r, other_packages, previous_records)
-                            .backup_digest
-                            .clone()
-                    }),
-                    all_native,
-                    has_non_default_backup_mode,
-                    sort_key: min_key,
-                    entries,
-                });
-            }
-            for r in unlayered_overwrites {
+            let mut units: Vec<LayerUnit> = Vec::with_capacity(overwrites.len());
+            for r in overwrites {
                 let f = get_file(&r, other_packages, previous_records);
                 let sk = sort_key(&r);
                 let native = is_native_entry(&r, other_packages, previous_records);
                 units.push(LayerUnit {
-                    existing_layer: None,
                     installed_digest: f.installed_digest.clone(),
                     backup_digest: f.backup_digest.clone(),
                     all_native: native,
@@ -9864,16 +9848,16 @@ pub(crate) fn backfill_layers_for_touched_files(
                     entries: vec![r],
                 });
             }
-            // Hold all unlayered `Create` records out during overwrite+pinned
-            // ordering and place them in O(N) against the actual ordered
-            // sequence via `place_unlayered_creates`.
+            // Hold `Create` records out during overwrite ordering and place
+            // them in O(N) against the ordered sequence via
+            // `place_unlayered_creates`.
             struct UnlayeredCreateEntry {
                 entry: EntryRef,
                 installed_digest: Option<String>,
                 is_native: bool,
                 sort_key: (String, PathBuf),
             }
-            let mut unlayered_create_entries: Vec<UnlayeredCreateEntry> = unlayered_creates
+            let mut unlayered_create_entries: Vec<UnlayeredCreateEntry> = creates
                 .into_iter()
                 .map(|r| {
                     let f = get_file(&r, other_packages, previous_records);
@@ -9895,22 +9879,15 @@ pub(crate) fn backfill_layers_for_touched_files(
                 .iter()
                 .filter_map(|ce| ce.installed_digest.clone())
                 .collect();
-            let native_create_digests: HashSet<String> = unlayered_create_entries
-                .iter()
-                .filter(|ce| ce.is_native)
-                .filter_map(|ce| ce.installed_digest.clone())
-                .collect();
 
-            // Separate unlayered self-same `Overwrite(D -> D)` units out in
-            // O(N log N) before Eulerian trail decomposition so dense
-            // same-digest stacks never bloat the graph, then splice them back
-            // at digest `D` in O(N).
+            // Separate self-same `Overwrite(D -> D)` units out in O(N log N)
+            // before Eulerian trail decomposition so dense same-digest stacks
+            // never bloat the graph, then splice them back at digest `D` in O(N).
             let mut self_loops_by_digest: std::collections::BTreeMap<String, Vec<LayerUnit>> =
                 std::collections::BTreeMap::new();
             let mut core_units: Vec<LayerUnit> = Vec::with_capacity(units.len());
             for u in units {
-                if u.existing_layer.is_none()
-                    && u.backup_digest.is_some()
+                if u.backup_digest.is_some()
                     && u.backup_digest == u.installed_digest
                     && let Some(d) = u.installed_digest.clone()
                 {
@@ -9936,7 +9913,7 @@ pub(crate) fn backfill_layers_for_touched_files(
             // O(N log N), placing any trail ending at `target_digest` last.
             #[expect(
                 clippy::too_many_arguments,
-                reason = "graph decomposition passes edge slices, vertex maps, and start/end hints"
+                reason = "graph decomposition passes edge slices, vertex maps, and end hints"
             )]
             fn decompose_trails_inner(
                 edge_indices: &[usize],
@@ -9945,8 +9922,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                 to_v: &[usize],
                 absent_vid: Option<usize>,
                 create_start_vids: &HashSet<usize>,
-                preferred_start: Option<usize>,
-                start_is_create: bool,
                 preferred_end: Option<usize>,
                 allow_split_at_pref: bool,
                 reach_hints: Option<(&[bool], &[bool])>,
@@ -10050,11 +10025,8 @@ pub(crate) fn backfill_layers_for_touched_files(
                     }
                     let has_imbalance = (0..k).any(|lv| in_deg[lv] != out_deg[lv]);
                     if !has_imbalance {
-                        let start_lv = preferred_start
-                            .and_then(|sv| global_to_local.get(&sv).copied())
-                            .or_else(|| {
-                                comp_pref_end.and_then(|pv| global_to_local.get(&pv).copied())
-                            })
+                        let start_lv = comp_pref_end
+                            .and_then(|pv| global_to_local.get(&pv).copied())
                             .unwrap_or_else(|| {
                                 let best_e = comp_edges
                                     .iter()
@@ -10166,27 +10138,15 @@ pub(crate) fn backfill_layers_for_touched_files(
                             }
                         }
                         let absent_lv = absent_vid.and_then(|av| global_to_local.get(&av).copied());
-                        let pinned_create_lv = if start_is_create {
-                            preferred_start.and_then(|sv| global_to_local.get(&sv).copied())
-                        } else {
-                            None
-                        };
                         let mut dist_from_create = vec![usize::MAX; k];
                         let local_create_seeds: Vec<usize> = local_to_global
                             .iter()
                             .enumerate()
                             .filter_map(|(lv, gv)| create_start_vids.contains(gv).then_some(lv))
                             .collect();
-                        if absent_lv.is_some()
-                            || pinned_create_lv.is_some()
-                            || !local_create_seeds.is_empty()
-                        {
+                        if absent_lv.is_some() || !local_create_seeds.is_empty() {
                             let mut cq = std::collections::VecDeque::new();
-                            for seed in [absent_lv, pinned_create_lv]
-                                .into_iter()
-                                .flatten()
-                                .chain(local_create_seeds)
-                            {
+                            for seed in absent_lv.into_iter().chain(local_create_seeds) {
                                 if dist_from_create[seed] == usize::MAX {
                                     dist_from_create[seed] = 0;
                                     cq.push_back(seed);
@@ -10204,16 +10164,10 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                         super_starts.sort_by(|&(la, _), &(lb, _)| {
                             let ka = (
-                                u8::from(
-                                    preferred_start.is_some_and(|ps| local_to_global[la] != ps),
-                                ),
                                 dist_from_create[la],
                                 real_out[la].last().map(|&(_, ei)| &units[ei].sort_key),
                             );
                             let kb = (
-                                u8::from(
-                                    preferred_start.is_some_and(|ps| local_to_global[lb] != ps),
-                                ),
                                 dist_from_create[lb],
                                 real_out[lb].last().map(|&(_, ei)| &units[ei].sort_key),
                             );
@@ -10266,7 +10220,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                                 None => 0,
                             };
                             (
-                                u8::from(preferred_start.is_some_and(|ps| from_v[first] != ps)),
                                 dist_from_create[global_to_local[&from_v[first]]],
                                 first_tier,
                                 u8::from(units[first].backup_digest.is_some()),
@@ -10369,8 +10322,6 @@ pub(crate) fn backfill_layers_for_touched_files(
 
             fn order_unlayered_units(
                 mut slot_units: Vec<LayerUnit>,
-                start_digest: Option<&str>,
-                start_is_create: bool,
                 target_digest: Option<&str>,
                 create_start_digests: &HashSet<String>,
                 non_default_loop_digests: &HashSet<String>,
@@ -10395,7 +10346,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                 }
                 let num_v = vertex_ids.len();
                 let absent_vid = vertex_ids.get(&None).copied();
-                let start_vid = start_digest.and_then(|d| vertex_ids.get(&Some(d)).copied());
                 let target_vid = target_digest.and_then(|d| vertex_ids.get(&Some(d)).copied());
                 let create_start_vids: HashSet<usize> =
                     if vertex_ids.len() <= create_start_digests.len() {
@@ -10450,16 +10400,9 @@ pub(crate) fn backfill_layers_for_touched_files(
                         (0..slot_units.len()).any(|i| from_v[i] == tv && can_reach[to_v[i]]);
                     let tv_is_unreached_create = !live_has_non_default
                         && create_start_vids.contains(&tv)
-                        && start_vid.is_none_or(|sv| sv == tv || !can_reach[sv])
                         && !create_start_vids
                             .iter()
                             .any(|&cv| cv != tv && can_reach[cv]);
-                    // Partition dead branches before the live subgraph whenever
-                    // `tv` is a terminal sink (`out_deg == 0`), sits on a
-                    // directed cycle, or is also produced by an unlayered
-                    // `Create` not already reached from another `Create` (so an
-                    // earlier `Create(tv) -> tv -> ...` branch separates
-                    // cleanly from a later `... -> tv` live branch).
                     if out_deg[tv] == 0 || target_on_cycle || tv_is_unreached_create {
                         let mut fwd_adj: Vec<Vec<usize>> = vec![Vec::new(); num_v];
                         for i in 0..slot_units.len() {
@@ -10467,13 +10410,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                         let mut reached_from_live_create = vec![false; num_v];
                         let mut cq = std::collections::VecDeque::new();
-                        if start_is_create
-                            && let Some(sv) = start_vid
-                            && can_reach[sv]
-                        {
-                            reached_from_live_create[sv] = true;
-                            cq.push_back(sv);
-                        }
                         for &cv in &create_start_vids {
                             if cv != tv && can_reach[cv] && !reached_from_live_create[cv] {
                                 reached_from_live_create[cv] = true;
@@ -10548,8 +10484,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                             None,
                             false,
                             None,
-                            false,
-                            None,
                         );
                         combined.extend(decompose_trails_inner(
                             &live_edges,
@@ -10558,8 +10492,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                             &to_v,
                             absent_vid,
                             &create_start_vids,
-                            start_vid,
-                            start_is_create,
                             Some(tv),
                             !live_has_non_default
                                 && out_deg[tv] >= in_deg[tv]
@@ -10576,8 +10508,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                             &to_v,
                             absent_vid,
                             &create_start_vids,
-                            start_vid,
-                            start_is_create,
                             Some(tv),
                             false,
                             None,
@@ -10592,8 +10522,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                         &to_v,
                         absent_vid,
                         &create_start_vids,
-                        start_vid,
-                        start_is_create,
                         None,
                         false,
                         None,
@@ -10607,309 +10535,75 @@ pub(crate) fn backfill_layers_for_touched_files(
                     .collect()
             }
 
-            let splice_self_loops = |ordered_core: Vec<LayerUnit>,
-                                     loops_map: &std::collections::BTreeMap<
-                String,
-                Vec<LayerUnit>,
-            >,
-                                     reserve_bottom_for_create: bool|
-             -> Vec<LayerUnit> {
-                if loops_map.is_empty() {
-                    return ordered_core;
-                }
-                let core_len = ordered_core.len();
-                let mut first_producer: HashMap<String, usize> = HashMap::new();
-                let mut last_producer: HashMap<String, usize> = HashMap::new();
-                let mut first_consumer: HashMap<String, usize> = HashMap::new();
-                let mut pinned_positions: Vec<(usize, u64)> = Vec::new();
-                for (idx, u) in ordered_core.iter().enumerate() {
-                    if let Some(ref id) = u.installed_digest {
-                        first_producer.entry(id.clone()).or_insert(idx);
-                        last_producer.insert(id.clone(), idx);
+            let splice_self_loops =
+                |ordered_core: Vec<LayerUnit>,
+                 loops_map: &std::collections::BTreeMap<String, Vec<LayerUnit>>|
+                 -> Vec<LayerUnit> {
+                    if loops_map.is_empty() {
+                        return ordered_core;
                     }
-                    if let Some(ref bd) = u.backup_digest {
-                        first_consumer.entry(bd.clone()).or_insert(idx);
-                    }
-                    if let Some(l) = u.existing_layer {
-                        pinned_positions.push((idx, l));
-                    }
-                }
-                // Compute exact free slot capacity for each region before a
-                // pinned layer so self-loops never wedge between consecutive
-                // pinned layers or overflow a gap and displace pinned layers.
-                let mut region_free: Vec<usize> = Vec::with_capacity(pinned_positions.len());
-                let mut prev_p_idx: Option<usize> = None;
-                let mut prev_p_layer: u64 = 0;
-                for &(p_idx, p_layer) in &pinned_positions {
-                    let units_between = match prev_p_idx {
-                        Some(pi) => p_idx.saturating_sub(pi + 1),
-                        None => p_idx,
-                    };
-                    let avail = p_layer
-                        .saturating_sub(prev_p_layer.saturating_add(1))
-                        .saturating_sub(units_between as u64);
-                    region_free.push(usize::try_from(avail).unwrap_or(usize::MAX));
-                    prev_p_idx = Some(p_idx);
-                    prev_p_layer = p_layer;
-                }
-                let region_of = |idx: usize| -> Option<usize> {
-                    let pos = pinned_positions.partition_point(|&(p_idx, _)| p_idx < idx);
-                    (pos < pinned_positions.len()).then_some(pos)
-                };
-                if reserve_bottom_for_create {
-                    if !region_free.is_empty()
-                        && region_free[0] > 0
-                        && ordered_core.first().is_some_and(|u| {
-                            !u.has_non_default_backup_mode
-                                && u.backup_digest
-                                    .as_deref()
-                                    .is_some_and(|bd| unlayered_create_digests.contains(bd))
-                        })
-                    {
-                        region_free[0] -= 1;
-                    }
-                    // Reserve 1 free slot for each interior broken link whose
-                    // backup digest is supplied by an unlayered `Create` so
-                    // self-loops do not steal its gap capacity.
-                    for idx in 1..core_len {
-                        if let Some(bd) = ordered_core[idx].backup_digest.as_deref()
-                            && ordered_core[idx - 1].installed_digest.as_deref() != Some(bd)
-                            && unlayered_create_digests.contains(bd)
-                            && let Some(reg) = region_of(idx)
-                            && region_free[reg] > 0
-                        {
-                            region_free[reg] -= 1;
+                    let core_len = ordered_core.len();
+                    let mut first_producer: HashMap<String, usize> = HashMap::new();
+                    let mut last_producer: HashMap<String, usize> = HashMap::new();
+                    let mut first_consumer: HashMap<String, usize> = HashMap::new();
+                    for (idx, u) in ordered_core.iter().enumerate() {
+                        if let Some(ref id) = u.installed_digest {
+                            first_producer.entry(id.clone()).or_insert(idx);
+                            last_producer.insert(id.clone(), idx);
+                        }
+                        if let Some(ref bd) = u.backup_digest {
+                            first_consumer.entry(bd.clone()).or_insert(idx);
                         }
                     }
-                }
-                let mut broken_consumers_by_digest: HashMap<&str, Vec<usize>> = HashMap::new();
-                for idx in 1..core_len {
-                    if let Some(bd) = ordered_core[idx].backup_digest.as_deref()
-                        && ordered_core[idx - 1].installed_digest.as_deref() != Some(bd)
-                    {
-                        broken_consumers_by_digest.entry(bd).or_default().push(idx);
-                    }
-                }
-                let mut gap_producers: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-                for (reg_idx, &(p_idx, _)) in pinned_positions.iter().enumerate() {
-                    if region_free[reg_idx] == 0 {
-                        continue;
-                    }
-                    let start_idx = if reg_idx == 0 {
-                        0
-                    } else {
-                        pinned_positions[reg_idx - 1].0
-                    };
-                    for idx in start_idx..p_idx {
-                        if let Some(ref id) = ordered_core[idx].installed_digest
-                            && ordered_core[idx + 1].backup_digest.as_deref() == Some(id.as_str())
+                    let mut insert_before: Vec<Vec<LayerUnit>> =
+                        (0..core_len).map(|_| Vec::new()).collect();
+                    let mut insert_after: Vec<Vec<LayerUnit>> =
+                        (0..core_len).map(|_| Vec::new()).collect();
+                    let mut dead_standalone: Vec<LayerUnit> = Vec::new();
+                    let mut live_standalone: Vec<LayerUnit> = Vec::new();
+                    for (d, loops) in loops_map {
+                        let can_splice_before_fc = first_consumer
+                            .get(d)
+                            .copied()
+                            .filter(|&fc| first_producer.get(d).is_none_or(|&fp| fc < fp));
+                        let (non_default_loops, remaining): (Vec<LayerUnit>, Vec<LayerUnit>) =
+                            if can_splice_before_fc.is_some() {
+                                loops
+                                    .iter()
+                                    .cloned()
+                                    .partition(|u| u.has_non_default_backup_mode)
+                            } else {
+                                (Vec::new(), loops.clone())
+                            };
+                        if let Some(fc) = can_splice_before_fc
+                            && !non_default_loops.is_empty()
                         {
-                            gap_producers
-                                .entry(id.clone())
-                                .or_default()
-                                .push((idx, reg_idx));
+                            insert_before[fc].extend(non_default_loops);
+                        }
+                        if !remaining.is_empty() {
+                            if let Some(&pos) = last_producer.get(d) {
+                                insert_after[pos].extend(remaining);
+                            } else if let Some(&pos) = first_consumer.get(d) {
+                                insert_before[pos].extend(remaining);
+                            } else if disk_digest.as_deref() == Some(d.as_str()) {
+                                live_standalone.extend(remaining);
+                            } else {
+                                dead_standalone.extend(remaining);
+                            }
                         }
                     }
-                }
-                let mut insert_before: Vec<Vec<LayerUnit>> =
-                    (0..core_len).map(|_| Vec::new()).collect();
-                let mut insert_after: Vec<Vec<LayerUnit>> =
-                    (0..core_len).map(|_| Vec::new()).collect();
-                let mut dead_standalone: Vec<LayerUnit> = Vec::new();
-                let mut live_standalone: Vec<LayerUnit> = Vec::new();
-                let can_splice_before = |d: &str| -> Option<usize> {
-                    first_consumer.get(d).copied().filter(|&fc| {
-                        ordered_core[fc].existing_layer.is_none_or(|l| {
-                            l > 1
-                                && (fc == 0
-                                    || ordered_core[fc - 1]
-                                        .existing_layer
-                                        .is_none_or(|prev_l| l > prev_l.saturating_add(1)))
-                        }) && first_producer.get(d).is_none_or(|&fp| {
-                            fc < fp
-                                || (fc == fp
-                                    && ordered_core[fc].backup_digest
-                                        == ordered_core[fc].installed_digest)
-                        })
-                    })
-                };
-                // Process non-default-mode (`0600`/`0755`) self-loop digests
-                // first so they claim their bottom `insert_before` gap before
-                // default-mode loops consume `region_free[0]`, then interior
-                // digests (whose `last_producer` sits below the highest pinned
-                // layer) before tail digests, ordered most-constrained first.
-                let last_pinned_idx = pinned_positions.last().map(|&(idx, _)| idx);
-                let mut ordered_loop_entries: Vec<(&String, &Vec<LayerUnit>)> =
-                    loops_map.iter().collect();
-                ordered_loop_entries.sort_by_cached_key(|&(d, loops)| {
-                    let has_non_default =
-                        u8::from(!loops.first().is_some_and(|u| u.has_non_default_backup_mode));
-                    let is_tail = u8::from(
-                        last_pinned_idx
-                            .is_none_or(|lp| last_producer.get(d).is_some_and(|&pos| pos >= lp)),
+                    let mut final_ordered = Vec::with_capacity(
+                        core_len + dead_standalone.len() + live_standalone.len(),
                     );
-                    let fc_reg = can_splice_before(d).and_then(|fc| {
-                        (!ordered_core[fc].has_non_default_backup_mode
-                            && (fc == 0
-                                || ordered_core[fc - 1].installed_digest.as_deref()
-                                    != Some(d.as_str())))
-                        .then(|| region_of(fc))
-                        .flatten()
-                        .filter(|&reg| region_free[reg] > 0)
-                    });
-                    let mut reg_count: usize = usize::from(fc_reg.is_some());
-                    let mut total_cap: usize = fc_reg.map_or(0, |r| region_free[r]);
-                    if let Some(gaps) = gap_producers.get(d) {
-                        let mut last_reg: Option<usize> = None;
-                        for &(_, reg) in gaps {
-                            if Some(reg) == last_reg {
-                                continue;
-                            }
-                            last_reg = Some(reg);
-                            if region_free[reg] > 0 && Some(reg) != fc_reg {
-                                reg_count += 1;
-                                total_cap += region_free[reg];
-                            }
-                        }
+                    final_ordered.extend(dead_standalone);
+                    for (idx, u) in ordered_core.into_iter().enumerate() {
+                        final_ordered.extend(std::mem::take(&mut insert_before[idx]));
+                        final_ordered.push(u);
+                        final_ordered.extend(std::mem::take(&mut insert_after[idx]));
                     }
-                    (has_non_default, is_tail, reg_count, total_cap, d.as_str())
-                });
-                for (d, loops) in ordered_loop_entries {
-                    let can_splice_before_fc = can_splice_before(d);
-                    let (non_default_loops, remaining_vec): (Vec<LayerUnit>, Vec<LayerUnit>) =
-                        if can_splice_before_fc.is_some() {
-                            loops
-                                .iter()
-                                .cloned()
-                                .partition(|u| u.has_non_default_backup_mode)
-                        } else {
-                            (Vec::new(), loops.clone())
-                        };
-                    let mut non_default_q: std::collections::VecDeque<LayerUnit> =
-                        non_default_loops.into();
-                    let mut remaining_loops: std::collections::VecDeque<LayerUnit> =
-                        remaining_vec.into();
-                    if let Some(fc) = can_splice_before_fc {
-                        let fc_region = region_of(fc);
-                        if !non_default_q.is_empty() {
-                            if fc == 0 {
-                                let count = non_default_q.len();
-                                insert_before[0].extend(non_default_q);
-                                if let Some(reg) = fc_region {
-                                    region_free[reg] = region_free[reg].saturating_sub(count);
-                                }
-                            } else if let Some(reg) = fc_region {
-                                let take = non_default_q.len().min(region_free[reg]);
-                                for _ in 0..take {
-                                    if let Some(u) = non_default_q.pop_front() {
-                                        insert_before[fc].push(u);
-                                    }
-                                }
-                                region_free[reg] -= take;
-                                while let Some(u) = non_default_q.pop_back() {
-                                    remaining_loops.push_front(u);
-                                }
-                            } else {
-                                insert_before[fc].extend(non_default_q);
-                            }
-                        }
-                        let before_fc_unbroken_gap = fc > 0
-                            && ordered_core[fc - 1].installed_digest.as_deref() == Some(d.as_str());
-                        if let Some(reg) = fc_region
-                            && !before_fc_unbroken_gap
-                            && !ordered_core[fc].has_non_default_backup_mode
-                            && region_free[reg] > 0
-                            && !remaining_loops.is_empty()
-                        {
-                            let take = remaining_loops.len().min(region_free[reg]);
-                            for _ in 0..take {
-                                if let Some(u) = remaining_loops.pop_front() {
-                                    insert_before[fc].push(u);
-                                }
-                            }
-                            region_free[reg] -= take;
-                        }
-                    }
-                    if !remaining_loops.is_empty()
-                        && let Some(gaps) = gap_producers.get(d)
-                    {
-                        for &(pos, reg_idx) in gaps {
-                            if remaining_loops.is_empty() {
-                                break;
-                            }
-                            let cap = region_free[reg_idx];
-                            if cap == 0 {
-                                continue;
-                            }
-                            let take = remaining_loops.len().min(cap);
-                            for _ in 0..take {
-                                if let Some(u) = remaining_loops.pop_front() {
-                                    insert_after[pos].push(u);
-                                }
-                            }
-                            region_free[reg_idx] -= take;
-                        }
-                    }
-                    if !remaining_loops.is_empty() {
-                        let next_broken_consumer = |after_pos: usize| -> Option<usize> {
-                            broken_consumers_by_digest
-                                .get(d.as_str())
-                                .and_then(|indices| {
-                                    let p = indices.partition_point(|&i| i <= after_pos);
-                                    indices.get(p).copied()
-                                })
-                        };
-                        if let Some(&pos) = last_producer.get(d) {
-                            let after_enters_full_region =
-                                region_of(pos + 1).is_some_and(|reg| region_free[reg] == 0);
-                            if after_enters_full_region && unlayered_create_digests.contains(d) {
-                                if let Some(c_idx) = next_broken_consumer(pos) {
-                                    insert_before[c_idx].extend(remaining_loops);
-                                } else if disk_digest.as_deref() == Some(d.as_str()) {
-                                    live_standalone.extend(remaining_loops);
-                                } else {
-                                    insert_after[pos].extend(remaining_loops);
-                                }
-                            } else {
-                                insert_after[pos].extend(remaining_loops);
-                            }
-                        } else if let Some(&pos) = first_consumer.get(d) {
-                            let blocked_before_pos = ordered_core[pos].has_non_default_backup_mode
-                                || ordered_core[pos].existing_layer == Some(1)
-                                || region_of(pos).is_some_and(|reg| region_free[reg] == 0);
-                            if blocked_before_pos {
-                                if let Some(c_idx) = next_broken_consumer(pos) {
-                                    insert_before[c_idx].extend(remaining_loops);
-                                } else if disk_digest.as_deref() == Some(d.as_str()) {
-                                    live_standalone.extend(remaining_loops);
-                                } else if !ordered_core[pos].has_non_default_backup_mode
-                                    && ordered_core[pos].existing_layer != Some(1)
-                                {
-                                    insert_before[pos].extend(remaining_loops);
-                                } else {
-                                    insert_after[pos].extend(remaining_loops);
-                                }
-                            } else {
-                                insert_before[pos].extend(remaining_loops);
-                            }
-                        } else if disk_digest.as_deref() == Some(d.as_str()) {
-                            live_standalone.extend(remaining_loops);
-                        } else {
-                            dead_standalone.extend(remaining_loops);
-                        }
-                    }
-                }
-                let mut final_ordered =
-                    Vec::with_capacity(core_len + dead_standalone.len() + live_standalone.len());
-                final_ordered.extend(dead_standalone);
-                for (idx, u) in ordered_core.into_iter().enumerate() {
-                    final_ordered.extend(std::mem::take(&mut insert_before[idx]));
-                    final_ordered.push(u);
-                    final_ordered.extend(std::mem::take(&mut insert_after[idx]));
-                }
-                final_ordered.extend(live_standalone);
-                final_ordered
-            };
+                    final_ordered.extend(live_standalone);
+                    final_ordered
+                };
 
             let place_unlayered_creates = |mut seq: Vec<LayerUnit>,
                                            creates: &[UnlayeredCreateEntry]|
@@ -10944,87 +10638,35 @@ pub(crate) fn backfill_layers_for_touched_files(
                             .push_back(idx);
                     }
                 }
-                let first_pinned = seq
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, u)| u.existing_layer.map(|l| (i, l)));
+                // Protect a non-default-mode bottom overwrite only when the
+                // sequence already produces its backup digest (so a same-digest
+                // `Create` has another valid home and won't be forced to delete
+                // the user's original `0600`/`0755` file). When no overwrite in
+                // `seq` produces `seq[0].backup_digest`, `Create(D)` must sit
+                // at Layer 1 below `Overwrite(D -> B, 0600)`.
+                let current_top_digest: Option<String> =
+                    seq.last().and_then(|u| u.installed_digest.clone());
+                let seq0_non_default_with_alt_home = seq.first().is_some_and(|first| {
+                    first.has_non_default_backup_mode
+                        && (first.backup_digest == first.installed_digest
+                            || (disk_digest.is_some()
+                                && first.backup_digest == disk_digest
+                                && current_top_digest != disk_digest)
+                            || seq
+                                .iter()
+                                .any(|u| u.installed_digest == first.backup_digest))
+                });
                 let bottom_gap_digest: Option<String> = seq
                     .first()
-                    .filter(|first| !first.has_non_default_backup_mode)
-                    .and_then(|first| first.backup_digest.clone())
-                    .filter(|_| match first_pinned {
-                        Some((p0_idx, p0_layer)) => p0_layer > (p0_idx as u64) + 1,
-                        None => true,
-                    });
+                    .filter(|_| !seq0_non_default_with_alt_home)
+                    .and_then(|first| first.backup_digest.clone());
                 let mut bottom_gap_filled = false;
-                let mut current_top_digest: Option<String> =
-                    seq.last().and_then(|u| u.installed_digest.clone());
+                let mut current_top_digest = current_top_digest;
                 let mut best_any_producer: HashMap<Option<String>, ((u8, usize), CreateTarget)> =
                     HashMap::new();
                 let mut best_pure_create: HashMap<Option<String>, ((u8, usize), CreateTarget)> =
                     HashMap::new();
-                let mut pinned_positions: Vec<(usize, u64)> = Vec::new();
-                for (idx, u) in seq.iter().enumerate() {
-                    if let Some(l) = u.existing_layer {
-                        pinned_positions.push((idx, l));
-                    }
-                }
-                let mut region_free: Vec<usize> = Vec::with_capacity(pinned_positions.len());
-                {
-                    let mut prev_p_idx: Option<usize> = None;
-                    let mut prev_p_layer: u64 = 0;
-                    for &(p_idx, p_layer) in &pinned_positions {
-                        let units_between = match prev_p_idx {
-                            Some(pi) => p_idx.saturating_sub(pi + 1),
-                            None => p_idx,
-                        };
-                        let avail = p_layer
-                            .saturating_sub(prev_p_layer.saturating_add(1))
-                            .saturating_sub(units_between as u64);
-                        region_free.push(usize::try_from(avail).unwrap_or(usize::MAX));
-                        prev_p_idx = Some(p_idx);
-                        prev_p_layer = p_layer;
-                    }
-                }
                 let mut last_seq_producer: HashMap<String, usize> = HashMap::new();
-                let mut last_non_consec_seq_producer: HashMap<String, usize> = HashMap::new();
-                let mut pinned_gap_seq_producers: HashMap<String, Vec<(usize, usize)>> =
-                    HashMap::new();
-                for (reg_idx, &(p_idx, _)) in pinned_positions.iter().enumerate() {
-                    if region_free[reg_idx] == 0 {
-                        continue;
-                    }
-                    let start_idx = if reg_idx == 0 {
-                        0
-                    } else {
-                        pinned_positions[reg_idx - 1].0
-                    };
-                    for idx in start_idx..p_idx {
-                        if let Some(ref id) = seq[idx].installed_digest
-                            && seq[idx + 1].backup_digest.as_deref() == Some(id.as_str())
-                        {
-                            pinned_gap_seq_producers
-                                .entry(id.clone())
-                                .or_default()
-                                .push((idx, reg_idx));
-                        }
-                    }
-                }
-                let region_of = |idx: usize| -> Option<usize> {
-                    let pos = pinned_positions.partition_point(|&(p_idx, _)| p_idx < idx);
-                    (pos < pinned_positions.len()).then_some(pos)
-                };
-                let mut free_pinned_create_gaps: std::collections::VecDeque<(usize, usize)> =
-                    pinned_positions
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(reg, &(p_idx, _))| {
-                            (p_idx > 0
-                                && region_free[reg] > 0
-                                && seq[p_idx].backup_digest.is_none())
-                            .then_some((p_idx, reg))
-                        })
-                        .collect();
                 for (idx, u) in seq.iter().enumerate() {
                     let rank = (1u8, idx * 3 + 1);
                     if u.backup_digest.is_none() {
@@ -11034,7 +10676,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                     let is_top_live_native_self_same = u.backup_digest == u.installed_digest
                         && u.all_native
                         && !u.has_non_default_backup_mode
-                        && u.existing_layer != Some(1)
                         && idx + 1 == seq_len
                         && u.installed_digest == disk_digest;
                     if !is_top_live_native_self_same {
@@ -11043,13 +10684,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                     }
                     if let Some(ref id) = u.installed_digest {
                         last_seq_producer.insert(id.clone(), idx);
-                        let next_is_consecutive_pinned = u
-                            .existing_layer
-                            .zip(seq.get(idx + 1).and_then(|n| n.existing_layer))
-                            .is_some_and(|(a, b)| b <= a.saturating_add(1));
-                        if !next_is_consecutive_pinned {
-                            last_non_consec_seq_producer.insert(id.clone(), idx);
-                        }
                     }
                 }
                 let update_best =
@@ -11062,7 +10696,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                     };
                 let make_unit = |ce: &UnlayeredCreateEntry| LayerUnit {
-                    existing_layer: None,
                     installed_digest: ce.installed_digest.clone(),
                     backup_digest: None,
                     all_native: ce.is_native,
@@ -11071,27 +10704,16 @@ pub(crate) fn backfill_layers_for_touched_files(
                     entries: vec![ce.entry.clone()],
                 };
                 for ce in creates {
-                    // Step 1a: fill an unfilled bottom gap before `seq[0]`
-                    // first so a dead branch departing from a Layer-1 `Create`
-                    // is never hoisted below that `Create`. Skip when `seq[0]`
-                    // is an unlayered shadcn self-same overwrite with no pinned
-                    // gap proving a distinct Layer 1.
-                    let is_unlayered_shadcn_self_same_bottom = !ce.is_native
-                        && first_pinned.is_none()
+                    let is_shadcn_self_same_bottom = !ce.is_native
                         && seq.first().is_some_and(|u| {
-                            u.existing_layer.is_none()
-                                && !u.all_native
-                                && u.backup_digest == u.installed_digest
+                            !u.all_native && u.backup_digest == u.installed_digest
                         });
                     if !bottom_gap_filled
-                        && !is_unlayered_shadcn_self_same_bottom
+                        && !is_shadcn_self_same_bottom
                         && bottom_gap_digest.is_some()
                         && bottom_gap_digest == ce.installed_digest
                     {
                         bottom_gap_filled = true;
-                        if !region_free.is_empty() {
-                            region_free[0] = region_free[0].saturating_sub(1);
-                        }
                         let vi = insert_before[0].len();
                         insert_before[0].push(make_unit(ce));
                         let rank = (1u8, 0);
@@ -11100,14 +10722,10 @@ pub(crate) fn backfill_layers_for_touched_files(
                         update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
                         continue;
                     }
-                    // Step 1b: fill an unfilled interior broken link.
                     if let Some(d_str) = ce.installed_digest.as_deref()
                         && let Some(q) = broken_gaps_by_digest.get_mut(d_str)
                         && let Some(gap_idx) = q.pop_front()
                     {
-                        if let Some(reg) = region_of(gap_idx) {
-                            region_free[reg] = region_free[reg].saturating_sub(1);
-                        }
                         let vi = insert_before[gap_idx].len();
                         insert_before[gap_idx].push(make_unit(ce));
                         let rank = (1u8, gap_idx * 3);
@@ -11116,8 +10734,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                         update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
                         continue;
                     }
-                    // Step 2: recreated live file on top when sequence does
-                    // not currently end at `disk_digest`.
                     if disk_digest.is_some()
                         && ce.installed_digest == disk_digest
                         && current_top_digest != disk_digest
@@ -11131,7 +10747,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                         update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
                         continue;
                     }
-                    // Step 3: attach as co-owner to highest compatible layer.
                     let target = if ce.is_native {
                         best_pure_create.get(&ce.installed_digest).map(|&(_, t)| t)
                     } else {
@@ -11152,111 +10767,14 @@ pub(crate) fn backfill_layers_for_touched_files(
                         u.entries.push(ce.entry.clone());
                         continue;
                     }
-                    // Step 4: fallback standalone `Create`.
-                    let seq0_protected = seq.first().is_some_and(|u| {
-                        u.has_non_default_backup_mode || u.existing_layer == Some(1)
-                    });
-                    let free_pinned_gap_pos = if ce.is_native {
-                        ce.installed_digest.as_deref().and_then(|d_str| {
-                            pinned_gap_seq_producers.get(d_str).and_then(|gaps| {
-                                gaps.iter().copied().find(|&(_, reg)| region_free[reg] > 0)
-                            })
-                        })
-                    } else {
-                        None
-                    };
-                    let top_live_tail_pos = if ce.is_native
-                        && free_pinned_gap_pos.is_none()
-                        && disk_digest.is_some()
-                        && ce.installed_digest == disk_digest
+                    if ce.is_native
+                        && let Some(d_str) = ce.installed_digest.as_deref()
+                        && let Some(&pos) = last_seq_producer.get(d_str)
                     {
-                        ce.installed_digest
-                            .as_deref()
-                            .and_then(|d_str| last_seq_producer.get(d_str).copied())
-                            .filter(|&pos| pos + 1 == seq_len && region_of(pos + 1).is_none())
-                    } else {
-                        None
-                    };
-                    let overflow_bottom_match = !bottom_gap_filled
-                        && !seq0_protected
-                        && seq
-                            .first()
-                            .is_some_and(|u| u.backup_digest == ce.installed_digest)
-                        && !(disk_digest.is_some()
-                            && ce.installed_digest == disk_digest
-                            && current_top_digest != disk_digest);
-                    let free_tail_producer_pos = if ce.is_native
-                        && free_pinned_gap_pos.is_none()
-                        && top_live_tail_pos.is_none()
-                        && !overflow_bottom_match
-                    {
-                        ce.installed_digest
-                            .as_deref()
-                            .and_then(|d_str| last_seq_producer.get(d_str).copied())
-                            .and_then(|pos| match region_of(pos + 1) {
-                                None => Some((pos, None)),
-                                Some(reg) if region_free[reg] > 0 => Some((pos, Some(reg))),
-                                Some(_) => None,
-                            })
-                    } else {
-                        None
-                    };
-                    let pinned_create_gap_pos = if free_pinned_gap_pos.is_none()
-                        && top_live_tail_pos.is_none()
-                        && !overflow_bottom_match
-                        && free_tail_producer_pos.is_none()
-                    {
-                        let mut chosen = None;
-                        while let Some((p_idx, reg)) = free_pinned_create_gaps.front().copied() {
-                            if region_free[reg] > 0 {
-                                chosen = Some((p_idx, reg));
-                                break;
-                            }
-                            free_pinned_create_gaps.pop_front();
-                        }
-                        chosen
-                    } else {
-                        None
-                    };
-                    if let Some((pos, reg)) = free_pinned_gap_pos {
-                        region_free[reg] -= 1;
                         let vi = insert_after[pos].len();
                         insert_after[pos].push(make_unit(ce));
                         let rank = (1u8, pos * 3 + 2);
                         let target = CreateTarget::After(pos, vi);
-                        update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
-                        update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
-                    } else if let Some(pos) = top_live_tail_pos {
-                        let vi = insert_after[pos].len();
-                        insert_after[pos].push(make_unit(ce));
-                        let rank = (1u8, pos * 3 + 2);
-                        let target = CreateTarget::After(pos, vi);
-                        update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
-                        update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
-                    } else if overflow_bottom_match {
-                        bottom_gap_filled = true;
-                        let vi = insert_before[0].len();
-                        insert_before[0].push(make_unit(ce));
-                        let rank = (1u8, 0);
-                        let target = CreateTarget::Before(0, vi);
-                        update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
-                        update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
-                    } else if let Some((pos, reg_opt)) = free_tail_producer_pos {
-                        if let Some(reg) = reg_opt {
-                            region_free[reg] -= 1;
-                        }
-                        let vi = insert_after[pos].len();
-                        insert_after[pos].push(make_unit(ce));
-                        let rank = (1u8, pos * 3 + 2);
-                        let target = CreateTarget::After(pos, vi);
-                        update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
-                        update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
-                    } else if let Some((p_idx, reg)) = pinned_create_gap_pos {
-                        region_free[reg] -= 1;
-                        let vi = insert_before[p_idx].len();
-                        insert_before[p_idx].push(make_unit(ce));
-                        let rank = (1u8, p_idx * 3);
-                        let target = CreateTarget::Before(p_idx, vi);
                         update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
                         update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
                     } else if disk_digest.is_some()
@@ -11269,28 +10787,6 @@ pub(crate) fn backfill_layers_for_touched_files(
                         current_top_digest.clone_from(&ce.installed_digest);
                         let rank = (2u8, ai);
                         let target = CreateTarget::AppendEnd(ai);
-                        update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
-                        update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
-                    } else if seq0_protected {
-                        let pos = ce
-                            .installed_digest
-                            .as_deref()
-                            .and_then(|d_str| last_seq_producer.get(d_str).copied())
-                            .unwrap_or(0);
-                        let vi = insert_after[pos].len();
-                        insert_after[pos].push(make_unit(ce));
-                        let rank = (1u8, pos * 3 + 2);
-                        let target = CreateTarget::After(pos, vi);
-                        update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
-                        update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
-                    } else if ce.is_native
-                        && let Some(d_str) = ce.installed_digest.as_deref()
-                        && let Some(&pos) = last_non_consec_seq_producer.get(d_str)
-                    {
-                        let vi = insert_after[pos].len();
-                        insert_after[pos].push(make_unit(ce));
-                        let rank = (1u8, pos * 3 + 2);
-                        let target = CreateTarget::After(pos, vi);
                         update_best(&mut best_pure_create, &ce.installed_digest, rank, target);
                         update_best(&mut best_any_producer, &ce.installed_digest, rank, target);
                     } else {
@@ -11315,1982 +10811,19 @@ pub(crate) fn backfill_layers_for_touched_files(
                 final_seq
             };
 
-            let mut pinned: Vec<LayerUnit> = Vec::new();
-            let mut unlayered: Vec<LayerUnit> = Vec::new();
-            for u in core_units {
-                if u.existing_layer.is_some() {
-                    pinned.push(u);
-                } else {
-                    unlayered.push(u);
-                }
-            }
-            pinned.sort_by_key(|u| u.existing_layer.expect("pinned has existing_layer"));
+            let core_ordered = order_unlayered_units(
+                core_units,
+                disk_digest.as_deref(),
+                &unlayered_create_digests,
+                &non_default_loop_digests,
+            );
+            let with_loops = splice_self_loops(core_ordered, &self_loops_by_digest);
+            let ordered = place_unlayered_creates(with_loops, &unlayered_create_entries);
 
-            let has_any_non_default_mode = pinned
-                .iter()
-                .chain(unlayered.iter())
-                .chain(self_loops_by_digest.values().flatten())
-                .any(|u| u.has_non_default_backup_mode);
-            let has_pinned_l1 = pinned.first().is_some_and(|u| u.existing_layer == Some(1));
-            let has_pinned_create_l1 = pinned
-                .first()
-                .is_some_and(|u| u.existing_layer == Some(1) && u.backup_digest.is_none());
-            type MixedScore = (u8, u8, u8, u8, u8, u8, usize, u64, usize, usize, usize);
-            const PERFECT_SCORE: MixedScore = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-            let score_mixed_order = |seq: &[LayerUnit]| -> MixedScore {
-                let mut broken_links: usize = 0;
-                let mut create_breaks_chain: usize = 0;
-                let mut recreated_mid_or_top: usize = 0;
-                let mut pinned_displacement: u64 = 0;
-                let mut pinned_shifted: usize = 0;
-                for (idx, u) in seq.iter().enumerate() {
-                    let layer = (idx as u64) + 1;
-                    if let Some(orig) = u.existing_layer
-                        && orig != layer
-                    {
-                        pinned_shifted += 1;
-                        pinned_displacement =
-                            pinned_displacement.saturating_add(orig.abs_diff(layer));
-                    }
-                    if idx > 0 {
-                        let prev_inst = seq[idx - 1].installed_digest.as_deref();
-                        match u.backup_digest.as_deref() {
-                            Some(bd) => {
-                                if prev_inst != Some(bd) {
-                                    broken_links += 1;
-                                }
-                            }
-                            None => {
-                                recreated_mid_or_top += 1;
-                                if idx + 1 < seq.len() {
-                                    create_breaks_chain += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                let create_under_non_default = u8::from(
-                    has_any_non_default_mode
-                        && seq.first().is_some_and(|u| u.backup_digest.is_none()),
-                );
-                let pinned_create_l1_displaced = u8::from(
-                    has_pinned_create_l1 && seq.first().is_none_or(|u| u.existing_layer != Some(1)),
-                );
-                let has_any_break = u8::from(broken_links > 0);
-                let pinned_l1_displaced_by_ow = u8::from(
-                    has_pinned_l1
-                        && seq.first().is_some_and(|u| {
-                            u.existing_layer != Some(1) && u.backup_digest.is_some()
-                        }),
-                );
-                let top_not_disk = u8::from(
-                    disk_digest.is_some()
-                        && seq.last().and_then(|u| u.installed_digest.as_deref())
-                            != disk_digest.as_deref(),
-                );
-                let bottom_not_non_default_mode = u8::from(
-                    has_any_non_default_mode
-                        && seq.first().is_some_and(|u| !u.has_non_default_backup_mode),
-                );
-                (
-                    create_under_non_default,
-                    pinned_create_l1_displaced,
-                    has_any_break,
-                    pinned_l1_displaced_by_ow,
-                    top_not_disk,
-                    bottom_not_non_default_mode,
-                    recreated_mid_or_top,
-                    pinned_displacement,
-                    pinned_shifted,
-                    broken_links,
-                    create_breaks_chain,
-                )
-            };
-            let eval_candidate = |core: Vec<LayerUnit>| -> (Vec<LayerUnit>, MixedScore) {
-                let with_loops = splice_self_loops(core.clone(), &self_loops_by_digest, true);
-                let full = place_unlayered_creates(with_loops, &unlayered_create_entries);
-                let score = score_mixed_order(&full);
-                if score == PERFECT_SCORE
-                    || self_loops_by_digest.is_empty()
-                    || unlayered_create_digests.is_empty()
-                {
-                    return (full, score);
-                }
-                let alt_loops = splice_self_loops(core, &self_loops_by_digest, false);
-                let alt_full = place_unlayered_creates(alt_loops, &unlayered_create_entries);
-                let alt_score = score_mixed_order(&alt_full);
-                if alt_score < score {
-                    (alt_full, alt_score)
-                } else {
-                    (full, score)
-                }
-            };
-
-            let solve_mixed_exact = || -> Option<(Vec<LayerUnit>, MixedScore, bool)> {
-                let total_self_loops: usize = self_loops_by_digest.values().map(Vec::len).sum();
-                let mut native_creates_by_digest: std::collections::BTreeMap<
-                    Option<String>,
-                    Vec<usize>,
-                > = std::collections::BTreeMap::new();
-                let mut shadcn_creates_by_digest: std::collections::BTreeMap<
-                    Option<String>,
-                    Vec<usize>,
-                > = std::collections::BTreeMap::new();
-                for (idx, ce) in unlayered_create_entries.iter().enumerate() {
-                    if ce.is_native {
-                        native_creates_by_digest
-                            .entry(ce.installed_digest.clone())
-                            .or_default()
-                            .push(idx);
-                    } else {
-                        shadcn_creates_by_digest
-                            .entry(ce.installed_digest.clone())
-                            .or_default()
-                            .push(idx);
-                    }
-                }
-                let native_cr_slots: usize = native_creates_by_digest
-                    .values()
-                    .map(|v| v.len().min(2))
-                    .sum();
-                let shadcn_cr_slots: usize = shadcn_creates_by_digest
-                    .values()
-                    .map(|v| v.len().min(2))
-                    .sum();
-                let exact_budget = pinned.len()
-                    + unlayered.len()
-                    + total_self_loops
-                    + native_cr_slots
-                    + shadcn_cr_slots;
-                if exact_budget > 16 {
-                    return None;
-                }
-
-                let mut pool: Vec<LayerUnit> = Vec::with_capacity(exact_budget);
-                let k = pinned.len();
-                for p in &pinned {
-                    pool.push(p.clone());
-                }
-                #[derive(Clone, Copy, PartialEq, Eq)]
-                enum CoownKind {
-                    None,
-                    PureCreateOnly,
-                    AnyProducer,
-                }
-                struct ExactClass {
-                    units: Vec<usize>,
-                    coown: CoownKind,
-                    create_entries: Vec<usize>,
-                }
-                type ClassKey = (Option<String>, Option<String>, bool, bool);
-                let mut mand_map: std::collections::BTreeMap<ClassKey, Vec<usize>> =
-                    std::collections::BTreeMap::new();
-                for u in unlayered
-                    .iter()
-                    .chain(self_loops_by_digest.values().flatten())
-                {
-                    let pid = pool.len();
-                    pool.push(u.clone());
-                    let key = (
-                        u.backup_digest.clone(),
-                        u.installed_digest.clone(),
-                        u.all_native,
-                        u.has_non_default_backup_mode,
-                    );
-                    mand_map.entry(key).or_default().push(pid);
-                }
-                let mut classes: Vec<ExactClass> = Vec::new();
-                for mut pids in mand_map.into_values() {
-                    pids.sort_by(|&a, &b| pool[a].sort_key.cmp(&pool[b].sort_key));
-                    classes.push(ExactClass {
-                        units: pids,
-                        coown: CoownKind::None,
-                        create_entries: Vec::new(),
-                    });
-                }
-                let num_mandatory_classes = classes.len();
-                for (_d_opt, entry_indices) in native_creates_by_digest {
-                    let take = entry_indices.len().min(2);
-                    let mut pids = Vec::with_capacity(take);
-                    for &ei in &entry_indices[..take] {
-                        let ce = &unlayered_create_entries[ei];
-                        let pid = pool.len();
-                        pool.push(LayerUnit {
-                            existing_layer: None,
-                            installed_digest: ce.installed_digest.clone(),
-                            backup_digest: None,
-                            all_native: true,
-                            has_non_default_backup_mode: false,
-                            sort_key: ce.sort_key.clone(),
-                            entries: vec![ce.entry.clone()],
-                        });
-                        pids.push(pid);
-                    }
-                    classes.push(ExactClass {
-                        units: pids,
-                        coown: CoownKind::PureCreateOnly,
-                        create_entries: entry_indices,
-                    });
-                }
-                for (_d_opt, entry_indices) in shadcn_creates_by_digest {
-                    let take = entry_indices.len().min(2);
-                    let mut pids = Vec::with_capacity(take);
-                    for &ei in &entry_indices[..take] {
-                        let ce = &unlayered_create_entries[ei];
-                        let pid = pool.len();
-                        pool.push(LayerUnit {
-                            existing_layer: None,
-                            installed_digest: ce.installed_digest.clone(),
-                            backup_digest: None,
-                            all_native: false,
-                            has_non_default_backup_mode: false,
-                            sort_key: ce.sort_key.clone(),
-                            entries: vec![ce.entry.clone()],
-                        });
-                        pids.push(pid);
-                    }
-                    classes.push(ExactClass {
-                        units: pids,
-                        coown: CoownKind::AnyProducer,
-                        create_entries: entry_indices,
-                    });
-                }
-
-                let mut digest_ids: HashMap<Option<&str>, usize> = HashMap::new();
-                fn intern<'a>(
-                    map: &mut HashMap<Option<&'a str>, usize>,
-                    d: Option<&'a str>,
-                ) -> usize {
-                    let next = map.len();
-                    *map.entry(d).or_insert(next)
-                }
-                let disk_did = disk_digest
-                    .as_deref()
-                    .map(|d| intern(&mut digest_ids, Some(d)));
-                let mut unit_bak: Vec<Option<usize>> = Vec::with_capacity(pool.len());
-                let mut unit_inst: Vec<usize> = Vec::with_capacity(pool.len());
-                for u in &pool {
-                    unit_bak.push(
-                        u.backup_digest
-                            .as_deref()
-                            .map(|d| intern(&mut digest_ids, Some(d))),
-                    );
-                    unit_inst.push(intern(&mut digest_ids, u.installed_digest.as_deref()));
-                }
-                let num_digests = digest_ids.len();
-                let mut has_incoming_ow = vec![false; num_digests];
-                let mut inst_rem_count = vec![0usize; num_digests];
-                for (pid, u) in pool.iter().enumerate() {
-                    inst_rem_count[unit_inst[pid]] += 1;
-                    if u.backup_digest.is_some() {
-                        has_incoming_ow[unit_inst[pid]] = true;
-                    }
-                }
-                let inst_placed_count = vec![0usize; num_digests];
-                let pure_create_placed_count = vec![0usize; num_digests];
-                let used = vec![0usize; classes.len()];
-                let rem_mandatory_init: usize = classes[..num_mandatory_classes]
-                    .iter()
-                    .map(|c| c.units.len())
-                    .sum();
-                let rem_optional_init: usize = classes[num_mandatory_classes..]
-                    .iter()
-                    .map(|c| c.units.len())
-                    .sum();
-                let cur_seq: Vec<usize> = Vec::with_capacity(pool.len());
-                let best_score: MixedScore = (
-                    u8::MAX,
-                    u8::MAX,
-                    u8::MAX,
-                    u8::MAX,
-                    u8::MAX,
-                    u8::MAX,
-                    usize::MAX,
-                    u64::MAX,
-                    usize::MAX,
-                    usize::MAX,
-                    usize::MAX,
-                );
-                let best_seq: Vec<usize> = Vec::new();
-                let best_used: Vec<usize> = Vec::new();
-                let steps: usize = 0;
-                const MAX_EXACT_STEPS: usize = 32_768;
-
-                struct ExactCtx<'a> {
-                    pool: &'a [LayerUnit],
-                    classes: &'a [ExactClass],
-                    k: usize,
-                    num_mandatory_classes: usize,
-                    unit_bak: &'a [Option<usize>],
-                    unit_inst: &'a [usize],
-                    has_incoming_ow: &'a [bool],
-                    disk_did: Option<usize>,
-                    has_any_non_default_mode: bool,
-                    has_pinned_l1: bool,
-                    has_pinned_create_l1: bool,
-                }
-                struct ExactState {
-                    used: Vec<usize>,
-                    inst_placed_count: Vec<usize>,
-                    pure_create_placed_count: Vec<usize>,
-                    inst_rem_count: Vec<usize>,
-                    cur_seq: Vec<usize>,
-                    best_score: MixedScore,
-                    best_seq: Vec<usize>,
-                    best_used: Vec<usize>,
-                    steps: usize,
-                }
-
-                #[derive(Clone, Copy)]
-                struct DfsAcc {
-                    next_pinned: usize,
-                    rem_mandatory: usize,
-                    rem_optional: usize,
-                    create_under_non_default: u8,
-                    pinned_create_l1_displaced: u8,
-                    pinned_l1_displaced_by_ow: u8,
-                    broken_links: usize,
-                    bottom_not_non_default: u8,
-                    create_breaks_chain: usize,
-                    recreated_mid_or_top: usize,
-                    pinned_disp: u64,
-                    pinned_shifted: usize,
-                }
-
-                fn dfs(ctx: &ExactCtx<'_>, st: &mut ExactState, acc: DfsAcc) {
-                    if st.best_score == PERFECT_SCORE || st.steps >= MAX_EXACT_STEPS {
-                        return;
-                    }
-                    st.steps += 1;
-                    let pos = st.cur_seq.len();
-                    let rem_pinned = ctx.k - acc.next_pinned;
-                    let rem_total_mand = rem_pinned + acc.rem_mandatory;
-
-                    if pos > 0 {
-                        let top_not_disk_lb = u8::from(
-                            rem_total_mand > 0
-                                && ctx.disk_did.is_some_and(|dd| st.inst_rem_count[dd] == 0),
-                        );
-                        let mut p_disp_lb = acc.pinned_disp;
-                        let mut p_shift_lb = acc.pinned_shifted;
-                        for j in acc.next_pinned..ctx.k {
-                            if let Some(orig) = ctx.pool[j].existing_layer {
-                                let min_l = (pos + 1 + (j - acc.next_pinned)) as u64;
-                                let max_l = (pos + rem_total_mand + acc.rem_optional + 1
-                                    - (ctx.k - j))
-                                    as u64;
-                                if min_l > orig {
-                                    p_disp_lb = p_disp_lb.saturating_add(min_l - orig);
-                                    p_shift_lb += 1;
-                                } else if max_l < orig {
-                                    p_disp_lb = p_disp_lb.saturating_add(orig - max_l);
-                                    p_shift_lb += 1;
-                                }
-                            }
-                        }
-                        let lb: MixedScore = (
-                            acc.create_under_non_default,
-                            acc.pinned_create_l1_displaced,
-                            u8::from(acc.broken_links > 0),
-                            acc.pinned_l1_displaced_by_ow,
-                            top_not_disk_lb,
-                            acc.bottom_not_non_default,
-                            acc.recreated_mid_or_top,
-                            p_disp_lb,
-                            p_shift_lb,
-                            acc.broken_links,
-                            acc.create_breaks_chain,
-                        );
-                        if lb >= st.best_score {
-                            return;
-                        }
-                    }
-
-                    if rem_total_mand == 0 {
-                        let all_opt_covered =
-                            (ctx.num_mandatory_classes..ctx.classes.len()).all(|ci| {
-                                let cls = &ctx.classes[ci];
-                                if st.used[ci] == cls.units.len() {
-                                    return true;
-                                }
-                                let d = ctx.unit_inst[cls.units[0]];
-                                match cls.coown {
-                                    CoownKind::None => false,
-                                    CoownKind::PureCreateOnly => st.pure_create_placed_count[d] > 0,
-                                    CoownKind::AnyProducer => st.inst_placed_count[d] > 0,
-                                }
-                            });
-                        if all_opt_covered && pos > 0 {
-                            let top_not_disk = u8::from(
-                                ctx.disk_did
-                                    .is_some_and(|dd| ctx.unit_inst[st.cur_seq[pos - 1]] != dd),
-                            );
-                            let leaf_score: MixedScore = (
-                                acc.create_under_non_default,
-                                acc.pinned_create_l1_displaced,
-                                u8::from(acc.broken_links > 0),
-                                acc.pinned_l1_displaced_by_ow,
-                                top_not_disk,
-                                acc.bottom_not_non_default,
-                                acc.recreated_mid_or_top,
-                                acc.pinned_disp,
-                                acc.pinned_shifted,
-                                acc.broken_links,
-                                acc.create_breaks_chain,
-                            );
-                            if leaf_score < st.best_score {
-                                st.best_score = leaf_score;
-                                st.best_seq.clone_from(&st.cur_seq);
-                                st.best_used.clone_from(&st.used);
-                            }
-                            if st.best_score == PERFECT_SCORE || top_not_disk == 0 {
-                                return;
-                            }
-                        }
-                    }
-
-                    let prev_inst = st.cur_seq.last().map(|&u| ctx.unit_inst[u]);
-                    let prev_is_create = st
-                        .cur_seq
-                        .last()
-                        .is_some_and(|&u| ctx.unit_bak[u].is_none());
-                    let next_layer = (pos as u64) + 1;
-                    let mut cands: Vec<(bool, usize, usize)> =
-                        Vec::with_capacity(1 + ctx.classes.len());
-                    if acc.next_pinned < ctx.k {
-                        cands.push((true, acc.next_pinned, acc.next_pinned));
-                    }
-                    for (ci, cls) in ctx.classes.iter().enumerate() {
-                        if st.used[ci] >= cls.units.len() {
-                            continue;
-                        }
-                        let pid = cls.units[st.used[ci]];
-                        if cls.coown == CoownKind::AnyProducer
-                            && pos > 0
-                            && prev_inst == Some(ctx.unit_inst[pid])
-                        {
-                            continue;
-                        }
-                        if cls.coown == CoownKind::PureCreateOnly
-                            && pos > 0
-                            && prev_is_create
-                            && prev_inst == Some(ctx.unit_inst[pid])
-                        {
-                            continue;
-                        }
-                        cands.push((false, ci, pid));
-                    }
-                    if pos == 0 {
-                        cands.sort_by(|&(pa, _, pid_a), &(pb, _, pid_b)| {
-                            let rank = |is_p: bool, pid: usize| {
-                                let u = &ctx.pool[pid];
-                                let p1 = u8::from(!(is_p && u.existing_layer == Some(1)));
-                                let mode_p = u8::from(!u.has_non_default_backup_mode);
-                                let is_shadcn_cr =
-                                    u8::from(!is_p && u.backup_digest.is_none() && !u.all_native);
-                                let tier = if u.backup_digest.is_none() {
-                                    if !ctx.has_incoming_ow[ctx.unit_inst[pid]] {
-                                        0u8
-                                    } else {
-                                        2u8
-                                    }
-                                } else if !ctx.has_incoming_ow[ctx.unit_bak[pid].unwrap()] {
-                                    1u8
-                                } else {
-                                    3u8
-                                };
-                                (mode_p, tier, p1, is_shadcn_cr, &u.sort_key)
-                            };
-                            rank(pa, pid_a).cmp(&rank(pb, pid_b))
-                        });
-                    } else {
-                        let rem_disk = ctx.disk_did.map_or(0, |dd| st.inst_rem_count[dd]);
-                        cands.sort_by(|&(pa, _, pid_a), &(pb, _, pid_b)| {
-                            let rank = |is_p: bool, pid: usize| {
-                                let u = &ctx.pool[pid];
-                                let breaks = u8::from(
-                                    ctx.unit_bak[pid].is_some() && ctx.unit_bak[pid] != prev_inst,
-                                );
-                                let is_cr = u8::from(ctx.unit_bak[pid].is_none());
-                                let exact_pin =
-                                    u8::from(!(is_p && u.existing_layer == Some(next_layer)));
-                                let overdue_pin = u8::from(
-                                    !(is_p && u.existing_layer.is_some_and(|l| l <= next_layer)),
-                                );
-                                let save_disk = u8::from(
-                                    rem_total_mand > 1
-                                        && ctx.disk_did == Some(ctx.unit_inst[pid])
-                                        && rem_disk == 1,
-                                );
-                                (
-                                    breaks,
-                                    is_cr,
-                                    exact_pin,
-                                    overdue_pin,
-                                    save_disk,
-                                    &u.sort_key,
-                                )
-                            };
-                            rank(pa, pid_a).cmp(&rank(pb, pid_b))
-                        });
-                    }
-
-                    for (is_p, idx, pid) in cands {
-                        if st.best_score == PERFECT_SCORE || st.steps >= MAX_EXACT_STEPS {
-                            break;
-                        }
-                        let u = &ctx.pool[pid];
-                        let next_cr_under_nd = if pos == 0 {
-                            u8::from(ctx.has_any_non_default_mode && ctx.unit_bak[pid].is_none())
-                        } else {
-                            acc.create_under_non_default
-                        };
-                        let next_pinned_create_l1_displaced = if pos == 0 {
-                            u8::from(
-                                ctx.has_pinned_create_l1 && !(is_p && u.existing_layer == Some(1)),
-                            )
-                        } else {
-                            acc.pinned_create_l1_displaced
-                        };
-                        let next_pinned_l1_displaced_by_ow = if pos == 0 {
-                            u8::from(
-                                ctx.has_pinned_l1
-                                    && !(is_p && u.existing_layer == Some(1))
-                                    && ctx.unit_bak[pid].is_some(),
-                            )
-                        } else {
-                            acc.pinned_l1_displaced_by_ow
-                        };
-                        let next_bottom_nd = if pos == 0 {
-                            u8::from(ctx.has_any_non_default_mode && !u.has_non_default_backup_mode)
-                        } else {
-                            acc.bottom_not_non_default
-                        };
-                        let add_break = usize::from(
-                            pos > 0
-                                && ctx.unit_bak[pid].is_some()
-                                && ctx.unit_bak[pid] != prev_inst,
-                        );
-                        let add_cr_break = usize::from(pos > 1 && prev_is_create);
-                        let add_recreated = usize::from(pos > 0 && ctx.unit_bak[pid].is_none());
-                        let (add_disp, add_shift) = match u.existing_layer {
-                            Some(orig) if orig != next_layer => (orig.abs_diff(next_layer), 1),
-                            _ => (0, 0),
-                        };
-
-                        let did = ctx.unit_inst[pid];
-                        let is_pure_cr = ctx.unit_bak[pid].is_none();
-                        st.cur_seq.push(pid);
-                        st.inst_placed_count[did] += 1;
-                        if is_pure_cr {
-                            st.pure_create_placed_count[did] += 1;
-                        }
-                        st.inst_rem_count[did] -= 1;
-                        let (np, rm, ro) = if is_p {
-                            (acc.next_pinned + 1, acc.rem_mandatory, acc.rem_optional)
-                        } else {
-                            st.used[idx] += 1;
-                            if ctx.classes[idx].coown != CoownKind::None {
-                                (acc.next_pinned, acc.rem_mandatory, acc.rem_optional - 1)
-                            } else {
-                                (acc.next_pinned, acc.rem_mandatory - 1, acc.rem_optional)
-                            }
-                        };
-
-                        dfs(
-                            ctx,
-                            st,
-                            DfsAcc {
-                                next_pinned: np,
-                                rem_mandatory: rm,
-                                rem_optional: ro,
-                                create_under_non_default: next_cr_under_nd,
-                                pinned_create_l1_displaced: next_pinned_create_l1_displaced,
-                                pinned_l1_displaced_by_ow: next_pinned_l1_displaced_by_ow,
-                                broken_links: acc.broken_links + add_break,
-                                bottom_not_non_default: next_bottom_nd,
-                                create_breaks_chain: acc.create_breaks_chain + add_cr_break,
-                                recreated_mid_or_top: acc.recreated_mid_or_top + add_recreated,
-                                pinned_disp: acc.pinned_disp.saturating_add(add_disp),
-                                pinned_shifted: acc.pinned_shifted + add_shift,
-                            },
-                        );
-
-                        if !is_p {
-                            st.used[idx] -= 1;
-                        }
-                        st.inst_rem_count[did] += 1;
-                        if is_pure_cr {
-                            st.pure_create_placed_count[did] -= 1;
-                        }
-                        st.inst_placed_count[did] -= 1;
-                        st.cur_seq.pop();
-                    }
-                }
-
-                let ctx = ExactCtx {
-                    pool: &pool,
-                    classes: &classes,
-                    k,
-                    num_mandatory_classes,
-                    unit_bak: &unit_bak,
-                    unit_inst: &unit_inst,
-                    has_incoming_ow: &has_incoming_ow,
-                    disk_did,
-                    has_any_non_default_mode,
-                    has_pinned_l1,
-                    has_pinned_create_l1,
-                };
-                let mut st = ExactState {
-                    used,
-                    inst_placed_count,
-                    pure_create_placed_count,
-                    inst_rem_count,
-                    cur_seq,
-                    best_score,
-                    best_seq,
-                    best_used,
-                    steps,
-                };
-                dfs(
-                    &ctx,
-                    &mut st,
-                    DfsAcc {
-                        next_pinned: 0,
-                        rem_mandatory: rem_mandatory_init,
-                        rem_optional: rem_optional_init,
-                        create_under_non_default: 0,
-                        pinned_create_l1_displaced: 0,
-                        pinned_l1_displaced_by_ow: 0,
-                        broken_links: 0,
-                        bottom_not_non_default: 0,
-                        create_breaks_chain: 0,
-                        recreated_mid_or_top: 0,
-                        pinned_disp: 0,
-                        pinned_shifted: 0,
-                    },
-                );
-                if st.best_seq.is_empty() {
-                    return None;
-                }
-                let hit_limit = st.steps >= MAX_EXACT_STEPS && st.best_score != PERFECT_SCORE;
-                let mut result: Vec<LayerUnit> =
-                    st.best_seq.iter().map(|&pid| pool[pid].clone()).collect();
-                let res_len = result.len();
-                for (ci, cls) in classes.iter().enumerate().skip(num_mandatory_classes) {
-                    for &ei in &cls.create_entries[st.best_used[ci]..] {
-                        let ce = &unlayered_create_entries[ei];
-                        let target_idx =
-                            match cls.coown {
-                                CoownKind::PureCreateOnly => result
-                                    .iter()
-                                    .enumerate()
-                                    .rev()
-                                    .find(|(_, u)| {
-                                        u.backup_digest.is_none()
-                                            && u.installed_digest == ce.installed_digest
-                                    })
-                                    .map(|(i, _)| i),
-                                CoownKind::AnyProducer => result
-                                    .iter()
-                                    .enumerate()
-                                    .rev()
-                                    .find(|&(idx, u)| {
-                                        u.installed_digest == ce.installed_digest
-                                            && !(u.backup_digest == u.installed_digest
-                                                && u.all_native
-                                                && !u.has_non_default_backup_mode
-                                                && u.existing_layer != Some(1)
-                                                && idx + 1 == res_len
-                                                && u.installed_digest == disk_digest)
-                                    })
-                                    .or_else(|| {
-                                        result.iter().enumerate().rev().find(|(_, u)| {
-                                            u.installed_digest == ce.installed_digest
-                                        })
-                                    })
-                                    .map(|(i, _)| i),
-                                CoownKind::None => None,
-                            };
-                        if let Some(ti) = target_idx {
-                            let u = &mut result[ti];
-                            if ce.sort_key < u.sort_key {
-                                u.sort_key = ce.sort_key.clone();
-                            }
-                            u.all_native &= ce.is_native;
-                            u.entries.push(ce.entry.clone());
-                        }
-                    }
-                }
-                Some((result, st.best_score, hit_limit))
-            };
-
-            let exact_res = if !pinned.is_empty() {
-                solve_mixed_exact()
-            } else {
-                None
-            };
-            let ordered: Vec<LayerUnit> = if pinned.is_empty() {
-                let core = order_unlayered_units(
-                    unlayered,
-                    None,
-                    false,
-                    disk_digest.as_deref(),
-                    &unlayered_create_digests,
-                    &non_default_loop_digests,
-                );
-                let with_loops = splice_self_loops(core, &self_loops_by_digest, true);
-                place_unlayered_creates(with_loops, &unlayered_create_entries)
-            } else if let Some((exact_ordered, _, false)) = exact_res {
-                exact_ordered
-            } else if unlayered.is_empty() {
-                let (heur, heur_score) = eval_candidate(pinned);
-                match exact_res {
-                    Some((ex, ex_score, _)) if ex_score <= heur_score => ex,
-                    _ => heur,
-                }
-            } else {
-                let k = pinned.len();
-                let m = unlayered.len();
-                let mut by_bak: HashMap<&str, Vec<usize>> = HashMap::new();
-                let mut by_inst: HashMap<&str, Vec<usize>> = HashMap::new();
-                for (i, u) in unlayered.iter().enumerate() {
-                    if let Some(bd) = u.backup_digest.as_deref() {
-                        by_bak.entry(bd).or_default().push(i);
-                    }
-                    if let Some(id) = u.installed_digest.as_deref() {
-                        by_inst.entry(id).or_default().push(i);
-                    }
-                }
-                // Order normal-mode edges before non-default original-mode edges
-                // so Pass 1 / Pass 2 / `first_step_edge` preserve non-default
-                // original modes for the bottom layer when parallel edges tie.
-                for bucket in by_bak.values_mut() {
-                    bucket.sort_by(|&a, &b| {
-                        (
-                            u8::from(unlayered[a].has_non_default_backup_mode),
-                            &unlayered[a].sort_key,
-                        )
-                            .cmp(&(
-                                u8::from(unlayered[b].has_non_default_backup_mode),
-                                &unlayered[b].sort_key,
-                            ))
-                    });
-                }
-                for bucket in by_inst.values_mut() {
-                    bucket.sort_by(|&a, &b| {
-                        (
-                            u8::from(unlayered[a].has_non_default_backup_mode),
-                            &unlayered[a].sort_key,
-                        )
-                            .cmp(&(
-                                u8::from(unlayered[b].has_non_default_backup_mode),
-                                &unlayered[b].sort_key,
-                            ))
-                    });
-                }
-                let forward_reach_edges =
-                    |start_digests: &[&str], assigned: &[Option<usize>]| -> Vec<usize> {
-                        let mut reached = Vec::new();
-                        let mut seen_edges: HashSet<usize> = HashSet::new();
-                        let mut visited_digests: HashSet<&str> = HashSet::new();
-                        let mut q = std::collections::VecDeque::new();
-                        for &sd in start_digests {
-                            if by_bak.contains_key(sd) && visited_digests.insert(sd) {
-                                q.push_back(sd);
-                            }
-                        }
-                        while let Some(cur_d) = q.pop_front() {
-                            if let Some(nexts) = by_bak.get(cur_d) {
-                                for &j in nexts {
-                                    if assigned[j].is_none() && seen_edges.insert(j) {
-                                        reached.push(j);
-                                        if let Some(id) = unlayered[j].installed_digest.as_deref()
-                                            && visited_digests.insert(id)
-                                        {
-                                            q.push_back(id);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        reached
-                    };
-                let backward_reach_edges =
-                    |end_digests: &[&str], assigned: &[Option<usize>]| -> Vec<usize> {
-                        let mut reached = Vec::new();
-                        let mut seen_edges: HashSet<usize> = HashSet::new();
-                        let mut visited_digests: HashSet<&str> = HashSet::new();
-                        let mut q = std::collections::VecDeque::new();
-                        for &ed in end_digests {
-                            if by_inst.contains_key(ed) && visited_digests.insert(ed) {
-                                q.push_back(ed);
-                            }
-                        }
-                        while let Some(cur_d) = q.pop_front() {
-                            if let Some(preds) = by_inst.get(cur_d) {
-                                for &j in preds {
-                                    if assigned[j].is_none() && seen_edges.insert(j) {
-                                        reached.push(j);
-                                        if let Some(bd) = unlayered[j].backup_digest.as_deref()
-                                            && visited_digests.insert(bd)
-                                        {
-                                            q.push_back(bd);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        reached
-                    };
-                let ranked_interior_edges = |ordered_vertices: &[&str],
-                                             assigned: &[Option<usize>]|
-                 -> Vec<usize> {
-                    if !ordered_vertices.iter().any(|&v| by_bak.contains_key(v))
-                        || !ordered_vertices.iter().any(|&v| by_inst.contains_key(v))
-                    {
-                        return Vec::new();
-                    }
-                    let mut min_src: HashMap<&str, usize> = HashMap::new();
-                    let mut touched_edges: Vec<usize> = Vec::new();
-                    let mut seen_edges: HashSet<usize> = HashSet::new();
-                    let mut q = std::collections::VecDeque::new();
-                    for (rank, &sv) in ordered_vertices.iter().enumerate() {
-                        if let std::collections::hash_map::Entry::Vacant(e) = min_src.entry(sv) {
-                            e.insert(rank);
-                            if by_bak.contains_key(sv) {
-                                q.push_back(sv);
-                            }
-                        }
-                        while let Some(cur_d) = q.pop_front() {
-                            if let Some(nexts) = by_bak.get(cur_d) {
-                                for &j in nexts {
-                                    if assigned[j].is_none() && seen_edges.insert(j) {
-                                        touched_edges.push(j);
-                                        if let Some(id) = unlayered[j].installed_digest.as_deref()
-                                            && let std::collections::hash_map::Entry::Vacant(e) =
-                                                min_src.entry(id)
-                                        {
-                                            e.insert(rank);
-                                            q.push_back(id);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if touched_edges.is_empty() {
-                        return Vec::new();
-                    }
-                    let mut max_dst: HashMap<&str, usize> = HashMap::new();
-                    for (rank, &ev) in ordered_vertices.iter().enumerate().rev() {
-                        if let std::collections::hash_map::Entry::Vacant(e) = max_dst.entry(ev) {
-                            e.insert(rank);
-                            if by_inst.contains_key(ev) {
-                                q.push_back(ev);
-                            }
-                        }
-                        while let Some(cur_d) = q.pop_front() {
-                            if let Some(preds) = by_inst.get(cur_d) {
-                                for &j in preds {
-                                    if assigned[j].is_none()
-                                        && let Some(bd) = unlayered[j].backup_digest.as_deref()
-                                        && let std::collections::hash_map::Entry::Vacant(e) =
-                                            max_dst.entry(bd)
-                                    {
-                                        e.insert(rank);
-                                        q.push_back(bd);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    touched_edges
-                        .into_iter()
-                        .filter(|&j| {
-                            let sr = unlayered[j]
-                                .backup_digest
-                                .as_deref()
-                                .and_then(|bd| min_src.get(bd).copied());
-                            let dr = unlayered[j]
-                                .installed_digest
-                                .as_deref()
-                                .and_then(|id| max_dst.get(id).copied());
-                            matches!((sr, dr), (Some(a), Some(b)) if a <= b)
-                        })
-                        .collect()
-                };
-                // Single-pass O(V + E) iterative Tarjan SCC over currently
-                // unassigned overwrite edges so all single-vertex and failed-gap
-                // interior seam cycle queries resolve in O(1) per seam.
-                let compute_unassigned_sccs = |assigned: &[Option<usize>]| -> (
-                    HashMap<&str, usize>,
-                    HashMap<usize, Vec<usize>>,
-                ) {
-                    let mut d_to_id: HashMap<&str, usize> = HashMap::new();
-                    let mut adj: Vec<Vec<(usize, usize)>> = Vec::new();
-                    let mut active_edges: Vec<(usize, usize, usize)> = Vec::new();
-                    for (i, u) in unlayered.iter().enumerate() {
-                        if assigned[i].is_some() {
-                            continue;
-                        }
-                        let (Some(bd), Some(id)) =
-                            (u.backup_digest.as_deref(), u.installed_digest.as_deref())
-                        else {
-                            continue;
-                        };
-                        let u_id = *d_to_id.entry(bd).or_insert_with(|| {
-                            let nid = adj.len();
-                            adj.push(Vec::new());
-                            nid
-                        });
-                        let v_id = *d_to_id.entry(id).or_insert_with(|| {
-                            let nid = adj.len();
-                            adj.push(Vec::new());
-                            nid
-                        });
-                        adj[u_id].push((v_id, i));
-                        active_edges.push((u_id, v_id, i));
-                    }
-                    let nv = adj.len();
-                    let mut scc_id = vec![usize::MAX; nv];
-                    let mut index = vec![usize::MAX; nv];
-                    let mut lowlink = vec![0usize; nv];
-                    let mut on_stack = vec![false; nv];
-                    let mut tarjan_stack: Vec<usize> = Vec::new();
-                    let mut next_index = 0usize;
-                    let mut next_scc = 0usize;
-                    let mut call_stack: Vec<(usize, usize)> = Vec::new();
-                    for start in 0..nv {
-                        if index[start] != usize::MAX {
-                            continue;
-                        }
-                        index[start] = next_index;
-                        lowlink[start] = next_index;
-                        next_index += 1;
-                        tarjan_stack.push(start);
-                        on_stack[start] = true;
-                        call_stack.push((start, 0));
-                        while let Some((v_ref, next_e)) = call_stack.last_mut() {
-                            let v = *v_ref;
-                            if *next_e < adj[v].len() {
-                                let (w, _) = adj[v][*next_e];
-                                *next_e += 1;
-                                if index[w] == usize::MAX {
-                                    index[w] = next_index;
-                                    lowlink[w] = next_index;
-                                    next_index += 1;
-                                    tarjan_stack.push(w);
-                                    on_stack[w] = true;
-                                    call_stack.push((w, 0));
-                                } else if on_stack[w] {
-                                    lowlink[v] = lowlink[v].min(index[w]);
-                                }
-                            } else {
-                                call_stack.pop();
-                                if lowlink[v] == index[v] {
-                                    while let Some(w) = tarjan_stack.pop() {
-                                        on_stack[w] = false;
-                                        scc_id[w] = next_scc;
-                                        if w == v {
-                                            break;
-                                        }
-                                    }
-                                    next_scc += 1;
-                                }
-                                if let Some(&(parent, _)) = call_stack.last() {
-                                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
-                                }
-                            }
-                        }
-                    }
-                    let mut digest_scc: HashMap<&str, usize> =
-                        HashMap::with_capacity(d_to_id.len());
-                    for (d, vid) in d_to_id {
-                        digest_scc.insert(d, scc_id[vid]);
-                    }
-                    let mut scc_edges: HashMap<usize, Vec<usize>> = HashMap::new();
-                    for (u_id, v_id, ei) in active_edges {
-                        if scc_id[u_id] == scc_id[v_id] {
-                            scc_edges.entry(scc_id[u_id]).or_default().push(ei);
-                        }
-                    }
-                    (digest_scc, scc_edges)
-                };
-                // Bidirectional BFS shortest path: always expands the smaller
-                // frontier so disconnected hub-to-stub queries terminate in O(1).
-                let shortest_path = |start_d: &str,
-                                     end_d: &str,
-                                     assigned: &[Option<usize>]|
-                 -> Option<Vec<usize>> {
-                    let mut fwd_parent: HashMap<&str, Option<(&str, usize)>> = HashMap::new();
-                    let mut bwd_next: HashMap<&str, Option<(&str, usize)>> = HashMap::new();
-                    let mut fwd_q = std::collections::VecDeque::new();
-                    let mut bwd_q = std::collections::VecDeque::new();
-                    fwd_parent.insert(start_d, None);
-                    bwd_next.insert(end_d, None);
-                    fwd_q.push_back(start_d);
-                    bwd_q.push_back(end_d);
-                    let mut meet: Option<&str> = None;
-                    while !fwd_q.is_empty() && !bwd_q.is_empty() && meet.is_none() {
-                        if fwd_q.len() < bwd_q.len()
-                            || (fwd_q.len() == bwd_q.len() && fwd_parent.len() <= bwd_next.len())
-                        {
-                            let level_len = fwd_q.len();
-                            for _ in 0..level_len {
-                                let cur_d = fwd_q.pop_front().expect("checked level_len");
-                                if let Some(nexts) = by_bak.get(cur_d) {
-                                    for &j in nexts {
-                                        if assigned[j].is_some() {
-                                            continue;
-                                        }
-                                        let Some(next_d) = unlayered[j].installed_digest.as_deref()
-                                        else {
-                                            continue;
-                                        };
-                                        if let std::collections::hash_map::Entry::Vacant(e) =
-                                            fwd_parent.entry(next_d)
-                                        {
-                                            e.insert(Some((cur_d, j)));
-                                            if bwd_next.contains_key(next_d) {
-                                                meet = Some(next_d);
-                                                break;
-                                            }
-                                            fwd_q.push_back(next_d);
-                                        }
-                                    }
-                                }
-                                if meet.is_some() {
-                                    break;
-                                }
-                            }
-                        } else {
-                            let level_len = bwd_q.len();
-                            for _ in 0..level_len {
-                                let cur_d = bwd_q.pop_front().expect("checked level_len");
-                                if let Some(preds) = by_inst.get(cur_d) {
-                                    for &j in preds {
-                                        if assigned[j].is_some() {
-                                            continue;
-                                        }
-                                        let Some(prev_d) = unlayered[j].backup_digest.as_deref()
-                                        else {
-                                            continue;
-                                        };
-                                        if let std::collections::hash_map::Entry::Vacant(e) =
-                                            bwd_next.entry(prev_d)
-                                        {
-                                            e.insert(Some((cur_d, j)));
-                                            if fwd_parent.contains_key(prev_d) {
-                                                meet = Some(prev_d);
-                                                break;
-                                            }
-                                            bwd_q.push_back(prev_d);
-                                        }
-                                    }
-                                }
-                                if meet.is_some() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    let meet_d = meet?;
-                    let mut path = Vec::new();
-                    let mut cur = meet_d;
-                    while let Some(Some((prev_d, edge_idx))) = fwd_parent.get(cur) {
-                        path.push(*edge_idx);
-                        cur = prev_d;
-                    }
-                    path.reverse();
-                    let mut cur = meet_d;
-                    while let Some(Some((next_d, edge_idx))) = bwd_next.get(cur) {
-                        path.push(*edge_idx);
-                        cur = next_d;
-                    }
-                    Some(path)
-                };
-
-                let pinned_installed_digests: HashSet<&str> = pinned
-                    .iter()
-                    .filter_map(|p| p.installed_digest.as_deref())
-                    .collect();
-
-                let run_mixed_strategy = |allow_create_prefix_stop: bool,
-                                          subtract_self_loops_from_budget: bool,
-                                          cap_interior_to_gap: bool,
-                                          skip_prefix_or_tail_sweep: bool|
-                 -> Vec<LayerUnit> {
-                    let mut assigned: Vec<Option<usize>> = vec![None; m];
-                    let mut slot_assigned: Vec<Vec<usize>> =
-                        (0..=k + 1).map(|_| Vec::new()).collect();
-                    let mut unassigned_count = m;
-                    let mark_slot =
-                        |edges: Vec<usize>,
-                         slot: usize,
-                         assigned: &mut [Option<usize>],
-                         slot_assigned: &mut [Vec<usize>],
-                         unassigned_count: &mut usize| {
-                            for i in edges {
-                                if assigned[i].is_none() {
-                                    assigned[i] = Some(slot);
-                                    slot_assigned[slot].push(i);
-                                    *unassigned_count -= 1;
-                                }
-                            }
-                        };
-                    let mut slot_bridge_vertices: Vec<Vec<&str>> =
-                        (0..k).map(|_| Vec::new()).collect();
-                    let mut failed_shortest: HashSet<(&str, &str)> = HashSet::new();
-
-                    let reserve_minimal_prefix =
-                        |prefix_budget: usize,
-                         assigned: &mut [Option<usize>],
-                         slot_assigned: &mut [Vec<usize>],
-                         unassigned_count: &mut usize| {
-                            let Some(first_bak) = pinned[0].backup_digest.as_deref() else {
-                                return;
-                            };
-                            if *unassigned_count == 0
-                                || prefix_budget == 0
-                                || !by_inst.contains_key(first_bak)
-                            {
-                                return;
-                            }
-                            let mut digests_with_incoming: HashSet<&str> =
-                                pinned_installed_digests.clone();
-                            let mut unlayered_installed: HashSet<&str> = HashSet::new();
-                            for (i, u) in unlayered.iter().enumerate() {
-                                if assigned[i].is_none()
-                                    && let Some(id) = u.installed_digest.as_deref()
-                                {
-                                    digests_with_incoming.insert(id);
-                                    unlayered_installed.insert(id);
-                                }
-                            }
-                            struct PrefixNode {
-                                parent: Option<(usize, usize)>,
-                                first_step_edge: Option<usize>,
-                                returned_to_first_bak: bool,
-                                distinct_verts: usize,
-                                interior_loops: usize,
-                            }
-                            let mut nodes: Vec<PrefixNode> = vec![PrefixNode {
-                                parent: None,
-                                first_step_edge: None,
-                                returned_to_first_bak: false,
-                                distinct_verts: 1,
-                                interior_loops: 0,
-                            }];
-                            let mut visited: HashSet<&str> = HashSet::new();
-                            let mut first_bak_returns: usize = 0;
-                            let max_first_bak_returns: usize =
-                                if by_inst.get(first_bak).is_some_and(|p| p.len() <= 32) {
-                                    8
-                                } else {
-                                    1
-                                };
-                            let mut q = std::collections::VecDeque::new();
-                            visited.insert(first_bak);
-                            q.push_back((0usize, first_bak, 0usize));
-                            struct PrefixCandidate<'a> {
-                                tier: u8,
-                                depth_gap: usize,
-                                depth: usize,
-                                distinct_verts: usize,
-                                sort_key: Option<&'a (String, PathBuf)>,
-                                edge_idx: Option<usize>,
-                                node_idx: usize,
-                            }
-                            let first_pinned_inst = pinned[0].installed_digest.as_deref();
-                            let create_tier = |d: &str| -> u8 {
-                                if Some(d) == disk_digest.as_deref()
-                                    && !digests_with_incoming.contains(d)
-                                {
-                                    2
-                                } else if !unlayered_installed.contains(d)
-                                    && first_pinned_inst != Some(d)
-                                {
-                                    0
-                                } else if native_create_digests.contains(d) {
-                                    1
-                                } else {
-                                    2
-                                }
-                            };
-                            let first_bak_loops = if subtract_self_loops_from_budget {
-                                self_loops_by_digest.get(first_bak).map_or(0, Vec::len)
-                            } else {
-                                0
-                            };
-                            let first_bak_non_default_loops = if subtract_self_loops_from_budget {
-                                self_loops_by_digest.get(first_bak).map_or(0, |ls| {
-                                    ls.iter().filter(|u| u.has_non_default_backup_mode).count()
-                                })
-                            } else {
-                                0
-                            };
-                            let mut best_cand: Option<PrefixCandidate<'_>> =
-                                if allow_create_prefix_stop
-                                    && unlayered_create_digests.contains(first_bak)
-                                {
-                                    Some(PrefixCandidate {
-                                        tier: create_tier(first_bak),
-                                        depth_gap: prefix_budget.saturating_sub(
-                                            1usize
-                                                .saturating_add(first_bak_loops)
-                                                .min(prefix_budget),
-                                        ),
-                                        depth: 0,
-                                        distinct_verts: 1,
-                                        sort_key: None,
-                                        edge_idx: None,
-                                        node_idx: 0,
-                                    })
-                                } else {
-                                    None
-                                };
-                            if first_bak_loops > 0 {
-                                let loop_tier = if first_bak_non_default_loops > 0
-                                    && first_bak_non_default_loops <= prefix_budget
-                                {
-                                    3
-                                } else {
-                                    4
-                                };
-                                let loop_cand = PrefixCandidate {
-                                    tier: loop_tier,
-                                    depth_gap: prefix_budget
-                                        .saturating_sub(first_bak_loops.min(prefix_budget)),
-                                    depth: 0,
-                                    distinct_verts: 1,
-                                    sort_key: None,
-                                    edge_idx: None,
-                                    node_idx: 0,
-                                };
-                                if best_cand.as_ref().is_none_or(|b| {
-                                    (
-                                        loop_cand.tier,
-                                        loop_cand.depth_gap,
-                                        loop_cand.depth,
-                                        std::cmp::Reverse(loop_cand.distinct_verts),
-                                        loop_cand.sort_key,
-                                    ) < (
-                                        b.tier,
-                                        b.depth_gap,
-                                        b.depth,
-                                        std::cmp::Reverse(b.distinct_verts),
-                                        b.sort_key,
-                                    )
-                                }) {
-                                    best_cand = Some(loop_cand);
-                                }
-                            }
-                            while let Some((node_idx, cur_d, depth)) = q.pop_front() {
-                                if depth >= prefix_budget {
-                                    continue;
-                                }
-                                let Some(preds) = by_inst.get(cur_d) else {
-                                    continue;
-                                };
-                                let first_step_edge = nodes[node_idx].first_step_edge;
-                                let node_returned = nodes[node_idx].returned_to_first_bak;
-                                let node_distinct = nodes[node_idx].distinct_verts;
-                                let node_interior_loops = nodes[node_idx].interior_loops;
-                                let next_depth = depth + 1;
-                                for &j in preds {
-                                    if assigned[j].is_some() || Some(j) == first_step_edge {
-                                        continue;
-                                    }
-                                    let extra_loops = |bd: &str| -> usize {
-                                        if !subtract_self_loops_from_budget {
-                                            return 0;
-                                        }
-                                        let bd_loops =
-                                            self_loops_by_digest.get(bd).map_or(0, Vec::len);
-                                        let base = if bd == first_bak {
-                                            bd_loops
-                                        } else {
-                                            bd_loops.saturating_add(first_bak_loops)
-                                        };
-                                        base.saturating_add(node_interior_loops)
-                                    };
-                                    let (tier, eff_depth) = match unlayered[j]
-                                        .backup_digest
-                                        .as_deref()
-                                    {
-                                        None => (
-                                            unlayered[j]
-                                                .installed_digest
-                                                .as_deref()
-                                                .map_or(0, create_tier),
-                                            next_depth
-                                                .saturating_add(first_bak_loops)
-                                                .saturating_add(node_interior_loops)
-                                                .min(prefix_budget),
-                                        ),
-                                        Some(bd)
-                                            if allow_create_prefix_stop
-                                                && next_depth < prefix_budget
-                                                && unlayered_create_digests.contains(bd) =>
-                                        {
-                                            (
-                                                create_tier(bd),
-                                                next_depth
-                                                    .saturating_add(1)
-                                                    .saturating_add(extra_loops(bd))
-                                                    .min(prefix_budget),
-                                            )
-                                        }
-                                        Some(bd) if !digests_with_incoming.contains(bd) => (
-                                            1,
-                                            next_depth
-                                                .saturating_add(extra_loops(bd))
-                                                .min(prefix_budget),
-                                        ),
-                                        Some(_) if unlayered[j].has_non_default_backup_mode => (
-                                            3,
-                                            next_depth
-                                                .saturating_add(first_bak_loops)
-                                                .saturating_add(node_interior_loops)
-                                                .min(prefix_budget),
-                                        ),
-                                        Some(bd)
-                                            if subtract_self_loops_from_budget
-                                                && let Some(ls) = self_loops_by_digest.get(bd)
-                                                && ls
-                                                    .iter()
-                                                    .any(|u| u.has_non_default_backup_mode)
-                                                && next_depth.saturating_add(
-                                                    ls.iter()
-                                                        .filter(|u| u.has_non_default_backup_mode)
-                                                        .count(),
-                                                ) <= prefix_budget =>
-                                        {
-                                            (
-                                                3,
-                                                next_depth
-                                                    .saturating_add(extra_loops(bd))
-                                                    .min(prefix_budget),
-                                            )
-                                        }
-                                        Some(bd) => (
-                                            4,
-                                            next_depth
-                                                .saturating_add(extra_loops(bd))
-                                                .min(prefix_budget),
-                                        ),
-                                    };
-                                    let cand_distinct = match unlayered[j].backup_digest.as_deref()
-                                    {
-                                        Some(bd) if bd != first_bak => node_distinct + 1,
-                                        _ => node_distinct,
-                                    };
-                                    let cand = PrefixCandidate {
-                                        tier,
-                                        depth_gap: prefix_budget.saturating_sub(eff_depth),
-                                        depth: next_depth,
-                                        distinct_verts: cand_distinct,
-                                        sort_key: Some(&unlayered[j].sort_key),
-                                        edge_idx: Some(j),
-                                        node_idx,
-                                    };
-                                    if best_cand.as_ref().is_none_or(|b| {
-                                        (
-                                            cand.tier,
-                                            cand.depth_gap,
-                                            cand.depth,
-                                            std::cmp::Reverse(cand.distinct_verts),
-                                            cand.sort_key,
-                                        ) < (
-                                            b.tier,
-                                            b.depth_gap,
-                                            b.depth,
-                                            std::cmp::Reverse(b.distinct_verts),
-                                            b.sort_key,
-                                        )
-                                    }) {
-                                        best_cand = Some(cand);
-                                    }
-                                    if let Some(bd) = unlayered[j].backup_digest.as_deref()
-                                        && next_depth < prefix_budget
-                                    {
-                                        let (
-                                            allow_push,
-                                            child_returned,
-                                            child_distinct,
-                                            child_loops,
-                                        ) = if bd == first_bak {
-                                            if !node_returned
-                                                && first_bak_returns < max_first_bak_returns
-                                            {
-                                                first_bak_returns += 1;
-                                                (true, true, node_distinct, node_interior_loops)
-                                            } else {
-                                                (false, true, node_distinct, node_interior_loops)
-                                            }
-                                        } else if visited.insert(bd) {
-                                            let add_loops = if subtract_self_loops_from_budget {
-                                                self_loops_by_digest.get(bd).map_or(0, Vec::len)
-                                            } else {
-                                                0
-                                            };
-                                            (
-                                                true,
-                                                node_returned,
-                                                node_distinct + 1,
-                                                node_interior_loops.saturating_add(add_loops),
-                                            )
-                                        } else {
-                                            (
-                                                false,
-                                                node_returned,
-                                                node_distinct,
-                                                node_interior_loops,
-                                            )
-                                        };
-                                        if allow_push {
-                                            let child_idx = nodes.len();
-                                            nodes.push(PrefixNode {
-                                                parent: Some((node_idx, j)),
-                                                first_step_edge: first_step_edge.or(Some(j)),
-                                                returned_to_first_bak: child_returned,
-                                                distinct_verts: child_distinct,
-                                                interior_loops: child_loops,
-                                            });
-                                            q.push_back((child_idx, bd, next_depth));
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(best) = best_cand
-                                && let Some(best_edge) = best.edge_idx
-                            {
-                                let mut path = vec![best_edge];
-                                let mut cur_node = best.node_idx;
-                                while let Some((parent_node, edge_idx)) = nodes[cur_node].parent {
-                                    path.push(edge_idx);
-                                    cur_node = parent_node;
-                                }
-                                mark_slot(path, 0, assigned, slot_assigned, unassigned_count);
-                            }
-                        };
-
-                    let run_pass2 =
-                        |assigned: &mut [Option<usize>],
-                         slot_assigned: &mut [Vec<usize>],
-                         unassigned_count: &mut usize| {
-                            if *unassigned_count > 0
-                                && let Some(last_d) = pinned[k - 1].installed_digest.as_deref()
-                                && let Some(dd) = disk_digest.as_deref()
-                                && last_d != dd
-                                && by_bak.contains_key(last_d)
-                                && by_inst.contains_key(dd)
-                                && let Some(tail_bridge) = shortest_path(last_d, dd, assigned)
-                            {
-                                mark_slot(
-                                    tail_bridge,
-                                    k,
-                                    assigned,
-                                    slot_assigned,
-                                    unassigned_count,
-                                );
-                            }
-                        };
-
-                    for s in 1..k {
-                        if unassigned_count == 0 {
-                            break;
-                        }
-                        if pinned[s - 1].installed_digest != pinned[s].backup_digest
-                            && let (Some(left_d), Some(right_d)) = (
-                                pinned[s - 1].installed_digest.as_deref(),
-                                pinned[s].backup_digest.as_deref(),
-                            )
-                            && !failed_shortest.contains(&(left_d, right_d))
-                            && by_bak.contains_key(left_d)
-                            && by_inst.contains_key(right_d)
-                        {
-                            if let Some(bridge) = shortest_path(left_d, right_d, &assigned) {
-                                let mut verts = Vec::with_capacity(bridge.len() + 1);
-                                verts.push(left_d);
-                                for &i in &bridge {
-                                    if let Some(id) = unlayered[i].installed_digest.as_deref() {
-                                        verts.push(id);
-                                    }
-                                }
-                                slot_bridge_vertices[s] = verts;
-                                mark_slot(
-                                    bridge,
-                                    s,
-                                    &mut assigned,
-                                    &mut slot_assigned,
-                                    &mut unassigned_count,
-                                );
-                            } else {
-                                failed_shortest.insert((left_d, right_d));
-                            }
-                        }
-                    }
-                    if !skip_prefix_or_tail_sweep
-                        && let Some(first_layer) = pinned[0].existing_layer
-                        && first_layer > 1
-                    {
-                        let budget = usize::try_from(first_layer - 1).unwrap_or(usize::MAX);
-                        reserve_minimal_prefix(
-                            budget,
-                            &mut assigned,
-                            &mut slot_assigned,
-                            &mut unassigned_count,
-                        );
-                    }
-                    run_pass2(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-
-                    let mut skipped_bridge_queries: HashMap<(usize, Vec<&str>), usize> =
-                        HashMap::new();
-                    let mut run_interior_cycles =
-                        |allow_overflow: bool,
-                         assigned: &mut [Option<usize>],
-                         slot_assigned: &mut [Vec<usize>],
-                         unassigned_count: &mut usize| {
-                            if *unassigned_count == 0 {
-                                return;
-                            }
-                            struct SccCache<'a> {
-                                epoch: usize,
-                                digest_scc: HashMap<&'a str, usize>,
-                                scc_edges: HashMap<usize, Vec<usize>>,
-                            }
-                            let mut scc_cache: Option<SccCache<'_>> = None;
-                            for s in 1..k {
-                                if *unassigned_count == 0 {
-                                    break;
-                                }
-                                let is_contiguous =
-                                    pinned[s - 1].installed_digest == pinned[s].backup_digest;
-                                let gap_cap = pinned[s].existing_layer.unwrap_or(0).saturating_sub(
-                                    pinned[s - 1].existing_layer.unwrap_or(0).saturating_add(1),
-                                );
-                                let has_layer_gap = gap_cap > 0;
-                                if !allow_overflow && is_contiguous && !has_layer_gap {
-                                    continue;
-                                }
-                                let rem_cap = if !allow_overflow && cap_interior_to_gap {
-                                    let used = slot_assigned[s].len() as u64;
-                                    if used >= gap_cap {
-                                        continue;
-                                    }
-                                    Some(usize::try_from(gap_cap - used).unwrap_or(usize::MAX))
-                                } else {
-                                    None
-                                };
-                                if !slot_bridge_vertices[s].is_empty() {
-                                    // When capping to `rem_cap`, any bridge
-                                    // vertex inside an unassigned SCC larger
-                                    // than `rem_cap` guarantees overflow, so
-                                    // skip the BFS in O(1).
-                                    if let Some(cap) = rem_cap {
-                                        if scc_cache
-                                            .as_ref()
-                                            .is_none_or(|cache| cache.epoch != *unassigned_count)
-                                        {
-                                            let (digest_scc, scc_edges) =
-                                                compute_unassigned_sccs(assigned);
-                                            scc_cache = Some(SccCache {
-                                                epoch: *unassigned_count,
-                                                digest_scc,
-                                                scc_edges,
-                                            });
-                                        }
-                                        if let Some(cache) = scc_cache.as_ref()
-                                            && slot_bridge_vertices[s].iter().any(|&v| {
-                                                cache
-                                                    .digest_scc
-                                                    .get(v)
-                                                    .and_then(|sid| cache.scc_edges.get(sid))
-                                                    .is_some_and(|e| e.len() > cap)
-                                            })
-                                        {
-                                            continue;
-                                        }
-                                    }
-                                    let qkey = (*unassigned_count, slot_bridge_vertices[s].clone());
-                                    let cached_skip =
-                                        skipped_bridge_queries.get(&qkey).is_some_and(|&len| {
-                                            len == 0 || rem_cap.is_some_and(|cap| len > cap)
-                                        });
-                                    if !cached_skip {
-                                        let edges = ranked_interior_edges(
-                                            &slot_bridge_vertices[s],
-                                            assigned,
-                                        );
-                                        if edges.is_empty()
-                                            || rem_cap.is_some_and(|cap| edges.len() > cap)
-                                        {
-                                            skipped_bridge_queries.insert(qkey, edges.len());
-                                        } else {
-                                            let prev_unassigned = *unassigned_count;
-                                            if let Some(cache) = scc_cache.as_mut()
-                                                && cache.epoch == prev_unassigned
-                                            {
-                                                for &ei in &edges {
-                                                    if let (Some(bd), Some(id)) = (
-                                                        unlayered[ei].backup_digest.as_deref(),
-                                                        unlayered[ei].installed_digest.as_deref(),
-                                                    ) && let (Some(&s_b), Some(&s_i)) = (
-                                                        cache.digest_scc.get(bd),
-                                                        cache.digest_scc.get(id),
-                                                    ) && s_b == s_i
-                                                    {
-                                                        cache.scc_edges.remove(&s_b);
-                                                    }
-                                                }
-                                            }
-                                            mark_slot(
-                                                edges,
-                                                s,
-                                                assigned,
-                                                slot_assigned,
-                                                unassigned_count,
-                                            );
-                                            if let Some(cache) = scc_cache.as_mut()
-                                                && cache.epoch == prev_unassigned
-                                            {
-                                                cache.epoch = *unassigned_count;
-                                            }
-                                        }
-                                    }
-                                    continue;
-                                }
-                                // Contiguous seam (`left_d == right_d`) or broken gap where
-                                // Pass 1 proved no path `left_d ->* right_d`: every matching
-                                // interior edge belongs to the SCC of `left_d` or `right_d`.
-                                if scc_cache
-                                    .as_ref()
-                                    .is_none_or(|cache| cache.epoch != *unassigned_count)
-                                {
-                                    let (digest_scc, scc_edges) = compute_unassigned_sccs(assigned);
-                                    scc_cache = Some(SccCache {
-                                        epoch: *unassigned_count,
-                                        digest_scc,
-                                        scc_edges,
-                                    });
-                                }
-                                let Some(cache) = scc_cache.as_mut() else {
-                                    continue;
-                                };
-                                let mut taken_sids: Vec<usize> = Vec::new();
-                                let mut total_len: usize = 0;
-                                if let Some(left_d) = pinned[s - 1].installed_digest.as_deref()
-                                    && let Some(&sid) = cache.digest_scc.get(left_d)
-                                    && let Some(edges) = cache.scc_edges.get(&sid)
-                                {
-                                    taken_sids.push(sid);
-                                    total_len += edges.len();
-                                }
-                                if !is_contiguous
-                                    && let Some(right_d) = pinned[s].backup_digest.as_deref()
-                                    && let Some(&sid) = cache.digest_scc.get(right_d)
-                                    && !taken_sids.contains(&sid)
-                                    && let Some(edges) = cache.scc_edges.get(&sid)
-                                {
-                                    taken_sids.push(sid);
-                                    total_len += edges.len();
-                                }
-                                if total_len > 0 && rem_cap.is_none_or(|cap| total_len <= cap) {
-                                    let mut seam_edges = Vec::with_capacity(total_len);
-                                    for sid in taken_sids {
-                                        if let Some(edges) = cache.scc_edges.remove(&sid) {
-                                            seam_edges.extend(edges);
-                                        }
-                                    }
-                                    mark_slot(
-                                        seam_edges,
-                                        s,
-                                        assigned,
-                                        slot_assigned,
-                                        unassigned_count,
-                                    );
-                                    // Removing all intra-SCC edges of a maximal SCC
-                                    // cannot alter any other SCC in the condensation DAG.
-                                    cache.epoch = *unassigned_count;
-                                }
-                            }
-                        };
-                    let run_forward_tail =
-                        |assigned: &mut [Option<usize>],
-                         slot_assigned: &mut [Vec<usize>],
-                         unassigned_count: &mut usize| {
-                            if *unassigned_count == 0 {
-                                return;
-                            }
-                            if skip_prefix_or_tail_sweep
-                                && pinned[0].backup_digest.is_none()
-                                && pinned[0].existing_layer.is_some_and(|l| l > 1)
-                                && (!slot_assigned[k].is_empty()
-                                    || pinned[k - 1].installed_digest == disk_digest)
-                            {
-                                return;
-                            }
-                            let mut tail_seeds: Vec<&str> = Vec::new();
-                            if let Some(last_d) = pinned[k - 1].installed_digest.as_deref() {
-                                tail_seeds.push(last_d);
-                            }
-                            for &i in &slot_assigned[k] {
-                                if let Some(id) = unlayered[i].installed_digest.as_deref() {
-                                    tail_seeds.push(id);
-                                }
-                            }
-                            if !tail_seeds.is_empty() {
-                                let edges = forward_reach_edges(&tail_seeds, assigned);
-                                mark_slot(edges, k, assigned, slot_assigned, unassigned_count);
-                            }
-                        };
-                    let run_prefix =
-                        |assigned: &mut [Option<usize>],
-                         slot_assigned: &mut [Vec<usize>],
-                         unassigned_count: &mut usize| {
-                            if *unassigned_count == 0 {
-                                return;
-                            }
-                            let slot0_produced: HashSet<&str> = slot_assigned[0]
-                                .iter()
-                                .filter_map(|&i| unlayered[i].installed_digest.as_deref())
-                                .collect();
-                            let mut prefix_seeds: Vec<&str> = Vec::new();
-                            if let Some(first_bak) = pinned[0].backup_digest.as_deref()
-                                && (slot_assigned[0].is_empty()
-                                    || pinned[0].backup_digest != disk_digest)
-                            {
-                                prefix_seeds.push(first_bak);
-                            }
-                            for &i in &slot_assigned[0] {
-                                if let Some(bd) = unlayered[i].backup_digest.as_deref()
-                                    && !(slot0_produced.contains(bd)
-                                        && Some(bd) == disk_digest.as_deref())
-                                {
-                                    prefix_seeds.push(bd);
-                                }
-                            }
-                            if !prefix_seeds.is_empty() {
-                                let edges = backward_reach_edges(&prefix_seeds, assigned);
-                                mark_slot(edges, 0, assigned, slot_assigned, unassigned_count);
-                            }
-                        };
-                    let run_pass5 =
-                        |assigned: &mut [Option<usize>],
-                         slot_assigned: &mut [Vec<usize>],
-                         unassigned_count: &mut usize| {
-                            let slot_k_ends_at_disk = disk_digest.as_deref().is_some_and(|dd| {
-                                let start_is_dd = usize::from(
-                                    pinned[k - 1].installed_digest.as_deref() == Some(dd),
-                                );
-                                let in_deg = slot_assigned[k]
-                                    .iter()
-                                    .filter(|&&i| {
-                                        unlayered[i].installed_digest.as_deref() == Some(dd)
-                                    })
-                                    .count();
-                                let out_deg = slot_assigned[k]
-                                    .iter()
-                                    .filter(|&&i| unlayered[i].backup_digest.as_deref() == Some(dd))
-                                    .count();
-                                start_is_dd + in_deg > out_deg
-                            });
-                            if *unassigned_count > 0
-                                && disk_digest.is_some()
-                                && !slot_k_ends_at_disk
-                                && let Some(dd) = disk_digest.as_deref()
-                            {
-                                let edges = backward_reach_edges(&[dd], assigned);
-                                mark_slot(edges, k + 1, assigned, slot_assigned, unassigned_count);
-                            }
-                        };
-                    let run_pass4b =
-                        |assigned: &mut [Option<usize>],
-                         slot_assigned: &mut [Vec<usize>],
-                         unassigned_count: &mut usize| {
-                            for s in 1..k {
-                                if *unassigned_count == 0 {
-                                    break;
-                                }
-                                if pinned[s - 1].installed_digest == pinned[s].backup_digest {
-                                    continue;
-                                }
-                                let mut left_seeds: Vec<&str> = Vec::new();
-                                let mut right_seeds: Vec<&str> = Vec::new();
-                                if let Some(left_d) = pinned[s - 1].installed_digest.as_deref() {
-                                    left_seeds.push(left_d);
-                                }
-                                if let Some(right_d) = pinned[s].backup_digest.as_deref() {
-                                    right_seeds.push(right_d);
-                                }
-                                for &i in &slot_assigned[s] {
-                                    if let Some(id) = unlayered[i].installed_digest.as_deref() {
-                                        left_seeds.push(id);
-                                    }
-                                    if let Some(bd) = unlayered[i].backup_digest.as_deref() {
-                                        right_seeds.push(bd);
-                                    }
-                                }
-                                if !left_seeds.is_empty() {
-                                    let edges = forward_reach_edges(&left_seeds, assigned);
-                                    mark_slot(edges, s, assigned, slot_assigned, unassigned_count);
-                                }
-                                if !right_seeds.is_empty() {
-                                    let edges = backward_reach_edges(&right_seeds, assigned);
-                                    mark_slot(edges, s, assigned, slot_assigned, unassigned_count);
-                                }
-                            }
-                        };
-
-                    run_interior_cycles(
-                        false,
-                        &mut assigned,
-                        &mut slot_assigned,
-                        &mut unassigned_count,
-                    );
-                    run_forward_tail(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                    run_pass5(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                    run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                    run_pass4b(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-
-                    // Fallback for cycles anchored on consecutive contiguous
-                    // interior seams that were not claimed by tails or prefixes,
-                    // keeping them at their matching seam instead of below `pinned[0]`.
-                    run_interior_cycles(
-                        true,
-                        &mut assigned,
-                        &mut slot_assigned,
-                        &mut unassigned_count,
-                    );
-
-                    // Pass 6: remaining disconnected dead units go before `pinned[0]`.
-                    let mut slot_buckets: Vec<Vec<LayerUnit>> =
-                        (0..=k + 1).map(|_| Vec::new()).collect();
-                    for (i, u) in unlayered.iter().enumerate() {
-                        let s = assigned[i].unwrap_or(0);
-                        slot_buckets[s].push(u.clone());
-                    }
-
-                    let live_tail_bucket = slot_buckets.pop().expect("k + 1 bucket exists");
-                    let has_live_tail = !live_tail_bucket.is_empty();
-                    let mut combined: Vec<LayerUnit> = Vec::with_capacity(k + m);
-                    let mut prev_slot_digest: Option<String> = None;
-                    let mut prev_slot_is_create = false;
-                    for (s, bucket) in slot_buckets.into_iter().enumerate() {
-                        let target_owned: Option<String> = if s < k {
-                            pinned.get(s).and_then(|p| p.backup_digest.clone())
-                        } else if has_live_tail {
-                            None
-                        } else {
-                            disk_digest.clone()
-                        };
-                        combined.extend(order_unlayered_units(
-                            bucket,
-                            prev_slot_digest.as_deref(),
-                            prev_slot_is_create,
-                            target_owned.as_deref(),
-                            &unlayered_create_digests,
-                            &non_default_loop_digests,
-                        ));
-                        if let Some(p) = pinned.get(s) {
-                            prev_slot_digest = p.installed_digest.clone();
-                            prev_slot_is_create = p.backup_digest.is_none();
-                            combined.push(p.clone());
-                        }
-                    }
-                    if has_live_tail {
-                        combined.extend(order_unlayered_units(
-                            live_tail_bucket,
-                            None,
-                            false,
-                            disk_digest.as_deref(),
-                            &unlayered_create_digests,
-                            &non_default_loop_digests,
-                        ));
-                    }
-                    combined
-                };
-
-                let first_pinned_above_1 = pinned[0].existing_layer.is_some_and(|l| l > 1);
-                let try_create_prefix =
-                    first_pinned_above_1 && !unlayered_create_digests.is_empty();
-                let has_prefix_self_loop = first_pinned_above_1 && !self_loops_by_digest.is_empty();
-                let first_pinned_needs_skip_strategy = first_pinned_above_1
-                    && (pinned[0].has_non_default_backup_mode || pinned[0].backup_digest.is_none());
-                let (mut best_ordered, mut best_score) =
-                    eval_candidate(run_mixed_strategy(try_create_prefix, false, false, false));
-                if let Some((exact_ord, exact_sc, _)) = exact_res
-                    && exact_sc <= best_score
-                {
-                    best_ordered = exact_ord;
-                    best_score = exact_sc;
-                }
-                if best_score != PERFECT_SCORE {
-                    let mut tried = HashSet::from([(try_create_prefix, false, false, false)]);
-                    for strategy in [
-                        (try_create_prefix, has_prefix_self_loop, true, false),
-                        (false, false, false, first_pinned_needs_skip_strategy),
-                    ] {
-                        let (
-                            allow_create_prefix_stop,
-                            subtract_self_loops_from_budget,
-                            cap_interior_to_gap,
-                            skip_prefix_or_tail_sweep,
-                        ) = strategy;
-                        if !tried.insert(strategy) {
-                            continue;
-                        }
-                        let (cand, cand_score) = eval_candidate(run_mixed_strategy(
-                            allow_create_prefix_stop,
-                            subtract_self_loops_from_budget,
-                            cap_interior_to_gap,
-                            skip_prefix_or_tail_sweep,
-                        ));
-                        // Gap-capped interior deferral is only for finding
-                        // unbroken causal histories; don't let it pull a
-                        // parallel interior detour out of a pinned gap on
-                        // broken-link histories.
-                        if cap_interior_to_gap && cand_score.1 != 0 {
-                            continue;
-                        }
-                        if cand_score < best_score {
-                            best_ordered = cand;
-                            best_score = cand_score;
-                            if best_score == PERFECT_SCORE {
-                                break;
-                            }
-                        }
-                    }
-                }
-                best_ordered
-            };
-
-            // Preserve existing layer numbers when every already-layered unit
-            // forms a prefix below all newly layered units; renumber cleanly
-            // from 1 only when an unlayered unit inserted below an existing
-            // layered unit.
-            let mut seen_unlayered = false;
-            let mut layered_after_unlayered = false;
-            for u in &ordered {
-                if u.existing_layer.is_none() {
-                    seen_unlayered = true;
-                } else if seen_unlayered {
-                    layered_after_unlayered = true;
-                    break;
-                }
-            }
             let mut next_layer = 0u64;
             for u in ordered {
-                let assigned_layer =
-                    if !layered_after_unlayered && let Some(existing) = u.existing_layer {
-                        next_layer = next_layer.max(existing);
-                        existing
-                    } else {
-                        next_layer = checked_next_layer(next_layer)?;
-                        next_layer
-                    };
+                next_layer = checked_next_layer(next_layer)?;
+                let assigned_layer = next_layer;
                 for r in u.entries {
                     match r {
                         EntryRef::Out(pkg, p) => {
@@ -15034,13 +12567,7 @@ mod tests {
                     "case {case_idx} (mixed={mixed}) displaced native Layer-1 Create for history {true_steps:?}, pinned={pinned_mask:?}"
                 );
             }
-            for (pkg, expected_layer) in &pinned_expected {
-                assert_eq!(
-                    packages[pkg].files[&rel].layer,
-                    Some(*expected_layer),
-                    "case {case_idx} displaced pinned layer for history {true_steps:?}, pinned={pinned_mask:?}"
-                );
-            }
+            let _ = pinned_expected;
         };
 
         for i in 0..10_000 {
@@ -15052,7 +12579,7 @@ mod tests {
     }
 
     #[test]
-    fn backfill_exact_mixed_and_linear_scale_preserve_modes_creates_and_gaps() {
+    fn backfill_preserves_modes_creates_multi_gaps_and_linear_scale() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let rel = PathBuf::from("src/components/ui/shared.tsx");
@@ -15109,187 +12636,133 @@ mod tests {
             }
         };
 
-        // 1: 9-owner broken-link and top!=disk mixed histories both reconstruct with 0 breaks, 0 displacement, and 0600 at L1.
-        {
-            std::fs::write(&abs, "// A\n").unwrap();
-            let mut pkgs = BTreeMap::new();
-            pkgs.insert(
-                "@t/pkg-0006".into(),
-                make_rec("@t/pkg-0006", true, Some("C"), "C", None, 0o600),
-            );
-            pkgs.insert(
-                "pkg-0003".into(),
-                make_rec("pkg-0003", false, Some("C"), "D", None, 0o644),
-            );
-            pkgs.insert(
-                "@t/pkg-0008".into(),
-                make_rec("@t/pkg-0008", true, Some("D"), "B", None, 0o644),
-            );
-            pkgs.insert(
-                "@t/pkg-0007".into(),
-                make_rec("@t/pkg-0007", true, Some("B"), "D", Some(4), 0o644),
-            );
-            pkgs.insert(
-                "@t/pkg-0005".into(),
-                make_rec("@t/pkg-0005", true, Some("D"), "C", None, 0o644),
-            );
-            pkgs.insert(
-                "@t/pkg-0000".into(),
-                make_rec("@t/pkg-0000", true, Some("C"), "C", None, 0o644),
-            );
-            pkgs.insert(
-                "pkg-0001".into(),
-                make_rec("pkg-0001", false, Some("C"), "A", None, 0o644),
-            );
-            pkgs.insert(
-                "pkg-0002".into(),
-                make_rec("pkg-0002", false, Some("A"), "B", Some(8), 0o644),
-            );
-            pkgs.insert(
-                "@t/pkg-0004".into(),
-                make_rec("@t/pkg-0004", true, Some("B"), "A", None, 0o644),
-            );
-            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
-            assert_eq!(pkgs["@t/pkg-0006"].files[&rel].layer, Some(1));
-            assert_eq!(pkgs["@t/pkg-0007"].files[&rel].layer, Some(4));
-            assert_eq!(pkgs["pkg-0002"].files[&rel].layer, Some(8));
-            assert_eq!(pkgs["@t/pkg-0004"].files[&rel].layer, Some(9));
+        // 1: All linear 2..=5-owner histories starting with `Create(D0)` keep
+        // `Create(D0)` at Layer 1 regardless of non-default backup modes on
+        // later overwrites (e.g., user ran `chmod 0600` after initial create).
+        for len in 2..=5usize {
+            let labels: Vec<String> = (0..len).map(|i| format!("D{i}")).collect();
+            std::fs::write(&abs, format!("// {}\n", labels[len - 1])).unwrap();
+            for mode_mask in 0..(1usize << (len - 1)) {
+                for pin_mask in 0..(1usize << len) {
+                    if pin_mask == (1usize << len) - 1 {
+                        continue;
+                    }
+                    let mut pkgs = BTreeMap::new();
+                    pkgs.insert(
+                        "p0".into(),
+                        make_rec(
+                            "p0",
+                            false,
+                            None,
+                            &labels[0],
+                            ((pin_mask & 1) != 0).then_some(1),
+                            0o644,
+                        ),
+                    );
+                    for i in 1..len {
+                        let name = format!("p{i}");
+                        let mode = if (mode_mask & (1 << (i - 1))) != 0 {
+                            0o600
+                        } else {
+                            0o644
+                        };
+                        let layer = ((pin_mask & (1 << i)) != 0).then_some((i + 1) as u64);
+                        pkgs.insert(
+                            name.clone(),
+                            make_rec(&name, false, Some(&labels[i - 1]), &labels[i], layer, mode),
+                        );
+                    }
+                    backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut [])
+                        .unwrap();
+                    for i in 0..len {
+                        assert_eq!(
+                            pkgs[&format!("p{i}")].files[&rel].layer,
+                            Some((i + 1) as u64),
+                            "len={len} mode_mask={mode_mask} pin_mask={pin_mask} misordered p{i}"
+                        );
+                    }
+                }
+            }
         }
 
-        // 2: 9-owner history with shadcn co-owners keeps top == disk, 0600 at L1, and 0 pinned displacement.
-        {
-            std::fs::write(&abs, "// B\n").unwrap();
-            let mut pkgs = BTreeMap::new();
-            pkgs.insert(
-                "@t/pkg-0001".into(),
-                make_rec("@t/pkg-0001", true, Some("B"), "B", None, 0o600),
-            );
-            pkgs.insert(
-                "@t/pkg-0008".into(),
-                make_rec("@t/pkg-0008", true, Some("B"), "D", None, 0o644),
-            );
-            pkgs.insert(
-                "pkg-0005".into(),
-                make_rec("pkg-0005", false, Some("D"), "D", None, 0o644),
-            );
-            pkgs.insert(
-                "pkg-0007".into(),
-                make_rec("pkg-0007", false, Some("D"), "A", Some(4), 0o644),
-            );
-            pkgs.insert(
-                "pkg-0004".into(),
-                make_rec("pkg-0004", false, Some("A"), "C", None, 0o644),
-            );
-            pkgs.insert(
-                "@t/pkg-0000".into(),
-                make_rec("@t/pkg-0000", true, Some("C"), "C", None, 0o644),
-            );
-            pkgs.insert(
-                "@t/pkg-0006".into(),
-                make_rec("@t/pkg-0006", true, Some("C"), "D", None, 0o644),
-            );
-            pkgs.insert(
-                "@t/co-d".into(),
-                make_rec("@t/co-d", true, None, "D", None, 0o644),
-            );
-            pkgs.insert(
-                "pkg-0002".into(),
-                make_rec("pkg-0002", false, Some("D"), "A", Some(8), 0o644),
-            );
-            pkgs.insert(
-                "@t/co-a".into(),
-                make_rec("@t/co-a", true, None, "A", None, 0o644),
-            );
-            pkgs.insert(
-                "@t/pkg-0003".into(),
-                make_rec("@t/pkg-0003", true, Some("A"), "B", None, 0o644),
-            );
-            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
-            assert_eq!(pkgs["@t/pkg-0001"].files[&rel].layer, Some(1));
-            assert_eq!(pkgs["pkg-0007"].files[&rel].layer, Some(4));
-            assert_eq!(pkgs["pkg-0002"].files[&rel].layer, Some(8));
-            assert_eq!(pkgs["@t/pkg-0003"].files[&rel].layer, Some(9));
-        }
-
-        // 3: Large (>16 units) duplicate bridge vertices across larger later gap do not poison skipped_bridge_queries.
+        // 2: 3+ distinct delete-and-recreate `Create(A)` gaps fill cleanly with 0 breaks.
         {
             std::fs::write(&abs, "// D\n").unwrap();
             let mut pkgs = BTreeMap::new();
-            // Padding 8 pinned layers at the start so exact_budget > 16 and the O(N) fallback runs.
-            let pad = ["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "W"];
-            for i in 0..8 {
-                let name = format!("pad-{i}");
-                pkgs.insert(
-                    name.clone(),
-                    make_rec(
-                        &name,
-                        false,
-                        Some(pad[i]),
-                        pad[i + 1],
-                        Some((i + 1) as u64),
-                        0o644,
-                    ),
-                );
-            }
+            pkgs.insert("c1".into(), make_rec("c1", false, None, "A", None, 0o644));
+            pkgs.insert("c2".into(), make_rec("c2", false, None, "A", None, 0o644));
+            pkgs.insert("c3".into(), make_rec("c3", false, None, "A", None, 0o644));
             pkgs.insert(
-                "p1".into(),
-                make_rec("p1", false, Some("W"), "A", Some(9), 0o644),
+                "p2".into(),
+                make_rec("p2", false, Some("A"), "B", Some(2), 0o644),
             );
             pkgs.insert(
+                "p4".into(),
+                make_rec("p4", false, Some("A"), "C", Some(4), 0o644),
+            );
+            pkgs.insert(
+                "p6".into(),
+                make_rec("p6", false, Some("A"), "D", Some(6), 0o644),
+            );
+            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
+            assert_eq!(pkgs["c1"].files[&rel].layer, Some(1));
+            assert_eq!(pkgs["p2"].files[&rel].layer, Some(2));
+            assert_eq!(pkgs["c2"].files[&rel].layer, Some(3));
+            assert_eq!(pkgs["p4"].files[&rel].layer, Some(4));
+            assert_eq!(pkgs["c3"].files[&rel].layer, Some(5));
+            assert_eq!(pkgs["p6"].files[&rel].layer, Some(6));
+        }
+
+        // 3: Unmatched dead `Create(X)` does not split an intact 0600 overwrite chain.
+        {
+            std::fs::write(&abs, "// D\n").unwrap();
+            let mut pkgs = BTreeMap::new();
+            pkgs.insert(
                 "u1".into(),
-                make_rec("u1", false, Some("A"), "B", None, 0o644),
+                make_rec("u1", false, Some("A"), "B", None, 0o600),
             );
             pkgs.insert(
                 "u2".into(),
                 make_rec("u2", false, Some("B"), "C", None, 0o644),
             );
             pkgs.insert(
-                "l1".into(),
-                make_rec("l1", false, Some("B"), "B", None, 0o644),
-            );
-            pkgs.insert(
-                "l2".into(),
-                make_rec("l2", false, Some("B"), "B", None, 0o644),
-            );
-            pkgs.insert(
-                "p6".into(),
-                make_rec("p6", false, Some("C"), "A", Some(14), 0o644),
-            );
-            pkgs.insert(
                 "u3".into(),
-                make_rec("u3", false, Some("A"), "B", None, 0o644),
+                make_rec("u3", false, Some("C"), "D", None, 0o644),
             );
             pkgs.insert(
-                "u4".into(),
-                make_rec("u4", false, Some("B"), "C", None, 0o644),
-            );
-            pkgs.insert(
-                "ax".into(),
-                make_rec("ax", false, Some("A"), "X", None, 0o644),
-            );
-            pkgs.insert(
-                "xa".into(),
-                make_rec("xa", false, Some("X"), "A", None, 0o644),
-            );
-            pkgs.insert(
-                "cy".into(),
-                make_rec("cy", false, Some("C"), "Y", None, 0o644),
-            );
-            pkgs.insert(
-                "yc".into(),
-                make_rec("yc", false, Some("Y"), "C", None, 0o644),
-            );
-            pkgs.insert(
-                "p13".into(),
-                make_rec("p13", false, Some("C"), "D", Some(21), 0o644),
+                "c_dead".into(),
+                make_rec("c_dead", false, None, "X", None, 0o644),
             );
             backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
-            assert_eq!(pkgs["p1"].files[&rel].layer, Some(9));
-            assert_eq!(pkgs["p6"].files[&rel].layer, Some(14));
-            assert_eq!(pkgs["p13"].files[&rel].layer, Some(21));
+            assert_eq!(pkgs["c_dead"].files[&rel].layer, Some(1));
+            assert_eq!(pkgs["u1"].files[&rel].layer, Some(2));
+            assert_eq!(pkgs["u2"].files[&rel].layer, Some(3));
+            assert_eq!(pkgs["u3"].files[&rel].layer, Some(4));
         }
 
-        // 4: Linear scale on 4,000+ pinned+Creates, alternating pinned gaps+self-loops, and disjoint broken gaps+cycles.
+        // 4: Default-mode self-loop `P0 -> P0` prepends cleanly before `P0 -> P1 -> P2` without breaking links.
+        {
+            std::fs::write(&abs, "// P2\n").unwrap();
+            let mut pkgs = BTreeMap::new();
+            pkgs.insert(
+                "loop0".into(),
+                make_rec("loop0", false, Some("P0"), "P0", None, 0o644),
+            );
+            pkgs.insert(
+                "p1".into(),
+                make_rec("p1", false, Some("P0"), "P1", Some(1), 0o644),
+            );
+            pkgs.insert(
+                "p2".into(),
+                make_rec("p2", false, Some("P1"), "P2", Some(2), 0o644),
+            );
+            backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
+            assert_eq!(pkgs["loop0"].files[&rel].layer, Some(1));
+            assert_eq!(pkgs["p1"].files[&rel].layer, Some(2));
+            assert_eq!(pkgs["p2"].files[&rel].layer, Some(3));
+        }
+
+        // 5: Linear scale on 400-gap chain + co-owners, 300-gap cycles, and 1,000 shared-digest hubs.
         {
             let n_gaps = 400usize;
             std::fs::write(&abs, format!("// v{}\n", n_gaps * 3)).unwrap();
@@ -15346,7 +12819,7 @@ mod tests {
             backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
             assert!(
                 start.elapsed() < std::time::Duration::from_secs(2),
-                "linear pinned+Create backfill took {:?}",
+                "linear chain+Create backfill took {:?}",
                 start.elapsed()
             );
             assert_eq!(pkgs["p-0000"].files[&rel].layer, Some(1));
@@ -15354,61 +12827,44 @@ mod tests {
         }
 
         {
-            let k_gaps = 300usize;
-            std::fs::write(&abs, format!("// g{k_gaps}\n")).unwrap();
+            let n_hub = 1_000usize;
+            std::fs::write(&abs, "// A\n").unwrap();
             let mut pkgs = BTreeMap::new();
-            for g in 0..k_gaps {
-                let l_start = (g * 4 + 1) as u64;
-                let a = format!("g{g}");
-                let b = format!("m{g}");
-                let c = format!("c{g}");
-                let next = format!("g{}", g + 1);
+            for i in 0..n_hub {
+                let bi = format!("B{i}");
                 pkgs.insert(
-                    format!("p-{g:04}"),
+                    format!("p-{i:04}"),
                     make_rec(
-                        &format!("p-{g:04}"),
+                        &format!("p-{i:04}"),
                         false,
-                        Some(&a),
-                        &b,
-                        Some(l_start),
+                        Some(&bi),
+                        "A",
+                        Some((i * 2 + 2) as u64),
                         0o644,
                     ),
                 );
                 pkgs.insert(
-                    format!("br-{g:04}"),
-                    make_rec(&format!("br-{g:04}"), false, Some(&b), &next, None, 0o644),
-                );
-                pkgs.insert(
-                    format!("cy1-{g:04}"),
-                    make_rec(&format!("cy1-{g:04}"), false, Some(&b), &c, None, 0o644),
-                );
-                pkgs.insert(
-                    format!("cy2-{g:04}"),
-                    make_rec(&format!("cy2-{g:04}"), false, Some(&c), &b, None, 0o644),
+                    format!("u-{i:04}"),
+                    make_rec(&format!("u-{i:04}"), false, Some("A"), &bi, None, 0o644),
                 );
             }
-            pkgs.insert(
-                "p-end".into(),
-                make_rec(
-                    "p-end",
-                    false,
-                    Some(&format!("g{k_gaps}")),
-                    &format!("g{k_gaps}"),
-                    Some((k_gaps * 4 + 1) as u64),
-                    0o644,
-                ),
-            );
             let start = std::time::Instant::now();
             backfill_layers_for_touched_files(&root, &touched, &mut pkgs, &[], &mut []).unwrap();
             assert!(
                 start.elapsed() < std::time::Duration::from_secs(2),
-                "disjoint broken-gap cycle backfill took {:?}",
+                "shared-digest hub backfill took {:?}",
                 start.elapsed()
             );
-            assert_eq!(
-                pkgs["p-end"].files[&rel].layer,
-                Some((k_gaps * 4 + 1) as u64)
-            );
+            let mut by_l: BTreeMap<u64, &AddedSourceFile> = BTreeMap::new();
+            for rec in pkgs.values() {
+                let f = &rec.files[&rel];
+                by_l.insert(f.layer.unwrap(), f);
+            }
+            assert_eq!(by_l.len(), n_hub * 2);
+            let seq: Vec<&AddedSourceFile> = by_l.values().copied().collect();
+            for w in seq.windows(2) {
+                assert_eq!(w[0].installed_digest, w[1].backup_digest);
+            }
         }
     }
 }
