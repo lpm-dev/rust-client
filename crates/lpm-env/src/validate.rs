@@ -157,7 +157,7 @@ impl std::fmt::Display for ValidationError {
                 if crate::is_never_passed(&self.key) {
                     write!(
                         f,
-                        "; LPM never passes a value for it to a process, not even the shell's"
+                        "; LPM strips it from the shell by default or under --scrub-env and never passes a project's value for it"
                     )?;
                 } else if crate::is_denied_env_var(&self.key) {
                     write!(f, "; LPM never passes a project's value for it")?;
@@ -1259,7 +1259,7 @@ mod tests {
         );
         assert_eq!(
             missing("node_options", None).to_string(),
-            "node_options: missing (required); LPM never passes a value for it to a process, not even the shell's",
+            "node_options: missing (required); LPM strips it from the shell by default or under --scrub-env and never passes a project's value for it",
             "a hook LPM strips from the shell too can't be set there either"
         );
         assert_eq!(

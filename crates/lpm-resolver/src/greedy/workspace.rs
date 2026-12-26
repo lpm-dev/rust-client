@@ -2087,33 +2087,13 @@ fn find_union_registry_version<'a>(
     preferred_latest: Option<&'a crate::NpmVersion>,
     mut pred: impl FnMut(&crate::NpmVersion) -> bool,
 ) -> Option<&'a crate::NpmVersion> {
-    if let Some(preferred) = preferred_locked {
-        for candidate in preferred {
-            if info.contains_version(candidate) && pred(candidate) {
-                return Some(candidate);
-            }
+    let mut found = None;
+    for_each_union_registry_version(info, preferred_locked, preferred_latest, |candidate| {
+        if found.is_none() && pred(candidate) {
+            found = Some(candidate);
         }
-        if let Some(latest) = preferred_latest
-            && !preferred.contains(latest)
-            && pred(latest)
-        {
-            return Some(latest);
-        }
-        info.versions.iter().find(|candidate| {
-            preferred_latest != Some(*candidate)
-                && !preferred.contains(*candidate)
-                && pred(candidate)
-        })
-    } else {
-        if let Some(latest) = preferred_latest
-            && pred(latest)
-        {
-            return Some(latest);
-        }
-        info.versions
-            .iter()
-            .find(|candidate| preferred_latest != Some(*candidate) && pred(candidate))
-    }
+    });
+    found
 }
 
 fn for_each_union_registry_version<'a>(
@@ -2128,22 +2108,36 @@ fn for_each_union_registry_version<'a>(
                 visit(candidate);
             }
         }
+    }
+    let already_preferred = |candidate: &crate::NpmVersion| {
+        preferred_locked.is_some_and(|list| list.contains(candidate))
+    };
+    if !info.has_deprecated_versions() {
         if let Some(latest) = preferred_latest
-            && !preferred.contains(latest)
+            && !already_preferred(latest)
         {
             visit(latest);
         }
         for candidate in info.versions.iter() {
-            if preferred_latest != Some(candidate) && !preferred.contains(candidate) {
+            if preferred_latest != Some(candidate) && !already_preferred(candidate) {
                 visit(candidate);
             }
         }
-    } else {
-        if let Some(latest) = preferred_latest {
+        return;
+    }
+    // Non-deprecated versions first, deprecated versions as fallback.
+    for pass_deprecated in [false, true] {
+        if let Some(latest) = preferred_latest
+            && !already_preferred(latest)
+            && info.is_version_deprecated(latest) == pass_deprecated
+        {
             visit(latest);
         }
         for candidate in info.versions.iter() {
-            if preferred_latest != Some(candidate) {
+            if preferred_latest != Some(candidate)
+                && !already_preferred(candidate)
+                && info.is_version_deprecated(candidate) == pass_deprecated
+            {
                 visit(candidate);
             }
         }

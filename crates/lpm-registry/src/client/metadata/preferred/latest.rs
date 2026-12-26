@@ -57,7 +57,7 @@ fn select_preference<P: MetadataProjection>(
             }))
         }
         Preference::History(_) => Selection::CompleteHistory,
-        Preference::Latest(manifest) if accepts(&manifest.version) => {
+        Preference::Latest(manifest) if accepts(&manifest.version) && !manifest.is_deprecated() => {
             let version = manifest.version.clone();
             match package_metadata_from_version_doc(name, &version, *manifest) {
                 Ok(mut metadata) => {

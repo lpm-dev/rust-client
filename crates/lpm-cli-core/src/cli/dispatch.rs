@@ -888,6 +888,8 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             }
         }
         Commands::External(args) => {
+            lpm_runner::shell::set_strict_scrub_env(false);
+            announce_stripped_inherited_env_once(cli.json);
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(error) => {
@@ -1599,7 +1601,7 @@ async fn async_main(
             // nothing to install against.
             let frozen_lockfile_mode = if frozen_lockfile {
                 commands::install::FrozenLockfileMode::Always
-            } else if no_frozen_lockfile {
+            } else if no_frozen_lockfile || update {
                 commands::install::FrozenLockfileMode::Never
             } else {
                 commands::install::FrozenLockfileMode::Auto
@@ -1641,6 +1643,7 @@ async fn async_main(
             }
             let cfg = commands::config::GlobalConfig::load_checked()?;
             let eff_prefer_offline = !force
+                && !update
                 && crate::prefer_offline_config::resolve_prefer_offline(
                     &cwd,
                     prefer_offline,
@@ -1648,9 +1651,14 @@ async fn async_main(
                     offline,
                     Some(&cfg),
                 )?;
-            let prefer_offline_client = eff_prefer_offline
-                .then(|| client.clone_with_config().with_prefer_offline(true));
-            let client = prefer_offline_client.as_ref().unwrap_or(&client);
+            let install_client_override = if update {
+                Some(client.clone_with_config().with_cache_dir(None))
+            } else if eff_prefer_offline {
+                Some(client.clone_with_config().with_prefer_offline(true))
+            } else {
+                None
+            };
+            let client = install_client_override.as_ref().unwrap_or(&client);
             let eff_allow_new = allow_new || cfg.get_bool("allowNew").unwrap_or(false);
             let lpm_skills_preference =
                 lpm_skills_config::LpmSkillsPreference::from_cli(skills, no_skills);
@@ -4244,7 +4252,9 @@ async fn async_main(
                 args,
             } = *args;
             lpm_runner::shell::set_strict_scrub_env(scrub_env);
-            announce_stripped_inherited_env_once(cli.json);
+            if !quiet {
+                announce_stripped_inherited_env_once(cli.json);
+            }
             lpm_runner::script::set_skip_env_validation(no_env_check);
             let cwd = project_root_for_state(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
@@ -4707,6 +4717,8 @@ async fn async_main(
             unreachable!("handled before async command dispatch")
         }
         Commands::External(args) => {
+            lpm_runner::shell::set_strict_scrub_env(false);
+            announce_stripped_inherited_env_once(cli.json);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             commands::run::run_external_shortcut(
                 &cwd,

@@ -12017,4 +12017,63 @@ fs.writeFileSync('dist/key.txt', process.env.VITE_MAPS_KEY || 'missing');
         String::from_utf8_lossy(&third.stderr)
     );
     assert_eq!(project.read_file("dist/key.txt"), "key-alpha");
+
+    // --scrub-env must not reuse an output built without scrubbing even when cacheEnv is [].
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"cache":true,"cacheEnv":[],"inputs":["build.js","package.json"],"outputs":["dist/**"]}}}"#,
+    );
+    let unscrubbed = lpm(&project)
+        .env("VITE_MAPS_KEY", "key-secret-in-output")
+        .args(["run", "build"])
+        .output()
+        .expect("build with cacheEnv [] and VITE_MAPS_KEY");
+    assert!(unscrubbed.status.success());
+    assert_eq!(project.read_file("dist/key.txt"), "key-secret-in-output");
+
+    let scrubbed = lpm(&project)
+        .env("VITE_MAPS_KEY", "key-secret-in-output")
+        .args(["run", "--scrub-env", "build"])
+        .output()
+        .expect("build with --scrub-env");
+    assert!(scrubbed.status.success());
+    assert_eq!(
+        project.read_file("dist/key.txt"),
+        "missing",
+        "--scrub-env must not restore a cached output built under ProjectCommand"
+    );
+}
+
+#[test]
+fn nested_lpm_run_inside_typescript_file_does_not_crash_on_inherited_ts_loader() {
+    let project = TempProject::empty(
+        r#"{"name":"nested-ts-run","version":"1.0.0","scripts":{"show":"node -e \"console.log('nested-ok')\""}}"#,
+    );
+    project.write_file(
+        "orchestrate.ts",
+        r#"
+import { execFileSync } from 'node:child_process';
+const lpmBin: string = process.env.TEST_LPM_BIN!;
+const out = execFileSync(lpmBin, ['run', 'show'], { encoding: 'utf8' });
+console.log('outer:' + out.trim());
+"#,
+    );
+
+    let bin_path = lpm(&project).get_program().to_os_string();
+    let output = lpm(&project)
+        .env("TEST_LPM_BIN", bin_path)
+        .args(["orchestrate.ts"])
+        .output()
+        .expect("run orchestrate.ts invoking nested lpm run");
+    assert!(
+        output.status.success(),
+        "nested lpm run inside a TS script must succeed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("outer:nested-ok"),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }

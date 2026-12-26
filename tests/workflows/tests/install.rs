@@ -23501,3 +23501,64 @@ async fn install_prefers_non_deprecated_version_on_fresh_range_resolution() {
         "fresh range resolution must prefer non-deprecated 1.0.0 over deprecated latest 1.1.0"
     );
 }
+
+#[tokio::test]
+async fn install_update_updates_under_ci_and_rejects_package_args() {
+    let project = TempProject::empty(
+        r#"{"name":"ci-update","version":"1.0.0","dependencies":{"up-pkg":"^1.0.0"}}"#,
+    );
+    let mock = MockRegistry::start().await;
+    let t100 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "up-pkg", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let t110 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "up-pkg", "version": "1.1.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.1.0';\n")],
+    );
+    mock.with_full_package_metadata(
+        "up-pkg",
+        "1.0.0",
+        &[("1.0.0", serde_json::json!({}), Some(t100.clone()))],
+    )
+    .await;
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    mock.server().reset().await;
+    mock.with_full_package_metadata(
+        "up-pkg",
+        "1.1.0",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(t100)),
+            ("1.1.0", serde_json::json!({}), Some(t110)),
+        ],
+    )
+    .await;
+
+    // `--update` with package names must be rejected by CLI parser.
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--update", "up-pkg"])
+        .assert()
+        .failure();
+
+    // `CI=true lpm install --update` must actually update to 1.1.0 instead of replaying frozen 1.0.0.
+    lpm_with_registry(&project, &mock.url())
+        .env("CI", "true")
+        .args([
+            "install",
+            "--update",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let lock = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    assert_eq!(
+        lock.find_package("up-pkg").unwrap().version,
+        "1.1.0",
+        "CI=true lpm install --update must resolve 1.1.0"
+    );
+}

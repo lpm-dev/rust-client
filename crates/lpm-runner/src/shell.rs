@@ -23,10 +23,15 @@ use crate::dev_endpoint::DevEndpoint;
 use lpm_common::child_env::ChildEnvPolicy;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-static STRICT_SCRUB_ENV: AtomicBool = AtomicBool::new(false);
+// Default to strict scrubbing so non-project-command spawns (such as root
+// install/migrate lifecycle hooks and internal probes) never silently inherit
+// relaxed project-command env rules; project commands (`run`, `exec`, `test`,
+// `dev`, external shortcuts) opt into `ProjectCommand` explicitly at dispatch.
+static STRICT_SCRUB_ENV: AtomicBool = AtomicBool::new(true);
+static EXPLICIT_SCRUB_ENV_FLAG: AtomicBool = AtomicBool::new(false);
+static PROJECT_COMMAND_ENV_CONFIGURED: AtomicBool = AtomicBool::new(false);
 
-/// Returns the active inherited-env policy for project commands (`lpm run`,
-/// `lpm exec`, `lpm test`, `lpm dev`).
+/// Returns the active inherited-env policy for child spawns.
 pub fn active_child_env_policy() -> ChildEnvPolicy {
     if STRICT_SCRUB_ENV.load(Ordering::Relaxed) {
         ChildEnvPolicy::StrictScrub
@@ -35,10 +40,23 @@ pub fn active_child_env_policy() -> ChildEnvPolicy {
     }
 }
 
+/// True when the current invocation explicitly passed `--scrub-env`.
+pub fn explicit_strict_scrub_requested() -> bool {
+    EXPLICIT_SCRUB_ENV_FLAG.load(Ordering::Relaxed)
+}
+
+/// True when the current invocation configured the project-command env policy
+/// (`run`, `exec`, `test`, `dev`, or external script shortcut).
+pub fn project_command_env_configured() -> bool {
+    PROJECT_COMMAND_ENV_CONFIGURED.load(Ordering::Relaxed)
+}
+
 /// Enable or disable strict inherited-env scrubbing (`--scrub-env`) for
 /// project commands in this process.
 pub fn set_strict_scrub_env(strict: bool) {
     STRICT_SCRUB_ENV.store(strict, Ordering::Relaxed);
+    EXPLICIT_SCRUB_ENV_FLAG.store(strict, Ordering::Relaxed);
+    PROJECT_COMMAND_ENV_CONFIGURED.store(true, Ordering::Relaxed);
 }
 
 pub(crate) fn inherited_env_is_stripped(name: &str) -> bool {
@@ -49,18 +67,30 @@ pub(crate) fn strip_inherited_env_hooks(cmd: &mut Command) {
     lpm_common::child_env::strip_inherited_env_with_policy(cmd, active_child_env_policy());
 }
 
+/// Return inherited environment variables that a script child can observe
+/// under `policy`.
+pub fn inherited_child_env_with_policy(
+    policy: ChildEnvPolicy,
+) -> HashMap<std::ffi::OsString, std::ffi::OsString> {
+    let strip_ts_node_options = lpm_common::child_env::has_lpm_ts_runtime_env();
+    std::env::vars_os()
+        .filter(|(key, _)| {
+            if strip_ts_node_options && key.as_encoded_bytes().eq_ignore_ascii_case(b"NODE_OPTIONS")
+            {
+                return false;
+            }
+            !lpm_common::child_env::inherited_env_key_is_stripped_with_policy(key, policy)
+        })
+        .collect()
+}
+
 /// Return inherited environment variables that a script child can observe.
 ///
 /// Explicit project env values are handled separately because they override
 /// inherited values after the scrub. Entries keep their exact bytes, which
 /// need not be valid UTF-8.
 pub fn inherited_child_env() -> HashMap<std::ffi::OsString, std::ffi::OsString> {
-    let policy = active_child_env_policy();
-    std::env::vars_os()
-        .filter(|(key, _)| {
-            !lpm_common::child_env::inherited_env_key_is_stripped_with_policy(key, policy)
-        })
-        .collect()
+    inherited_child_env_with_policy(active_child_env_policy())
 }
 
 /// Max bytes accumulated per captured stream (stdout OR stderr).
@@ -3288,9 +3318,9 @@ mod tests {
         assert_eq!(receiver.try_iter().count(), 1);
     }
 
-    /// Each `spawn_shell` invocation strips publish/auth credentials and
-    /// dynamic loader hooks under the default ProjectCommand policy while
-    /// passing caller `NODE_OPTIONS` and app-level `*_SECRET` variables.
+    /// Each `spawn_shell` invocation strips credentials and hijack hooks under
+    /// the default StrictScrub policy unless project-command dispatch opts into
+    /// `ProjectCommand`.
     #[cfg(unix)]
     #[test]
     fn spawn_shell_strips_inherited_credential_and_hijack_env() {
@@ -3335,8 +3365,8 @@ mod tests {
             result.stdout
         );
         assert!(
-            result.stdout.contains("NO=--max-old-space-size=4096"),
-            "caller NODE_OPTIONS must pass through by default: {}",
+            result.stdout.contains("NO=unset"),
+            "NODE_OPTIONS must NOT reach the child under default StrictScrub: {}",
             result.stdout
         );
         assert!(
@@ -3350,8 +3380,8 @@ mod tests {
             result.stdout
         );
         assert!(
-            result.stdout.contains("SE=app-secret"),
-            "app *_SECRET var must pass through by default: {}",
+            result.stdout.contains("SE=unset"),
+            "app *_SECRET var must NOT reach the child under default StrictScrub: {}",
             result.stdout
         );
         assert!(

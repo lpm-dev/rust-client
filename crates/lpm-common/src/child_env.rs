@@ -42,22 +42,40 @@ const STRIPPED_INHERITED_CREDENTIALS: &[&str] = &[
     "LPM_GITLAB_OIDC_TOKEN",
     "LPM_REMOTE_CACHE_TOKEN",
     "LPM_REMOTE_CACHE_SIGNATURE_KEY",
+    "LPM_KEY_PASSPHRASE",
     "NPM_TOKEN",
+    "NPM_AUTH_TOKEN",
+    "NPM_PASSWORD",
+    "NPM_ID_TOKEN",
     "NODE_AUTH_TOKEN",
+    "YARN_NPM_AUTH_TOKEN",
+    "SIGSTORE_ID_TOKEN",
+    "JSR_TOKEN",
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GITLAB_TOKEN",
     "CI_JOB_TOKEN",
+    "CI_JOB_JWT_V2",
+    "CI_REGISTRY_PASSWORD",
+    "CI_DEPLOY_PASSWORD",
     "BITBUCKET_TOKEN",
+    "BITBUCKET_STEP_OIDC_TOKEN",
+    "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AZURE_CLIENT_SECRET",
-    "LPM_KEY_PASSPHRASE",
+    "GOOGLE_OAUTH_ACCESS_TOKEN",
+    "SOCKET_CLI_API_TOKEN",
+    "SOCKET_SECURITY_API_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     // Useless without the request token stripped beside it, and named like a
     // secret, so a task that saw it would keep its outputs from the remote
     // cache in every OIDC job.
     "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "TURBO_TOKEN",
+    "VERCEL_TOKEN",
+    "VERCEL_ARTIFACTS_TOKEN",
     "VERCEL_OIDC_TOKEN",
     // Names the file holding a Vercel OIDC token, which LPM exchanges as
     // VERCEL_OIDC_TOKEN.
@@ -175,6 +193,19 @@ pub fn strip_inherited_credentials(cmd: &mut Command) {
     }
 }
 
+/// Whether the current process inherited any `LPM_TS_RUNTIME_*` variables from
+/// an outer LPM TypeScript runtime invocation. When true, nested child spawns
+/// must also strip `NODE_OPTIONS` so the outer `--require=<ts-loader>` does not
+/// start without its stripped `LPM_TS_RUNTIME_TRANSFORMER`.
+pub fn has_lpm_ts_runtime_env() -> bool {
+    std::env::vars_os().any(|(key, _)| {
+        let upper = key.as_encoded_bytes().to_ascii_uppercase();
+        STRIPPED_INHERITED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix.as_bytes()))
+    })
+}
+
 /// Strip inherited env vars from `cmd` according to `policy` before spawn.
 pub fn strip_inherited_env_with_policy(cmd: &mut Command, policy: ChildEnvPolicy) {
     let exact_hooks = match policy {
@@ -188,10 +219,21 @@ pub fn strip_inherited_env_with_policy(cmd: &mut Command, policy: ChildEnvPolicy
     {
         cmd.env_remove(pattern);
     }
+    let mut saw_ts_runtime_env = false;
     for (key, _value) in std::env::vars_os() {
+        let upper = key.as_encoded_bytes().to_ascii_uppercase();
+        if STRIPPED_INHERITED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix.as_bytes()))
+        {
+            saw_ts_runtime_env = true;
+        }
         if inherited_env_key_is_stripped_with_policy(&key, policy) {
             cmd.env_remove(&key);
         }
+    }
+    if saw_ts_runtime_env {
+        cmd.env_remove("NODE_OPTIONS");
     }
 }
 
@@ -352,14 +394,32 @@ mod policy_tests {
         for stripped in [
             "LPM_TOKEN",
             "NPM_TOKEN",
+            "NPM_AUTH_TOKEN",
+            "NPM_PASSWORD",
+            "NPM_ID_TOKEN",
+            "YARN_NPM_AUTH_TOKEN",
+            "SIGSTORE_ID_TOKEN",
+            "JSR_TOKEN",
             "NODE_AUTH_TOKEN",
             "GITHUB_TOKEN",
             "GH_TOKEN",
             "CI_JOB_TOKEN",
+            "CI_JOB_JWT_V2",
+            "CI_REGISTRY_PASSWORD",
+            "CI_DEPLOY_PASSWORD",
+            "BITBUCKET_STEP_OIDC_TOKEN",
+            "AWS_ACCESS_KEY_ID",
             "AWS_SECRET_ACCESS_KEY",
             "AWS_SESSION_TOKEN",
             "AZURE_CLIENT_SECRET",
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
+            "SOCKET_CLI_API_TOKEN",
+            "SOCKET_SECURITY_API_TOKEN",
+            "ACTIONS_RUNTIME_TOKEN",
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+            "TURBO_TOKEN",
+            "VERCEL_TOKEN",
+            "VERCEL_ARTIFACTS_TOKEN",
             "VERCEL_OIDC_TOKEN",
             "LD_PRELOAD",
             "LD_AUDIT",
