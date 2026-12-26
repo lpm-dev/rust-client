@@ -761,11 +761,13 @@ fn config_without_action_parses_to_guided_editor() {
             key,
             value,
             set,
+            custom,
         }) => {
             assert!(action.is_none());
             assert!(key.is_none());
             assert!(value.is_none());
             assert!(set.is_none());
+            assert!(!custom);
         }
         _ => panic!("expected Config command"),
     }

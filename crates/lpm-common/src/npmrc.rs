@@ -90,17 +90,46 @@ pub fn npm_global_config_path_from_user_config(
 
 #[inline]
 pub fn npmrc_can_influence_config_discovery(metadata: &std::fs::Metadata) -> bool {
+    npmrc_layer_permissions_safe_for_routing(metadata, false)
+}
+
+/// Whether an `.npmrc` file's Unix permissions allow using its non-secret
+/// routing and config directives. World-writable files are always refused.
+/// Group-writable files are accepted for project layers (where git checkouts
+/// under `umask 002` create `0664` files) and for user/global layers whose
+/// group is a single-member user private group.
+#[inline]
+pub fn npmrc_layer_permissions_safe_for_routing(
+    metadata: &std::fs::Metadata,
+    is_project: bool,
+) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
 
-        metadata.permissions().mode() & 0o022 == 0
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o002 != 0 {
+            return false;
+        }
+        if mode & 0o020 != 0 {
+            return is_project || npmrc_is_private_user_group(metadata);
+        }
+        true
     }
     #[cfg(not(unix))]
     {
-        let _ = metadata;
+        let _ = (metadata, is_project);
         true
     }
+}
+
+/// Whether `metadata`'s owning group is a user private group (the owner's
+/// primary group, named identically to the owner, with no other members).
+#[cfg(unix)]
+pub fn npmrc_is_private_user_group(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    crate::path_trust::group_is_private(metadata.gid(), metadata.uid()).unwrap_or(false)
 }
 
 fn npm_user_config_prefix(content: &str) -> Option<PathBuf> {

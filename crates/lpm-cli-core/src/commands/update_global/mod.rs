@@ -41,7 +41,7 @@ use self::prepare::{
 };
 use super::global_util::{discover_bin_commands, mk_tx_id, pick_version_with_policy};
 use crate::save_spec::{
-    SaveConfig, SaveFlags, UserSaveIntent, decide_saved_dependency_spec, parse_user_save_intent,
+    SaveConfig, SaveFlags, UserSaveIntent, decide_saved_dependency_spec, parse_global_save_intent,
 };
 use crate::{install_ui, output};
 use futures::StreamExt;
@@ -385,7 +385,7 @@ struct Target {
 }
 
 fn parse_target(spec: &str) -> Result<Target, LpmError> {
-    let (name, intent) = parse_user_save_intent(spec)?;
+    let (name, intent) = parse_global_save_intent(spec)?;
     let new_intent = if matches!(&intent, UserSaveIntent::Bare) {
         None
     } else {

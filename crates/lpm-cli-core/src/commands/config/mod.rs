@@ -115,6 +115,12 @@ fn generic_set_target(key: &str) -> GenericSetTarget {
         crate::socket_config::FIREWALL_SETTING => GenericSetTarget::SocketFirewall,
         crate::socket_config::SOCKET_TABLE => GenericSetTarget::SocketSection,
         "policy" | "tunnel" => GenericSetTarget::UnsupportedNested,
+        _ if key.starts_with("custom.")
+            && key.len() > "custom.".len()
+            && !key["custom.".len()..].contains('.') =>
+        {
+            GenericSetTarget::Scalar
+        }
         _ if key.contains('.') => GenericSetTarget::UnsupportedNested,
         _ => GenericSetTarget::Scalar,
     }
@@ -303,9 +309,10 @@ pub async fn run(
     key: Option<&str>,
     value: Option<&str>,
     set: Option<&str>,
+    custom: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    validate_action_arguments(action, key, value, set)?;
+    validate_action_arguments(action, key, value, set, custom)?;
     if json_output && set.is_none() && action.is_some_and(|action| SET_ACTIONS.contains(&action)) {
         return Err(LpmError::Config(
             "focused config commands require --set <VALUE> with --json".into(),
@@ -530,6 +537,7 @@ pub async fn run(
                 }
                 GenericSetTarget::Scalar => {}
             }
+            values::validate_known_scalar_key(key, custom)?;
             values::validate_scalar(key, value)?;
             let (json_value, floor_weakened) = update_config(&config_path, |config| {
                 let floor_weakened = key == "force-security-floor"
@@ -645,6 +653,21 @@ pub async fn run(
                             key.to_string(),
                             toml::Value::Integer(i64::try_from(stored_secs).unwrap_or(i64::MAX)),
                         );
+                    } else if let Some(custom_leaf) = key.strip_prefix("custom.") {
+                        let entry = table
+                            .entry("custom".to_string())
+                            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+                        if !entry.is_table() {
+                            return Err(LpmError::Config(
+                                "`custom` in ~/.lpm/config.toml is not a table".into(),
+                            ));
+                        }
+                        if let Some(custom_table) = entry.as_table_mut() {
+                            custom_table.insert(
+                                custom_leaf.to_string(),
+                                toml::Value::String(value.to_string()),
+                            );
+                        }
                     } else {
                         let value = if matches!(
                             key,
@@ -1011,17 +1034,20 @@ fn validate_action_arguments(
     key: Option<&str>,
     value: Option<&str>,
     set: Option<&str>,
+    custom: bool,
 ) -> Result<(), LpmError> {
     let invalid = match action.map(ConfigAction::parse) {
-        None => key.is_some() || value.is_some() || set.is_some(),
+        None => key.is_some() || value.is_some() || set.is_some() || custom,
         Some(Some(ConfigAction::Get | ConfigAction::Delete)) => {
-            key.is_none() || value.is_some() || set.is_some()
+            key.is_none() || value.is_some() || set.is_some() || custom
         }
         Some(Some(ConfigAction::Set)) => key.is_none() || value.is_none() || set.is_some(),
-        Some(Some(ConfigAction::List)) => key.is_some() || value.is_some() || set.is_some(),
-        Some(Some(ConfigAction::ReleaseAgeExclude | ConfigAction::TrustPolicyExclude)) => false,
+        Some(Some(ConfigAction::List)) => {
+            key.is_some() || value.is_some() || set.is_some() || custom
+        }
+        Some(Some(ConfigAction::ReleaseAgeExclude | ConfigAction::TrustPolicyExclude)) => custom,
         // A focused setting or editor: `--set` at most.
-        Some(Some(_)) => key.is_some() || value.is_some(),
+        Some(Some(_)) => key.is_some() || value.is_some() || custom,
         // An unknown action is refused by name.
         Some(None) => false,
     };

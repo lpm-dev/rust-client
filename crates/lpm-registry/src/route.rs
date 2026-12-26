@@ -210,8 +210,17 @@ impl RouteTable {
     /// expected to surface the error and exit non-zero before any
     /// network — npm errors here too, so we match.
     pub fn from_env_and_filesystem(cwd: &Path) -> Result<Self, NpmrcLoadErrors> {
+        Self::from_env_and_filesystem_with_lpm_registry(cwd, None)
+    }
+
+    /// Like [`Self::from_env_and_filesystem`], while also trusting `lpm_registry_url`
+    /// for `LPM_TOKEN` and `LPM_REGISTRY_TOKEN` references in a project `.npmrc`.
+    pub fn from_env_and_filesystem_with_lpm_registry(
+        cwd: &Path,
+        lpm_registry_url: Option<&str>,
+    ) -> Result<Self, NpmrcLoadErrors> {
         let mode = RouteMode::from_env_or_default();
-        let npmrc = NpmrcConfig::load_from_filesystem(cwd);
+        let npmrc = NpmrcConfig::load_from_filesystem_with_lpm_registry(cwd, lpm_registry_url);
         Self::new(mode, npmrc)
     }
 

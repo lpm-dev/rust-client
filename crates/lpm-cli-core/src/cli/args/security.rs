@@ -84,6 +84,9 @@ pub(crate) struct ConfigArgs {
     ///   `lpm config lpm-insights --set false`
     #[arg(long = "set", value_name = "VALUE")]
     pub(crate) set: Option<String>,
+    /// Allow `lpm config set` to save an arbitrary custom key that LPM does not recognize.
+    #[arg(long)]
+    pub(crate) custom: bool,
 }
 
 #[derive(Args)]

@@ -1,5 +1,8 @@
 use super::config::NpmrcConfig;
-use super::types::{AuthScope, RegistryTarget, TaggedBool, TaggedPath, TaggedRoot, TaggedValue};
+use super::types::{
+    AuthScope, RegistryTarget, TaggedBool, TaggedPath, TaggedRoot, TaggedValue,
+    TrustedProjectAuthScopes,
+};
 use lpm_common::{
     TLS_MATERIAL_FILE_SIZE_CAP_BYTES, interpolate_npmrc_env, parse_npmrc_ini_settings,
     read_regular_file_capped_with_metadata,
@@ -11,7 +14,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy)]
 pub(super) enum CredentialPolicy<'a> {
     Accept,
-    Refuse { warning: &'a str },
+    RefuseLiteral { warning: &'a str },
 }
 
 impl NpmrcConfig {
@@ -65,12 +68,14 @@ impl NpmrcConfig {
         is_project_layer: bool,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
+        let empty_trusted = TrustedProjectAuthScopes::default();
         Self::parse_layer_with_credential_policy(
             content,
             source_label,
             source_dir,
             is_project_layer,
             CredentialPolicy::Accept,
+            &empty_trusted,
             env_lookup,
         )
     }
@@ -81,6 +86,7 @@ impl NpmrcConfig {
         source_dir: Option<&Path>,
         is_project_layer: bool,
         credential_policy: CredentialPolicy<'_>,
+        trusted_scopes: &TrustedProjectAuthScopes,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
         let mut cfg = NpmrcConfig::default();
@@ -105,33 +111,110 @@ impl NpmrcConfig {
                 break;
             }
 
-            if npmrc_key_is_credential(key.as_ref())
-                && let CredentialPolicy::Refuse { warning } = credential_policy
-            {
-                if !emitted_credential_refusal {
-                    cfg.push_security_warning(source_label, || warning.to_string());
-                    emitted_credential_refusal = true;
-                }
-                continue;
-            }
+            let is_credential_key = npmrc_key_is_credential(key.as_ref());
+            let key_has_env = contains_active_env_interpolation(&setting.key);
 
             if key == "ca" && !is_project_layer {
                 cfg.pending_ca_roots = Some(Vec::with_capacity(setting.values.len()));
             }
 
             for raw_value in setting.values {
+                let pure_env_ref = if !key_has_env {
+                    extract_pure_env_ref(raw_value.value.as_ref())
+                } else {
+                    None
+                };
+
+                if is_credential_key
+                    && let CredentialPolicy::RefuseLiteral { warning } = credential_policy
+                    && pure_env_ref.is_none()
+                {
+                    if !emitted_credential_refusal {
+                        cfg.push_security_warning(source_label, || warning.to_string());
+                        emitted_credential_refusal = true;
+                    }
+                    continue;
+                }
+
                 if is_project_layer
                     && project_layer_env_expansion_is_sensitive(key.as_ref())
-                    && (contains_active_env_interpolation(&setting.key)
-                        || contains_active_env_interpolation(raw_value.value.as_ref()))
+                    && (key_has_env || contains_active_env_interpolation(raw_value.value.as_ref()))
                 {
-                    let key = shown_key(&diagnostic_key, raw_value.assigned);
-                    cfg.push_security_warning(source_label, || {
-                        format!(
+                    let shown = shown_key(&diagnostic_key, raw_value.assigned);
+                    if key_has_env || is_registry_routing_key(key.as_ref()) {
+                        let message = format!(
                             "{source_label}:{}: env expansion in project-local .npmrc for {} refused: \
-                             move this registry/auth/TLS setting to user config or use registry-scoped auth",
+                             set registries statically in .npmrc, in ~/.npmrc, or via NPM_CONFIG_REGISTRY",
                             raw_value.line,
-                            quoted_or(key.as_deref(), "this key"),
+                            quoted_or(shown.as_deref(), "this key"),
+                        );
+                        cfg.push_security_warning(source_label, || message.clone());
+                        cfg.push_error(source_label, || message);
+                        continue;
+                    }
+
+                    if is_credential_key {
+                        if let Some((origin_part, _attr)) = split_scoped_key(key.as_ref())
+                            && let Some(var_name) = pure_env_ref
+                            && let Some(scope) = AuthScope::from_npmrc_scope(origin_part)
+                        {
+                            if !is_allowed_project_npmrc_auth_var(var_name) {
+                                let message = format!(
+                                    "{source_label}:{}: env variable '${{{var_name}}}' is not allowed for credentials in project-local .npmrc: \
+                                     use a registry token variable (such as NPM_TOKEN, NODE_AUTH_TOKEN, GITHUB_TOKEN, or *_REGISTRY_TOKEN) or move this line to ~/.npmrc",
+                                    raw_value.line,
+                                );
+                                cfg.push_security_warning(source_label, || message.clone());
+                                cfg.push_error(source_label, || message);
+                                continue;
+                            }
+                            if !is_trusted_project_auth_scope(&scope, var_name, trusted_scopes) {
+                                let message = format!(
+                                    "{source_label}:{}: refusing to send '${{{var_name}}}' from project-local .npmrc to untrusted registry scope '{scope}': \
+                                     add the registry URL to LPM_TRUSTED_REGISTRIES, set NPM_CONFIG_REGISTRY, or configure auth in ~/.npmrc",
+                                    raw_value.line,
+                                );
+                                cfg.push_security_warning(source_label, || message.clone());
+                                cfg.push_error(source_label, || message);
+                                continue;
+                            }
+                        } else {
+                            let message = format!(
+                                "{source_label}:{}: env expansion in project-local .npmrc for {} refused: \
+                                 use a pure registry-scoped '${{NPM_TOKEN}}' reference or move this credential to ~/.npmrc",
+                                raw_value.line,
+                                quoted_or(shown.as_deref(), "this key"),
+                            );
+                            cfg.push_security_warning(source_label, || message.clone());
+                            cfg.push_error(source_label, || message);
+                            continue;
+                        }
+                    } else {
+                        cfg.push_security_warning(source_label, || {
+                            format!(
+                                "{source_label}:{}: env expansion in project-local .npmrc for {} refused: \
+                                 move this TLS or proxy setting to ~/.npmrc",
+                                raw_value.line,
+                                quoted_or(shown.as_deref(), "this key"),
+                            )
+                        });
+                        continue;
+                    }
+                }
+
+                // Do not materialize an unset `${VAR}` as a literal bearer token
+                // on project layers or non-owner-only user layers, which would
+                // shadow valid user credentials and send `Bearer ${NPM_TOKEN}`.
+                if is_credential_key
+                    && (is_project_layer
+                        || matches!(credential_policy, CredentialPolicy::RefuseLiteral { .. }))
+                    && let Some(var_name) = pure_env_ref
+                    && env_lookup(var_name).as_deref().is_none_or(str::is_empty)
+                {
+                    cfg.push_warning(source_label, || {
+                        format!(
+                            "{source_label}:{}: credential environment variable '${{{var_name}}}' is not set; skipped credential line",
+                            raw_value.line,
                         )
                     });
                     continue;
@@ -346,6 +429,107 @@ fn project_layer_env_expansion_is_sensitive(key: &str) -> bool {
         attr,
         "_authToken" | "_auth" | "_password" | "username" | "cafile" | "certfile" | "keyfile"
     )
+}
+
+fn is_registry_routing_key(key: &str) -> bool {
+    key == "registry" || (key.starts_with('@') && key.ends_with(":registry"))
+}
+
+fn extract_pure_env_ref(raw_value: &str) -> Option<&str> {
+    let inner = raw_value.strip_prefix("${")?.strip_suffix('}')?;
+    let name = inner.strip_suffix('?').unwrap_or(inner);
+    if name.is_empty()
+        || name
+            .bytes()
+            .any(|b| matches!(b, b'$' | b'{' | b'}' | b'\\' | b'?'))
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn is_allowed_project_npmrc_auth_var(var_name: &str) -> bool {
+    if matches!(
+        var_name,
+        "NPM_TOKEN"
+            | "NODE_AUTH_TOKEN"
+            | "NPM_AUTH_TOKEN"
+            | "GITHUB_TOKEN"
+            | "GH_TOKEN"
+            | "JSR_TOKEN"
+            | "CI_JOB_TOKEN"
+            | "GITLAB_TOKEN"
+            | "LPM_TOKEN"
+            | "LPM_REGISTRY_TOKEN"
+            | "NPM_USERNAME"
+            | "NPM_PASSWORD"
+            | "NPM_AUTH"
+    ) {
+        return true;
+    }
+    let valid_chars = var_name
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if !valid_chars {
+        return false;
+    }
+    [
+        "_NPM_TOKEN",
+        "_REGISTRY_TOKEN",
+        "_NPM_AUTH_TOKEN",
+        "_NPM_AUTH",
+        "_NPM_PASSWORD",
+        "_NPM_USERNAME",
+    ]
+    .iter()
+    .any(|suffix| var_name.len() > suffix.len() && var_name.ends_with(suffix))
+}
+
+fn is_trusted_project_auth_scope(
+    scope: &AuthScope,
+    var_name: &str,
+    trusted_scopes: &TrustedProjectAuthScopes,
+) -> bool {
+    // Enforce canonical public registry variable allowlists BEFORE general
+    // trusted-scope matching so a user's `~/.npmrc` entry for npmjs cannot
+    // authorize a repo to exfiltrate `GITHUB_TOKEN` or arbitrary suffix tokens
+    // to `registry.npmjs.org`.
+    if scope.origin.port.is_none() {
+        match scope.origin.host_lower.as_str() {
+            "registry.npmjs.org" => {
+                return matches!(
+                    var_name,
+                    "NPM_TOKEN"
+                        | "NODE_AUTH_TOKEN"
+                        | "NPM_AUTH_TOKEN"
+                        | "NPM_USERNAME"
+                        | "NPM_PASSWORD"
+                        | "NPM_AUTH"
+                );
+            }
+            "npm.pkg.github.com" => {
+                return matches!(
+                    var_name,
+                    "NODE_AUTH_TOKEN"
+                        | "GITHUB_TOKEN"
+                        | "GH_TOKEN"
+                        | "NPM_TOKEN"
+                        | "NPM_AUTH_TOKEN"
+                );
+            }
+            "registry.lpm.dev" | "lpm.dev" => {
+                return matches!(
+                    var_name,
+                    "LPM_TOKEN" | "LPM_REGISTRY_TOKEN" | "NPM_TOKEN" | "NODE_AUTH_TOKEN"
+                );
+            }
+            "npm.jsr.io" => {
+                return matches!(var_name, "JSR_TOKEN" | "NPM_TOKEN" | "NODE_AUTH_TOKEN");
+            }
+            _ => {}
+        }
+    }
+    trusted_scopes.allows(scope, var_name)
 }
 
 fn is_unscoped_legacy_auth_key(key: &str) -> bool {
