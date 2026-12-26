@@ -105,6 +105,9 @@ pub(crate) struct ManifestCore {
     peers: Box<[PeerRecord]>,
     signatures: Box<[SignatureRecord]>,
     extension_conflicts: Box<[(u32, StringId)]>,
+    /// Sorted version IDs marked deprecated in registry metadata.
+    /// Empty (zero heap allocation) for packages with no deprecated versions.
+    deprecated_versions: Box<[u32]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +239,7 @@ pub(super) struct ManifestCacheBuilder {
 struct StagedVersion {
     version: NpmVersion,
     record: VersionRecord,
+    deprecated: bool,
     published_at: Option<String>,
     published_at_unix: Option<i64>,
     platform: Option<PlatformMeta>,
@@ -402,7 +406,17 @@ impl ManifestCore {
             peers: Box::default(),
             signatures: Box::default(),
             extension_conflicts: Box::default(),
+            deprecated_versions: Box::default(),
         }
+    }
+
+    #[inline]
+    fn is_deprecated_id(&self, version: usize) -> bool {
+        !self.deprecated_versions.is_empty()
+            && self
+                .deprecated_versions
+                .binary_search(&(version as u32))
+                .is_ok()
     }
 
     fn version_id(&self, version: &str) -> Option<usize> {
@@ -1178,6 +1192,37 @@ impl CachedPackageInfo {
             .collect()
     }
 
+    /// Returns whether any version in this package's cached metadata is marked
+    /// deprecated by the registry.
+    #[inline]
+    pub fn has_deprecated_versions(&self) -> bool {
+        !self.core.deprecated_versions.is_empty()
+    }
+
+    /// Returns whether `version` is marked deprecated in registry metadata.
+    #[inline]
+    pub fn is_version_deprecated(&self, version: &NpmVersion) -> bool {
+        if self.core.deprecated_versions.is_empty() {
+            return false;
+        }
+        self.version_id_for(version)
+            .is_some_and(|id| self.core.is_deprecated_id(id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_version_deprecated_for_test(&mut self, version: &NpmVersion) {
+        let Some(id) = self.version_id_for(version) else {
+            return;
+        };
+        let core = Arc::make_mut(&mut self.core);
+        let mut list = core.deprecated_versions.to_vec();
+        let id = id as u32;
+        if let Err(pos) = list.binary_search(&id) {
+            list.insert(pos, id);
+            core.deprecated_versions = list.into_boxed_slice();
+        }
+    }
+
     /// Returns whether the retained authoritative latest manifest satisfies this
     /// range. Callers must separately enforce release-age and trust policies.
     #[inline]
@@ -1188,6 +1233,9 @@ impl CachedPackageInfo {
                 self.latest_version.as_ref() == Some(latest)
                     && self.contains_version(latest)
                     && self.range_satisfies(range, latest)
+                    && (range.dist_tag().is_some()
+                        || range.exact_version_ref().is_some()
+                        || !self.is_version_deprecated(latest))
             })
     }
 
@@ -1207,14 +1255,24 @@ impl CachedPackageInfo {
         if let Some(exact) = range.exact_version_ref() {
             return !self.contains_version(exact);
         }
-        !self.covered_ranges.contains(range.raw())
-            || !range
-                .narrow_descending_with_dist_tag(
-                    &self.versions,
-                    self.tagged_version_for_range(range),
-                )
+        let matching_slice = range
+            .narrow_descending_with_dist_tag(&self.versions, self.tagged_version_for_range(range));
+        if !self.covered_ranges.contains(range.raw())
+            || !matching_slice
                 .iter()
                 .any(|version| self.range_satisfies(range, version))
+        {
+            return true;
+        }
+        if self.has_deprecated_versions()
+            && range.dist_tag().is_none()
+            && !matching_slice.iter().any(|version| {
+                self.range_satisfies(range, version) && !self.is_version_deprecated(version)
+            })
+        {
+            return true;
+        }
+        false
     }
 
     pub fn workspace_version_satisfies(&self, range: &NpmRange) -> bool {
@@ -1905,6 +1963,7 @@ impl CachedPackageInfo {
             peers: peers.into_boxed_slice(),
             signatures: self.core.signatures.clone(),
             extension_conflicts: extension_conflicts.into_boxed_slice(),
+            deprecated_versions: self.core.deprecated_versions.clone(),
         }))
     }
 }
@@ -2095,6 +2154,7 @@ impl ManifestCacheBuilder {
                 unpacked_size: manifest.dist.unpacked_size,
                 signatures,
             },
+            deprecated: false,
             published_at: manifest.dist.published_at,
             published_at_unix: manifest.dist.published_at_unix,
             platform: manifest.platform,
@@ -2295,6 +2355,8 @@ impl ManifestCacheBuilder {
         let integrity_id = integrity.map(|value| self.strings.push_unique(value));
         let unpacked_size = ver_meta.dist.as_ref().and_then(|dist| dist.unpacked_size);
 
+        let deprecated = ver_meta.is_deprecated();
+
         self.versions.push(StagedVersion {
             version,
             record: VersionRecord {
@@ -2307,6 +2369,7 @@ impl ManifestCacheBuilder {
                 unpacked_size,
                 signatures,
             },
+            deprecated,
             published_at,
             published_at_unix,
             platform,
@@ -2330,6 +2393,7 @@ impl ManifestCacheBuilder {
             integrity,
             unpacked_size,
             sig_source,
+            deprecated,
             published_at,
             published_at_unix,
             platform,
@@ -2350,6 +2414,7 @@ impl ManifestCacheBuilder {
                     optional_pool_value(&ex.core.strings, rec.integrity),
                     rec.unpacked_size,
                     (ex, ex_id),
+                    ex.core.is_deprecated_id(ex_id),
                     rel.map(|r| ex.release.strings.get(r.published_at).to_owned()),
                     rel.and_then(|r| r.published_at_unix),
                     ex.platform_by_id(ex_id),
@@ -2371,6 +2436,7 @@ impl ManifestCacheBuilder {
                     optional_pool_value(&inc.core.strings, rec.integrity),
                     rec.unpacked_size,
                     (inc, inc_id),
+                    inc.core.is_deprecated_id(inc_id),
                     rel.map(|r| inc.release.strings.get(r.published_at).to_owned()),
                     rel.and_then(|r| r.published_at_unix),
                     inc.platform_by_id(inc_id),
@@ -2424,6 +2490,7 @@ impl ManifestCacheBuilder {
                         .or_else(|| optional_pool_value(&ex.core.strings, ex_rec.integrity)),
                     inc_rec.unpacked_size.or(ex_rec.unpacked_size),
                     sig_source,
+                    inc.core.is_deprecated_id(inc_id),
                     published_at,
                     published_at_unix,
                     platform,
@@ -2498,6 +2565,7 @@ impl ManifestCacheBuilder {
                 unpacked_size,
                 signatures,
             },
+            deprecated,
             published_at,
             published_at_unix,
             platform,
@@ -2514,12 +2582,16 @@ impl ManifestCacheBuilder {
         let version_count = self.versions.len();
         let mut versions = Vec::with_capacity(version_count);
         let mut version_records = Vec::with_capacity(version_count);
+        let mut deprecated_versions = Vec::new();
         let mut release_inputs = Vec::new();
         let mut platform_inputs = Vec::new();
         let mut trust = Vec::new();
         for (version_id, staged) in self.versions.into_iter().enumerate() {
             versions.push(staged.version);
             version_records.push(staged.record);
+            if staged.deprecated {
+                deprecated_versions.push(version_id as u32);
+            }
             if let Some(published_at) = staged.published_at {
                 release_inputs.push((version_id, published_at, staged.published_at_unix));
             }
@@ -2574,6 +2646,7 @@ impl ManifestCacheBuilder {
                 peers: self.peers.into_boxed_slice(),
                 signatures: self.signatures.into_boxed_slice(),
                 extension_conflicts: Box::default(),
+                deprecated_versions: deprecated_versions.into_boxed_slice(),
             }),
             release,
             platform,

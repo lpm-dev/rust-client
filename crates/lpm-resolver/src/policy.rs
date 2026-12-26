@@ -284,6 +284,23 @@ impl PreferredVersionSet {
         }
         Some(Self::new(versions))
     }
+
+    /// Return a new set with `excluded` packages removed, or `None` when none
+    /// of them are present (avoiding a map clone).
+    pub fn without_packages(&self, excluded: &HashSet<CanonicalKey>) -> Option<Self> {
+        if excluded.is_empty()
+            || !excluded
+                .iter()
+                .any(|canonical| self.versions.contains_key(canonical))
+        {
+            return None;
+        }
+        let mut versions = self.versions.clone();
+        for canonical in excluded {
+            versions.remove(canonical);
+        }
+        Some(Self::new(versions))
+    }
 }
 
 #[derive(Debug, Clone)]

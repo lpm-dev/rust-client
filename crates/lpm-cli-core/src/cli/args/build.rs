@@ -291,6 +291,9 @@ pub(crate) struct TestArgs {
     /// Skip checking whether installed dependencies are up to date before running tests.
     #[arg(long)]
     pub(crate) no_verify_deps: bool,
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long)]
+    pub(crate) scrub_env: bool,
     /// Limit concurrently running workspace packages.
     #[arg(
         long = "workspace-concurrency",
@@ -591,6 +594,10 @@ pub(crate) struct DevArgs {
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
     #[arg(long)]
     pub(crate) no_env_check: bool,
+
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long)]
+    pub(crate) scrub_env: bool,
 
     /// Require auth token to access the tunnel URL.
     /// Generates a random token per session and prints it in the tunnel banner.

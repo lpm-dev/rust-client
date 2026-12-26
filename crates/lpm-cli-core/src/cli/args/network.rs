@@ -108,6 +108,10 @@ pub(crate) struct RunArgs {
     #[arg(long, requires = "scripts")]
     pub(crate) no_verify_deps: bool,
 
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long, requires = "scripts")]
+    pub(crate) scrub_env: bool,
+
     /// Re-run on file changes.
     #[arg(long, conflicts_with = "workspace_selection", requires = "scripts")]
     pub(crate) watch: bool,
@@ -130,6 +134,10 @@ pub(crate) struct ExecArgs {
     /// Skip checking whether installed dependencies are up to date before executing.
     #[arg(long)]
     pub(crate) no_verify_deps: bool,
+
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long)]
+    pub(crate) scrub_env: bool,
 
     /// Project-local binary to execute.
     #[arg(value_parser = super::parsers::parse_local_bin_name)]
@@ -156,6 +164,10 @@ pub(crate) struct RunFileArgs {
     /// Skip checking whether installed dependencies are up to date before executing.
     #[arg(long)]
     pub(crate) no_verify_deps: bool,
+
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long)]
+    pub(crate) scrub_env: bool,
 
     /// Disable LPM's TypeScript runtime preload and child Node propagation.
     #[arg(long = "plain-node", alias = "no-augment")]

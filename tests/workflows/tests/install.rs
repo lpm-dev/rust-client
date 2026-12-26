@@ -23378,3 +23378,126 @@ async fn adding_a_package_records_optional_dependency_slots_on_the_rows_an_older
         "the recorded slot leaves the optional child out"
     );
 }
+
+#[tokio::test]
+async fn install_keeps_locked_version_when_manifest_range_is_edited_and_update_upgrades_it() {
+    let project = TempProject::empty(
+        r#"{"name":"keep-locked","version":"1.0.0","dependencies":{"keep-pkg":"1.0.0"}}"#,
+    );
+    let mock = MockRegistry::start().await;
+    let t100 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "keep-pkg", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let t110 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "keep-pkg", "version": "1.1.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.1.0';\n")],
+    );
+    mock.with_full_package_metadata(
+        "keep-pkg",
+        "1.1.0",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(t100)),
+            ("1.1.0", serde_json::json!({}), Some(t110)),
+        ],
+    )
+    .await;
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+    let lock1 = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    assert_eq!(lock1.find_package("keep-pkg").unwrap().version, "1.0.0");
+
+    // Widen range in package.json while 1.0.0 still satisfies it -> must keep 1.0.0.
+    project.write_file(
+        "package.json",
+        r#"{"name":"keep-locked","version":"1.0.0","dependencies":{"keep-pkg":"^1.0.0"}}"#,
+    );
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+    let lock2 = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    assert_eq!(
+        lock2.find_package("keep-pkg").unwrap().version,
+        "1.0.0",
+        "widening a range that still matches the locked version must keep 1.0.0"
+    );
+
+    // Explicit --update must upgrade to 1.1.0.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--update",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let lock3 = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    assert_eq!(
+        lock3.find_package("keep-pkg").unwrap().version,
+        "1.1.0",
+        "--update must ignore locked version preference and resolve latest in range"
+    );
+}
+
+#[tokio::test]
+async fn install_prefers_non_deprecated_version_on_fresh_range_resolution() {
+    let project = TempProject::empty(
+        r#"{"name":"dep-pref","version":"1.0.0","dependencies":{"dep-pkg":"^1.0.0"}}"#,
+    );
+    let mock = MockRegistry::start().await;
+    let t100 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "dep-pkg", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let t110 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "dep-pkg", "version": "1.1.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.1.0';\n")],
+    );
+    let sri_100 = lpm_store::compute_sri_hash(&t100);
+    let sri_110 = lpm_store::compute_sri_hash(&t110);
+    let metadata = serde_json::json!({
+        "name": "dep-pkg",
+        "dist-tags": { "latest": "1.1.0" },
+        "versions": {
+            "1.0.0": {
+                "name": "dep-pkg",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{}{}", mock.url(), MockRegistry::tarball_path("dep-pkg", "1.0.0")),
+                    "integrity": sri_100
+                }
+            },
+            "1.1.0": {
+                "name": "dep-pkg",
+                "version": "1.1.0",
+                "deprecated": "broken release; use 1.0.0",
+                "dist": {
+                    "tarball": format!("{}{}", mock.url(), MockRegistry::tarball_path("dep-pkg", "1.1.0")),
+                    "integrity": sri_110
+                }
+            }
+        }
+    });
+    mock.with_package_metadata_and_tarballs(
+        "dep-pkg",
+        metadata,
+        &[("1.0.0", t100), ("1.1.0", t110)],
+    )
+    .await;
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+    let lock = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    assert_eq!(
+        lock.find_package("dep-pkg").unwrap().version,
+        "1.0.0",
+        "fresh range resolution must prefer non-deprecated 1.0.0 over deprecated latest 1.1.0"
+    );
+}

@@ -20,7 +20,34 @@ use std::process::{Command, ExitStatus, Stdio};
 
 use crate::dev_endpoint::DevEndpoint;
 
-pub(crate) use lpm_common::child_env::{inherited_env_is_stripped, strip_inherited_env_hooks};
+use lpm_common::child_env::ChildEnvPolicy;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static STRICT_SCRUB_ENV: AtomicBool = AtomicBool::new(false);
+
+/// Returns the active inherited-env policy for project commands (`lpm run`,
+/// `lpm exec`, `lpm test`, `lpm dev`).
+pub fn active_child_env_policy() -> ChildEnvPolicy {
+    if STRICT_SCRUB_ENV.load(Ordering::Relaxed) {
+        ChildEnvPolicy::StrictScrub
+    } else {
+        ChildEnvPolicy::ProjectCommand
+    }
+}
+
+/// Enable or disable strict inherited-env scrubbing (`--scrub-env`) for
+/// project commands in this process.
+pub fn set_strict_scrub_env(strict: bool) {
+    STRICT_SCRUB_ENV.store(strict, Ordering::Relaxed);
+}
+
+pub(crate) fn inherited_env_is_stripped(name: &str) -> bool {
+    lpm_common::child_env::inherited_env_is_stripped_with_policy(name, active_child_env_policy())
+}
+
+pub(crate) fn strip_inherited_env_hooks(cmd: &mut Command) {
+    lpm_common::child_env::strip_inherited_env_with_policy(cmd, active_child_env_policy());
+}
 
 /// Return inherited environment variables that a script child can observe.
 ///
@@ -28,8 +55,11 @@ pub(crate) use lpm_common::child_env::{inherited_env_is_stripped, strip_inherite
 /// inherited values after the scrub. Entries keep their exact bytes, which
 /// need not be valid UTF-8.
 pub fn inherited_child_env() -> HashMap<std::ffi::OsString, std::ffi::OsString> {
+    let policy = active_child_env_policy();
     std::env::vars_os()
-        .filter(|(key, _)| !lpm_common::child_env::inherited_env_key_is_stripped(key))
+        .filter(|(key, _)| {
+            !lpm_common::child_env::inherited_env_key_is_stripped_with_policy(key, policy)
+        })
         .collect()
 }
 
@@ -1976,7 +2006,9 @@ mod tests {
             return;
         }
 
+        set_strict_scrub_env(true);
         let inherited = inherited_child_env();
+        set_strict_scrub_env(false);
 
         assert!(
             !inherited
@@ -3256,37 +3288,27 @@ mod tests {
         assert_eq!(receiver.try_iter().count(), 1);
     }
 
-    /// Each `spawn_shell` invocation must NOT inherit a parent
-    /// `LD_PRELOAD` / `NODE_OPTIONS` / `LPM_TOKEN` value into the
-    /// `sh -c` child.
-    ///
-    /// Cross-platform shape: we set the env vars on the calling
-    /// process, spawn a shell that prints them, and assert the
-    /// child saw nothing. Uses Unix shell builtins because the
-    /// `#[cfg(windows)]` shape would need a different printer; the
-    /// scrub itself is platform-agnostic (`Command::env_remove`).
+    /// Each `spawn_shell` invocation strips publish/auth credentials and
+    /// dynamic loader hooks under the default ProjectCommand policy while
+    /// passing caller `NODE_OPTIONS` and app-level `*_SECRET` variables.
     #[cfg(unix)]
     #[test]
     fn spawn_shell_strips_inherited_credential_and_hijack_env() {
         let dir = tempfile::tempdir().unwrap();
         let path = std::env::var("PATH").unwrap_or_default();
         let envs = empty_envs();
-        // A `_SECRET`-suffix sentinel proves the suffix-shape scrub
-        // also runs (not just the named-list scrub).
-        let suffix_secret_name = format!("TEST_{}_SECRET", std::process::id());
+        let app_secret_name = format!("TEST_{}_SECRET", std::process::id());
         unsafe {
             std::env::set_var("LD_PRELOAD", "/dev/null/evil.so");
-            std::env::set_var("NODE_OPTIONS", "--require=/dev/null/evil");
+            std::env::set_var("NODE_OPTIONS", "--max-old-space-size=4096");
             std::env::set_var("LPM_TOKEN", "secret-token-value");
             std::env::set_var("CI_JOB_TOKEN", "ci-secret-token-value");
-            std::env::set_var(&suffix_secret_name, "exfil-secret");
-            // Non-stripped sentinel: a generic var that should pass
-            // through so we know the scrub is targeted, not blanket.
+            std::env::set_var(&app_secret_name, "app-secret");
             std::env::set_var("LPM_NONSCRUB_SENTINEL", "kept");
         }
 
         let cmd = format!(
-            r#"echo "LP=${{LD_PRELOAD-unset}} NO=${{NODE_OPTIONS-unset}} TK=${{LPM_TOKEN-unset}} CI=${{CI_JOB_TOKEN-unset}} SE=${{{suffix_secret_name}-unset}} S=${{LPM_NONSCRUB_SENTINEL-unset}}""#
+            r#"echo "LP=${{LD_PRELOAD-unset}} NO=${{NODE_OPTIONS-unset}} TK=${{LPM_TOKEN-unset}} CI=${{CI_JOB_TOKEN-unset}} SE=${{{app_secret_name}-unset}} S=${{LPM_NONSCRUB_SENTINEL-unset}}""#
         );
         let result = spawn_shell_capture(&ShellCommand {
             command: &cmd,
@@ -3296,13 +3318,12 @@ mod tests {
             remove_envs: &[],
         });
 
-        // Clean up our env mutations even if the assertion below fails.
         unsafe {
             std::env::remove_var("LD_PRELOAD");
             std::env::remove_var("NODE_OPTIONS");
             std::env::remove_var("LPM_TOKEN");
             std::env::remove_var("CI_JOB_TOKEN");
-            std::env::remove_var(&suffix_secret_name);
+            std::env::remove_var(&app_secret_name);
             std::env::remove_var("LPM_NONSCRUB_SENTINEL");
         }
 
@@ -3314,8 +3335,8 @@ mod tests {
             result.stdout
         );
         assert!(
-            result.stdout.contains("NO=unset"),
-            "NODE_OPTIONS must NOT reach the child: {}",
+            result.stdout.contains("NO=--max-old-space-size=4096"),
+            "caller NODE_OPTIONS must pass through by default: {}",
             result.stdout
         );
         assert!(
@@ -3325,12 +3346,12 @@ mod tests {
         );
         assert!(
             result.stdout.contains("CI=unset"),
-            "*_TOKEN suffix must NOT reach the child: {}",
+            "CI_JOB_TOKEN must NOT reach the child: {}",
             result.stdout
         );
         assert!(
-            result.stdout.contains("SE=unset"),
-            "*_SECRET suffix must NOT reach the child: {}",
+            result.stdout.contains("SE=app-secret"),
+            "app *_SECRET var must pass through by default: {}",
             result.stdout
         );
         assert!(

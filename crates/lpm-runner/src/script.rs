@@ -3951,12 +3951,21 @@ mod tests {
             .filter_map(|(key, value)| if value.is_none() { key.to_str() } else { None })
             .collect::<Vec<_>>();
 
-        for required in ["LPM_TOKEN", "NODE_OPTIONS", "BASH_ENV", "GIT_SSH_COMMAND"] {
+        for required in [
+            "LPM_TOKEN",
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES",
+        ] {
             assert!(
                 stripped.contains(&required),
                 "local-bin exec must strip {required}"
             );
         }
+        assert!(
+            !stripped.contains(&"NODE_OPTIONS"),
+            "local-bin exec passes caller NODE_OPTIONS under default ProjectCommand policy"
+        );
     }
 
     #[test]

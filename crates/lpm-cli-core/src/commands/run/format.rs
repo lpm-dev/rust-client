@@ -612,7 +612,7 @@ fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_j
     let skipped = results.iter().filter(|r| r.skipped).count();
     let cached = results.iter().filter(|r| r.cached).count();
 
-    serde_json::json!({
+    let mut json = serde_json::json!({
         "success": failed == 0,
         "tasks": tasks,
         "total": results.len(),
@@ -621,7 +621,14 @@ fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_j
         "skipped": skipped,
         "cached": cached,
         "duration_ms": elapsed.as_millis() as u64,
-    })
+    });
+    let stripped_env = lpm_common::child_env::stripped_inherited_env_names_for_policy(
+        lpm_runner::shell::active_child_env_policy(),
+    );
+    if !stripped_env.is_empty() {
+        json["stripped_env"] = serde_json::json!(stripped_env);
+    }
+    json
 }
 
 pub(super) fn task_failure(error: &LpmError) -> (Option<i32>, Option<String>) {
