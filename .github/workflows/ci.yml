@@ -259,7 +259,7 @@ jobs:
         run: cargo metadata --locked --manifest-path fuzz/Cargo.toml --format-version=1 > /dev/null
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.22.2
           fallback: none
@@ -496,7 +496,7 @@ jobs:
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
 
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
 
@@ -560,7 +560,7 @@ jobs:
           bash scripts/ci/with-unlocked-gnome-keyring.sh cargo test --locked -p lpm-keyring --test keyring3_compatibility -- --ignored --test-threads=1
 
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
 
@@ -721,7 +721,7 @@ jobs:
         run: bash scripts/ci/install-apt-packages.sh pkg-config libdbus-1-dev
 
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
 
