@@ -1663,7 +1663,7 @@ async fn ci_trust_committed_approvals_runs_strict_pinned_script_on_clean_runner_
         .expect("manifest_hash must be present")
         .to_string();
     assert!(manifest_hash.starts_with("sha256:"));
-    let mut redacted_sync = sync_json.clone();
+    let mut redacted_sync = sync_json;
     redacted_sync["manifest_hash"] = serde_json::json!("[sha256]");
     if let Some(entries) = redacted_sync["entries"].as_array_mut() {
         for entry in entries {
@@ -1698,8 +1698,12 @@ async fn ci_trust_committed_approvals_runs_strict_pinned_script_on_clean_runner_
         String::from_utf8_lossy(&mismatched.stderr)
     );
 
-    // 4. Clean CI runner with matching --trust-manifest-hash succeeds WITHOUT keyring or workstation state.
-    let clean_ci = lpm_with_registry(&ci_project, &mock.url())
+    // 4. Fresh clean CI runner with matching --trust-manifest-hash succeeds WITHOUT keyring or workstation state,
+    //    and actually executes the approved sandboxed postinstall script.
+    let clean_ci_project =
+        TempProject::empty(&serde_json::to_string_pretty(&committed_manifest).unwrap());
+    clean_ci_project.write_file("lpm.lock", &lockfile_contents);
+    let clean_ci = lpm_with_registry(&clean_ci_project, &mock.url())
         .env("CI", "true")
         .env_remove("LPM_FORCE_FILE_VAULT")
         .env_remove("LPM_FORCE_FILE_AUTH")
@@ -1719,7 +1723,14 @@ async fn ci_trust_committed_approvals_runs_strict_pinned_script_on_clean_runner_
         String::from_utf8_lossy(&clean_ci.stderr),
     );
     assert!(
-        !ci_project
+        clean_ci_project
+            .path()
+            .join("node_modules/ci-native-probe/.ci-script-ran")
+            .exists(),
+        "approved postinstall script must have executed during clean CI --auto-build"
+    );
+    assert!(
+        !clean_ci_project
             .home()
             .join(".lpm")
             .join("security/projects")
@@ -1727,16 +1738,12 @@ async fn ci_trust_committed_approvals_runs_strict_pinned_script_on_clean_runner_
         "clean CI runner must not create workstation signed project approval files"
     );
 
-    // 5. Initialized workstation MUST block `--trust-committed-approvals` unless unlocked.
+    // 5. Initialized workstation MUST block `--trust-committed-approvals` unless unlocked
+    //    (using approval-bearing state, even if LPM_HOME is pointed at a fresh temp dir).
     let workstation =
         TempProject::empty(&serde_json::to_string_pretty(&committed_manifest).unwrap());
     workstation.write_file("lpm.lock", &lockfile_contents);
-    std::fs::create_dir_all(workstation.home().join(".lpm").join("security")).unwrap();
-    std::fs::write(
-        workstation.home().join(".lpm").join("security/audit.jsonl"),
-        "{\"payload\":{\"event\":\"seed\"},\"signature\":\"00\"}\n",
-    )
-    .unwrap();
+    write_signed_unlock(&workstation, &["cooldown-bypass"]);
     let blocked_workstation = lpm_with_registry(&workstation, &mock.url())
         .args([
             "--json",
@@ -1758,5 +1765,128 @@ async fn ci_trust_committed_approvals_runs_strict_pinned_script_on_clean_runner_
             .unwrap_or_default()
             .contains("initialized workstation"),
         "expected initialized workstation error, got: {ws_err}"
+    );
+
+    let fake_lpm_home = tempfile::tempdir().unwrap();
+    let bypass_attempt = lpm_with_registry(&workstation, &mock.url())
+        .env("LPM_HOME", fake_lpm_home.path())
+        .args([
+            "--json",
+            "ci",
+            "--trust-committed-approvals",
+            "--trust-manifest-hash",
+            &manifest_hash,
+        ])
+        .output()
+        .expect("run lpm ci --trust-committed-approvals with overridden LPM_HOME");
+    assert!(
+        !bypass_attempt.status.success(),
+        "overriding LPM_HOME must not bypass initialized-workstation check"
+    );
+    assertions::assert_security_approval_required(&bypass_attempt);
+
+    // 6. Workspace root `lpm ci --trust-committed-approvals --auto-build` propagates the
+    //    committed-approval scope to spawned workspace members and executes approved scripts.
+    let ws_seed = TempProject::empty(
+        r#"{
+  "name": "ci-ws-root",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    ws_seed.write_file(
+        "packages/app/package.json",
+        r#"{
+  "name": "@ws/app",
+  "version": "1.0.0",
+  "dependencies": {
+    "ci-native-probe": "1.0.0"
+  }
+}"#,
+    );
+    let ws_seed_out = lpm_with_registry(&ws_seed, &mock.url())
+        .args(["install"])
+        .output()
+        .expect("seed workspace lockfile");
+    assert!(
+        ws_seed_out.status.success(),
+        "workspace seed install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ws_seed_out.stdout),
+        String::from_utf8_lossy(&ws_seed_out.stderr),
+    );
+    let ws_lock = ws_seed.read_file("lpm.lock");
+
+    let ws_ci = TempProject::empty(
+        r#"{
+  "name": "ci-ws-root",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    ws_ci.write_file(
+        "packages/app/package.json",
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "dependencies": {
+                "ci-native-probe": "1.0.0"
+            },
+            "lpm": {
+                "trustedDependencies": {
+                    "ci-native-probe@1.0.0": {
+                        "integrity": integrity,
+                        "scriptHash": script_hash
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    ws_ci.write_file("lpm.lock", &ws_lock);
+
+    let ws_sync_dry = lpm(&ws_ci)
+        .args(["--json", "approve-scripts", "--sync-committed", "--dry-run"])
+        .output()
+        .expect("compute workspace manifest hash via --sync-committed --dry-run");
+    assert!(
+        ws_sync_dry.status.success(),
+        "workspace --sync-committed --dry-run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ws_sync_dry.stdout),
+        String::from_utf8_lossy(&ws_sync_dry.stderr),
+    );
+    let ws_sync_json: serde_json::Value =
+        serde_json::from_str(&strip_ansi(&String::from_utf8_lossy(&ws_sync_dry.stdout))).unwrap();
+    let ws_manifest_hash = ws_sync_json["manifest_hash"]
+        .as_str()
+        .expect("workspace manifest_hash")
+        .to_string();
+
+    let ws_ci_out = lpm_with_registry(&ws_ci, &mock.url())
+        .env("CI", "true")
+        .env_remove("LPM_FORCE_FILE_VAULT")
+        .env_remove("LPM_FORCE_FILE_AUTH")
+        .args([
+            "ci",
+            "--trust-committed-approvals",
+            "--trust-manifest-hash",
+            &ws_manifest_hash,
+            "--auto-build",
+        ])
+        .output()
+        .expect("run workspace lpm ci --trust-committed-approvals --auto-build");
+    assert!(
+        ws_ci_out.status.success(),
+        "workspace lpm ci --trust-committed-approvals must succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ws_ci_out.stdout),
+        String::from_utf8_lossy(&ws_ci_out.stderr),
+    );
+    assert!(
+        ws_ci
+            .path()
+            .join("packages/app/node_modules/ci-native-probe/.ci-script-ran")
+            .exists(),
+        "workspace member's approved postinstall script must have executed during clean CI --auto-build"
     );
 }

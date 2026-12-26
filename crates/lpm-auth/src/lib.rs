@@ -461,20 +461,49 @@ fn set_credential_with_keychain_writer_unlocked(
     let previous = credential_authority::read(registry, kind);
 
     if explicit_file_mode {
-        prepare_lpm_home_for_secrets(&lpm_dir()?)?;
-        if let Ok(root) = lpm_common::LpmRoot::from_env() {
-            lpm_common::key_storage::record_sticky_mode(
+        let failed = |file_error: String| {
+            if let Ok(previous) = previous {
+                let restored = match previous {
+                    Some(authority) => credential_authority::set(registry, kind, authority),
+                    None => credential_authority::clear(registry, kind),
+                };
+                if let Err(error) = restored {
+                    tracing::debug!("could not restore the credential's earlier record: {error}");
+                }
+            }
+            format!("encrypted file credential write failed: {file_error}")
+        };
+        if let Err(file_error) = prepare_lpm_home_for_secrets(&lpm_dir()?) {
+            return Err(failed(file_error));
+        }
+        if let Ok(root) = lpm_common::LpmRoot::from_env()
+            && let Err(err) = lpm_common::key_storage::record_sticky_mode(
                 &root,
                 lpm_common::key_storage::KeyStorageMode::File,
-            )?;
+            )
+        {
+            return Err(failed(err));
         }
-        credential_authority::set(
+        if let Err(error) = credential_authority::set(
             registry,
             kind,
             CredentialAuthority::active(CredentialBackend::EncryptedFileFallback, token),
-        )
-        .map_err(|error| format!("failed to record encrypted-file authority: {error}"))?;
-        set_token_in_file(&file_key, token)?;
+        ) {
+            return Err(failed(format!(
+                "failed to record encrypted-file authority: {error}"
+            )));
+        }
+        if let Err(file_error) = set_token_in_file(&file_key, token) {
+            if matches!(
+                probe_token_from_file(&file_key),
+                EncryptedFileCredentialProbe::Found(stored) if stored == token
+            ) {
+                return Err(format!(
+                    "encrypted credential file holds the credential, but may not have been saved durably: {file_error}"
+                ));
+            }
+            return Err(failed(file_error));
+        }
         return Ok(AuthStorageBackend::EncryptedFileFallback);
     }
 
@@ -1358,6 +1387,17 @@ fn get_stored_credential_with_backend_unlocked(
 
     if let (Some(credential), Some(authority)) = (&resolved, authority.as_ref()) {
         complete_pending_keychain_cleanup_unlocked(registry, kind, authority, credential)?;
+    }
+
+    if !force_file_auth()
+        && let Some(credential) = &resolved
+        && credential.backend == AuthStorageBackend::Keychain
+        && let Ok(root) = lpm_common::LpmRoot::from_env()
+    {
+        let _ = lpm_common::key_storage::record_sticky_mode(
+            &root,
+            lpm_common::key_storage::KeyStorageMode::Keyring,
+        );
     }
 
     Ok(resolved)
@@ -2897,7 +2937,7 @@ fn clear_password_from_macos_keychain(service: &str, account: &str) -> Result<()
 }
 
 fn clear_password_from_keychain_account(account: &str) -> Result<(), String> {
-    if use_file_auth_backend().unwrap_or(false) {
+    if force_file_auth() {
         return Ok(());
     }
 

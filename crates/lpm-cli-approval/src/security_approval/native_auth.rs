@@ -26,17 +26,21 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
 fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
     use std::io::IsTerminal as _;
 
-    let file_key_storage = lpm_common::key_storage::use_file_key_storage_checked()
+    let resolved =
+        lpm_common::key_storage::resolve_key_storage().map_err(LpmError::SecurityApprovalStore)?;
+    let file_allowed = lpm_common::key_storage::use_file_key_storage_checked()
         .map_err(LpmError::SecurityApprovalStore)?;
-    let has_graphical_session = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let managed_allows = lpm_common::key_storage::managed_policy_file_key_storage_setting()
+        .map_err(LpmError::SecurityApprovalStore)?
+        == Some(true);
+    let file_key_storage_persisted = file_allowed
+        && (resolved.source == lpm_common::key_storage::KeyStorageSource::Config || managed_allows);
     let pkexec_cmd = linux_native_auth_command(PKEXEC_PATHS);
     let interactive_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let automated = super::helpers::is_automation(false);
 
     if should_use_headless_linux_tty_prompt(
-        file_key_storage,
-        has_graphical_session,
+        file_key_storage_persisted,
         pkexec_cmd.is_ok(),
         interactive_tty,
         automated,
@@ -49,30 +53,38 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
 
 #[cfg(any(target_os = "linux", test))]
 fn should_use_headless_linux_tty_prompt(
-    file_key_storage: bool,
-    has_graphical_session: bool,
+    file_key_storage_persisted: bool,
     has_pkexec: bool,
     interactive_tty: bool,
     automated: bool,
 ) -> bool {
-    file_key_storage && interactive_tty && !automated && (!has_graphical_session || !has_pkexec)
+    file_key_storage_persisted && !has_pkexec && interactive_tty && !automated
 }
 
 #[cfg(target_os = "linux")]
 fn prompt_headless_linux_tty_confirmation(prompt: &str) -> Result<bool, LpmError> {
-    use std::io::Write as _;
+    use std::io::{BufRead as _, Write as _};
 
-    let mut stderr = std::io::stderr().lock();
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|err| {
+            LpmError::NativeApproval(format!(
+                "headless security approval requires a controlling terminal (/dev/tty): {err}"
+            ))
+        })?;
+    let mut writer = &tty;
     writeln!(
-        stderr,
+        writer,
         "LPM security approval (headless file key storage):\n  {prompt}"
     )?;
-    write!(stderr, "Type `yes` to approve (anything else cancels): ")?;
-    stderr.flush()?;
-    drop(stderr);
+    write!(writer, "Type `yes` to approve (anything else cancels): ")?;
+    writer.flush()?;
 
+    let mut reader = std::io::BufReader::new(&tty);
     let mut line = String::new();
-    let bytes = std::io::stdin().read_line(&mut line)?;
+    let bytes = reader.read_line(&mut line)?;
     if bytes == 0 {
         return Ok(false);
     }
@@ -822,30 +834,24 @@ mod headless_linux_tty_tests {
     use super::should_use_headless_linux_tty_prompt;
 
     #[test]
-    fn headless_tty_prompt_requires_explicit_file_key_storage_and_interactive_tty() {
+    fn headless_tty_prompt_requires_persisted_file_key_storage_no_pkexec_and_interactive_tty() {
         assert!(should_use_headless_linux_tty_prompt(
-            true, false, false, true, false
-        ));
-        assert!(should_use_headless_linux_tty_prompt(
-            true, true, false, true, false
-        ));
-        assert!(should_use_headless_linux_tty_prompt(
-            true, false, true, true, false
+            true, false, true, false
         ));
         assert!(
-            !should_use_headless_linux_tty_prompt(false, false, false, true, false),
-            "must never fall back to TTY when key-storage=file is not configured"
+            !should_use_headless_linux_tty_prompt(false, false, true, false),
+            "must never fall back to TTY without persisted key-storage=file"
         );
         assert!(
-            !should_use_headless_linux_tty_prompt(true, true, true, true, false),
-            "desktop session with pkexec should still use pkexec"
+            !should_use_headless_linux_tty_prompt(true, true, true, false),
+            "must never bypass installed pkexec even when DISPLAY is unset"
         );
         assert!(
-            !should_use_headless_linux_tty_prompt(true, false, false, false, false),
+            !should_use_headless_linux_tty_prompt(true, false, false, false),
             "non-TTY stdin/stderr must fail closed"
         );
         assert!(
-            !should_use_headless_linux_tty_prompt(true, false, false, true, true),
+            !should_use_headless_linux_tty_prompt(true, false, true, true),
             "CI/automation mode must fail closed"
         );
     }

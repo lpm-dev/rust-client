@@ -1,5 +1,6 @@
 use super::prelude::*;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 const COMMITTED_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
@@ -8,7 +9,12 @@ pub struct CommittedApprovalScope {
     pub explicit_cli_opt_in: bool,
     pub expected_manifest_hash: Option<String>,
     pub managed_policy_allowed: bool,
-    pub locked_integrities: HashSet<(String, String, String)>,
+    pub locked_integrities: Arc<HashSet<(String, String, String)>>,
+    /// When `Some`, the workspace-wide manifest hash was already validated
+    /// upfront across root + all declared members; individual member checks
+    /// must still validate their own strict entries + lockfile SRI, and only
+    /// project dirs in this set skip per-member hash equality.
+    pub prevalidated_workspace_dirs: Option<Arc<HashSet<PathBuf>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -74,6 +80,17 @@ fn parse_strict_committed_key(key: &str) -> Option<(&str, &str)> {
     if name.is_empty() || version.is_empty() || name.ends_with('/') {
         return None;
     }
+    if version == "*"
+        || version.contains('*')
+        || version.chars().any(char::is_whitespace)
+        || version.starts_with('^')
+        || version.starts_with('~')
+        || version.starts_with('>')
+        || version.starts_with('<')
+        || version.contains('|')
+    {
+        return None;
+    }
     Some((name, version))
 }
 
@@ -81,7 +98,10 @@ fn is_valid_script_hash(raw: &str) -> bool {
     let Some(hex_part) = raw.strip_prefix("sha256-") else {
         return false;
     };
-    hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+    hex_part.len() == 64
+        && hex_part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn validate_strict_entry(
@@ -91,7 +111,7 @@ fn validate_strict_entry(
     let Some((name, version)) = parse_strict_committed_key(key) else {
         return Err(LpmError::Config(format!(
             "committed script approval `{key}` is not pinned to an exact version (`name@version`); \
-             legacy bare-name entries cannot be trusted portably. Re-approve with `lpm approve-scripts` to generate strict hash-pinned bindings."
+             legacy bare-name or range entries cannot be trusted portably. Re-approve with `lpm approve-scripts` to generate strict hash-pinned bindings."
         )));
     };
     let Some(integrity) = entry.integrity.as_deref().filter(|s| !s.trim().is_empty()) else {
@@ -99,11 +119,19 @@ fn validate_strict_entry(
             "committed script approval `{key}` is missing a tarball SRI `integrity` hash and cannot be trusted portably"
         )));
     };
-    lpm_common::Integrity::parse(integrity).map_err(|err| {
+    let parsed_sri = lpm_common::Integrity::parse(integrity).map_err(|err| {
         LpmError::Config(format!(
             "committed script approval `{key}` has an invalid `integrity` hash `{integrity}`: {err}"
         ))
     })?;
+    if matches!(
+        parsed_sri.algorithm,
+        lpm_common::integrity::HashAlgorithm::Sha1
+    ) {
+        return Err(LpmError::Config(format!(
+            "committed script approval `{key}` uses weak `sha1` integrity `{integrity}`; portable committed approvals require `sha256`, `sha384`, or `sha512`"
+        )));
+    }
     let Some(script_hash) = entry
         .script_hash
         .as_deref()
@@ -115,7 +143,7 @@ fn validate_strict_entry(
     };
     if !is_valid_script_hash(script_hash) {
         return Err(LpmError::Config(format!(
-            "committed script approval `{key}` has an invalid `scriptHash` `{script_hash}` (expected `sha256-<64-hex>`)"
+            "committed script approval `{key}` has an invalid `scriptHash` `{script_hash}` (expected `sha256-<64-lowercase-hex>`)"
         )));
     }
     Ok(CommittedApprovalEntry {
@@ -131,6 +159,12 @@ fn validate_strict_entry(
 struct CanonicalCommittedManifest<'a> {
     schema_version: u32,
     trusted_dependencies: BTreeMap<&'a str, CanonicalCommittedEntry<'a>>,
+}
+
+#[derive(Serialize)]
+struct CanonicalWorkspaceCommittedManifest<'a> {
+    schema_version: u32,
+    importers: BTreeMap<&'a str, BTreeMap<&'a str, CanonicalCommittedEntry<'a>>>,
 }
 
 #[derive(Serialize)]
@@ -166,6 +200,46 @@ fn hash_committed_entries(entries: &[CommittedApprovalEntry]) -> String {
         trusted_dependencies: map,
     };
     let bytes = serde_json::to_vec(&payload).expect("canonical committed manifest serializes");
+    format!("sha256:{}", hex::encode(Sha256::digest(&bytes)))
+}
+
+fn hash_workspace_committed_entries(
+    importers: &BTreeMap<String, Vec<CommittedApprovalEntry>>,
+) -> String {
+    // When only the root (".") has entries, keep the single-project manifest
+    // hash identical so single-package and root-only workspace repos share one format.
+    let non_root_has_entries = importers
+        .iter()
+        .any(|(rel, entries)| rel != "." && !entries.is_empty());
+    if !non_root_has_entries {
+        let root_entries = importers.get(".").map_or(&[][..], Vec::as_slice);
+        return hash_committed_entries(root_entries);
+    }
+
+    let mut canonical_importers: BTreeMap<&str, BTreeMap<&str, CanonicalCommittedEntry<'_>>> =
+        BTreeMap::new();
+    for (rel, entries) in importers {
+        if entries.is_empty() {
+            continue;
+        }
+        let mut map = BTreeMap::new();
+        for entry in entries {
+            map.insert(
+                entry.key.as_str(),
+                CanonicalCommittedEntry {
+                    integrity: entry.integrity.as_str(),
+                    script_hash: entry.script_hash.as_str(),
+                },
+            );
+        }
+        canonical_importers.insert(rel.as_str(), map);
+    }
+    let payload = CanonicalWorkspaceCommittedManifest {
+        schema_version: COMMITTED_MANIFEST_SCHEMA_VERSION,
+        importers: canonical_importers,
+    };
+    let bytes =
+        serde_json::to_vec(&payload).expect("canonical workspace committed manifest serializes");
     format!("sha256:{}", hex::encode(Sha256::digest(&bytes)))
 }
 
@@ -206,12 +280,102 @@ pub fn inspect_project_committed_approvals(
     })
 }
 
+pub fn inspect_workspace_committed_approvals(
+    root_dir: &Path,
+    member_dirs: &[(String, PathBuf)],
+) -> Result<
+    (
+        CommittedApprovalsSummary,
+        Vec<(PathBuf, CommittedApprovalsSummary)>,
+    ),
+    LpmError,
+> {
+    let mut importers: BTreeMap<String, Vec<CommittedApprovalEntry>> = BTreeMap::new();
+    let mut all_entries = Vec::new();
+    let mut per_dir = Vec::new();
+
+    let mut targets: Vec<(String, PathBuf)> = Vec::with_capacity(member_dirs.len() + 1);
+    targets.push((".".to_string(), root_dir.to_path_buf()));
+    targets.extend(member_dirs.iter().cloned());
+
+    for (rel, dir) in targets {
+        let summary = inspect_project_committed_approvals(&dir)?;
+        all_entries.extend(summary.entries.iter().cloned());
+        importers.insert(rel, summary.entries.clone());
+        if !summary.entries.is_empty() {
+            per_dir.push((dir, summary));
+        }
+    }
+
+    let manifest_hash = hash_workspace_committed_entries(&importers);
+    Ok((
+        CommittedApprovalsSummary {
+            manifest_hash,
+            entries: all_entries,
+        },
+        per_dir,
+    ))
+}
+
 pub fn validate_committed_approvals_for_scope(
     project_dir: &Path,
     scope: &CommittedApprovalScope,
 ) -> Result<CommittedApprovalsSummary, LpmError> {
     let current = current_project_policy_state(project_dir)?;
     validate_committed_approvals_state_for_scope(project_dir, &current, scope)
+}
+
+pub fn validate_workspace_committed_approvals_for_scope(
+    root_dir: &Path,
+    member_dirs: &[(String, PathBuf)],
+    scope: &mut CommittedApprovalScope,
+) -> Result<CommittedApprovalsSummary, LpmError> {
+    if let Some(policy) = load_managed_policy()?
+        && policy.trust_committed_approvals == Some(false)
+    {
+        return Err(managed_policy_error(
+            Path::new(&policy.status.path),
+            format!(
+                "forbids portable committed approvals (`{} = false`)",
+                lpm_common::key_storage::TRUST_COMMITTED_APPROVALS_POLICY_KEY
+            ),
+        ));
+    }
+
+    let mut importers: BTreeMap<String, Vec<CommittedApprovalEntry>> = BTreeMap::new();
+    let mut all_entries = Vec::new();
+    let mut validated_dirs = HashSet::new();
+
+    let mut targets: Vec<(String, PathBuf)> = Vec::with_capacity(member_dirs.len() + 1);
+    targets.push((".".to_string(), root_dir.to_path_buf()));
+    targets.extend(member_dirs.iter().cloned());
+
+    let mut per_dir_scope = scope.clone();
+    per_dir_scope.expected_manifest_hash = None;
+
+    for (rel, dir) in &targets {
+        let current = current_project_policy_state(dir)?;
+        let summary = validate_committed_approvals_state_for_scope(dir, &current, &per_dir_scope)?;
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        validated_dirs.insert(canon);
+        all_entries.extend(summary.entries.iter().cloned());
+        importers.insert(rel.clone(), summary.entries);
+    }
+
+    let manifest_hash = hash_workspace_committed_entries(&importers);
+    if let Some(expected) = &scope.expected_manifest_hash
+        && *expected != manifest_hash
+    {
+        return Err(LpmError::Config(format!(
+            "committed approval manifest hash mismatch: expected `{expected}`, computed `{manifest_hash}`"
+        )));
+    }
+
+    scope.prevalidated_workspace_dirs = Some(Arc::new(validated_dirs));
+    Ok(CommittedApprovalsSummary {
+        manifest_hash,
+        entries: all_entries,
+    })
 }
 
 pub(super) fn validate_committed_approvals_state_for_scope(
@@ -237,7 +401,8 @@ pub(super) fn validate_committed_approvals_state_for_scope(
         ));
     }
 
-    if !scope.managed_policy_allowed && super::signed_store::has_existing_signed_security_state()? {
+    if !scope.managed_policy_allowed && super::signed_store::is_workstation_security_initialized()?
+    {
         let approved = load_approved_project_policy_state(project_dir)?;
         let required_scopes = project_policy_required_scopes(current, &approved);
         let already_unlocked = required_scopes.is_empty()
@@ -283,7 +448,16 @@ pub(super) fn validate_committed_approvals_state_for_scope(
     }
 
     let manifest_hash = hash_committed_entries(&entries);
-    if let Some(expected) = &scope.expected_manifest_hash
+    let covered_by_workspace_prevalidation = scope
+        .prevalidated_workspace_dirs
+        .as_ref()
+        .is_some_and(|dirs| {
+            let canon =
+                std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+            dirs.contains(&canon)
+        });
+    if !covered_by_workspace_prevalidation
+        && let Some(expected) = &scope.expected_manifest_hash
         && *expected != manifest_hash
     {
         return Err(LpmError::Config(format!(
@@ -300,10 +474,24 @@ pub(super) fn validate_committed_approvals_state_for_scope(
 pub(super) fn try_authorize_committed_approvals_for_project(
     project_dir: &Path,
     current: &ApprovedProjectPolicyState,
+    already_locally_approved: bool,
 ) -> Result<bool, LpmError> {
     let Some(scope) = current_committed_approval_scope() else {
         return Ok(false);
     };
+    if !scope.explicit_cli_opt_in && scope.managed_policy_allowed {
+        // When only managed policy enables committed approvals (no explicit CLI
+        // flag), preserve existing local approvals and fall back cleanly to the
+        // standard gate if the project uses non-portable forms (e.g. trustedScopes).
+        if already_locally_approved {
+            return Ok(false);
+        }
+        return match validate_committed_approvals_state_for_scope(project_dir, current, &scope) {
+            Ok(_) => Ok(true),
+            Err(LpmError::Config(_)) => Ok(false),
+            Err(err) => Err(err),
+        };
+    }
     validate_committed_approvals_state_for_scope(project_dir, current, &scope)?;
     Ok(true)
 }
@@ -311,6 +499,7 @@ pub(super) fn try_authorize_committed_approvals_for_project(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::security_approval::ensure_project_policy_authorized;
     use crate::security_approval::test_support::with_test_env;
 
     const VALID_SRI: &str = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
@@ -349,7 +538,8 @@ mod tests {
             explicit_cli_opt_in: true,
             expected_manifest_hash: expected_hash,
             managed_policy_allowed: false,
-            locked_integrities: locked,
+            locked_integrities: Arc::new(locked),
+            prevalidated_workspace_dirs: None,
         }
     }
 
@@ -369,7 +559,7 @@ mod tests {
             let validated = validate_committed_approvals_for_scope(&project, &scope).unwrap();
             assert_eq!(validated.manifest_hash, summary.manifest_hash);
             assert!(
-                !super::super::signed_store::has_existing_signed_security_state().unwrap(),
+                !super::super::signed_store::is_workstation_security_initialized().unwrap(),
                 "clean CI runner validation must not create workstation signed state"
             );
         });
@@ -390,7 +580,7 @@ mod tests {
             assert!(err.to_string().contains("manifest hash mismatch"));
 
             let mut wrong_sri_scope = matching_scope(None);
-            wrong_sri_scope.locked_integrities.clear();
+            wrong_sri_scope.locked_integrities = Arc::new(HashSet::new());
             let err =
                 validate_committed_approvals_for_scope(&project, &wrong_sri_scope).unwrap_err();
             assert!(
@@ -401,13 +591,33 @@ mod tests {
     }
 
     #[test]
-    fn committed_approvals_reject_legacy_bare_names_and_trusted_scopes() {
+    fn committed_approvals_reject_legacy_bare_names_wildcards_sha1_and_trusted_scopes() {
         let temp = tempfile::tempdir().unwrap();
         let legacy_proj = temp.path().join("legacy");
         std::fs::create_dir_all(&legacy_proj).unwrap();
         std::fs::write(
             legacy_proj.join("package.json"),
             r#"{"name":"legacy","version":"1.0.0","lpm":{"trustedDependencies":["esbuild"]}}"#,
+        )
+        .unwrap();
+
+        let star_proj = temp.path().join("star");
+        std::fs::create_dir_all(&star_proj).unwrap();
+        std::fs::write(
+            star_proj.join("package.json"),
+            format!(
+                r#"{{"name":"star","version":"1.0.0","lpm":{{"trustedDependencies":{{"esbuild@*":{{"integrity":"{VALID_SRI}","scriptHash":"{VALID_SCRIPT_HASH}"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let sha1_proj = temp.path().join("sha1");
+        std::fs::create_dir_all(&sha1_proj).unwrap();
+        std::fs::write(
+            sha1_proj.join("package.json"),
+            format!(
+                r#"{{"name":"sha1","version":"1.0.0","lpm":{{"trustedDependencies":{{"esbuild@1.0.0":{{"integrity":"sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=","scriptHash":"{VALID_SCRIPT_HASH}"}}}}}}}}"#
+            ),
         )
         .unwrap();
 
@@ -424,6 +634,14 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("not pinned to an exact version"));
 
+            let err = validate_committed_approvals_for_scope(&star_proj, &matching_scope(None))
+                .unwrap_err();
+            assert!(err.to_string().contains("not pinned to an exact version"));
+
+            let err = validate_committed_approvals_for_scope(&sha1_proj, &matching_scope(None))
+                .unwrap_err();
+            assert!(err.to_string().contains("weak `sha1`"));
+
             let err = validate_committed_approvals_for_scope(&scope_proj, &matching_scope(None))
                 .unwrap_err();
             assert!(err.to_string().contains("trustedScopes"));
@@ -438,13 +656,30 @@ mod tests {
         write_strict_manifest(&project);
 
         with_test_env(temp.path(), || {
-            // Simulate an initialized workstation by persisting a default authorized posture.
             persist_authorized_posture(&AuthorizedPosture::default()).unwrap();
 
             let err = validate_committed_approvals_for_scope(&project, &matching_scope(None))
                 .unwrap_err();
             assert_eq!(err.error_code(), "security_approval_required");
             assert!(err.to_string().contains("initialized workstation"));
+        });
+    }
+
+    #[test]
+    fn denied_audit_entry_alone_does_not_block_clean_runner_committed_approvals() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_strict_manifest(&project);
+
+        with_test_env(temp.path(), || {
+            // A prior denied run writes audit.jsonl, but creates no approval-bearing files.
+            let _ = ensure_project_policy_authorized(&project, true, ApprovalSource::ProjectConfig);
+            assert!(
+                !super::super::signed_store::is_workstation_security_initialized().unwrap(),
+                "audit.jsonl alone must not mark a clean runner as an initialized workstation"
+            );
+            validate_committed_approvals_for_scope(&project, &matching_scope(None)).unwrap();
         });
     }
 }

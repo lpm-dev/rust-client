@@ -38,7 +38,6 @@ mod windows_hello_bindings;
 #[cfg(any(test, feature = "test-support"))]
 pub use approval::ensure_runtime_npm_firewall_config_authorized;
 pub use approval::ensure_runtime_npm_firewall_config_authorized_with_effective;
-pub use approval::record_project_trust_candidate_authorized_from_managed_flow;
 #[cfg(any(test, feature = "test-support"))]
 pub use approval::{MIN_AUTO_SWITCH_LPM_VERSION, authorize_package_manager_auto_switch};
 pub use approval::{
@@ -70,12 +69,17 @@ pub use approval::{
     ensure_runtime_trust_policy_excludes_authorized, resolve_runtime_block_exotic_subdeps,
     resolve_runtime_trust_policy, resolve_runtime_trust_policy_ignore_after,
 };
+pub use approval::{
+    record_project_trust_candidate_authorized_from_managed_flow,
+    record_strict_committed_project_approvals,
+};
 pub use committed_approvals::{
     CommittedApprovalEntry, CommittedApprovalScope, CommittedApprovalsSummary,
     canonical_committed_approvals_hash, current_committed_approval_scope,
-    inspect_project_committed_approvals, managed_policy_trusts_committed_approvals,
-    normalize_manifest_hash, scope_committed_approval_options,
-    validate_committed_approvals_for_scope,
+    inspect_project_committed_approvals, inspect_workspace_committed_approvals,
+    managed_policy_trusts_committed_approvals, normalize_manifest_hash,
+    scope_committed_approval_options, validate_committed_approvals_for_scope,
+    validate_workspace_committed_approvals_for_scope,
 };
 pub use firewall_bypass::{
     FirewallBypassAdded, FirewallBypassApproval, FirewallBypassCommit, FirewallBypassRequests,
@@ -114,6 +118,7 @@ pub use project_state::authorized_capability_user_bound;
 pub use signed_store::repair_security_state;
 pub use signed_store::{
     has_existing_keyring_signed_security_state, has_existing_signed_security_state,
+    is_workstation_security_initialized,
 };
 pub use types::ManagedProtectionAction;
 #[allow(unused_imports)]

@@ -2612,7 +2612,10 @@ mod tests {
         assert!(!LpmError::AuthRequired.is_credential_storage_failure());
         assert!(!LpmError::Registry("x".into()).is_credential_storage_failure());
         let help = locked.help().unwrap().to_string();
-        assert!(help.contains("Unlock this computer"), "help: {help}");
+        assert!(
+            help.contains("Unlock your graphical login session"),
+            "help: {help}"
+        );
         assert!(!help.contains("lpm login"), "help: {help}");
     }
 

@@ -455,10 +455,14 @@ fn ensure_project_policy_candidate_authorized(
     json_output: bool,
     source: ApprovalSource,
 ) -> Result<(), LpmError> {
-    if super::committed_approvals::try_authorize_committed_approvals_for_project(
-        project_dir,
-        current,
-    )? {
+    if let Some(scope) = super::committed_approvals::current_committed_approval_scope()
+        && scope.explicit_cli_opt_in
+        && super::committed_approvals::try_authorize_committed_approvals_for_project(
+            project_dir,
+            current,
+            false,
+        )?
+    {
         return Ok(());
     }
 
@@ -471,6 +475,14 @@ fn ensure_project_policy_candidate_authorized(
         return Ok(());
     }
 
+    if super::committed_approvals::try_authorize_committed_approvals_for_project(
+        project_dir,
+        current,
+        false,
+    )? {
+        return Ok(());
+    }
+
     let mut missing_scopes = Vec::new();
     for scope in &required_scopes {
         if !has_active_project_unlock(*scope, project_dir, None, &[])? {
@@ -478,7 +490,8 @@ fn ensure_project_policy_candidate_authorized(
         }
     }
     if !missing_scopes.is_empty() {
-        let syncable_committed = missing_scopes == [ApprovalScope::TrustBulkApprove]
+        let syncable_committed = matches!(source, ApprovalSource::ProjectConfig)
+            && missing_scopes == [ApprovalScope::TrustBulkApprove]
             && super::committed_approvals::all_entries_strictly_hash_pinned(current);
         let message = if syncable_committed {
             "project trust or capability state changed outside an LPM-managed approval flow (committed hash-pinned approvals can be ratified locally with `lpm approve-scripts --sync-committed`, or trusted on clean CI runners with `lpm ci --trust-committed-approvals`)"
@@ -609,6 +622,54 @@ pub fn record_project_scope_candidate_narrowing(
         .detail("removed project lifecycle scope trust"),
     );
     Ok(())
+}
+
+pub fn record_strict_committed_project_approvals(
+    project_dir: &Path,
+    summary: &super::committed_approvals::CommittedApprovalsSummary,
+    json_output: bool,
+    reviewed_by_prompt: bool,
+    source: ApprovalSource,
+) -> Result<(), LpmError> {
+    let mut bindings = BTreeMap::new();
+    for entry in &summary.entries {
+        bindings.insert(
+            entry.key.clone(),
+            crate::trust_snapshot::SnapshotEntry {
+                integrity: Some(entry.integrity.clone()),
+                script_hash: Some(entry.script_hash.clone()),
+            },
+        );
+    }
+    let state = ApprovedProjectPolicyState {
+        schema_version: APPROVED_PROJECT_STATE_SCHEMA_VERSION,
+        updated_at: Timestamp::now(),
+        project_root: canonical_project_root(project_dir),
+        trusted_dependencies: bindings,
+        trusted_scopes: Vec::new(),
+        capability_request_hash: None,
+    };
+    if reviewed_by_prompt {
+        let approved = load_approved_project_policy_state(project_dir)?;
+        let required_scopes = project_policy_required_scopes(&state, &approved);
+        persist_project_policy_state(project_dir, &state)?;
+        record_audit_event(
+            AuditRecord::new(
+                "project-policy-authorized",
+                true,
+                required_scopes
+                    .iter()
+                    .map(|scope| scope.as_str().to_string())
+                    .collect(),
+            )
+            .project_root(canonical_project_root(project_dir))
+            .source(source)
+            .detail("persisted ratified strict committed project approvals"),
+        );
+        Ok(())
+    } else {
+        ensure_project_policy_candidate_authorized(project_dir, &state, json_output, source)
+    }
 }
 
 pub fn record_project_trust_candidate_authorized_from_managed_flow(

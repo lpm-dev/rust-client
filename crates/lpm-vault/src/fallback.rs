@@ -375,11 +375,106 @@ fn read_file_data_key_readonly(
     Ok(Some(decode_fallback_key(&material)?))
 }
 
+const VAULT_KEY_FINGERPRINT_FILE: &str = ".vault-key-fingerprint";
+
+fn read_vault_key_fingerprint(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+) -> Result<Option<String>, String> {
+    let Some(data) = directory.read_regular_file_readonly_capped(
+        VAULT_KEY_FINGERPRINT_FILE,
+        "vault key fingerprint",
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(data)
+        .map_err(|_| "vault key fingerprint is not valid UTF-8".to_owned())?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn write_vault_key_fingerprint(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    key: &[u8; 32],
+) -> Result<(), String> {
+    let fp = lpm_common::key_storage::vault_key_fingerprint(key);
+    directory.write_owner_only_file_durable(
+        VAULT_KEY_FINGERPRINT_FILE,
+        format!("{fp}\n").as_bytes(),
+        "vault key fingerprint",
+    )
+}
+
+fn verify_vault_key_fingerprint(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    key: &[u8; 32],
+    source_label: &str,
+) -> Result<(), String> {
+    if let Some(expected_fp) = read_vault_key_fingerprint(directory)? {
+        let actual_fp = lpm_common::key_storage::vault_key_fingerprint(key);
+        if actual_fp != expected_fp {
+            return Err(format!(
+                "wrong vault key: {source_label} does not match the key previously used for this LPM home's vaults; \
+                 restore the original key instead of running `lpm env repair`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn has_existing_keyring_vault_files_or_key() -> Result<bool, String> {
+    let directory =
+        match crate::storage_transaction::VaultStorageDirectory::open_existing_lpm_readonly() {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+    let has_file_key = read_file_data_key_readonly(&directory)?.is_some()
+        || read_vault_key_fingerprint(&directory)?.is_some();
+    if vault_files_exist(&directory) && !has_file_key {
+        return Ok(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if matches!(
+        read_native_data_key(&KeyringNativeDataKeyStore),
+        Ok(Some(_))
+    ) {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn load_explicit_file_data_key(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     create: bool,
 ) -> Result<Option<DataKey>, String> {
     if let Some(bytes) = lpm_common::key_storage::read_optional_vault_key_file()? {
+        if let Some(existing_file_key) = read_file_data_key(directory)?
+            && existing_file_key.bytes != bytes
+        {
+            return Err(
+                "wrong vault key: LPM_VAULT_KEY_FILE conflicts with existing .vault-fallback-key; \
+                 unset LPM_VAULT_KEY_FILE or supply the matching key instead of running `lpm env repair`"
+                    .to_owned(),
+            );
+        }
+        verify_vault_key_fingerprint(directory, &bytes, "LPM_VAULT_KEY_FILE")?;
+        let has_fp = read_vault_key_fingerprint(directory)?.is_some();
+        let has_fallback = read_file_data_key(directory)?.is_some();
+        if !has_fp && !has_fallback && vault_files_exist(directory) {
+            return Err(
+                "wrong vault key: refusing to use LPM_VAULT_KEY_FILE on an LPM home with existing vaults encrypted by another key; \
+                 unlock the original keyring or restore the original key"
+                    .to_owned(),
+            );
+        }
+        if create && !has_fp {
+            write_vault_key_fingerprint(directory, &bytes)?;
+        }
         if let Ok(root) = lpm_common::LpmRoot::from_env() {
             lpm_common::key_storage::record_sticky_mode(
                 &root,
@@ -392,6 +487,10 @@ fn load_explicit_file_data_key(
         }));
     }
     if let Some(existing) = read_file_data_key(directory)? {
+        verify_vault_key_fingerprint(directory, &existing.bytes, ".vault-fallback-key")?;
+        if create && read_vault_key_fingerprint(directory)?.is_none() {
+            write_vault_key_fingerprint(directory, &existing.bytes)?;
+        }
         if let Ok(root) = lpm_common::LpmRoot::from_env() {
             lpm_common::key_storage::record_sticky_mode(
                 &root,
@@ -399,6 +498,13 @@ fn load_explicit_file_data_key(
             )?;
         }
         return Ok(Some(existing));
+    }
+    if read_vault_key_fingerprint(directory)?.is_some() {
+        return Err(
+            "wrong vault key: this LPM home's vaults were initialized with LPM_VAULT_KEY_FILE, which is currently unset; \
+             set LPM_VAULT_KEY_FILE to the original key file"
+                .to_owned(),
+        );
     }
     if !create {
         return Ok(None);
@@ -411,6 +517,7 @@ fn load_explicit_file_data_key(
         );
     }
     let key = get_or_create_file_data_key(directory)?;
+    write_vault_key_fingerprint(directory, &key.bytes)?;
     if let Ok(root) = lpm_common::LpmRoot::from_env() {
         lpm_common::key_storage::record_sticky_mode(
             &root,
@@ -432,7 +539,24 @@ pub(crate) fn load_data_key_readonly_no_cache(
     }
     if crate::use_file_vault_backend_checked()? {
         if let Some(bytes) = lpm_common::key_storage::read_optional_vault_key_file()? {
+            if let Some(ref existing_bytes) = file_key
+                && **existing_bytes != bytes
+            {
+                return Err(
+                    "wrong vault key: LPM_VAULT_KEY_FILE conflicts with existing .vault-fallback-key"
+                        .to_owned(),
+                );
+            }
+            verify_vault_key_fingerprint(directory, &bytes, "LPM_VAULT_KEY_FILE")?;
             return Ok(Some(zeroize::Zeroizing::new(bytes)));
+        }
+        if let Some(ref existing_bytes) = file_key {
+            verify_vault_key_fingerprint(directory, existing_bytes, ".vault-fallback-key")?;
+        } else if read_vault_key_fingerprint(directory)?.is_some() {
+            return Err(
+                "wrong vault key: this LPM home's vaults require LPM_VAULT_KEY_FILE to be set"
+                    .to_owned(),
+            );
         }
         return Ok(file_key);
     }
@@ -496,6 +620,12 @@ fn load_data_key_from_store_unlocked(
                 }
                 remove_fallback_key(directory)?;
             }
+            if let Ok(root) = lpm_common::LpmRoot::from_env() {
+                let _ = lpm_common::key_storage::record_sticky_mode(
+                    &root,
+                    lpm_common::key_storage::KeyStorageMode::Keyring,
+                );
+            }
             return Ok(key);
         }
         Ok(None) => {}
@@ -520,6 +650,12 @@ fn load_data_key_from_store_unlocked(
                     );
                 }
                 remove_fallback_key(directory)?;
+                if let Ok(root) = lpm_common::LpmRoot::from_env() {
+                    let _ = lpm_common::key_storage::record_sticky_mode(
+                        &root,
+                        lpm_common::key_storage::KeyStorageMode::Keyring,
+                    );
+                }
                 Ok(DataKey {
                     bytes: file_key.bytes,
                     source: DataKeySource::Native,

@@ -1067,7 +1067,73 @@ pub async fn run_sync_committed(
         ));
     }
 
-    let summary = crate::security_approval::inspect_project_committed_approvals(project_dir)?;
+    let is_workspace_root = lpm_workspace::find_workspace_root(project_dir)
+        .ok()
+        .flatten()
+        .is_some_and(|root| lpm_workspace::is_same_directory(&root, project_dir));
+    let (summary, target_summaries): (
+        crate::security_approval::CommittedApprovalsSummary,
+        Vec<(
+            PathBuf,
+            String,
+            crate::security_approval::CommittedApprovalsSummary,
+        )>,
+    ) = if is_workspace_root {
+        let mut member_dirs: Vec<(String, PathBuf)> =
+            lpm_workspace::discover_workspace(project_dir)
+                .map_err(|err| LpmError::Workspace(err.to_string()))?
+                .map(|ws| {
+                    ws.members
+                        .into_iter()
+                        .filter_map(|m| {
+                            let rel = m
+                                .path
+                                .strip_prefix(project_dir)
+                                .ok()?
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            if rel.is_empty() || rel == "." {
+                                None
+                            } else {
+                                Some((rel, m.path))
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        member_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        let (ws_summary, per_dir) =
+            crate::security_approval::inspect_workspace_committed_approvals(
+                project_dir,
+                &member_dirs,
+            )?;
+        let mut targets = Vec::with_capacity(per_dir.len());
+        for (dir, dir_summary) in per_dir {
+            let (text, _) = lpm_common::read_text_regular_file_capped_with_metadata(
+                &dir.join("package.json"),
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            )?;
+            targets.push((dir, text, dir_summary));
+        }
+        (ws_summary, targets)
+    } else {
+        let (manifest_text, _) = lpm_common::read_text_regular_file_capped_with_metadata(
+            &pkg_json_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )?;
+        let single_summary =
+            crate::security_approval::inspect_project_committed_approvals(project_dir)?;
+        let targets = if single_summary.entries.is_empty() {
+            Vec::new()
+        } else {
+            vec![(
+                project_dir.to_path_buf(),
+                manifest_text,
+                single_summary.clone(),
+            )]
+        };
+        (single_summary, targets)
+    };
     if let Some(raw_expected) = expected_manifest_hash {
         let expected = crate::security_approval::normalize_manifest_hash(raw_expected)?;
         if expected != summary.manifest_hash {
@@ -1075,30 +1141,6 @@ pub async fn run_sync_committed(
                 "committed approval manifest hash mismatch: expected `{expected}`, computed `{}`",
                 summary.manifest_hash
             )));
-        }
-    }
-
-    if let Ok(lockfile) = lpm_lockfile::Lockfile::read_full_for_project(project_dir) {
-        let locked_integrities: std::collections::HashSet<(String, String, String)> = lockfile
-            .packages
-            .iter()
-            .filter_map(|pkg| {
-                pkg.integrity
-                    .as_ref()
-                    .map(|integrity| (pkg.name.clone(), pkg.version.clone(), integrity.clone()))
-            })
-            .collect();
-        for entry in &summary.entries {
-            if !locked_integrities.contains(&(
-                entry.name.clone(),
-                entry.version.clone(),
-                entry.integrity.clone(),
-            )) {
-                return Err(LpmError::Config(format!(
-                    "committed script approval `{}` (integrity `{}`) does not match any locked package in `lpm.lock`",
-                    entry.key, entry.integrity
-                )));
-            }
         }
     }
 
@@ -1120,14 +1162,33 @@ pub async fn run_sync_committed(
         return Ok(());
     }
 
-    let (manifest_text, _) = lpm_common::read_text_regular_file_capped_with_metadata(
-        &pkg_json_path,
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    )?;
-    let manifest: serde_json::Value =
-        serde_json::from_str(lpm_common::strip_utf8_bom_str(&manifest_text))
-            .map_err(|e| LpmError::PackageJson(format!("failed to parse package.json: {e}")))?;
-    let trusted = extract_trusted_dependencies(&manifest)?;
+    let lockfile = lpm_lockfile::Lockfile::read_full_for_project(project_dir).map_err(|err| {
+        LpmError::NotFound(format!(
+            "`lpm approve-scripts --sync-committed` requires a valid `lpm.lock` to verify package SRI integrity: {err}"
+        ))
+    })?;
+    let locked_integrities: std::collections::HashSet<(String, String, String)> = lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+        .filter_map(|pkg| {
+            pkg.integrity
+                .as_ref()
+                .map(|integrity| (pkg.name.clone(), pkg.version.clone(), integrity.clone()))
+        })
+        .collect();
+    for entry in &summary.entries {
+        if !locked_integrities.contains(&(
+            entry.name.clone(),
+            entry.version.clone(),
+            entry.integrity.clone(),
+        )) {
+            return Err(LpmError::Config(format!(
+                "committed script approval `{}` (integrity `{}`) does not match any locked package in `lpm.lock`",
+                entry.key, entry.integrity
+            )));
+        }
+    }
 
     if dry_run {
         if json_output {
@@ -1197,7 +1258,28 @@ pub async fn run_sync_committed(
         true
     };
 
-    authorize_project_trust_write(project_dir, &trusted, json_output, reviewed_by_prompt)?;
+    let source = if reviewed_by_prompt {
+        crate::security_approval::ApprovalSource::ApproveScripts
+    } else {
+        crate::security_approval::ApprovalSource::CliFlag
+    };
+    for (target_dir, target_manifest_text, target_summary) in &target_summaries {
+        let target_pkg_json = target_dir.join("package.json");
+        crate::commands::install::workspace_lockfile::scope_member_project_mutation(
+            target_dir,
+            async {
+                ensure_manifest_unchanged(&target_pkg_json, target_manifest_text)?;
+                crate::security_approval::record_strict_committed_project_approvals(
+                    target_dir,
+                    target_summary,
+                    json_output,
+                    reviewed_by_prompt,
+                    source,
+                )
+            },
+        )
+        .await?;
+    }
 
     if json_output {
         let envelope = serde_json::json!({
