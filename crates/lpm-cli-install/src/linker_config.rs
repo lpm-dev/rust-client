@@ -268,6 +268,246 @@ pub fn resolve_effective_linker_from_bytes(
     resolve_effective_linker(cli_override, &pkg, cfg, project_dir)
 }
 
+tokio::task_local! {
+    static SCOPED_STRICT_HOIST_OVERRIDE: Option<bool>;
+}
+
+/// Scope a CLI `--strict-hoist` / `--no-strict-hoist` override for an async install.
+pub async fn scope_strict_hoist_override<F: std::future::Future>(
+    override_val: Option<bool>,
+    fut: F,
+) -> F::Output {
+    SCOPED_STRICT_HOIST_OVERRIDE.scope(override_val, fut).await
+}
+
+/// Current CLI `--strict-hoist` / `--no-strict-hoist` override in this scope, if any.
+pub fn current_strict_hoist_override() -> Option<bool> {
+    SCOPED_STRICT_HOIST_OVERRIDE
+        .try_with(|val| *val)
+        .ok()
+        .flatten()
+}
+
+/// Resolve whether the hidden private fallback `node_modules/.lpm/node_modules/`
+/// is disabled (`true` = strict isolation, no fallback; `false` = default fallback).
+///
+/// Precedence:
+/// 1. CLI `--strict-hoist` / `--no-strict-hoist`
+/// 2. `package.json > lpm > strictHoist` (project, then owning workspace root)
+/// 3. `.npmrc` `hoist=false|true` (project / user / global / `NPM_CONFIG_HOIST`)
+/// 4. `~/.lpm/config.toml > strict-hoist`
+/// 5. Default `false` (hidden private fallback enabled)
+pub fn resolve_effective_strict_hoist(
+    cli_override: Option<bool>,
+    pkg: Option<&PackageJson>,
+    cfg: &GlobalConfig,
+    project_dir: &Path,
+) -> bool {
+    if let Some(val) = cli_override {
+        return val;
+    }
+    if let Some(val) = pkg
+        .and_then(|p| p.lpm.as_ref())
+        .and_then(|l| l.strict_hoist)
+    {
+        return val;
+    }
+    if let Some((_, Some(ws))) =
+        crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+        && let Some(val) = ws.root_package.lpm.as_ref().and_then(|l| l.strict_hoist)
+    {
+        return val;
+    }
+    if let Ok(Some((location, root_pkg))) =
+        lpm_workspace::find_workspace_location_with_package(project_dir)
+        && location.undeclared_project.is_none()
+        && !lpm_workspace::is_same_directory(&location.root, project_dir)
+        && let Some(val) = root_pkg.lpm.as_ref().and_then(|l| l.strict_hoist)
+    {
+        return val;
+    }
+    let home = lpm_common::npm_home_dir();
+    if let Some(raw_hoist) =
+        lpm_registry::NpmrcConfig::read_setting(project_dir, home.as_deref(), "hoist")
+    {
+        if raw_hoist.eq_ignore_ascii_case("false") {
+            return true;
+        }
+        if raw_hoist.eq_ignore_ascii_case("true") {
+            return false;
+        }
+    }
+    if let Some(val) = cfg.get_bool("strict-hoist") {
+        return val;
+    }
+    false
+}
+
+/// Resolve `strict_hoist` from raw `package.json` text bytes.
+pub fn resolve_effective_strict_hoist_from_bytes(
+    cli_override: Option<bool>,
+    pkg_content: &str,
+    cfg: &GlobalConfig,
+    project_dir: &Path,
+) -> bool {
+    let pkg: Option<PackageJson> =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(pkg_content)).ok();
+    resolve_effective_strict_hoist(cli_override, pkg.as_ref(), cfg, project_dir)
+}
+
+/// Resolve `strict_hoist` for `project_dir` using the active CLI scope,
+/// `project_dir/package.json`, `.npmrc`, and global config.
+pub fn resolve_effective_strict_hoist_for_project(project_dir: &Path) -> bool {
+    let cli_override = current_strict_hoist_override();
+    if let Some(val) = cli_override {
+        return val;
+    }
+    let pkg_content = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .unwrap_or_default();
+    let cfg = GlobalConfig::load();
+    resolve_effective_strict_hoist_from_bytes(None, &pkg_content, &cfg, project_dir)
+}
+
+/// Whether `project_dir` is a workspace member whose effective `strict_hoist`
+/// differs from its owning workspace root's effective `strict_hoist`.
+/// Such members must use their own isolated `<member>/node_modules/.lpm/`
+/// instead of sharing `<workspace_root>/node_modules/.lpm/`.
+pub fn member_strict_hoist_differs_from_workspace_root(
+    project_dir: &Path,
+    member_strict_hoist: bool,
+    cfg: &GlobalConfig,
+) -> bool {
+    let ws_root_and_pkg = if let Some((_, Some(ws))) =
+        crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+    {
+        Some((ws.root.clone(), ws.root_package.clone()))
+    } else if let Ok(Some((location, root_pkg))) =
+        lpm_workspace::find_workspace_location_with_package(project_dir)
+        && location.undeclared_project.is_none()
+        && !lpm_workspace::is_same_directory(&location.root, project_dir)
+    {
+        Some((location.root, root_pkg))
+    } else {
+        None
+    };
+    let Some((ws_root, root_pkg)) = ws_root_and_pkg else {
+        return false;
+    };
+    let root_strict_hoist = resolve_effective_strict_hoist(
+        current_strict_hoist_override(),
+        Some(&root_pkg),
+        cfg,
+        &ws_root,
+    );
+    member_strict_hoist != root_strict_hoist
+}
+
+/// Whether an existing project-local virtual store can be trusted for warm reuse
+/// without comparing every file against the global CAS object.
+///
+/// Trust requires a live `.store-id` matching a previously recorded `vs:` line
+/// in `.lpm/install-hash` (either in `project_dir`, or in the owning workspace
+/// root when `is_shared_workspace_store` is true so adding a new workspace
+/// member does not wipe already-built shared packages).
+pub fn should_trust_existing_local_store(
+    project_dir: &Path,
+    virtual_store_root: &Path,
+    is_shared_workspace_store: bool,
+) -> bool {
+    let Some(current_id) = lpm_linker::v2::read_virtual_store_id(virtual_store_root) else {
+        return false;
+    };
+    let install_hash_matches_store_id = |dir: &Path| -> bool {
+        let Ok(content) = lpm_common::read_text_file_capped(
+            &dir.join(".lpm").join("install-hash"),
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+        ) else {
+            return false;
+        };
+        content
+            .lines()
+            .find_map(|line| line.strip_prefix("vs:"))
+            .and_then(|recorded| recorded.rsplit_once(':'))
+            .is_some_and(|(_, recorded_id)| recorded_id == current_id)
+    };
+    if install_hash_matches_store_id(project_dir) {
+        return true;
+    }
+    if is_shared_workspace_store
+        && let Some(ws_root) = virtual_store_root.parent().and_then(Path::parent)
+        && ws_root != project_dir
+        && install_hash_matches_store_id(ws_root)
+    {
+        return true;
+    }
+    false
+}
+
+/// Configure `strict_hoist`, mixed-workspace virtual store isolation,
+/// local-store reuse trust, and recursive deferred pruning on a prepared
+/// [`lpm_linker::v2::LinkPlanV2`].
+pub fn configure_link_plan_for_project(
+    project_dir: &Path,
+    mut plan: lpm_linker::v2::LinkPlanV2,
+    allow_trust_existing_local_store: bool,
+) -> Result<lpm_linker::v2::LinkPlanV2, lpm_common::LpmError> {
+    let cli_override = current_strict_hoist_override();
+    let cfg = GlobalConfig::load();
+    let strict_hoist = if let Some(val) = cli_override {
+        val
+    } else {
+        let pkg_content = lpm_common::read_text_file_capped(
+            &project_dir.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .unwrap_or_default();
+        resolve_effective_strict_hoist_from_bytes(None, &pkg_content, &cfg, project_dir)
+    };
+    if plan.is_shared_workspace_store
+        && member_strict_hoist_differs_from_workspace_root(project_dir, strict_hoist, &cfg)
+    {
+        plan = plan.with_isolated_virtual_store()?;
+    }
+    let trust_existing_local_store = allow_trust_existing_local_store
+        && should_trust_existing_local_store(
+            project_dir,
+            &plan.virtual_store_root,
+            plan.is_shared_workspace_store,
+        );
+    Ok(plan
+        .with_strict_hoist(strict_hoist)
+        .with_trust_existing_local_store(trust_existing_local_store)
+        .with_deferred_store_pruning(crate::commands::install::in_recursive_install()))
+}
+
+/// Reconcile a shared workspace virtual store when a standalone (non-recursive)
+/// install runs inside an importer that shares `<workspace_root>/node_modules/.lpm/`.
+pub fn reconcile_shared_workspace_store_if_standalone(
+    project_dir: &Path,
+    is_shared_workspace_store: bool,
+) -> Result<(), lpm_common::LpmError> {
+    if !is_shared_workspace_store || crate::commands::install::in_recursive_install() {
+        return Ok(());
+    }
+    let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir) else {
+        return Ok(());
+    };
+    let importer_dirs: Vec<std::path::PathBuf> = workspace
+        .members
+        .iter()
+        .map(|member| member.path.clone())
+        .collect();
+    let root_strict_hoist = resolve_effective_strict_hoist_for_project(&workspace.root);
+    lpm_linker::v2::reconcile_shared_workspace_virtual_store(
+        &workspace.root,
+        &importer_dirs,
+        root_strict_hoist,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

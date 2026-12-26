@@ -499,7 +499,7 @@ async fn run_selected_workspace_install(
                 Arc::clone(&socket_scope),
             crate::engine_check::scope_shared_node_versions(
                 Arc::clone(&shared_node_versions),
-                async {
+                Box::pin(async {
         let discovery_started = Instant::now();
         let pre_discovery_root_stamp = capture_root_manifest_stamp(&workspace_root);
         let pre_discovery_root_config_stamps =
@@ -1128,6 +1128,52 @@ async fn run_selected_workspace_install(
             },
         );
         let has_workspace_replay_prefetch = workspace_replay_prefetch.is_some();
+        let root_selected = targets.iter().any(|target| target.kind == "root");
+        let shared_virtual_store_created = if root_selected && !dedupe_skip_workspace_mutation {
+            let root_nm = workspace_root.join("node_modules");
+            let root_lpm = root_nm.join(".lpm");
+            if let Ok(meta) = root_nm.symlink_metadata()
+                && (!meta.is_dir() || lpm_common::is_symlink_or_junction(&meta))
+            {
+                return Err(LpmError::Store(format!(
+                    "project-local virtual store: refusing unsafe workspace node_modules at {} (not a real directory)",
+                    root_nm.display()
+                )));
+            }
+            if let Ok(meta) = root_lpm.symlink_metadata()
+                && (!meta.is_dir() || lpm_common::is_symlink_or_junction(&meta))
+            {
+                return Err(LpmError::Store(format!(
+                    "project-local virtual store: refusing unsafe workspace virtual store at {} (not a real directory)",
+                    root_lpm.display()
+                )));
+            }
+            if root_lpm.symlink_metadata().is_err() {
+                let root_had_node_modules = root_nm.symlink_metadata().is_ok();
+                std::fs::create_dir_all(&root_lpm).map_err(|e| {
+                    LpmError::Store(format!(
+                        "project-local virtual store: failed to create {}: {e}",
+                        root_lpm.display()
+                    ))
+                })?;
+                let _ = lpm_linker::v2::ensure_virtual_store_id(&root_lpm)?;
+                Some(root_had_node_modules)
+            } else {
+                let _ = lpm_linker::v2::ensure_virtual_store_id(&root_lpm)?;
+                None
+            }
+        } else {
+            None
+        };
+        let cleanup_created_shared_store = || {
+            if let Some(root_had_node_modules) = shared_virtual_store_created {
+                if !root_had_node_modules {
+                    let _ = std::fs::remove_dir_all(workspace_root.join("node_modules"));
+                } else {
+                    let _ = std::fs::remove_dir_all(workspace_root.join("node_modules/.lpm"));
+                }
+            }
+        };
         let scheduler = async {
             if has_workspace_replay_prefetch {
                 // Let the deduplicated LPT prefetch task enqueue the largest tarballs
@@ -1434,15 +1480,19 @@ async fn run_selected_workspace_install(
             match scheduler.await {
                 Ok(result) => result,
                 Err(error) => {
+                    drop(workspace_replay_prefetch);
+                    materialization_coordinator.cancel_and_drain_links().await;
                     let coordinator = Arc::clone(&materialization_coordinator);
                     let _ = tokio::task::spawn_blocking(move || {
                         coordinator.flush_shared_warm_link_indexes();
                     })
                     .await;
-                    return Err(rollback_workspace_project_state(
+                    let rolled_back = rollback_workspace_project_state(
                         &workspace_project_state_coordinator,
                         error,
-                    ));
+                    );
+                    cleanup_created_shared_store();
+                    return Err(rolled_back);
                 }
             };
         // The prefetch takes every package in the lockfile. When every
@@ -1476,6 +1526,27 @@ async fn run_selected_workspace_install(
             })
             .await;
         }
+        let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
+        let reconciled_hidden_fallback = if !dedupe_skip_workspace_mutation {
+            match reconcile_workspace_hidden_fallback_before_commit(
+                &workspace_root,
+                &workspace.members,
+                targets_changed_state,
+            ) {
+                Ok(reconciled) => reconciled,
+                Err(error) => {
+                    let rolled_back = rollback_workspace_project_state(
+                        &workspace_project_state_coordinator,
+                        error,
+                    );
+                    cleanup_created_shared_store();
+                    return Err(rolled_back);
+                }
+            }
+        } else {
+            false
+        };
+
         let required_importers = outcomes
             .iter()
             .map(|outcome| outcome.importer.clone())
@@ -1504,10 +1575,19 @@ async fn run_selected_workspace_install(
             {
                 Ok(result) => result,
                 Err(error) => {
-                    return Err(rollback_workspace_project_state(
+                    let rolled_back = rollback_workspace_project_state(
                         &workspace_project_state_coordinator,
                         error,
-                    ));
+                    );
+                    cleanup_created_shared_store();
+                    if reconciled_hidden_fallback {
+                        let _ = reconcile_workspace_hidden_fallback_before_commit(
+                            &workspace_root,
+                            &workspace.members,
+                            true,
+                        );
+                    }
+                    return Err(rolled_back);
                 }
             }
         };
@@ -1525,8 +1605,16 @@ async fn run_selected_workspace_install(
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lockfile);
             }
         }
-        let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
         workspace_project_state_coordinator.commit();
+        if !dedupe_skip_workspace_mutation && targets_changed_state {
+            let installed_paths: Vec<&Path> =
+                outcomes.iter().map(|o| o.path.as_path()).collect();
+            finalize_workspace_virtual_stores_after_commit(
+                &workspace_root,
+                &workspace.members,
+                &installed_paths,
+            );
+        }
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
             workspace_lockfile::remove_member_lockfiles(&legacy_importers);
         }
@@ -1649,7 +1737,7 @@ async fn run_selected_workspace_install(
         )
         .await;
         Ok(completion)
-                },
+                }),
             ),
             ),
         ),
@@ -1826,6 +1914,7 @@ fn spawn_workspace_target_install(
     let trust_snapshot_scope = crate::trust_snapshot::capture_spawned_scope();
     let committed_approval_scope = crate::security_approval::current_committed_approval_scope();
     let target_platform_scope = lpm_common::platform::TargetPlatform::effective();
+    let strict_hoist_scope = crate::linker_config::current_strict_hoist_override();
     let recorded_resolution = resolution_task
         .as_ref()
         .map(|(coordinator, task_index)| (Arc::clone(coordinator), *task_index));
@@ -1835,7 +1924,7 @@ fn spawn_workspace_target_install(
         assert_send(async move {
             let is_root = plan.kind == "root";
             let importer = Arc::<str>::from(plan.importer.as_str());
-            let install = run_workspace_target_install(
+            let install = Box::pin(run_workspace_target_install(
                 plan,
                 defer_after_install,
                 client,
@@ -1848,9 +1937,10 @@ fn spawn_workspace_target_install(
                 root_manifest_stamp,
                 any_script_ran,
                 shared_root_route_table,
-            );
-            let install =
-                lpm_common::platform::scope_target_platform(target_platform_scope, async move {
+            ));
+            let install = lpm_common::platform::scope_target_platform(
+                target_platform_scope,
+                crate::linker_config::scope_strict_hoist_override(strict_hoist_scope, async move {
                     if let Some(committed_scope) = committed_approval_scope {
                         crate::security_approval::scope_committed_approval_options(
                             committed_scope,
@@ -1860,7 +1950,8 @@ fn spawn_workspace_target_install(
                     } else {
                         install.await
                     }
-                });
+                }),
+            );
             let install = crate::trust_snapshot::with_spawned_scope(
                 trust_snapshot_scope,
                 crate::engine_check::scope_shared_node_versions(
@@ -2482,10 +2573,95 @@ fn package_allows_resolution_ahead(
     })
 }
 
+#[inline(never)]
+fn reconcile_workspace_hidden_fallback_before_commit(
+    workspace_root: &Path,
+    members: &[lpm_workspace::WorkspaceMember],
+    targets_changed_state: bool,
+) -> Result<bool, LpmError> {
+    let root_strict_hoist =
+        crate::linker_config::resolve_effective_strict_hoist_for_project(workspace_root);
+    let should_reconcile = targets_changed_state
+        || (root_strict_hoist
+            && lpm_linker::v2::project_hidden_node_modules_dir(workspace_root).exists());
+    if !should_reconcile {
+        return Ok(false);
+    }
+    let all_member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
+    lpm_linker::v2::reconcile_shared_workspace_hidden_fallback(
+        workspace_root,
+        &all_member_dirs,
+        root_strict_hoist,
+    )?;
+    Ok(true)
+}
+
+#[inline(never)]
+fn finalize_workspace_virtual_stores_after_commit(
+    workspace_root: &Path,
+    members: &[lpm_workspace::WorkspaceMember],
+    installed_paths: &[&Path],
+) {
+    let all_member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
+    if let Err(error) =
+        lpm_linker::v2::prune_shared_workspace_virtual_store(workspace_root, &all_member_dirs)
+    {
+        tracing::warn!("failed to prune stale entries in shared workspace virtual store: {error}");
+    }
+    let global_cfg = lpm_cli_config::GlobalConfig::load();
+    let cli_strict_override = crate::linker_config::current_strict_hoist_override();
+    let shared_store_root = lpm_linker::v2::project_virtual_store_root(workspace_root);
+    for member in members {
+        if member.path == workspace_root
+            || !installed_paths.iter().any(|p| *p == member.path.as_path())
+        {
+            continue;
+        }
+        let member_strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
+            cli_strict_override,
+            Some(&member.package),
+            &global_cfg,
+            &member.path,
+        );
+        let (_, is_shared) = lpm_linker::v2::resolve_installed_virtual_store_root(&member.path);
+        if !is_shared {
+            if let Err(error) =
+                lpm_linker::v2::finalize_deferred_isolated_store(&member.path, member_strict_hoist)
+            {
+                tracing::warn!(
+                    "failed to finalize isolated virtual store for {}: {error}",
+                    member.path.display()
+                );
+            }
+        } else if let Err(error) =
+            lpm_linker::v2::prune_orphaned_local_store_entries(&member.path, &shared_store_root)
+        {
+            tracing::warn!(
+                "failed to clean up migrated local store entries for {}: {error}",
+                member.path.display()
+            );
+        }
+    }
+}
+
 fn workspace_targets_need_materialization(targets: &[WorkspaceInstallTarget]) -> bool {
-    targets
-        .iter()
-        .any(|target| !target.path.join("node_modules").is_dir())
+    let global_cfg = lpm_cli_config::GlobalConfig::load();
+    targets.iter().any(|target| {
+        if !target.path.join("node_modules").is_dir() {
+            return true;
+        }
+        let Ok(cached) = lpm_common::read_text_file_capped(
+            &target.path.join(".lpm").join("install-hash"),
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+        ) else {
+            return true;
+        };
+        !crate::install_state::virtual_store_current_for_project_with_config(
+            &cached,
+            &target.path,
+            &global_cfg,
+        )
+    })
 }
 
 /// For each target, whether it links a target with lifecycle scripts (any
@@ -5224,8 +5400,11 @@ mod tests {
     #[test]
     fn recursive_workspace_install_skips_lockfile_preflight_when_targets_are_materialized() {
         let directory = tempfile::tempdir().expect("create workspace temp directory");
-        std::fs::create_dir(directory.path().join("node_modules"))
+        std::fs::create_dir_all(directory.path().join("node_modules"))
             .expect("create materialized node_modules");
+        std::fs::create_dir_all(directory.path().join(".lpm")).expect("create .lpm dir");
+        std::fs::write(directory.path().join(".lpm/install-hash"), "vs:.:none\n")
+            .expect("write recorded virtual store state");
         let package = replay_ready_package();
         let targets = vec![replay_ready_target(directory.path(), &package)];
 

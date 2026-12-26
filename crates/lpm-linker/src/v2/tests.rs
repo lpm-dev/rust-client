@@ -1,7 +1,5 @@
 use super::*;
 use crate::LinkDependency;
-#[cfg(target_os = "macos")]
-use lpm_store::v2::COMPAT_ISLAND_COMPLETE_FILENAME;
 use lpm_store::v2::Store as V2Store;
 use std::path::Path;
 use std::path::PathBuf;
@@ -78,8 +76,16 @@ fn assert_unix_shim_executes_under(shim: &Path, root: &Path, label: &str) {
     let content = std::fs::read_to_string(shim).expect("shim wrapper should be readable");
     let root_text = root.to_string_lossy();
     let root_without_private = root_text.strip_prefix("/private").unwrap_or(&root_text);
+    let relative_to_virtual_store = content.contains("\"$basedir\"/'../.lpm/")
+        && shim
+            .parent()
+            .and_then(|bin_dir| bin_dir.parent())
+            .and_then(|nm| nm.join(".lpm").canonicalize().ok())
+            .is_some_and(|local_root| local_root.starts_with(root));
     assert!(
-        content.contains(root_text.as_ref()) || content.contains(root_without_private),
+        relative_to_virtual_store
+            || content.contains(root_text.as_ref())
+            || content.contains(root_without_private),
         "{label} wrapper should execute inside {}, got:\n{content}",
         root.display(),
     );
@@ -134,7 +140,7 @@ fn write_tool_source(source_dir: &Path, version: &str, body: &str) {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn store_cached_compat_island_refreshes_when_local_source_bytes_change() {
+fn project_local_virtual_store_refreshes_when_local_source_bytes_change() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let source = tmp.path().join("source-tool");
@@ -176,32 +182,22 @@ fn store_cached_compat_island_refreshes_when_local_source_bytes_change() {
     assert_eq!(
         std::fs::read_to_string(second_project.join("node_modules/tool/cli.js")).unwrap(),
         "module.exports = 'v2';\n",
-        "compat island cache must not reuse bytes from a prior local-source snapshot"
+        "project-local virtual store must materialize updated local-source bytes"
     );
-    let compat_count = std::fs::read_dir(store.paths().compat_root())
-        .unwrap()
-        .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.path().is_dir()))
-        .count();
-    assert_eq!(
-        compat_count, 2,
-        "changed local-source bytes should produce a distinct cached island"
+    assert!(
+        !store.paths().compat_root().exists(),
+        "project-local virtual store must not populate a global compat cache"
     );
 }
 
 #[cfg(all(target_os = "macos", unix))]
 #[test]
-fn store_cached_compat_root_and_island_are_owner_only() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn project_local_virtual_store_writes_manifest_and_avoids_global_compat_cache() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
-    let compat_root = store.paths().compat_root().to_path_buf();
-    std::fs::create_dir_all(&compat_root).unwrap();
-    std::fs::set_permissions(&compat_root, std::fs::Permissions::from_mode(0o755)).unwrap();
-
     let project = tmp.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
-    let sri = synthetic_sri(b"store_cached_compat_root_and_island_are_owner_only");
+    let sri = synthetic_sri(b"project_local_virtual_store_writes_manifest");
     write_object(
         &store,
         &sri,
@@ -220,23 +216,13 @@ fn store_cached_compat_root_and_island_are_owner_only() {
     )
     .unwrap();
 
-    let root_mode = std::fs::metadata(&compat_root)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(root_mode, 0o700, "compat root mode was 0o{root_mode:o}");
-    let island = std::fs::read_dir(&compat_root)
-        .unwrap()
-        .find_map(|entry| {
-            let path = entry.ok()?.path();
-            path.is_dir().then_some(path)
-        })
-        .expect("cached island should exist");
-    let island_mode = std::fs::metadata(&island).unwrap().permissions().mode() & 0o777;
-    assert_eq!(
-        island_mode, 0o700,
-        "cached island mode was 0o{island_mode:o}"
+    assert!(
+        project.join("node_modules/.lpm/.manifest.json").is_file(),
+        "project-local virtual store must write its ownership manifest"
+    );
+    assert!(
+        !store.paths().compat_root().exists(),
+        "global compat cache must remain unused under project-local virtual store"
     );
 }
 
@@ -647,15 +633,18 @@ fn link_packages_v2_materializes_next_compatibility_island_under_node_modules() 
     .unwrap();
 
     assert_eq!(result.bin_linked, 1, "next's bin shim must still be linked");
-    let compat_root = project
+    let virtual_root = project
         .join("node_modules")
         .join(".lpm")
-        .join("compat")
         .canonicalize()
-        .expect("compatibility root should exist");
+        .expect("project-local virtual store should exist");
     assert!(
         !project.join(".lpm").join("compat").exists(),
-        "compatibility layout must not sit at project root where framework watchers recurse",
+        "virtual store must live under node_modules/.lpm rather than project root",
+    );
+    assert!(
+        !project.join("node_modules/.lpm/compat").exists(),
+        "project-local virtual store replaces the legacy compat island",
     );
     let store_root = store
         .paths()
@@ -667,8 +656,8 @@ fn link_packages_v2_materializes_next_compatibility_island_under_node_modules() 
         .canonicalize()
         .expect("project next root should resolve");
     assert!(
-        next_real.starts_with(&compat_root),
-        "Next's root realpath must stay under the project compatibility island, got {}",
+        next_real.starts_with(&virtual_root),
+        "Next's root realpath must stay under the project-local virtual store, got {}",
         next_real.display(),
     );
     assert!(
@@ -676,21 +665,21 @@ fn link_packages_v2_materializes_next_compatibility_island_under_node_modules() 
         "Next's root realpath must not point straight into the global virtual-store store",
     );
 
-    let compat_node_modules = next_real
+    let next_node_modules = next_real
         .parent()
         .expect("next package dir should live under node_modules");
     for package in ["react", "react-dom", "@swc/helpers"] {
-        let package_dir = compat_node_modules.join(package);
+        let package_dir = next_node_modules.join(package);
         assert!(
             package_dir.join("package.json").is_file(),
-            "{package} must be available inside Next's project-local compatibility island",
+            "{package} must be available inside Next's project-local virtual store entry",
         );
         let package_real = package_dir
             .canonicalize()
             .unwrap_or_else(|e| panic!("{package} should resolve: {e}"));
         assert!(
-            package_real.starts_with(&compat_root),
-            "{package} must resolve inside the project compatibility island, got {}",
+            package_real.starts_with(&virtual_root),
+            "{package} must resolve inside the project-local virtual store, got {}",
             package_real.display(),
         );
         assert!(
@@ -702,18 +691,13 @@ fn link_packages_v2_materializes_next_compatibility_island_under_node_modules() 
     #[cfg(unix)]
     {
         let shim = project.join("node_modules").join(".bin").join("next");
-        assert_unix_shim_executes_under(&shim, &compat_root, "next bin shim");
+        assert_unix_shim_executes_under(&shim, &virtual_root, "next bin shim");
     }
 }
 
-/// The macOS store-cache path must: (1) publish the island once in the
-/// global store keyed by its entry set, (2) reproduce it in the project
-/// with position-independent (relative) internal symlinks, and (3) on a
-/// `node_modules`-removed warm relink, reuse the cached store island
-/// rather than rebuilding it — the whole point of the cache.
 #[cfg(target_os = "macos")]
 #[test]
-fn store_cached_compat_island_is_reused_across_node_modules_removal() {
+fn project_local_virtual_store_uses_relative_symlinks_and_rebuilds_after_node_modules_removal() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let project = tmp.path().join("project");
@@ -755,39 +739,21 @@ fn store_cached_compat_island_is_reused_across_node_modules_removal() {
     )
     .unwrap();
 
-    // (1) Exactly one cached island, published with its completion sentinel.
-    let compat_store_root = store.paths().compat_root();
-    let islands: Vec<_> = std::fs::read_dir(compat_store_root)
-        .expect("store compat root should exist")
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .collect();
-    assert_eq!(islands.len(), 1, "exactly one cached island expected");
-    let island_dir = islands[0].path();
     assert!(
-        island_dir.join(COMPAT_ISLAND_COMPLETE_FILENAME).is_file(),
-        "store island must carry its completion sentinel",
+        !store.paths().compat_root().exists(),
+        "project-local virtual store must not create global store/v2/compat"
     );
 
-    // (2) The project island's sibling edge must be a RELATIVE symlink so
-    // the whole-island clone stays valid at its destination.
-    let sibling = find_symlink_named(&project.join("node_modules/.lpm/compat"), "helper")
-        .expect("helper sibling symlink should exist in the project island");
+    let sibling = find_symlink_named(&project.join("node_modules/.lpm"), "helper")
+        .expect("helper sibling symlink should exist in project-local .lpm");
     let target_path = std::fs::read_link(&sibling).unwrap();
     assert!(
         target_path.is_relative(),
-        "island sibling symlink must be relative, got {}",
+        "project-local sibling symlink must be relative, got {}",
         target_path.display(),
     );
     assert!(sibling.exists(), "relative sibling symlink must resolve");
 
-    // (3) Warm relink after node_modules removal must REUSE the cached
-    // island, not rebuild it. Drop a probe file into the store island; a
-    // rebuild publishes via atomic tmp→rename and would lose it, whereas
-    // reuse leaves the island dir untouched (only its sentinel mtime is
-    // refreshed for LRU).
-    let probe = island_dir.join(".reuse-probe");
-    std::fs::write(&probe, b"x").unwrap();
     std::fs::remove_dir_all(project.join("node_modules")).unwrap();
 
     link_packages_v2_with_compatibility_bin_names(
@@ -800,30 +766,20 @@ fn store_cached_compat_island_is_reused_across_node_modules_removal() {
     )
     .unwrap();
 
-    let still_one = std::fs::read_dir(compat_store_root)
-        .unwrap()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .count();
-    assert_eq!(still_one, 1, "warm relink must not create a second island");
     assert!(
-        probe.exists(),
-        "warm relink must reuse the cached store island, not rebuild it",
-    );
-    assert!(
-        find_symlink_named(&project.join("node_modules/.lpm/compat"), "helper")
+        find_symlink_named(&project.join("node_modules/.lpm"), "helper")
             .is_some_and(|p| p.exists()),
-        "project island must be reproduced after node_modules removal",
+        "project-local virtual store must rebuild cleanly after node_modules removal",
     );
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn store_cached_compat_island_recovers_when_completion_sentinel_is_missing() {
+fn project_local_virtual_store_recovers_when_link_meta_is_missing() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let project = tmp.path().join("project");
-    let sri = synthetic_sri(b"store_cached_compat_island_recovers_missing_sentinel");
+    let sri = synthetic_sri(b"project_local_recovers_missing_link_meta");
     write_object(
         &store,
         &sri,
@@ -845,33 +801,33 @@ fn store_cached_compat_island_recovers_when_completion_sentinel_is_missing() {
             &["tool".to_string()],
         )
     };
-    link().unwrap();
-    let island = std::fs::read_dir(store.paths().compat_root())
+    let first = link().unwrap();
+    let entry_dir = first.materialized[0]
+        .destination
+        .parent()
         .unwrap()
-        .find_map(|entry| {
-            let path = entry.ok()?.path();
-            path.is_dir().then_some(path)
-        })
+        .parent()
         .unwrap();
-    std::fs::remove_file(island.join(COMPAT_ISLAND_COMPLETE_FILENAME)).unwrap();
-    std::fs::remove_dir_all(project.join("node_modules")).unwrap();
+    let meta_path = entry_dir.join(lpm_store::v2::LINK_META_FILENAME);
+    assert!(meta_path.is_file());
+    std::fs::remove_file(&meta_path).unwrap();
 
-    link().unwrap();
-
+    let second = link().unwrap();
+    assert_eq!(second.linked, 1, "entry missing LinkMeta must be rebuilt");
     assert!(
-        island.join(COMPAT_ISLAND_COMPLETE_FILENAME).is_file(),
-        "an incomplete cached island must be rebuilt atomically"
+        meta_path.is_file(),
+        "rebuilt entry must restore its LinkMeta sidecar"
     );
     assert!(project.join("node_modules/tool/cli.js").is_file());
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn store_cached_compat_island_recovers_when_cached_package_content_is_missing() {
+fn project_local_virtual_store_recovers_when_package_manifest_is_missing() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let project = tmp.path().join("project");
-    let sri = synthetic_sri(b"store_cached_compat_island_recovers_missing_package_content");
+    let sri = synthetic_sri(b"project_local_recovers_missing_package_manifest");
     write_object(
         &store,
         &sri,
@@ -893,23 +849,19 @@ fn store_cached_compat_island_recovers_when_cached_package_content_is_missing() 
             &["tool".to_string()],
         )
     };
-    link().unwrap();
-    let island = std::fs::read_dir(store.paths().compat_root())
-        .unwrap()
-        .find_map(|entry| {
-            let path = entry.ok()?.path();
-            path.is_dir().then_some(path)
-        })
-        .unwrap();
-    let cached_cli = find_file_named(&island, "cli.js").expect("cached cli.js");
-    std::fs::remove_file(cached_cli).unwrap();
-    std::fs::remove_dir_all(project.join("node_modules")).unwrap();
+    let first = link().unwrap();
+    let pkg_dir = &first.materialized[0].destination;
+    std::fs::remove_file(pkg_dir.join("package.json")).unwrap();
+    std::fs::remove_file(pkg_dir.join("cli.js")).unwrap();
 
-    link().unwrap();
-
+    let second = link().unwrap();
+    assert_eq!(
+        second.linked, 1,
+        "entry missing package.json must be rebuilt"
+    );
     assert!(
         project.join("node_modules/tool/cli.js").is_file(),
-        "a cached island with missing package content must be rebuilt"
+        "rebuilt project-local virtual store entry must restore package content"
     );
 }
 
@@ -926,24 +878,6 @@ fn find_symlink_named(root: &Path, name: &str) -> Option<PathBuf> {
             }
         } else if ft.is_dir()
             && let Some(found) = find_symlink_named(&path, name)
-        {
-            return Some(found);
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn find_file_named(root: &Path, name: &str) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let file_type = entry.file_type().ok()?;
-        if file_type.is_file() && entry.file_name().to_str() == Some(name) {
-            return Some(path);
-        }
-        if file_type.is_dir()
-            && let Some(found) = find_file_named(&path, name)
         {
             return Some(found);
         }
@@ -1009,27 +943,26 @@ fn link_packages_v2_compatibility_island_prefers_declared_dependency_context() {
     )
     .unwrap();
 
-    let compat_root = project
+    let virtual_root = project
         .join("node_modules")
         .join(".lpm")
-        .join("compat")
         .canonicalize()
-        .expect("compatibility root should exist");
+        .expect("project-local virtual store should exist");
     let server_real = project
         .join("node_modules")
         .join("dev-server")
         .canonicalize()
         .expect("dev-server root should resolve");
     assert!(
-        server_real.starts_with(&compat_root),
-        "dev-server root should resolve inside compat, got {}",
+        server_real.starts_with(&virtual_root),
+        "dev-server root should resolve inside project-local .lpm, got {}",
         server_real.display(),
     );
-    let compat_node_modules = server_real
+    let server_node_modules = server_real
         .parent()
         .expect("dev-server package dir should live under node_modules");
 
-    let shared_package_json = compat_node_modules.join("shared").join("package.json");
+    let shared_package_json = server_node_modules.join("shared").join("package.json");
     let shared_manifest =
         std::fs::read_to_string(&shared_package_json).expect("shared package.json");
     assert!(
@@ -1135,8 +1068,8 @@ fn plain_install_links_bins_but_skips_compat_island() {
     {
         let shim_content = std::fs::read_to_string(&shim).expect("tool shim");
         assert!(
-            shim_content.contains("NODE_PATH="),
-            "dependency-bearing bin should get project NODE_PATH wrapper"
+            shim_content.contains("\"$basedir\"/'../.lpm/"),
+            "standalone project-local bin shim should resolve through portable $basedir without needing NODE_PATH: {shim_content}"
         );
     }
     assert!(
@@ -1290,36 +1223,25 @@ fn link_packages_v2_materializes_direct_bin_without_unrelated_direct_deps() {
     .unwrap();
 
     assert_eq!(result.bin_linked, 1, "tool's bin shim must still be linked");
-    let compat_root = project
+    let virtual_root = project
         .join("node_modules")
         .join(".lpm")
-        .join("compat")
         .canonicalize()
-        .expect("direct bin should create project compatibility layout");
-    let copied_unrelated_library =
-        std::fs::read_dir(&compat_root)
-            .unwrap()
-            .flatten()
-            .any(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with("library@1.0.0+"))
-            });
+        .expect("project-local virtual store should exist");
     assert!(
-        !copied_unrelated_library,
-        "unrelated direct packages must not be blindly copied into compatibility islands"
+        !project.join("node_modules/.lpm/compat").exists(),
+        "project-local virtual store must not duplicate packages into .lpm/compat"
     );
     assert!(bin_shim_path(&project, "tool").exists());
     #[cfg(unix)]
     {
         let shim = project.join("node_modules").join(".bin").join("tool");
-        assert_unix_shim_executes_under(&shim, &compat_root, "direct bin shim");
+        assert_unix_shim_executes_under(&shim, &virtual_root, "direct bin shim");
     }
 }
 
 #[test]
-fn link_packages_v2_with_requested_bin_materializes_project_compatibility_layout() {
+fn link_packages_v2_with_requested_bin_materializes_project_local_layout() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let project = tmp.path().join("project");
@@ -1349,17 +1271,17 @@ fn link_packages_v2_with_requested_bin_materializes_project_compatibility_layout
     .unwrap();
 
     assert_eq!(result.bin_linked, 1, "tool's bin shim must be linked");
-    let compat_root = project
+    let virtual_root = project
         .join("node_modules")
         .join(".lpm")
-        .join("compat")
         .canonicalize()
-        .expect("requested direct bin should create project compatibility layout");
-    assert!(compat_root.is_dir());
+        .expect("project-local virtual store should exist");
+    assert!(virtual_root.is_dir());
+    assert!(!virtual_root.join("compat").exists());
     #[cfg(unix)]
     {
         let shim = project.join("node_modules").join(".bin").join("tool");
-        assert_unix_shim_executes_under(&shim, &compat_root, "requested direct bin shim");
+        assert_unix_shim_executes_under(&shim, &virtual_root, "requested direct bin shim");
     }
 }
 
@@ -1450,10 +1372,12 @@ fn finalize_existing_link_entries_refreshes_compatibility_copy_after_generated_b
         "pre-build link must skip a declared bin whose target does not exist yet"
     );
 
-    let link_pkg = store
-        .find_link_package_dir("tool", "1.0.0")
-        .unwrap()
-        .expect("initial link must populate the virtual-store link entry");
+    let link_pkg = first
+        .materialized
+        .iter()
+        .find(|m| m.name == "tool")
+        .map(|m| m.destination.clone())
+        .expect("initial link must populate the project-local virtual store entry");
     let generated_bin = link_pkg.join("bin").join("tool.js");
     std::fs::create_dir_all(generated_bin.parent().unwrap()).unwrap();
     std::fs::write(&generated_bin, b"#!/usr/bin/env node\n").unwrap();
@@ -1472,14 +1396,13 @@ fn finalize_existing_link_entries_refreshes_compatibility_copy_after_generated_b
         "post-build finalize must link the generated bin"
     );
 
-    let compat_root = project
+    let virtual_root = project
         .join("node_modules")
         .join(".lpm")
-        .join("compat")
         .canonicalize()
-        .expect("compatibility root should exist");
+        .expect("project-local virtual store should exist");
     let shim = project.join("node_modules").join(".bin").join("tool");
-    assert_unix_shim_executes_under(&shim, &compat_root, "generated bin shim");
+    assert_unix_shim_executes_under(&shim, &virtual_root, "generated bin shim");
 }
 
 #[test]
@@ -1688,12 +1611,12 @@ fn link_packages_v2_empty_graph_removes_stale_project_links() {
 }
 
 #[test]
-fn link_packages_v2_removes_compatibility_island_when_no_bins_request_it() {
+fn link_packages_v2_prunes_legacy_compatibility_island_on_install() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let project = tmp.path().join("project");
 
-    let sri = synthetic_sri(b"link_packages_v2/remove-unrequested-compatibility-island");
+    let sri = synthetic_sri(b"link_packages_v2/remove-legacy-compatibility-island");
     write_object(
         &store,
         &sri,
@@ -1705,16 +1628,9 @@ fn link_packages_v2_removes_compatibility_island_when_no_bins_request_it() {
             ("cli.js", b"#!/usr/bin/env node\n"),
         ],
     );
-    link_packages_v2_with_compatibility_bin_names(
-        &project,
-        vec![target("tool", "1.0.0", &sri, true)],
-        &store,
-        LinkerMode::Isolated,
-        None,
-        &["tool".to_string()],
-    )
-    .unwrap();
     let compatibility_root = project.join("node_modules").join(".lpm").join("compat");
+    std::fs::create_dir_all(&compatibility_root).unwrap();
+    std::fs::write(compatibility_root.join("stale"), b"legacy").unwrap();
     assert!(compatibility_root.is_dir());
 
     link_packages_v2(
@@ -1728,40 +1644,34 @@ fn link_packages_v2_removes_compatibility_island_when_no_bins_request_it() {
 
     assert!(
         !compatibility_root.exists(),
-        "an install with no requested compatibility bins must remove the stale island"
+        "project-local virtual store install must prune stale legacy .lpm/compat directories"
     );
 }
 
 #[cfg(not(target_os = "macos"))]
 #[test]
-fn compatibility_island_files_do_not_share_writable_store_inodes() {
+fn scripted_project_local_package_files_do_not_share_writable_store_inodes() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let project = tmp.path().join("project");
-    let sri = synthetic_sri(b"compatibility_island_files_do_not_share_store_inodes");
+    let sri = synthetic_sri(b"scripted_project_local_package_files_do_not_share_store_inodes");
     write_object(
         &store,
         &sri,
         &[
             (
                 "package.json",
-                b"{\"name\":\"tool\",\"version\":\"1.0.0\",\"bin\":{\"tool\":\"cli.js\"}}",
+                b"{\"name\":\"tool\",\"version\":\"1.0.0\",\"scripts\":{\"postinstall\":\"node cli.js\"},\"bin\":{\"tool\":\"cli.js\"}}",
             ),
             ("cli.js", b"original bytes"),
         ],
     );
     let target = target("tool", "1.0.0", &sri, true);
-    let plan = link_v2_prepare_with_compatibility_bin_names(
-        &project,
-        vec![target.clone()],
-        &store,
-        LinkerMode::Isolated,
-        &["tool".to_string()],
-    )
-    .unwrap();
-    let (materialized, _) = link_v2_one(&plan, &target, &store).unwrap();
+    let plan =
+        link_v2_prepare(&project, vec![target.clone()], &store, LinkerMode::Isolated).unwrap();
+    link_v2_one(&plan, &target, &store).unwrap();
     link_v2_finalize(&project, &plan, &store, None).unwrap();
-    let store_file = materialized.destination.join("cli.js");
+    let store_file = store.paths().object_dir(&sri).unwrap().join("cli.js");
     let project_file = project.join("node_modules").join("tool").join("cli.js");
 
     std::fs::write(&project_file, b"project mutation").unwrap();
@@ -1769,7 +1679,7 @@ fn compatibility_island_files_do_not_share_writable_store_inodes() {
     assert_eq!(
         std::fs::read(&store_file).unwrap(),
         b"original bytes",
-        "project-local compatibility writes must not mutate the shared link entry"
+        "project-local writes to scripted packages must not mutate the global store object"
     );
     #[cfg(unix)]
     {
@@ -1779,9 +1689,112 @@ fn compatibility_island_files_do_not_share_writable_store_inodes() {
         assert_ne!(
             (store_metadata.dev(), store_metadata.ino()),
             (project_metadata.dev(), project_metadata.ino()),
-            "compatibility files must not be hardlinks to shared link-entry files"
+            "scripted project-local package files must not hardlink global store objects"
         );
     }
+}
+
+#[test]
+fn script_free_project_local_package_files_do_not_share_writable_store_inodes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let sri = synthetic_sri(b"script_free_project_local_package_files_do_not_share_store_inodes");
+    write_object(
+        &store,
+        &sri,
+        &[
+            (
+                "package.json",
+                b"{\"name\":\"plain\",\"version\":\"1.0.0\"}",
+            ),
+            ("index.js", b"original plain bytes"),
+        ],
+    );
+    let t = target("plain", "1.0.0", &sri, true);
+    let plan = link_v2_prepare(&project, vec![t.clone()], &store, LinkerMode::Isolated).unwrap();
+    link_v2_one(&plan, &t, &store).unwrap();
+    link_v2_finalize(&project, &plan, &store, None).unwrap();
+
+    let store_file = store.paths().object_dir(&sri).unwrap().join("index.js");
+    let project_file = project.join("node_modules/plain/index.js");
+    std::fs::write(&project_file, b"mutated in project").unwrap();
+    assert_eq!(
+        std::fs::read(&store_file).unwrap(),
+        b"original plain bytes",
+        "editing a script-free package inside node_modules/.lpm must never mutate objects/<sri>"
+    );
+}
+
+#[test]
+fn warm_project_local_reuse_repairs_deleted_internal_dependency_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let dep_sri = synthetic_sri(b"warm_reuse_repairs_dep/dep");
+    let parent_sri = synthetic_sri(b"warm_reuse_repairs_dep/parent");
+    write_object(
+        &store,
+        &dep_sri,
+        &[
+            ("package.json", b"{\"name\":\"leaf\",\"version\":\"1.0.0\"}"),
+            ("index.js", b"module.exports = 'leaf';"),
+        ],
+    );
+    write_object(
+        &store,
+        &parent_sri,
+        &[
+            (
+                "package.json",
+                b"{\"name\":\"parent\",\"version\":\"1.0.0\",\"dependencies\":{\"leaf\":\"1.0.0\"}}",
+            ),
+            ("index.js", b"module.exports = require('leaf');"),
+        ],
+    );
+    let dep_target = target("leaf", "1.0.0", &dep_sri, false);
+    let mut parent_target = target("parent", "1.0.0", &parent_sri, true);
+    Arc::make_mut(&mut parent_target.target)
+        .dependencies
+        .push(crate::LinkDependency {
+            local: "leaf".into(),
+            target_name: "leaf".into(),
+            target_version: "1.0.0".into(),
+            target_wrapper_id: None,
+        });
+    parent_target
+        .dependency_targets
+        .insert("leaf".into(), dep_target.instance_id);
+
+    link_packages_v2(
+        &project,
+        vec![parent_target.clone(), dep_target.clone()],
+        &store,
+        LinkerMode::Isolated,
+        None,
+    )
+    .unwrap();
+
+    let parent_pkg_dir = project.join("node_modules/parent").canonicalize().unwrap();
+    let dep_link = parent_pkg_dir.parent().unwrap().join("leaf");
+    assert!(dep_link.symlink_metadata().is_ok());
+    lpm_common::symlink::remove_path_entry(&dep_link).unwrap();
+    assert!(dep_link.symlink_metadata().is_err());
+
+    link_packages_v2(
+        &project,
+        vec![parent_target, dep_target],
+        &store,
+        LinkerMode::Isolated,
+        None,
+    )
+    .unwrap();
+    assert!(
+        dep_link.symlink_metadata().is_ok(),
+        "warm project-local reinstall must detect and repair missing internal dependency symlinks"
+    );
 }
 
 #[cfg(unix)]
@@ -2401,10 +2414,22 @@ fn link_packages_v2_shares_keys_for_peer_identical_projects() {
         .find(|m| m.name == "c")
         .map(|m| m.destination.clone())
         .unwrap();
+    let c_key_p1 = c_dest_p1
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .unwrap();
+    let c_key_p2 = c_dest_p2
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .unwrap();
     assert_eq!(
-        c_dest_p1, c_dest_p2,
-        "same edge graph + same peer pinning across two projects must share the link entry"
+        c_key_p1, c_key_p2,
+        "same edge graph + same peer pinning across two projects must derive the same GraphKey"
     );
+    assert!(c_dest_p1.starts_with(proj1.join("node_modules/.lpm")));
+    assert!(c_dest_p2.starts_with(proj2.join("node_modules/.lpm")));
 }
 
 #[test]
@@ -2831,11 +2856,23 @@ fn link_packages_v2_shares_link_entry_for_byte_identical_patches() {
         .find(|m| m.name == "lodash")
         .map(|m| m.destination.clone())
         .unwrap();
+    let key_a = dest_a
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .unwrap();
+    let key_b = dest_b
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .unwrap();
     assert_eq!(
-        dest_a, dest_b,
+        key_a, key_b,
         "byte-identical patch + identical baseline across two \
-             projects MUST share the link entry"
+             projects MUST derive the same GraphKey"
     );
+    assert!(dest_a.starts_with(proj_a.join("node_modules/.lpm")));
+    assert!(dest_b.starts_with(proj_b.join("node_modules/.lpm")));
 }
 
 /// Parallel materialization above `PARALLEL_THRESHOLD = 32` must
@@ -2959,14 +2996,29 @@ fn run_warm_v2_relink_under_low_nofile() {
     )
     .unwrap();
     assert_eq!(first.linked, PACKAGE_COUNT);
+
+    {
+        let _limit = NofileLimitGuard::lower_to(64);
+        let warm = link_packages_v2(
+            &project,
+            targets.clone(),
+            &store,
+            LinkerMode::Isolated,
+            None,
+        )
+        .unwrap();
+        assert_eq!(warm.linked, 0);
+        assert_eq!(warm.skipped, PACKAGE_COUNT);
+        assert_eq!(warm.symlinked, PACKAGE_COUNT);
+    }
+
+    // Drop the artificial 64-FD cap for stdlib's recursive `remove_dir_all`
+    // over 96-deep directories, then re-apply it for a full re-materialization.
     std::fs::remove_dir_all(project.join("node_modules")).unwrap();
-
     let _limit = NofileLimitGuard::lower_to(64);
-    let second = link_packages_v2(&project, targets, &store, LinkerMode::Isolated, None).unwrap();
-
-    assert_eq!(second.linked, 0);
-    assert_eq!(second.skipped, PACKAGE_COUNT);
-    assert_eq!(second.symlinked, PACKAGE_COUNT);
+    let rebuilt = link_packages_v2(&project, targets, &store, LinkerMode::Isolated, None).unwrap();
+    assert_eq!(rebuilt.linked, PACKAGE_COUNT);
+    assert_eq!(rebuilt.symlinked, PACKAGE_COUNT);
 }
 
 #[cfg(unix)]
@@ -3479,8 +3531,11 @@ fn link_v2_finalize_replaces_symlinked_scope_parent_before_root_symlink_write() 
     );
     let key = plan.key_map.get_for(&plan.augmented_targets[0]).unwrap();
     assert!(
-        symlink_points_to(&root_link, &store.paths().link_package_dir(key)),
-        "scoped root link should point at the virtual-store link package dir",
+        symlink_points_to(
+            &root_link,
+            &super::project_store::link_package_dir_in(&plan.virtual_store_root, key),
+        ),
+        "scoped root link should point at the project-local virtual-store link package dir",
     );
 }
 
@@ -3595,88 +3650,57 @@ fn refresh_links_after_mutated_packages_skips_untouched_compat_island_and_refres
                 .unwrap(),
         )
         .unwrap();
-    let dep_link_dir = store.paths().link_package_dir(dep_key);
-    let unrelated_link_dir = store.paths().link_package_dir(unrelated_key);
-    let compat_dep_file = project
-        .join("node_modules/.lpm/compat")
-        .join(dep_key.dir_name())
-        .join("node_modules/dep/index.js");
+    let tool_key = plan
+        .key_map
+        .get_for(
+            plan.augmented_targets
+                .iter()
+                .find(|t| t.target.name == "tool")
+                .unwrap(),
+        )
+        .unwrap();
+    let tool_link_dir =
+        super::project_store::link_package_dir_in(&plan.virtual_store_root, tool_key);
+    let dep_link_dir = super::project_store::link_package_dir_in(&plan.virtual_store_root, dep_key);
+    let unrelated_link_dir =
+        super::project_store::link_package_dir_in(&plan.virtual_store_root, unrelated_key);
+    let tool_dep_file = project
+        .join("node_modules/tool")
+        .canonicalize()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("dep/index.js");
     assert_eq!(
-        std::fs::read_to_string(&compat_dep_file).unwrap(),
+        std::fs::read_to_string(&tool_dep_file).unwrap(),
         "module.exports = 'before';\n"
     );
 
-    // Mutating a package outside the compatibility island must be a no-op for compat & bins.
-    let sentinel = project.join("node_modules/.lpm/compat/.untouched-sentinel");
-    std::fs::write(&sentinel, b"keep").unwrap();
-    let untouched_set = HashSet::from([unrelated_link_dir.as_path()]);
-    let refreshed_bins =
-        refresh_links_after_mutated_packages(&project, &plan, &store, &untouched_set).unwrap();
-    assert!(
-        refreshed_bins.is_none(),
-        "mutating a transitive package outside the compat island must skip compat and bin refresh"
-    );
-    assert!(
-        sentinel.exists(),
-        "untouched compat island must not be rebuilt when mutation is outside the island"
-    );
-
-    // Mutating a package inside the compatibility island must propagate its new bytes.
+    // Mutating a package inside the project-local virtual store is immediately visible
+    // through relative symlinks without needing a compatibility island copy.
     std::fs::write(
         dep_link_dir.join("index.js"),
         b"module.exports = 'after';\n",
     )
     .unwrap();
-    let mutated_set = HashSet::from([dep_link_dir.as_path()]);
+    assert_eq!(
+        std::fs::read_to_string(&tool_dep_file).unwrap(),
+        "module.exports = 'after';\n",
+        "relative symlink into project-local virtual store must reflect mutated bytes immediately"
+    );
+
+    // Transitive-only mutations skip bin refresh.
+    let untouched_set = HashSet::from([unrelated_link_dir.as_path(), dep_link_dir.as_path()]);
+    let refreshed_bins =
+        refresh_links_after_mutated_packages(&project, &plan, &store, &untouched_set).unwrap();
+    assert!(refreshed_bins.is_none());
+
+    // Mutating a direct dependency refreshes its bin shims (including via canonical path).
+    let canonical_tool_dir = tool_link_dir.canonicalize().unwrap();
+    let mutated_set = HashSet::from([canonical_tool_dir.as_path()]);
     let refreshed_bins =
         refresh_links_after_mutated_packages(&project, &plan, &store, &mutated_set).unwrap();
-    assert_eq!(
-        refreshed_bins,
-        Some(1),
-        "mutating a package inside the compat island must refresh compat links and bins"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&compat_dep_file).unwrap(),
-        "module.exports = 'after';\n",
-        "compat island copy must reflect post-patch bytes"
-    );
-
-    // Mutating through a canonicalized path whose prefix differs from the raw store path
-    // must still match without per-target canonicalization.
-    std::fs::write(
-        dep_link_dir.join("index.js"),
-        b"module.exports = 'after-canonical';\n",
-    )
-    .unwrap();
-    let canonical_dep_dir = dep_link_dir.canonicalize().unwrap();
-    let canonical_set = HashSet::from([canonical_dep_dir.as_path()]);
-    let refreshed_bins =
-        refresh_links_after_mutated_packages(&project, &plan, &store, &canonical_set).unwrap();
     assert_eq!(refreshed_bins, Some(1));
-    assert_eq!(
-        std::fs::read_to_string(&compat_dep_file).unwrap(),
-        "module.exports = 'after-canonical';\n",
-        "compat island copy must refresh when matched through canonical path"
-    );
-
-    // Mutating through a symlink/junction alias placed inside `links_root` itself
-    // must still match via unconditional canonicalization of mutated paths.
-    let in_tree_alias = store.paths().links_root().join("in-tree-alias-dep");
-    lpm_common::create_dir_symlink_or_junction(&dep_link_dir, &in_tree_alias).unwrap();
-    std::fs::write(
-        dep_link_dir.join("index.js"),
-        b"module.exports = 'after-in-tree-alias';\n",
-    )
-    .unwrap();
-    let alias_set = HashSet::from([in_tree_alias.as_path()]);
-    let refreshed_bins =
-        refresh_links_after_mutated_packages(&project, &plan, &store, &alias_set).unwrap();
-    assert_eq!(refreshed_bins, Some(1));
-    assert_eq!(
-        std::fs::read_to_string(&compat_dep_file).unwrap(),
-        "module.exports = 'after-in-tree-alias';\n",
-        "compat island copy must refresh when matched through an in-tree alias"
-    );
 }
 
 #[test]

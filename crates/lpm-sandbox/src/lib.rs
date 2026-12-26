@@ -1076,10 +1076,39 @@ pub(crate) fn hoisted_prisma_client_dir(
     package_dir: &Path,
     package_name: &str,
 ) -> Option<PathBuf> {
+    if package_name != "@prisma/client" {
+        return None;
+    }
     let node_modules = project_dir.join("node_modules");
     let hoisted_client = node_modules.join("@prisma").join("client");
-    (package_name == "@prisma/client" && package_dir == hoisted_client)
-        .then(|| node_modules.join(PRISMA_GENERATED_DIR))
+    if package_dir == hoisted_client {
+        return Some(node_modules.join(PRISMA_GENERATED_DIR));
+    }
+    // Project-local virtual store (standalone or shared workspace root):
+    // `<root>/node_modules/.lpm/<key>/node_modules/@prisma/client` generates into
+    // sibling `<root>/node_modules/.lpm/<key>/node_modules/.prisma`.
+    for (depth, ancestor) in project_dir.ancestors().enumerate() {
+        if depth > 0
+            && !ancestor.join("package.json").is_file()
+            && !ancestor.join("pnpm-workspace.yaml").is_file()
+        {
+            continue;
+        }
+        let local_links = ancestor.join("node_modules").join(".lpm");
+        if let Some((pkg_key_dir, _)) = package_links_root(&local_links, package_dir) {
+            let entry_nm = pkg_key_dir.join("node_modules");
+            let entry_client = entry_nm.join("@prisma").join("client");
+            if package_dir == entry_client
+                || std::fs::canonicalize(package_dir)
+                    .ok()
+                    .zip(std::fs::canonicalize(&entry_client).ok())
+                    .is_some_and(|(a, b)| a == b)
+            {
+                return Some(entry_nm.join(PRISMA_GENERATED_DIR));
+            }
+        }
+    }
+    None
 }
 
 /// Package-scoped optional macOS tool cache directories under
@@ -1128,9 +1157,16 @@ pub fn gyp_target_write_dirs(spec: &SandboxSpec) -> Vec<PathBuf> {
     if !spec.package_dir.join("binding.gyp").is_file() {
         return Vec::new();
     }
-    let Some((links_dir, pkg_key_dir, pkg_key_name)) =
-        ["v2", "v3"].into_iter().find_map(|version| {
-            let links_dir = spec.store_root.join(version).join("links");
+    let Some((links_dir, pkg_key_dir, pkg_key_name)) = spec
+        .project_dir
+        .ancestors()
+        .map(|ancestor| ancestor.join("node_modules").join(".lpm"))
+        .filter(|dir| dir.is_dir())
+        .chain([
+            spec.store_root.join("v2").join("links"),
+            spec.store_root.join("v3").join("links"),
+        ])
+        .find_map(|links_dir| {
             package_links_root(&links_dir, &spec.package_dir)
                 .map(|(dir, key)| (links_dir, dir, key))
         })
@@ -1213,10 +1249,80 @@ fn prepare_package_write_dirs(
         if let Some(dir) =
             hoisted_prisma_client_dir(&spec.project_dir, &spec.package_dir, &spec.package_name)
         {
-            let relative = Path::new("node_modules").join(PRISMA_GENERATED_DIR);
-            config::validate_project_write_dir(spec, &relative)?;
-            ensure_writable_dir_exists(&dir)?;
-            config::validate_project_write_dir(spec, &relative)?;
+            if let Some(relative) = dir
+                .strip_prefix(&spec.project_dir)
+                .ok()
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    let canon_proj = std::fs::canonicalize(&spec.project_dir).ok()?;
+                    dir.strip_prefix(&canon_proj).ok().map(Path::to_path_buf)
+                })
+            {
+                config::validate_project_write_dir(spec, &relative)?;
+                ensure_writable_dir_exists(&dir)?;
+                config::validate_project_write_dir(spec, &relative)?;
+            } else {
+                // Shared workspace root virtual store lives in an ancestor
+                // workspace root outside `spec.project_dir`. Walk and validate
+                // every ancestor from the workspace root down to `.prisma` so
+                // no symlink or Windows junction sits anywhere on the chain.
+                let workspace_root_anchor = dir
+                    .ancestors()
+                    .find(|ancestor| {
+                        ancestor.join("node_modules").join(".lpm")
+                            == dir
+                                .parent()
+                                .and_then(Path::parent)
+                                .and_then(Path::parent)
+                                .unwrap_or_else(|| Path::new(""))
+                    })
+                    .or_else(|| dir.parent().and_then(Path::parent));
+                if let Some(anchor) = workspace_root_anchor
+                    && let Ok(rel_chain) = dir.strip_prefix(anchor)
+                {
+                    let mut cur = anchor.to_path_buf();
+                    for comp in rel_chain.components() {
+                        cur.push(comp);
+                        match std::fs::symlink_metadata(&cur) {
+                            Ok(meta)
+                                if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) => {}
+                            Ok(_) => {
+                                return Err(SandboxError::InvalidSpec {
+                                    reason: format!(
+                                        "refusing prisma write path component that is not a real directory: {}",
+                                        cur.display()
+                                    ),
+                                });
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound && cur == dir => {}
+                            Err(e) => {
+                                return Err(SandboxError::InvalidSpec {
+                                    reason: format!(
+                                        "failed to inspect prisma write ancestor {}: {e}",
+                                        cur.display()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                ensure_writable_dir_exists(&dir)?;
+                let meta =
+                    std::fs::symlink_metadata(&dir).map_err(|e| SandboxError::InvalidSpec {
+                        reason: format!(
+                            "failed to verify prisma write directory {}: {e}",
+                            dir.display()
+                        ),
+                    })?;
+                if lpm_common::is_symlink_or_junction(&meta) || !meta.is_dir() {
+                    return Err(SandboxError::InvalidSpec {
+                        reason: format!(
+                            "refusing prisma write directory that is not a real directory: {}",
+                            dir.display()
+                        ),
+                    });
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         if !macos_tool_cache_dirs(spec).is_empty() {
@@ -1226,7 +1332,7 @@ fn prepare_package_write_dirs(
     }
     for dir in gyp_target_write_dirs(spec) {
         if let Ok(meta) = std::fs::symlink_metadata(&dir)
-            && (meta.file_type().is_symlink() || !meta.is_dir())
+            && (lpm_common::is_symlink_or_junction(&meta) || !meta.is_dir())
         {
             return Err(SandboxError::InvalidSpec {
                 reason: format!(

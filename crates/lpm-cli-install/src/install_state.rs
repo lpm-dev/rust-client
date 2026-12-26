@@ -1893,6 +1893,7 @@ fn check_recorded_install_state(
         || !store_keys_current(cached_hash_file)
         || !install_script_rules_current(cached_hash_file)
         || !workspace_links_current(cached_hash_file, project_dir)
+        || !strict_hoist_and_virtual_store_current(cached_hash_file, project_dir, pkg_content)
         || !unshared_packages_current(cached_hash_file, project_dir, pkg_content, || {
             project_dir.join(lpm_lockfile::LOCKFILE_NAME).exists()
         })
@@ -2000,6 +2001,122 @@ fn unshared_packages_current(
         .lines()
         .find_map(|line| line.strip_prefix("u:"));
     crate::unshared_packages::record_is_current(recorded, project_dir, manifest, has_own_lockfile)
+}
+
+fn strict_hoist_and_virtual_store_current(
+    install_hash: &str,
+    project_dir: &Path,
+    manifest: &str,
+) -> bool {
+    let Some(recorded_hoist) = install_hash
+        .lines()
+        .find_map(|line| line.strip_prefix("h:"))
+    else {
+        return false;
+    };
+    let global = lpm_cli_config::GlobalConfig::load();
+    let member_strict = crate::linker_config::resolve_effective_strict_hoist_from_bytes(
+        crate::linker_config::current_strict_hoist_override(),
+        manifest,
+        &global,
+        project_dir,
+    );
+    let expected_hoist = if member_strict { "strict" } else { "fallback" };
+    if recorded_hoist != expected_hoist {
+        return false;
+    }
+    virtual_store_current_for_project_with_strict(install_hash, project_dir, member_strict, &global)
+}
+
+fn current_virtual_store_signature_with_strict(
+    project_dir: &Path,
+    member_strict: bool,
+    cfg: &lpm_cli_config::GlobalConfig,
+) -> (String, Option<String>) {
+    let local_store = lpm_linker::v2::project_virtual_store_root(project_dir);
+    let (mut store_root, is_shared) = lpm_linker::v2::resolve_virtual_store_root(project_dir);
+    if is_shared
+        && crate::linker_config::member_strict_hoist_differs_from_workspace_root(
+            project_dir,
+            member_strict,
+            cfg,
+        )
+    {
+        store_root = local_store.clone();
+    }
+    let rel = pathdiff::diff_paths(&store_root, &local_store).map_or_else(
+        || ".".to_string(),
+        |p| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if s.is_empty() { ".".to_string() } else { s }
+        },
+    );
+    let store_id = lpm_linker::v2::read_virtual_store_id(&store_root);
+    (rel, store_id)
+}
+
+fn virtual_store_current_for_project_with_strict(
+    install_hash: &str,
+    project_dir: &Path,
+    member_strict: bool,
+    cfg: &lpm_cli_config::GlobalConfig,
+) -> bool {
+    let Some(recorded) = install_hash
+        .lines()
+        .find_map(|line| line.strip_prefix("vs:"))
+    else {
+        return false;
+    };
+    let Some((recorded_rel, recorded_id)) = recorded.rsplit_once(':') else {
+        return false;
+    };
+    let (current_rel, current_id) =
+        current_virtual_store_signature_with_strict(project_dir, member_strict, cfg);
+    if recorded_rel != current_rel {
+        return false;
+    }
+    match current_id.as_deref() {
+        Some(id) => recorded_id == id,
+        None => recorded_id == "none",
+    }
+}
+
+/// Whether the recorded project-local virtual store location and generation ID
+/// in `install_hash` still match disk (catching deleted workspace root
+/// `node_modules` and member-first installs migrating to a shared root store).
+pub(crate) fn virtual_store_current_for_project_with_config(
+    install_hash: &str,
+    project_dir: &Path,
+    cfg: &lpm_cli_config::GlobalConfig,
+) -> bool {
+    let pkg_content = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .unwrap_or_default();
+    let member_strict = crate::linker_config::resolve_effective_strict_hoist_from_bytes(
+        crate::linker_config::current_strict_hoist_override(),
+        &pkg_content,
+        cfg,
+        project_dir,
+    );
+    virtual_store_current_for_project_with_strict(install_hash, project_dir, member_strict, cfg)
+}
+
+fn current_virtual_store_signature(project_dir: &Path) -> (String, Option<String>) {
+    let cfg = lpm_cli_config::GlobalConfig::load();
+    let pkg_content = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .unwrap_or_default();
+    let member_strict = crate::linker_config::resolve_effective_strict_hoist_from_bytes(
+        crate::linker_config::current_strict_hoist_override(),
+        &pkg_content,
+        &cfg,
+        project_dir,
+    );
+    current_virtual_store_signature_with_strict(project_dir, member_strict, &cfg)
 }
 
 fn project_uses_other_virtual_store(project_dir: &Path, selected: lpm_store::StoreVersion) -> bool {
@@ -2762,6 +2879,7 @@ fn try_mtime_fast_path_with_options(
         || !store_keys_current(content)
         || !install_script_rules_current(content)
         || !workspace_links_current(content, project_dir)
+        || !strict_hoist_and_virtual_store_current(content, project_dir, pkg_content)
         || !unshared_packages_current(content, project_dir, pkg_content, || {
             lock_path.parent() == Some(project_dir)
         })
@@ -3353,6 +3471,26 @@ fn write_install_hash_with_metadata(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .unwrap_or_default();
+    let global_cfg = lpm_cli_config::GlobalConfig::load();
+    let strict_hoist_tag = if crate::linker_config::resolve_effective_strict_hoist_from_bytes(
+        crate::linker_config::current_strict_hoist_override(),
+        &manifest,
+        &global_cfg,
+        project_dir,
+    ) {
+        "strict"
+    } else {
+        "fallback"
+    };
+    content.push_str("h:");
+    content.push_str(strict_hoist_tag);
+    content.push('\n');
+    let (vs_rel, vs_id) = current_virtual_store_signature(project_dir);
+    content.push_str("vs:");
+    content.push_str(&vs_rel);
+    content.push(':');
+    content.push_str(vs_id.as_deref().unwrap_or("none"));
+    content.push('\n');
     content.push_str("u:");
     content.push_str(&crate::unshared_packages::install_record(
         project_dir,
@@ -3911,7 +4049,7 @@ mod tests {
     /// to trust it, as one from the slow path's point of view.
     fn current_hash_file(hash: &str) -> String {
         format!(
-            "{hash}\ns:{}\nk:{}\nr:{}\nw:{WORKSPACE_LINK_LAYOUT}\nu:project:none\n",
+            "{hash}\ns:{}\nk:{}\nr:{}\nw:{WORKSPACE_LINK_LAYOUT}\nh:fallback\nvs:.:none\nu:project:none\n",
             lpm_linker::BIN_SHIM_FORMAT,
             lpm_store::v2::GraphKey::SCHEMA_VERSION,
             lpm_security::INSTALL_SCRIPT_RULES
@@ -4897,6 +5035,8 @@ mod tests {
             lines.next(),
             Some(format!("w:{WORKSPACE_LINK_LAYOUT}").as_str())
         );
+        assert_eq!(lines.next(), Some("h:fallback"));
+        assert_eq!(lines.next(), Some("vs:.:none"));
         assert_eq!(lines.next(), Some("u:project:none"));
         assert_eq!(
             lines.next(),

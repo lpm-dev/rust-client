@@ -937,6 +937,11 @@ pub struct ExtractedObject {
 }
 
 impl ExtractedObject {
+    /// Path to the extracted object directory in the store.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Convert a freshly extracted object into its `(source_sri, ReusableObject)`
     /// pair so callers in the same install can skip redundant disk re-validation.
     pub fn into_reusable(self) -> (String, ReusableObject) {
@@ -1734,6 +1739,260 @@ impl Store {
         self.verified_force_sris =
             Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         self
+    }
+
+    /// Whether this store handle is running under `lpm install --force`.
+    #[inline]
+    pub fn force_reverify(&self) -> bool {
+        self.force_reverify
+    }
+
+    /// Record a layout-content tree snapshot on a patched project-local virtual
+    /// store link entry so subsequent warm installs detect any stray or modified
+    /// files left by an interrupted patch write.
+    pub fn record_patched_link_snapshot(
+        &self,
+        link_dir: &Path,
+        pkg_dir: &Path,
+        source_sri: &str,
+    ) -> Result<(), LpmError> {
+        let object_dir = self.paths.resolved_object_dir(source_sri)?;
+        let expected_source = super::integrity::object_integrity_for_link(
+            &object_dir,
+            source_sri,
+            self.object_integrity_policy(),
+        )?;
+        let actual_patched = super::tree_hash::compute_object_tree_integrities(pkg_dir)?;
+        super::integrity::write_tree_snapshot_with_layout_content(
+            link_dir,
+            &expected_source,
+            &actual_patched,
+        )
+    }
+
+    /// Verify that a patched project-local virtual store link entry still matches
+    /// both its pristine source object and its recorded patched layout snapshot.
+    pub fn has_patched_link_snapshot(&self, link_dir: &Path) -> bool {
+        super::integrity::read_link_tree_snapshot(link_dir)
+            .is_some_and(|snapshot| snapshot.layout_content_integrity.is_some())
+    }
+
+    pub fn verify_patched_link_snapshot(
+        &self,
+        link_dir: &Path,
+        pkg_dir: &Path,
+        source_sri: &str,
+    ) -> bool {
+        let Ok(object_dir) = self.paths.resolved_object_dir(source_sri) else {
+            return false;
+        };
+        let Ok(expected_source) = super::integrity::object_integrity_for_link(
+            &object_dir,
+            source_sri,
+            self.object_integrity_policy(),
+        ) else {
+            return false;
+        };
+        let Some(snapshot) = super::integrity::read_link_tree_snapshot(link_dir) else {
+            return false;
+        };
+        if snapshot.content_integrity != expected_source {
+            return false;
+        }
+        let Some(expected_layout) = snapshot.layout_content_integrity.as_deref() else {
+            return false;
+        };
+        let schema = snapshot.content_schema();
+        if super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, schema)
+            .is_ok_and(|actual| actual.content == expected_layout)
+        {
+            return true;
+        }
+        let alt = match schema {
+            super::tree_hash::TreeContentSchema::SequentialV1 => {
+                super::tree_hash::TreeContentSchema::EntryDigestV2
+            }
+            super::tree_hash::TreeContentSchema::EntryDigestV2 => {
+                super::tree_hash::TreeContentSchema::SequentialV1
+            }
+        };
+        super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, alt)
+            .is_ok_and(|actual| actual.content == expected_layout)
+    }
+
+    /// Verify that an unpatched project-local package directory's tree content
+    /// matches the trusted immutable global store object for `source_sri`.
+    pub fn verify_project_link_tree_matches_object(
+        &self,
+        pkg_dir: &Path,
+        source_sri: &str,
+    ) -> bool {
+        let Ok(object_dir) = self.paths.resolved_object_dir(source_sri) else {
+            return false;
+        };
+        if !object_dir.is_dir() {
+            return false;
+        }
+        let Ok(expected) = super::integrity::object_integrity_for_link(
+            &object_dir,
+            source_sri,
+            super::ObjectIntegrityPolicy::Tree,
+        ) else {
+            return false;
+        };
+        let primary_schema = super::integrity::read_object_tree_snapshot(&object_dir).map_or(
+            super::tree_hash::TreeContentSchema::SequentialV1,
+            |snapshot| snapshot.content_schema(),
+        );
+        if super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, primary_schema)
+            .is_ok_and(|actual| actual.content == expected)
+        {
+            return true;
+        }
+        let alternate_schema = match primary_schema {
+            super::tree_hash::TreeContentSchema::SequentialV1 => {
+                super::tree_hash::TreeContentSchema::EntryDigestV2
+            }
+            super::tree_hash::TreeContentSchema::EntryDigestV2 => {
+                super::tree_hash::TreeContentSchema::SequentialV1
+            }
+        };
+        if super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, alternate_schema)
+            .is_ok_and(|actual| actual.content == expected)
+        {
+            return true;
+        }
+        // Self-named dependencies materialize a nested `<pkg>/node_modules/<self>`
+        // symlink inside the live package directory; tolerate only that symlink
+        // when the source object itself has no `node_modules` directory.
+        if object_dir.join("node_modules").symlink_metadata().is_err()
+            && pkg_dir
+                .join("node_modules")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+        {
+            return trees_match_ignoring_top_level_node_modules(&object_dir, pkg_dir);
+        }
+        false
+    }
+}
+
+fn trees_match_ignoring_top_level_node_modules(object_dir: &Path, pkg_dir: &Path) -> bool {
+    fn walk(obj: &Path, live: &Path, is_root: bool) -> bool {
+        let Ok(obj_entries) = std::fs::read_dir(obj) else {
+            return false;
+        };
+        let Ok(live_entries) = std::fs::read_dir(live) else {
+            return false;
+        };
+        let mut obj_map = std::collections::BTreeMap::new();
+        for entry in obj_entries {
+            let Ok(entry) = entry else { return false };
+            let name = entry.file_name();
+            if is_root
+                && name
+                    .to_str()
+                    .is_some_and(|s| s == ".integrity" || s.starts_with(".lpm-"))
+            {
+                continue;
+            }
+            obj_map.insert(name, entry.path());
+        }
+        let mut live_map = std::collections::BTreeMap::new();
+        for entry in live_entries {
+            let Ok(entry) = entry else { return false };
+            let name = entry.file_name();
+            if is_root
+                && name.to_str().is_some_and(|s| {
+                    s == "node_modules" || s == ".integrity" || s.starts_with(".lpm-")
+                })
+            {
+                continue;
+            }
+            live_map.insert(name, entry.path());
+        }
+        if obj_map.len() != live_map.len() {
+            return false;
+        }
+        for (name, obj_path) in obj_map {
+            let Some(live_path) = live_map.get(&name) else {
+                return false;
+            };
+            let (Ok(om), Ok(lm)) = (obj_path.symlink_metadata(), live_path.symlink_metadata())
+            else {
+                return false;
+            };
+            if om.file_type().is_symlink() || lm.file_type().is_symlink() {
+                if !om.file_type().is_symlink() || !lm.file_type().is_symlink() {
+                    return false;
+                }
+                if std::fs::read_link(&obj_path).ok() != std::fs::read_link(live_path).ok() {
+                    return false;
+                }
+            } else if om.is_dir() && lm.is_dir() {
+                if !walk(&obj_path, live_path, false) {
+                    return false;
+                }
+            } else if om.is_file() && lm.is_file() {
+                if om.len() != lm.len() {
+                    return false;
+                }
+                let (Ok(ob), Ok(lb)) = (std::fs::read(&obj_path), std::fs::read(live_path)) else {
+                    return false;
+                };
+                if ob != lb {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+    walk(object_dir, pkg_dir, true)
+}
+
+impl Store {
+    /// Deep-verify an existing store object (or adopted object) under `source_sri`
+    /// once per `--force` store handle, holding the per-SRI move/adopt read locks.
+    pub fn verify_object_for_force_reverify(&self, source_sri: &str) -> Result<(), LpmError> {
+        if !self.force_reverify || self.is_force_verified_sri(source_sri) {
+            return Ok(());
+        }
+        let object_dir = self.paths.object_dir(source_sri)?;
+        if has_local_source_sentinel(&object_dir) {
+            self.note_force_verified_sri(source_sri);
+            return Ok(());
+        }
+        let _move_read_guard = self
+            .object_move_lock(source_sri)
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _adopt_wait_lock = if self.file_cas.is_none() {
+            self.acquire_object_adopt_read_lock_or_readonly(source_sri)?
+        } else {
+            None
+        };
+        if self.is_force_verified_sri(source_sri) {
+            return Ok(());
+        }
+        let relative = self.paths.relative_object_path(source_sri)?;
+        if let Some(segment) = relative.strip_prefix("objects/") {
+            let outcome = if super::integrity::is_real_directory(&object_dir) {
+                Some(self.verify_object_dir_deep(&object_dir, segment)?)
+            } else if has_object_record(&object_dir) {
+                Some(self.verify_adopted_object_deep(segment)?)
+            } else {
+                None
+            };
+            if let Some(issue) = outcome.and_then(|o| o.issue) {
+                return Err(LpmError::Store(format!(
+                    "{issue} (re-run `lpm install --force` online to re-fetch)"
+                )));
+            }
+            self.note_force_verified_sri(source_sri);
+        }
+        Ok(())
     }
 
     fn note_force_verified_sri(&self, sri: &str) {

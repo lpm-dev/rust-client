@@ -2997,17 +2997,23 @@ fn collect_bundled_dependencies(
         return Ok(());
     }
 
-    let links_roots = lpm_common::LpmRoot::from_env()
-        .ok()
-        .map_or_else(Vec::new, |root| {
-            [
-                lpm_store::v2::StoreV2Paths::from_lpm_root(&root).links_root(),
-                lpm_store::v2::StoreV2Paths::from_lpm_root_v3(&root).links_root(),
-            ]
-            .into_iter()
-            .filter_map(|root| root.canonicalize().ok())
-            .collect()
-        });
+    let mut links_roots: Vec<PathBuf> =
+        lpm_common::LpmRoot::from_env()
+            .ok()
+            .map_or_else(Vec::new, |root| {
+                [
+                    lpm_store::v2::StoreV2Paths::from_lpm_root(&root).links_root(),
+                    lpm_store::v2::StoreV2Paths::from_lpm_root_v3(&root).links_root(),
+                ]
+                .into_iter()
+                .filter_map(|root| root.canonicalize().ok())
+                .collect()
+            });
+    let (project_virtual_root, _) =
+        lpm_linker::v2::resolve_installed_virtual_store_root(canonical_project_root);
+    if let Ok(canonical_virtual_root) = project_virtual_root.canonicalize() {
+        links_roots.push(canonical_virtual_root);
+    }
     let mut collector = BundledDependencyCollector {
         home: LpmHome::active()?,
         project_dir: canonical_project_root,

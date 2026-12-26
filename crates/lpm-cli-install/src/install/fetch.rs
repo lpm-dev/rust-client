@@ -1636,9 +1636,20 @@ pub(super) async fn run_online_fetch_phase(
         let compat_bins = compatibility_bin_names.to_vec();
         let coordinator_bg = workspace_coordinator.clone();
         let target_platform = lpm_common::platform::TargetPlatform::effective();
+        let strict_hoist =
+            crate::linker_config::resolve_effective_strict_hoist_for_project(&project_dir_buf);
+        let global_cfg = lpm_cli_config::GlobalConfig::load();
+        let isolate_for_strict_hoist =
+            crate::linker_config::member_strict_hoist_differs_from_workspace_root(
+                &project_dir_buf,
+                strict_hoist,
+                &global_cfg,
+            );
+        let allow_trust_local_store = !force;
+        let defer_store_pruning = crate::commands::install::in_recursive_install();
         let plan = tokio::task::spawn_blocking(move || {
             lpm_common::platform::with_sync_target_platform(target_platform, || {
-                match (authoritative_peer_context, coordinator_bg.as_deref()) {
+                let mut plan = match (authoritative_peer_context, coordinator_bg.as_deref()) {
                     (true, Some(coordinator)) => lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names_and_graph_key_cache(
                             &project_dir_buf,
                             v2_targets_pre,
@@ -1669,11 +1680,39 @@ pub(super) async fn run_online_fetch_phase(
                             linker_mode,
                             &compat_bins,
                         ),
+                }?;
+                if isolate_for_strict_hoist {
+                    plan = plan.with_isolated_virtual_store()?;
                 }
+                let trust_local_store = allow_trust_local_store
+                    && crate::linker_config::should_trust_existing_local_store(
+                        &project_dir_buf,
+                        &plan.virtual_store_root,
+                        plan.is_shared_workspace_store,
+                    );
+                Ok::<_, LpmError>(
+                    plan.with_strict_hoist(strict_hoist)
+                        .with_trust_existing_local_store(trust_local_store)
+                        .with_deferred_store_pruning(defer_store_pruning),
+                )
             })
         })
         .await
         .map_err(|e| LpmError::Internal(format!("link_v2_prepare task failed: {e}")))??;
+        // If per-package event-driven linking will write into this project's own
+        // `<project>/node_modules/.lpm/`, begin the workspace project state
+        // transaction first so a sibling failure rolls back the created directory.
+        if !plan.is_shared_workspace_store {
+            super::workspace_project_state::enter(project_dir).map_err(|error| {
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to snapshot project state before workspace install at {}: {error}",
+                        project_dir.display()
+                    ),
+                ))
+            })?;
+        }
         Some(std::sync::Arc::new(plan))
     } else {
         None

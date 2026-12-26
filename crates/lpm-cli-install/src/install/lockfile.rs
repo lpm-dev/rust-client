@@ -1914,7 +1914,16 @@ pub(super) async fn run_empty_dependency_install_phase(
             store_version,
             object_integrity_policy,
         );
-        lpm_linker::v2::link_packages_v2(project_dir, Vec::new(), &store, linker_mode, None)?;
+        let base_plan =
+            lpm_linker::v2::link_v2_prepare(project_dir, Vec::new(), &store, linker_mode)?;
+        let plan =
+            crate::linker_config::configure_link_plan_for_project(project_dir, base_plan, true)?;
+        let is_shared = plan.is_shared_workspace_store;
+        lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, &store, None)?;
+        crate::linker_config::reconcile_shared_workspace_store_if_standalone(
+            project_dir,
+            is_shared,
+        )?;
     } else {
         match linker_mode {
             lpm_linker::LinkerMode::Isolated => {

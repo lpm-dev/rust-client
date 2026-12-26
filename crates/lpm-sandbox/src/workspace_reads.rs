@@ -268,8 +268,25 @@ impl Walk {
                 }
                 // Installed packages, and links to the store and to other
                 // workspace folders, which are granted on their own.
+                // When `node_modules/.lpm` exists (project-local or shared
+                // workspace virtual store), withhold recursive access to
+                // `node_modules/` so sibling packages inside `.lpm/<other-key>/`
+                // are never exposed through workspace_read_dirs.
                 if name == "node_modules" {
-                    parts.push(path);
+                    if path.join(".lpm").symlink_metadata().is_ok() {
+                        withheld = true;
+                        withheld_dir = true;
+                        self.reads.withheld.push(path.clone());
+                        let bin_dir = path.join(".bin");
+                        if bin_dir
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+                        {
+                            parts.push(bin_dir);
+                        }
+                    } else {
+                        parts.push(path);
+                    }
                     continue;
                 }
                 // A folder of the spec's met here is walked as its own walk
@@ -998,6 +1015,34 @@ mod tests {
                 "{relative} ends with {suffix}"
             );
         }
+    }
+
+    #[test]
+    fn workspace_reads_withhold_node_modules_containing_project_local_virtual_store() {
+        let (_temp, root) = temp_folder();
+        write(&root, "src/index.js");
+        write(&root, "node_modules/.bin/tool");
+        write(
+            &root,
+            "node_modules/.lpm/sibling@1.0.0+bbbbbbbbbbbbbbbb/node_modules/sibling/secret.js",
+        );
+
+        let reads = walk(vec![folder(&root)]);
+
+        assert!(readable(&reads, &root.join("src/index.js")), "{reads:?}");
+        assert!(
+            readable(&reads, &root.join("node_modules/.bin/tool")),
+            "{reads:?}"
+        );
+        assert!(
+            !readable(
+                &reads,
+                &root.join(
+                    "node_modules/.lpm/sibling@1.0.0+bbbbbbbbbbbbbbbb/node_modules/sibling/secret.js"
+                )
+            ),
+            "workspace_reads must never expose sibling packages under node_modules/.lpm: {reads:?}"
+        );
     }
 
     #[cfg(windows)]

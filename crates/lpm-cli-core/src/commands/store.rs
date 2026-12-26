@@ -193,6 +193,9 @@ struct StoreVerifyEntry {
     tree_digest: Option<String>,
     /// See [`lpm_store::v2::LinkMeta::unshared`].
     unshared: bool,
+    /// Owning `<project>/node_modules/.lpm` root when this entry lives in a
+    /// project-local virtual store rather than under `~/.lpm/store`.
+    local_virtual_store_root: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -475,11 +478,22 @@ fn run_verify(
     let mut packages: Vec<StoreVerifyEntry> = list_v1_verify_entries(store)?;
     let v2_listing = list_v2_verify_entries(lpm_root)?;
     let v3_listing = list_virtual_verify_entries(lpm_root, lpm_store::StoreVersion::V3)?;
-    let virtual_link_count = v2_listing.links() + v3_listing.links();
+    let local_listing = if deep {
+        list_project_local_verify_entries(lpm_root)
+    } else {
+        VirtualVerifyListing {
+            packages: Vec::new(),
+            issues: Vec::new(),
+            linked_directories: 0,
+        }
+    };
+    let virtual_link_count = v2_listing.links() + v3_listing.links() + local_listing.links();
     let mut sidecar_issues = v2_listing.issues;
     sidecar_issues.extend(v3_listing.issues);
+    sidecar_issues.extend(local_listing.issues);
     packages.extend(v2_listing.packages);
     packages.extend(v3_listing.packages);
+    packages.extend(local_listing.packages);
     let mut virtual_object_paths =
         list_virtual_object_paths(lpm_root, lpm_store::StoreVersion::V2)?;
     virtual_object_paths.extend(list_virtual_object_paths(
@@ -581,6 +595,7 @@ fn run_verify(
             store_version,
             tree_digest,
             unshared: _,
+            local_virtual_store_root,
         } = entry;
         let safe_name = sanitize_for_terminal(name);
         let safe_version = sanitize_for_terminal(version);
@@ -673,7 +688,8 @@ fn run_verify(
             outcome.security_cache_source_sri = Some(source_sri.to_owned());
         }
 
-        if let Err(error) = maintenance::verify_directory_chain(&store_root, dir) {
+        let verify_root = local_virtual_store_root.as_deref().unwrap_or(&store_root);
+        if let Err(error) = maintenance::verify_directory_chain(verify_root, dir) {
             outcome.corrupted.push(format!(
                 "{}@{} — {error}",
                 outcome.safe_name, outcome.safe_version
@@ -872,6 +888,7 @@ fn run_verify(
             .as_deref()
             .unwrap_or(&entry.dir);
         if outcome.security_cache_object_dir.is_some()
+            && entry.local_virtual_store_root.is_none()
             && !security_checked_objects.insert(security_cache_dir.to_path_buf())
         {
             continue;
@@ -965,7 +982,11 @@ fn run_verify(
             let link_differs = if entry.unshared || job.security_cache_dir == *link_path {
                 false
             } else {
-                match maintenance::open_verified_directory_chain(&store_root, link_path) {
+                let link_verify_root = entry
+                    .local_virtual_store_root
+                    .as_deref()
+                    .unwrap_or(&store_root);
+                match maintenance::open_verified_directory_chain(link_verify_root, link_path) {
                     Ok(link_dir) => !security_analysis_matches(
                         &fresh,
                         &lpm_security::behavioral::analyze_package_from_open_dir(
@@ -1556,6 +1577,7 @@ fn list_v1_verify_entries(store: &PackageStore) -> Result<Vec<StoreVerifyEntry>,
             store_version: None,
             tree_digest: None,
             unshared: false,
+            local_virtual_store_root: None,
         });
     }
 
@@ -1632,6 +1654,7 @@ fn list_virtual_verify_entries(
                     store_version: Some(store_version),
                     tree_digest: meta.tree_digest,
                     unshared: meta.unshared,
+                    local_virtual_store_root: None,
                 });
             }
             Err(e) => {
@@ -1656,6 +1679,118 @@ fn list_virtual_verify_entries(
         issues,
         linked_directories,
     })
+}
+
+fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing {
+    let mut candidate_projects: Vec<std::path::PathBuf> =
+        lpm_common::known_projects::load(&lpm_root.known_projects())
+            .projects
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidate_projects.push(cwd);
+    }
+
+    let v2_paths = lpm_store::v2::StoreV2Paths::from_lpm_root(lpm_root);
+    let v3_paths = lpm_store::v2::StoreV2Paths::from_lpm_root_v3(lpm_root);
+    let mut visited_stores: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut packages = Vec::new();
+    let mut issues = Vec::new();
+    let mut linked_directories = 0usize;
+
+    for project in candidate_projects {
+        let (store_root, _) = lpm_linker::v2::resolve_installed_virtual_store_root(&project);
+        let Ok(meta) = store_root.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+            continue;
+        }
+        let Ok(canonical_store) = store_root.canonicalize() else {
+            continue;
+        };
+        if !visited_stores.insert(canonical_store.clone()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&canonical_store) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let link_dir = entry.path();
+            let Ok(entry_meta) = link_dir.symlink_metadata() else {
+                continue;
+            };
+            if !entry_meta.is_dir() || lpm_common::is_symlink_or_junction(&entry_meta) {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') || name_str == "node_modules" {
+                continue;
+            }
+            match lpm_store::v2::LinkMeta::read_from(&link_dir) {
+                Ok(meta) => {
+                    let pkg_dir = link_dir.join("node_modules").join(&meta.name);
+                    if meta.linked_directory {
+                        match std::fs::symlink_metadata(&pkg_dir) {
+                            Ok(md) if lpm_common::is_symlink_or_junction(&md) => {
+                                linked_directories += 1;
+                            }
+                            _ => issues.push(format!(
+                                "project-local link {} — linked entry is not a link to its folder",
+                                sanitize_for_terminal(&name_str),
+                            )),
+                        }
+                        continue;
+                    }
+                    let store_version = if meta.tree_digest.is_some()
+                        || (v3_paths
+                            .resolved_object_dir(&meta.source_sri)
+                            .is_ok_and(|p| p.is_dir())
+                            && !v2_paths
+                                .resolved_object_dir(&meta.source_sri)
+                                .is_ok_and(|p| p.is_dir()))
+                    {
+                        lpm_store::StoreVersion::V3
+                    } else {
+                        lpm_store::StoreVersion::V2
+                    };
+                    packages.push(StoreVerifyEntry {
+                        name: meta.name,
+                        version: meta.version,
+                        dir: pkg_dir,
+                        inline_integrity: Some(meta.source_sri),
+                        object_path: Some(meta.object_path),
+                        store_version: Some(store_version),
+                        tree_digest: meta.tree_digest,
+                        unshared: meta.unshared,
+                        local_virtual_store_root: Some(canonical_store.clone()),
+                    });
+                }
+                Err(e) => {
+                    issues.push(format!(
+                        "project-local link {} — sidecar unreadable: {}",
+                        sanitize_for_terminal(&name_str),
+                        sanitize_for_terminal(&e.to_string())
+                    ));
+                }
+            }
+        }
+    }
+    packages.sort_by(|a, b| {
+        (a.name.as_str(), a.version.as_str(), a.dir.as_path()).cmp(&(
+            &b.name,
+            &b.version,
+            b.dir.as_path(),
+        ))
+    });
+    issues.sort();
+    VirtualVerifyListing {
+        packages,
+        issues,
+        linked_directories,
+    }
 }
 
 fn list_virtual_object_paths(
@@ -2324,6 +2459,7 @@ mod tests {
             store_version: None,
             tree_digest: None,
             unshared: false,
+            local_virtual_store_root: None,
         }
     }
 

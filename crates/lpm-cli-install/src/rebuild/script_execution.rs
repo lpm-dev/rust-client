@@ -286,7 +286,7 @@ impl PreparedPackageScripts {
             dependency_package_roots: if sandbox_options.build_cache_isolation {
                 Vec::new()
             } else {
-                store_package_roots()
+                store_package_roots(project_dir)
             },
             workspace_read_dirs: tools.workspace_read_dirs.clone(),
             source_read_dirs: Vec::new(),
@@ -642,26 +642,49 @@ pub(super) fn host_path(path: &OsStr, project_dir: &Path) -> OsString {
 /// store of its own. Each must be the store's own `links` folder, never a
 /// link to one, so a stale link can't widen a grant to wherever it leads.
 /// Other backends never widen, so they get none.
-fn store_package_roots() -> Vec<PathBuf> {
+fn store_package_roots(project_dir: &Path) -> Vec<PathBuf> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
-    let Ok(lpm_root) = lpm_common::LpmRoot::from_env() else {
-        return Vec::new();
-    };
-    [
-        lpm_store::v2::StoreV2Paths::from_lpm_root(&lpm_root).links_root(),
-        lpm_store::v2::StoreV2Paths::from_lpm_root_v3(&lpm_root).links_root(),
-    ]
-    .into_iter()
-    .filter(|links| {
-        links.symlink_metadata().is_ok_and(|metadata| {
+    let mut roots = Vec::new();
+    if let Ok(lpm_root) = lpm_common::LpmRoot::from_env() {
+        roots.extend(
+            [
+                lpm_store::v2::StoreV2Paths::from_lpm_root(&lpm_root).links_root(),
+                lpm_store::v2::StoreV2Paths::from_lpm_root_v3(&lpm_root).links_root(),
+            ]
+            .into_iter()
+            .filter(|links| {
+                links.symlink_metadata().is_ok_and(|metadata| {
+                    metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata)
+                })
+            })
+            .filter_map(|links| links.canonicalize().ok())
+            .filter(|links| links.file_name().is_some_and(|name| name == "links")),
+        );
+    }
+    let (local_links, _) = lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
+    let local_links_is_real = local_links
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata));
+    let parent_is_real = local_links.parent().is_some_and(|parent| {
+        parent.symlink_metadata().is_ok_and(|metadata| {
             metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata)
         })
-    })
-    .filter_map(|links| links.canonicalize().ok())
-    .filter(|links| links.file_name().is_some_and(|name| name == "links"))
-    .collect()
+    });
+    if local_links_is_real
+        && parent_is_real
+        && let Ok(canonical) = local_links.canonicalize()
+        && canonical.file_name().and_then(|n| n.to_str()) == Some(".lpm")
+        && canonical
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("node_modules")
+    {
+        roots.push(canonical);
+    }
+    roots
 }
 
 /// — resolve the live per-package directory where lifecycle
@@ -736,7 +759,7 @@ pub(super) fn spawn_lifecycle_child(
         secret_read_allow: extra_secret_read_allow.to_vec(),
         dependency_read_dirs: reads.dependency_dirs.clone(),
         dependency_links: Vec::new(),
-        dependency_package_roots: store_package_roots(),
+        dependency_package_roots: store_package_roots(project_dir),
         workspace_read_dirs: Vec::new(),
         source_read_dirs: reads.source_dirs.clone(),
         // Only the publish lifecycle spawns here, with the network denied,
