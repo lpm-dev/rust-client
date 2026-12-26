@@ -225,6 +225,7 @@ pub async fn run(
                 crate::commands::query::QueryEvalOptions {
                     keep_omitted_rows: true,
                     populate_lpm_dependencies: true,
+                    include_workspace_members: true,
                 },
             )
             .await?;
@@ -245,8 +246,7 @@ pub async fn run(
     };
 
     let skip_behavioral = matches!(fail_policy, FailPolicy::Vuln);
-    let require_behavioral_coverage =
-        !matches!(fail_policy, FailPolicy::Vuln | FailPolicy::Secrets);
+    let require_behavioral_coverage = !matches!(fail_policy, FailPolicy::Vuln);
 
     let scan::AuditScan {
         discovery,
@@ -292,10 +292,7 @@ pub async fn run(
         }
     };
     let now_unix = lpm_common::Timestamp::now().unix_seconds();
-    let track_unused = osv_degraded_reason.is_none()
-        && query_match_set.is_none()
-        && !(loaded_audit_config.is_workspace_root_with_members
-            && discovery.manager == discovery::ManagerKind::Lpm);
+    let track_unused = osv_degraded_reason.is_none() && query_match_set.is_none();
     let mut ignore_eval = ignore::evaluate_audit_ignores(
         raw_osv_vulns,
         &loaded_audit_config.config,

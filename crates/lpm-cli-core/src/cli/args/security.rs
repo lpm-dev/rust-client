@@ -136,7 +136,8 @@ pub(crate) struct AuditArgs {
   secrets  — only hardcoded secret findings from --secrets mode\n\
   all      — vulnerabilities and high/critical findings in regular mode, or secrets in --secrets mode\n\n\
 Without --fail-on, regular audits fail on vulnerabilities and critical findings.\n\
-Secret scans fail on any secret finding. Incomplete scans always fail."
+`--fail-on vuln` skips behavioral source scanning and only requires OSV/registry completeness.\n\
+Secret scans fail on any secret finding. Incomplete scans fail for the enabled scan phases."
     )]
     pub(crate) fail_on: Option<commands::audit::FailPolicy>,
 

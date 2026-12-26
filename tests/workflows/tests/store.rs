@@ -1028,6 +1028,19 @@ fn store_verify_deep_detects_tampered_v2_object_files() {
         envelope["corrupted"].as_u64().unwrap_or(0) >= 1,
         "tampered v2 object must increment corrupted count: {envelope:#}"
     );
+
+    // Deleting package.json from an object directory must ALSO be caught (not silently skipped).
+    std::fs::remove_file(object_dir.join("package.json"))
+        .expect("delete package.json from v2 object");
+    let missing_pkg_out = lpm(&project)
+        .args(["--json", "store", "verify", "--deep"])
+        .output()
+        .expect("run lpm store verify --deep after deleting package.json");
+    assert!(
+        !missing_pkg_out.status.success(),
+        "store verify --deep must fail when package.json is deleted from a v2 object:\nstdout: {}",
+        String::from_utf8_lossy(&missing_pkg_out.stdout)
+    );
 }
 
 #[path = "store_contract/mod.rs"]

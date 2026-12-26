@@ -17,6 +17,7 @@ use std::sync::Arc;
 pub(crate) struct ProjectV2BaselineIndex {
     uses_virtual_store: bool,
     scoped: lpm_store::V2BaselineIndex,
+    by_path: HashMap<String, Arc<lpm_store::InstalledPackageBaseline>>,
     by_instance: HashMap<lpm_common::PackageInstanceId, Arc<lpm_store::InstalledPackageBaseline>>,
     by_coordinates: HashMap<(String, String), Vec<Arc<lpm_store::InstalledPackageBaseline>>>,
     global: std::sync::OnceLock<lpm_store::V2BaselineIndex>,
@@ -37,11 +38,13 @@ pub(crate) fn build_project_v2_baseline_index(
     store_version: lpm_store::StoreVersion,
     lockfile: Option<&lpm_lockfile::Lockfile>,
     workspace_root: Option<&super::discovery::WorkspaceRootDiscovery>,
+    workspace_members: &[super::discovery::WorkspaceMemberDiscovery],
 ) -> ProjectV2BaselineIndex {
     if !store_version.uses_virtual_store() {
         return ProjectV2BaselineIndex {
             uses_virtual_store: false,
             scoped: lpm_store::V2BaselineIndex::default(),
+            by_path: HashMap::new(),
             by_instance: HashMap::new(),
             by_coordinates: HashMap::new(),
             global: std::sync::OnceLock::new(),
@@ -49,6 +52,7 @@ pub(crate) fn build_project_v2_baseline_index(
         };
     }
     let scoped = lpm_store::V2BaselineIndex::for_project(project_dir, lpm_root);
+    let mut by_path = HashMap::new();
     let mut by_instance = lockfile.map_or_else(HashMap::new, |lockfile| {
         build_instance_baselines(project_dir, &scoped, lockfile)
     });
@@ -60,26 +64,24 @@ pub(crate) fn build_project_v2_baseline_index(
             &workspace_index,
             &workspace.lockfile,
         ));
-    } else if lockfile.is_some()
-        && let Ok(full_lockfile) = lpm_lockfile::Lockfile::read_full_for_project(project_dir)
-        && full_lockfile.has_workspace_projections()
-        && full_lockfile.importers.keys().any(|key| key != ".")
-    {
-        for importer_key in full_lockfile.importers.keys().filter(|key| *key != ".") {
-            if let Ok(member_lockfile) = full_lockfile.project_importer(importer_key) {
-                let member_dir = project_dir.join(importer_key);
-                let member_index = lpm_store::V2BaselineIndex::for_project(&member_dir, lpm_root);
-                by_instance.extend(build_instance_baselines(
-                    &member_dir,
-                    &member_index,
-                    &member_lockfile,
-                ));
+    }
+    for member in workspace_members {
+        let member_index = lpm_store::V2BaselineIndex::for_project(&member.project_root, lpm_root);
+        let member_baselines =
+            build_instance_baselines(&member.project_root, &member_index, &member.lockfile);
+        for (instance_id, prefixed_path) in &member.prefixed_paths_by_instance {
+            if let Some(baseline) = member_baselines.get(instance_id) {
+                by_path.insert(prefixed_path.clone(), Arc::clone(baseline));
+                by_instance
+                    .entry(*instance_id)
+                    .or_insert_with(|| Arc::clone(baseline));
             }
         }
     }
     ProjectV2BaselineIndex {
         uses_virtual_store: true,
         scoped,
+        by_path,
         by_instance,
         by_coordinates: HashMap::new(),
         global: std::sync::OnceLock::new(),
@@ -94,7 +96,7 @@ pub(crate) fn build_project_script_review_index(
     lockfile: Option<&lpm_lockfile::Lockfile>,
 ) -> ProjectV2BaselineIndex {
     let mut index =
-        build_project_v2_baseline_index(project_dir, lpm_root, store_version, lockfile, None);
+        build_project_v2_baseline_index(project_dir, lpm_root, store_version, lockfile, None, &[]);
     if !store_version.uses_virtual_store() {
         index.by_coordinates = v1_artifact_baselines(project_dir, lpm_root, lockfile);
     } else {
@@ -164,6 +166,9 @@ pub(crate) fn find_project_baseline_by_identity(
     lpm_root: &lpm_common::LpmRoot,
     package: &DiscoveredPackage,
 ) -> Option<Arc<lpm_store::InstalledPackageBaseline>> {
+    if let Some(baseline) = index.by_path.get(&package.path) {
+        return Some(Arc::clone(baseline));
+    }
     if let Some(instance_id) = package.instance_id {
         if let Some(baseline) = index.by_instance.get(&instance_id) {
             return Some(Arc::clone(baseline));
@@ -325,6 +330,21 @@ impl PackageInventory {
         )
     }
 
+    pub(crate) fn discover_for_query_with_members(
+        project_dir: &Path,
+        include_workspace_root: bool,
+        populate_lpm_dependencies: bool,
+        reachability: discovery::Reachability,
+    ) -> Result<discovery::DiscoveryResult, lpm_common::LpmError> {
+        discovery::discover_packages_for_query_with_options(
+            project_dir,
+            include_workspace_root,
+            true,
+            populate_lpm_dependencies,
+            reachability,
+        )
+    }
+
     /// Discover packages strictly from the project's lockfile without touching
     /// `node_modules` or the package store.
     pub(crate) fn discover_from_lockfile_only(
@@ -387,6 +407,7 @@ impl PackageInventory {
                 store_version,
                 discovery.lpm_lockfile.as_deref(),
                 discovery.workspace_root.as_ref(),
+                &discovery.workspace_members,
             )
         });
         let BehavioralAnalyses {
@@ -557,6 +578,7 @@ pub(crate) fn load_behavioral_analyses_with_lockfile(
                 store_version,
                 baseline_lockfile.or(discovery.lpm_lockfile.as_deref()),
                 discovery.workspace_root.as_ref(),
+                &discovery.workspace_members,
             )
         })
     } else {
@@ -1395,6 +1417,7 @@ mod tests {
             packages: vec![first, second],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -1447,6 +1470,7 @@ mod tests {
             ],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -1477,6 +1501,7 @@ mod tests {
             }],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -1559,6 +1584,7 @@ mod tests {
             ],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -1610,6 +1636,7 @@ mod tests {
             packages: vec![present, skipped],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -1675,6 +1702,7 @@ mod tests {
             packages,
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -1684,6 +1712,7 @@ mod tests {
             lpm_store::StoreVersion::V1,
             None,
             None,
+            &[],
         );
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1746,6 +1775,7 @@ mod tests {
             packages: vec![pkg.clone()],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -1867,6 +1897,7 @@ mod tests {
             packages: vec![pkg_a.clone(), pkg_b.clone()],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -1876,6 +1907,7 @@ mod tests {
             lpm_store::StoreVersion::V1,
             None,
             None,
+            &[],
         );
 
         let loaded =

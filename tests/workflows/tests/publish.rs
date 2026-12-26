@@ -8854,28 +8854,58 @@ fn publish_downgrades_generic_password_in_docs_and_tests_and_honors_secret_scan_
         String::from_utf8_lossy(&allowed_out.stderr),
     );
 
-    // Wildcards in lpm.secretScanAllow must be rejected.
-    project.write_file(
-        "package.json",
-        r#"{
-            "name": "doc-secret-example",
-            "version": "1.0.0",
-            "main": "index.js",
-            "license": "MIT",
-            "files": ["index.js"],
-            "lpm": {
-                "secretScanAllow": [
-                    { "path": "*.js", "pattern": "generic_password" }
-                ]
-            }
-        }"#,
-    );
-    let wildcard_out = lpm(&project)
-        .args(["publish", "--check", "--npm"])
-        .output()
-        .expect("run publish with wildcard secretScanAllow");
+    let allowed_stderr = String::from_utf8_lossy(&allowed_out.stderr);
     assert!(
-        !wildcard_out.status.success(),
-        "wildcard in lpm.secretScanAllow must be rejected"
+        allowed_stderr.contains("lpm.secretScanAllow"),
+        "allowed findings must be transparently reported:\n{allowed_stderr}"
     );
+
+    // Wildcards, unknown pattern names, and blocked_file in lpm.secretScanAllow must be rejected.
+    project.write_file("index.js", "module.exports = 'clean';\n");
+    for (label, rule_json, expected_msg) in [
+        (
+            "wildcard path",
+            r#"{ "path": "*.js", "pattern": "generic_password" }"#,
+            "exact package-relative path without wildcards",
+        ),
+        (
+            "unknown pattern",
+            r#"{ "path": "index.js", "pattern": "generic-password" }"#,
+            "not a recognized secret pattern",
+        ),
+        (
+            "blocked_file",
+            r#"{ "path": ".env", "pattern": "blocked_file" }"#,
+            "cannot allowlist `blocked_file`",
+        ),
+    ] {
+        project.write_file(
+            "package.json",
+            &format!(
+                r#"{{
+                    "name": "doc-secret-example",
+                    "version": "1.0.0",
+                    "main": "index.js",
+                    "license": "MIT",
+                    "files": ["index.js"],
+                    "lpm": {{
+                        "secretScanAllow": [{rule_json}]
+                    }}
+                }}"#
+            ),
+        );
+        let rejected = lpm(&project)
+            .args(["publish", "--check", "--npm"])
+            .output()
+            .expect("run publish with invalid secretScanAllow");
+        assert!(
+            !rejected.status.success(),
+            "{label} in lpm.secretScanAllow must be rejected"
+        );
+        let rejected_stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            rejected_stderr.contains(expected_msg),
+            "{label} rejection must explain why ({expected_msg}):\n{rejected_stderr}"
+        );
+    }
 }

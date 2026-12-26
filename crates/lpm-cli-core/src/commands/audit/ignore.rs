@@ -20,9 +20,6 @@ pub struct AuditIgnoreOptions {
 #[derive(Debug, Clone, Default)]
 pub(in crate::commands::audit) struct LoadedAuditConfig {
     pub(in crate::commands::audit) config: AuditConfig,
-    /// True when auditing at the root of a multi-member workspace (whose LPM
-    /// importer scan only inspects the root importer, not workspace members).
-    pub(in crate::commands::audit) is_workspace_root_with_members: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -239,14 +236,10 @@ pub(in crate::commands::audit) fn load_project_audit_config(
     });
 
     if let Some(ws) = workspace {
-        let has_members = !ws.members.is_empty();
         let root_cfg = parse_package_json_audit_config(&ws.root, &ws.root_package)?;
 
         if !allow_member_config || lpm_workspace::is_same_directory(start_dir, &ws.root) {
-            return Ok(LoadedAuditConfig {
-                config: root_cfg,
-                is_workspace_root_with_members: has_members,
-            });
+            return Ok(LoadedAuditConfig { config: root_cfg });
         }
 
         // Only merge a member's `lpm.audit` when `start_dir` resolves to a
@@ -266,26 +259,17 @@ pub(in crate::commands::audit) fn load_project_audit_config(
         if let Some(member) = member {
             let member_cfg = parse_package_json_audit_config(&member.path, &member.package)?;
             let merged = merge_audit_configs(root_cfg, member_cfg).map_err(LpmError::Audit)?;
-            return Ok(LoadedAuditConfig {
-                config: merged,
-                is_workspace_root_with_members: false,
-            });
+            return Ok(LoadedAuditConfig { config: merged });
         }
 
-        return Ok(LoadedAuditConfig {
-            config: root_cfg,
-            is_workspace_root_with_members: has_members,
-        });
+        return Ok(LoadedAuditConfig { config: root_cfg });
     }
 
     // Standalone project: read strictly from the lockfile owner so running
     // inside `node_modules/<dep>` cannot inject ignores from a dependency's
     // `package.json`.
     let config = read_manifest_audit_config(owner_dir)?;
-    Ok(LoadedAuditConfig {
-        config,
-        is_workspace_root_with_members: false,
-    })
+    Ok(LoadedAuditConfig { config })
 }
 
 /// Fast count-only filter for callers (`install_summary`, `audit fix`

@@ -220,7 +220,7 @@ pub(super) async fn run_scan_with_preloaded(
     let mut behavioral_results = Vec::with_capacity(discovery.packages.len());
 
     let behavioral = if skip_behavioral {
-        Ok(BehavioralSummary::empty())
+        Ok(BehavioralSummary::skipped())
     } else if let Some(lock_path) = store_lock {
         let mut summary = None;
         lpm_common::with_shared_lock(lock_path, || {

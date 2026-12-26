@@ -813,14 +813,18 @@ pub fn scan_content(content: &str, file_path: &str) -> Vec<SecretMatch> {
     scan.matches
 }
 
+/// Whether `name` is a registered secret pattern name in `SECRET_PATTERNS`.
+pub fn is_known_secret_pattern(name: &str) -> bool {
+    SECRET_PATTERNS
+        .iter()
+        .any(|(_, pattern_name, _, _)| *pattern_name == name)
+}
+
 /// Whether `path` points to documentation or example files where generic
 /// password snippets are expected to be illustrative rather than live secrets.
 pub fn is_documentation_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
-    let trimmed = normalized
-        .trim_start_matches("./")
-        .strip_prefix("package/")
-        .unwrap_or_else(|| normalized.trim_start_matches("./"));
+    let trimmed = normalized.trim_start_matches("./");
     let (dirs, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
     if dirs.split('/').any(|segment| {
         matches!(
@@ -831,15 +835,24 @@ pub fn is_documentation_path(path: &str) -> bool {
         return true;
     }
     let lower_name = name.to_ascii_lowercase();
-    if let Some((_, ext)) = lower_name.rsplit_once('.')
-        && matches!(ext, "md" | "mdx" | "txt" | "rst" | "adoc")
-    {
+    let (stem, ext) = match lower_name.rsplit_once('.') {
+        Some((stem, ext)) => (stem, Some(ext)),
+        None => (lower_name.as_str(), None),
+    };
+    if matches!(ext, Some("md" | "mdx" | "rst" | "adoc")) {
         return true;
     }
-    matches!(
-        lower_name.split('.').next().unwrap_or(""),
-        "readme" | "changelog" | "history" | "contributing" | "migration" | "security" | "license"
-    )
+    matches!(ext, None | Some("txt"))
+        && matches!(
+            stem,
+            "readme"
+                | "changelog"
+                | "history"
+                | "contributing"
+                | "migration"
+                | "security"
+                | "license"
+        )
 }
 
 fn generic_password_value_regex() -> &'static regex::bytes::Regex {
@@ -850,17 +863,43 @@ fn generic_password_value_regex() -> &'static regex::bytes::Regex {
     })
 }
 
+fn is_format_specifier_placeholder(trimmed: &str) -> bool {
+    if !trimmed.contains('%') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut idx = 0;
+    let mut saw_specifier = false;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            let Some(&next) = bytes.get(idx + 1) else {
+                return false;
+            };
+            if matches!(next, b's' | b'd' | b'v' | b'w' | b'%' | b'q') {
+                saw_specifier = true;
+                idx += 2;
+                continue;
+            }
+            return false;
+        }
+        if matches!(bytes[idx], b'-' | b'_' | b':' | b'/' | b' ' | b'.') {
+            idx += 1;
+            continue;
+        }
+        return false;
+    }
+    saw_specifier
+}
+
 fn is_generic_password_placeholder(value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.contains("${")
-        || trimmed.contains("{{")
-        || trimmed.contains("}}")
+    if (trimmed.starts_with("${") && trimmed.ends_with('}'))
+        || (trimmed.starts_with("{{") && trimmed.ends_with("}}"))
         || (trimmed.starts_with('<') && trimmed.ends_with('>'))
-        || trimmed.contains("%s")
-        || trimmed.contains("%d")
+        || is_format_specifier_placeholder(trimmed)
         || trimmed.starts_with("...")
     {
         return true;
@@ -877,9 +916,6 @@ fn is_generic_password_placeholder(value: &str) -> bool {
     if matches!(
         lower.as_str(),
         "password"
-            | "password1"
-            | "password123"
-            | "password1234"
             | "mypassword"
             | "my-password"
             | "my_password"
@@ -906,26 +942,19 @@ fn is_generic_password_placeholder(value: &str) -> bool {
             | "placeholder"
             | "12345678"
             | "123456789"
-            | "1234567890"
             | "abcdefgh"
-            | "supersecret"
             | "super-secret"
             | "super_secret"
             | "mysecretpassword"
             | "my-secret-password"
             | "my_secret_password"
-            | "secret123"
-            | "secret1234"
-            | "letmein1"
-            | "qwerty123"
-            | "admin123"
             | "redacted"
             | "[redacted]"
             | "***redacted***"
     ) {
         return true;
     }
-    [
+    let placeholder_prefixes = [
         "your-",
         "your_",
         "example-",
@@ -934,18 +963,19 @@ fn is_generic_password_placeholder(value: &str) -> bool {
         "placeholder_",
         "dummy-",
         "dummy_",
-        "sample-",
-        "sample_",
         "enter-",
         "enter_",
         "insert-",
         "insert_",
-        "<your",
-        "<pass",
-        "<secret",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
+    ];
+    placeholder_prefixes.iter().any(|prefix| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b' '))
+        })
+    })
 }
 
 fn generic_password_has_non_placeholder_value(line: &[u8]) -> bool {
@@ -2255,5 +2285,62 @@ mod tests {
         let over = scan_file_content_with_budget(b"0123456789abcdef", "src/a.js", &mut byte_budget);
         assert_eq!(over.limit_exceeded, Some(SecretScanLimit::Bytes));
         assert_eq!(byte_budget.exceeded(), Some(SecretScanLimit::Bytes));
+    }
+
+    #[test]
+    fn documentation_path_excludes_production_source_and_arbitrary_txt_files() {
+        for doc in [
+            "README.md",
+            "README",
+            "README.txt",
+            "SECURITY.md",
+            "MIGRATION.txt",
+            "docs/auth.js",
+            "examples/login.ts",
+        ] {
+            assert!(is_documentation_path(doc), "expected doc path: {doc}");
+        }
+        for non_doc in [
+            "src/security.js",
+            "lib/migration.ts",
+            "src/history.py",
+            "src/license.js",
+            "secrets.txt",
+            "config/passwords.txt",
+        ] {
+            assert!(
+                !is_documentation_path(non_doc),
+                "expected non-doc path: {non_doc}"
+            );
+        }
+    }
+
+    #[test]
+    fn placeholder_filter_retains_real_weak_or_punctuation_passwords() {
+        for placeholder in [
+            "password = \"your-password-here\"",
+            "password = \"${DB_PASSWORD}\"",
+            "password = \"{{vault_password}}\"",
+            "password = \"<your-password>\"",
+            "password = \"********\"",
+            "password = \"changeme\"",
+        ] {
+            assert!(
+                scan_content(placeholder, "src/index.js").is_empty(),
+                "expected placeholder to be ignored: {placeholder}"
+            );
+        }
+        for real_secret in [
+            "password = \"admin123\"",
+            "password = \"password123\"",
+            "password = \"K%d93xQ!vzP2\"",
+            "password = \"sample-Corp!Prod#2024\"",
+            "password = \"realPass}}99\"",
+        ] {
+            assert!(
+                !scan_content(real_secret, "src/index.js").is_empty(),
+                "expected real password to be flagged: {real_secret}"
+            );
+        }
     }
 }

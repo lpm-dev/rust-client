@@ -1,7 +1,11 @@
+use std::collections::HashSet;
+
 use crate::install_ui;
 use lpm_common::LpmError;
 use lpm_security::behavioral::roles::is_test_path;
-use lpm_security::behavioral::secrets::{SecretMatch, SecretScanResult, is_documentation_path};
+use lpm_security::behavioral::secrets::{
+    SecretMatch, SecretScanResult, is_documentation_path, is_known_secret_pattern,
+};
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum SecretScanLine {
@@ -17,8 +21,7 @@ pub(super) struct SecretScanAllowRule {
 }
 
 fn normalize_package_relative_path(raw: &str) -> &str {
-    let trimmed = raw.trim().trim_start_matches("./");
-    trimmed.strip_prefix("package/").unwrap_or(trimmed)
+    raw.trim().trim_start_matches("./")
 }
 
 pub(super) fn parse_secret_scan_allowlist(
@@ -72,6 +75,7 @@ pub(super) fn parse_secret_scan_allowlist(
         if path.is_empty()
             || path.starts_with('/')
             || path.contains('\\')
+            || path.contains(':')
             || path.contains('*')
             || path.contains('?')
             || path.contains('[')
@@ -94,6 +98,16 @@ pub(super) fn parse_secret_scan_allowlist(
         {
             return Err(LpmError::ProjectFile(format!(
                 "`lpm.secretScanAllow[{idx}].pattern` must be an exact pattern name without wildcards"
+            )));
+        }
+        if pattern == "blocked_file" {
+            return Err(LpmError::ProjectFile(format!(
+                "`lpm.secretScanAllow[{idx}].pattern` cannot allowlist `blocked_file`; remove sensitive credential files from the package instead"
+            )));
+        }
+        if !is_known_secret_pattern(pattern) {
+            return Err(LpmError::ProjectFile(format!(
+                "`lpm.secretScanAllow[{idx}].pattern` is not a recognized secret pattern: `{pattern}`"
             )));
         }
 
@@ -150,6 +164,8 @@ pub(crate) fn run_publish_secret_scan<'a>(
     let mut scanned_artifact = false;
     let mut blocking_matches = Vec::new();
     let mut warning_matches = Vec::new();
+    let mut allowed_matches = Vec::new();
+    let mut seen_matches: HashSet<(Option<String>, usize, String)> = HashSet::new();
     let mut files_scanned = 0usize;
 
     for secret_scan in secret_scans {
@@ -161,7 +177,16 @@ pub(crate) fn run_publish_secret_scan<'a>(
             )));
         }
         for secret_match in &secret_scan.matches {
+            let dedup_key = (
+                secret_match.file_path.clone(),
+                secret_match.line,
+                secret_match.pattern_name.clone(),
+            );
+            if !seen_matches.insert(dedup_key) {
+                continue;
+            }
             if is_allowlisted_match(secret_match, &allowlist) {
+                allowed_matches.push(secret_match.clone());
                 continue;
             }
             if is_downgraded_doc_or_test_match(secret_match) {
@@ -185,9 +210,13 @@ pub(crate) fn run_publish_secret_scan<'a>(
             incomplete_reason: None,
         };
         if json_output {
-            println!("{}", secret_scan_json(&blocking_scan));
+            println!(
+                "{}",
+                secret_scan_json_with_details(&blocking_scan, &warning_matches, &allowed_matches)
+            );
         } else {
             emit_secret_scan_human(&blocking_scan);
+            emit_allowed_secret_scan_note(&allowed_matches);
         }
         return Err(LpmError::ExitCode(1));
     }
@@ -207,31 +236,72 @@ pub(crate) fn run_publish_secret_scan<'a>(
                 install_ui::detail_line(format_secret_match(secret_match));
             }
         }
+        emit_allowed_secret_scan_note(&allowed_matches);
         install_ui::done("Secret scan passed");
     }
     Ok(())
 }
 
-pub(super) fn secret_scan_json(scan: &SecretScanResult) -> serde_json::Value {
-    let matches_json: Vec<serde_json::Value> = scan
-        .matches
-        .iter()
-        .map(|m| {
-            serde_json::json!({
-                "pattern": m.pattern_name,
-                "description": m.description,
-                "line": m.line,
-                "severity": m.severity,
-            })
-        })
-        .collect();
+fn emit_allowed_secret_scan_note(allowed_matches: &[SecretMatch]) {
+    if allowed_matches.is_empty() {
+        return;
+    }
+    install_ui::detail_line(crate::install_ui::terminal_line!(
+        "{} {} secret scan {} allowed by {}",
+        install_ui::dim("note:"),
+        allowed_matches.len(),
+        if allowed_matches.len() == 1 {
+            "finding"
+        } else {
+            "findings"
+        },
+        install_ui::cyan("lpm.secretScanAllow")
+    ));
+    for secret_match in allowed_matches {
+        install_ui::detail_line(format_secret_match(secret_match));
+    }
+}
 
-    serde_json::json!({
+fn secret_match_json(m: &SecretMatch) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "pattern": m.pattern_name,
+        "description": m.description,
+        "line": m.line,
+        "severity": m.severity,
+    });
+    if let Some(path) = m.file_path.as_deref() {
+        entry["path"] = serde_json::json!(normalize_package_relative_path(path));
+    }
+    entry
+}
+
+#[cfg(test)]
+pub(super) fn secret_scan_json(scan: &SecretScanResult) -> serde_json::Value {
+    secret_scan_json_with_details(scan, &[], &[])
+}
+
+pub(super) fn secret_scan_json_with_details(
+    scan: &SecretScanResult,
+    warnings: &[SecretMatch],
+    allowed: &[SecretMatch],
+) -> serde_json::Value {
+    let matches_json: Vec<serde_json::Value> = scan.matches.iter().map(secret_match_json).collect();
+
+    let mut payload = serde_json::json!({
         "success": false,
         "error": "secret_scan_failed",
         "matches": matches_json,
         "hint": "Add a scoped entry under `lpm.secretScanAllow` in package.json or use --allow-secrets to bypass (not recommended)",
-    })
+    });
+    if !warnings.is_empty() {
+        payload["warnings"] =
+            serde_json::json!(warnings.iter().map(secret_match_json).collect::<Vec<_>>());
+    }
+    if !allowed.is_empty() {
+        payload["allowed"] =
+            serde_json::json!(allowed.iter().map(secret_match_json).collect::<Vec<_>>());
+    }
+    payload
 }
 
 pub(super) fn emit_secret_scan_human(scan: &SecretScanResult) {
