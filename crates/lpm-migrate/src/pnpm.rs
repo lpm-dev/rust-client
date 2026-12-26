@@ -20,13 +20,240 @@ struct PnpmLockfile {
     #[serde(default, rename = "lockfileVersion")]
     lockfile_version: Option<PnpmLockfileVersion>,
     #[serde(default, rename = "packageManagerDependencies")]
-    package_manager_dependencies: Option<IgnoredAny>,
+    package_manager_dependencies: Option<NonEmptyYamlMap>,
+    #[serde(default, rename = "configDependencies")]
+    config_dependencies: Option<NonEmptyYamlMap>,
     #[serde(default)]
-    importers: Option<IgnoredAny>,
+    importers: Option<PnpmImportersSummary>,
     #[serde(default)]
     packages: BoundedMap<HashMap<String, PnpmPackage>, MAX_PACKAGES>,
     #[serde(default)]
     snapshots: BoundedMap<HashMap<String, PnpmSnapshot>, MAX_PACKAGES>,
+}
+
+struct NonEmptyYamlMap(bool);
+
+impl<'de> Deserialize<'de> for NonEmptyYamlMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MapVisitor;
+
+        impl<'de> Visitor<'de> for MapVisitor {
+            type Value = NonEmptyYamlMap;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a YAML mapping")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut non_empty = false;
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+                    non_empty = true;
+                }
+                Ok(NonEmptyYamlMap(non_empty))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+        }
+
+        deserializer.deserialize_any(MapVisitor)
+    }
+}
+
+#[derive(Default)]
+struct PnpmImportersSummary {
+    importer_count: usize,
+    has_bootstrap_deps: bool,
+    has_project_deps: bool,
+}
+
+impl<'de> Deserialize<'de> for PnpmImportersSummary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ImportersVisitor;
+
+        impl<'de> Visitor<'de> for ImportersVisitor {
+            type Value = PnpmImportersSummary;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a pnpm lockfile importers mapping")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut summary = PnpmImportersSummary::default();
+                while let Some((_, entry)) = map.next_entry::<IgnoredAny, PnpmImporterEntry>()? {
+                    summary.importer_count = summary.importer_count.saturating_add(1);
+                    summary.has_bootstrap_deps |= entry.has_bootstrap_deps;
+                    summary.has_project_deps |= entry.has_project_deps;
+                }
+                Ok(summary)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+        }
+
+        deserializer.deserialize_any(ImportersVisitor)
+    }
+}
+
+#[derive(Default)]
+struct PnpmImporterEntry {
+    has_bootstrap_deps: bool,
+    has_project_deps: bool,
+}
+
+impl<'de> Deserialize<'de> for PnpmImporterEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ImporterEntryVisitor;
+
+        impl<'de> Visitor<'de> for ImporterEntryVisitor {
+            type Value = PnpmImporterEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a pnpm lockfile importer mapping")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entry = PnpmImporterEntry::default();
+                while let Some(key) = map.next_key::<PnpmScalarString>()? {
+                    match key.0.as_deref() {
+                        Some("packageManagerDependencies" | "configDependencies") => {
+                            entry.has_bootstrap_deps |= map.next_value::<NonEmptyYamlMap>()?.0;
+                        }
+                        Some("dependencies" | "devDependencies" | "optionalDependencies") => {
+                            entry.has_project_deps |= map.next_value::<NonEmptyYamlMap>()?.0;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(entry)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+        }
+
+        deserializer.deserialize_any(ImporterEntryVisitor)
+    }
 }
 
 struct PnpmLockfileVersion(Option<String>);
@@ -293,7 +520,8 @@ pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
     const MAX_YAML_DOCUMENTS: usize = 4;
     let mut selected: Option<PnpmLockfile> = None;
     let mut doc_count = 0usize;
-    let mut cumulative_entries = 0usize;
+    let mut cumulative_packages = 0usize;
+    let mut cumulative_snapshots = 0usize;
     for document in serde_yaml::Deserializer::from_str(content) {
         doc_count += 1;
         if doc_count > MAX_YAML_DOCUMENTS {
@@ -306,14 +534,31 @@ pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
         let Some(lockfile) = parsed else {
             continue;
         };
-        cumulative_entries = cumulative_entries
-            .saturating_add(lockfile.packages.len())
-            .saturating_add(lockfile.snapshots.len());
-        enforce_package_limit(cumulative_entries)?;
-        // pnpm 12 prefixes a bootstrap document (`packageManagerDependencies`
-        // without project `importers`) before the real project lockfile.
-        let is_bootstrap_doc =
-            lockfile.package_manager_dependencies.is_some() && lockfile.importers.is_none();
+        // v9 lockfiles mirror entries across `packages` and `snapshots`, so cap
+        // each map independently rather than summing them together.
+        cumulative_packages = cumulative_packages.saturating_add(lockfile.packages.len());
+        cumulative_snapshots = cumulative_snapshots.saturating_add(lockfile.snapshots.len());
+        enforce_package_limit(cumulative_packages)?;
+        enforce_package_limit(cumulative_snapshots)?;
+        // pnpm 12 prefixes a bootstrap document before the project lockfile whose
+        // importers declare only `packageManagerDependencies` / `configDependencies`
+        // (or top-level bootstrap sections without importers).
+        let has_top_level_bootstrap = lockfile
+            .package_manager_dependencies
+            .as_ref()
+            .is_some_and(|map| map.0)
+            || lockfile
+                .config_dependencies
+                .as_ref()
+                .is_some_and(|map| map.0);
+        let is_bootstrap_doc = match &lockfile.importers {
+            None => has_top_level_bootstrap,
+            Some(importers) => {
+                !importers.has_project_deps
+                    && (importers.has_bootstrap_deps
+                        || (importers.importer_count == 0 && has_top_level_bootstrap))
+            }
+        };
         if is_bootstrap_doc {
             continue;
         }
@@ -704,10 +949,14 @@ fn clean_pnpm_dep_entry(dep_name: &str, raw_version: &str, format: PnpmFormat) -
     // Check for `<real-name>@<version>` alias (split at first `@` > 0 BEFORE
     // stripping v5/v6 `_` suffixes so package names with `_` like `string_decoder`
     // or `lodash_es` are preserved AND v6 `_peer@1.0.0` suffixes stay in the version).
-    let (maybe_real_name, raw_ver_part) = if let Some(at_pos) = without_parens
-        .char_indices()
-        .find(|&(i, c)| c == '@' && i > 0)
-        .map(|(i, _)| i)
+    // pnpm v5 never writes bare `<name>@<version>` aliases (it uses `/<name>/<ver>`),
+    // and non-package paths like `github.com/owner/repo/abc123_react@17.0.2` must not
+    // be mistaken for an npm alias.
+    let (maybe_real_name, raw_ver_part) = if format != PnpmFormat::V5
+        && let Some(at_pos) = without_parens
+            .char_indices()
+            .find(|&(i, c)| c == '@' && i > 0)
+            .map(|(i, _)| i)
     {
         let candidate_name = &without_parens[..at_pos];
         let candidate_ver = &without_parens[at_pos + 1..];
@@ -715,7 +964,9 @@ fn clean_pnpm_dep_entry(dep_name: &str, raw_version: &str, format: PnpmFormat) -
             .split('_')
             .next()
             .is_some_and(|prefix| lpm_semver::Version::parse(prefix).is_ok());
-        if !candidate_name.is_empty() && !candidate_ver.is_empty() && !looks_like_v6_version_prefix
+        if is_valid_npm_package_name(candidate_name)
+            && !candidate_ver.is_empty()
+            && !looks_like_v6_version_prefix
         {
             (Some(candidate_name), candidate_ver)
         } else {
@@ -726,7 +977,7 @@ fn clean_pnpm_dep_entry(dep_name: &str, raw_version: &str, format: PnpmFormat) -
     };
 
     let cleaned_ver = match format {
-        PnpmFormat::V5 | PnpmFormat::V6 => raw_ver_part.split('_').next().unwrap_or(raw_ver_part),
+        PnpmFormat::V5 | PnpmFormat::V6 => strip_v5_v6_peer_suffix(raw_ver_part),
         PnpmFormat::V9 => raw_ver_part,
     }
     .trim();
@@ -740,6 +991,39 @@ fn clean_pnpm_dep_entry(dep_name: &str, raw_version: &str, format: PnpmFormat) -
         );
     }
     (dep_name.to_owned(), cleaned_ver.to_owned())
+}
+
+fn is_valid_npm_package_name(name: &str) -> bool {
+    if name.is_empty() || name.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return false;
+        };
+        !scope.is_empty()
+            && !pkg.is_empty()
+            && !pkg.contains('/')
+            && scope != "."
+            && scope != ".."
+            && pkg != "."
+            && pkg != ".."
+    } else {
+        !name.contains('/') && name != "." && name != ".."
+    }
+}
+
+fn strip_v5_v6_peer_suffix(raw: &str) -> &str {
+    if let Some(first_under) = raw.find('_')
+        && lpm_semver::Version::parse(&raw[..first_under]).is_ok()
+    {
+        return &raw[..first_under];
+    }
+    let segment_start = raw.rfind('/').map_or(0, |idx| idx + 1);
+    match raw[segment_start..].find('_') {
+        Some(offset) => &raw[..segment_start + offset],
+        None => raw,
+    }
 }
 
 /// Extract dependency pairs from a pnpm dependency map.
@@ -1397,5 +1681,145 @@ packages:
     resolution: {integrity: sha512-b}
 "#;
         assert!(parse_str(two_projects).is_err());
+    }
+
+    #[test]
+    fn parse_real_pnpm_12_multi_document_lockfile_with_importers_bootstrap_selects_project() {
+        let yaml = r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.0.0
+        version: 12.0.0
+    configDependencies:
+      my-config:
+        specifier: 1.0.0
+        version: 1.0.0
+packages:
+  '@pnpm/exe@12.0.0':
+    resolution: {integrity: sha512-pnpm-exe}
+snapshots:
+  '@pnpm/exe@12.0.0': {}
+---
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      ms:
+        specifier: ^2.1.3
+        version: 2.1.3
+packages:
+  ms@2.1.3:
+    resolution: {integrity: sha512-ms}
+snapshots:
+  ms@2.1.3: {}
+"#;
+        let packages = parse_str(yaml).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].name, "ms");
+        assert_eq!(packages[0].version, "2.1.3");
+
+        let bootstrap_only = r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.0.0
+        version: 12.0.0
+packages:
+  '@pnpm/exe@12.0.0':
+    resolution: {integrity: sha512-pnpm-exe}
+"#;
+        assert!(parse_str(bootstrap_only).is_err());
+
+        let single_doc_with_both = r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    configDependencies:
+      my-config:
+        specifier: 1.0.0
+        version: 1.0.0
+    dependencies:
+      ms:
+        specifier: ^2.1.3
+        version: 2.1.3
+packages:
+  ms@2.1.3:
+    resolution: {integrity: sha512-ms}
+snapshots:
+  ms@2.1.3: {}
+"#;
+        let packages = parse_str(single_doc_with_both).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].name, "ms");
+    }
+
+    #[test]
+    fn parse_v9_does_not_double_count_packages_and_snapshots_against_package_limit() {
+        use std::fmt::Write as _;
+
+        let half_plus_one = crate::MAX_PACKAGES / 2 + 1;
+        let mut lockfile = String::with_capacity(half_plus_one * 32);
+        lockfile.push_str("lockfileVersion: '9.0'\npackages:\n");
+        for index in 0..half_plus_one {
+            writeln!(lockfile, "  p{index}@1.0.0: {{}}").unwrap();
+        }
+        lockfile.push_str("snapshots:\n");
+        for index in 0..half_plus_one {
+            writeln!(lockfile, "  p{index}@1.0.0: {{}}").unwrap();
+        }
+
+        let packages = parse_str(&lockfile).unwrap();
+        assert_eq!(packages.len(), half_plus_one);
+    }
+
+    #[test]
+    fn parse_v5_non_semver_dependency_with_peer_suffix_does_not_become_npm_alias() {
+        let yaml = r#"
+lockfileVersion: 5.4
+
+packages:
+  /app/1.0.0:
+    resolution: {integrity: sha512-app}
+    dependencies:
+      git-dep: github.com/owner/repo/abc123_react@17.0.2
+      org-git-dep: github.com/my_org/my_repo/deadbeef_react@17.0.2
+      aliased-pkg: /real-pkg/2.0.0_react@17.0.2
+"#;
+        let packages = parse_str(yaml).unwrap();
+        let app = packages.iter().find(|p| p.name == "app").unwrap();
+        assert!(
+            app.dependencies.contains(&(
+                "git-dep".to_string(),
+                "github.com/owner/repo/abc123".to_string()
+            )),
+            "unexpected deps: {:?}",
+            app.dependencies
+        );
+        assert!(
+            app.dependencies.contains(&(
+                "org-git-dep".to_string(),
+                "github.com/my_org/my_repo/deadbeef".to_string()
+            )),
+            "unexpected deps: {:?}",
+            app.dependencies
+        );
+        assert!(
+            app.dependencies
+                .contains(&("aliased-pkg".to_string(), "npm:real-pkg@2.0.0".to_string())),
+            "unexpected deps: {:?}",
+            app.dependencies
+        );
+        assert!(
+            !app.dependencies
+                .iter()
+                .any(|(name, ver)| name == "git-dep" && ver.starts_with("npm:")),
+            "v5 git dep must not become an npm alias: {:?}",
+            app.dependencies
+        );
     }
 }

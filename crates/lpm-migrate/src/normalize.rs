@@ -166,7 +166,6 @@ pub fn to_lockfile_with_registries(
             if let Some(aliased) = version.strip_prefix("npm:")
                 && let Some(at_pos) = aliased
                     .char_indices()
-                    .rev()
                     .find(|&(i, c)| c == '@' && i > 0)
                     .map(|(i, _)| i)
             {
@@ -1206,5 +1205,43 @@ mod tests {
         assert!(!packages[1].is_optional);
         assert!(!packages[2].is_dev);
         assert!(packages[2].is_optional);
+    }
+
+    #[test]
+    fn aliased_dependency_with_at_in_tarball_or_auth_url_splits_at_first_package_separator() {
+        let mut app = make_pkg(
+            "app",
+            "1.0.0",
+            Some("https://registry.npmjs.org/app/-/app-1.0.0.tgz"),
+        );
+        app.dependencies = vec![
+            (
+                "scoped-tarball".to_string(),
+                "npm:@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz".to_string(),
+            ),
+            (
+                "auth-tarball".to_string(),
+                "npm:real-pkg@https://user:tok@example.com/pkg-2.0.0.tgz".to_string(),
+            ),
+        ];
+
+        let (lockfile, skipped) = to_lockfile(vec![app]).unwrap();
+        assert!(skipped.is_empty());
+        let locked_app = lockfile.packages.iter().find(|p| p.name == "app").unwrap();
+        assert!(locked_app.dependencies.contains(
+            &"scoped-tarball@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz".to_string()
+        ));
+        assert!(
+            locked_app
+                .dependencies
+                .contains(&"auth-tarball@https://user:tok@example.com/pkg-2.0.0.tgz".to_string())
+        );
+        assert_eq!(
+            locked_app.alias_dependencies,
+            vec![
+                ["auth-tarball".to_string(), "real-pkg".to_string()],
+                ["scoped-tarball".to_string(), "@scope/pkg".to_string()],
+            ]
+        );
     }
 }
