@@ -273,6 +273,33 @@ impl Sources {
         )
     }
 
+    fn existing_physical_alias(&self, parent: &Dir, path: &Path, name: &OsStr) -> Option<PathBuf> {
+        let Ok(target_file) = open_regular(parent, name) else {
+            return None;
+        };
+        let Ok(target_id) = lpm_common::atomic_write::file_identity(&target_file.into_std()) else {
+            return None;
+        };
+        let path_parent = path.parent();
+        for existing_path in self.records.keys() {
+            if existing_path == path || existing_path.parent() != path_parent {
+                continue;
+            }
+            let Some(existing_name) = existing_path.file_name() else {
+                continue;
+            };
+            let Ok(existing_file) = open_regular(parent, existing_name) else {
+                continue;
+            };
+            if lpm_common::atomic_write::file_identity(&existing_file.into_std()).ok()
+                == Some(target_id)
+            {
+                return Some(existing_path.clone());
+            }
+        }
+        None
+    }
+
     pub(super) fn write<T>(
         &mut self,
         root: &Dir,
@@ -286,10 +313,19 @@ impl Sources {
             .file_name()
             .ok_or_else(|| invalid("source recovery path has no name"))?;
         let expected = current(&parent, name)?;
-        self.prepare(&parent, state, &path, expected)?;
+        let record_path = if self.records.contains_key(&path) {
+            path.clone()
+        } else if expected.is_some() {
+            self.existing_physical_alias(&parent, &path, name)
+                .unwrap_or_else(|| path.clone())
+        } else {
+            path.clone()
+        };
+        let created_new_record = !self.records.contains_key(&record_path);
+        self.prepare(&parent, state, &record_path, expected)?;
         let record = self
             .records
-            .get_mut(&path)
+            .get_mut(&record_path)
             .ok_or_else(|| invalid("missing source recovery record"))?;
         let key = record.key();
         let stage = format!("{key}.next");
@@ -320,6 +356,33 @@ impl Sources {
         }
         state.rename(&stage, &parent, name)?;
         sync_directory(&parent)?;
+        if expected.is_none()
+            && created_new_record
+            && let Some(alias_path) = self.existing_physical_alias(&parent, &record_path, name)
+        {
+            if let Some(alias_record) = self.records.get_mut(&alias_path) {
+                if !alias_record.written.contains(&Some(written)) {
+                    alias_record.written.push(Some(written));
+                }
+                if alias_record.written.len() > 128 {
+                    return Err(invalid("too many source writes in one transaction"));
+                }
+                let alias_key = alias_record.key();
+                let alias_bytes = serde_json::to_vec(alias_record)?;
+                self.write_metadata(
+                    state,
+                    OsStr::new(&format!("{alias_key}.json")),
+                    &alias_bytes,
+                )?;
+            }
+            if let Some(removed) = self.records.remove(&record_path) {
+                let removed_name = OsString::from(format!("{}.json", removed.key()));
+                remove_optional(state, &removed_name)?;
+                if let Some(size) = self.record_sizes.remove(&removed_name) {
+                    self.limits.metadata_bytes = self.limits.metadata_bytes.saturating_sub(size);
+                }
+            }
+        }
         if cfg!(debug_assertions)
             && std::env::var_os("LPM_TEST_SOURCE_RECOVERY_PATH")
                 .is_some_and(|value| Path::new(&value) == path)
@@ -335,10 +398,18 @@ impl Sources {
             .file_name()
             .ok_or_else(|| invalid("source recovery path has no name"))?;
         let expected = current(&parent, name)?;
-        self.prepare(&parent, state, &path, expected)?;
+        let record_path = if self.records.contains_key(&path) {
+            path.clone()
+        } else if expected.is_some() {
+            self.existing_physical_alias(&parent, &path, name)
+                .unwrap_or_else(|| path.clone())
+        } else {
+            path.clone()
+        };
+        self.prepare(&parent, state, &record_path, expected)?;
         let record = self
             .records
-            .get_mut(&path)
+            .get_mut(&record_path)
             .ok_or_else(|| invalid("missing source recovery record"))?;
         if !record.written.contains(&None) {
             record.written.push(None);

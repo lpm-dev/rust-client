@@ -50,6 +50,7 @@ pub(super) struct PreviewState {
     dependency_owners: HashSet<String>,
     observed: BTreeMap<PathBuf, Option<String>>,
     mutated_relink_targets: HashSet<(String, PathBuf)>,
+    virtual_local_backups: std::collections::HashMap<(String, PathBuf), bool>,
     pub packages: Vec<PackagePreview>,
 }
 
@@ -66,11 +67,26 @@ impl PreviewState {
         &mut self,
         handoff: super::shadcn::adapter::ShadcnDryRunHandoff,
     ) {
+        for (path, digest) in handoff.state_snapshots {
+            self.observed.entry(path).or_insert(digest);
+        }
         self.state = Some(handoff.state);
+        if let Some(manifest) = handoff.manifest {
+            self.manifest = Some(manifest);
+        }
+        self.dependency_owners.extend(handoff.dependency_owners);
         for (path, digest) in handoff.planned_files {
+            if digest.is_some() {
+                for parent in path.ancestors().skip(1) {
+                    self.directories
+                        .insert(super::paths::portable_destination_identity(parent));
+                }
+            }
             self.set(&path, digest);
         }
         self.mutated_relink_targets.extend(handoff.mutated_targets);
+        self.virtual_local_backups
+            .extend(handoff.virtual_local_backups);
     }
 
     pub fn removed(&self, path: &Path) -> bool {
@@ -499,6 +515,30 @@ pub(super) fn plan_package(
                         f.clone(),
                     ));
                 }
+                let preview_has_local_for = |preview: &PreviewState,
+                                             pkg_key: &str,
+                                             path: &Path,
+                                             file: &AddedSourceFile|
+                 -> Result<bool, LpmError> {
+                    if let Some(&v) = preview
+                        .virtual_local_backups
+                        .get(&(pkg_key.to_string(), path.to_path_buf()))
+                    {
+                        return Ok(v);
+                    }
+                    if let Some(backup_rel) = file.backup_path.as_deref() {
+                        Ok(added_sources_state::local_backup(
+                            &canonical_project,
+                            backup_rel,
+                            file.backup_digest.as_deref(),
+                        )?
+                        .is_some())
+                    } else {
+                        Ok(false)
+                    }
+                };
+                let prev_has_local =
+                    preview_has_local_for(preview, &key, prev_manifest_path, prev_f)?;
                 let mut same_layer_peers: Vec<usize> = others
                     .iter()
                     .enumerate()
@@ -532,9 +572,9 @@ pub(super) fn plan_package(
                                 ));
                                 dst.backup_digest = prev_f.backup_digest.clone();
                                 dst.backup_mode = prev_f.backup_mode;
-                                preview
-                                    .mutated_relink_targets
-                                    .insert((others[peer_i].0.clone(), others[peer_i].1.clone()));
+                                let tk = (others[peer_i].0.clone(), others[peer_i].1.clone());
+                                preview.mutated_relink_targets.insert(tk.clone());
+                                preview.virtual_local_backups.insert(tk, prev_has_local);
                             }
                         } else if let Some(&peer_i) = same_layer_peers.iter().find(|&&i| {
                             others[i].3 == AddedSourceFileAction::Overwrite
@@ -546,15 +586,23 @@ pub(super) fn plan_package(
                                 &others[peer_i].1,
                                 &others[peer_i].5,
                             )?;
+                            let dst_has_local = preview_has_local_for(
+                                preview,
+                                &others[peer_i].0,
+                                &others[peer_i].1,
+                                &others[peer_i].5,
+                            )?;
                             if let Some(dst) = state
                                 .packages
                                 .get_mut(&others[peer_i].0)
                                 .and_then(|r| r.files.get_mut(&others[peer_i].1))
                             {
                                 dst.backup_mode = dst.backup_mode.or(prev_f.backup_mode);
+                                let tk = (others[peer_i].0.clone(), others[peer_i].1.clone());
+                                preview.mutated_relink_targets.insert(tk.clone());
                                 preview
-                                    .mutated_relink_targets
-                                    .insert((others[peer_i].0.clone(), others[peer_i].1.clone()));
+                                    .virtual_local_backups
+                                    .insert(tk, dst_has_local || prev_has_local);
                             }
                         } else {
                             return Err(LpmError::SourcePackage(format!(
@@ -592,16 +640,23 @@ pub(super) fn plan_package(
                                 &others[succ_i].1,
                                 &others[succ_i].5,
                             )?;
+                            let dst_has_local = preview_has_local_for(
+                                preview,
+                                &others[succ_i].0,
+                                &others[succ_i].1,
+                                &others[succ_i].5,
+                            )?;
                             if let Some(dst) = state
                                 .packages
                                 .get_mut(&others[succ_i].0)
                                 .and_then(|r| r.files.get_mut(&others[succ_i].1))
                             {
-                                if prev_act == AddedSourceFileAction::Create {
+                                let next_has_local = if prev_act == AddedSourceFileAction::Create {
                                     dst.action = Some(AddedSourceFileAction::Create);
                                     dst.backup_path = None;
                                     dst.backup_digest = None;
                                     dst.backup_mode = None;
+                                    false
                                 } else {
                                     let same_bak = dst.backup_digest == prev_f.backup_digest;
                                     dst.backup_digest = prev_f.backup_digest.clone();
@@ -610,10 +665,15 @@ pub(super) fn plan_package(
                                     } else {
                                         prev_f.backup_mode
                                     };
-                                }
-                                preview
-                                    .mutated_relink_targets
-                                    .insert((others[succ_i].0.clone(), others[succ_i].1.clone()));
+                                    if same_bak {
+                                        dst_has_local || prev_has_local
+                                    } else {
+                                        prev_has_local
+                                    }
+                                };
+                                let tk = (others[succ_i].0.clone(), others[succ_i].1.clone());
+                                preview.mutated_relink_targets.insert(tk.clone());
+                                preview.virtual_local_backups.insert(tk, next_has_local);
                             }
                         } else if prev_act == AddedSourceFileAction::Overwrite
                             && others[succ_i].4 == prev_f.backup_digest
@@ -624,15 +684,23 @@ pub(super) fn plan_package(
                                 &others[succ_i].1,
                                 &others[succ_i].5,
                             )?;
+                            let dst_has_local = preview_has_local_for(
+                                preview,
+                                &others[succ_i].0,
+                                &others[succ_i].1,
+                                &others[succ_i].5,
+                            )?;
                             if let Some(dst) = state
                                 .packages
                                 .get_mut(&others[succ_i].0)
                                 .and_then(|r| r.files.get_mut(&others[succ_i].1))
                             {
                                 dst.backup_mode = dst.backup_mode.or(prev_f.backup_mode);
+                                let tk = (others[succ_i].0.clone(), others[succ_i].1.clone());
+                                preview.mutated_relink_targets.insert(tk.clone());
                                 preview
-                                    .mutated_relink_targets
-                                    .insert((others[succ_i].0.clone(), others[succ_i].1.clone()));
+                                    .virtual_local_backups
+                                    .insert(tk, dst_has_local || prev_has_local);
                             }
                         }
                     } else if prev_act == AddedSourceFileAction::Overwrite
@@ -663,9 +731,9 @@ pub(super) fn plan_package(
                             ));
                             dst.backup_digest = prev_f.backup_digest.clone();
                             dst.backup_mode = prev_f.backup_mode;
-                            preview
-                                .mutated_relink_targets
-                                .insert((others[peer_i].0.clone(), others[peer_i].1.clone()));
+                            let tk = (others[peer_i].0.clone(), others[peer_i].1.clone());
+                            preview.mutated_relink_targets.insert(tk.clone());
+                            preview.virtual_local_backups.insert(tk, prev_has_local);
                         }
                     }
                 }
@@ -746,6 +814,9 @@ pub(super) fn plan_package(
                     preview
                         .mutated_relink_targets
                         .insert((key.clone(), manifest_path.clone()));
+                    preview
+                        .virtual_local_backups
+                        .insert((key.clone(), manifest_path.clone()), true);
                 }
                 AddedSourceFile {
                     source: Some(PathBuf::from(source_relative)),
@@ -846,25 +917,41 @@ pub(super) fn plan_package(
                     preview.set(&destination, None)
                 }
                 StaleFileAction::Restore => {
-                    let (_, backup, digest, _) =
-                        super::validate_previous_file_provenance(project, &key, path, file)?;
-                    let local = if let Some(backup_rel) = backup.as_deref() {
-                        added_sources_state::local_backup(
-                            &canonical_project,
-                            backup_rel,
-                            digest.as_deref(),
-                        )?
+                    let target_key = (key.clone(), path.clone());
+                    if preview.mutated_relink_targets.contains(&target_key) {
+                        let has_local = preview
+                            .virtual_local_backups
+                            .get(&target_key)
+                            .copied()
+                            .unwrap_or(true);
+                        if has_local {
+                            reconciled.push(path.clone());
+                            preview.set(&destination, file.backup_digest.clone());
+                        } else {
+                            action = StaleFileAction::Preserve;
+                            tracked_files.push((path.clone(), file.clone()));
+                        }
                     } else {
-                        None
-                    };
-                    if let Some(backup_abs) = local {
-                        reconciled.push(path.clone());
-                        preview.current(&backup_abs)?;
-                        preview.set(&backup_abs, None);
-                        preview.set(&destination, digest);
-                    } else {
-                        action = StaleFileAction::Preserve;
-                        tracked_files.push((path.clone(), file.clone()));
+                        let (_, backup, digest, _) =
+                            super::validate_previous_file_provenance(project, &key, path, file)?;
+                        let local = if let Some(backup_rel) = backup.as_deref() {
+                            added_sources_state::local_backup(
+                                &canonical_project,
+                                backup_rel,
+                                digest.as_deref(),
+                            )?
+                        } else {
+                            None
+                        };
+                        if let Some(backup_abs) = local {
+                            reconciled.push(path.clone());
+                            preview.current(&backup_abs)?;
+                            preview.set(&backup_abs, None);
+                            preview.set(&destination, digest);
+                        } else {
+                            action = StaleFileAction::Preserve;
+                            tracked_files.push((path.clone(), file.clone()));
+                        }
                     }
                 }
             }

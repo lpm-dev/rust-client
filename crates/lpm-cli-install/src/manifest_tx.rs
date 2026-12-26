@@ -780,7 +780,14 @@ impl ManifestTransaction {
             };
             let mut handed_off = false;
             for later in later_transactions {
-                let Some(&idx) = later.snapshot_indices.get(&entry.path) else {
+                let idx = match later.snapshot_indices.get(&entry.path).copied() {
+                    Some(idx) => Some(idx),
+                    None => later.snapshots.iter().position(|candidate| {
+                        candidate.path.parent() == entry.path.parent()
+                            && lpm_common::project_git::same_file(&entry.path, &candidate.path)
+                    }),
+                };
+                let Some(idx) = idx else {
                     continue;
                 };
                 let next_entry = &later.snapshots[idx];
