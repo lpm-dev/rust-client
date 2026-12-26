@@ -395,3 +395,55 @@ fn install_accepts_direct_cli_local_directory_and_local_tarball_paths() {
         "module.exports = 'from-tgz';\n"
     );
 }
+
+#[test]
+fn cli_install_local_path_from_workspace_member_subdir_resolves_against_invocation_dir() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-subdir-root",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    let app = project.path().join("packages/app");
+    let app_src = app.join("src");
+    let inner_lib = app.join("lib");
+    let decoy_lib = project.path().join("packages/lib");
+    std::fs::create_dir_all(&app_src).unwrap();
+    std::fs::create_dir_all(&inner_lib).unwrap();
+    std::fs::create_dir_all(&decoy_lib).unwrap();
+    std::fs::write(
+        app.join("package.json"),
+        r#"{"name":"app","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        inner_lib.join("package.json"),
+        r#"{"name":"inner-lib","version":"1.0.0","main":"index.cjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(inner_lib.join("index.cjs"), "module.exports = 'inner';\n").unwrap();
+    std::fs::write(
+        decoy_lib.join("package.json"),
+        r#"{"name":"decoy-lib","version":"1.0.0","main":"index.cjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(decoy_lib.join("index.cjs"), "module.exports = 'decoy';\n").unwrap();
+
+    lpm(&project)
+        .current_dir(&app_src)
+        .args(["install", "../lib", "--no-skills"])
+        .assert()
+        .success();
+
+    let app_pkg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(app.join("package.json")).unwrap()).unwrap();
+    assert_eq!(
+        app_pkg["dependencies"]["inner-lib"], "file:./lib",
+        "relative path from packages/app/src must resolve to packages/app/lib, got: {app_pkg}"
+    );
+    assert!(
+        app_pkg["dependencies"].get("decoy-lib").is_none(),
+        "must not install sibling packages/lib when invoked from packages/app/src"
+    );
+}

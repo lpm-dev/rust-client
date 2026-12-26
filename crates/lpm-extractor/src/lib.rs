@@ -188,18 +188,27 @@ where
     visit_tar_entries(archive, limits, visitor)
 }
 
-/// Safely read the root `package.json` (either `package.json` or
-/// `<prefix>/package.json`) from a gzip-compressed `.tgz` / `.tar.gz` file
-/// without unpacking any archive entries to disk.
+/// Safely read the root `package.json` (`<prefix>/package.json`, matching
+/// `strip-components=1` extraction semantics and last-duplicate-wins) from a
+/// gzip-compressed `.tgz` / `.tar.gz` file without unpacking any archive
+/// entries to disk.
 pub fn read_root_package_json_from_tarball_file(
     path: &Path,
     max_manifest_bytes: u64,
 ) -> Result<String, LpmError> {
+    let label = path.display().to_string();
+    read_root_package_json_from_tarball_file_with_label(path, &label, max_manifest_bytes)
+}
+
+/// Like [`read_root_package_json_from_tarball_file`], using `label` (such as a
+/// sanitized URL) in error messages instead of the local file path.
+pub fn read_root_package_json_from_tarball_file_with_label(
+    path: &Path,
+    label: &str,
+    max_manifest_bytes: u64,
+) -> Result<String, LpmError> {
     let file = std::fs::File::open(path).map_err(|error| {
-        LpmError::DependencySource(format!(
-            "failed to open tarball {}: {error}",
-            path.display()
-        ))
+        LpmError::DependencySource(format!("failed to open tarball {label}: {error}"))
     })?;
     let decoder = BufReadGzDecoder::new(std::io::BufReader::new(file));
     let limits = TarArchiveLimits {
@@ -207,29 +216,20 @@ pub fn read_root_package_json_from_tarball_file(
         max_total_entry_bytes: MAX_EXTRACTION_SIZE,
         ..TarArchiveLimits::new(MAX_FILE_COUNT)
     };
-    let (_, found) = visit_tar_archive(decoder, limits, |entry| {
+    let mut found: Option<String> = None;
+    let (_, _) = visit_tar_archive::<_, (), _>(decoder, limits, |entry| {
         if !entry.header().entry_type().is_file() {
             return Ok(ControlFlow::Continue(()));
         }
-        let components: Vec<&str> = entry
-            .path()
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(part) => part.to_str(),
-                _ => None,
-            })
-            .collect();
-        let is_root_manifest = matches!(
-            components.as_slice(),
-            ["package.json"] | [_, "package.json"]
-        );
-        if !is_root_manifest {
+        let Some(relative_path) = package_relative_entry_path(entry.path())? else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        if relative_path != Path::new("package.json") {
             return Ok(ControlFlow::Continue(()));
         }
         if entry.size() > max_manifest_bytes {
             return Err(LpmError::PackageJson(format!(
-                "package.json inside tarball {} exceeds {max_manifest_bytes} bytes",
-                path.display(),
+                "package.json inside tarball {label} exceeds {max_manifest_bytes} bytes",
             )));
         }
         let mut bytes = Vec::new();
@@ -238,29 +238,26 @@ pub fn read_root_package_json_from_tarball_file(
             .read_to_end(&mut bytes)
             .map_err(|error| {
                 LpmError::DependencySource(format!(
-                    "failed to read package.json from tarball {}: {error}",
-                    path.display()
+                    "failed to read package.json from tarball {label}: {error}",
                 ))
             })?;
         if bytes.len() as u64 > max_manifest_bytes {
             return Err(LpmError::PackageJson(format!(
-                "package.json inside tarball {} exceeds {max_manifest_bytes} bytes",
-                path.display(),
+                "package.json inside tarball {label} exceeds {max_manifest_bytes} bytes",
             )));
         }
         let text = String::from_utf8(bytes).map_err(|error| {
             LpmError::PackageJson(format!(
-                "package.json inside tarball {} is not valid UTF-8: {error}",
-                path.display()
+                "package.json inside tarball {label} is not valid UTF-8: {error}",
             ))
         })?;
-        Ok(ControlFlow::Break(text))
+        found = Some(text);
+        Ok(ControlFlow::Continue(()))
     })?;
 
     found.ok_or_else(|| {
         LpmError::PackageJson(format!(
-            "tarball {} does not contain a root package.json",
-            path.display()
+            "tarball {label} does not contain a root package.json",
         ))
     })
 }

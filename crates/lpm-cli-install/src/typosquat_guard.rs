@@ -59,23 +59,53 @@ pub fn guard_prepared_package_specs(
     yes: bool,
     json_output: bool,
 ) -> Result<Vec<crate::save_spec::PreparedPackageSpec>, LpmError> {
-    let mut registry_indices = Vec::new();
-    let mut registry_raw = Vec::new();
-    for (idx, spec) in packages.iter().enumerate() {
-        if !spec.is_source() {
-            registry_indices.push(idx);
-            registry_raw.push(spec.raw.clone());
-        }
-    }
-    if registry_raw.is_empty() {
+    if packages
+        .iter()
+        .all(crate::save_spec::PreparedPackageSpec::is_local_source)
+    {
         return Ok(packages.to_vec());
     }
-    let reviewed =
-        guard_explicit_package_specs(project_dir, &registry_raw, install_roots, yes, json_output)?;
+    if typosquat_guard_disabled(project_dir, json_output)? {
+        return Ok(packages.to_vec());
+    }
+    let policy = TyposquatPolicy::load(project_dir)?;
+    let locked_direct_by_root: Vec<BTreeSet<String>> = install_roots
+        .iter()
+        .map(|root| locked_direct_names(root))
+        .collect();
+    let all_raw: Vec<String> = packages.iter().map(|spec| spec.raw.clone()).collect();
+    let all_names: Vec<String> = packages.iter().map(|spec| spec.name.clone()).collect();
+    let mut findings = Vec::new();
+
+    for spec in packages {
+        if spec.is_local_source() {
+            continue;
+        }
+        if locked_in_every_root(&spec.name, &locked_direct_by_root) {
+            continue;
+        }
+        if let Some(finding) = analyze_name(&spec.name, TyposquatSource::CliArg) {
+            if policy.allows(&finding.package, Some(&finding.similar_to)) {
+                continue;
+            }
+            findings.push(finding);
+        }
+    }
+
+    let reviewed = resolve_findings(
+        project_dir,
+        &all_raw,
+        &all_names,
+        findings,
+        yes,
+        json_output,
+        ExplicitPromptMode::AllowRewrite,
+    )?;
+
     let mut out = packages.to_vec();
-    for (idx, updated_raw) in registry_indices.into_iter().zip(reviewed.specs) {
-        if out[idx].raw != updated_raw {
-            out[idx] = crate::save_spec::PreparedPackageSpec::from_registry_spec(&updated_raw)?;
+    for (slot, updated_raw) in out.iter_mut().zip(reviewed.specs) {
+        if slot.raw != updated_raw {
+            *slot = crate::save_spec::PreparedPackageSpec::from_registry_spec(&updated_raw)?;
         }
     }
     Ok(out)

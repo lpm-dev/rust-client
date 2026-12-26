@@ -2332,6 +2332,9 @@ async fn async_main(
                 }
             })
             .await;
+            if installed.is_err() && created_manifest {
+                remove_created_manifest(&cwd);
+            }
             installed?;
             // Refreshes listed scripts run inside the install left to it.
             commands::run::refresh_left_by_installs(client, &cwd, cli.json).await

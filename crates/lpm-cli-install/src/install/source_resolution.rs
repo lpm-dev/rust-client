@@ -2067,11 +2067,19 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                  repository,
                  normalized_ref,
              }| async move {
-                let resolved = github_source::resolve_normalized_github_source(
-                    &repository,
-                    normalized_ref.as_deref(),
-                )
-                .await?;
+                let resolved = if let Some(cached) =
+                    super::cli_sources::lookup_prefetched_github_commit(
+                        &repository.canonical_source,
+                        normalized_ref.as_deref(),
+                    ) {
+                    cached
+                } else {
+                    github_source::resolve_normalized_github_source(
+                        &repository,
+                        normalized_ref.as_deref(),
+                    )
+                    .await?
+                };
                 Ok::<_, LpmError>((commit_key, resolved))
             },
         ))
@@ -2103,9 +2111,13 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     let store_v2 = store_v2.cloned();
                     let store = store.clone();
                     async move {
-                        let mut downloaded =
+                        let downloaded = if let Some(cached) =
+                            super::cli_sources::lookup_prefetched_github_archive(&archive_url)
+                        {
+                            cached
+                        } else {
                             match download_github_archive_to_file(&archive_url, None).await {
-                                Ok(downloaded) => downloaded,
+                                Ok(downloaded) => Arc::new(downloaded),
                                 Err(error) if !has_required_consumer => {
                                     return Ok::<_, LpmError>((
                                         locked_source,
@@ -2113,7 +2125,8 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                     ));
                                 }
                                 Err(error) => return Err(error),
-                            };
+                            }
+                        };
                         let extracted =
                             tokio::task::spawn_blocking(move || -> Result<_, LpmError> {
                                 if let Some(store_v2) = store_v2 {
@@ -2132,7 +2145,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                         &downloaded.sri,
                                         downloaded.file.path(),
                                     )?;
-                                    Ok((package_dir, std::mem::take(&mut downloaded.sri)))
+                                    Ok((package_dir, downloaded.sri.clone()))
                                 }
                             })
                             .await
@@ -2346,7 +2359,13 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     let store_v2 = store_v2.cloned();
                     async move {
                         let url = &key.0;
-                        let downloaded = if !has_required_consumer {
+                        let downloaded = if let Some(cached) =
+                            super::cli_sources::lookup_prefetched_remote_tarball(
+                                url,
+                                declared_integrity.as_deref(),
+                            ) {
+                            cached
+                        } else if !has_required_consumer {
                             match client.download_tarball_to_file_with_auth(url, None).await {
                                 Ok(downloaded) => {
                                     if let Some(expected) = declared_integrity.as_deref()
@@ -2360,7 +2379,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                             |error| error.with_integrity_subject(subject.as_str()),
                                         )?;
                                     }
-                                    downloaded
+                                    Arc::new(downloaded)
                                 }
                                 Err(error) => {
                                     return Ok::<_, LpmError>((
@@ -2373,7 +2392,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                 }
                             }
                         } else {
-                            match declared_integrity.as_deref() {
+                            Arc::new(match declared_integrity.as_deref() {
                                 Some(expected) => client
                                     .download_tarball_to_file_with_auth_and_integrity(
                                         url, None, expected,
@@ -2385,7 +2404,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                 None => {
                                     client.download_tarball_to_file_with_auth(url, None).await?
                                 }
-                            }
+                            })
                         };
                         if let Some(locked) = locked_integrities {
                             locked.check_tarball_file(url, downloaded.file.path())?;
@@ -2920,7 +2939,7 @@ impl TarballFirewalls<'_> {
 
     /// Checks `dependencies`, LPM Firewall first, so its block is the one
     /// reported when both block.
-    async fn precheck(
+    pub(super) async fn precheck(
         &self,
         dependencies: &[TarballDependency<'_>],
         json_output: bool,

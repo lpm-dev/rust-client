@@ -237,6 +237,15 @@ pub enum CliSourceSpec {
     },
 }
 
+/// Kind of non-registry CLI source attached to a [`PreparedPackageSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparedSourceKind {
+    LocalDir,
+    LocalTarball,
+    RemoteTarball,
+    GitHub,
+}
+
 /// A CLI package request whose local dependency name and save intent are
 /// already known (either parsed from a registry spec or discovered from a
 /// CLI source spec's `package.json`).
@@ -245,6 +254,7 @@ pub struct PreparedPackageSpec {
     pub raw: String,
     pub name: String,
     pub intent: UserSaveIntent,
+    pub source_kind: Option<PreparedSourceKind>,
 }
 
 impl PreparedPackageSpec {
@@ -254,20 +264,34 @@ impl PreparedPackageSpec {
             raw: spec.to_string(),
             name,
             intent,
+            source_kind: None,
         })
     }
 
-    pub fn from_source(raw: String, name: String, manifest_spec: String) -> Result<Self, LpmError> {
+    pub fn from_source(
+        raw: String,
+        name: String,
+        manifest_spec: String,
+        source_kind: PreparedSourceKind,
+    ) -> Result<Self, LpmError> {
         validate_discovered_source_package_name(&name)?;
         Ok(Self {
             raw,
             name,
             intent: UserSaveIntent::Source(manifest_spec),
+            source_kind: Some(source_kind),
         })
     }
 
     pub fn is_source(&self) -> bool {
-        matches!(self.intent, UserSaveIntent::Source(_))
+        self.source_kind.is_some() || matches!(self.intent, UserSaveIntent::Source(_))
+    }
+
+    pub fn is_local_source(&self) -> bool {
+        matches!(
+            self.source_kind,
+            Some(PreparedSourceKind::LocalDir | PreparedSourceKind::LocalTarball)
+        )
     }
 }
 
@@ -276,6 +300,12 @@ impl PreparedPackageSpec {
 /// `package.json`.
 pub fn validate_discovered_source_package_name(name: &str) -> Result<(), LpmError> {
     crate::typosquat_guard::validate_package_name(name)?;
+    lpm_lockfile::Lockfile::validate_package_name_and_version(name, "0.0.0").map_err(|error| {
+        LpmError::InvalidPackageName(format!(
+            "package manifest declares invalid package name '{}': {error}",
+            lpm_common::sanitize_terminal_inline(name)
+        ))
+    })?;
     if name.len() > 214
         || name.starts_with('.')
         || name.starts_with('_')
@@ -315,6 +345,53 @@ pub fn validate_discovered_source_package_name(name: &str) -> Result<(), LpmErro
     Ok(())
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = value.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &value[prefix.len()..])
+}
+
+fn url_has_sensitive_query_param(url: &reqwest::Url) -> Option<String> {
+    const SENSITIVE_KEYS: &[&str] = &[
+        "token",
+        "access_token",
+        "auth",
+        "auth_token",
+        "sig",
+        "signature",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "x-goog-credential",
+        "key",
+        "api_key",
+        "apikey",
+        "secret",
+        "password",
+        "passwd",
+        "jwt",
+        "bearer",
+        "sas",
+        "sv",
+        "se",
+        "sp",
+        "sr",
+    ];
+    for (k, _) in url.query_pairs() {
+        let lower = k.to_ascii_lowercase();
+        if SENSITIVE_KEYS.contains(&lower.as_str())
+            || lower.ends_with("_token")
+            || lower.ends_with("_secret")
+            || lower.ends_with("_key")
+            || lower.ends_with("_signature")
+        {
+            return Some(k.into_owned());
+        }
+    }
+    None
+}
+
 /// Classify a CLI argument to `lpm install <spec>` as either a supported
 /// non-registry source (`Ok(Some(..))`), a regular registry spec (`Ok(None)`),
 /// or an unsupported / malformed source specifier (`Err(..)`).
@@ -339,7 +416,7 @@ pub fn classify_cli_source_spec(spec: &str) -> Result<Option<CliSourceSpec>, Lpm
 
     let lower = spec.to_ascii_lowercase();
     if lower.starts_with("portal:") {
-        let rest = &sanitized["portal:".len()..];
+        let rest = strip_ascii_prefix_ignore_case(&sanitized, "portal:").unwrap_or("./path");
         let suggested = format!("file:{rest}");
         return Err(usage(format!(
             "`portal:` specifier '{sanitized}' is not supported by LPM. \
@@ -410,17 +487,30 @@ pub fn classify_cli_source_spec(spec: &str) -> Result<Option<CliSourceSpec>, Lpm
                 "URL source '{sanitized}' contains embedded credentials, which cannot be saved into package.json."
             )));
         }
-        if parsed.scheme() == "https"
-            && parsed.host_str() == Some("github.com")
-            && url_before_hash.ends_with(".git")
-        {
-            let git_spec = format!("git+{spec}");
-            if let Ok(Specifier::Git { url, refspec }) = Specifier::parse(&git_spec) {
-                return Ok(Some(CliSourceSpec::GitHub {
-                    manifest_spec: git_spec,
-                    url,
-                    refspec,
-                }));
+        if let Some(sensitive_key) = url_has_sensitive_query_param(&parsed) {
+            return Err(usage(format!(
+                "URL source '{sanitized}' contains sensitive query parameter '{}', which cannot be saved into package.json. Use a credential-free URL or configure authentication in `.npmrc`.",
+                lpm_common::sanitize_terminal_inline(&sensitive_key)
+            )));
+        }
+        if parsed.scheme() == "https" && parsed.host_str() == Some("github.com") {
+            let trimmed_path = parsed.path().trim_matches('/');
+            let segments: Vec<&str> = trimmed_path.split('/').filter(|s| !s.is_empty()).collect();
+            if segments.len() == 2 && parsed.query().is_none() {
+                let owner = segments[0];
+                let repo = segments[1].trim_end_matches(".git");
+                let hash_suffix = spec
+                    .split_once('#')
+                    .map(|(_, frag)| format!("#{frag}"))
+                    .unwrap_or_default();
+                let git_spec = format!("git+https://github.com/{owner}/{repo}.git{hash_suffix}");
+                if let Ok(Specifier::Git { url, refspec }) = Specifier::parse(&git_spec) {
+                    return Ok(Some(CliSourceSpec::GitHub {
+                        manifest_spec: git_spec,
+                        url,
+                        refspec,
+                    }));
+                }
             }
         }
         match Specifier::parse(spec) {
@@ -552,13 +642,15 @@ pub fn normalize_prepared_package_specs(
     for spec in specs {
         if let Some((prior_intent, prior_spec)) = seen.get(&spec.name) {
             if *prior_intent != &spec.intent {
+                let safe_prior = lpm_resolver::spec_without_url_secrets(prior_spec);
+                let safe_curr = lpm_resolver::spec_without_url_secrets(&spec.raw);
                 return Err(LpmError::Usage {
                     kind: lpm_common::UsageKind::ArgumentConflict,
                     message: format!(
                         "conflicting package requests for '{}': '{}' and '{}'. Request each package with one specification.",
                         lpm_common::sanitize_terminal_inline(&spec.name),
-                        lpm_common::sanitize_terminal_inline(prior_spec),
-                        lpm_common::sanitize_terminal_inline(&spec.raw),
+                        lpm_common::sanitize_terminal_inline(&safe_prior),
+                        lpm_common::sanitize_terminal_inline(&safe_curr),
                     ),
                 });
             }
@@ -748,15 +840,8 @@ fn reject_unsupported_cli_source_spec(
     }
 
     if lower.starts_with("portal:") {
-        let guidance = if sanitized
-            .get(.."portal:".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("portal:"))
-        {
-            let rest = &sanitized["portal:".len()..];
-            format_manifest_entry_hint(&format!("file:{rest}"))
-        } else {
-            format_manifest_entry_hint("file:<path>")
-        };
+        let rest = strip_ascii_prefix_ignore_case(&sanitized, "portal:").unwrap_or("<path>");
+        let guidance = format_manifest_entry_hint(&format!("file:{rest}"));
         return Err(command_hint(
             format!(
                 "`portal:` specifier '{sanitized}' is not supported by LPM. \
@@ -2079,12 +2164,23 @@ mod tests {
                 refspec: Some("main".into()),
             })
         );
+        assert_eq!(
+            classify_cli_source_spec("https://github.com/owner/repo#v1.0.0").unwrap(),
+            Some(CliSourceSpec::GitHub {
+                manifest_spec: "git+https://github.com/owner/repo.git#v1.0.0".into(),
+                url: "git+https://github.com/owner/repo.git".into(),
+                refspec: Some("v1.0.0".into()),
+            })
+        );
 
         for rejected in [
             "portal:../lib",
+            "portal:user:pass@host/repo",
             "patch:foo@1.0.0",
             "~/lib",
             "https://user:pass@example.com/pkg.tgz",
+            "https://example.com/pkg.tgz?token=secret-value",
+            "https://example.com/pkg.tgz?X-Amz-Signature=deadbeef",
             "gitlab:owner/repo",
             "bitbucket:owner/repo",
             "git@github.com:owner/repo.git",
@@ -2094,10 +2190,41 @@ mod tests {
             "catalog:",
             "workspace:*",
         ] {
+            let err = classify_cli_source_spec(rejected)
+                .expect_err(&format!("expected '{rejected}' to be rejected"));
             assert!(
-                classify_cli_source_spec(rejected).is_err(),
-                "expected '{rejected}' to be rejected"
+                !err.to_string().contains("secret-value") && !err.to_string().contains("deadbeef"),
+                "rejection for '{rejected}' must not leak query secret: {err}"
             );
         }
+
+        // Regression guard: credential-like portal: specs must not panic in either parser.
+        assert!(parse_user_save_intent("portal:user:pass@host/repo").is_err());
+
+        // Windows reserved device names must be rejected at discovery.
+        assert!(super::validate_discovered_source_package_name("CON").is_err());
+        assert!(super::validate_discovered_source_package_name("COM1").is_err());
+
+        // Conflict error redacts URL credentials.
+        let first = super::PreparedPackageSpec::from_source(
+            "https://user:topsecret@example.com/a.tgz".into(),
+            "dup-pkg".into(),
+            "https://example.com/a.tgz".into(),
+            super::PreparedSourceKind::RemoteTarball,
+        )
+        .unwrap();
+        let second = super::PreparedPackageSpec::from_source(
+            "https://user:othersecret@example.com/b.tgz".into(),
+            "dup-pkg".into(),
+            "https://example.com/b.tgz".into(),
+            super::PreparedSourceKind::RemoteTarball,
+        )
+        .unwrap();
+        let conflict = super::normalize_prepared_package_specs(&[first, second]).unwrap_err();
+        let msg = conflict.to_string();
+        assert!(
+            !msg.contains("topsecret") && !msg.contains("othersecret"),
+            "conflict error must redact URL credentials: {msg}"
+        );
     }
 }

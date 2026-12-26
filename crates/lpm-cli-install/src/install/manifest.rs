@@ -1908,323 +1908,343 @@ pub fn run_add_packages<'fut>(
     lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
     install_options: AddInstallOptions,
 ) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
-    Box::pin(async move {
-        let invocation_dir = std::env::current_dir()
-            .ok()
-            .filter(|cwd| cwd.starts_with(project_dir))
-            .unwrap_or_else(|| project_dir.to_path_buf());
-        let prepared = super::cli_sources::resolve_cli_package_specs(
-            client,
-            &invocation_dir,
-            project_dir,
-            packages,
-            install_options.strict_integrity,
-        )
-        .await?;
-        let packages = crate::typosquat_guard::guard_prepared_package_specs(
-            project_dir,
-            &prepared,
-            &[project_dir.to_path_buf()],
-            yes,
-            json_output,
-        )?;
-
-        // First pass: check if any LPM packages are Swift ecosystem
-        // Route Swift packages to SE-0292 registry mode
-        let manifests = [project_dir.join("package.json")];
-        let source_targets = preserved_source_targets(&packages, &manifests, save_dev, save_flags)?;
-        let effective_before_cutoff_nanos =
-            crate::before_config::resolve_effective_before_cutoff_nanos(
-                install_options.before_cutoff_nanos,
+    Box::pin(super::cli_sources::with_cli_prefetched_sources(
+        async move {
+            let project_canon =
+                std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+            let invocation_dir = std::env::current_dir()
+                .ok()
+                .filter(|cwd| {
+                    let cwd_canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.clone());
+                    cwd_canon.starts_with(&project_canon)
+                })
+                .unwrap_or_else(|| project_dir.to_path_buf());
+            let prepared = super::cli_sources::resolve_cli_package_specs(
+                client,
+                &invocation_dir,
+                project_dir,
+                packages,
+                super::cli_sources::ResolveCliSourceOptions {
+                    policy_project_dir: project_dir,
+                    json_output,
+                    force,
+                    strict_integrity: install_options.strict_integrity,
+                },
+            )
+            .await?;
+            let packages = crate::typosquat_guard::guard_prepared_package_specs(
+                project_dir,
+                &prepared,
+                &[project_dir.to_path_buf()],
+                yes,
+                json_output,
             )?;
-        let (js_packages, swift_packages) = route_explicit_packages(
-            client,
-            &packages,
-            save_flags,
-            &source_targets,
-            effective_before_cutoff_nanos,
-        )
-        .await?;
 
-        let mutation = async {
-            validate_source_targets(&packages, &manifests, save_dev, save_flags, &source_targets)?;
-            let mut completion = InstallCompletion::confirmed();
-            let mut swift_transaction = None;
-            let swift_report = if swift_packages.is_empty() {
-                None
-            } else {
-                let installed = super::host::install_host()
-                    .install_swift_in_project(
-                        project_dir,
-                        &swift_packages,
-                        super::host::SwiftBatchInstallOptions {
-                            save_flags,
-                            yes,
-                            force,
-                            json_output,
-                            audit_after_install,
-                            client,
-                            before_cutoff_nanos: effective_before_cutoff_nanos,
-                        },
-                    )
-                    .await?;
-                completion.merge(installed.completion);
-                swift_transaction = Some(installed.transaction);
-                Some(installed.report)
-            };
-
-            if js_packages.is_empty() {
-                if let Some(transaction) = swift_transaction.take() {
-                    workspace_lockfile::commit_manifest_transaction(transaction);
-                }
-                if json_output
-                    && completion.is_confirmed()
-                    && let Some(report) = &swift_report
-                {
-                    report_capture::emit_install_json(report);
-                }
-                return Ok(completion);
-            }
-
-            // ── stage → install → finalize, wrapped in a transaction
-            // that covers the FULL install state surface. Invariant:
-            // snapshot the manifest AND the lockfile so a failed install rolls
-            // both back together, and invalidate `.lpm/install-hash` so the next
-            // install re-resolves and reconciles `node_modules/` (which we don't
-            // snapshot — too large). ──────────────────────────────────────────
-            let pkg_json_path = project_dir.join("package.json");
-            let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
-            let lockfile_bin_path = lockfile_path.with_extension("lockb");
-            let install_hash_path = project_dir.join(".lpm").join("install-hash");
-            let pnpm_workspace_path = project_dir.join("pnpm-workspace.yaml");
-
-            // ** fix.** Wrap the entire snapshot → stage → install
-            // → finalize → commit window in a per-project exclusive lock so
-            // concurrent `lpm install <pkg>` invocations on the same project
-            // serialize. Previously, both processes would snapshot the same
-            // pre-edit `package.json`, both stage their own dep on top, and
-            // the second-to-commit silently overwrote the first's edits
-            // (data-loss-grade). The lock is per-project (no cross-project
-            // contention) and held across all `?` early-exits via the async
-            // block's return.
-            //
-            // `run_with_options` (called below) does NOT acquire this lock
-            // itself — wrapping it would deadlock when called from inside
-            // this block. The lock surface is the OUTER transaction; the
-            // inner install pipeline runs under the assumption that the
-            // caller has serialized the snapshot+commit window.
-            let javascript_capture = json_output.then(report_capture::new_capture);
-            let reconciles_skills = !super::dependency_skills_deferred();
-            let javascript_install = super::defer_dependency_skills(async {
-                // 1. Snapshot the install state surface. Manifest is required (must
-                // exist by precondition); lockfile + binary lockfile are optional
-                // (absent on a fresh project); install-hash is invalidate-only
-                // (cache file, deleted on rollback regardless of pre-state).
-                let optional_refs = [
-                    lockfile_path.as_path(),
-                    lockfile_bin_path.as_path(),
-                    pnpm_workspace_path.as_path(),
-                ];
-                let tx = crate::manifest_tx::ManifestTransaction::snapshot_install_state(
-                    &[&pkg_json_path],
-                    &optional_refs,
-                    &[&install_hash_path],
+            // First pass: check if any LPM packages are Swift ecosystem
+            // Route Swift packages to SE-0292 registry mode
+            let manifests = [project_dir.join("package.json")];
+            let source_targets =
+                preserved_source_targets(&packages, &manifests, save_dev, save_flags)?;
+            let effective_before_cutoff_nanos =
+                crate::before_config::resolve_effective_before_cutoff_nanos(
+                    install_options.before_cutoff_nanos,
                 )?;
-                maybe_test_panic("after-snapshot");
+            let (js_packages, swift_packages) = route_explicit_packages(
+                client,
+                &packages,
+                save_flags,
+                &source_targets,
+                effective_before_cutoff_nanos,
+            )
+            .await?;
 
-                // 2. Stage the new entries. Explicit specs land verbatim; bare/dist-tag
-                // entries get a `*` placeholder that finalize will replace using the
-                // save policy (resolved version + flags + config).
+            let mutation = async {
+                validate_source_targets(
+                    &packages,
+                    &manifests,
+                    save_dev,
+                    save_flags,
+                    &source_targets,
+                )?;
+                let mut completion = InstallCompletion::confirmed();
+                let mut swift_transaction = None;
+                let swift_report = if swift_packages.is_empty() {
+                    None
+                } else {
+                    let installed = super::host::install_host()
+                        .install_swift_in_project(
+                            project_dir,
+                            &swift_packages,
+                            super::host::SwiftBatchInstallOptions {
+                                save_flags,
+                                yes,
+                                force,
+                                json_output,
+                                audit_after_install,
+                                client,
+                                before_cutoff_nanos: effective_before_cutoff_nanos,
+                            },
+                        )
+                        .await?;
+                    completion.merge(installed.completion);
+                    swift_transaction = Some(installed.transaction);
+                    Some(installed.report)
+                };
+
+                if js_packages.is_empty() {
+                    if let Some(transaction) = swift_transaction.take() {
+                        workspace_lockfile::commit_manifest_transaction(transaction);
+                    }
+                    if json_output
+                        && completion.is_confirmed()
+                        && let Some(report) = &swift_report
+                    {
+                        report_capture::emit_install_json(report);
+                    }
+                    return Ok(completion);
+                }
+
+                // ── stage → install → finalize, wrapped in a transaction
+                // that covers the FULL install state surface. Invariant:
+                // snapshot the manifest AND the lockfile so a failed install rolls
+                // both back together, and invalidate `.lpm/install-hash` so the next
+                // install re-resolves and reconciles `node_modules/` (which we don't
+                // snapshot — too large). ──────────────────────────────────────────
+                let pkg_json_path = project_dir.join("package.json");
+                let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
+                let lockfile_bin_path = lockfile_path.with_extension("lockb");
+                let install_hash_path = project_dir.join(".lpm").join("install-hash");
+                let pnpm_workspace_path = project_dir.join("pnpm-workspace.yaml");
+
+                // ** fix.** Wrap the entire snapshot → stage → install
+                // → finalize → commit window in a per-project exclusive lock so
+                // concurrent `lpm install <pkg>` invocations on the same project
+                // serialize. Previously, both processes would snapshot the same
+                // pre-edit `package.json`, both stage their own dep on top, and
+                // the second-to-commit silently overwrote the first's edits
+                // (data-loss-grade). The lock is per-project (no cross-project
+                // contention) and held across all `?` early-exits via the async
+                // block's return.
                 //
-                // Step 6: load `./lpm.toml` (project) merged with
-                // `~/.lpm/config.toml` (global) for the persistent save-policy
-                // keys. CLI flags still beat config inside `decide_saved_dependency_spec`.
-                let save_config =
-                    crate::save_config::SaveConfigLoader::load_for_project(project_dir)?;
-                let catalog_policy =
-                    catalog_save_policy_for_project(project_dir, catalog_name_override)?;
-                let effective_resolution_mode =
-                    crate::resolution_mode_config::resolve_resolution_mode(
-                        project_dir,
-                        None,
-                        None,
-                        install_options.resolution_mode_override,
-                        None,
+                // `run_with_options` (called below) does NOT acquire this lock
+                // itself — wrapping it would deadlock when called from inside
+                // this block. The lock surface is the OUTER transaction; the
+                // inner install pipeline runs under the assumption that the
+                // caller has serialized the snapshot+commit window.
+                let javascript_capture = json_output.then(report_capture::new_capture);
+                let reconciles_skills = !super::dependency_skills_deferred();
+                let javascript_install = super::defer_dependency_skills(async {
+                    // 1. Snapshot the install state surface. Manifest is required (must
+                    // exist by precondition); lockfile + binary lockfile are optional
+                    // (absent on a fresh project); install-hash is invalidate-only
+                    // (cache file, deleted on rollback regardless of pre-state).
+                    let optional_refs = [
+                        lockfile_path.as_path(),
+                        lockfile_bin_path.as_path(),
+                        pnpm_workspace_path.as_path(),
+                    ];
+                    let tx = crate::manifest_tx::ManifestTransaction::snapshot_install_state(
+                        &[&pkg_json_path],
+                        &optional_refs,
+                        &[&install_hash_path],
                     )?;
-                let bare_placeholder =
-                    if effective_resolution_mode == lpm_resolver::ResolutionMode::LowestDirect {
+                    maybe_test_panic("after-snapshot");
+
+                    // 2. Stage the new entries. Explicit specs land verbatim; bare/dist-tag
+                    // entries get a `*` placeholder that finalize will replace using the
+                    // save policy (resolved version + flags + config).
+                    //
+                    // Step 6: load `./lpm.toml` (project) merged with
+                    // `~/.lpm/config.toml` (global) for the persistent save-policy
+                    // keys. CLI flags still beat config inside `decide_saved_dependency_spec`.
+                    let save_config =
+                        crate::save_config::SaveConfigLoader::load_for_project(project_dir)?;
+                    let catalog_policy =
+                        catalog_save_policy_for_project(project_dir, catalog_name_override)?;
+                    let effective_resolution_mode =
+                        crate::resolution_mode_config::resolve_resolution_mode(
+                            project_dir,
+                            None,
+                            None,
+                            install_options.resolution_mode_override,
+                            None,
+                        )?;
+                    let bare_placeholder = if effective_resolution_mode
+                        == lpm_resolver::ResolutionMode::LowestDirect
+                    {
                         STAGE_PLACEHOLDER_LOWEST_DIRECT
                     } else {
                         STAGE_PLACEHOLDER
                     };
-                let staged = stage_packages_with_catalog_policy(
-                    &pkg_json_path,
-                    &js_packages,
-                    save_dev,
-                    save_flags,
-                    &catalog_policy,
-                    bare_placeholder,
-                    omit_policy,
-                )?;
-                let route_table = load_install_route_table(project_dir, client)?;
-                pin_staged_dist_tags_for_resolution(client, &route_table, &staged).await?;
-                preflight_catalog_policy_rejection(
-                    client,
-                    &route_table,
-                    &staged,
-                    &catalog_policy,
-                    effective_resolution_mode,
-                    effective_before_cutoff_nanos,
-                )
-                .await?;
-                maybe_test_panic("after-stage");
-
-                // 3. Run the full install pipeline, capturing the direct-dep version
-                // map via the out-param. If anything fails, the `?`
-                // returns early — `tx` drops without `commit()` and the manifest
-                // snaps back to its pre-stage state. The placeholder never survives.
-                // We intentionally keep any existing lockfile on disk so the
-                // pipeline can diff against the pre-install direct graph. The warm
-                // fast-path validator below now rejects stale lockfiles whose kept
-                // entries no longer satisfy the staged manifest, so keeping the file
-                // does not suppress a needed re-resolve.
-                let mut direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
-                let finalized_in_pipeline = std::sync::atomic::AtomicBool::new(false);
-                let caller_context = InstallCallerContext::from(route_table)
-                    .with_resolution_mode_override(install_options.resolution_mode_override)
-                    .with_before_cutoff_nanos(effective_before_cutoff_nanos)
-                    .with_manifest_finalizer(AddManifestFinalizer {
-                        staged: &staged,
+                    let staged = stage_packages_with_catalog_policy(
+                        &pkg_json_path,
+                        &js_packages,
+                        save_dev,
                         save_flags,
-                        save_config,
-                        catalog_policy: &catalog_policy,
-                        cleanup_unused_catalogs: true,
-                        finalized: &finalized_in_pipeline,
-                    });
-                let installed = run_with_options_with_lpm_root(
-                    client,
-                    project_dir,
-                    json_output,
-                    false, // offline
-                    FrozenLockfileMode::Never,
-                    force,
-                    allow_new,
-                    install_options.strict_integrity,
-                    no_engine_strict,
-                    strict_peer_dependencies_override,
-                    install_options.linker_override,
-                    lpm_skills_preference,
-                    install_options.no_security_summary,
-                    install_options.auto_build,
-                    None, // target_set: legacy single-project path
-                    Some(&mut direct_versions),
-                    Some(js_packages.len()),
-                    script_policy_override,
-                    advisor_override,
-                    min_release_age_override,
-                    min_release_age_exclude,
-                    drift_ignore_policy,
-                    verify_policy,
-                    omit_policy,
-                    strict_sandbox,
-                    no_sandbox,
-                    verbose,
-                    audit_after_install,
-                    timing,
-                    &[],
-                    true,
-                    false,
-                    Some(caller_context),
-                    lpm_common::LpmRoot::from_env()?,
-                )
-                .await?;
-                maybe_test_panic("after-install");
-
-                if !finalized_in_pipeline.load(std::sync::atomic::Ordering::Acquire) {
-                    finalize_packages_in_manifest_with_catalog_policy(
-                        &staged,
-                        &direct_versions,
-                        save_flags,
-                        save_config,
                         &catalog_policy,
+                        bare_placeholder,
+                        omit_policy,
                     )?;
-                    maybe_test_panic("after-finalize");
+                    let route_table = load_install_route_table(project_dir, client)?;
+                    pin_staged_dist_tags_for_resolution(client, &route_table, &staged).await?;
+                    preflight_catalog_policy_rejection(
+                        client,
+                        &route_table,
+                        &staged,
+                        &catalog_policy,
+                        effective_resolution_mode,
+                        effective_before_cutoff_nanos,
+                    )
+                    .await?;
+                    maybe_test_panic("after-stage");
 
-                    cleanup_unused_catalogs_after_install(project_dir)?;
-                    reconcile_finalized_add_install_state(project_dir)?;
+                    // 3. Run the full install pipeline, capturing the direct-dep version
+                    // map via the out-param. If anything fails, the `?`
+                    // returns early — `tx` drops without `commit()` and the manifest
+                    // snaps back to its pre-stage state. The placeholder never survives.
+                    // We intentionally keep any existing lockfile on disk so the
+                    // pipeline can diff against the pre-install direct graph. The warm
+                    // fast-path validator below now rejects stale lockfiles whose kept
+                    // entries no longer satisfy the staged manifest, so keeping the file
+                    // does not suppress a needed re-resolve.
+                    let mut direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
+                    let finalized_in_pipeline = std::sync::atomic::AtomicBool::new(false);
+                    let caller_context = InstallCallerContext::from(route_table)
+                        .with_resolution_mode_override(install_options.resolution_mode_override)
+                        .with_before_cutoff_nanos(effective_before_cutoff_nanos)
+                        .with_manifest_finalizer(AddManifestFinalizer {
+                            staged: &staged,
+                            save_flags,
+                            save_config,
+                            catalog_policy: &catalog_policy,
+                            cleanup_unused_catalogs: true,
+                            finalized: &finalized_in_pipeline,
+                        });
+                    let installed = run_with_options_with_lpm_root(
+                        client,
+                        project_dir,
+                        json_output,
+                        false, // offline
+                        FrozenLockfileMode::Never,
+                        force,
+                        allow_new,
+                        install_options.strict_integrity,
+                        no_engine_strict,
+                        strict_peer_dependencies_override,
+                        install_options.linker_override,
+                        lpm_skills_preference,
+                        install_options.no_security_summary,
+                        install_options.auto_build,
+                        None, // target_set: legacy single-project path
+                        Some(&mut direct_versions),
+                        Some(js_packages.len()),
+                        script_policy_override,
+                        advisor_override,
+                        min_release_age_override,
+                        min_release_age_exclude,
+                        drift_ignore_policy,
+                        verify_policy,
+                        omit_policy,
+                        strict_sandbox,
+                        no_sandbox,
+                        verbose,
+                        audit_after_install,
+                        timing,
+                        &[],
+                        true,
+                        false,
+                        Some(caller_context),
+                        lpm_common::LpmRoot::from_env()?,
+                    )
+                    .await?;
+                    maybe_test_panic("after-install");
+
+                    if !finalized_in_pipeline.load(std::sync::atomic::Ordering::Acquire) {
+                        finalize_packages_in_manifest_with_catalog_policy(
+                            &staged,
+                            &direct_versions,
+                            save_flags,
+                            save_config,
+                            &catalog_policy,
+                        )?;
+                        maybe_test_panic("after-finalize");
+
+                        cleanup_unused_catalogs_after_install(project_dir)?;
+                        reconcile_finalized_add_install_state(project_dir)?;
+                    } else {
+                        maybe_test_panic("after-finalize");
+                    }
+
+                    // 6. The install finished — commit the transaction so the
+                    // manifest edits persist.
+                    tx.commit();
+                    Ok::<_, LpmError>((
+                        staged
+                            .entries
+                            .iter()
+                            .map(|entry| entry.name.clone())
+                            .collect::<Vec<_>>(),
+                        installed,
+                    ))
+                });
+                let javascript_result = if let Some(capture) = javascript_capture.as_ref() {
+                    report_capture::scope(Arc::clone(capture), javascript_install).await
                 } else {
-                    maybe_test_panic("after-finalize");
-                }
-
-                // 6. The install finished — commit the transaction so the
-                // manifest edits persist.
-                tx.commit();
-                Ok::<_, LpmError>((
-                    staged
-                        .entries
-                        .iter()
-                        .map(|entry| entry.name.clone())
-                        .collect::<Vec<_>>(),
-                    installed,
-                ))
-            });
-            let javascript_result = if let Some(capture) = javascript_capture.as_ref() {
-                report_capture::scope(Arc::clone(capture), javascript_install).await
-            } else {
-                javascript_install.await
-            };
-            let (requested, javascript_completion) = javascript_result?;
-            completion.merge(javascript_completion);
-            let dependency_skills = reconciles_skills.then(|| {
-                super::host::install_host().reconcile_dependency_skills(
-                    project_dir,
-                    lpm_skills_preference,
-                    omit_policy,
-                    false,
-                )
-            });
-            if !json_output && completion.is_confirmed() {
-                if let Some(reconciled) = &dependency_skills {
-                    reconciled.print();
-                }
-                let requested: Vec<&str> = requested.iter().map(String::as_str).collect();
-                super::host::install_host().print_unlinked_skill_hints(
-                    project_dir,
-                    &requested,
-                    lpm_skills_preference,
-                );
-            }
-            if let Some(transaction) = swift_transaction.take() {
-                workspace_lockfile::commit_manifest_transaction(transaction);
-            }
-
-            if json_output && completion.is_confirmed() {
-                let mut javascript_report =
-                    javascript_capture.as_ref().and_then(report_capture::take);
-                if let (Some(report), Some(reconciled)) =
-                    (javascript_report.as_mut(), dependency_skills.as_ref())
-                {
-                    reconciled.attach_to_json(report);
-                }
-                let report = match (swift_report, javascript_report) {
-                    (Some(swift), Some(javascript)) => serde_json::json!({
-                        "success": true,
-                        "swift": swift,
-                        "javascript": javascript,
-                    }),
-                    (Some(swift), None) => swift,
-                    (None, Some(javascript)) => javascript,
-                    (None, None) => serde_json::json!({"success": true}),
+                    javascript_install.await
                 };
-                report_capture::emit_install_json(&report);
-            }
-            Ok(completion)
-        };
+                let (requested, javascript_completion) = javascript_result?;
+                completion.merge(javascript_completion);
+                let dependency_skills = reconciles_skills.then(|| {
+                    super::host::install_host().reconcile_dependency_skills(
+                        project_dir,
+                        lpm_skills_preference,
+                        omit_policy,
+                        false,
+                    )
+                });
+                if !json_output && completion.is_confirmed() {
+                    if let Some(reconciled) = &dependency_skills {
+                        reconciled.print();
+                    }
+                    let requested: Vec<&str> = requested.iter().map(String::as_str).collect();
+                    super::host::install_host().print_unlinked_skill_hints(
+                        project_dir,
+                        &requested,
+                        lpm_skills_preference,
+                    );
+                }
+                if let Some(transaction) = swift_transaction.take() {
+                    workspace_lockfile::commit_manifest_transaction(transaction);
+                }
 
-        workspace_lockfile::scope_member_project_mutation(project_dir, mutation)
-            .await?
-            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
-    })
+                if json_output && completion.is_confirmed() {
+                    let mut javascript_report =
+                        javascript_capture.as_ref().and_then(report_capture::take);
+                    if let (Some(report), Some(reconciled)) =
+                        (javascript_report.as_mut(), dependency_skills.as_ref())
+                    {
+                        reconciled.attach_to_json(report);
+                    }
+                    let report = match (swift_report, javascript_report) {
+                        (Some(swift), Some(javascript)) => serde_json::json!({
+                            "success": true,
+                            "swift": swift,
+                            "javascript": javascript,
+                        }),
+                        (Some(swift), None) => swift,
+                        (None, Some(javascript)) => javascript,
+                        (None, None) => serde_json::json!({"success": true}),
+                    };
+                    report_capture::emit_install_json(&report);
+                }
+                Ok(completion)
+            };
+
+            workspace_lockfile::scope_member_project_mutation(project_dir, mutation)
+                .await?
+                .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+        },
+    ))
 }
 
 /// workspace-aware install entry point.
@@ -2371,12 +2391,27 @@ pub fn run_install_filtered_add<'fut>(
             .iter()
             .map(|m| crate::commands::install_targets::install_root_for(m).to_path_buf())
             .collect();
+        super::cli_sources::with_cli_prefetched_sources(async move {
+        let ws_canon = std::fs::canonicalize(&workspace_root_for_config)
+            .unwrap_or_else(|_| workspace_root_for_config.clone());
+        let invocation_dir = std::env::current_dir()
+            .ok()
+            .filter(|dir| {
+                let dir_canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                dir_canon.starts_with(&ws_canon)
+            })
+            .unwrap_or_else(|| cwd.to_path_buf());
         let prepared = super::cli_sources::resolve_cli_package_specs(
             client,
-            cwd,
-            cwd,
+            &invocation_dir,
+            &invocation_dir,
             packages,
-            install_options.strict_integrity,
+            super::cli_sources::ResolveCliSourceOptions {
+                policy_project_dir: &workspace_root_for_config,
+                json_output,
+                force,
+                strict_integrity: install_options.strict_integrity,
+            },
         )
         .await?;
         let requested_packages = crate::typosquat_guard::guard_prepared_package_specs(
@@ -2644,11 +2679,17 @@ pub fn run_install_filtered_add<'fut>(
                     } else {
                         STAGE_PLACEHOLDER
                     };
-                let member_packages = super::cli_sources::rebase_prepared_specs_for_member(
+                let member_packages = match super::cli_sources::rebase_prepared_specs_for_member(
                     &packages,
-                    cwd,
+                    &invocation_dir,
                     member_dir,
-                );
+                ) {
+                    Ok(rebased) => rebased,
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                };
                 let staged = match stage_packages_with_catalog_policy(
                     manifest_path,
                     &member_packages,
@@ -2800,6 +2841,8 @@ pub fn run_install_filtered_add<'fut>(
                         let materialization_shared = Arc::clone(&materialization);
                         let resolution_shared = Arc::clone(&resolution);
                         let firewall_live_verdicts_shared = Arc::clone(&firewall_live_verdicts);
+                        let prefetched_sources_shared =
+                            super::cli_sources::current_cli_prefetched_sources();
 
                         in_flight.spawn(idx, Some((Arc::clone(&resolution), idx)), async move {
                             let mut direct_versions: HashMap<String, lpm_semver::Version> =
@@ -2872,10 +2915,13 @@ pub fn run_install_filtered_add<'fut>(
                                                             idx,
                                                             {
                                                                 let install = Box::pin(
-                                                                    super::lockfile_libc::within_command_report(
-                                                                        super::firewall::scope_command_live_verdicts(
-                                                                            firewall_live_verdicts_shared,
-                                                                            install,
+                                                                    super::cli_sources::scope_cli_prefetched_sources(
+                                                                        prefetched_sources_shared,
+                                                                        super::lockfile_libc::within_command_report(
+                                                                            super::firewall::scope_command_live_verdicts(
+                                                                                firewall_live_verdicts_shared,
+                                                                                install,
+                                                                            ),
                                                                         ),
                                                                     ),
                                                                 );
@@ -3148,6 +3194,8 @@ pub fn run_install_filtered_add<'fut>(
             .await?
         };
         completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+        })
+        .await
     })
 }
 
