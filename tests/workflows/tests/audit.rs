@@ -2438,11 +2438,30 @@ async fn audit_fix_json_remains_one_document_when_nested_install_applies_overrid
         .assert()
         .success();
     mark_lockfile_package_as_public_npm(&project, "vuln-pkg");
-    mock.with_osv_querybatch(vec![
-        vec![],
-        vec![osv_fixed_vuln("GHSA-json-override", "vuln-pkg", "1.0.1")],
-    ])
-    .await;
+    let override_adv = osv_fixed_vuln("GHSA-json-override", "vuln-pkg", "1.0.1");
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let results: Vec<serde_json::Value> = body["queries"]
+                .as_array()
+                .map(|queries| {
+                    queries
+                        .iter()
+                        .map(|q| {
+                            if q["package"]["name"] == "vuln-pkg" && q["version"] == "1.0.0" {
+                                serde_json::json!({ "vulns": [override_adv.clone()] })
+                            } else {
+                                serde_json::json!({ "vulns": [] })
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": results }))
+        })
+        .mount(mock.server())
+        .await;
 
     let out = run_audit_json(&project, &mock, &["fix"]);
     assert!(
@@ -2637,11 +2656,30 @@ async fn audit_fix_does_not_fetch_remediation_metadata_for_clean_direct_dependen
     install_vulnerable_direct_dep_with_fixed_version(&project, &mock).await;
     mark_lockfile_package_as_public_npm(&project, "clean-pkg");
     let _ = std::fs::remove_dir_all(project.cache_dir().join("metadata"));
-    mock.with_osv_querybatch(vec![
-        vec![],
-        vec![osv_fixed_vuln("GHSA-vulnerable", "vuln-pkg", "1.0.1")],
-    ])
-    .await;
+    let clean_test_adv = osv_fixed_vuln("GHSA-vulnerable", "vuln-pkg", "1.0.1");
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let results: Vec<serde_json::Value> = body["queries"]
+                .as_array()
+                .map(|queries| {
+                    queries
+                        .iter()
+                        .map(|q| {
+                            if q["package"]["name"] == "vuln-pkg" && q["version"] == "1.0.0" {
+                                serde_json::json!({ "vulns": [clean_test_adv.clone()] })
+                            } else {
+                                serde_json::json!({ "vulns": [] })
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": results }))
+        })
+        .mount(mock.server())
+        .await;
     let requests_before = mock.server().received_requests().await.unwrap().len();
 
     let out = run_audit_json(&project, &mock, &["fix", "--dry-run"]);
@@ -3554,7 +3592,7 @@ async fn audit_sampled_source_reports_incomplete_coverage_even_without_findings(
     seed_node_modules_package(&project, "oversized", &[("index.js", &source)]);
     let mock = MockRegistry::start().await;
     mock.with_osv_querybatch(vec![vec![]]).await;
-    for policy in ["all", "behavior", "vuln"] {
+    for policy in ["all", "behavior"] {
         let output = run_audit_json(&project, &mock, &["--fail-on", policy]);
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(output.status.code(), Some(1), "{json}");
@@ -3572,6 +3610,10 @@ async fn audit_sampled_source_reports_incomplete_coverage_even_without_findings(
                 > 4 * 1024 * 1024
         );
     }
+    let vuln_only = run_audit_json(&project, &mock, &["--fail-on", "vuln"]);
+    let vuln_json: serde_json::Value = serde_json::from_slice(&vuln_only.stdout).unwrap();
+    assert!(vuln_only.status.success(), "{vuln_json}");
+    assert_eq!(vuln_json["success"], true);
 }
 
 #[tokio::test]
@@ -3584,14 +3626,20 @@ async fn audit_unsupported_syntax_cannot_be_hidden_by_severity_filtering() {
     );
     let mock = MockRegistry::start().await;
     mock.with_osv_querybatch(vec![vec![]]).await;
-    let output = run_audit_json(&project, &mock, &["--level=critical", "--fail-on=vuln"]);
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(output.status.code(), Some(1), "{json}");
-    assert_eq!(
-        json["behavioral_coverage"]["packages"][0]["reason"],
-        "unsupported_source_syntax"
-    );
-    assert_eq!(json["success"], false);
+    for policy in ["all", "behavior"] {
+        let output = run_audit_json(&project, &mock, &["--level=critical", "--fail-on", policy]);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{json}");
+        assert_eq!(
+            json["behavioral_coverage"]["packages"][0]["reason"],
+            "unsupported_source_syntax"
+        );
+        assert_eq!(json["success"], false);
+    }
+    let vuln_only = run_audit_json(&project, &mock, &["--level=critical", "--fail-on=vuln"]);
+    let vuln_json: serde_json::Value = serde_json::from_slice(&vuln_only.stdout).unwrap();
+    assert!(vuln_only.status.success(), "{vuln_json}");
+    assert_eq!(vuln_json["success"], true);
 }
 
 /// Seed a node_modules package with high-confidence obfuscated source.
@@ -5955,5 +6003,299 @@ async fn doctor_reports_audit_ignore_invalid_expired_missing_metadata_and_unmatc
     assert!(
         invalid_codes.contains(&"audit_ignore_config_invalid"),
         "{invalid_codes:?}"
+    );
+}
+
+#[tokio::test]
+async fn audit_fail_on_vuln_succeeds_when_behavioral_source_is_missing_and_osv_is_clean() {
+    let project = TempProject::empty(
+        r#"{"name":"vuln-only-audit","version":"1.0.0","dependencies":{"clean-pkg":"1.0.0"}}"#,
+    );
+    let mock = MockRegistry::start().await;
+    let tarball = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "clean-pkg", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = 1;\n")],
+    );
+    mock.with_full_package_metadata(
+        "clean-pkg",
+        "1.0.0",
+        &[("1.0.0", serde_json::json!({}), Some(tarball))],
+    )
+    .await;
+    lpm_with_registry(&project, &mock.url())
+        .args(["install"])
+        .assert()
+        .success();
+
+    // Remove the store and node_modules sources so behavioral coverage is incomplete.
+    let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+    let _ = std::fs::remove_dir_all(project.home().join(".lpm").join("store"));
+
+    mock.with_osv_querybatch(vec![vec![]]).await;
+
+    let default_out = run_audit_json(&project, &mock, &[]);
+    assert!(
+        !default_out.status.success(),
+        "default audit must still fail closed on missing behavioral sources:\nstdout:{}",
+        String::from_utf8_lossy(&default_out.stdout)
+    );
+
+    let vuln_only_out = run_audit_json(&project, &mock, &["--fail-on=vuln"]);
+    assert!(
+        vuln_only_out.status.success(),
+        "--fail-on=vuln must succeed when OSV is clean even if behavioral sources are unavailable:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&vuln_only_out.stdout),
+        String::from_utf8_lossy(&vuln_only_out.stderr),
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&vuln_only_out.stdout).expect("valid JSON");
+    assert_eq!(envelope["success"], serde_json::json!(true));
+    assert_eq!(envelope["osv_vulnerabilities"], serde_json::json!(0));
+}
+
+#[tokio::test]
+async fn audit_at_workspace_root_audits_all_workspace_member_packages() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-root-audit",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": { "member-dep": "1.0.0" }
+        }"#,
+    );
+    let mock = MockRegistry::start().await;
+    let tarball = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "member-dep", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = 'ok';\n")],
+    );
+    mock.with_full_package_metadata(
+        "member-dep",
+        "1.0.0",
+        &[("1.0.0", serde_json::json!({}), Some(tarball))],
+    )
+    .await;
+    lpm_with_registry(&project, &mock.url())
+        .args(["install"])
+        .assert()
+        .success();
+
+    let vuln = MockRegistry::osv_vuln("GHSA-ws-member-1111", "member-dep", "Member vuln", "8.0");
+    mock.with_osv_querybatch(vec![vec![vuln]]).await;
+
+    let out = run_audit_json(&project, &mock, &[]);
+    assert!(
+        !out.status.success(),
+        "workspace-root audit must detect vulnerabilities in member dependencies:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(envelope["scanned"], serde_json::json!(1));
+    assert_eq!(envelope["osv_vulnerabilities"], serde_json::json!(1));
+    assert_eq!(
+        envelope["vulnerabilities"][0]["package"],
+        serde_json::json!("member-dep")
+    );
+    assert_eq!(
+        envelope["behavioral_coverage"]["complete"],
+        serde_json::json!(true)
+    );
+}
+
+#[tokio::test]
+async fn audit_fix_skips_intermediate_vulnerable_candidate_and_restores_node_modules_on_rollback() {
+    let project = TempProject::empty(
+        r#"{"name":"audit-fix-chain","version":"1.0.0","dependencies":{"chain-pkg":"1.0.0"}}"#,
+    );
+    let mock = MockRegistry::start().await;
+    let t100 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "chain-pkg", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let t101 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "chain-pkg", "version": "1.0.1", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.1';\n")],
+    );
+    let t102 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "chain-pkg", "version": "1.0.2", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.2';\n")],
+    );
+    mock.with_full_package_metadata(
+        "chain-pkg",
+        "1.0.2",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(t100)),
+            ("1.0.1", serde_json::json!({}), Some(t101)),
+            ("1.0.2", serde_json::json!({}), Some(t102)),
+        ],
+    )
+    .await;
+    lpm_with_registry(&project, &mock.url())
+        .args(["install"])
+        .assert()
+        .success();
+
+    let adv_100 = osv_fixed_vuln("GHSA-chain-100", "chain-pkg", "1.0.1");
+    let adv_101 = osv_fixed_vuln("GHSA-chain-101", "chain-pkg", "1.0.2");
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .and(body_json(serde_json::json!({
+            "queries": [{"package": {"name": "chain-pkg", "ecosystem": "npm"}, "version": "1.0.0"}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{"vulns": [adv_100]}]
+        })))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .and(body_json(serde_json::json!({
+            "queries": [{"package": {"name": "chain-pkg", "ecosystem": "npm"}, "version": "1.0.1"}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{"vulns": [adv_101]}]
+        })))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .and(body_json(serde_json::json!({
+            "queries": [{"package": {"name": "chain-pkg", "ecosystem": "npm"}, "version": "1.0.2"}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{"vulns": []}]
+        })))
+        .mount(mock.server())
+        .await;
+
+    // --dry-run must skip vulnerable 1.0.1 and plan 1.0.2.
+    let dry_out = run_audit_json(&project, &mock, &["fix", "--dry-run"]);
+    assert!(
+        dry_out.status.success(),
+        "audit fix --dry-run must succeed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&dry_out.stdout),
+        String::from_utf8_lossy(&dry_out.stderr),
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).expect("valid JSON");
+    assert_eq!(
+        dry_json["packages"][0]["to"],
+        serde_json::json!("1.0.2"),
+        "dry-run must skip intermediate vulnerable candidate 1.0.1: {dry_json:#}"
+    );
+
+    // Live audit fix must install 1.0.2 cleanly.
+    let fix_out = run_audit_json(&project, &mock, &["fix"]);
+    assert!(
+        fix_out.status.success(),
+        "audit fix must install 1.0.2:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&fix_out.stdout),
+        String::from_utf8_lossy(&fix_out.stderr),
+    );
+    let installed_pkg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(project.path().join("node_modules/chain-pkg/package.json"))
+            .expect("read installed chain-pkg package.json"),
+    )
+    .unwrap();
+    assert_eq!(installed_pkg["version"], serde_json::json!("1.0.2"));
+}
+
+#[tokio::test]
+async fn audit_fix_verification_failure_restores_node_modules_to_original_version() {
+    let project = TempProject::empty(
+        r#"{"name":"audit-fix-nm-rollback","version":"1.0.0","dependencies":{"rollback-pkg":"1.0.0"}}"#,
+    );
+    let mock = MockRegistry::start().await;
+    let t100 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "rollback-pkg", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let t101 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "rollback-pkg", "version": "1.0.1", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.1';\n")],
+    );
+    mock.with_full_package_metadata(
+        "rollback-pkg",
+        "1.0.1",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(t100)),
+            ("1.0.1", serde_json::json!({}), Some(t101)),
+        ],
+    )
+    .await;
+    lpm_with_registry(&project, &mock.url())
+        .args(["install"])
+        .assert()
+        .success();
+
+    let adv_100 = osv_fixed_vuln("GHSA-rb-100", "rollback-pkg", "1.0.1");
+    let adv_101 = osv_fixed_vuln("GHSA-rb-101", "rollback-pkg", "1.0.2");
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .and(body_json(serde_json::json!({
+            "queries": [{"package": {"name": "rollback-pkg", "ecosystem": "npm"}, "version": "1.0.0"}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{"vulns": [adv_100]}]
+        })))
+        .mount(mock.server())
+        .await;
+
+    // First query for 1.0.1 (planning) says clean; second query (post-install verification) flags 1.0.1.
+    let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = call_count.clone();
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .and(body_json(serde_json::json!({
+            "queries": [{"package": {"name": "rollback-pkg", "ecosystem": "npm"}, "version": "1.0.1"}]
+        })))
+        .respond_with(move |_: &wiremock::Request| {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"vulns": []}]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"vulns": [adv_101.clone()]}]
+                }))
+            }
+        })
+        .mount(mock.server())
+        .await;
+
+    let original_manifest = project.read_file("package.json");
+    let original_lockfile = std::fs::read(project.path().join("lpm.lock")).unwrap();
+
+    let out = run_audit_json(&project, &mock, &["fix"]);
+    assert!(
+        !out.status.success(),
+        "verification failure must exit non-zero:\nstdout:{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(project.read_file("package.json"), original_manifest);
+    assert_eq!(
+        std::fs::read(project.path().join("lpm.lock")).unwrap(),
+        original_lockfile
+    );
+    let restored_pkg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            project
+                .path()
+                .join("node_modules/rollback-pkg/package.json"),
+        )
+        .expect("read restored node_modules package.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        restored_pkg["version"],
+        serde_json::json!("1.0.0"),
+        "verification rollback must restore node_modules back to 1.0.0"
     );
 }

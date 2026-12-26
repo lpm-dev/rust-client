@@ -244,6 +244,10 @@ pub async fn run(
         None => (None, None),
     };
 
+    let skip_behavioral = matches!(fail_policy, FailPolicy::Vuln);
+    let require_behavioral_coverage =
+        !matches!(fail_policy, FailPolicy::Vuln | FailPolicy::Secrets);
+
     let scan::AuditScan {
         discovery,
         lpm_packages,
@@ -260,6 +264,7 @@ pub async fn run(
         level,
         query_match_set.as_ref(),
         preloaded_audit,
+        skip_behavioral,
     )
     .await?;
 
@@ -318,6 +323,7 @@ pub async fn run(
                 0,
                 &behavioral_results,
                 &ignore_eval,
+                require_behavioral_coverage,
             );
         } else {
             if let Some(match_set) = query_match_set.as_ref() {
@@ -360,6 +366,7 @@ pub async fn run(
             checked_lpm,
             &behavioral_results,
             &ignore_eval,
+            require_behavioral_coverage,
         );
     } else {
         // Human-readable output — three-tier separation
@@ -414,7 +421,9 @@ pub async fn run(
         );
     }
 
-    if osv_degraded_reason.is_some() || !behavioral_results.coverage.complete {
+    if osv_degraded_reason.is_some()
+        || (require_behavioral_coverage && !behavioral_results.coverage.complete)
+    {
         return Err(LpmError::ExitCode(1));
     }
 

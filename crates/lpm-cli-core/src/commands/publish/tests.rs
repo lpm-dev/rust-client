@@ -30,6 +30,7 @@ fn secret_scan_human_renderer_uses_slim_lines_with_expected_content() {
         matches: vec![SecretMatch {
             pattern_name: "stripe_live_secret".to_string(),
             description: "Stripe live secret key".to_string(),
+            file_path: None,
             line: 7,
             severity: "critical".to_string(),
         }],
@@ -73,6 +74,7 @@ fn secret_scan_json_envelope_preserves_machine_fields() {
         matches: vec![SecretMatch {
             pattern_name: "github_pat".to_string(),
             description: "GitHub personal access token".to_string(),
+            file_path: None,
             line: 3,
             severity: "critical".to_string(),
         }],
@@ -89,7 +91,7 @@ fn secret_scan_json_envelope_preserves_machine_fields() {
     assert!(json["matches"][0].get("matchedText").is_none());
     assert_eq!(
         json["hint"],
-        "Use --allow-secrets to bypass (not recommended)"
+        "Add a scoped entry under `lpm.secretScanAllow` in package.json or use --allow-secrets to bypass (not recommended)"
     );
 }
 

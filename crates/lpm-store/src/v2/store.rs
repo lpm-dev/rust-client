@@ -37,12 +37,8 @@ pub use super::integrity::{
     ReusableObjectCheckTimings, VerifiedObjectIntegrity, trust_restored_store_enabled,
     trust_restored_store_from_env,
 };
-#[cfg(any(debug_assertions, test))]
-pub use super::integrity::{
-    TrustRestoredStoreOverrideGuard, override_trust_restored_store_for_test,
-};
 use super::integrity::{
-    build_clone_preserved_link_snapshot, build_link_tree_snapshot_with_fine_ctime,
+    TreeSnapshot, build_clone_preserved_link_snapshot, build_link_tree_snapshot_with_fine_ctime,
     build_tree_snapshot_with_layout_content, current_tree_content_matches_snapshot,
     drop_link_snapshot_guard, finish_object_rename_after_collision, harden_tier_of,
     has_local_source_sentinel, is_complete_object_dir, object_dir_is_reusable_or_remove,
@@ -58,6 +54,10 @@ use super::integrity::{
     write_object_integrity_for_policy_with_tree_unpublished,
     write_tree_snapshot_with_layout_content,
 };
+#[cfg(any(debug_assertions, test))]
+pub use super::integrity::{
+    TrustRestoredStoreOverrideGuard, override_trust_restored_store_for_test,
+};
 use super::local_source::{
     LocalSourceFingerprint, compute_local_source_fingerprint, local_source_snapshot_matches,
     populate_local_source_object_into, replace_local_source_object,
@@ -65,7 +65,7 @@ use super::local_source::{
     write_local_source_fingerprint,
 };
 use super::object_record::{
-    ObjectRecord, RecordFileIdentity, object_record_path, read_object_record,
+    ObjectRecord, RecordFileIdentity, has_object_record, object_record_path, read_object_record,
     remove_object_record_best_effort, replace_object_record, replace_object_record_prepared,
     replace_object_record_with_identity, resolve_adopted_link_pkg_dir,
     settle_object_record_after_publish_prepared, strip_object_metadata_names,
@@ -1255,6 +1255,31 @@ pub enum LinkEntryFiles {
     Kept,
     /// One of them was changed or removed.
     Changed,
+}
+
+/// Outcome of deep-verifying a single v2 object directory or adopted object record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V2ObjectVerifyOutcome {
+    /// True when the object's file bytes were hashed against a recorded tree content digest.
+    pub content_rehashed: bool,
+    /// Present when the object failed verification.
+    pub issue: Option<String>,
+}
+
+impl V2ObjectVerifyOutcome {
+    fn ok(content_rehashed: bool) -> Self {
+        Self {
+            content_rehashed,
+            issue: None,
+        }
+    }
+
+    fn corrupted(issue: String) -> Self {
+        Self {
+            content_rehashed: false,
+            issue: Some(issue),
+        }
+    }
 }
 
 impl Store {
@@ -7920,6 +7945,117 @@ impl Store {
             &object_dir,
             true,
         )?)))
+    }
+
+    /// Deep-verify one extracted v2 object directory against its recorded
+    /// `ObjectRecord` or legacy `.lpm-tree-snapshot.json`.
+    pub fn verify_object_dir_deep(
+        &self,
+        object_dir: &Path,
+        segment: &str,
+    ) -> Result<V2ObjectVerifyOutcome, LpmError> {
+        let metadata = match object_dir.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                    "objects/{segment} — unreadable object directory: {error}"
+                )));
+            }
+        };
+        if !metadata.is_dir() || lpm_common::is_symlink_or_junction(&metadata) {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — expected a real directory"
+            )));
+        }
+
+        if has_object_record(object_dir) {
+            let Some(record) = read_object_record(object_dir) else {
+                return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                    "objects/{segment} — unreadable or malformed object metadata record"
+                )));
+            };
+            return self.verify_object_tree_against_snapshot(
+                object_dir,
+                segment,
+                &record.tree_snapshot,
+                Some(record.source_sri.as_str()),
+            );
+        }
+
+        if let Some(snapshot) = read_tree_snapshot(object_dir) {
+            let source_sri = crate::read_recorded_source_integrity(object_dir);
+            return self.verify_object_tree_against_snapshot(
+                object_dir,
+                segment,
+                &snapshot,
+                source_sri.as_deref(),
+            );
+        }
+
+        Ok(V2ObjectVerifyOutcome::ok(false))
+    }
+
+    /// Deep-verify one adopted v2 object record (whose tree was moved directly
+    /// into a link entry on non-reflink filesystems).
+    pub fn verify_adopted_object_deep(
+        &self,
+        segment: &str,
+    ) -> Result<V2ObjectVerifyOutcome, LpmError> {
+        let object_dir = self.paths.objects_root().join(segment);
+        let Some(record) = read_object_record(&object_dir) else {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — unreadable or malformed adopted object record"
+            )));
+        };
+        let Some(pkg_dir) = resolve_adopted_link_pkg_dir(self.paths.root(), &record) else {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — adopted link entry is missing or invalid"
+            )));
+        };
+        self.verify_object_tree_against_snapshot(
+            &pkg_dir,
+            segment,
+            &record.tree_snapshot,
+            Some(record.source_sri.as_str()),
+        )
+    }
+
+    fn verify_object_tree_against_snapshot(
+        &self,
+        tree_dir: &Path,
+        segment: &str,
+        snapshot: &TreeSnapshot,
+        source_sri: Option<&str>,
+    ) -> Result<V2ObjectVerifyOutcome, LpmError> {
+        let has_tree_content_baseline =
+            source_sri.is_none_or(|sri| snapshot.content_integrity != source_object_integrity(sri));
+        if has_tree_content_baseline {
+            let actual =
+                compute_object_tree_integrities_for_schema(tree_dir, snapshot.content_schema())?;
+            if actual.content != snapshot.content_integrity {
+                return Ok(V2ObjectVerifyOutcome {
+                    content_rehashed: true,
+                    issue: Some(format!(
+                        "objects/{segment} — object file contents differ from recorded tree digest"
+                    )),
+                });
+            }
+            return Ok(V2ObjectVerifyOutcome::ok(true));
+        }
+
+        let actual_meta = compute_tree_metadata_integrities(tree_dir)?;
+        let matches = actual_meta.metadata == snapshot.metadata_integrity
+            || (trust_restored_store_enabled(self.object_integrity_policy)
+                && snapshot.metadata_integrity_no_ctime.as_deref()
+                    == Some(actual_meta.metadata_no_ctime.as_str()))
+            || super::tree_hash::compute_tree_metadata_integrity_ignoring_os_junk(tree_dir)?
+                == snapshot.metadata_integrity;
+        if !matches {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — object files modified after extraction"
+            )));
+        }
+        Ok(V2ObjectVerifyOutcome::ok(false))
     }
 
     /// Return a metadata digest for a cached compatibility-island entry.

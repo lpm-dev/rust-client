@@ -532,12 +532,85 @@ fn run_verify(
 
     let mut verified = 0u32;
     let mut compared_links = 0u32;
+    let mut v2_objects_content_rehashed = 0usize;
     let mut security_mismatches = 0u32;
     let mut security_reanalyzed = 0u32;
     let mut security_fix_failures = 0u32;
     let mut referenced_objects_ok = true;
     let v2_paths = lpm_store::v2::StoreV2Paths::from_lpm_root(lpm_root);
     let v3_paths = lpm_store::v2::StoreV2Paths::from_lpm_root_v3(lpm_root);
+
+    if deep {
+        enum V2ObjectVerifyTarget {
+            Dir(std::path::PathBuf, String),
+            Adopted(String),
+        }
+        // Live shared v2 link entries already verify self-adopted objects via
+        // `link_entry_files` against `ObjectRecord.tree_snapshot`; skip those
+        // segments here so a single edited link isn't double-reported.
+        let link_covered_v2_segments: HashSet<&str> = packages
+            .iter()
+            .filter(|entry| {
+                !entry.unshared && entry.store_version == Some(lpm_store::StoreVersion::V2)
+            })
+            .filter_map(|entry| {
+                entry
+                    .object_path
+                    .as_deref()
+                    .and_then(|path| path.strip_prefix("objects/"))
+            })
+            .collect();
+        let mut object_targets: Vec<V2ObjectVerifyTarget> = v2_store
+            .iter_object_dirs()?
+            .map(|(dir, segment)| V2ObjectVerifyTarget::Dir(dir, segment))
+            .collect();
+        for segment in v2_store.adopted_object_segments()? {
+            if !link_covered_v2_segments.contains(segment.as_str()) {
+                object_targets.push(V2ObjectVerifyTarget::Adopted(segment));
+            }
+        }
+        let verify_one = |target: &V2ObjectVerifyTarget| match target {
+            V2ObjectVerifyTarget::Dir(dir, segment) => {
+                v2_store.verify_object_dir_deep(dir, segment)
+            }
+            V2ObjectVerifyTarget::Adopted(segment) => v2_store.verify_adopted_object_deep(segment),
+        };
+        let outcomes: Vec<Result<lpm_store::v2::V2ObjectVerifyOutcome, LpmError>> =
+            if object_targets.len() >= 2 {
+                run_bounded_verify_pool(
+                    compare_files_threads(object_targets.len()),
+                    "lpm-store-verify-v2-objects",
+                    object_targets.as_slice(),
+                    |targets| {
+                        use rayon::prelude::*;
+                        targets.par_iter().map(verify_one).collect()
+                    },
+                    |targets| targets.iter().map(verify_one).collect(),
+                )
+            } else {
+                object_targets.iter().map(verify_one).collect()
+            };
+        for outcome in outcomes {
+            match outcome {
+                Ok(checked) => {
+                    if checked.content_rehashed {
+                        v2_objects_content_rehashed += 1;
+                    }
+                    if let Some(issue) = checked.issue {
+                        referenced_objects_ok = false;
+                        corrupted.push(sanitize_for_terminal(&issue));
+                    }
+                }
+                Err(error) => {
+                    referenced_objects_ok = false;
+                    corrupted.push(format!(
+                        "v2 object verification failed: {}",
+                        sanitize_for_terminal(&error.to_string())
+                    ));
+                }
+            }
+        }
+    }
 
     struct EntryStageOneOutcome {
         entry_index: usize,
@@ -1190,22 +1263,39 @@ fn run_verify(
             result["linked_packages_compared"] = serde_json::json!(compared_links);
         }
         attach_cas_verification(&mut result, &cas_verification, deep);
+        if deep && v2_objects_content_rehashed > 0 {
+            result["bytes_integrity_recomputed"] = serde_json::json!(true);
+        }
         lockfile_verification.attach(&mut result, deep);
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
     } else if corrupted.is_empty() {
         if referenced_objects_ok {
-            install_ui::done("Checked every referenced object hash");
+            if deep {
+                install_ui::done("Checked every referenced object hash");
+            } else {
+                install_ui::done("Checked every referenced object path is present");
+            }
         }
         // F4: noun is "store entries" (truthful for v1+v2 merged
         // walks); secondary `(N unique packages)` parenthetical when
         // the two counts differ — almost always during a store-version
         // migration or after a multi-source-same-coords install.
-        let mut msg = if duplicated_count > 0 {
+        let mut msg = if deep {
+            if duplicated_count > 0 {
+                format!(
+                    "{verified} store entries verified ({unique_coords} unique packages, {duplicated_count} duplicated across store versions / graph keys), all OK"
+                )
+            } else {
+                format!("{verified} store entries verified, all OK")
+            }
+        } else if duplicated_count > 0 {
             format!(
-                "{verified} store entries verified ({unique_coords} unique packages, {duplicated_count} duplicated across store versions / graph keys), all OK"
+                "{verified} store entries present ({unique_coords} unique packages, {duplicated_count} duplicated across store versions / graph keys; markers only — run `lpm store verify --deep` to verify file contents)"
             )
         } else {
-            format!("{verified} store entries verified, all OK")
+            format!(
+                "{verified} store entries present (markers only — run `lpm store verify --deep` to verify file contents)"
+            )
         };
         if deep && security_reanalyzed > 0 {
             msg.push_str(&format!(
@@ -1223,15 +1313,17 @@ fn run_verify(
                 "{verified} store entries verified, {security_mismatches} security analysis mismatch{} (fixed)",
                 if security_mismatches == 1 { "" } else { "es" }
             ));
-        } else {
+        } else if deep {
             install_ui::done_untrusted(&format!("Store verified · {msg}"));
+        } else {
+            install_ui::done_untrusted(&format!("Store presence checked · {msg}"));
         }
         if deep {
             // A clean exit doesn't attest to every byte on disk.
             eprintln!(
                 "  {}",
                 install_ui::dim(
-                    "Note: --deep compares linked v2 files with their store objects and re-hashes v3 CAS blobs; v1 directories and v2 objects themselves are checked by their markers only."
+                    "Note: --deep verifies v2 object snapshots, compares linked v2 files with their store objects, and re-hashes v3 CAS blobs; v1 directories are checked by their markers only."
                 )
             );
         }

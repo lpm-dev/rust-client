@@ -82,8 +82,8 @@ pub use store::{
     FusedLinkSpec, LinkEntry, LinkEntryFiles, LinkEntryRequest, LinkEntryTimings,
     LinkPrecloneSessionGuard, LinkedDirectoryEntryRequest, LocalSourcePopulation,
     ObjectIntegrityPolicy, ReusableObject, ReusableObjectCheckTimings,
-    ReusableObjectValidationBatch, Store, StoreV2Paths, VerifiedObjectIntegrity,
-    clone_guards_distrusted, compat_island_key, distrust_clone_guards,
+    ReusableObjectValidationBatch, Store, StoreV2Paths, V2ObjectVerifyOutcome,
+    VerifiedObjectIntegrity, clone_guards_distrusted, compat_island_key, distrust_clone_guards,
     trust_restored_store_enabled, trust_restored_store_from_env,
 };
 #[cfg(any(debug_assertions, test))]
