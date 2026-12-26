@@ -1888,13 +1888,12 @@ async fn dev_auto_compat_materializes_project_local_entrypoint_for_framework_bin
             String::from_utf8_lossy(&output.stderr),
         );
 
-        let compat_root = project
+        let project_store_root = project
             .path()
             .join("node_modules")
             .join(".lpm")
-            .join("compat")
             .canonicalize()
-            .unwrap_or_else(|e| panic!("{} compat root should exist: {e}", case.label));
+            .unwrap_or_else(|e| panic!("{} project store root should exist: {e}", case.label));
         let bin_real = project
             .path()
             .join("node_modules")
@@ -1903,8 +1902,8 @@ async fn dev_auto_compat_materializes_project_local_entrypoint_for_framework_bin
             .canonicalize()
             .unwrap_or_else(|e| panic!("{} bin shim should resolve: {e}", case.label));
         assert!(
-            bin_real.starts_with(&compat_root),
-            "{} bin shim should execute from project-local compat, got {}",
+            bin_real.starts_with(&project_store_root),
+            "{} bin shim should execute from project-local virtual store, got {}",
             case.label,
             bin_real.display(),
         );
@@ -1912,7 +1911,7 @@ async fn dev_auto_compat_materializes_project_local_entrypoint_for_framework_bin
 }
 
 #[tokio::test]
-async fn dev_auto_compat_relinks_when_install_is_fresh_but_compat_is_missing() {
+async fn dev_relinks_when_install_is_fresh_but_project_local_store_is_missing() {
     let case = FRAMEWORK_BIN_CASES
         .iter()
         .find(|case| case.label == "webpack")
@@ -1928,19 +1927,13 @@ async fn dev_auto_compat_relinks_when_install_is_fresh_but_compat_is_missing() {
         .expect("failed to run initial lpm dev");
     assert!(
         first.status.success(),
-        "initial lpm dev should create compat\nstdout:\n{}\nstderr:\n{}",
+        "initial lpm dev should materialize project-local virtual store\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&first.stdout),
         String::from_utf8_lossy(&first.stderr),
     );
 
-    std::fs::remove_dir_all(
-        project
-            .path()
-            .join("node_modules")
-            .join(".lpm")
-            .join("compat"),
-    )
-    .expect("compat root should be removable");
+    std::fs::remove_dir_all(project.path().join("node_modules").join(".lpm"))
+        .expect("project-local store should be removable");
 
     let second = lpm_with_registry(&project, &mock.url())
         .env("LPM_STORE_VERSION", "v2")
@@ -1949,7 +1942,7 @@ async fn dev_auto_compat_relinks_when_install_is_fresh_but_compat_is_missing() {
         .expect("failed to rerun lpm dev");
     assert!(
         second.status.success(),
-        "lpm dev should relink compat even when the install hash is fresh\nstdout:\n{}\nstderr:\n{}",
+        "lpm dev should relink project-local store even when the install hash is fresh\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&second.stdout),
         String::from_utf8_lossy(&second.stderr),
     );
@@ -2000,17 +1993,17 @@ const fs = require('fs');
 const path = require('path');
 
 const project = fs.realpathSync(process.cwd());
-const compatRoot = path.join(project, 'node_modules', '.lpm', 'compat') + path.sep;
+const projectStoreRoot = path.join(project, 'node_modules', '.lpm') + path.sep;
 const ownRealpath = fs.realpathSync(__filename);
-if (!ownRealpath.startsWith(compatRoot)) {
-  console.error(`entrypoint realpath outside compat: ${ownRealpath}`);
+if (!ownRealpath.startsWith(projectStoreRoot)) {
+  console.error(`entrypoint realpath outside project store: ${ownRealpath}`);
   process.exit(41);
 }
 
 const helperPackageJson = require.resolve('compat-helper/package.json');
 const helperRealpath = fs.realpathSync(helperPackageJson);
-if (!helperRealpath.startsWith(compatRoot)) {
-  console.error(`helper realpath outside compat: ${helperRealpath}`);
+if (!helperRealpath.startsWith(projectStoreRoot)) {
+  console.error(`helper realpath outside project store: ${helperRealpath}`);
   process.exit(42);
 }
 
