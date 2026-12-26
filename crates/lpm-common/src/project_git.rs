@@ -1191,6 +1191,12 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     matches!((path_identity(a), path_identity(b)), (Ok(a), Ok(b)) if a == b)
 }
 
+/// Whether `a` and `b` both exist as directory entries (without following
+/// symlinks) and refer to the same entry on disk.
+pub fn same_entry(a: &Path, b: &Path) -> bool {
+    matches!((entry_identity(a), entry_identity(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Unicode-folded, NFC-normalized string helper matching APFS/ext4-casefold
 /// equivalence (folding `ẞ`/`ß`, `İ`/`i\u{0307}`, `ϴ`/`θ`, `ΐ`/`ΰ`, `ſ`/`s`
 /// while preserving Turkish dotless `ı`, which no filesystem folds to `i`/`I`).
@@ -1272,7 +1278,10 @@ pub fn missing_names_alias(
             return false;
         }
         let single_upper = |c: char| -> Option<char> {
-            if c == '\u{0131}' || c == '\u{017F}' {
+            // NTFS `$UpCase` operates on individual UTF-16 BMP code units and
+            // leaves supplementary surrogate pairs (> U+FFFF), dotless `ı`,
+            // and long `ſ` unmapped.
+            if c > '\u{FFFF}' || c == '\u{0131}' || c == '\u{017F}' {
                 return None;
             }
             let mut it = c.to_uppercase();
@@ -1371,6 +1380,10 @@ pub fn directory_ignores_case(directory: &Path) -> bool {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if crate::names::names_ignore_marks(directory) {
+        return true;
+    }
     match ignores_case_in(directory) {
         Ok(Some(value)) => value,
         _ => cfg!(windows),
@@ -1429,7 +1442,12 @@ fn ignores_case_in(directory: &Path) -> Result<Option<bool>, GitProbeError> {
             }
         }
     }
-    tells(directory)
+    for ancestor in directory.ancestors() {
+        if let Some(told) = tells(ancestor)? {
+            return Ok(Some(told));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(unix)]
@@ -2713,12 +2731,30 @@ mod tests {
             folded_path_key(Path::new("src/ui/\u{0131}.tsx")),
             folded_path_key(Path::new("src/ui/I.tsx"))
         );
+        assert_ne!(
+            crate::names::fold_name("\u{0131}.tsx").as_ref(),
+            crate::names::fold_name("i.tsx").as_ref()
+        );
         assert!(!missing_names_alias(
             OsStr::new("\u{0131}.tsx"),
             OsStr::new("I.tsx"),
             true,
             false
         ));
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("target.tsx");
+            std::fs::write(&target, b"x").unwrap();
+            let link = dir.path().join("link.tsx");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(!same_entry(&target, &link));
+            let dangling = dir.path().join("Dangling.tsx");
+            std::os::unix::fs::symlink(dir.path().join("missing.tsx"), &dangling).unwrap();
+            if directory_ignores_case(dir.path()) {
+                assert!(same_entry(&dangling, &dir.path().join("dangling.tsx")));
+            }
+        }
         assert!(missing_names_alias(
             OsStr::new("Foo.tsx"),
             OsStr::new("foo.tsx"),

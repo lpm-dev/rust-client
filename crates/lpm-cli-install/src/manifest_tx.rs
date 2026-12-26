@@ -832,7 +832,7 @@ impl ManifestTransaction {
                                 .iter()
                                 .copied()
                                 .find(|&cand_idx| {
-                                    lpm_common::project_git::same_file(
+                                    lpm_common::project_git::same_entry(
                                         &entry.path,
                                         &later.snapshots[cand_idx].path,
                                     )

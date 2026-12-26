@@ -98,12 +98,27 @@ pub fn fold_name(name: &str) -> Cow<'_, str> {
     if name.is_ascii() {
         return Cow::Borrowed(name);
     }
-    // Lowercasing first takes `ẞ` to `ß`, which uppercases to `SS`.
-    let kept: String = name
+    // Lowercasing first takes `ẞ` to `ß`, which uppercases to `SS`, while
+    // keeping Turkish dotless `ı` (`U+0131`) distinct because no filesystem
+    // folds it to ASCII `i`/`I`.
+    let mut folded = String::with_capacity(name.len());
+    for character in name
         .chars()
         .filter(|character| !is_ignored_in_names(*character))
-        .collect();
-    Cow::Owned(kept.to_lowercase().to_uppercase().to_lowercase())
+    {
+        if character == '\u{0131}' {
+            folded.push(character);
+        } else {
+            for lc in character.to_lowercase() {
+                for uc in lc.to_uppercase() {
+                    for flc in uc.to_lowercase() {
+                        folded.push(flc);
+                    }
+                }
+            }
+        }
+    }
+    Cow::Owned(folded)
 }
 
 /// Whether a path component names a git directory as git reads one on every

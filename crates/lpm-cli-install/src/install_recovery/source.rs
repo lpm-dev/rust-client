@@ -250,7 +250,7 @@ impl Sources {
         };
         let full_path = root.join(path);
         for cand in cands {
-            if lpm_common::project_git::same_file(&full_path, &root.join(cand)) {
+            if lpm_common::project_git::same_entry(&full_path, &root.join(cand)) {
                 return true;
             }
         }
@@ -352,14 +352,23 @@ impl Sources {
         #[cfg(windows)]
         {
             let m1 = dir.symlink_metadata(name).ok()?;
+            if m1.file_type().is_symlink() {
+                return None;
+            }
             match dir.symlink_metadata(&swapped) {
                 Ok(m2) => {
+                    if m2.file_type().is_symlink() {
+                        return None;
+                    }
                     if m1.is_dir() && m2.is_dir() {
                         match (dir.open_dir_nofollow(name), dir.open_dir_nofollow(&swapped)) {
-                            (Ok(d1), Ok(d2)) => Some(
-                                lpm_common::atomic_write::dir_identity(&d1).ok()
-                                    == lpm_common::atomic_write::dir_identity(&d2).ok(),
-                            ),
+                            (Ok(d1), Ok(d2)) => match (
+                                lpm_common::atomic_write::dir_identity(&d1),
+                                lpm_common::atomic_write::dir_identity(&d2),
+                            ) {
+                                (Ok(a), Ok(b)) => Some(a == b),
+                                _ => None,
+                            },
                             _ => None,
                         }
                     } else if m1.is_file() && m2.is_file() {
@@ -367,14 +376,19 @@ impl Sources {
                             open_regular(dir, name),
                             open_regular(dir, OsStr::new(&swapped)),
                         ) {
-                            (Ok(f1), Ok(f2)) => Some(
-                                lpm_common::atomic_write::file_identity(&f1.into_std()).ok()
-                                    == lpm_common::atomic_write::file_identity(&f2.into_std()).ok(),
-                            ),
+                            (Ok(f1), Ok(f2)) => match (
+                                lpm_common::atomic_write::file_identity(&f1.into_std()),
+                                lpm_common::atomic_write::file_identity(&f2.into_std()),
+                            ) {
+                                (Ok(a), Ok(b)) => Some(a == b),
+                                _ => None,
+                            },
                             _ => None,
                         }
-                    } else {
+                    } else if (m1.is_dir() && m2.is_file()) || (m1.is_file() && m2.is_dir()) {
                         Some(false)
+                    } else {
+                        None
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
