@@ -1379,6 +1379,9 @@ pub async fn run(
             previews.extend(outcome.dry_run_previews);
 
             let mut swift_traversal = SwiftTraversal::default();
+            if let Some(handoff) = outcome.dry_run_handoff {
+                swift_traversal.preview.seed_from_shadcn(handoff);
+            }
             for spec in &reviewed_native_specs {
                 swift_traversal.begin_root_target();
                 let outcome = run_locked(

@@ -62,6 +62,17 @@ fn digest_if_present(path: &Path) -> Result<Option<String>, LpmError> {
 }
 
 impl PreviewState {
+    pub(super) fn seed_from_shadcn(
+        &mut self,
+        handoff: super::shadcn::adapter::ShadcnDryRunHandoff,
+    ) {
+        self.state = Some(handoff.state);
+        for (path, digest) in handoff.planned_files {
+            self.set(&path, digest);
+        }
+        self.mutated_relink_targets.extend(handoff.mutated_targets);
+    }
+
     pub fn removed(&self, path: &Path) -> bool {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return false;
@@ -406,7 +417,11 @@ pub(super) fn plan_package(
         };
         if action == "skip" {
             if let Some(previous_file) = previous_file {
-                if managed {
+                if managed
+                    && !preview
+                        .mutated_relink_targets
+                        .contains(&(key.clone(), prev_manifest_path.to_path_buf()))
+                {
                     super::validate_previous_file_provenance(
                         project,
                         &key,
@@ -414,12 +429,21 @@ pub(super) fn plan_package(
                         previous_file,
                     )?;
                 }
+                let renamed_managed = managed && prev_manifest_path != manifest_path.as_path();
                 let kept_path = if managed {
                     manifest_path
                 } else {
                     prev_manifest_path.to_path_buf()
                 };
-                tracked_files.push((kept_path, previous_file.clone()));
+                let mut kept = previous_file.clone();
+                if renamed_managed && kept.action == Some(AddedSourceFileAction::Overwrite) {
+                    kept.backup_path =
+                        Some(added_sources_state::backup_path_for_file(&key, &kept_path));
+                    preview
+                        .mutated_relink_targets
+                        .insert((key.clone(), kept_path.clone()));
+                }
+                tracked_files.push((kept_path, kept));
             }
         } else {
             let needs_relink = previous_file.is_some_and(|f| f.action.is_some())
@@ -527,7 +551,7 @@ pub(super) fn plan_package(
                                 .get_mut(&others[peer_i].0)
                                 .and_then(|r| r.files.get_mut(&others[peer_i].1))
                             {
-                                dst.backup_mode = prev_f.backup_mode.or(dst.backup_mode);
+                                dst.backup_mode = dst.backup_mode.or(prev_f.backup_mode);
                                 preview
                                     .mutated_relink_targets
                                     .insert((others[peer_i].0.clone(), others[peer_i].1.clone()));
@@ -605,7 +629,7 @@ pub(super) fn plan_package(
                                 .get_mut(&others[succ_i].0)
                                 .and_then(|r| r.files.get_mut(&others[succ_i].1))
                             {
-                                dst.backup_mode = prev_f.backup_mode.or(dst.backup_mode);
+                                dst.backup_mode = dst.backup_mode.or(prev_f.backup_mode);
                                 preview
                                     .mutated_relink_targets
                                     .insert((others[succ_i].0.clone(), others[succ_i].1.clone()));
@@ -671,24 +695,57 @@ pub(super) fn plan_package(
             let file = if !needs_relink
                 && let Some(previous_file) = previous_file.filter(|file| file.action.is_some())
             {
-                super::validate_previous_file_provenance(
-                    project,
-                    &key,
-                    prev_manifest_path,
-                    previous_file,
-                )?;
-                AddedSourceFile {
+                if !preview
+                    .mutated_relink_targets
+                    .contains(&(key.clone(), prev_manifest_path.to_path_buf()))
+                {
+                    super::validate_previous_file_provenance(
+                        project,
+                        &key,
+                        prev_manifest_path,
+                        previous_file,
+                    )?;
+                }
+                if managed && let Some(pl) = prev_layer {
+                    for (other_pkg, other_path) in &physical_others {
+                        if let Some(other_file) = state
+                            .packages
+                            .get_mut(other_pkg)
+                            .and_then(|r| r.files.get_mut(other_path))
+                            && other_file.layer == Some(pl)
+                            && other_file.installed_digest == current
+                        {
+                            other_file.installed_digest = Some(incoming.clone());
+                        }
+                    }
+                }
+                let mut kept = AddedSourceFile {
                     source: Some(PathBuf::from(source_relative)),
                     installed_digest: Some(incoming.clone()),
                     layer: file_layer,
                     ..previous_file.clone()
+                };
+                if prev_manifest_path != manifest_path.as_path()
+                    && kept.action == Some(AddedSourceFileAction::Overwrite)
+                {
+                    kept.backup_path = Some(added_sources_state::backup_path_for_file(
+                        &key,
+                        &manifest_path,
+                    ));
+                    preview
+                        .mutated_relink_targets
+                        .insert((key.clone(), manifest_path.clone()));
                 }
+                kept
             } else {
                 let backup_path = current
                     .as_ref()
                     .map(|_| added_sources_state::backup_path_for_file(&key, &manifest_path));
                 if let Some(backup) = &backup_path {
                     preview.set(&project.join(backup), current.clone());
+                    preview
+                        .mutated_relink_targets
+                        .insert((key.clone(), manifest_path.clone()));
                 }
                 AddedSourceFile {
                     source: Some(PathBuf::from(source_relative)),

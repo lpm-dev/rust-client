@@ -55,11 +55,21 @@ pub(in crate::commands::add) struct PlannedShadcnFile {
     pub is_js_ts: bool,
 }
 
+/// Virtual state and planned file digests produced by a shadcn dry-run so
+/// subsequent native targets in a mixed `lpm add --dry-run` batch observe the
+/// exact files and layers planned by earlier shadcn items.
+pub(in crate::commands::add) struct ShadcnDryRunHandoff {
+    pub state: crate::added_sources_state::AddedSourcesState,
+    pub planned_files: Vec<(PathBuf, Option<String>)>,
+    pub mutated_targets: HashSet<(String, PathBuf)>,
+}
+
 /// Outcome of delivering (or dry-running) an entire resolved shadcn graph.
 pub(in crate::commands::add) struct ShadcnGraphOutcome {
     pub completion: crate::commands::install::InstallCompletion,
     pub item_jsons: Vec<serde_json::Value>,
     pub dry_run_previews: Vec<PackagePreview>,
+    pub dry_run_handoff: Option<ShadcnDryRunHandoff>,
     pub warnings: Vec<String>,
     pub ran_dependency_install: bool,
 }
@@ -2140,6 +2150,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
         let mut previews = Vec::with_capacity(planned_items.len());
         let mut all_warnings = Vec::new();
+        let mut handoff_planned_files: Vec<(PathBuf, Option<String>)> = Vec::new();
+        let mut handoff_mutated_targets: HashSet<(String, PathBuf)> =
+            preview_virtual_has_local.keys().cloned().collect();
         for ((item_idx, planned), preview_files) in
             planned_items.iter().enumerate().zip(preview_files_by_item)
         {
@@ -2197,12 +2210,57 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                             action = plan::StaleFileAction::Preserve;
                         }
                     }
+                    match action {
+                        plan::StaleFileAction::Remove => {
+                            handoff_planned_files.push((dest.clone(), None));
+                        }
+                        plan::StaleFileAction::Restore => {
+                            handoff_planned_files.push((dest.clone(), file.backup_digest.clone()));
+                        }
+                        plan::StaleFileAction::Preserve | plan::StaleFileAction::Forget => {}
+                    }
                     stale_files.push(FileAction {
                         path: manifest_path.to_string_lossy().replace('\\', "/"),
                         action: action.as_str(),
                     });
                 }
             }
+
+            let mut item_tracked_files =
+                Vec::with_capacity(preview_surviving_tracked[item_idx].len());
+            for (manifest_path, tracked_file, _) in &preview_surviving_tracked[item_idx] {
+                if preview_written_paths.contains(manifest_path) {
+                    let abs = project_root_canonical.join(manifest_path);
+                    handoff_planned_files.push((abs, tracked_file.installed_digest.clone()));
+                }
+                handoff_mutated_targets.insert((resolved.key.clone(), manifest_path.clone()));
+                item_tracked_files.push((manifest_path.clone(), tracked_file.clone()));
+            }
+            preview_state.record_package_delivery(
+                &resolved.key,
+                &resolved.item_digest,
+                item_tracked_files,
+                std::iter::empty(),
+                None,
+                None,
+                lpm_source_config::Answers::new(),
+            );
+            let persisted_item_name = {
+                let trimmed = resolved.item.name.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
+            preview_state.record_source_origin(
+                &resolved.key,
+                AddedSourceOrigin {
+                    kind: "shadcn".to_string(),
+                    url: resolved.redacted_url.clone(),
+                    item_digest: resolved.item_digest.clone(),
+                    item_name: persisted_item_name,
+                },
+                resolved.required_by.clone(),
+                resolved.direct,
+                previous_record.is_some_and(|r| !r.transitive),
+            );
 
             let mut dependencies_removed = Vec::new();
             if !no_install_deps
@@ -2244,6 +2302,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             completion: crate::commands::install::InstallCompletion::confirmed(),
             item_jsons: Vec::new(),
             dry_run_previews: previews,
+            dry_run_handoff: Some(ShadcnDryRunHandoff {
+                state: preview_state,
+                planned_files: handoff_planned_files,
+                mutated_targets: handoff_mutated_targets,
+            }),
             warnings: all_warnings,
             ran_dependency_install: false,
         });
@@ -5553,6 +5616,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         completion,
         item_jsons,
         dry_run_previews: Vec::new(),
+        dry_run_handoff: None,
         warnings: all_warnings,
         ran_dependency_install,
     })
@@ -8637,22 +8701,8 @@ pub(crate) fn backfill_layers_for_touched_files(
                 }
             }
             let max_pinned_layer = units.iter().filter_map(|u| u.existing_layer).max();
-            let mut pinned_needs_unlayered_producer: HashSet<String> = HashSet::new();
-            {
-                let mut prev_pinned_inst: Option<&str> = None;
-                for u in &units {
-                    if u.existing_layer.is_some() {
-                        if let Some(ref bd) = u.backup_digest
-                            && prev_pinned_inst != Some(bd.as_str())
-                        {
-                            pinned_needs_unlayered_producer.insert(bd.clone());
-                        }
-                        prev_pinned_inst = u.installed_digest.as_deref();
-                    }
-                }
-            }
             let mut departing_by_backup: HashMap<String, Vec<usize>> = HashMap::new();
-            let mut departing_produces_live: HashSet<String> = HashSet::new();
+            let mut unlayered_departing_by_inst: HashMap<String, Vec<usize>> = HashMap::new();
             let mut unlayered_departing_consumes: HashSet<String> = HashSet::new();
             for (idx, u) in units.iter().enumerate() {
                 if let Some(ref bd) = u.backup_digest
@@ -8661,12 +8711,65 @@ pub(crate) fn backfill_layers_for_touched_files(
                     departing_by_backup.entry(bd.clone()).or_default().push(idx);
                     if u.existing_layer.is_none() {
                         unlayered_departing_consumes.insert(bd.clone());
+                        if let Some(ref id) = u.installed_digest {
+                            unlayered_departing_by_inst
+                                .entry(id.clone())
+                                .or_default()
+                                .push(idx);
+                        }
                     }
-                    if (u.existing_layer.is_none() || u.existing_layer == max_pinned_layer)
-                        && let Some(ref id) = u.installed_digest
-                    {
-                        departing_produces_live.insert(id.clone());
+                }
+            }
+            let mut feeds_pinned_gap: HashSet<String> = HashSet::new();
+            {
+                let mut prev_pinned_inst: Option<&str> = None;
+                let mut q = std::collections::VecDeque::new();
+                for u in &units {
+                    if u.existing_layer.is_some() {
+                        if let Some(ref bd) = u.backup_digest
+                            && prev_pinned_inst != Some(bd.as_str())
+                            && feeds_pinned_gap.insert(bd.clone())
+                        {
+                            q.push_back(bd.clone());
+                        }
+                        prev_pinned_inst = u.installed_digest.as_deref();
                     }
+                }
+                while let Some(cur_d) = q.pop_front() {
+                    if let Some(preds) = unlayered_departing_by_inst.get(&cur_d) {
+                        for &j in preds {
+                            if let Some(ref bd) = units[j].backup_digest
+                                && feeds_pinned_gap.insert(bd.clone())
+                            {
+                                q.push_back(bd.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let is_live_mixed_buried = |u: &LayerUnit| -> bool {
+                u.installed_digest == disk_digest
+                    && max_pinned_layer.is_some()
+                    && (u.existing_layer.is_some_and(|l| Some(l) < max_pinned_layer)
+                        || (u.existing_layer == max_pinned_layer
+                            && u.installed_digest
+                                .as_deref()
+                                .is_some_and(|dig| unlayered_departing_consumes.contains(dig)))
+                        || (u.existing_layer.is_none()
+                            && u.backup_digest.is_some()
+                            && u.installed_digest
+                                .as_deref()
+                                .is_some_and(|dig| feeds_pinned_gap.contains(dig))))
+            };
+            let mut departing_produces_live: HashSet<String> = HashSet::new();
+            for u in &units {
+                if let Some(ref bd) = u.backup_digest
+                    && u.installed_digest.as_deref() != Some(bd.as_str())
+                    && (u.existing_layer.is_none() || u.existing_layer == max_pinned_layer)
+                    && !is_live_mixed_buried(u)
+                    && let Some(ref id) = u.installed_digest
+                {
+                    departing_produces_live.insert(id.clone());
                 }
             }
             let mut best_pure_create_by_digest: HashMap<Option<String>, usize> = HashMap::new();
@@ -8752,18 +8855,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                 for (idx, u) in units.iter().enumerate() {
                     let d = &u.installed_digest;
                     let layer_key = u.existing_layer.unwrap_or(0);
-                    let live_mixed_buried = *d == disk_digest
-                        && max_pinned_layer.is_some()
-                        && (u.existing_layer.is_some_and(|l| Some(l) < max_pinned_layer)
-                            || (u.existing_layer == max_pinned_layer
-                                && d.as_deref().is_some_and(|dig| {
-                                    unlayered_departing_consumes.contains(dig)
-                                }))
-                            || (u.existing_layer.is_none()
-                                && u.backup_digest.is_some()
-                                && d.as_deref().is_some_and(|dig| {
-                                    pinned_needs_unlayered_producer.contains(dig)
-                                })));
+                    let live_mixed_buried = is_live_mixed_buried(u);
                     if u.backup_digest.is_none() {
                         if live_mixed_buried {
                             continue;
@@ -8798,7 +8890,12 @@ pub(crate) fn backfill_layers_for_touched_files(
                                 usize::from(u.installed_digest.as_deref() == Some(bd));
                             total > self_contrib
                         });
-                        if !other_provides_bd && u.installed_digest == disk_digest {
+                        let unlayered_departs_d = d
+                            .as_deref()
+                            .is_some_and(|dig| unlayered_departing_consumes.contains(dig));
+                        if (!other_provides_bd || unlayered_departs_d)
+                            && u.installed_digest == disk_digest
+                        {
                             continue;
                         }
                     }
@@ -8923,6 +9020,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                 to_v: &[usize],
                 absent_vid: Option<usize>,
                 preferred_start: Option<usize>,
+                start_is_create: bool,
                 preferred_end: Option<usize>,
                 allow_split_at_pref: bool,
                 reach_hints: Option<(&[bool], &[bool])>,
@@ -9108,12 +9206,20 @@ pub(crate) fn backfill_layers_for_touched_files(
                                 }
                             };
                             real_out[lv].sort_by(|&(_, a), &(_, b)| {
+                                let direct_pref_create = |ei: usize| {
+                                    u8::from(
+                                        units[ei].backup_digest.is_none()
+                                            && comp_pref_end == Some(to_v[ei]),
+                                    )
+                                };
                                 (
+                                    direct_pref_create(b),
                                     edge_tier(b),
                                     u8::from(units[b].backup_digest.is_some()),
                                     &units[b].sort_key,
                                 )
                                     .cmp(&(
+                                        direct_pref_create(a),
                                         edge_tier(a),
                                         u8::from(units[a].backup_digest.is_some()),
                                         &units[a].sort_key,
@@ -9124,8 +9230,15 @@ pub(crate) fn backfill_layers_for_touched_files(
                             }
                         }
                         let absent_lv = absent_vid.and_then(|av| global_to_local.get(&av).copied());
+                        let create_seed_lv = absent_lv.or_else(|| {
+                            if start_is_create {
+                                preferred_start.and_then(|sv| global_to_local.get(&sv).copied())
+                            } else {
+                                None
+                            }
+                        });
                         let mut dist_from_create = vec![usize::MAX; k];
-                        if let Some(av) = absent_lv {
+                        if let Some(av) = create_seed_lv {
                             let mut cq = std::collections::VecDeque::new();
                             dist_from_create[av] = 0;
                             cq.push_back(av);
@@ -9213,18 +9326,35 @@ pub(crate) fn backfill_layers_for_touched_files(
                                     .iter()
                                     .enumerate()
                                     .filter_map(|(ti, t)| {
-                                        t.iter()
-                                            .rposition(|&ei| to_v[ei] == pref_v)
-                                            .map(|pos| (ti, pos))
+                                        t.iter().rposition(|&ei| to_v[ei] == pref_v).map(|pos| {
+                                            let first_reach = t
+                                                .iter()
+                                                .position(|&ei| to_v[ei] == pref_v)
+                                                .unwrap_or(pos);
+                                            (ti, pos, first_reach < pos)
+                                        })
                                     })
-                                    .max_by(|&(tia, posa), &(tib, posb)| {
-                                        (posa, std::cmp::Reverse(trail_key(&other_trails[tia])))
+                                    .max_by(|&(tia, posa, keep_a), &(tib, posb, keep_b)| {
+                                        let not_create_a = u8::from(
+                                            units[other_trails[tia][0]].backup_digest.is_some(),
+                                        );
+                                        let not_create_b = u8::from(
+                                            units[other_trails[tib][0]].backup_digest.is_some(),
+                                        );
+                                        (
+                                            u8::from(keep_a),
+                                            not_create_a,
+                                            posa,
+                                            std::cmp::Reverse(trail_key(&other_trails[tia])),
+                                        )
                                             .cmp(&(
+                                                u8::from(keep_b),
+                                                not_create_b,
                                                 posb,
                                                 std::cmp::Reverse(trail_key(&other_trails[tib])),
                                             ))
                                     });
-                                if let Some((ti, split_pos)) = best_split {
+                                if let Some((ti, split_pos, _)) = best_split {
                                     let chosen = other_trails.remove(ti);
                                     let (prefix, suffix) = chosen.split_at(split_pos + 1);
                                     other_trails.sort_by(|a, b| trail_key(a).cmp(&trail_key(b)));
@@ -9268,6 +9398,7 @@ pub(crate) fn backfill_layers_for_touched_files(
             fn order_unlayered_units(
                 mut slot_units: Vec<LayerUnit>,
                 start_digest: Option<&str>,
+                start_is_create: bool,
                 target_digest: Option<&str>,
             ) -> Vec<LayerUnit> {
                 if slot_units.len() <= 1 {
@@ -9333,6 +9464,13 @@ pub(crate) fn backfill_layers_for_touched_files(
                         }
                         let mut reached_from_live_create = vec![false; num_v];
                         let mut cq = std::collections::VecDeque::new();
+                        if start_is_create
+                            && let Some(sv) = start_vid
+                            && can_reach[sv]
+                        {
+                            reached_from_live_create[sv] = true;
+                            cq.push_back(sv);
+                        }
                         for i in 0..slot_units.len() {
                             if can_reach[to_v[i]] && slot_units[i].backup_digest.is_none() {
                                 let v = to_v[i];
@@ -9384,6 +9522,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                             &to_v,
                             absent_vid,
                             None,
+                            false,
                             None,
                             false,
                             None,
@@ -9395,6 +9534,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                             &to_v,
                             absent_vid,
                             start_vid,
+                            start_is_create,
                             Some(tv),
                             out_deg[tv] >= in_deg[tv] && target_on_cycle,
                             Some((&can_reach, &can_reach_dead)),
@@ -9409,6 +9549,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                             &to_v,
                             absent_vid,
                             start_vid,
+                            start_is_create,
                             Some(tv),
                             false,
                             None,
@@ -9423,6 +9564,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                         &to_v,
                         absent_vid,
                         start_vid,
+                        start_is_create,
                         None,
                         false,
                         None,
@@ -9448,7 +9590,7 @@ pub(crate) fn backfill_layers_for_touched_files(
             pinned.sort_by_key(|u| u.existing_layer.expect("pinned has existing_layer"));
 
             let ordered_core: Vec<LayerUnit> = if pinned.is_empty() {
-                order_unlayered_units(unlayered, None, disk_digest.as_deref())
+                order_unlayered_units(unlayered, None, false, disk_digest.as_deref())
             } else if unlayered.is_empty() {
                 pinned
             } else {
@@ -9526,6 +9668,11 @@ pub(crate) fn backfill_layers_for_touched_files(
                     {
                         return Vec::new();
                     }
+                    let mut native_rank: HashMap<&str, usize> =
+                        HashMap::with_capacity(ordered_vertices.len());
+                    for (rank, &v) in ordered_vertices.iter().enumerate() {
+                        native_rank.entry(v).or_insert(rank);
+                    }
                     let mut min_src: HashMap<&str, usize> = HashMap::new();
                     let mut touched_edges: Vec<usize> = Vec::new();
                     let mut seen_edges: HashSet<usize> = HashSet::new();
@@ -9543,6 +9690,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                                     if assigned[j].is_none() && seen_edges.insert(j) {
                                         touched_edges.push(j);
                                         if let Some(id) = unlayered[j].installed_digest.as_deref()
+                                            && native_rank.get(id).is_none_or(|&nr| nr <= rank)
                                             && let std::collections::hash_map::Entry::Vacant(e) =
                                                 min_src.entry(id)
                                         {
@@ -9570,6 +9718,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                                 for &j in preds {
                                     if assigned[j].is_none()
                                         && let Some(bd) = unlayered[j].backup_digest.as_deref()
+                                        && native_rank.get(bd).is_none_or(|&nr| nr >= rank)
                                         && let std::collections::hash_map::Entry::Vacant(e) =
                                             max_dst.entry(bd)
                                     {
@@ -9662,6 +9811,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                     }
                 };
                 let mut slot_bridge_vertices: Vec<Vec<&str>> = (0..k).map(|_| Vec::new()).collect();
+                let mut failed_shortest: HashSet<(&str, &str)> = HashSet::new();
 
                 // Pass 1: minimal shortest-path bridges for broken interior
                 // pinned gaps so cycles/duplicates never steal tail edges.
@@ -9674,25 +9824,29 @@ pub(crate) fn backfill_layers_for_touched_files(
                             pinned[s - 1].installed_digest.as_deref(),
                             pinned[s].backup_digest.as_deref(),
                         )
+                        && !failed_shortest.contains(&(left_d, right_d))
                         && by_bak.contains_key(left_d)
                         && by_inst.contains_key(right_d)
-                        && let Some(bridge) = shortest_path(left_d, right_d, &assigned)
                     {
-                        let mut verts = Vec::with_capacity(bridge.len() + 1);
-                        verts.push(left_d);
-                        for &i in &bridge {
-                            if let Some(id) = unlayered[i].installed_digest.as_deref() {
-                                verts.push(id);
+                        if let Some(bridge) = shortest_path(left_d, right_d, &assigned) {
+                            let mut verts = Vec::with_capacity(bridge.len() + 1);
+                            verts.push(left_d);
+                            for &i in &bridge {
+                                if let Some(id) = unlayered[i].installed_digest.as_deref() {
+                                    verts.push(id);
+                                }
                             }
+                            slot_bridge_vertices[s] = verts;
+                            mark_slot(
+                                bridge,
+                                s,
+                                &mut assigned,
+                                &mut slot_assigned,
+                                &mut unassigned_count,
+                            );
+                        } else {
+                            failed_shortest.insert((left_d, right_d));
                         }
-                        slot_bridge_vertices[s] = verts;
-                        mark_slot(
-                            bridge,
-                            s,
-                            &mut assigned,
-                            &mut slot_assigned,
-                            &mut unassigned_count,
-                        );
                     }
                 }
 
@@ -9715,8 +9869,10 @@ pub(crate) fn backfill_layers_for_touched_files(
                     );
                 }
 
-                let run_interior_cycles =
-                    |assigned: &mut [Option<usize>],
+                let mut empty_interior_queries: HashSet<Vec<&str>> = HashSet::new();
+                let mut run_interior_cycles =
+                    |include_consecutive: bool,
+                     assigned: &mut [Option<usize>],
                      slot_assigned: &mut [Vec<usize>],
                      unassigned_count: &mut usize| {
                         for s in 1..k {
@@ -9727,7 +9883,10 @@ pub(crate) fn backfill_layers_for_touched_files(
                                 pinned[s - 1].installed_digest == pinned[s].backup_digest;
                             let has_layer_gap = pinned[s].existing_layer.unwrap_or(0)
                                 > pinned[s - 1].existing_layer.unwrap_or(0).saturating_add(1);
-                            if is_contiguous && !has_layer_gap {
+                            if !include_consecutive && is_contiguous && !has_layer_gap {
+                                continue;
+                            }
+                            if include_consecutive && !(is_contiguous && !has_layer_gap) {
                                 continue;
                             }
                             let mut ordered_vertices: Vec<&str> = Vec::new();
@@ -9745,9 +9904,15 @@ pub(crate) fn backfill_layers_for_touched_files(
                                     ordered_vertices.push(right_d);
                                 }
                             }
-                            if !ordered_vertices.is_empty() {
+                            if !ordered_vertices.is_empty()
+                                && !empty_interior_queries.contains(&ordered_vertices)
+                            {
                                 let edges = ranked_interior_edges(&ordered_vertices, assigned);
-                                mark_slot(edges, s, assigned, slot_assigned, unassigned_count);
+                                if edges.is_empty() {
+                                    empty_interior_queries.insert(ordered_vertices);
+                                } else {
+                                    mark_slot(edges, s, assigned, slot_assigned, unassigned_count);
+                                }
                             }
                         }
                     };
@@ -9772,34 +9937,154 @@ pub(crate) fn backfill_layers_for_touched_files(
                             mark_slot(edges, k, assigned, slot_assigned, unassigned_count);
                         }
                     };
+                let reserve_minimal_prefix =
+                    |prefix_budget: usize,
+                     assigned: &mut [Option<usize>],
+                     slot_assigned: &mut [Vec<usize>],
+                     unassigned_count: &mut usize| {
+                        let Some(first_bak) = pinned[0].backup_digest.as_deref() else {
+                            return;
+                        };
+                        if *unassigned_count == 0
+                            || prefix_budget == 0
+                            || !by_inst.contains_key(first_bak)
+                        {
+                            return;
+                        }
+                        let has_unassigned_incoming =
+                            |d: &str, assigned: &[Option<usize>]| -> bool {
+                                by_inst.get(d).is_some_and(|preds| {
+                                    preds.iter().any(|&p| assigned[p].is_none())
+                                })
+                            };
+                        let has_ow_predecessor_at_first_bak =
+                            by_inst.get(first_bak).is_some_and(|preds| {
+                                preds.iter().any(|&p| {
+                                    assigned[p].is_none() && unlayered[p].backup_digest.is_some()
+                                })
+                            });
+                        let mut next_toward_goal: HashMap<&str, (&str, usize)> = HashMap::new();
+                        let mut visited: HashSet<&str> = HashSet::new();
+                        let mut q = std::collections::VecDeque::new();
+                        visited.insert(first_bak);
+                        q.push_back((first_bak, 0usize));
+                        struct PrefixCandidate<'a> {
+                            tier: u8,
+                            depth: usize,
+                            sort_key: &'a (String, PathBuf),
+                            edge_idx: usize,
+                            cur_d: &'a str,
+                        }
+                        let mut best_cand: Option<PrefixCandidate<'_>> = None;
+                        while let Some((cur_d, depth)) = q.pop_front() {
+                            if depth >= prefix_budget {
+                                continue;
+                            }
+                            let Some(preds) = by_inst.get(cur_d) else {
+                                continue;
+                            };
+                            let next_depth = depth + 1;
+                            for &j in preds {
+                                if assigned[j].is_some() {
+                                    continue;
+                                }
+                                let tier = match unlayered[j].backup_digest.as_deref() {
+                                    None => {
+                                        if unlayered[j].installed_digest == disk_digest
+                                            && has_ow_predecessor_at_first_bak
+                                        {
+                                            4
+                                        } else {
+                                            0
+                                        }
+                                    }
+                                    Some(bd) if !has_unassigned_incoming(bd, assigned) => 1,
+                                    Some(_) if unlayered[j].has_non_default_backup_mode => 2,
+                                    Some(_) => 3,
+                                };
+                                let cand = PrefixCandidate {
+                                    tier,
+                                    depth: next_depth,
+                                    sort_key: &unlayered[j].sort_key,
+                                    edge_idx: j,
+                                    cur_d,
+                                };
+                                if best_cand.as_ref().is_none_or(|b| {
+                                    (cand.tier, cand.depth, cand.sort_key)
+                                        < (b.tier, b.depth, b.sort_key)
+                                }) {
+                                    best_cand = Some(cand);
+                                }
+                                if let Some(bd) = unlayered[j].backup_digest.as_deref()
+                                    && next_depth < prefix_budget
+                                    && visited.insert(bd)
+                                {
+                                    next_toward_goal.insert(bd, (cur_d, j));
+                                    q.push_back((bd, next_depth));
+                                }
+                            }
+                        }
+                        if let Some(best) = best_cand {
+                            let mut cur = best.cur_d;
+                            let mut path = vec![best.edge_idx];
+                            while cur != first_bak {
+                                if let Some(&(next_d, edge_idx)) = next_toward_goal.get(cur) {
+                                    path.push(edge_idx);
+                                    cur = next_d;
+                                } else {
+                                    break;
+                                }
+                            }
+                            mark_slot(path, 0, assigned, slot_assigned, unassigned_count);
+                        }
+                    };
                 let run_prefix = |assigned: &mut [Option<usize>],
                                   slot_assigned: &mut [Vec<usize>],
                                   unassigned_count: &mut usize| {
                     if *unassigned_count == 0 {
                         return;
                     }
+                    let mut prefix_seeds: Vec<&str> = Vec::new();
                     if let Some(first_bak) = pinned[0].backup_digest.as_deref()
-                        && by_inst.contains_key(first_bak)
+                        && (slot_assigned[0].is_empty() || pinned[0].backup_digest != disk_digest)
                     {
-                        let edges = backward_reach_edges(&[first_bak], assigned);
+                        prefix_seeds.push(first_bak);
+                    }
+                    for &i in &slot_assigned[0] {
+                        if let Some(bd) = unlayered[i].backup_digest.as_deref() {
+                            prefix_seeds.push(bd);
+                        }
+                    }
+                    if !prefix_seeds.is_empty() {
+                        let edges = backward_reach_edges(&prefix_seeds, assigned);
                         mark_slot(edges, 0, assigned, slot_assigned, unassigned_count);
                     }
                 };
 
-                // When `pinned[0]` is already layer 1, keep interior gap cycles
-                // and forward tails in their slots before sweeping prefixes so
-                // cyclic or reverted tails never shift `pinned[0]` upward. When
-                // `pinned[0]` sits above layer 1, reserve the prefix first so
-                // interior detours and tails never steal edges feeding `pinned[0]`.
-                if pinned[0].existing_layer == Some(1) {
-                    run_interior_cycles(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                    run_forward_tail(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                    run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                } else {
-                    run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                    run_interior_cycles(&mut assigned, &mut slot_assigned, &mut unassigned_count);
-                    run_forward_tail(&mut assigned, &mut slot_assigned, &mut unassigned_count);
+                // When `pinned[0]` sits above layer 1, reserve one minimal
+                // prefix path within `pinned[0].layer - 1` first so interior
+                // gaps and tails never starve the prefix, while still letting
+                // explicit interior gaps and forward tails claim their slots
+                // before any unbounded prefix sweep.
+                if let Some(first_layer) = pinned[0].existing_layer
+                    && first_layer > 1
+                {
+                    let budget = usize::try_from(first_layer - 1).unwrap_or(m).min(m);
+                    reserve_minimal_prefix(
+                        budget,
+                        &mut assigned,
+                        &mut slot_assigned,
+                        &mut unassigned_count,
+                    );
                 }
+                run_interior_cycles(
+                    false,
+                    &mut assigned,
+                    &mut slot_assigned,
+                    &mut unassigned_count,
+                );
+                run_forward_tail(&mut assigned, &mut slot_assigned, &mut unassigned_count);
+                run_prefix(&mut assigned, &mut slot_assigned, &mut unassigned_count);
 
                 // Pass 5: disconnected live fallback placed in a dedicated
                 // trailing bucket (`k + 1`) AFTER Slot `k` so post-delete/edit
@@ -9872,6 +10157,16 @@ pub(crate) fn backfill_layers_for_touched_files(
                     }
                 }
 
+                // Fallback for cycles anchored on consecutive contiguous
+                // interior seams that were not claimed by tails or prefixes,
+                // keeping them at their matching seam instead of below `pinned[0]`.
+                run_interior_cycles(
+                    true,
+                    &mut assigned,
+                    &mut slot_assigned,
+                    &mut unassigned_count,
+                );
+
                 // Pass 6: remaining disconnected dead units go before `pinned[0]`.
                 let mut slot_buckets: Vec<Vec<LayerUnit>> =
                     (0..=k + 1).map(|_| Vec::new()).collect();
@@ -9884,13 +10179,15 @@ pub(crate) fn backfill_layers_for_touched_files(
                 let has_live_tail = !live_tail_bucket.is_empty();
                 let mut combined: Vec<LayerUnit> = Vec::with_capacity(k + m);
                 let mut prev_slot_digest: Option<String> = None;
+                let mut prev_slot_is_create = false;
                 let mut pinned_iter = pinned.into_iter();
                 for (s, bucket) in slot_buckets.into_iter().enumerate() {
                     let target_owned: Option<String> = if s < k {
-                        pinned_iter
-                            .as_slice()
-                            .first()
-                            .and_then(|p| p.backup_digest.clone())
+                        pinned_iter.as_slice().first().and_then(|p| {
+                            p.backup_digest
+                                .clone()
+                                .or_else(|| p.installed_digest.clone())
+                        })
                     } else if has_live_tail {
                         None
                     } else {
@@ -9899,10 +10196,12 @@ pub(crate) fn backfill_layers_for_touched_files(
                     combined.extend(order_unlayered_units(
                         bucket,
                         prev_slot_digest.as_deref(),
+                        prev_slot_is_create,
                         target_owned.as_deref(),
                     ));
                     if let Some(p) = pinned_iter.next() {
                         prev_slot_digest = p.installed_digest.clone();
+                        prev_slot_is_create = p.backup_digest.is_none();
                         combined.push(p);
                     }
                 }
@@ -9910,6 +10209,7 @@ pub(crate) fn backfill_layers_for_touched_files(
                     combined.extend(order_unlayered_units(
                         live_tail_bucket,
                         None,
+                        false,
                         disk_digest.as_deref(),
                     ));
                 }
@@ -9944,27 +10244,38 @@ pub(crate) fn backfill_layers_for_touched_files(
                 let mut dead_standalone: Vec<LayerUnit> = Vec::new();
                 let mut live_standalone: Vec<LayerUnit> = Vec::new();
                 for (d, loops) in self_loops_by_digest {
-                    let has_non_default_mode = loops.iter().any(|u| u.has_non_default_backup_mode);
-                    if has_non_default_mode
-                        && let Some(&fc) = first_consumer.get(&d)
-                        && ordered_core[fc].existing_layer.is_none_or(|l| {
+                    let can_splice_before_fc = first_consumer.get(&d).copied().filter(|&fc| {
+                        ordered_core[fc].existing_layer.is_none_or(|l| {
                             l > 1
                                 && (fc == 0
                                     || ordered_core[fc - 1]
                                         .existing_layer
                                         .is_none_or(|prev_l| l > prev_l.saturating_add(1)))
-                        })
-                        && first_producer.get(&d).is_none_or(|&fp| fc < fp)
+                        }) && first_producer.get(&d).is_none_or(|&fp| fc < fp)
+                    });
+                    let (non_default_loops, remaining_loops): (Vec<LayerUnit>, Vec<LayerUnit>) =
+                        if can_splice_before_fc.is_some() {
+                            loops
+                                .into_iter()
+                                .partition(|u| u.has_non_default_backup_mode)
+                        } else {
+                            (Vec::new(), loops)
+                        };
+                    if let Some(fc) = can_splice_before_fc
+                        && !non_default_loops.is_empty()
                     {
-                        insert_before[fc].extend(loops);
-                    } else if let Some(&pos) = last_producer.get(&d) {
-                        insert_after[pos].extend(loops);
-                    } else if let Some(&pos) = first_consumer.get(&d) {
-                        insert_before[pos].extend(loops);
-                    } else if disk_digest.as_deref() == Some(d.as_str()) {
-                        live_standalone.extend(loops);
-                    } else {
-                        dead_standalone.extend(loops);
+                        insert_before[fc].extend(non_default_loops);
+                    }
+                    if !remaining_loops.is_empty() {
+                        if let Some(&pos) = last_producer.get(&d) {
+                            insert_after[pos].extend(remaining_loops);
+                        } else if let Some(&pos) = first_consumer.get(&d) {
+                            insert_before[pos].extend(remaining_loops);
+                        } else if disk_digest.as_deref() == Some(d.as_str()) {
+                            live_standalone.extend(remaining_loops);
+                        } else {
+                            dead_standalone.extend(remaining_loops);
+                        }
                     }
                 }
                 let mut final_ordered =
