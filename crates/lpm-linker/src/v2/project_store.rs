@@ -152,7 +152,7 @@ pub fn resolve_installed_virtual_store_root(project_dir: &Path) -> (PathBuf, boo
     let local_store = project_virtual_store_root(project_dir);
     if let Some(manifest) = ProjectOwnershipManifest::read_from(project_dir)
         && let Some(rel) = manifest.virtual_store_rel.as_deref()
-        && let Some(resolved) = resolve_manifest_virtual_store_rel(&local_store, rel)
+        && let Some(resolved) = resolve_manifest_virtual_store_rel(project_dir, &local_store, rel)
     {
         let is_shared = !lpm_workspace::is_same_directory(&resolved, &local_store);
         return (resolved, is_shared);
@@ -160,12 +160,20 @@ pub fn resolve_installed_virtual_store_root(project_dir: &Path) -> (PathBuf, boo
     resolve_virtual_store_root(project_dir)
 }
 
-fn resolve_manifest_virtual_store_rel(local_store: &Path, rel: &str) -> Option<PathBuf> {
+fn resolve_manifest_virtual_store_rel(
+    project_dir: &Path,
+    local_store: &Path,
+    rel: &str,
+) -> Option<PathBuf> {
+    let local_nm = local_store.parent()?;
+    let local_nm_ok = local_nm
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m));
     if rel.is_empty() || rel == "." {
-        return local_store
+        let store_ok = local_store
             .symlink_metadata()
-            .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
-            .then(|| local_store.to_path_buf());
+            .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m));
+        return (local_nm_ok && store_ok).then(|| local_store.to_path_buf());
     }
     let rel_path = Path::new(rel);
     if rel_path.is_absolute()
@@ -192,7 +200,18 @@ fn resolve_manifest_virtual_store_rel(local_store: &Path, rel: &str) -> Option<P
     let store_ok = joined
         .symlink_metadata()
         .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m));
-    (parent_ok && store_ok).then_some(joined)
+    if !(parent_ok && store_ok) {
+        return None;
+    }
+    // Shared virtual stores may only resolve to `project_dir`'s declared owning
+    // workspace root, never an unrelated sibling project via arbitrary `..`.
+    let ws_root = lpm_workspace::find_workspace_location(project_dir)
+        .ok()
+        .flatten()
+        .filter(|loc| loc.undeclared_project.is_none())?
+        .root;
+    let expected_ws_store = project_virtual_store_root(&ws_root);
+    lpm_workspace::is_same_directory(&joined, &expected_ws_store).then_some(joined)
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -225,13 +244,17 @@ pub fn ensure_virtual_store_id(virtual_store_root: &Path) -> Result<String, LpmE
         return Ok(existing);
     }
     let path = virtual_store_root.join(PROJECT_STORE_ID_FILENAME);
-    if let Ok(meta) = path.symlink_metadata()
-        && (is_symlink_or_junction(&meta) || !meta.is_file())
-    {
-        return Err(LpmError::Store(format!(
-            "project-local virtual store: refusing unsafe store ID path {}",
-            path.display()
-        )));
+    let mut replace_corrupt_file = false;
+    if let Ok(meta) = path.symlink_metadata() {
+        if is_symlink_or_junction(&meta) || !meta.is_file() {
+            return Err(LpmError::Store(format!(
+                "project-local virtual store: refusing unsafe store ID path {}",
+                path.display()
+            )));
+        }
+        // An empty/corrupt regular `.store-id` left behind by a crash must be
+        // atomically replaced rather than permanently failing on AlreadyExists.
+        replace_corrupt_file = true;
     }
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -264,18 +287,32 @@ pub fn ensure_virtual_store_id(virtual_store_root: &Path) -> Result<String, LpmE
                 tmp_path.display()
             ))
         })?;
+        let _ = file.sync_data();
     }
-    let publish_result = std::fs::hard_link(&tmp_path, &path).or_else(|err| {
-        if err.kind() == std::io::ErrorKind::AlreadyExists {
-            Err(err)
-        } else {
-            // Filesystems without hardlink support fall back to atomic rename.
-            std::fs::rename(&tmp_path, &path)
-        }
-    });
+    let mut used_rename = false;
+    let publish_result = if replace_corrupt_file {
+        used_rename = true;
+        std::fs::rename(&tmp_path, &path)
+    } else {
+        std::fs::hard_link(&tmp_path, &path).or_else(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                Err(err)
+            } else {
+                // Filesystems without hardlink support fall back to atomic rename.
+                used_rename = true;
+                std::fs::rename(&tmp_path, &path)
+            }
+        })
+    };
     let _ = std::fs::remove_file(&tmp_path);
     match publish_result {
-        Ok(()) => Ok(id),
+        Ok(()) => {
+            if used_rename {
+                Ok(read_virtual_store_id(virtual_store_root).unwrap_or(id))
+            } else {
+                Ok(id)
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             read_virtual_store_id(virtual_store_root).ok_or_else(|| {
                 LpmError::Store(format!(
@@ -299,24 +336,33 @@ pub(super) fn ensure_virtual_store_ready(
     virtual_store_root: &Path,
     check_project_nm: bool,
 ) -> Result<(), LpmError> {
-    if check_project_nm {
-        let nm = project_dir.join("node_modules");
-        match nm.symlink_metadata() {
-            Ok(meta) => {
-                if is_symlink_or_junction(&meta) {
-                    return Err(LpmError::ProjectLayout(format!(
-                        "project-local virtual store: refusing unsafe node_modules at {} because it is a symlink",
-                        nm.display()
-                    )));
-                }
-                if !meta.is_dir() {
-                    return Err(LpmError::ProjectLayout(format!(
-                        "project-local virtual store: refusing unsafe node_modules at {} (not a real directory)",
-                        nm.display()
-                    )));
-                }
+    let nm = project_dir.join("node_modules");
+    match nm.symlink_metadata() {
+        Ok(meta) => {
+            if is_symlink_or_junction(&meta) {
+                return Err(LpmError::ProjectLayout(format!(
+                    "project-local virtual store: refusing unsafe node_modules at {} because it is a symlink",
+                    nm.display()
+                )));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !meta.is_dir() {
+                return Err(LpmError::ProjectLayout(format!(
+                    "project-local virtual store: refusing unsafe node_modules at {} (not a real directory)",
+                    nm.display()
+                )));
+            }
+            let local_lpm = nm.join(PROJECT_VIRTUAL_STORE_DIR);
+            if let Ok(lpm_meta) = local_lpm.symlink_metadata()
+                && (is_symlink_or_junction(&lpm_meta) || !lpm_meta.is_dir())
+            {
+                return Err(LpmError::ProjectLayout(format!(
+                    "project-local virtual store: refusing unsafe virtual store at {} because it is not a real directory",
+                    local_lpm.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if check_project_nm {
                 std::fs::create_dir_all(&nm).map_err(|err| {
                     LpmError::Store(format!(
                         "project-local virtual store: failed to create {}: {err}",
@@ -325,12 +371,12 @@ pub(super) fn ensure_virtual_store_ready(
                 })?;
                 ensure_real_dir(&nm, "project node_modules")?;
             }
-            Err(e) => {
-                return Err(LpmError::Store(format!(
-                    "project-local virtual store: failed to inspect {}: {e}",
-                    nm.display()
-                )));
-            }
+        }
+        Err(e) => {
+            return Err(LpmError::Store(format!(
+                "project-local virtual store: failed to inspect {}: {e}",
+                nm.display()
+            )));
         }
     }
 
@@ -545,25 +591,76 @@ pub struct ProjectOwnershipManifest {
     pub store_keys: BTreeSet<String>,
 }
 
+fn is_safe_store_key_dir_name(key: &str) -> bool {
+    if key.is_empty() || key.starts_with('.') || key.contains('/') || key.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(key).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+fn key_dir_matches_package_name(key_dir: &str, pkg_name: &str) -> bool {
+    let encoded_prefix = pkg_name.replace('/', "+");
+    key_dir
+        .strip_prefix(&encoded_prefix)
+        .is_some_and(|rest| rest.starts_with('@'))
+}
+
 impl ProjectOwnershipManifest {
     pub fn read_from(project_dir: &Path) -> Option<Self> {
+        let nm = project_dir.join("node_modules");
+        let store_root = nm.join(PROJECT_VIRTUAL_STORE_DIR);
+        if !nm
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+            || !store_root
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+        {
+            return None;
+        }
         let path = project_manifest_path(project_dir);
         let content =
             lpm_common::read_text_file_capped_nofollow(&path, PROJECT_MANIFEST_MAX_BYTES).ok()?;
         let parsed: Self = serde_json::from_str(&content).ok()?;
-        (parsed.schema_version == PROJECT_MANIFEST_SCHEMA_VERSION
-            && parsed.layout == PROJECT_MANIFEST_LAYOUT)
-            .then_some(parsed)
+        let valid = parsed.schema_version == PROJECT_MANIFEST_SCHEMA_VERSION
+            && parsed.layout == PROJECT_MANIFEST_LAYOUT
+            && parsed
+                .root_entries
+                .iter()
+                .all(|entry| is_safe_root_link_name(entry))
+            && parsed
+                .store_keys
+                .iter()
+                .all(|key| is_safe_store_key_dir_name(key));
+        valid.then_some(parsed)
     }
 
     pub fn write_atomic(&self, project_dir: &Path) -> Result<(), LpmError> {
-        let store_root = project_virtual_store_root(project_dir);
-        std::fs::create_dir_all(&store_root).map_err(|e| {
-            LpmError::Store(format!(
-                "project-local virtual store: failed to create {}: {e}",
-                store_root.display()
-            ))
-        })?;
+        let nm = project_dir.join("node_modules");
+        if nm.symlink_metadata().is_ok() {
+            ensure_real_dir(&nm, "project node_modules")?;
+        } else {
+            std::fs::create_dir_all(&nm).map_err(|e| {
+                LpmError::Store(format!(
+                    "project-local virtual store: failed to create {}: {e}",
+                    nm.display()
+                ))
+            })?;
+            ensure_real_dir(&nm, "project node_modules")?;
+        }
+        let store_root = nm.join(PROJECT_VIRTUAL_STORE_DIR);
+        if store_root.symlink_metadata().is_ok() {
+            ensure_real_dir(&store_root, "project virtual store")?;
+        } else {
+            std::fs::create_dir(&store_root).map_err(|e| {
+                LpmError::Store(format!(
+                    "project-local virtual store: failed to create {}: {e}",
+                    store_root.display()
+                ))
+            })?;
+            ensure_real_dir(&store_root, "project virtual store")?;
+        }
         let path = project_manifest_path(project_dir);
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| {
             LpmError::Store(format!(
@@ -659,6 +756,7 @@ pub(super) fn populate_project_link_entry(
             v2t.target.name, v2t.target.version
         ))
     })?;
+    let started = std::time::Instant::now();
     let effective_force = force_restage || store.force_reverify();
     let store_root = virtual_store_root;
 
@@ -735,14 +833,27 @@ pub(super) fn populate_project_link_entry(
         #[cfg(unix)]
         {
             let link_parent = staging_pkg_dir.parent().unwrap_or(&staging_nm);
-            // Compute the relative path against the final published parent directory
-            // (`<store_root>/<key>/node_modules[/@scope]`) rather than the temp staging dir.
-            let final_parent = final_dir
+            // Compute the relative path against the canonicalized final published
+            // parent directory so symlinked project ancestors (`/var` -> `/private/var`)
+            // never produce broken `../` chains.
+            let canon_store_root = store_root
+                .canonicalize()
+                .unwrap_or_else(|_| store_root.to_path_buf());
+            let final_pkg_path = canon_store_root
+                .join(key.dir_name())
                 .join("node_modules")
-                .join(&v2t.target.name)
+                .join(&v2t.target.name);
+            let final_parent = final_pkg_path
                 .parent()
                 .map_or_else(|| link_parent.to_path_buf(), Path::to_path_buf);
             let rel_target = pathdiff::diff_paths(&v2t.target.store_path, &final_parent)
+                .filter(|rel| {
+                    lpm_common::link_targets_equivalent(
+                        rel,
+                        &final_pkg_path,
+                        &v2t.target.store_path,
+                    )
+                })
                 .unwrap_or_else(|| v2t.target.store_path.clone());
             std::os::unix::fs::symlink(&rel_target, &staging_pkg_dir).map_err(|e| {
                 LpmError::Store(format!(
@@ -852,10 +963,15 @@ pub(super) fn populate_project_link_entry(
     )?;
     staging_cleanup.0.take();
 
+    let elapsed = started.elapsed();
     Ok(PopulatedEntry {
         key,
         freshly_populated: true,
-        timings: LinkEntryTimings::default(),
+        timings: LinkEntryTimings {
+            total_ms: elapsed.as_millis(),
+            populate_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX).max(1),
+            ..LinkEntryTimings::default()
+        },
     })
 }
 
@@ -1345,7 +1461,91 @@ fn write_hidden_fallback_entries(
 /// 2. Prunes stale `<key>/` and crashed `.tmp-*` entries once.
 /// 3. Reconciles `<workspace_root>/node_modules/.lpm/node_modules/` once
 ///    deterministically (or removes it when `root_strict_hoist` is `true`).
-pub fn reconcile_shared_workspace_virtual_store(
+fn extract_root_link_key_dir(nm_dir: &Path, entry_name: &str) -> Option<String> {
+    let link_path = nm_dir.join(entry_name);
+    let target = std::fs::read_link(&link_path).ok()?;
+    let mut comps = target.components();
+    while let Some(comp) = comps.next() {
+        if let std::path::Component::Normal(seg) = comp
+            && seg == PROJECT_VIRTUAL_STORE_DIR
+            && let Some(std::path::Component::Normal(key)) = comps.next()
+        {
+            let key_str = key.to_str()?;
+            if is_safe_store_key_dir_name(key_str) {
+                return Some(key_str.to_string());
+            }
+        }
+    }
+    None
+}
+
+struct SharedWorkspaceScan {
+    active_keys: HashSet<String>,
+    root_direct_keys: HashSet<String>,
+    member_direct_keys: HashSet<String>,
+    can_safely_prune: bool,
+}
+
+fn scan_shared_workspace_importers(
+    workspace_root: &Path,
+    importer_dirs: &[PathBuf],
+    shared_root: &Path,
+) -> SharedWorkspaceScan {
+    let mut active_keys: HashSet<String> = HashSet::new();
+    let mut root_direct_keys: HashSet<String> = HashSet::new();
+    let mut member_direct_keys: HashSet<String> = HashSet::new();
+    let mut seen_importers: HashSet<PathBuf> = HashSet::new();
+    let mut can_safely_prune = true;
+
+    for dir in std::iter::once(workspace_root).chain(importer_dirs.iter().map(PathBuf::as_path)) {
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if !seen_importers.insert(canonical) {
+            continue;
+        }
+        let nm_dir = dir.join("node_modules");
+        let nm_exists = nm_dir.symlink_metadata().is_ok();
+        let Some(manifest) = ProjectOwnershipManifest::read_from(dir) else {
+            if nm_exists {
+                // An importer with an existing `node_modules/` lacks a valid
+                // readable ownership manifest; skip destructive pruning so we
+                // never delete packages it may still reference.
+                can_safely_prune = false;
+            }
+            continue;
+        };
+        let local_store = project_virtual_store_root(dir);
+        let points_to_shared = manifest
+            .virtual_store_rel
+            .as_deref()
+            .and_then(|rel| resolve_manifest_virtual_store_rel(dir, &local_store, rel))
+            .is_some_and(|resolved| lpm_workspace::is_same_directory(&resolved, shared_root));
+        if !points_to_shared {
+            continue;
+        }
+        let is_root = lpm_workspace::is_same_directory(dir, workspace_root);
+        for entry in &manifest.root_entries {
+            if let Some(key_dir) = extract_root_link_key_dir(&nm_dir, entry) {
+                if is_root {
+                    root_direct_keys.insert(key_dir);
+                } else {
+                    member_direct_keys.insert(key_dir);
+                }
+            }
+        }
+        active_keys.extend(manifest.store_keys);
+    }
+
+    SharedWorkspaceScan {
+        active_keys,
+        root_direct_keys,
+        member_direct_keys,
+        can_safely_prune,
+    }
+}
+
+/// Reconcile the hidden private fallback directory (`<ws>/node_modules/.lpm/node_modules/`)
+/// for a shared workspace virtual store without destructively pruning stale `<key>/` entries.
+pub fn reconcile_shared_workspace_hidden_fallback(
     workspace_root: &Path,
     importer_dirs: &[PathBuf],
     root_strict_hoist: bool,
@@ -1358,39 +1558,6 @@ pub fn reconcile_shared_workspace_virtual_store(
         return Ok(());
     }
 
-    let mut active_keys: HashSet<String> = HashSet::new();
-    let mut root_direct_names: HashSet<String> = HashSet::new();
-    let mut member_direct_names: HashSet<String> = HashSet::new();
-    let mut seen_importers: HashSet<PathBuf> = HashSet::new();
-
-    for dir in std::iter::once(workspace_root).chain(importer_dirs.iter().map(PathBuf::as_path)) {
-        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        if !seen_importers.insert(canonical) {
-            continue;
-        }
-        let Some(manifest) = ProjectOwnershipManifest::read_from(dir) else {
-            continue;
-        };
-        let local_store = project_virtual_store_root(dir);
-        let points_to_shared = manifest
-            .virtual_store_rel
-            .as_deref()
-            .and_then(|rel| resolve_manifest_virtual_store_rel(&local_store, rel))
-            .is_some_and(|resolved| lpm_workspace::is_same_directory(&resolved, &shared_root));
-        if !points_to_shared {
-            continue;
-        }
-        active_keys.extend(manifest.store_keys);
-        if lpm_workspace::is_same_directory(dir, workspace_root) {
-            root_direct_names.extend(manifest.root_entries);
-        } else {
-            member_direct_names.extend(manifest.root_entries);
-        }
-    }
-
-    let active_key_refs: HashSet<&str> = active_keys.iter().map(String::as_str).collect();
-    prune_stale_project_store_entries(&shared_root, &active_key_refs)?;
-
     let hidden_nm = shared_root.join(PROJECT_HIDDEN_NODE_MODULES);
     if root_strict_hoist {
         if hidden_nm.symlink_metadata().is_ok() {
@@ -1399,8 +1566,10 @@ pub fn reconcile_shared_workspace_virtual_store(
         return Ok(());
     }
 
+    let scan = scan_shared_workspace_importers(workspace_root, importer_dirs, &shared_root);
+
     // Deterministic winner selection across all active shared-store entries:
-    // 1. Workspace root direct dep > member direct dep > transitive dep.
+    // 1. Exact workspace root direct dep key > exact member direct dep key > transitive dep.
     // 2. Higher parsed semver version.
     // 3. Lexicographically smallest key directory name.
     struct SharedFallbackCandidate {
@@ -1410,17 +1579,21 @@ pub fn reconcile_shared_workspace_virtual_store(
         pkg_name: String,
     }
     let mut winners: BTreeMap<String, SharedFallbackCandidate> = BTreeMap::new();
-    for key_dir in &active_keys {
+    for key_dir in &scan.active_keys {
+        if !is_safe_store_key_dir_name(key_dir) {
+            continue;
+        }
         let entry_dir = shared_root.join(key_dir);
         let Ok(meta) = LinkMeta::read_from(&entry_dir) else {
             continue;
         };
-        if !is_safe_root_link_name(&meta.name) {
+        if !is_safe_root_link_name(&meta.name) || !key_dir_matches_package_name(key_dir, &meta.name)
+        {
             continue;
         }
-        let tier = if root_direct_names.contains(&meta.name) {
+        let tier = if scan.root_direct_keys.contains(key_dir) {
             2
-        } else if member_direct_names.contains(&meta.name) {
+        } else if scan.member_direct_keys.contains(key_dir) {
             1
         } else {
             0
@@ -1478,6 +1651,128 @@ pub fn reconcile_shared_workspace_virtual_store(
         })
         .collect();
     let _ = write_hidden_fallback_entries(&hidden_nm, &entries, true)?;
+    Ok(())
+}
+
+/// Prune stale `<key>/` and crashed `.tmp-*` entries from the shared workspace
+/// virtual store once all workspace importers have committed their ownership
+/// manifests. Skips pruning if any importer with an existing `node_modules/`
+/// has a missing or unreadable manifest.
+pub fn prune_shared_workspace_virtual_store(
+    workspace_root: &Path,
+    importer_dirs: &[PathBuf],
+) -> Result<(), LpmError> {
+    let shared_root = project_virtual_store_root(workspace_root);
+    if !shared_root
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+    {
+        return Ok(());
+    }
+    let scan = scan_shared_workspace_importers(workspace_root, importer_dirs, &shared_root);
+    if !scan.can_safely_prune {
+        return Ok(());
+    }
+    let active_key_refs: HashSet<&str> = scan.active_keys.iter().map(String::as_str).collect();
+    prune_stale_project_store_entries(&shared_root, &active_key_refs)
+}
+
+/// Reconcile a shared workspace virtual store once after a standalone member
+/// install (both deterministic hidden fallback and safe pruning).
+pub fn reconcile_shared_workspace_virtual_store(
+    workspace_root: &Path,
+    importer_dirs: &[PathBuf],
+    root_strict_hoist: bool,
+) -> Result<(), LpmError> {
+    reconcile_shared_workspace_hidden_fallback(workspace_root, importer_dirs, root_strict_hoist)?;
+    prune_shared_workspace_virtual_store(workspace_root, importer_dirs)
+}
+
+/// Remove orphaned `<key>/` directories, `.store-id`, and hidden fallback
+/// `node_modules/` from `<project>/node_modules/.lpm/` when the project has
+/// migrated to a distinct shared workspace virtual store.
+pub fn prune_orphaned_local_store_entries(
+    project_dir: &Path,
+    active_virtual_store_root: &Path,
+) -> Result<(), LpmError> {
+    let local_store = project_virtual_store_root(project_dir);
+    if lpm_workspace::is_same_directory(&local_store, active_virtual_store_root) {
+        return Ok(());
+    }
+    // Never prune a project's local virtual store unless its own ownership
+    // manifest confirms it has migrated to `active_virtual_store_root`.
+    let Some(manifest) = ProjectOwnershipManifest::read_from(project_dir) else {
+        return Ok(());
+    };
+    let Some(rel) = manifest.virtual_store_rel.as_deref() else {
+        return Ok(());
+    };
+    if rel.is_empty() || rel == "." {
+        return Ok(());
+    }
+    let Some(recorded_store) = resolve_manifest_virtual_store_rel(project_dir, &local_store, rel)
+    else {
+        return Ok(());
+    };
+    if !lpm_workspace::is_same_directory(&recorded_store, active_virtual_store_root) {
+        return Ok(());
+    }
+    if !local_store
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+    {
+        return Ok(());
+    }
+    let empty: HashSet<&str> = HashSet::new();
+    prune_stale_project_store_entries(&local_store, &empty)?;
+    let store_id = local_store.join(PROJECT_STORE_ID_FILENAME);
+    if store_id.symlink_metadata().is_ok() {
+        let _ = remove_path_entry(&store_id);
+    }
+    let hidden_nm = local_store.join(PROJECT_HIDDEN_NODE_MODULES);
+    if hidden_nm.symlink_metadata().is_ok() {
+        let _ = remove_node_modules_entry(&hidden_nm, "orphaned local hidden fallback");
+    }
+    Ok(())
+}
+
+/// Prune an isolated (non-shared) project-local virtual store and reconcile
+/// its hidden fallback after a workspace transaction commits.
+pub fn finalize_deferred_isolated_store(
+    project_dir: &Path,
+    strict_hoist: bool,
+) -> Result<(), LpmError> {
+    let local_store = project_virtual_store_root(project_dir);
+    if !local_store
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+    {
+        return Ok(());
+    }
+    let Some(manifest) = ProjectOwnershipManifest::read_from(project_dir) else {
+        return Ok(());
+    };
+    let active_refs: HashSet<&str> = manifest.store_keys.iter().map(String::as_str).collect();
+    prune_stale_project_store_entries(&local_store, &active_refs)?;
+    if strict_hoist {
+        let hidden_nm = local_store.join(PROJECT_HIDDEN_NODE_MODULES);
+        if hidden_nm.symlink_metadata().is_ok() {
+            remove_node_modules_entry(&hidden_nm, "hidden private fallback node_modules")?;
+        }
+    } else {
+        let hidden_nm = local_store.join(PROJECT_HIDDEN_NODE_MODULES);
+        // Prune hidden fallback entries whose target key was just pruned.
+        let mut live_names: HashSet<String> = HashSet::new();
+        for key in &manifest.store_keys {
+            if let Ok(meta) = LinkMeta::read_from(&local_store.join(key))
+                && is_safe_root_link_name(&meta.name)
+            {
+                live_names.insert(meta.name);
+            }
+        }
+        let live_refs: HashSet<&str> = live_names.iter().map(String::as_str).collect();
+        prune_hidden_fallback_dir(&hidden_nm, &live_refs)?;
+    }
     Ok(())
 }
 
@@ -1909,6 +2204,8 @@ pub(super) fn write_project_ownership_manifest(
 
 /// Restore a tampered unpatched project-local package directory from its
 /// verified immutable store object before running an approved lifecycle script.
+/// Stages temporary directories under the `.lpm/` store root (so crash debris
+/// is swept on prune) and preserves any nested self-named dependency symlink.
 pub fn restore_pristine_project_package_dir(
     live_pkg_dir: &Path,
     source_object_dir: &Path,
@@ -1919,15 +2216,77 @@ pub fn restore_pristine_project_package_dir(
             live_pkg_dir.display()
         ))
     })?;
+    let stage_root = live_pkg_dir
+        .ancestors()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(PROJECT_VIRTUAL_STORE_DIR))
+        .unwrap_or(parent);
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging = parent.join(format!(".tmp-restore-{}-{seq}", std::process::id()));
-    let backup = parent.join(format!(".tmp-tampered-{}-{seq}", std::process::id()));
+    let staging = stage_root.join(format!(".tmp-restore-{}-{seq}", std::process::id()));
+    let backup = stage_root.join(format!(".tmp-tampered-{}-{seq}", std::process::id()));
+
+    // Capture any nested `<live_pkg_dir>/node_modules/<self>` symlink created
+    // for self-named dependencies so it survives pristine restoration.
+    let mut preserved_self_links: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let nested_nm = live_pkg_dir.join("node_modules");
+    if source_object_dir
+        .join("node_modules")
+        .symlink_metadata()
+        .is_err()
+        && nested_nm
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+        && let Ok(entries) = std::fs::read_dir(&nested_nm)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if is_symlink_or_junction(&meta)
+                && let Ok(target) = std::fs::read_link(&path)
+            {
+                preserved_self_links.push((PathBuf::from(entry.file_name()), target));
+            } else if meta.is_dir()
+                && entry.file_name().to_string_lossy().starts_with('@')
+                && let Ok(scoped_entries) = std::fs::read_dir(&path)
+            {
+                for scoped in scoped_entries.flatten() {
+                    let sp = scoped.path();
+                    if sp
+                        .symlink_metadata()
+                        .is_ok_and(|m| is_symlink_or_junction(&m))
+                        && let Ok(target) = std::fs::read_link(&sp)
+                    {
+                        preserved_self_links.push((
+                            PathBuf::from(entry.file_name()).join(scoped.file_name()),
+                            target,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     crate::materialize::copy_dir_recursive_excluding(
         source_object_dir,
         &staging,
         false,
         STORE_INTERNAL_MARKERS,
     )?;
+    for (rel_link, target) in &preserved_self_links {
+        let link_dst = staging.join("node_modules").join(rel_link);
+        if let Some(link_parent) = link_dst.parent() {
+            let _ = std::fs::create_dir_all(link_parent);
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(target, &link_dst);
+        }
+        #[cfg(windows)]
+        {
+            let _ = create_dir_symlink_or_junction(target, &link_dst);
+        }
+    }
     if let Err(err) = std::fs::rename(live_pkg_dir, &backup) {
         let _ = remove_path_entry(&staging);
         return Err(LpmError::Store(format!(
@@ -2204,7 +2563,7 @@ mod tests {
         let store_root = project_virtual_store_root(&proj_lpm_link);
         let err = ensure_virtual_store_ready(&proj_lpm_link, &store_root, true).unwrap_err();
         assert!(
-            matches!(&err, LpmError::ProjectLayout(msg) if msg.contains("is a symlink")),
+            matches!(&err, LpmError::ProjectLayout(msg) if msg.contains("symlink") || msg.contains("not a real directory")),
             "symlinked node_modules/.lpm must be refused before any writes: {err}"
         );
     }
@@ -2266,5 +2625,236 @@ mod tests {
             nm.join(".cache/turbo.json").is_file(),
             "foreign-tree purge must preserve non-marker dot-dirs like .cache/"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_virtual_store_ready_refuses_symlinked_member_local_lpm_even_when_shared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let member = ws.join("packages/app");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(ws.join("node_modules/.lpm")).unwrap();
+        std::fs::create_dir_all(member.join("node_modules")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, member.join("node_modules/.lpm")).unwrap();
+
+        let shared_store = project_virtual_store_root(&ws);
+        let err = ensure_virtual_store_ready(&member, &shared_store, false).unwrap_err();
+        assert!(
+            matches!(&err, LpmError::ProjectLayout(_)),
+            "member with symlinked node_modules/.lpm must fail closed even when sharing root store: {err}"
+        );
+    }
+
+    #[test]
+    fn ownership_manifest_rejects_traversal_root_entries_and_store_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("app");
+        let lpm = project.join("node_modules/.lpm");
+        std::fs::create_dir_all(&lpm).unwrap();
+
+        std::fs::write(
+            lpm.join(PROJECT_MANIFEST_FILENAME),
+            br#"{"schema_version":1,"layout":"project-local-v2","linker_mode":"isolated","strict_hoist":false,"virtual_store_rel":".","root_entries":["../outside"],"store_keys":[]}"#,
+        )
+        .unwrap();
+        assert!(
+            ProjectOwnershipManifest::read_from(&project).is_none(),
+            "manifest with traversal root_entry must be rejected"
+        );
+
+        std::fs::write(
+            lpm.join(PROJECT_MANIFEST_FILENAME),
+            br#"{"schema_version":1,"layout":"project-local-v2","linker_mode":"isolated","strict_hoist":false,"virtual_store_rel":".","root_entries":[],"store_keys":["../outside"]}"#,
+        )
+        .unwrap();
+        assert!(
+            ProjectOwnershipManifest::read_from(&project).is_none(),
+            "manifest with traversal store_key must be rejected"
+        );
+    }
+
+    #[test]
+    fn shared_workspace_pruning_skips_when_member_manifest_is_corrupt_or_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let member_a = ws.join("packages/a");
+        let member_b = ws.join("packages/b");
+        std::fs::create_dir_all(
+            ws.join("node_modules/.lpm/keep@1.0.0+0123456789abcdef/node_modules/keep"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(member_a.join("node_modules/.lpm")).unwrap();
+        std::fs::create_dir_all(member_b.join("node_modules/.lpm")).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            br#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_a.join("package.json"),
+            br#"{"name":"a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_b.join("package.json"),
+            br#"{"name":"b","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        ProjectOwnershipManifest {
+            schema_version: PROJECT_MANIFEST_SCHEMA_VERSION,
+            layout: PROJECT_MANIFEST_LAYOUT.to_string(),
+            linker_mode: "isolated".to_string(),
+            strict_hoist: false,
+            virtual_store_rel: Some(".".to_string()),
+            root_entries: BTreeSet::new(),
+            store_keys: BTreeSet::new(),
+        }
+        .write_atomic(&ws)
+        .unwrap();
+        ProjectOwnershipManifest {
+            schema_version: PROJECT_MANIFEST_SCHEMA_VERSION,
+            layout: PROJECT_MANIFEST_LAYOUT.to_string(),
+            linker_mode: "isolated".to_string(),
+            strict_hoist: false,
+            virtual_store_rel: Some("../../../node_modules/.lpm".to_string()),
+            root_entries: BTreeSet::new(),
+            store_keys: BTreeSet::new(),
+        }
+        .write_atomic(&member_a)
+        .unwrap();
+        // Corrupt member_b manifest while member_b/node_modules exists.
+        std::fs::write(
+            member_b
+                .join("node_modules/.lpm")
+                .join(PROJECT_MANIFEST_FILENAME),
+            b"{not valid json",
+        )
+        .unwrap();
+
+        prune_shared_workspace_virtual_store(&ws, &[member_a, member_b]).unwrap();
+        assert!(
+            ws.join("node_modules/.lpm/keep@1.0.0+0123456789abcdef")
+                .is_dir(),
+            "shared workspace pruning must fail closed when any member manifest is unreadable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_workspace_hidden_fallback_prefers_exact_root_direct_version_over_newer_transitive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let member_a = ws.join("packages/a");
+        let key1 = GraphKey::linked("dep", "1.0.0", &[0x11; 32], &[0x11; 32]);
+        let key2 = GraphKey::linked("dep", "2.0.0", &[0x22; 32], &[0x22; 32]);
+        let k1 = key1.dir_name().to_string();
+        let k2 = key2.dir_name().to_string();
+        let dir1 = ws.join("node_modules/.lpm").join(&k1);
+        let dir2 = ws.join("node_modules/.lpm").join(&k2);
+        std::fs::create_dir_all(dir1.join("node_modules/dep")).unwrap();
+        std::fs::create_dir_all(dir2.join("node_modules/dep")).unwrap();
+        let platform = Arc::new(LinkMetaPlatform {
+            os: "darwin".to_string(),
+            cpu: "arm64".to_string(),
+            libc: None,
+        });
+        LinkMeta::new(
+            &key1,
+            "sha512-1",
+            "objects/1".to_string(),
+            Vec::new(),
+            Arc::clone(&platform),
+        )
+        .write_to(&dir1)
+        .unwrap();
+        LinkMeta::new(
+            &key2,
+            "sha512-2",
+            "objects/2".to_string(),
+            Vec::new(),
+            platform,
+        )
+        .write_to(&dir2)
+        .unwrap();
+        std::fs::create_dir_all(member_a.join("node_modules/.lpm")).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            br#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_a.join("package.json"),
+            br#"{"name":"a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        // Root directly links dep@1.0.0; member_a uses transitive dep@2.0.0.
+        std::os::unix::fs::symlink(
+            format!(".lpm/{k1}/node_modules/dep"),
+            ws.join("node_modules/dep"),
+        )
+        .unwrap();
+        ProjectOwnershipManifest {
+            schema_version: PROJECT_MANIFEST_SCHEMA_VERSION,
+            layout: PROJECT_MANIFEST_LAYOUT.to_string(),
+            linker_mode: "isolated".to_string(),
+            strict_hoist: false,
+            virtual_store_rel: Some(".".to_string()),
+            root_entries: BTreeSet::from(["dep".to_string()]),
+            store_keys: BTreeSet::from([k1.clone()]),
+        }
+        .write_atomic(&ws)
+        .unwrap();
+        ProjectOwnershipManifest {
+            schema_version: PROJECT_MANIFEST_SCHEMA_VERSION,
+            layout: PROJECT_MANIFEST_LAYOUT.to_string(),
+            linker_mode: "isolated".to_string(),
+            strict_hoist: false,
+            virtual_store_rel: Some("../../../node_modules/.lpm".to_string()),
+            root_entries: BTreeSet::new(),
+            store_keys: BTreeSet::from([k2]),
+        }
+        .write_atomic(&member_a)
+        .unwrap();
+
+        reconcile_shared_workspace_hidden_fallback(&ws, &[member_a], false).unwrap();
+        let target = std::fs::read_link(ws.join("node_modules/.lpm/node_modules/dep")).unwrap();
+        assert_eq!(
+            target,
+            PathBuf::from(format!("../{k1}/node_modules/dep")),
+            "root direct dep@1.0.0 key must win over newer transitive dep@2.0.0"
+        );
+    }
+
+    #[test]
+    fn resolve_manifest_virtual_store_rel_rejects_sibling_workspace_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let member = ws.join("packages/a");
+        let sibling = tmp.path().join("other-ws");
+        std::fs::create_dir_all(ws.join("node_modules/.lpm")).unwrap();
+        std::fs::create_dir_all(member.join("node_modules/.lpm")).unwrap();
+        std::fs::create_dir_all(sibling.join("node_modules/.lpm")).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            br#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            br#"{"name":"a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let local_store = project_virtual_store_root(&member);
+        let resolved = resolve_manifest_virtual_store_rel(
+            &member,
+            &local_store,
+            "../../../../other-ws/node_modules/.lpm",
+        );
+        assert_eq!(resolved, None);
     }
 }

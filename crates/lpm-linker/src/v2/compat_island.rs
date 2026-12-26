@@ -162,7 +162,12 @@ pub fn project_compatibility_bins_ready(project_dir: &Path, bin_names: &[String]
         #[cfg(windows)]
         {
             let cmd_path = bin_dir.join(format!("{bin_name}.cmd"));
-            cmd_path.is_file()
+            lpm_common::read_text_file_capped(&cmd_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+                .is_ok_and(|content| {
+                    content.contains("\\.lpm\\")
+                        || content.contains("/.lpm/")
+                        || content.contains(project_store_root.to_string_lossy().as_ref())
+                })
         }
     })
 }

@@ -1319,7 +1319,13 @@ impl WorkspaceMaterializationCoordinator {
         targets: Vec<Arc<lpm_linker::v2::V2Target>>,
         store: Arc<lpm_store::v2::Store>,
     ) -> Result<Vec<WorkspaceLinkHandle>, LpmError> {
-        let mut handles = Vec::with_capacity(targets.len());
+        let mut prepared = Vec::with_capacity(targets.len());
+        for target in targets {
+            let graph_key = plan.graph_key_for(&target)?;
+            prepared.push((target, graph_key));
+        }
+
+        let mut handles = Vec::with_capacity(prepared.len());
         let mut work_items = Vec::new();
         let store_policy = StorePolicyKey::from_store(&store);
         {
@@ -1327,9 +1333,8 @@ impl WorkspaceMaterializationCoordinator {
                 .link_materializations
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for target in targets {
+            for (target, graph_key) in prepared {
                 let target_instance_id = target.instance_id;
-                let graph_key = plan.graph_key_for(&target)?;
                 let key = LinkMaterializationKey {
                     virtual_store_root: plan.virtual_store_root.clone(),
                     store_policy: store_policy.clone(),
@@ -1366,12 +1371,36 @@ impl WorkspaceMaterializationCoordinator {
             for (first_target, first_operation) in seeded {
                 let work_queue = Arc::clone(&work_queue);
                 let semaphore = Arc::clone(&self.v2_link_task_semaphore);
+                let links_cancelled = Arc::clone(&self.links_cancelled);
                 let plan = Arc::clone(&plan);
                 let store = Arc::clone(&store);
                 let worker_span =
                     tracing::debug_span!(target: "lpm_install_timeline", "v2_link_task");
                 tokio::spawn(
                     async move {
+                        let cancel_remaining =
+                            |first: Option<Arc<RetainedOperation<LinkMaterialization>>>| {
+                                let err = SharedMaterializationError::from(LpmError::Internal(
+                                    "workspace link cancelled".to_string(),
+                                ));
+                                if let Some(op) = first {
+                                    op.complete(Err(err.clone()));
+                                }
+                                loop {
+                                    let next = work_queue
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .next();
+                                    let Some((_, operation)) = next else {
+                                        break;
+                                    };
+                                    operation.complete(Err(err.clone()));
+                                }
+                            };
+                        if links_cancelled.load(Ordering::Acquire) {
+                            cancel_remaining(Some(first_operation));
+                            return;
+                        }
                         tracing::event!(
                             name: "admission_start",
                             target: "lpm_install_timeline",
@@ -1398,6 +1427,11 @@ impl WorkspaceMaterializationCoordinator {
                                 return;
                             }
                         };
+                        if links_cancelled.load(Ordering::Acquire) {
+                            drop(permit);
+                            cancel_remaining(Some(first_operation));
+                            return;
+                        }
                         let admitted = std::time::Instant::now();
                         tracing::event!(
                             name: "admission_end",
@@ -1413,6 +1447,7 @@ impl WorkspaceMaterializationCoordinator {
                             {}
                         );
                         let queue_for_blocking = Arc::clone(&work_queue);
+                        let cancelled_for_blocking = Arc::clone(&links_cancelled);
                         let join_result = tokio::task::spawn_blocking(move || {
                             let _entered = blocking_span.enter();
                             tracing::event!(
@@ -1441,6 +1476,14 @@ impl WorkspaceMaterializationCoordinator {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .next()
                             }) {
+                                if cancelled_for_blocking.load(Ordering::Acquire) {
+                                    let err = SharedMaterializationError::from(LpmError::Internal(
+                                        "workspace link cancelled".to_string(),
+                                    ));
+                                    operation.complete(Err(err));
+                                    all_ok = false;
+                                    continue;
+                                }
                                 let started = std::time::Instant::now();
                                 let waits = first_waits.take().unwrap_or_else(|| {
                                     super::timing::LinkTaskWaits {
@@ -2167,11 +2210,28 @@ mod tests {
     #[tokio::test]
     async fn link_materialization_shares_identical_direct_and_transitive_graph_contexts() {
         let temp = tempfile::tempdir().unwrap();
-        let direct_project = temp.path().join("direct-project");
-        let transitive_project = temp.path().join("transitive-project");
+        let ws_root = temp.path().join("workspace");
+        let direct_project = ws_root.join("packages/direct-project");
+        let transitive_project = ws_root.join("packages/transitive-project");
         let source = temp.path().join("source");
+        std::fs::create_dir_all(ws_root.join("node_modules/.lpm")).unwrap();
         std::fs::create_dir_all(&direct_project).unwrap();
         std::fs::create_dir_all(&transitive_project).unwrap();
+        std::fs::write(
+            ws_root.join("package.json"),
+            br#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            direct_project.join("package.json"),
+            br#"{"name":"direct-project","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            transitive_project.join("package.json"),
+            br#"{"name":"transitive-project","version":"1.0.0"}"#,
+        )
+        .unwrap();
         std::fs::create_dir_all(&source).unwrap();
         std::fs::write(
             source.join("package.json"),
@@ -2354,11 +2414,28 @@ mod tests {
     #[tokio::test]
     async fn deduplicated_workspace_link_returns_each_requesters_instance_id() {
         let temp = tempfile::tempdir().unwrap();
-        let first_project = temp.path().join("member-a");
-        let second_project = temp.path().join("member-b");
+        let ws_root = temp.path().join("workspace");
+        let first_project = ws_root.join("packages/member-a");
+        let second_project = ws_root.join("packages/member-b");
         let source = temp.path().join("source");
+        std::fs::create_dir_all(ws_root.join("node_modules/.lpm")).unwrap();
         std::fs::create_dir_all(&first_project).unwrap();
         std::fs::create_dir_all(&second_project).unwrap();
+        std::fs::write(
+            ws_root.join("package.json"),
+            br#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            first_project.join("package.json"),
+            br#"{"name":"member-a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            second_project.join("package.json"),
+            br#"{"name":"member-b","version":"1.0.0"}"#,
+        )
+        .unwrap();
         std::fs::create_dir_all(&source).unwrap();
         std::fs::write(
             source.join("package.json"),

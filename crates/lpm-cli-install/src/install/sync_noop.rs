@@ -852,6 +852,8 @@ pub struct WorkspaceSyncNoopTarget {
     pnpm_yaml_stamp: Option<FileStamp>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     manifest_name_absent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_virtual_store_id: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -1259,6 +1261,15 @@ fn check_workspace_fresh_fast_inner(
                 if !has_nm {
                     return None;
                 }
+            }
+
+            if target.rel_path != "."
+                && target.local_virtual_store_id.is_some()
+                && lpm_linker::v2::read_virtual_store_id(
+                    &lpm_linker::v2::project_virtual_store_root(&dir_buf),
+                ) != target.local_virtual_store_id
+            {
+                return None;
             }
 
             if target.unbuilt_member_bins && !lpm_linker::v2::workspace_member_bins_ready(&dir_buf)
@@ -2046,6 +2057,13 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                     input.path.display()
                 ));
             }
+            let local_virtual_store_id = if is_root {
+                None
+            } else {
+                lpm_linker::v2::read_virtual_store_id(&lpm_linker::v2::project_virtual_store_root(
+                    input.path,
+                ))
+            };
             targets.push(WorkspaceSyncNoopTarget {
                 name: input.name.to_string(),
                 rel_path,
@@ -2061,6 +2079,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 lpm_toml_stamp,
                 pnpm_yaml_stamp,
                 manifest_name_absent: current_pkg.name.as_deref().is_none_or(str::is_empty),
+                local_virtual_store_id,
             });
         }
 
@@ -2243,6 +2262,11 @@ pub fn try_workspace_up_to_date(
             || crate::install_recovery::pending(&target_dir)
             || target_dir.join("Package.swift").exists()
             || (target.has_node_modules && !target_dir.join("node_modules").is_dir())
+            || (target.rel_path != "."
+                && target.local_virtual_store_id.is_some()
+                && lpm_linker::v2::read_virtual_store_id(
+                    &lpm_linker::v2::project_virtual_store_root(&target_dir),
+                ) != target.local_virtual_store_id)
             || (target.unbuilt_member_bins
                 && !lpm_linker::v2::workspace_member_bins_ready(&target_dir))
         {

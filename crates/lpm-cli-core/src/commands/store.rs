@@ -888,6 +888,7 @@ fn run_verify(
             .as_deref()
             .unwrap_or(&entry.dir);
         if outcome.security_cache_object_dir.is_some()
+            && entry.local_virtual_store_root.is_none()
             && !security_checked_objects.insert(security_cache_dir.to_path_buf())
         {
             continue;
@@ -1716,10 +1717,11 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
+            let link_dir = entry.path();
+            let Ok(entry_meta) = link_dir.symlink_metadata() else {
                 continue;
             };
-            if !ft.is_dir() || ft.is_symlink() {
+            if !entry_meta.is_dir() || lpm_common::is_symlink_or_junction(&entry_meta) {
                 continue;
             }
             let name = entry.file_name();
@@ -1727,7 +1729,6 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
             if name_str.starts_with('.') || name_str == "node_modules" {
                 continue;
             }
-            let link_dir = entry.path();
             match lpm_store::v2::LinkMeta::read_from(&link_dir) {
                 Ok(meta) => {
                     let pkg_dir = link_dir.join("node_modules").join(&meta.name);
@@ -1743,12 +1744,13 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
                         }
                         continue;
                     }
-                    let store_version = if v3_paths
-                        .resolved_object_dir(&meta.source_sri)
-                        .is_ok_and(|p| p.is_dir())
-                        && !v2_paths
+                    let store_version = if meta.tree_digest.is_some()
+                        || (v3_paths
                             .resolved_object_dir(&meta.source_sri)
                             .is_ok_and(|p| p.is_dir())
+                            && !v2_paths
+                                .resolved_object_dir(&meta.source_sri)
+                                .is_ok_and(|p| p.is_dir()))
                     {
                         lpm_store::StoreVersion::V3
                     } else {

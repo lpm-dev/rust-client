@@ -1732,42 +1732,73 @@ fn collect_project_local_store_references(
     referenced_segments: &mut HashSet<String>,
     mut live_graph_keys: Option<&mut HashSet<String>>,
 ) -> Result<(), LpmError> {
-    let local_lpm = project.join("node_modules").join(".lpm");
+    let local_nm = project.join("node_modules");
+    let local_lpm = local_nm.join(".lpm");
+    let local_store_real = local_nm
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+        && local_lpm
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m));
     let manifest_path = local_lpm.join(".manifest.json");
-    let resolved_store = match lpm_common::read_text_file_capped_nofollow(
-        &manifest_path,
-        16 * 1024 * 1024,
-    ) {
-        Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("virtual_store_rel")
-                    .and_then(|v| v.as_str())
-                    .and_then(|rel| {
-                        if rel.is_empty() || rel == "." {
-                            Some(local_lpm.clone())
-                        } else {
-                            let rel_path = Path::new(rel);
-                            if rel_path.is_absolute()
-                                || rel_path
-                                    .components()
-                                    .any(|c| matches!(c, std::path::Component::Prefix(_)))
-                            {
-                                None
+    let resolved_store = if !local_store_real {
+        local_lpm
+    } else {
+        match lpm_common::read_text_file_capped_nofollow(&manifest_path, 16 * 1024 * 1024) {
+            Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("virtual_store_rel")
+                        .and_then(|v| v.as_str())
+                        .and_then(|rel| {
+                            if rel.is_empty() || rel == "." {
+                                Some(local_lpm.clone())
                             } else {
-                                Some(local_lpm.join(rel_path))
+                                let rel_path = Path::new(rel);
+                                if rel_path.is_absolute()
+                                    || rel_path
+                                        .components()
+                                        .any(|c| matches!(c, std::path::Component::Prefix(_)))
+                                {
+                                    return None;
+                                }
+                                let candidate = local_lpm.join(rel_path);
+                                let canonical_project = project.canonicalize().ok()?;
+                                let canonical_candidate = candidate.canonicalize().ok()?;
+                                if canonical_candidate.file_name().and_then(|n| n.to_str())
+                                    != Some(".lpm")
+                                {
+                                    return None;
+                                }
+                                let candidate_nm = canonical_candidate.parent()?;
+                                if candidate_nm.file_name().and_then(|n| n.to_str())
+                                    != Some("node_modules")
+                                {
+                                    return None;
+                                }
+                                let ancestor = candidate_nm.parent()?;
+                                if !canonical_project.starts_with(ancestor) {
+                                    return None;
+                                }
+                                let nm_meta = candidate_nm.symlink_metadata().ok()?;
+                                let lpm_meta = canonical_candidate.symlink_metadata().ok()?;
+                                (nm_meta.is_dir()
+                                    && !lpm_common::is_symlink_or_junction(&nm_meta)
+                                    && lpm_meta.is_dir()
+                                    && !lpm_common::is_symlink_or_junction(&lpm_meta))
+                                .then_some(canonical_candidate)
                             }
-                        }
-                    })
-            })
-            .unwrap_or(local_lpm),
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => local_lpm,
-        Err(err) => {
-            return Err(LpmError::Store(format!(
-                "cache prune: cannot inspect {}: {err}; no pruning plan is safe with unreadable state",
-                manifest_path.display()
-            )));
+                        })
+                })
+                .unwrap_or(local_lpm),
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => local_lpm,
+            Err(err) => {
+                return Err(LpmError::Store(format!(
+                    "cache prune: cannot inspect {}: {err}; no pruning plan is safe with unreadable state",
+                    manifest_path.display()
+                )));
+            }
         }
     };
     let meta = match resolved_store.symlink_metadata() {
@@ -1802,10 +1833,11 @@ fn collect_project_local_store_references(
     };
     for entry in entries {
         let entry = entry.map_err(|err| prune_inspection_error(&canonical_store, err))?;
-        let Ok(ft) = entry.file_type() else {
+        let entry_path = entry.path();
+        let Ok(entry_meta) = entry_path.symlink_metadata() else {
             continue;
         };
-        if !ft.is_dir() || ft.is_symlink() {
+        if !entry_meta.is_dir() || lpm_common::is_symlink_or_junction(&entry_meta) {
             continue;
         }
         let name = entry.file_name();
@@ -1813,7 +1845,7 @@ fn collect_project_local_store_references(
         if name_str.starts_with('.') || name_str == "node_modules" {
             continue;
         }
-        let Ok(meta) = lpm_store::v2::LinkMeta::read_from(&entry.path()) else {
+        let Ok(meta) = lpm_store::v2::LinkMeta::read_from(&entry_path) else {
             continue;
         };
         if !meta.linked_directory {

@@ -1772,6 +1772,11 @@ impl Store {
 
     /// Verify that a patched project-local virtual store link entry still matches
     /// both its pristine source object and its recorded patched layout snapshot.
+    pub fn has_patched_link_snapshot(&self, link_dir: &Path) -> bool {
+        super::integrity::read_link_tree_snapshot(link_dir)
+            .is_some_and(|snapshot| snapshot.layout_content_integrity.is_some())
+    }
+
     pub fn verify_patched_link_snapshot(
         &self,
         link_dir: &Path,
@@ -1797,10 +1802,22 @@ impl Store {
         let Some(expected_layout) = snapshot.layout_content_integrity.as_deref() else {
             return false;
         };
-        let Ok(actual) = super::tree_hash::compute_object_tree_integrities(pkg_dir) else {
-            return false;
+        let schema = snapshot.content_schema();
+        if super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, schema)
+            .is_ok_and(|actual| actual.content == expected_layout)
+        {
+            return true;
+        }
+        let alt = match schema {
+            super::tree_hash::TreeContentSchema::SequentialV1 => {
+                super::tree_hash::TreeContentSchema::EntryDigestV2
+            }
+            super::tree_hash::TreeContentSchema::EntryDigestV2 => {
+                super::tree_hash::TreeContentSchema::SequentialV1
+            }
         };
-        actual.content == expected_layout
+        super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, alt)
+            .is_ok_and(|actual| actual.content == expected_layout)
     }
 
     /// Verify that an unpatched project-local package directory's tree content
@@ -1823,12 +1840,119 @@ impl Store {
         ) else {
             return false;
         };
-        let Ok(actual) = super::tree_hash::compute_object_tree_integrities(pkg_dir) else {
+        let primary_schema = super::integrity::read_object_tree_snapshot(&object_dir).map_or(
+            super::tree_hash::TreeContentSchema::SequentialV1,
+            |snapshot| snapshot.content_schema(),
+        );
+        if super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, primary_schema)
+            .is_ok_and(|actual| actual.content == expected)
+        {
+            return true;
+        }
+        let alternate_schema = match primary_schema {
+            super::tree_hash::TreeContentSchema::SequentialV1 => {
+                super::tree_hash::TreeContentSchema::EntryDigestV2
+            }
+            super::tree_hash::TreeContentSchema::EntryDigestV2 => {
+                super::tree_hash::TreeContentSchema::SequentialV1
+            }
+        };
+        if super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, alternate_schema)
+            .is_ok_and(|actual| actual.content == expected)
+        {
+            return true;
+        }
+        // Self-named dependencies materialize a nested `<pkg>/node_modules/<self>`
+        // symlink inside the live package directory; tolerate only that symlink
+        // when the source object itself has no `node_modules` directory.
+        if object_dir.join("node_modules").symlink_metadata().is_err()
+            && pkg_dir
+                .join("node_modules")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+        {
+            return trees_match_ignoring_top_level_node_modules(&object_dir, pkg_dir);
+        }
+        false
+    }
+}
+
+fn trees_match_ignoring_top_level_node_modules(object_dir: &Path, pkg_dir: &Path) -> bool {
+    fn walk(obj: &Path, live: &Path, is_root: bool) -> bool {
+        let Ok(obj_entries) = std::fs::read_dir(obj) else {
             return false;
         };
-        actual.content == expected
+        let Ok(live_entries) = std::fs::read_dir(live) else {
+            return false;
+        };
+        let mut obj_map = std::collections::BTreeMap::new();
+        for entry in obj_entries {
+            let Ok(entry) = entry else { return false };
+            let name = entry.file_name();
+            if is_root
+                && name
+                    .to_str()
+                    .is_some_and(|s| s == ".integrity" || s.starts_with(".lpm-"))
+            {
+                continue;
+            }
+            obj_map.insert(name, entry.path());
+        }
+        let mut live_map = std::collections::BTreeMap::new();
+        for entry in live_entries {
+            let Ok(entry) = entry else { return false };
+            let name = entry.file_name();
+            if is_root
+                && name.to_str().is_some_and(|s| {
+                    s == "node_modules" || s == ".integrity" || s.starts_with(".lpm-")
+                })
+            {
+                continue;
+            }
+            live_map.insert(name, entry.path());
+        }
+        if obj_map.len() != live_map.len() {
+            return false;
+        }
+        for (name, obj_path) in obj_map {
+            let Some(live_path) = live_map.get(&name) else {
+                return false;
+            };
+            let (Ok(om), Ok(lm)) = (obj_path.symlink_metadata(), live_path.symlink_metadata())
+            else {
+                return false;
+            };
+            if om.file_type().is_symlink() || lm.file_type().is_symlink() {
+                if !om.file_type().is_symlink() || !lm.file_type().is_symlink() {
+                    return false;
+                }
+                if std::fs::read_link(&obj_path).ok() != std::fs::read_link(live_path).ok() {
+                    return false;
+                }
+            } else if om.is_dir() && lm.is_dir() {
+                if !walk(&obj_path, live_path, false) {
+                    return false;
+                }
+            } else if om.is_file() && lm.is_file() {
+                if om.len() != lm.len() {
+                    return false;
+                }
+                let (Ok(ob), Ok(lb)) = (std::fs::read(&obj_path), std::fs::read(live_path)) else {
+                    return false;
+                };
+                if ob != lb {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
     }
+    walk(object_dir, pkg_dir, true)
+}
 
+impl Store {
     /// Deep-verify an existing store object (or adopted object) under `source_sri`
     /// once per `--force` store handle, holding the per-SRI move/adopt read locks.
     pub fn verify_object_for_force_reverify(&self, source_sri: &str) -> Result<(), LpmError> {

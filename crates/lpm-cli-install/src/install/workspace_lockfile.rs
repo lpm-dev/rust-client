@@ -4646,7 +4646,7 @@ mod tests {
     }
 
     #[test]
-    fn fused_link_specs_for_prefetch_prunes_incompatible_optional_and_skips_unshared() {
+    fn fused_link_specs_for_prefetch_returns_empty_for_project_local_virtual_store() {
         let dir = tempfile::tempdir().unwrap();
         let lpm_dir = tempfile::tempdir().unwrap();
         let member_dir = dir.path().join("packages/app");
@@ -4673,13 +4673,13 @@ mod tests {
         let sri_prisma = sri(b"prisma-client-unshared");
 
         let mut incompat = exact_package("esbuild-other-os", "1.0.0", "esbuild-other-os@1");
-        incompat.integrity = Some(sri_incompat.clone());
+        incompat.integrity = Some(sri_incompat);
         incompat.optional = true;
         incompat.os = vec!["nonexistent-os-xyz".to_string()];
         let incompat_id = incompat.instance_id.unwrap();
 
         let mut parent = exact_package("esbuild-parent", "1.0.0", "esbuild-parent@1");
-        parent.integrity = Some(sri_parent.clone());
+        parent.integrity = Some(sri_parent);
         parent
             .dependencies
             .push("esbuild-other-os@1.0.0".to_string());
@@ -4691,7 +4691,7 @@ mod tests {
             .insert("esbuild-other-os".to_string(), incompat_id);
 
         let mut prisma = exact_package("@prisma/client", "5.0.0", "prisma-client@5");
-        prisma.integrity = Some(sri_prisma.clone());
+        prisma.integrity = Some(sri_prisma);
 
         let mut lockfile = lpm_lockfile::Lockfile::new();
         add_exact_root(&mut lockfile, "esbuild-parent", "1.0.0", parent);
@@ -4723,20 +4723,9 @@ mod tests {
             &[(".".to_string(), member_dir)],
         );
 
-        let parent_spec = specs.get(&sri_parent).expect(
-            "parent whose incompatible optional child was pruned must still produce a fused spec",
-        );
         assert!(
-            parent_spec.deps.is_empty(),
-            "pruned incompatible optional dep must not appear in fused spec deps"
-        );
-        assert!(
-            !specs.contains_key(&sri_incompat),
-            "incompatible optional package must not produce a fused spec"
-        );
-        assert!(
-            !specs.contains_key(&sri_prisma),
-            "unshared @prisma/client must not produce a fused spec"
+            specs.is_empty(),
+            "project-local virtual stores materialize via per-project cloning rather than global direct-link-rename"
         );
     }
 }

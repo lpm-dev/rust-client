@@ -1916,12 +1916,8 @@ pub(super) async fn run_empty_dependency_install_phase(
         );
         let base_plan =
             lpm_linker::v2::link_v2_prepare(project_dir, Vec::new(), &store, linker_mode)?;
-        let trust_local_store = project_dir.join(".lpm").join("install-hash").is_file();
-        let plan = crate::linker_config::configure_link_plan_for_project(
-            project_dir,
-            base_plan,
-            trust_local_store,
-        )?;
+        let plan =
+            crate::linker_config::configure_link_plan_for_project(project_dir, base_plan, true)?;
         let is_shared = plan.is_shared_workspace_store;
         lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, &store, None)?;
         crate::linker_config::reconcile_shared_workspace_store_if_standalone(

@@ -16,6 +16,7 @@ const PROJECT_STATE_FILES: &[&str] = &[
     ".lpm/trust-snapshot.json",
     ".lpm/build-state.json",
     ".lpm/has-local-sources",
+    "node_modules/.lpm/.manifest.json",
 ];
 
 pub(super) struct WorkspaceProjectStateCoordinator {
@@ -128,8 +129,13 @@ pub(super) struct WorkspaceProjectStateTransaction {
     /// recorded immediately after rename succeeds so a mid-backup error restores
     /// everything already moved.
     moved_nm_entries: Vec<(PathBuf, PathBuf)>,
+    /// Pre-existing top-level and scoped entries inside `node_modules/` that
+    /// were intentionally preserved (user-owned directories, external symlinks)
+    /// so rollback removes any newly added entries without touching user files.
+    preserved_nm_entries: std::collections::HashSet<PathBuf>,
     nm_existed_before: bool,
     dot_lpm_nm_existed_before: bool,
+    backup_completed: bool,
     file_snapshots: Vec<FileSnapshot>,
     dot_lpm_existed: bool,
     finalized: bool,
@@ -197,8 +203,10 @@ impl WorkspaceProjectStateTransaction {
             backup_root: None,
             moved_paths: Vec::with_capacity(3),
             moved_nm_entries: Vec::new(),
+            preserved_nm_entries: std::collections::HashSet::new(),
             nm_existed_before,
             dot_lpm_nm_existed_before,
+            backup_completed: false,
             file_snapshots,
             dot_lpm_existed,
             finalized: false,
@@ -231,6 +239,7 @@ impl WorkspaceProjectStateTransaction {
         {
             transaction.move_to_backup(relative, backup_name)?;
         }
+        transaction.backup_completed = true;
         Ok(transaction)
     }
 
@@ -285,6 +294,7 @@ impl WorkspaceProjectStateTransaction {
                             && child_is_real_dir
                             && child_src.join("package.json").is_file());
                     if !should_backup {
+                        self.preserved_nm_entries.insert(child_src);
                         continue;
                     }
                     let root_dir = match backup_dir.as_ref() {
@@ -329,6 +339,7 @@ impl WorkspaceProjectStateTransaction {
                     && is_real_dir
                     && src.join("package.json").is_file());
             if !should_backup {
+                self.preserved_nm_entries.insert(src);
                 continue;
             }
             let root_dir = match backup_dir.as_ref() {
@@ -411,35 +422,55 @@ impl WorkspaceProjectStateTransaction {
 
     fn rollback_inner(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
-        // Remove any LPM-owned entries newly written during the failed install,
-        // then restore each backed-up `node_modules` entry in reverse order.
-        if self.nm_existed_before {
+        // Only run replacement cleanup when `begin()` completed moving owned
+        // entries out; a mid-`begin()` failure must only restore what was
+        // actually moved without deleting un-backed-up entries.
+        if self.nm_existed_before && self.backup_completed {
             let nm = self.project_dir.join("node_modules");
-            let post_manifest =
-                lpm_linker::v2::ProjectOwnershipManifest::read_from(&self.project_dir);
-            if let Some(manifest) = post_manifest {
-                for entry in &manifest.root_entries {
-                    let target = nm.join(entry);
-                    if let Err(error) = remove_if_present(&target) {
+            if let Ok(entries) = std::fs::read_dir(&nm) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str == lpm_linker::v2::PROJECT_VIRTUAL_STORE_DIR {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if self.preserved_nm_entries.contains(&path) {
+                        continue;
+                    }
+                    let is_real_dir = path
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m));
+                    if name_str.starts_with('@') && is_real_dir {
+                        if let Ok(children) = std::fs::read_dir(&path) {
+                            for child in children.flatten() {
+                                let child_path = child.path();
+                                if self.preserved_nm_entries.contains(&child_path) {
+                                    continue;
+                                }
+                                if let Err(error) = remove_if_present(&child_path) {
+                                    errors.push(format!(
+                                        "failed to remove replacement {}: {error}",
+                                        child_path.display()
+                                    ));
+                                }
+                            }
+                        }
+                        if std::fs::read_dir(&path)
+                            .ok()
+                            .is_some_and(|mut it| it.next().is_none())
+                        {
+                            let _ = std::fs::remove_dir(&path);
+                        }
+                        continue;
+                    }
+                    if let Err(error) = remove_if_present(&path) {
                         errors.push(format!(
                             "failed to remove replacement {}: {error}",
-                            target.display()
+                            path.display()
                         ));
                     }
                 }
-            }
-            let bin_dir = nm.join(".bin");
-            if bin_dir.symlink_metadata().is_ok()
-                && !self
-                    .moved_nm_entries
-                    .iter()
-                    .any(|(orig, _)| orig == &bin_dir)
-                && let Err(error) = remove_if_present(&bin_dir)
-            {
-                errors.push(format!(
-                    "failed to remove replacement {}: {error}",
-                    bin_dir.display()
-                ));
             }
             if !self.dot_lpm_nm_existed_before {
                 let local_lpm = nm.join(lpm_linker::v2::PROJECT_VIRTUAL_STORE_DIR);
@@ -452,6 +483,8 @@ impl WorkspaceProjectStateTransaction {
                     ));
                 }
             }
+        }
+        if self.nm_existed_before {
             for (original, backup) in self.moved_nm_entries.iter().rev() {
                 if let Err(error) = remove_if_present(original) {
                     errors.push(format!(
@@ -617,6 +650,11 @@ mod tests {
 
     fn write_project_state(project: &Path) {
         std::fs::create_dir_all(project.join("node_modules/old-package")).unwrap();
+        std::fs::write(
+            project.join("node_modules/old-package/package.json"),
+            b"{\"name\":\"old-package\",\"version\":\"1.0.0\"}",
+        )
+        .unwrap();
         std::fs::create_dir_all(project.join(".lpm/wrappers/old-wrapper")).unwrap();
         std::fs::write(project.join("package.json"), b"{\"name\":\"before\"}").unwrap();
         std::fs::write(project.join(".gitignore"), b"before\n").unwrap();
@@ -720,6 +758,67 @@ mod tests {
         assert_eq!(
             std::fs::read(outside.join("sentinel")).unwrap(),
             b"unchanged"
+        );
+    }
+
+    #[test]
+    fn rollback_restores_ownership_manifest_and_preserves_unowned_user_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path();
+        std::fs::write(project.join("package.json"), b"{\"name\":\"app\"}").unwrap();
+        std::fs::create_dir_all(project.join("node_modules/old-pkg")).unwrap();
+        std::fs::write(
+            project.join("node_modules/old-pkg/package.json"),
+            b"{\"name\":\"old-pkg\",\"version\":\"1.0.0\"}",
+        )
+        .unwrap();
+        std::fs::create_dir_all(project.join("node_modules/user-custom")).unwrap();
+        std::fs::write(
+            project.join("node_modules/user-custom/note.txt"),
+            b"keep-me",
+        )
+        .unwrap();
+        let original_manifest = lpm_linker::v2::ProjectOwnershipManifest {
+            schema_version: 1,
+            layout: "project-local-v2".to_string(),
+            linker_mode: "isolated".to_string(),
+            strict_hoist: false,
+            virtual_store_rel: Some(".".to_string()),
+            root_entries: std::collections::BTreeSet::from(["old-pkg".to_string()]),
+            store_keys: std::collections::BTreeSet::from([
+                "old-pkg@1.0.0+1111111111111111".to_string()
+            ]),
+        };
+        original_manifest.write_atomic(project).unwrap();
+
+        let transaction = WorkspaceProjectStateTransaction::begin(project).unwrap();
+        assert!(
+            project.join("node_modules/user-custom/note.txt").is_file(),
+            "unowned user directory must remain untouched during workspace transaction"
+        );
+
+        std::fs::create_dir_all(project.join("node_modules/new-pkg")).unwrap();
+        let replacement_manifest = lpm_linker::v2::ProjectOwnershipManifest {
+            root_entries: std::collections::BTreeSet::from(["new-pkg".to_string()]),
+            store_keys: std::collections::BTreeSet::from([
+                "new-pkg@2.0.0+2222222222222222".to_string()
+            ]),
+            ..original_manifest.clone()
+        };
+        replacement_manifest.write_atomic(project).unwrap();
+
+        assert!(transaction.rollback().is_empty());
+
+        assert!(project.join("node_modules/old-pkg/package.json").is_file());
+        assert!(!project.join("node_modules/new-pkg").exists());
+        assert_eq!(
+            std::fs::read(project.join("node_modules/user-custom/note.txt")).unwrap(),
+            b"keep-me"
+        );
+        assert_eq!(
+            lpm_linker::v2::ProjectOwnershipManifest::read_from(project),
+            Some(original_manifest),
+            "rollback must restore the pre-install ownership manifest"
         );
     }
 }

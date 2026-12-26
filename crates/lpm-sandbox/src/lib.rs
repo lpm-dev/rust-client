@@ -1263,35 +1263,48 @@ fn prepare_package_write_dirs(
                 config::validate_project_write_dir(spec, &relative)?;
             } else {
                 // Shared workspace root virtual store lives in an ancestor
-                // workspace root outside `spec.project_dir`. Validate the
-                // target directly without falling back to `<member>/node_modules/.prisma`.
-                if let Some(parent) = dir.parent() {
-                    let parent_meta = std::fs::symlink_metadata(parent).map_err(|e| {
-                        SandboxError::InvalidSpec {
-                            reason: format!(
-                                "failed to inspect prisma write parent {}: {e}",
-                                parent.display()
-                            ),
-                        }
-                    })?;
-                    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-                        return Err(SandboxError::InvalidSpec {
-                            reason: format!(
-                                "refusing prisma write parent that is not a real directory: {}",
-                                parent.display()
-                            ),
-                        });
-                    }
-                }
-                if let Ok(meta) = std::fs::symlink_metadata(&dir)
-                    && (meta.file_type().is_symlink() || !meta.is_dir())
+                // workspace root outside `spec.project_dir`. Walk and validate
+                // every ancestor from the workspace root down to `.prisma` so
+                // no symlink or Windows junction sits anywhere on the chain.
+                let workspace_root_anchor = dir
+                    .ancestors()
+                    .find(|ancestor| {
+                        ancestor.join("node_modules").join(".lpm")
+                            == dir
+                                .parent()
+                                .and_then(Path::parent)
+                                .and_then(Path::parent)
+                                .unwrap_or_else(|| Path::new(""))
+                    })
+                    .or_else(|| dir.parent().and_then(Path::parent));
+                if let Some(anchor) = workspace_root_anchor
+                    && let Ok(rel_chain) = dir.strip_prefix(anchor)
                 {
-                    return Err(SandboxError::InvalidSpec {
-                        reason: format!(
-                            "refusing prisma write directory that is not a real directory: {}",
-                            dir.display()
-                        ),
-                    });
+                    let mut cur = anchor.to_path_buf();
+                    for comp in rel_chain.components() {
+                        cur.push(comp);
+                        match std::fs::symlink_metadata(&cur) {
+                            Ok(meta)
+                                if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) => {}
+                            Ok(_) => {
+                                return Err(SandboxError::InvalidSpec {
+                                    reason: format!(
+                                        "refusing prisma write path component that is not a real directory: {}",
+                                        cur.display()
+                                    ),
+                                });
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound && cur == dir => {}
+                            Err(e) => {
+                                return Err(SandboxError::InvalidSpec {
+                                    reason: format!(
+                                        "failed to inspect prisma write ancestor {}: {e}",
+                                        cur.display()
+                                    ),
+                                });
+                            }
+                        }
+                    }
                 }
                 ensure_writable_dir_exists(&dir)?;
                 let meta =
@@ -1301,7 +1314,7 @@ fn prepare_package_write_dirs(
                             dir.display()
                         ),
                     })?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if lpm_common::is_symlink_or_junction(&meta) || !meta.is_dir() {
                     return Err(SandboxError::InvalidSpec {
                         reason: format!(
                             "refusing prisma write directory that is not a real directory: {}",
@@ -1319,7 +1332,7 @@ fn prepare_package_write_dirs(
     }
     for dir in gyp_target_write_dirs(spec) {
         if let Ok(meta) = std::fs::symlink_metadata(&dir)
-            && (meta.file_type().is_symlink() || !meta.is_dir())
+            && (lpm_common::is_symlink_or_junction(&meta) || !meta.is_dir())
         {
             return Err(SandboxError::InvalidSpec {
                 reason: format!(

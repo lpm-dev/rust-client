@@ -1645,8 +1645,8 @@ pub(super) async fn run_online_fetch_phase(
                 strict_hoist,
                 &global_cfg,
             );
-        let trust_local_store =
-            !force && project_dir_buf.join(".lpm").join("install-hash").is_file();
+        let allow_trust_local_store = !force;
+        let defer_store_pruning = crate::commands::install::in_recursive_install();
         let plan = tokio::task::spawn_blocking(move || {
             lpm_common::platform::with_sync_target_platform(target_platform, || {
                 let mut plan = match (authoritative_peer_context, coordinator_bg.as_deref()) {
@@ -1684,9 +1684,16 @@ pub(super) async fn run_online_fetch_phase(
                 if isolate_for_strict_hoist {
                     plan = plan.with_isolated_virtual_store()?;
                 }
+                let trust_local_store = allow_trust_local_store
+                    && crate::linker_config::should_trust_existing_local_store(
+                        &project_dir_buf,
+                        &plan.virtual_store_root,
+                        plan.is_shared_workspace_store,
+                    );
                 Ok::<_, LpmError>(
                     plan.with_strict_hoist(strict_hoist)
-                        .with_trust_existing_local_store(trust_local_store),
+                        .with_trust_existing_local_store(trust_local_store)
+                        .with_deferred_store_pruning(defer_store_pruning),
                 )
             })
         })
