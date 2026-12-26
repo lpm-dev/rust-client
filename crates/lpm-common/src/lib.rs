@@ -147,12 +147,14 @@ pub use lpm_json::{
     LpmJsonWithLocalState, read_lpm_json_with_local_state, read_project_local_state,
     update_lpm_json, update_lpm_json_with_local_state,
 };
+#[cfg(unix)]
+pub use npmrc::npmrc_is_private_user_group;
 pub use npmrc::{
     NPMRC_DIAGNOSTIC_LIMIT, NPMRC_INTERPOLATED_VALUE_CAP_BYTES, NpmrcIniSetting, NpmrcIniValue,
     NpmrcInterpolationError, decode_npmrc_ini_fragment, interpolate_npmrc_env, npm_config_path,
     npm_config_path_with_home, npm_global_config_path, npm_global_config_path_from_user_config,
     npm_home_dir, npm_user_config_path, npmrc_can_influence_config_discovery,
-    parse_npmrc_ini_settings, push_npmrc_diagnostic,
+    npmrc_layer_permissions_safe_for_routing, parse_npmrc_ini_settings, push_npmrc_diagnostic,
 };
 pub use override_selector::{split_override_selector_segments, split_yarn_resolution_segments};
 pub use package_instance::{PackageInstanceId, ResolutionNodeId, artifact_binding_id};

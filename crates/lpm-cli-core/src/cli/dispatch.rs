@@ -2656,12 +2656,14 @@ async fn async_main(
                 key,
                 value,
                 set,
+                custom,
             } = args;
             commands::config::run(
                 action.as_deref(),
                 key.as_deref(),
                 value.as_deref(),
                 set.as_deref(),
+                custom,
                 cli.json,
             )
             .await

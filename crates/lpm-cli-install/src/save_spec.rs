@@ -205,7 +205,134 @@ pub struct SaveSpecDecision {
 /// Reject unknown protocols and source specifications that this CLI argument
 /// path cannot preserve. Supported local workspace requests remain explicit.
 pub fn parse_user_save_intent(spec: &str) -> Result<(String, UserSaveIntent), LpmError> {
+    reject_unsupported_cli_source_spec(spec)?;
     parse_save_intent(spec).map_err(SaveIntentError::into_usage)
+}
+
+fn reject_unsupported_cli_source_spec(spec: &str) -> Result<(), LpmError> {
+    let (candidate_name, version_token) = split_name_and_version_token(spec);
+    if version_token.is_some() && looks_like_registry_package_name(&candidate_name) {
+        return Ok(());
+    }
+
+    let redacted = lpm_resolver::spec_without_url_secrets(spec);
+    let sanitized = lpm_common::sanitize_terminal_inline(&redacted);
+    let is_windows_drive_path = spec.len() >= 3
+        && spec.as_bytes()[0].is_ascii_alphabetic()
+        && spec.as_bytes()[1] == b':'
+        && matches!(spec.as_bytes()[2], b'\\' | b'/');
+    let is_local_path = matches!(spec, "." | "..")
+        || spec.starts_with("./")
+        || spec.starts_with("../")
+        || spec.starts_with('/')
+        || spec.starts_with("~/")
+        || spec.starts_with(".\\")
+        || spec.starts_with("..\\")
+        || is_windows_drive_path
+        || spec.starts_with("file:")
+        || spec.starts_with("link:")
+        || spec.starts_with("portal:");
+    if is_local_path {
+        let manifest_spec = if spec.starts_with("file:")
+            || spec.starts_with("link:")
+            || spec.starts_with("portal:")
+        {
+            sanitized.as_ref().to_string()
+        } else {
+            format!("file:{sanitized}")
+        };
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!(
+                "local path '{sanitized}' cannot be passed directly to `lpm install`. \
+                 Add `\"<pkg>\": \"{manifest_spec}\"` to `dependencies` in package.json and run `lpm install`."
+            ),
+        });
+    }
+
+    let lower = spec.to_ascii_lowercase();
+    let is_http_url = lower.starts_with("http://") || lower.starts_with("https://");
+    let is_tarball = lower.ends_with(".tgz") || lower.ends_with(".tar.gz");
+    if is_http_url || is_tarball {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!(
+                "tarball or URL source '{sanitized}' cannot be passed directly to `lpm install`. \
+                 Add `\"<pkg>\": \"{sanitized}\"` to `dependencies` in package.json and run `lpm install`."
+            ),
+        });
+    }
+
+    let is_git_or_host = lower.starts_with("git+")
+        || lower.starts_with("git://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("github:")
+        || lower.starts_with("gitlab:")
+        || lower.starts_with("bitbucket:");
+    if is_git_or_host {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!(
+                "git source '{sanitized}' cannot be passed directly to `lpm install`. \
+                 Add `\"<pkg>\": \"{sanitized}\"` to `dependencies` in package.json and run `lpm install`."
+            ),
+        });
+    }
+
+    let is_unsupported_protocol = lower.starts_with("npm:")
+        || lower.starts_with("jsr:")
+        || lower.starts_with("catalog:")
+        || lower.starts_with("workspace:")
+        || lower.starts_with("patch:");
+    if is_unsupported_protocol {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!(
+                "source specifier '{sanitized}' cannot be passed directly to `lpm install`. \
+                 Declare it under `dependencies` in package.json and run `lpm install`."
+            ),
+        });
+    }
+
+    if !spec.starts_with('@') {
+        let before_version = spec.split('@').next().unwrap_or(spec);
+        if before_version.contains('/') || before_version.contains('\\') || before_version.contains(':')
+        {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message: format!(
+                    "'{sanitized}' is not a registry package name (it looks like a GitHub shorthand, path, or source specifier). \
+                     Add `\"<pkg>\": \"{sanitized}\"` to `dependencies` in package.json and run `lpm install`."
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn looks_like_registry_package_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.starts_with('.')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return false;
+        };
+        !scope.is_empty()
+            && !pkg.is_empty()
+            && !pkg.contains('/')
+            && !scope.starts_with('.')
+            && !pkg.starts_with('.')
+    } else {
+        !name.contains('/')
+    }
 }
 
 /// [`parse_user_save_intent`] for a spec that didn't come from the command
@@ -1154,5 +1281,33 @@ mod tests {
     fn save_prefix_parse_rejects_other_garbage() {
         assert!(SavePrefix::parse_value(">=").is_err());
         assert!(SavePrefix::parse_value("foo").is_err());
+    }
+
+    #[test]
+    fn cli_install_spec_rejects_local_paths_tarballs_urls_and_github_shorthands_before_network() {
+        for spec in [
+            "../lib",
+            "./lib",
+            "/abs/path/lib",
+            "file:../lib",
+            "link:../lib",
+            "./pkg.tgz",
+            "../pkg.tar.gz",
+            "owner/repo",
+            "owner/repo#main",
+            "github:owner/repo",
+            "git+https://github.com/owner/repo.git",
+            "https://example.com/pkg.tgz",
+            r"..\lib",
+            r"C:\path\to\lib",
+        ] {
+            let err = parse_user_save_intent(spec)
+                .expect_err(&format!("CLI spec '{spec}' must be rejected before registry lookup"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("package.json"),
+                "rejection for '{spec}' should explain how to declare it in package.json: {msg}"
+            );
+        }
     }
 }

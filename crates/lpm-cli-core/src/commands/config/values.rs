@@ -1,5 +1,153 @@
 use lpm_common::LpmError;
 
+const KNOWN_SCALAR_KEYS: &[&str] = &[
+    "save-prefix",
+    "save-exact",
+    "script-policy",
+    "triage-advisor",
+    "minimum-release-age-secs",
+    "release-age-policy",
+    "signatures",
+    "trust-policy",
+    "trust-policy-ignore-after-secs",
+    "block-exotic-subdeps",
+    "typosquat-guard",
+    "integrity",
+    "install-time-source-analysis",
+    "fetch-lpm-security-insights",
+    "engine-strict",
+    "runtime-auto-download",
+    "pm-on-fail",
+    "strict-peer-dependencies",
+    "auto-install-peers",
+    "audit-after-install",
+    "prefer-offline",
+    "verify-deps-before-run",
+    "resolution-mode",
+    "linker",
+    "workspace-concurrency",
+    "force-security-floor",
+    "allowNew",
+    "autoBuild",
+    "noSecuritySummary",
+    "noSkills",
+];
+
+const ALL_SUGGESTABLE_KEYS: &[&str] = &[
+    "save-prefix",
+    "save-exact",
+    "script-policy",
+    "triage-advisor",
+    "sandbox",
+    "sigstore",
+    "firewall",
+    "minimum-release-age-secs",
+    "minimum-release-age-exclude",
+    "release-age-policy",
+    "signatures",
+    "trust-policy",
+    "trust-policy-ignore-after-secs",
+    "trust-policy-exclude",
+    "block-exotic-subdeps",
+    "typosquat-guard",
+    "integrity",
+    "install-time-source-analysis",
+    "fetch-lpm-security-insights",
+    "skills.lpm-dev-packages",
+    "skills.other-packages",
+    "skills.security-provider",
+    "socket.firewall",
+    "engine-strict",
+    "runtime-auto-download",
+    "pm-on-fail",
+    "strict-peer-dependencies",
+    "auto-install-peers",
+    "audit-after-install",
+    "prefer-offline",
+    "verify-deps-before-run",
+    "resolution-mode",
+    "linker",
+    "workspace-concurrency",
+    "force-security-floor",
+];
+
+pub(super) fn validate_known_scalar_key(key: &str, allow_custom: bool) -> Result<(), LpmError> {
+    if allow_custom || KNOWN_SCALAR_KEYS.contains(&key) {
+        return Ok(());
+    }
+    if let Some(rest) = key.strip_prefix("custom.")
+        && !rest.is_empty()
+        && !rest.contains('.')
+    {
+        return Ok(());
+    }
+    if key == "registry" || (key.starts_with('@') && key.ends_with(":registry")) {
+        return Err(LpmError::Config(format!(
+            "unknown LPM config key `{key}`. Configure npm registries in `.npmrc` or via `NPM_CONFIG_REGISTRY` (or `LPM_REGISTRY`). Pass `--custom` to save an arbitrary custom key."
+        )));
+    }
+    if matches!(
+        key,
+        "cafile"
+            | "strict-ssl"
+            | "proxy"
+            | "https-proxy"
+            | "http-proxy"
+            | "noproxy"
+            | "no-proxy"
+            | "always-auth"
+            | "userconfig"
+            | "globalconfig"
+    ) {
+        return Err(LpmError::Config(format!(
+            "unknown LPM config key `{key}`. Configure this setting in `.npmrc` instead. Pass `--custom` to save an arbitrary custom key."
+        )));
+    }
+    if let Some(suggestion) = closest_known_key(key) {
+        return Err(LpmError::Config(format!(
+            "unknown LPM config key `{key}`. Did you mean `{suggestion}`? Pass `--custom` to save an arbitrary custom key."
+        )));
+    }
+    Err(LpmError::Config(format!(
+        "unknown LPM config key `{key}`. Run `lpm config list` to see known settings, or pass `--custom` to save an arbitrary custom key."
+    )))
+}
+
+fn closest_known_key(input: &str) -> Option<&'static str> {
+    let normalized = input.replace('_', "-").to_ascii_lowercase();
+    if let Some(&exact) = ALL_SUGGESTABLE_KEYS
+        .iter()
+        .find(|&&candidate| candidate.eq_ignore_ascii_case(&normalized))
+    {
+        return Some(exact);
+    }
+    let mut best: Option<(&'static str, usize)> = None;
+    for &candidate in ALL_SUGGESTABLE_KEYS {
+        let distance = edit_distance(&normalized, candidate);
+        let max_distance = if normalized.len() <= 5 { 2 } else { 3 };
+        if distance <= max_distance && best.is_none_or(|(_, best_dist)| distance < best_dist) {
+            best = Some((candidate, distance));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
 pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
     let valid = match key {
         "" => false,

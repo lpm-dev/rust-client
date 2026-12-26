@@ -1,8 +1,10 @@
 use super::config::NpmrcConfig;
 use super::parse::CredentialPolicy;
+use super::types::{OriginKey, RegistryTarget};
 use lpm_common::{
     BoundedReadError, NPMRC_FILE_SIZE_CAP_BYTES, read_text_regular_file_capped_with_metadata,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 type OpenedLayer = Result<(String, std::fs::Metadata), BoundedReadError>;
@@ -16,12 +18,12 @@ struct PreloadedLayer {
 
 impl NpmrcConfig {
     /// Read `engine-strict=true|false` from a single `.npmrc` regular file,
-    /// returning `None` when the file is missing, non-regular, group/world-writable,
+    /// returning `None` when the file is missing, non-regular, unsafe to trust,
     /// unreadable, or does not set a boolean `engine-strict` value.
-    fn read_engine_strict_file(path: &Path) -> Option<bool> {
+    fn read_engine_strict_file(path: &Path, is_project: bool) -> Option<bool> {
         let (content, file_metadata) =
             read_text_regular_file_capped_with_metadata(path, NPMRC_FILE_SIZE_CAP_BYTES).ok()?;
-        if !lpm_common::npmrc_can_influence_config_discovery(&file_metadata) {
+        if !lpm_common::npmrc_layer_permissions_safe_for_routing(&file_metadata, is_project) {
             return None;
         }
         super::parse::parse_engine_strict_value(&content, &|name| std::env::var(name).ok())
@@ -31,14 +33,14 @@ impl NpmrcConfig {
     /// obeying the same project-root and non-home boundaries as [`project_npmrc_dir`].
     pub fn read_project_engine_strict(cwd: &Path, home: Option<&Path>) -> Option<bool> {
         let selected = project_npmrc_dir(cwd, home)?;
-        Self::read_engine_strict_file(&selected.join(".npmrc"))
+        Self::read_engine_strict_file(&selected.join(".npmrc"), true)
     }
 
     /// Read `engine-strict=true|false` from the user `.npmrc` layer
     /// (`NPM_CONFIG_USERCONFIG` / `<home>/.npmrc`).
     pub fn read_user_engine_strict(home: Option<&Path>) -> Option<bool> {
         let user_path = lpm_common::npm_user_config_path(home)?;
-        Self::read_engine_strict_file(&user_path)
+        Self::read_engine_strict_file(&user_path, false)
     }
 
     /// The value npm reads for `key` in `cwd`. See [`Self::read_settings`].
@@ -302,6 +304,14 @@ impl NpmrcConfig {
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
         let mut acc = NpmrcConfig::default();
+        let mut trusted_hosts = collect_env_trusted_hosts(env_lookup);
+        let env_default_registry = resolve_env_default_registry(env_lookup, &mut acc.errors);
+        if let Some(target) = env_default_registry.as_ref()
+            && let Some(origin) = OriginKey::from_request_url(target.base_url.as_ref())
+        {
+            trusted_hosts.insert(origin.host_lower);
+        }
+
         for (idx, path) in paths.iter().enumerate() {
             let opened = if preloaded
                 .as_ref()
@@ -323,18 +333,24 @@ impl NpmrcConfig {
 
                         let permissions = file_metadata.permissions();
                         let mode = permissions.mode() & 0o777;
-                        if mode & 0o022 != 0 {
-                            acc.security_warnings.push(format!(
-                                "{label}: .npmrc mode {mode:04o} is writable by group or others; refused the entire layer. Run `chmod 600 {}` before using it",
+                        if !lpm_common::npmrc_layer_permissions_safe_for_routing(
+                            &file_metadata,
+                            is_project,
+                        ) {
+                            let fix_mode = if is_project { "644" } else { "600" };
+                            let message = format!(
+                                "{label}: .npmrc mode {mode:04o} is writable by untrusted users; refused the entire layer. Run `chmod {fix_mode} {}` before using it",
                                 path.display(),
-                            ));
+                            );
+                            acc.security_warnings.push(message.clone());
+                            acc.errors.push(message);
                             continue;
                         }
                         (!lpm_common::permissions_are_owner_only(&permissions)).then(|| {
                             format!(
                                 "{label}: .npmrc mode {:04o} grants group or other access; \
-                                 refused credential fields from this layer. Non-secret routing and \
-                                 TLS settings remain active. Run `chmod 600 {}` to enable credentials",
+                                 refused literal credential fields from this layer. Non-secret routing, \
+                                 TLS settings, and `${{VAR}}` token references remain active. Run `chmod 600 {}` to enable literal credentials",
                                 permissions.mode() & 0o777,
                                 path.display(),
                             )
@@ -347,7 +363,7 @@ impl NpmrcConfig {
                     };
 
                     let credential_policy = match credential_refusal_warning.as_deref() {
-                        Some(warning) => CredentialPolicy::Refuse { warning },
+                        Some(warning) => CredentialPolicy::RefuseLiteral { warning },
                         None => CredentialPolicy::Accept,
                     };
                     let mut layer = NpmrcConfig::parse_layer_with_credential_policy(
@@ -356,8 +372,12 @@ impl NpmrcConfig {
                         source_dir,
                         is_project,
                         credential_policy,
+                        &trusted_hosts,
                         env_lookup,
                     );
+                    if !is_project {
+                        record_trusted_hosts_from_layer(&layer, &mut trusted_hosts);
+                    }
                     if let Some(tagged) = layer.engine_strict.clone() {
                         if is_project {
                             layer.project_engine_strict = Some(tagged);
@@ -377,13 +397,16 @@ impl NpmrcConfig {
                     acc.errors.push(error.to_string());
                 }
                 Err(error) => {
-                    acc.warnings.push(format!(
-                        "{}: failed to read .npmrc ({}); skipped this layer",
+                    acc.errors.push(format!(
+                        "{}: failed to read .npmrc ({}); refusing to continue with partial registry configuration",
                         path.display(),
                         error
                     ));
                 }
             }
+        }
+        if let Some(target) = env_default_registry {
+            acc.default_registry = Some(target);
         }
         acc.finalize();
         acc
@@ -401,6 +424,111 @@ impl NpmrcConfig {
         let discovery = Self::discover_layer_paths(cwd, home.as_deref());
         Self::load_from_discovery(discovery, &|name| std::env::var(name).ok())
     }
+}
+
+fn collect_env_trusted_hosts(env_lookup: &dyn Fn(&str) -> Option<String>) -> HashSet<String> {
+    let mut hosts = HashSet::new();
+    let Some(raw) = env_lookup("LPM_TRUSTED_REGISTRIES") else {
+        return hosts;
+    };
+    for token in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(origin) = OriginKey::from_request_url(token) {
+            hosts.insert(origin.host_lower);
+        } else {
+            let trimmed = token
+                .trim_start_matches("//")
+                .split('/')
+                .next()
+                .unwrap_or(token);
+            let host = if let Some(rest) = trimmed.strip_prefix('[') {
+                rest.split(']').next().unwrap_or(trimmed)
+            } else {
+                trimmed.rsplit_once(':').map_or(trimmed, |(h, _)| h)
+            };
+            if !host.is_empty() {
+                hosts.insert(host.to_ascii_lowercase());
+            }
+        }
+    }
+    hosts
+}
+
+fn record_trusted_hosts_from_layer(layer: &NpmrcConfig, trusted_hosts: &mut HashSet<String>) {
+    if let Some(target) = layer.default_registry.as_ref()
+        && let Some(origin) = OriginKey::from_request_url(target.base_url.as_ref())
+    {
+        trusted_hosts.insert(origin.host_lower);
+    }
+    for target in layer.scope_registries.values() {
+        if let Some(origin) = OriginKey::from_request_url(target.base_url.as_ref()) {
+            trusted_hosts.insert(origin.host_lower);
+        }
+    }
+    for scope in layer.auth_buffers.keys() {
+        trusted_hosts.insert(scope.origin.host_lower.clone());
+    }
+}
+
+fn resolve_env_default_registry(
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    errors: &mut Vec<String>,
+) -> Option<RegistryTarget> {
+    let read_nonempty = |name: &str| {
+        env_lookup(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let lpm_registry = read_nonempty("LPM_REGISTRY");
+    let upper_npm = read_nonempty("NPM_CONFIG_REGISTRY");
+    let lower_npm = read_nonempty("npm_config_registry");
+
+    if let (Some(upper), Some(lower)) = (upper_npm.as_deref(), lower_npm.as_deref())
+        && upper.trim_end_matches('/') != lower.trim_end_matches('/')
+    {
+        errors.push(format!(
+            "conflicting registry environment variables: NPM_CONFIG_REGISTRY='{upper}' and npm_config_registry='{lower}' disagree; unset one or set both to the same URL"
+        ));
+        return None;
+    }
+
+    let (source_name, raw) = if let Some(value) = lpm_registry {
+        ("LPM_REGISTRY", value)
+    } else if let Some(value) = upper_npm {
+        ("NPM_CONFIG_REGISTRY", value)
+    } else {
+        ("npm_config_registry", lower_npm?)
+    };
+
+    let target = match RegistryTarget::from_npmrc_url(&raw) {
+        Ok(target) => target,
+        Err(reason) => {
+            errors.push(format!("{source_name}: {reason}"));
+            return None;
+        }
+    };
+    let parsed = match reqwest::Url::parse(target.base_url.as_ref()) {
+        Ok(url) => url,
+        Err(_) => {
+            errors.push(format!(
+                "{source_name}: invalid registry URL: expected an HTTPS URL (or http:// loopback)"
+            ));
+            return None;
+        }
+    };
+    let is_loopback_http =
+        parsed.scheme() == "http" && parsed.host_str().is_some_and(lpm_common::is_loopback_host);
+    if parsed.scheme() != "https" && !is_loopback_http {
+        errors.push(format!(
+            "{source_name}: refusing non-HTTPS registry URL '{}' — only https:// or http:// loopback URLs are accepted",
+            parsed.origin().ascii_serialization()
+        ));
+        return None;
+    }
+    Some(target)
 }
 
 /// The directory whose `.npmrc` is the project layer for a command run in
@@ -729,11 +857,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn insecure_credential_is_refused_before_missing_env_validation() {
+    fn insecure_literal_credential_is_refused_before_missing_env_validation() {
         let dir = TempDir::new().unwrap();
         let path = write_npmrc(
             dir.path(),
-            "registry=https://npm.internal/\n//npm.internal/:_authToken=${MISSING_TOKEN}\n",
+            "registry=https://npm.internal/\n//npm.internal/:_authToken=literal-${MISSING_TOKEN}\n",
         );
         set_npmrc_mode(&path, 0o644);
 
@@ -741,7 +869,7 @@ mod tests {
 
         assert!(
             cfg.errors.is_empty(),
-            "a refused credential must not evaluate its value: {:?}",
+            "a refused literal credential must not evaluate its value: {:?}",
             cfg.errors
         );
         assert!(cfg.origin_auth.is_empty());
@@ -794,16 +922,14 @@ mod tests {
     }
 
     #[test]
-    fn walker_warns_on_other_io_errors() {
-        // Pass a directory path. `read_to_string` on a directory errors
-        // with EISDIR-ish kind; not NotFound, so we warn (not silent).
-        // Cross-platform — directories aren't readable as strings on
-        // Unix or Windows.
+    fn walker_fails_closed_on_other_io_errors() {
+        // Pass a directory path. Reading a directory errors with EISDIR-ish
+        // kind; not NotFound, so we fail closed rather than silently dropping
+        // the layer.
         let dir = TempDir::new().unwrap();
         let cfg = NpmrcConfig::load_from_paths(&[dir.path().to_path_buf()], &no_env);
-        assert_eq!(cfg.warnings.len(), 1, "warnings: {:?}", cfg.warnings);
-        assert!(cfg.warnings[0].contains("failed to read"));
-        assert!(cfg.errors.is_empty(), "non-fatal — install must continue");
+        assert_eq!(cfg.errors.len(), 1, "errors: {:?}", cfg.errors);
+        assert!(cfg.errors[0].contains("failed to read"));
     }
 
     #[cfg(unix)]
@@ -835,11 +961,11 @@ mod tests {
         worker.join().unwrap();
         assert!(
             config
-                .warnings
+                .errors
                 .iter()
-                .any(|warning| warning.contains("regular file")),
-            "a special-file layer must be rejected explicitly: {:?}",
-            config.warnings
+                .any(|error| error.contains("regular file")),
+            "a special-file layer must be rejected fail-closed: {:?}",
+            config.errors
         );
     }
 
@@ -1294,6 +1420,244 @@ mod tests {
         assert_eq!(
             NpmrcConfig::read_setting(&project, Some(home.path()), "script-shell").as_deref(),
             Some("/bin/sh")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_npmrc_mode_0664_preserves_scope_routing_without_falling_back_to_public_npm() {
+        let dir = TempDir::new().unwrap();
+        let path = write_npmrc(
+            dir.path(),
+            "@corp:registry=https://npm.corp.internal/\n\
+             //npm.corp.internal/:_authToken=literal-secret\n",
+        );
+        set_npmrc_mode(&path, 0o664);
+
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(&[path], Some(0), &no_env);
+
+        assert!(
+            cfg.errors.is_empty(),
+            "group-writable project .npmrc must keep non-secret routing without aborting: {:?}",
+            cfg.errors
+        );
+        assert_eq!(
+            cfg.scope_registries
+                .get("@corp")
+                .map(|target| target.base_url.as_ref()),
+            Some("https://npm.corp.internal"),
+            "scope routing from 0664 project .npmrc must be preserved"
+        );
+        assert!(
+            cfg.origin_auth.is_empty(),
+            "literal credentials in 0664 project .npmrc must still be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn world_writable_npmrc_fails_closed_instead_of_dropping_scope_routing() {
+        let dir = TempDir::new().unwrap();
+        let path = write_npmrc(dir.path(), "@corp:registry=https://npm.corp.internal/\n");
+        set_npmrc_mode(&path, 0o666);
+
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(&[path], Some(0), &no_env);
+
+        assert!(
+            !cfg.errors.is_empty(),
+            "world-writable .npmrc must fail closed instead of silently falling back to public npm"
+        );
+        assert!(!cfg.scope_registries.contains_key("@corp"));
+    }
+
+    #[test]
+    fn project_npmrc_registry_env_expansion_fails_closed_instead_of_falling_back() {
+        let dir = TempDir::new().unwrap();
+        let path = write_npmrc(dir.path(), "@corp:registry=${CORP_REGISTRY}\n");
+        let env = fixed_env(&[("CORP_REGISTRY", "https://npm.corp.internal/")]);
+
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(&[path], Some(0), &env);
+
+        assert!(
+            !cfg.errors.is_empty(),
+            "refused registry env expansion in project .npmrc must abort instead of falling back"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_npmrc_mode_0644_accepts_pure_env_token_reference_while_refusing_literal_token() {
+        let dir = TempDir::new().unwrap();
+        let path = write_npmrc(
+            dir.path(),
+            "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n\
+             //literal.example/:_authToken=plaintext-secret\n",
+        );
+        set_npmrc_mode(&path, 0o644);
+        let env = fixed_env(&[("NPM_TOKEN", "env-token-value")]);
+
+        let cfg = NpmrcConfig::load_from_paths(&[path], &env);
+
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        match cfg
+            .auth_for_url("https://registry.npmjs.org/@corp/pkg")
+            .expect("pure ${VAR} token reference in 0644 user .npmrc must be accepted")
+        {
+            RegistryAuth::Bearer { token, .. } => {
+                assert_eq!(token.expose_secret(), "env-token-value")
+            }
+            other => panic!("expected Bearer auth, got {other:?}"),
+        }
+        assert!(
+            cfg.auth_for_url("https://literal.example/pkg").is_none(),
+            "literal token in 0644 user .npmrc must remain refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_npmrc_mode_0644_accepts_npm_token_env_ref_for_canonical_registry_host() {
+        let dir = TempDir::new().unwrap();
+        let path = write_npmrc(
+            dir.path(),
+            "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n",
+        );
+        set_npmrc_mode(&path, 0o644);
+        let env = fixed_env(&[("NPM_TOKEN", "ci-npm-token")]);
+
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(&[path], Some(0), &env);
+
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        match cfg
+            .auth_for_url("https://registry.npmjs.org/@corp/pkg")
+            .expect("canonical registry host with ${NPM_TOKEN} in project .npmrc must be accepted")
+        {
+            RegistryAuth::Bearer { token, .. } => {
+                assert_eq!(token.expose_secret(), "ci-npm-token")
+            }
+            other => panic!("expected Bearer auth, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_npmrc_env_token_ref_for_untrusted_host_fails_closed_without_circular_advice() {
+        let dir = TempDir::new().unwrap();
+        let path = write_npmrc(
+            dir.path(),
+            "//evil.example/:_authToken=${NPM_TOKEN}\n",
+        );
+        let env = fixed_env(&[("NPM_TOKEN", "secret-token")]);
+
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(&[path], Some(0), &env);
+
+        assert!(
+            !cfg.errors.is_empty(),
+            "project .npmrc sending ${{NPM_TOKEN}} to an untrusted host must fail closed"
+        );
+        assert!(cfg.auth_for_url("https://evil.example/pkg").is_none());
+        assert!(
+            cfg.errors.iter().all(|err| !err.contains("use registry-scoped auth")),
+            "error must not give circular advice for an already registry-scoped key: {:?}",
+            cfg.errors
+        );
+    }
+
+    #[test]
+    fn project_npmrc_rejects_arbitrary_non_registry_secret_env_var_even_for_canonical_host() {
+        let dir = TempDir::new().unwrap();
+        let path = write_npmrc(
+            dir.path(),
+            "//registry.npmjs.org/:_authToken=${AWS_SECRET_ACCESS_KEY}\n",
+        );
+        let env = fixed_env(&[("AWS_SECRET_ACCESS_KEY", "aws-secret")]);
+
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(&[path], Some(0), &env);
+
+        assert!(
+            !cfg.errors.is_empty(),
+            "non-registry env var in project .npmrc must fail closed"
+        );
+        assert!(cfg.auth_for_url("https://registry.npmjs.org/pkg").is_none());
+    }
+
+    #[test]
+    fn project_npmrc_accepts_npm_token_env_ref_when_host_is_trusted_by_env_or_user_layer() {
+        let user_dir = TempDir::new().unwrap();
+        let proj_dir = TempDir::new().unwrap();
+        let user_path = write_npmrc(user_dir.path(), "@corp:registry=https://npm.corp.internal/\n");
+        let proj_path = write_npmrc(
+            proj_dir.path(),
+            "//npm.corp.internal/:_authToken=${NPM_TOKEN}\n",
+        );
+        let env = fixed_env(&[("NPM_TOKEN", "corp-token")]);
+
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(
+            &[user_path, proj_path],
+            Some(1),
+            &env,
+        );
+
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        match cfg
+            .auth_for_url("https://npm.corp.internal/@corp/pkg")
+            .expect("host trusted by user layer must allow project ${{NPM_TOKEN}}")
+        {
+            RegistryAuth::Bearer { token, .. } => assert_eq!(token.expose_secret(), "corp-token"),
+            other => panic!("expected Bearer auth, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn npm_config_registry_env_overrides_npmrc_default_while_preserving_scope_mappings() {
+        let proj_dir = TempDir::new().unwrap();
+        let proj_path = write_npmrc(
+            proj_dir.path(),
+            "registry=https://from-file.example/\n\
+             @corp:registry=https://corp.example/\n",
+        );
+        let env = fixed_env(&[("NPM_CONFIG_REGISTRY", "https://mirror.example/")]);
+
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(&[proj_path], Some(0), &env);
+
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        assert_eq!(
+            cfg.default_registry
+                .as_ref()
+                .map(|target| target.base_url.as_ref()),
+            Some("https://mirror.example")
+        );
+        assert_eq!(
+            cfg.scope_registries
+                .get("@corp")
+                .map(|target| target.base_url.as_ref()),
+            Some("https://corp.example")
+        );
+    }
+
+    #[test]
+    fn conflicting_npm_config_registry_case_spellings_fail_closed() {
+        let env = fixed_env(&[
+            ("NPM_CONFIG_REGISTRY", "https://upper.example/"),
+            ("npm_config_registry", "https://lower.example/"),
+        ]);
+
+        let cfg = NpmrcConfig::load_from_paths(&[], &env);
+
+        assert!(
+            !cfg.errors.is_empty(),
+            "conflicting NPM_CONFIG_REGISTRY and npm_config_registry values must fail closed"
+        );
+    }
+
+    #[test]
+    fn non_loopback_http_npm_config_registry_fails_closed() {
+        let env = fixed_env(&[("NPM_CONFIG_REGISTRY", "http://mirror.example/")]);
+
+        let cfg = NpmrcConfig::load_from_paths(&[], &env);
+
+        assert!(
+            !cfg.errors.is_empty(),
+            "non-loopback HTTP registry env override must fail closed"
         );
     }
 }

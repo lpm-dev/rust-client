@@ -15,6 +15,7 @@ fn tmp_config() -> (TempDir, std::path::PathBuf, crate::test_env::ScopedEnv) {
     let dir = TempDir::new().expect("tempdir");
     let security_dir = dir.path().join("security");
     let env = crate::test_env::ScopedEnv::set([
+        ("LPM_HOME", dir.path().as_os_str().to_owned()),
         ("LPM_SECURITY_DIR", security_dir.as_os_str().to_owned()),
         (
             "LPM_SECURITY_POLICY_PATH",
@@ -1645,10 +1646,86 @@ fn every_alias_takes_the_arguments_its_action_takes() {
         );
         for (key, value) in [(None, None), (Some("k"), None), (Some("k"), Some("v"))] {
             assert_eq!(
-                validate_action_arguments(Some(alias), key, value, None).is_ok(),
-                validate_action_arguments(Some(action), key, value, None).is_ok(),
+                validate_action_arguments(Some(alias), key, value, None, false).is_ok(),
+                validate_action_arguments(Some(action), key, value, None, false).is_ok(),
                 "{alias} with {key:?} {value:?}"
             );
         }
     }
+}
+
+#[tokio::test]
+async fn config_set_rejects_unknown_key_registry_with_npmrc_pointer() {
+    let (_dir, _path, _env) = tmp_config();
+    let err = run(
+        Some("set"),
+        Some("registry"),
+        Some("https://mirror.example/"),
+        None,
+        false,
+        false,
+    )
+    .await
+    .expect_err("setting unknown key `registry` must fail closed");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(".npmrc") && msg.contains("NPM_CONFIG_REGISTRY"),
+        "error should point users to .npmrc and NPM_CONFIG_REGISTRY: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn config_set_rejects_misspelled_key_with_closest_known_suggestion() {
+    let (_dir, _path, _env) = tmp_config();
+    let err = run(
+        Some("set"),
+        Some("linkr"),
+        Some("isolated"),
+        None,
+        false,
+        false,
+    )
+    .await
+    .expect_err("setting misspelled key `linkr` must fail closed");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("linker"),
+        "error should suggest the closest known key `linker`: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn config_set_accepts_unknown_key_with_custom_flag_or_custom_prefix() {
+    let (_dir, path, _env) = tmp_config();
+    run(
+        Some("set"),
+        Some("my-team-key"),
+        Some("alpha"),
+        None,
+        true,
+        false,
+    )
+    .await
+    .expect("--custom must allow arbitrary top-level keys");
+    run(
+        Some("set"),
+        Some("custom.team_flag"),
+        Some("beta"),
+        None,
+        false,
+        false,
+    )
+    .await
+    .expect("custom.<key> must be accepted without --custom");
+
+    let cfg = read_config(&path).unwrap();
+    assert_eq!(
+        config_value_at_path(cfg.as_table().unwrap(), "my-team-key").and_then(toml::Value::as_str),
+        Some("alpha")
+    );
+    assert_eq!(
+        config_value_at_path(cfg.as_table().unwrap(), "custom.team_flag")
+            .and_then(toml::Value::as_str),
+        Some("beta")
+    );
 }
