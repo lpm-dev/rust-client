@@ -54,8 +54,9 @@ pub use control::{serve_control_default, serve_control_default_with_options};
 pub use error::ProxyError;
 pub use host::{canonical_host, canonical_host_from_header};
 pub use http::{
-    FrontendUpstream, HttpProxyHandle, HttpProxyState, start_http_frontend_on_listener,
-    start_http_frontend_on_listener_with_upstream, start_http_proxy, start_http_proxy_on_listener,
+    FrontendUpstream, HttpProxyHandle, HttpProxyState, start_http_bridge_on_listener,
+    start_http_frontend_on_listener, start_http_frontend_on_listener_with_upstream,
+    start_http_proxy, start_http_proxy_on_listener,
 };
 #[cfg(windows)]
 pub use paths::proxy_pipe_names_from_env;

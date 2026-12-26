@@ -22,7 +22,7 @@
 //! `<LPM root>/relay-pin` file from earlier versions is still consulted —
 //! see [`tofu_pin_path_for_host`] and [`legacy_tofu_pin_path`].
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Resolve the WebSocket relay URL the CLI should connect to.
 ///
@@ -177,37 +177,6 @@ fn read_relay_url_from_config(path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())?;
     Some(trimmed.to_string())
 }
-
-/// Path to the per-host TOFU pin file (`<LPM root>/relay-pins/<host>`).
-///
-/// `host` is the relay's hostname (e.g. `relay.lpm.fyi`) — the same
-/// value rustls passes the certificate verifier as `ServerName`. Pin
-/// storage is keyed by host so multiple relays (regional endpoints,
-/// staging, local dev) can each have their own pin without colliding,
-/// and so re-pointing the CLI at a new relay never silently inherits
-/// a pin for a different server.
-pub fn tofu_pin_path_for_host(host: &str) -> Option<PathBuf> {
-    let root = lpm_common::LpmRoot::from_env().ok()?;
-    Some(root.root().join("relay-pins").join(host))
-}
-
-/// Path to the legacy single-file TOFU pin (`<LPM root>/relay-pin`).
-///
-/// Earlier versions stored exactly one pin globally, regardless of which
-/// relay the CLI was connecting to. New installations only write to the
-/// per-host layout, but we still consult this path on the
-/// canonically-default relay (`relay.lpm.fyi`) to avoid forcing every
-/// existing user to delete their pin file when they upgrade.
-pub fn legacy_tofu_pin_path() -> Option<PathBuf> {
-    let root = lpm_common::LpmRoot::from_env().ok()?;
-    Some(root.root().join("relay-pin"))
-}
-
-/// Hostname of the canonical default relay
-/// (`wss://relay.lpm.fyi/connect`). The legacy `<LPM root>/relay-pin` file
-/// is treated as a pin for this host only — connecting to any other
-/// host always uses the per-host layout.
-pub const DEFAULT_RELAY_HOST: &str = "relay.lpm.fyi";
 
 #[cfg(test)]
 mod tests {
@@ -387,70 +356,6 @@ mod tests {
             std::env::remove_var("HOME");
         }
         assert_eq!(got, crate::DEFAULT_RELAY_URL);
-    }
-
-    /// Per-host pin path is rooted under `~/.lpm/relay-pins/`. The host
-    /// segment is preserved verbatim — pin files are 1:1 with the
-    /// hostname rustls verified.
-    #[test]
-    fn per_host_pin_path_layout() {
-        let _g = crate::test_env_lock();
-        let home = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("HOME", home.path());
-        }
-        let path = tofu_pin_path_for_host("relay.lpm.fyi").unwrap();
-        unsafe {
-            std::env::remove_var("HOME");
-        }
-        assert!(
-            path.ends_with(Path::new(".lpm/relay-pins/relay.lpm.fyi")),
-            "unexpected pin path layout: {}",
-            path.display()
-        );
-    }
-
-    #[test]
-    fn pin_paths_use_lpm_home_override() {
-        let _g = crate::test_env_lock();
-        let lpm_home = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("LPM_HOME", lpm_home.path());
-            std::env::set_var("HOME", home.path());
-        }
-        let per_host = tofu_pin_path_for_host("relay.lpm.fyi").unwrap();
-        let legacy = legacy_tofu_pin_path().unwrap();
-        unsafe {
-            std::env::remove_var("LPM_HOME");
-            std::env::remove_var("HOME");
-        }
-
-        assert_eq!(
-            per_host,
-            lpm_home.path().join("relay-pins").join("relay.lpm.fyi")
-        );
-        assert_eq!(legacy, lpm_home.path().join("relay-pin"));
-    }
-
-    /// The legacy filename remains `relay-pin` at the LPM root so existing
-    /// installs keep working.
-    #[test]
-    fn legacy_pin_path_unchanged() {
-        let _g = crate::test_env_lock();
-        let home = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("HOME", home.path());
-        }
-        let path = legacy_tofu_pin_path().unwrap();
-        unsafe {
-            std::env::remove_var("HOME");
-        }
-        assert!(
-            path.ends_with(Path::new(".lpm/relay-pin")),
-            "legacy path must not regress: {}",
-            path.display()
-        );
     }
 
     /// M8 — `wss://` overrides on any host are accepted (legitimate

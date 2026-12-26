@@ -42,6 +42,7 @@ pub struct HttpProxyState {
         axum::body::Body,
     >,
     forwarded_proto: &'static str,
+    preserve_forwarded_headers: bool,
     fallback_upstream: Option<FrontendUpstream>,
     upstream_header_timeout: Duration,
     upgrade_capacity: Arc<tokio::sync::Semaphore>,
@@ -68,6 +69,7 @@ impl HttpProxyState {
             )
             .build(connector),
             forwarded_proto,
+            preserve_forwarded_headers: false,
             fallback_upstream: None,
             upstream_header_timeout: Duration::from_secs(10),
             upgrade_capacity: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -86,6 +88,11 @@ impl HttpProxyState {
 
     pub(crate) fn with_shutdown(mut self, shutdown: tokio::sync::watch::Sender<bool>) -> Self {
         self.shutdown = shutdown;
+        self
+    }
+
+    pub(crate) fn with_preserve_forwarded_headers(mut self, preserve: bool) -> Self {
+        self.preserve_forwarded_headers = preserve;
         self
     }
 
@@ -213,6 +220,37 @@ pub fn start_http_frontend_on_listener(
     upstream: lpm_common::LocalTarget,
 ) -> Result<HttpProxyHandle, ProxyError> {
     start_http_frontend_on_listener_with_upstream(listener, FrontendUpstream::new(upstream)?)
+}
+
+/// Start an internal loopback bridge on an already-bound listener behind LPM's
+/// own local-domain proxy daemon. Preserves `X-Forwarded-Host`,
+/// `X-Forwarded-Proto`, and `X-Forwarded-For` set by the outer proxy hop so
+/// upstream frameworks (e.g. Next.js Server Actions) see the original public
+/// host and scheme instead of the ephemeral bridge address.
+pub fn start_http_bridge_on_listener(
+    listener: tokio::net::TcpListener,
+    upstream: lpm_common::LocalTarget,
+) -> Result<HttpProxyHandle, ProxyError> {
+    let upstream = FrontendUpstream::new(upstream)?;
+    let addr = listener
+        .local_addr()
+        .map_err(|err| ProxyError::Http(format!("read HTTP bridge bind addr: {err}")))?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let state = HttpProxyState::for_upstream(upstream.clone(), "http")
+        .with_preserve_forwarded_headers(true)
+        .with_shutdown(shutdown_tx.clone());
+
+    tokio::spawn(run_http_listener(
+        listener,
+        HttpFrontendState::Proxy(Arc::new(state)),
+        shutdown_rx,
+    ));
+
+    Ok(HttpProxyHandle {
+        addr,
+        shutdown: Some(shutdown_tx),
+        upstream: Some(upstream),
+    })
 }
 
 pub fn start_http_frontend_on_listener_with_upstream(
@@ -517,16 +555,17 @@ pub(crate) async fn proxy_http_request_inner(
     let host_val = axum::http::HeaderValue::try_from(upstream.authority()).map_err(|_| {
         (StatusCode::BAD_GATEWAY, "failed to build upstream request").into_response()
     })?;
-    let forwarded_host_val = axum::http::HeaderValue::try_from(host_header).map_err(|_| {
-        (StatusCode::BAD_GATEWAY, "failed to build upstream request").into_response()
-    })?;
+    let (effective_for, effective_host, effective_proto) = resolve_forwarded_headers(
+        &parts.headers,
+        state.preserve_forwarded_headers,
+        forwarded_for,
+        &host_header,
+        state.forwarded_proto,
+    )?;
     forward_headers.append(header::HOST, host_val);
-    forward_headers.append("x-forwarded-for", forwarded_for);
-    forward_headers.append("x-forwarded-host", forwarded_host_val);
-    forward_headers.append(
-        "x-forwarded-proto",
-        axum::http::HeaderValue::from_static(state.forwarded_proto),
-    );
+    forward_headers.append("x-forwarded-for", effective_for);
+    forward_headers.append("x-forwarded-host", effective_host);
+    forward_headers.append("x-forwarded-proto", effective_proto);
 
     let mut upstream_request = axum::http::Request::builder()
         .method(method)
@@ -625,13 +664,20 @@ async fn proxy_upgrade_request(
             upstream_builder = upstream_builder.header(name, value);
         }
     }
+    let (effective_for, effective_host, effective_proto) = resolve_forwarded_headers(
+        request.headers(),
+        state.preserve_forwarded_headers,
+        forwarded_for,
+        &host_header,
+        state.forwarded_proto,
+    )?;
     upstream_builder = upstream_builder
         .header(header::HOST, upstream.authority())
         .header(header::CONNECTION, "upgrade")
         .header(header::UPGRADE, requested_upgrade.clone())
-        .header("x-forwarded-for", forwarded_for)
-        .header("x-forwarded-host", host_header)
-        .header("x-forwarded-proto", state.forwarded_proto);
+        .header("x-forwarded-for", effective_for)
+        .header("x-forwarded-host", effective_host)
+        .header("x-forwarded-proto", effective_proto);
     let upstream_request = upstream_builder.body(Body::empty()).map_err(|_| {
         (
             StatusCode::BAD_GATEWAY,
@@ -812,6 +858,65 @@ fn is_forwardable_http_header(name: &str) -> bool {
 #[inline]
 fn is_forwardable_request_header(name: &str) -> bool {
     is_forwardable_http_header(name) && !is_forwarding_identity_header(name)
+}
+
+#[allow(clippy::result_large_err)]
+fn resolve_forwarded_headers(
+    incoming: &axum::http::HeaderMap,
+    preserve_incoming: bool,
+    fallback_for: axum::http::HeaderValue,
+    fallback_host: &str,
+    fallback_proto: &'static str,
+) -> Result<
+    (
+        axum::http::HeaderValue,
+        axum::http::HeaderValue,
+        axum::http::HeaderValue,
+    ),
+    axum::response::Response,
+> {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if preserve_incoming {
+        let forwarded_for = incoming
+            .get("x-forwarded-for")
+            .filter(|v| v.to_str().is_ok_and(|s| !s.trim().is_empty()))
+            .cloned()
+            .unwrap_or(fallback_for);
+        let forwarded_host = match incoming
+            .get("x-forwarded-host")
+            .filter(|v| v.to_str().is_ok_and(|s| !s.trim().is_empty()))
+        {
+            Some(v) => v.clone(),
+            None => axum::http::HeaderValue::try_from(fallback_host).map_err(|_| {
+                (StatusCode::BAD_GATEWAY, "failed to build upstream request").into_response()
+            })?,
+        };
+        let forwarded_proto = match incoming
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+        {
+            Some(p) if p.eq_ignore_ascii_case("https") => {
+                axum::http::HeaderValue::from_static("https")
+            }
+            Some(p) if p.eq_ignore_ascii_case("http") => {
+                axum::http::HeaderValue::from_static("http")
+            }
+            _ => axum::http::HeaderValue::from_static(fallback_proto),
+        };
+        return Ok((forwarded_for, forwarded_host, forwarded_proto));
+    }
+
+    let forwarded_host = axum::http::HeaderValue::try_from(fallback_host).map_err(|_| {
+        (StatusCode::BAD_GATEWAY, "failed to build upstream request").into_response()
+    })?;
+    Ok((
+        fallback_for,
+        forwarded_host,
+        axum::http::HeaderValue::from_static(fallback_proto),
+    ))
 }
 
 #[inline]

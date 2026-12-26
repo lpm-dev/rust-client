@@ -1292,6 +1292,7 @@ fn primary_service_name(
     service_graph::primary_service_name(services).map_err(LpmError::Dev)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assign_service_ports(
     project_dir: &Path,
     active_services: &HashMap<String, ServiceConfig>,
@@ -1300,6 +1301,7 @@ fn assign_service_ports(
     primary_command_port: Option<u16>,
     manage_primary_endpoint: bool,
     reserved_frontend_port: Option<u16>,
+    service_env_ports: &HashMap<String, u16>,
 ) -> Result<AssignedServicePorts, LpmError> {
     let port_overrides = port_allocation.read_overrides(project_dir);
     let configured_primary = primary_service_name(active_services)?;
@@ -1327,10 +1329,12 @@ fn assign_service_ports(
         }
         let cli_port = is_primary.then_some(primary_port).flatten();
         let command_port = is_primary.then_some(primary_command_port).flatten();
+        let env_port = service_env_ports.get(name).copied();
         let requested_port = cli_port
             .or_else(|| port_overrides.get(name).copied())
             .or(config.port)
-            .or(command_port);
+            .or(command_port)
+            .or(env_port);
         let Some(port) =
             requested_port.or_else(|| needs_managed_port.then_some(HOST_ONLY_DEFAULT_PORT_START))
         else {
@@ -1469,6 +1473,33 @@ pub fn run_services_with_config(
     // Topological sort
     let groups = service_graph::topological_sort(&active_services).map_err(LpmError::Dev)?;
 
+    let env_scope = crate::env_access::EnvAccessScope::current_or_new();
+    let _env_scope_binding = env_scope.bind();
+    let loaded = crate::script::resolve_and_load_env_with_schema_validation(
+        project_dir,
+        "dev",
+        options.env_mode.as_deref(),
+        config,
+        false,
+        crate::dotenv::OverridePolicy::Apply,
+    )?;
+    let _mask_guard = loaded.activate_masking();
+
+    let mut base_service_envs = HashMap::with_capacity(active_services.len());
+    let mut service_env_ports = HashMap::new();
+    for (name, service) in active_services.iter() {
+        let env = loaded.layers.compose_service(&service.env)?;
+        if let Some(port) = env
+            .vars()
+            .get("PORT")
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+        {
+            service_env_ports.insert(name.clone(), port);
+        }
+        base_service_envs.insert(name.clone(), env);
+    }
+
     let mut port_allocation = ports::acquire_port_allocation()?;
     let AssignedServicePorts {
         port_map,
@@ -1482,6 +1513,7 @@ pub fn run_services_with_config(
         options.primary_command_port,
         options.manage_primary_endpoint,
         options.reserved_frontend_port,
+        &service_env_ports,
     )?;
     drop(port_allocation);
     let _port_leases = port_leases;
@@ -1495,17 +1527,6 @@ pub fn run_services_with_config(
     let cross_env =
         ports::build_cross_service_env(active_services.keys(), &port_map, options.https);
 
-    let env_scope = crate::env_access::EnvAccessScope::current_or_new();
-    let _env_scope_binding = env_scope.bind();
-    let loaded = crate::script::resolve_and_load_env_with_schema_validation(
-        project_dir,
-        "dev",
-        options.env_mode.as_deref(),
-        config,
-        false,
-        crate::dotenv::OverridePolicy::Apply,
-    )?;
-    let _mask_guard = loaded.activate_masking();
     let validate_schema = !crate::script::should_skip_env_validation();
     let validator = config
         .filter(|_| validate_schema)
@@ -1513,8 +1534,10 @@ pub fn run_services_with_config(
         .map(lpm_env::EnvValidator::new);
     let mut service_paths = HashMap::with_capacity(active_services.len());
     let mut service_envs = HashMap::with_capacity(active_services.len());
-    for (name, service) in active_services.iter() {
-        let mut env = loaded.layers.compose_service(&service.env)?;
+    for name in active_services.keys() {
+        let mut env = base_service_envs.remove(name).ok_or_else(|| {
+            LpmError::Internal(format!("missing composed environment for service '{name}'"))
+        })?;
         if let Some(peer_env) = cross_env.get(name) {
             env.merge_runtime(peer_env)?;
         }
@@ -4525,6 +4548,7 @@ mod tests {
             None,
             false,
             None,
+            &HashMap::new(),
         )
         .unwrap();
         assert!(assigned.port_map.is_empty());
@@ -4836,6 +4860,7 @@ mod tests {
                 None,
                 false,
                 None,
+                &HashMap::new(),
             )
             .unwrap();
 
@@ -4876,6 +4901,7 @@ mod tests {
             None,
             false,
             None,
+            &HashMap::new(),
         )
         .unwrap();
 
@@ -4914,6 +4940,7 @@ mod tests {
             primary_command_port,
             true,
             None,
+            &HashMap::new(),
         )
         .unwrap();
 
@@ -4950,6 +4977,7 @@ mod tests {
             None,
             true,
             None,
+            &HashMap::new(),
         )
         .unwrap();
 
@@ -4983,11 +5011,54 @@ mod tests {
             None,
             true,
             None,
+            &HashMap::new(),
         )
         .unwrap();
 
         assert!(assigned_ports.port_map.contains_key("web"));
         assert!(!assigned_ports.port_map.contains_key("api"));
+    }
+
+    #[test]
+    fn assign_service_ports_honors_service_env_port_when_no_explicit_port_is_configured() {
+        for _ in 0..8 {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let env_port = listener.local_addr().unwrap().port();
+            drop(listener);
+
+            let mut services = HashMap::new();
+            services.insert(
+                "web".to_string(),
+                ServiceConfig {
+                    command: "true".to_string(),
+                    primary: true,
+                    ..Default::default()
+                },
+            );
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut allocation = ports::PortAllocation::acquire_for_root_and_lease_dir(
+                lpm_common::LpmRoot::from_dir(dir.path().join(".lpm")),
+                dir.path().join("port-leases"),
+            )
+            .unwrap();
+            let service_env_ports = HashMap::from([("web".to_string(), env_port)]);
+            let assigned = assign_service_ports(
+                dir.path(),
+                &services,
+                &mut allocation,
+                None,
+                None,
+                true,
+                None,
+                &service_env_ports,
+            )
+            .unwrap();
+            if assigned.port_map.get("web") == Some(&env_port) {
+                assert!(assigned.reassignments.is_empty());
+                return;
+            }
+        }
+        panic!("the allocator moved an available env PORT eight times");
     }
 
     #[test]

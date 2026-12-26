@@ -2199,6 +2199,50 @@ async fn http_proxy_routes_registered_host_to_upstream() {
 }
 
 #[tokio::test]
+async fn http_bridge_preserves_outer_proxy_forwarded_headers_while_frontend_strips_them() {
+    let upstream_port = spawn_echo_upstream().await;
+    let upstream = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, upstream_port);
+
+    let bridge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bridge = start_http_bridge_on_listener(bridge_listener, upstream.clone()).unwrap();
+    let bridge_response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/action", bridge.port()))
+        .header("host", format!("127.0.0.1:{}", bridge.port()))
+        .header("x-forwarded-host", "app.localhost:44710")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", "127.0.0.1")
+        .body("form")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bridge_response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        bridge_response.text().await.unwrap(),
+        "POST /action form host=app.localhost:44710 proto=https for=127.0.0.1"
+    );
+    bridge.shutdown();
+
+    let frontend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let frontend = start_http_frontend_on_listener(frontend_listener, upstream).unwrap();
+    let frontend_response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/action", frontend.port()))
+        .header("host", format!("127.0.0.1:{}", frontend.port()))
+        .header("x-forwarded-host", "spoofed.localhost")
+        .header("x-forwarded-proto", "https")
+        .body("form")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frontend_response.status(), reqwest::StatusCode::OK);
+    let frontend_body = frontend_response.text().await.unwrap();
+    assert!(
+        frontend_body.contains(&format!("host=127.0.0.1:{} proto=http", frontend.port())),
+        "public frontend must strip untrusted forwarded headers: {frontend_body}"
+    );
+    frontend.shutdown();
+}
+
+#[tokio::test]
 async fn http_frontend_forwards_any_local_host_to_the_resolved_upstream() {
     let upstream_port = spawn_echo_upstream().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

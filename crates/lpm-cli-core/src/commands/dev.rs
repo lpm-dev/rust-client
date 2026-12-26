@@ -2049,13 +2049,11 @@ pub async fn run(
             relay_url,
             token: token.to_string(),
             token_provider,
-            pin_provider: Some(crate::relay_trust::pin_provider()),
             local_target: LocalTarget::loopback(LocalScheme::Http, port),
             live_local_target: None,
             domain: tunnel_domain.map(|s| s.to_string()),
             tunnel_auth: tunnel_auth_token.clone(),
             webhook_tx: Some(webhook_tx),
-            no_pin: false,
             auto_ack: false,
             ws_tx: None,
             forwarding_admission: Some(forwarding_admission),
@@ -2957,7 +2955,9 @@ pub async fn run(
     } else {
         requested_port
     };
-    upsert_extra_env(&mut script_env, "PORT", child_port_hint.to_string());
+    if let Some(requested_port) = child_requested_port {
+        upsert_extra_env(&mut script_env, "PORT", requested_port.to_string());
+    }
     let mut script_args = extra_args.to_vec();
     if let Some(requested_port) = child_requested_port {
         script_args.extend(single_service_managed_port_args(
@@ -3528,11 +3528,16 @@ async fn ensure_local_proxy_running(
                 crate::commands::proxy::ensure_detached_started_for_config(project_dir, config)
                     .await
                     .map_err(|err| {
-                    LpmError::Proxy(format!(
-                        "local proxy auto-start failed: {err}. Start it with `{}` before using `host` in lpm.json.",
-                        local_proxy_https_start_command()
-                    ))
-                })?;
+                        let msg = err.to_string();
+                        if msg.contains("lpm proxy install") || msg.contains("proxy.port") {
+                            LpmError::Proxy(format!("local proxy auto-start failed: {msg}"))
+                        } else {
+                            LpmError::Proxy(format!(
+                                "local proxy auto-start failed: {msg}. Start it with `{}` before using `host` in lpm.json.",
+                                local_proxy_https_start_command()
+                            ))
+                        }
+                    })?;
             if start.started {
                 dev_ui::done("local proxy control daemon started in the background");
             }
@@ -3795,14 +3800,13 @@ async fn prepare_proxy_routes(
                         route.host
                     ))
                 })?;
-            let bridge =
-                lpm_proxy::start_http_frontend_on_listener(listener, route.upstream.clone())
-                    .map_err(|error| {
-                        LpmError::Dev(format!(
-                            "start local proxy bridge for `{}`: {error}",
-                            route.host
-                        ))
-                    })?;
+            let bridge = lpm_proxy::start_http_bridge_on_listener(listener, route.upstream.clone())
+                .map_err(|error| {
+                    LpmError::Dev(format!(
+                        "start local proxy bridge for `{}`: {error}",
+                        route.host
+                    ))
+                })?;
             let port = bridge.port();
             bridges.push(bridge);
             port
