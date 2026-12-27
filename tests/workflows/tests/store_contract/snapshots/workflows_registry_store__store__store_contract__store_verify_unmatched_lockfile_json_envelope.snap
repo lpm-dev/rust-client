@@ -29,6 +29,11 @@ expression: report
     "orphaned_materialized": 0,
     "blob_integrity_recomputed": false
   },
+  "v2_objects": {
+    "checked": 2,
+    "content_rehashed": 0,
+    "metadata_only": 2
+  },
   "lockfile_comparison": {
     "status": "partial",
     "packages": 1,

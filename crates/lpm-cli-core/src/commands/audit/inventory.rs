@@ -42,6 +42,7 @@ pub(crate) fn build_project_v2_baseline_index(
     lockfile: Option<&lpm_lockfile::Lockfile>,
     workspace_root: Option<&super::discovery::WorkspaceRootDiscovery>,
     workspace_members: &[super::discovery::WorkspaceMemberDiscovery],
+    discovered_packages: &[DiscoveredPackage],
 ) -> ProjectV2BaselineIndex {
     if !store_version.uses_virtual_store() {
         return ProjectV2BaselineIndex {
@@ -68,19 +69,45 @@ pub(crate) fn build_project_v2_baseline_index(
             &workspace.lockfile,
         ));
     }
-    for member in workspace_members {
-        let member_index = lpm_store::V2BaselineIndex::for_project(&member.project_root, lpm_root);
-        let member_baselines =
-            build_instance_baselines(&member.project_root, &member_index, &member.lockfile);
-        if member_baselines.is_empty() {
-            continue;
+    if !workspace_members.is_empty() {
+        let member_importers: HashSet<&str> = workspace_members
+            .iter()
+            .map(|member| member.importer.as_str())
+            .collect();
+        let mut owned_importers: HashSet<&str> = HashSet::new();
+        for package in discovered_packages {
+            let mut remaining = package.path.as_str();
+            while let Some((prefix, _)) = remaining.rsplit_once('/') {
+                if member_importers.contains(prefix) {
+                    owned_importers.insert(prefix);
+                    break;
+                }
+                remaining = prefix;
+            }
         }
-        for (instance_id, baseline) in &member_baselines {
-            by_instance
-                .entry(*instance_id)
-                .or_insert_with(|| Arc::clone(baseline));
+        for member in workspace_members {
+            if !owned_importers.contains(member.importer.as_str()) {
+                continue;
+            }
+            let member_index =
+                lpm_store::V2BaselineIndex::for_project(&member.project_root, lpm_root);
+            let mut member_baselines =
+                build_instance_baselines(&member.project_root, &member_index, &member.lockfile);
+            if member_baselines.is_empty() {
+                continue;
+            }
+            for (&orig_id, &mapped_id) in &member.instance_id_remap {
+                if let Some(baseline) = member_baselines.get(&orig_id).cloned() {
+                    member_baselines.entry(mapped_id).or_insert(baseline);
+                }
+            }
+            for (instance_id, baseline) in &member_baselines {
+                by_instance
+                    .entry(*instance_id)
+                    .or_insert_with(|| Arc::clone(baseline));
+            }
+            by_member_instance.push((member.importer.clone(), member_baselines));
         }
-        by_member_instance.push((member.importer.clone(), member_baselines));
     }
     by_member_instance.sort_by_key(|(importer, _)| std::cmp::Reverse(importer.len()));
     ProjectV2BaselineIndex {
@@ -100,8 +127,15 @@ pub(crate) fn build_project_script_review_index(
     store_version: lpm_store::StoreVersion,
     lockfile: Option<&lpm_lockfile::Lockfile>,
 ) -> ProjectV2BaselineIndex {
-    let mut index =
-        build_project_v2_baseline_index(project_dir, lpm_root, store_version, lockfile, None, &[]);
+    let mut index = build_project_v2_baseline_index(
+        project_dir,
+        lpm_root,
+        store_version,
+        lockfile,
+        None,
+        &[],
+        &[],
+    );
     if !store_version.uses_virtual_store() {
         index.by_coordinates = v1_artifact_baselines(project_dir, lpm_root, lockfile);
     } else {
@@ -419,6 +453,7 @@ impl PackageInventory {
                 discovery.lpm_lockfile.as_deref(),
                 discovery.workspace_root.as_ref(),
                 &discovery.workspace_members,
+                &discovery.packages,
             )
         });
         let BehavioralAnalyses {
@@ -590,6 +625,7 @@ pub(crate) fn load_behavioral_analyses_with_lockfile(
                 baseline_lockfile.or(discovery.lpm_lockfile.as_deref()),
                 discovery.workspace_root.as_ref(),
                 &discovery.workspace_members,
+                &discovery.packages,
             )
         })
     } else {
@@ -1724,6 +1760,7 @@ mod tests {
             None,
             None,
             &[],
+            &discovery.packages,
         );
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1919,6 +1956,7 @@ mod tests {
             None,
             None,
             &[],
+            &discovery.packages,
         );
 
         let loaded =
@@ -2044,22 +2082,6 @@ mod tests {
             },
         );
 
-        let member = super::super::discovery::WorkspaceMemberDiscovery {
-            importer: "packages/app".into(),
-            project_root: member_root,
-            lockfile: Arc::new(member_lf),
-        };
-        let index = build_project_v2_baseline_index(
-            &ws_root,
-            &lpm_root,
-            lpm_store::StoreVersion::V2,
-            None,
-            None,
-            &[member],
-        );
-
-        // Both versions share the exact same fallback path because their symlinks
-        // resolve outside `packages/app`.
         let pkg_v1 = DiscoveredPackage {
             name: "foo".into(),
             version: "1.0.0".into(),
@@ -2076,6 +2098,37 @@ mod tests {
             integrity: Some(sri_v2.clone()),
             ..discovered_package(Some(&sri_v2), None)
         };
+
+        let member = super::super::discovery::WorkspaceMemberDiscovery {
+            importer: "packages/app".into(),
+            project_root: member_root,
+            lockfile: Arc::new(member_lf),
+            instance_id_remap: HashMap::new(),
+        };
+        let empty_index = build_project_v2_baseline_index(
+            &ws_root,
+            &lpm_root,
+            lpm_store::StoreVersion::V2,
+            None,
+            None,
+            std::slice::from_ref(&member),
+            &[],
+        );
+        assert!(
+            empty_index.by_member_instance.is_empty(),
+            "member owning zero discovered package paths must skip building a baseline index"
+        );
+
+        let discovered = [pkg_v1.clone(), pkg_v2.clone()];
+        let index = build_project_v2_baseline_index(
+            &ws_root,
+            &lpm_root,
+            lpm_store::StoreVersion::V2,
+            None,
+            None,
+            &[member],
+            &discovered,
+        );
 
         let found_v1 = find_project_baseline_by_identity(&index, &lpm_root, &pkg_v1)
             .expect("baseline for foo@1.0.0 must be found");

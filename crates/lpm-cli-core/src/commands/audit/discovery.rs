@@ -212,6 +212,8 @@ pub(crate) struct WorkspaceMemberDiscovery {
     pub(crate) importer: String,
     pub(crate) project_root: PathBuf,
     pub(crate) lockfile: Arc<lpm_lockfile::Lockfile>,
+    pub(crate) instance_id_remap:
+        HashMap<lpm_common::PackageInstanceId, lpm_common::PackageInstanceId>,
 }
 
 /// Whether an importer's install tree holds an `lpm.lock` instance.
@@ -772,10 +774,16 @@ fn discover_from_lpm_lock(
                     row.dependencies.clone(),
                 )
             };
-        let mut seen_materializations: HashSet<_> = packages
+        let mut seen_materializations: HashMap<_, usize> = HashMap::with_capacity(packages.len());
+        for (index, (pkg, row)) in packages.iter().zip(&lockfile.packages).enumerate() {
+            seen_materializations
+                .entry(materialization_key(pkg, row))
+                .or_insert(index);
+        }
+        let mut used_instance_ids: HashSet<lpm_common::PackageInstanceId> = lockfile
+            .packages
             .iter()
-            .zip(&lockfile.packages)
-            .map(|(pkg, row)| materialization_key(pkg, row))
+            .filter_map(|row| row.instance_id)
             .collect();
         // Avoid populating `importers["."]` when the root has packages whose
         // scopes rely on falling back to root `package.json`.
@@ -808,14 +816,68 @@ fn discover_from_lpm_lock(
                 compute_lpm_scopes,
                 populate_lpm_dependencies,
             )?;
+            let member_start = lockfile.packages.len();
+            let mut member_id_remap: HashMap<
+                lpm_common::PackageInstanceId,
+                lpm_common::PackageInstanceId,
+            > = HashMap::new();
             for (mut package, row) in member_packages.into_iter().zip(&member_lockfile.packages) {
                 package.path = format!("{importer_key}/{}", package.path);
                 let key = materialization_key(&package, row);
-                if !seen_materializations.insert(key) {
+                if let Some(&kept_idx) = seen_materializations.get(&key) {
+                    packages[kept_idx].is_optional &= package.is_optional;
+                    packages[kept_idx].is_dev &= package.is_dev;
+                    lockfile.packages[kept_idx].optional &= row.optional;
+                    if let (Some(orig_id), Some(kept_id)) =
+                        (row.instance_id, lockfile.packages[kept_idx].instance_id)
+                        && orig_id != kept_id
+                    {
+                        member_id_remap.insert(orig_id, kept_id);
+                    }
                     continue;
                 }
+                let mut kept_row = row.clone();
+                if let Some(orig_id) = kept_row.instance_id
+                    && !used_instance_ids.insert(orig_id)
+                {
+                    // `PackageInstanceId` does not include the workspace importer path, so two
+                    // distinct materializations at the same relative `node_modules` path can
+                    // share an ID; assign a deterministic per-importer ID for the merged graph.
+                    let mut attempt = 0_u32;
+                    let disambiguated = loop {
+                        let candidate = disambiguate_member_instance_id(
+                            importer_key,
+                            orig_id,
+                            &kept_row,
+                            attempt,
+                        );
+                        if used_instance_ids.insert(candidate) {
+                            break candidate;
+                        }
+                        attempt = attempt.saturating_add(1);
+                    };
+                    package.instance_id = Some(disambiguated);
+                    kept_row.instance_id = Some(disambiguated);
+                    member_id_remap.insert(orig_id, disambiguated);
+                }
+                let kept_idx = packages.len();
+                seen_materializations.insert(key, kept_idx);
                 packages.push(package);
-                lockfile.packages.push(row.clone());
+                lockfile.packages.push(kept_row);
+            }
+            if !member_id_remap.is_empty() {
+                for row in &mut lockfile.packages[member_start..] {
+                    for target_id in row.dependency_targets.values_mut() {
+                        if let Some(&mapped) = member_id_remap.get(target_id) {
+                            *target_id = mapped;
+                        }
+                    }
+                    for target_id in row.peer_targets.values_mut() {
+                        if let Some(&mapped) = member_id_remap.get(target_id) {
+                            *target_id = mapped;
+                        }
+                    }
+                }
             }
             for (key, value) in &member_lockfile.provenance {
                 lockfile
@@ -823,50 +885,54 @@ fn discover_from_lpm_lock(
                     .entry(key.clone())
                     .or_insert_with(|| value.clone());
             }
+            let mut inserted_root_resolutions: HashSet<&str> = HashSet::new();
             for (name, resolution) in &member_lockfile.root_resolutions {
-                lockfile
-                    .root_resolutions
-                    .entry(name.clone())
-                    .or_insert_with(|| resolution.clone());
-            }
-            for peer in &member_lockfile.ambient_peer_installs {
-                if !lockfile.ambient_peer_installs.contains(peer) {
-                    lockfile.ambient_peer_installs.push(peer.clone());
+                if !lockfile.root_resolutions.contains_key(name) {
+                    let mut remapped = resolution.clone();
+                    if let Some(id) = remapped.instance_id.as_mut()
+                        && let Some(&mapped) = member_id_remap.get(id)
+                    {
+                        *id = mapped;
+                    }
+                    lockfile.root_resolutions.insert(name.clone(), remapped);
+                    inserted_root_resolutions.insert(name.as_str());
                 }
             }
             if can_merge_root_importer_seeds
                 && let Some(member_importer) = member_lockfile.importers.get(".")
             {
                 let root_importer = lockfile.importers.entry(".".to_string()).or_default();
-                let already_declared = |name: &str, imp: &lpm_lockfile::ImporterSnapshot| {
-                    imp.dependencies.contains_key(name)
+                let can_seed = |name: &str, imp: &lpm_lockfile::ImporterSnapshot| {
+                    !(imp.dependencies.contains_key(name)
                         || imp.dev_dependencies.contains_key(name)
                         || imp.optional_dependencies.contains_key(name)
-                        || imp.peer_dependencies.contains_key(name)
+                        || imp.peer_dependencies.contains_key(name))
+                        && (member_lockfile.root_resolutions.is_empty()
+                            || inserted_root_resolutions.contains(name))
                 };
                 for (name, spec) in &member_importer.dependencies {
-                    if !already_declared(name, root_importer) {
+                    if can_seed(name, root_importer) {
                         root_importer
                             .dependencies
                             .insert(name.clone(), spec.clone());
                     }
                 }
                 for (name, spec) in &member_importer.optional_dependencies {
-                    if !already_declared(name, root_importer) {
+                    if can_seed(name, root_importer) {
                         root_importer
                             .optional_dependencies
                             .insert(name.clone(), spec.clone());
                     }
                 }
                 for (name, spec) in &member_importer.peer_dependencies {
-                    if !already_declared(name, root_importer) {
+                    if can_seed(name, root_importer) {
                         root_importer
                             .peer_dependencies
                             .insert(name.clone(), spec.clone());
                     }
                 }
                 for (name, spec) in &member_importer.dev_dependencies {
-                    if !already_declared(name, root_importer) {
+                    if can_seed(name, root_importer) {
                         root_importer
                             .dev_dependencies
                             .insert(name.clone(), spec.clone());
@@ -877,6 +943,7 @@ fn discover_from_lpm_lock(
                 importer: importer_key.clone(),
                 project_root: member_dir,
                 lockfile: Arc::new(member_lockfile),
+                instance_id_remap: member_id_remap,
             });
         }
     }
@@ -895,6 +962,26 @@ fn discover_from_lpm_lock(
         dev_optional_paths: HashSet::new(),
         pnpm_snapshot_keys: Vec::new(),
     })
+}
+
+fn disambiguate_member_instance_id(
+    importer: &str,
+    original: lpm_common::PackageInstanceId,
+    row: &lpm_lockfile::LockedPackage,
+    attempt: u32,
+) -> lpm_common::PackageInstanceId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lpm-workspace-member-instance-v1\0");
+    hasher.update(importer.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(original.as_bytes());
+    hasher.update(attempt.to_le_bytes());
+    lpm_common::PackageInstanceId::derive_from_path_digest(
+        &row.name,
+        &row.version,
+        row.source.as_deref().unwrap_or(""),
+        hasher.finalize().into(),
+    )
 }
 
 fn lpm_target_root(start_dir: &Path) -> PathBuf {

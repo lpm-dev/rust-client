@@ -292,16 +292,39 @@ pub async fn run(
         }
     };
     let now_unix = lpm_common::Timestamp::now().unix_seconds();
-    let has_uncovered_workspace_members = discovery.manager == discovery::ManagerKind::Lpm
+    let has_uncovered_workspace_members = if discovery.manager == discovery::ManagerKind::Lpm
         && !loaded_audit_config.workspace_member_roots.is_empty()
-        && loaded_audit_config
+    {
+        let merged_paths: std::collections::HashSet<&Path> = discovery
+            .workspace_members
+            .iter()
+            .map(|merged| merged.project_root.as_path())
+            .collect();
+        let mut merged_identities: Option<
+            std::collections::HashSet<lpm_workspace::DirectoryIdentity>,
+        > = None;
+        loaded_audit_config
             .workspace_member_roots
             .iter()
             .any(|member_root| {
-                !discovery.workspace_members.iter().any(|merged| {
-                    lpm_workspace::is_same_directory(&merged.project_root, member_root)
-                })
-            });
+                if merged_paths.contains(member_root.as_path()) {
+                    return false;
+                }
+                let identities = merged_identities.get_or_insert_with(|| {
+                    discovery
+                        .workspace_members
+                        .iter()
+                        .filter_map(|merged| {
+                            lpm_workspace::directory_identity(&merged.project_root)
+                        })
+                        .collect()
+                });
+                !lpm_workspace::directory_identity(member_root)
+                    .is_some_and(|identity| identities.contains(&identity))
+            })
+    } else {
+        false
+    };
     let track_unused = osv_degraded_reason.is_none()
         && query_match_set.is_none()
         && !has_uncovered_workspace_members;

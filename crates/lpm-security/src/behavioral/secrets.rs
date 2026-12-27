@@ -843,34 +843,43 @@ pub fn is_documentation_path(path: &str) -> bool {
         return true;
     }
     if let Some(license_suffix) = lower_name.strip_prefix("license.") {
+        let allowed_trailing_ext = match license_suffix.rsplit_once('.') {
+            None => true,
+            Some((_, trailing)) => {
+                matches!(trailing, "txt" | "md" | "mdx" | "markdown" | "rst" | "adoc")
+                    || (!trailing.is_empty() && trailing.bytes().all(|b| b.is_ascii_digit()))
+            }
+        };
         let base = license_suffix
             .split(['-', '_', '.'])
             .next()
             .unwrap_or(license_suffix);
-        if matches!(
-            base,
-            "mit"
-                | "isc"
-                | "bsd"
-                | "0bsd"
-                | "apache"
-                | "gpl"
-                | "agpl"
-                | "lgpl"
-                | "mpl"
-                | "unlicense"
-                | "cc0"
-                | "wtfpl"
-                | "artistic"
-                | "epl"
-                | "zlib"
-                | "boost"
-                | "bsl"
-                | "cddl"
-                | "ofl"
-                | "eupl"
-                | "txt"
-        ) {
+        if allowed_trailing_ext
+            && matches!(
+                base,
+                "mit"
+                    | "isc"
+                    | "bsd"
+                    | "0bsd"
+                    | "apache"
+                    | "gpl"
+                    | "agpl"
+                    | "lgpl"
+                    | "mpl"
+                    | "unlicense"
+                    | "cc0"
+                    | "wtfpl"
+                    | "artistic"
+                    | "epl"
+                    | "zlib"
+                    | "boost"
+                    | "bsl"
+                    | "cddl"
+                    | "ofl"
+                    | "eupl"
+                    | "txt"
+            )
+        {
             return true;
         }
     }
@@ -923,6 +932,71 @@ fn is_format_specifier_placeholder(trimmed: &str) -> bool {
     saw_specifier
 }
 
+fn is_templated_placeholder(trimmed: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Delim {
+        DollarBrace,
+        DoubleBrace,
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut stack: Vec<(Delim, usize, bool)> = Vec::new();
+    let mut stripped_any = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"${") {
+            stack.push((Delim::DollarBrace, out.len(), false));
+            out.extend_from_slice(b"${");
+            i += 2;
+        } else if bytes[i..].starts_with(b"{{") {
+            stack.push((Delim::DoubleBrace, out.len(), false));
+            out.extend_from_slice(b"{{");
+            i += 2;
+        } else if bytes[i..].starts_with(b"}}")
+            && matches!(stack.last(), Some(&(Delim::DoubleBrace, _, _)))
+        {
+            let (_, start, had_inner) = stack.pop().expect("checked above");
+            if had_inner || !out[start + 2..].trim_ascii().is_empty() {
+                out.truncate(start);
+                stripped_any = true;
+                if let Some(parent) = stack.last_mut() {
+                    parent.2 = true;
+                }
+            } else {
+                out.extend_from_slice(b"}}");
+            }
+            i += 2;
+        } else if bytes[i] == b'}' && matches!(stack.last(), Some(&(Delim::DollarBrace, _, _))) {
+            let (_, start, had_inner) = stack.pop().expect("checked above");
+            if had_inner || !out[start + 2..].trim_ascii().is_empty() {
+                out.truncate(start);
+                stripped_any = true;
+                if let Some(parent) = stack.last_mut() {
+                    parent.2 = true;
+                }
+            } else {
+                out.push(b'}');
+            }
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    if !stripped_any || !stack.is_empty() {
+        return false;
+    }
+    let Ok(remaining) = std::str::from_utf8(&out) else {
+        return false;
+    };
+    remaining.chars().all(|c| {
+        c.is_ascii_whitespace() || (c.is_ascii_punctuation() && !matches!(c, '{' | '}' | '$'))
+    })
+}
+
 fn is_single_wrapped_placeholder(trimmed: &str, open: &str, close: &str) -> bool {
     let Some(inner) = trimmed
         .strip_prefix(open)
@@ -938,8 +1012,7 @@ fn is_generic_password_placeholder(value: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if is_single_wrapped_placeholder(trimmed, "${", "}")
-        || is_single_wrapped_placeholder(trimmed, "{{", "}}")
+    if is_templated_placeholder(trimmed)
         || is_single_wrapped_placeholder(trimmed, "<", ">")
         || is_format_specifier_placeholder(trimmed)
         || trimmed.starts_with("...")
@@ -2338,7 +2411,11 @@ mod tests {
             "README.txt",
             "LICENSE",
             "LICENSE.MIT",
+            "LICENSE.MIT.txt",
+            "LICENSE.MIT.md",
             "LICENSE.APACHE-2.0",
+            "LICENSE.APACHE-2.0.txt",
+            "LICENSE.GPL-3.0",
             "SECURITY.md",
             "MIGRATION.txt",
             "docs/auth.js",
@@ -2353,6 +2430,12 @@ mod tests {
             "src/license.js",
             "license.ts",
             "license.json",
+            "license.mit.js",
+            "license.apache.ts",
+            "license.config.json",
+            "license.apache-2.0.json",
+            "license.txt.js",
+            "license.mit.",
             "secrets.txt",
             "config/passwords.txt",
         ] {
@@ -2368,7 +2451,14 @@ mod tests {
         for placeholder in [
             "password = \"your-password-here\"",
             "password = \"${DB_PASSWORD}\"",
+            "password = \"${DB_PASSWORD:-${POSTGRES_PASSWORD}}\"",
+            "password = \"${A:-${B:-${C}}}\"",
+            "password = \"${DB_USER}:${DB_PASS}\"",
             "password = \"{{vault_password}}\"",
+            "password = \"{{ user }}-{{ pass }}\"",
+            "password = \"{{ user }}:{{ pass }}@{{ host }}\"",
+            "password = \"${DB_PASSWORD:-{{FALLBACK}}}\"",
+            "password = \"{{A:${B}}}\"",
             "password = \"<your-password>\"",
             "password = \"********\"",
             "password = \"changeme\"",
@@ -2387,6 +2477,11 @@ mod tests {
             "password = \"${A}realSecretHere99${B}\"",
             "password = \"{{a}}realSecretHere99{{b}}\"",
             "password = \"<a>realSecretHere99<b>\"",
+            "password = \"${DB_PASSWORD:-${UNCLOSED}\"",
+            "password = \"${DB_PASSWORD}}\"",
+            "password = \"prefix_${DB_PASSWORD}\"",
+            "password = \"${}${}${}${}\"",
+            "password = \"{{}}{{}}{{}}\"",
         ] {
             assert!(
                 !scan_content(real_secret, "src/index.js").is_empty(),

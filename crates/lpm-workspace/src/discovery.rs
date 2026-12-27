@@ -2736,7 +2736,7 @@ pub fn is_same_directory(a: &Path, b: &Path) -> bool {
 }
 
 /// What tells two names of one directory apart from two directories.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub enum DirectoryIdentity {
     #[cfg(unix)]
     Inode { device: u64, inode: u64 },

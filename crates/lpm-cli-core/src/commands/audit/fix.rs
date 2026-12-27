@@ -479,7 +479,7 @@ async fn run_fix_inner(
     let (firewall_bypassed, completion) = match fix_result {
         Ok(ok) => ok,
         Err(error) => {
-            if needs_node_modules_restore {
+            if needs_node_modules_restore && !matches!(error, LpmError::NpmFirewallBlocked(_)) {
                 // Run after `scope_workspace_mutation_if_present` exits so any
                 // staged workspace lockfile coordinator has been dropped and
                 // frozen restore reads the rolled-back `package.json` + `lpm.lock`.
