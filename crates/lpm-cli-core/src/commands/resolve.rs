@@ -106,11 +106,18 @@ pub async fn run(
         );
     } else {
         println!();
-        graph.render(
-            &roots,
-            &mut std::io::stdout().lock(),
-            RenderLimits::default(),
-        )?;
+        graph
+            .render(
+                &roots,
+                &mut std::io::stdout().lock(),
+                RenderLimits::default(),
+            )
+            .map_err(|error| match error {
+                LpmError::Io(io_err) if io_err.kind() == std::io::ErrorKind::BrokenPipe => {
+                    LpmError::StdoutBrokenPipe
+                }
+                other => other,
+            })?;
         println!();
         for warning in &warnings {
             install_ui::warn_untrusted(&warning.to_string());

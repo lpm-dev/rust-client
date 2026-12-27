@@ -685,9 +685,8 @@ mod tests {
         );
     }
 
-    /// SHA-1 entries surface a dedicated weak-hash warning so the user
-    /// can re-resolve before install (where the integrity parser will
-    /// hard-reject the entry with a less actionable message). Pre-fix,
+    /// Legacy SHA-1 integrity entries surface an informational warning noting
+    /// that `lpm install` replaces them with SHA-512 when re-fetched.
     #[test]
     fn sha1_integrity_surfaces_legacy_hash_note() {
         let dir = tempfile::tempdir().unwrap();

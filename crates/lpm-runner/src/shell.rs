@@ -230,9 +230,20 @@ fn drain_captured_stream<R: std::io::Read>(reader: R, render: impl FnMut(&str)) 
 }
 
 fn drain_captured_stream_with_masker<R: std::io::Read>(
+    reader: R,
+    masker: lpm_common::secret_mask::ActiveStreamMasker,
+    mut render: impl FnMut(&str),
+) -> String {
+    drain_captured_stream_with_masker_until(reader, masker, |line| {
+        render(line);
+        std::ops::ControlFlow::Continue(())
+    })
+}
+
+fn drain_captured_stream_with_masker_until<R: std::io::Read>(
     mut reader: R,
     mut masker: lpm_common::secret_mask::ActiveStreamMasker,
-    mut render: impl FnMut(&str),
+    mut render: impl FnMut(&str) -> std::ops::ControlFlow<()>,
 ) -> String {
     let mut captured = String::with_capacity(OUTPUT_READ_CHUNK_BYTES);
     let mut rolling_tail = RollingTail::default();
@@ -244,18 +255,22 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
                              pending: &mut Vec<u8>,
                              captured: &mut String,
                              rolling_tail: &mut RollingTail,
-                             render: &mut dyn FnMut(&str)| {
+                             render: &mut dyn FnMut(&str) -> std::ops::ControlFlow<()>|
+     -> std::ops::ControlFlow<()> {
         let mut remaining = bytes;
         while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
             pending.extend_from_slice(&remaining[..newline]);
             let line = String::from_utf8_lossy(pending);
-            render(&line);
+            let flow = render(&line);
             if captured.len() >= MAX_CAPTURED_HEAD_BYTES {
                 rolling_tail.push(&line);
             } else {
                 push_capped_line(captured, &line);
             }
             pending.clear();
+            if flow.is_break() {
+                return std::ops::ControlFlow::Break(());
+            }
             remaining = &remaining[newline + 1..];
         }
         if !remaining.is_empty() && pending.len() < MAX_CAPTURED_STREAM_BYTES {
@@ -264,7 +279,9 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
                 .min(MAX_CAPTURED_STREAM_BYTES - pending.len());
             pending.extend_from_slice(&remaining[..keep]);
         }
+        std::ops::ControlFlow::Continue(())
     };
+    let mut stopped_early = false;
     loop {
         let read = match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
@@ -273,41 +290,59 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
         if masking {
             masked_chunk.clear();
             masker.feed(&chunk[..read], &mut masked_chunk);
-            if !masked_chunk.is_empty() {
-                emit_masked_bytes(
+            if !masked_chunk.is_empty()
+                && emit_masked_bytes(
                     &masked_chunk,
                     &mut pending,
                     &mut captured,
                     &mut rolling_tail,
                     &mut render,
-                );
+                )
+                .is_break()
+            {
+                stopped_early = true;
+                break;
             }
-        } else {
-            emit_masked_bytes(
-                &chunk[..read],
-                &mut pending,
-                &mut captured,
-                &mut rolling_tail,
-                &mut render,
-            );
+        } else if emit_masked_bytes(
+            &chunk[..read],
+            &mut pending,
+            &mut captured,
+            &mut rolling_tail,
+            &mut render,
+        )
+        .is_break()
+        {
+            stopped_early = true;
+            break;
         }
+    }
+    if stopped_early {
+        // Drop the reader immediately so a child writing to stdout receives
+        // SIGPIPE/EPIPE instead of keeping the pipeline alive.
+        drop(reader);
+        rolling_tail.append_to(&mut captured);
+        return captured;
     }
     if masking {
         masked_chunk.clear();
         masker.finish(&mut masked_chunk);
-        if !masked_chunk.is_empty() {
-            emit_masked_bytes(
+        if !masked_chunk.is_empty()
+            && emit_masked_bytes(
                 &masked_chunk,
                 &mut pending,
                 &mut captured,
                 &mut rolling_tail,
                 &mut render,
-            );
+            )
+            .is_break()
+        {
+            rolling_tail.append_to(&mut captured);
+            return captured;
         }
     }
     if !pending.is_empty() {
         let line = String::from_utf8_lossy(&pending);
-        render(&line);
+        let _ = render(&line);
         if captured.len() >= MAX_CAPTURED_HEAD_BYTES {
             rolling_tail.push(&line);
         } else {
@@ -1042,10 +1077,11 @@ where
         drain_bounded_lines_with_masker(stream, MAX_ENDPOINT_OUTPUT_LINE_BYTES, masker, |line| {
             publish_endpoint_candidates(line, &candidate_tx);
             let safe = sanitize_terminal_inline(line);
+            use std::io::Write as _;
             if is_stderr {
-                eprintln!("{safe}");
+                let _ = writeln!(std::io::stderr().lock(), "{safe}");
             } else {
-                println!("{safe}");
+                let _ = writeln!(std::io::stdout().lock(), "{safe}");
             }
         });
     })
@@ -1125,22 +1161,30 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
-    // Tee stdout: read from pipe, write to terminal + capped buffer
+    // Tee stdout: read from pipe, write to terminal + capped buffer.
+    // Stop reading and close the child pipe immediately if stdout breaks so
+    // pipelines like `lpm run <long-script> | head -2` terminate promptly.
     let stdout_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
     let stdout_handle = std::thread::spawn(move || -> String {
         child_stdout.map_or_else(String::new, |stdout| {
-            drain_captured_stream_with_masker(stdout, stdout_masker, |line| {
+            drain_captured_stream_with_masker_until(stdout, stdout_masker, |line| {
                 let sanitized = sanitize_terminal_inline(line);
                 if reserve_stdout {
                     let _ = std::io::Write::write_fmt(
                         &mut std::io::stderr().lock(),
                         format_args!("{sanitized}\n"),
                     );
+                    std::ops::ControlFlow::Continue(())
                 } else {
-                    let _ = std::io::Write::write_fmt(
+                    match std::io::Write::write_fmt(
                         &mut std::io::stdout().lock(),
                         format_args!("{sanitized}\n"),
-                    );
+                    ) {
+                        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                            std::ops::ControlFlow::Break(())
+                        }
+                        _ => std::ops::ControlFlow::Continue(()),
+                    }
                 }
             })
         })
@@ -1326,8 +1370,9 @@ pub fn spawn_shell_prefixed(
     let stdout_handle = std::thread::spawn(move || -> String {
         child_stdout.map_or_else(String::new, |stdout| {
             drain_captured_stream_with_masker(stdout, stdout_masker, |line| {
+                use std::io::Write as _;
                 let safe_line = sanitize_terminal_inline(line);
-                eprintln!("{prefix_out} {safe_line}");
+                let _ = writeln!(std::io::stderr().lock(), "{prefix_out} {safe_line}");
             })
         })
     });
@@ -1337,8 +1382,9 @@ pub fn spawn_shell_prefixed(
     let stderr_handle = std::thread::spawn(move || -> String {
         child_stderr.map_or_else(String::new, |stderr| {
             drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
+                use std::io::Write as _;
                 let safe_line = sanitize_terminal_inline(line);
-                eprintln!("{prefix_err} {safe_line}");
+                let _ = writeln!(std::io::stderr().lock(), "{prefix_err} {safe_line}");
             })
         })
     });
@@ -2481,6 +2527,56 @@ mod tests {
 
         assert!(captured.contains("[output truncated at 10 MiB]"));
         assert!(captured.len() <= MAX_CAPTURED_STREAM_BYTES + 64);
+    }
+
+    #[test]
+    fn drain_captured_stream_stops_reading_and_drops_reader_on_broken_pipe_break() {
+        struct CountingInfiniteReader {
+            reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl std::io::Read for CountingInfiniteReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let line = format!("line-{n}\n");
+                let bytes = line.as_bytes();
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+
+        impl Drop for CountingInfiniteReader {
+            fn drop(&mut self) {
+                self.dropped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = CountingInfiniteReader {
+            reads: std::sync::Arc::clone(&reads),
+            dropped: std::sync::Arc::clone(&dropped),
+        };
+        let mut seen = Vec::new();
+        let captured = drain_captured_stream_with_masker_until(
+            reader,
+            lpm_common::secret_mask::ActiveStreamMasker::capture_active(),
+            |line| {
+                seen.push(line.to_owned());
+                if seen.len() >= 2 {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            },
+        );
+        assert_eq!(seen, vec!["line-0", "line-1"]);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(captured.contains("line-0"));
+        assert!(captured.contains("line-1"));
     }
 
     #[test]

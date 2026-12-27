@@ -1045,46 +1045,54 @@ fn is_common_project_script_name(name: &str) -> bool {
     )
 }
 
-fn damerau_levenshtein_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
+fn damerau_levenshtein_chars(a: &[char], b: &[char]) -> usize {
     let (m, n) = (a.len(), b.len());
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-    for (i, row) in dp.iter_mut().enumerate() {
-        row[0] = i;
+    if m == 0 {
+        return n;
     }
-    for (j, cell) in dp[0].iter_mut().enumerate() {
-        *cell = j;
+    if n == 0 {
+        return m;
     }
+    let mut prev_prev = vec![0usize; n + 1];
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
     for i in 1..=m {
+        curr[0] = i;
         for j in 1..=n {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut best = (dp[i - 1][j] + 1)
-                .min(dp[i][j - 1] + 1)
-                .min(dp[i - 1][j - 1] + cost);
+            let mut best = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                best = best.min(dp[i - 2][j - 2] + 1);
+                best = best.min(prev_prev[j - 2] + 1);
             }
-            dp[i][j] = best;
+            curr[j] = best;
         }
+        std::mem::swap(&mut prev_prev, &mut prev);
+        std::mem::swap(&mut prev, &mut curr);
     }
-    dp[m][n]
+    prev[n]
 }
 
 fn nearest_cli_subcommand(command_name: &str) -> Option<String> {
     use clap::CommandFactory as _;
-    if command_name.len() < 3 || is_common_project_script_name(command_name) {
+    let a_chars: Vec<char> = command_name.chars().collect();
+    if a_chars.len() < 3 || is_common_project_script_name(command_name) {
         return None;
     }
     let cmd = crate::cli::args::Cli::command();
-    let max_dist = if command_name.len() <= 4 { 1 } else { 2 };
+    let max_dist = if a_chars.len() <= 4 { 1 } else { 2 };
     let mut best: Option<(usize, String)> = None;
+    let mut b_chars: Vec<char> = Vec::new();
     for sub in cmd.get_subcommands() {
         if sub.is_hide_set() {
             continue;
         }
         let name = sub.get_name();
-        let dist = damerau_levenshtein_distance(command_name, name);
+        b_chars.clear();
+        b_chars.extend(name.chars());
+        if a_chars.len().abs_diff(b_chars.len()) > max_dist {
+            continue;
+        }
+        let dist = damerau_levenshtein_chars(&a_chars, &b_chars);
         if dist <= max_dist && best.as_ref().is_none_or(|(best_dist, _)| dist < *best_dist) {
             best = Some((dist, name.to_owned()));
         }

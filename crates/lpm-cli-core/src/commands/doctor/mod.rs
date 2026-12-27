@@ -1340,7 +1340,11 @@ async fn run_inner(
         serde_json::to_writer_pretty(&mut output, &payload)?;
         output.push(b'\n');
         use std::io::Write as _;
-        std::io::stdout().lock().write_all(&output)?;
+        match std::io::stdout().lock().write_all(&output) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(error) => return Err(LpmError::Io(error)),
+        }
     } else {
         let failed = checks.iter().filter(|c| !c.passed).count();
         let warned = checks

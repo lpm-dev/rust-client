@@ -180,6 +180,29 @@ fn exit_with_clap_error(error: clap::Error, json_output: bool, help_hint: Option
     }
 }
 
+pub fn is_stdout_broken_pipe_message(payload: &str) -> bool {
+    payload.starts_with("failed printing to stdout:")
+        && (payload.contains("Broken pipe")
+            || payload.contains("os error 32")
+            || payload.contains("os error 109")
+            || payload.contains("os error 232"))
+}
+
+pub fn is_stdout_broken_pipe_payload(payload: &(dyn std::any::Any + Send)) -> bool {
+    let text = if let Some(s) = payload.downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        return false;
+    };
+    is_stdout_broken_pipe_message(text)
+}
+
+pub fn is_stdout_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
+    is_stdout_broken_pipe_payload(info.payload())
+}
+
 pub(crate) fn cleanup_after_broken_pipe() {
     super::install_timeline::finish("incomplete");
     super::dispatch::keep_state_ignored_at_exit();
@@ -188,6 +211,10 @@ pub(crate) fn cleanup_after_broken_pipe() {
 }
 
 pub(super) fn exit_with_lpm_error(error: &lpm_common::LpmError, json_output: bool) -> ! {
+    if matches!(error, lpm_common::LpmError::StdoutBrokenPipe) {
+        cleanup_after_broken_pipe();
+        std::process::exit(0);
+    }
     let classified = classified(error);
     let error = classified.as_ref().unwrap_or(error);
     // The process exits without dropping an install still running in another
@@ -219,6 +246,7 @@ pub(super) fn exit_with_lpm_error(error: &lpm_common::LpmError, json_output: boo
 /// when it ran one, the parser's status for an argument mistake, else 1.
 fn exit_status(error: &lpm_common::LpmError) -> i32 {
     match error {
+        lpm_common::LpmError::StdoutBrokenPipe => 0,
         lpm_common::LpmError::ExitCode(code)
         | lpm_common::LpmError::ScriptPhase { code, .. }
         | lpm_common::LpmError::ScriptWithOutput { code, .. } => *code,
@@ -238,10 +266,9 @@ fn usage_hint(args: &[std::ffi::OsString]) -> String {
 }
 
 pub(crate) fn print_json_clap_error(error: &clap::Error, help_hint: Option<&str>) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&clap_error_json(error, help_hint)).unwrap()
-    );
+    use std::io::Write as _;
+    let rendered = serde_json::to_string_pretty(&clap_error_json(error, help_hint)).unwrap();
+    let _ = writeln!(std::io::stdout().lock(), "{rendered}");
 }
 
 /// The JSON envelope for a parser error. Every field comes from the
@@ -312,8 +339,10 @@ fn print_json_error(
     firewall_bypassed: &crate::commands::install::FirewallBypassRecord,
     usage_hint: Option<&str>,
 ) {
+    use std::io::Write as _;
     let json = json_error_envelope(error, firewall_bypassed, usage_hint);
-    println!("{}", serde_json::to_string_pretty(&json).unwrap());
+    let rendered = serde_json::to_string_pretty(&json).unwrap();
+    let _ = writeln!(std::io::stdout().lock(), "{rendered}");
 }
 
 /// The JSON a failed command prints: the shared envelope, plus what the
@@ -1387,6 +1416,7 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
                 install_ui::red(&code.to_string()),
             ))]
         }
+        lpm_common::LpmError::StdoutBrokenPipe => Vec::new(),
         lpm_common::LpmError::Io(reason) => {
             diagnostic_lines("I/O error", Some(&reason.to_string()), error)
         }
@@ -3760,5 +3790,32 @@ mod tests {
                 .contains("--exact"),
             "JSON error for --save-exact must suggest --exact: {exact_json}"
         );
+    }
+
+    #[test]
+    fn exit_status_returns_zero_only_for_stdout_broken_pipe_not_generic_io_broken_pipe() {
+        assert_eq!(exit_status(&lpm_common::LpmError::StdoutBrokenPipe), 0);
+        let socket_broken_pipe =
+            lpm_common::LpmError::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(exit_status(&socket_broken_pipe), 1);
+    }
+
+    #[test]
+    fn stdout_broken_pipe_classifier_rejects_stderr_and_non_stdout_messages() {
+        assert!(is_stdout_broken_pipe_message(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        ));
+        assert!(is_stdout_broken_pipe_message(
+            "failed printing to stdout: The pipe has been ended. (os error 109)"
+        ));
+        assert!(is_stdout_broken_pipe_message(
+            "failed printing to stdout: The pipe is being closed. (os error 232)"
+        ));
+        assert!(!is_stdout_broken_pipe_message(
+            "failed printing to stderr: Broken pipe (os error 32)"
+        ));
+        assert!(!is_stdout_broken_pipe_message(
+            "failed writing to child stdin: Broken pipe (os error 32)"
+        ));
     }
 }

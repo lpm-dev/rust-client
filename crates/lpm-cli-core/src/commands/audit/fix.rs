@@ -115,7 +115,7 @@ async fn run_fix_inner(
             json_output,
             started_at.elapsed(),
             &crate::commands::install::FirewallBypassRecord::default(),
-        );
+        )?;
         return Ok(());
     }
 
@@ -381,7 +381,7 @@ async fn run_fix_inner(
             json_output,
             started_at.elapsed(),
             &crate::commands::install::FirewallBypassRecord::default(),
-        );
+        )?;
         return audit_fix_completion(&skipped);
     }
 
@@ -519,7 +519,7 @@ async fn run_fix_inner(
         json_output,
         started_at.elapsed(),
         &firewall_bypassed,
-    );
+    )?;
     audit_fix_completion(&skipped)
 }
 
@@ -1536,7 +1536,7 @@ fn emit_audit_fix_report(
     json_output: bool,
     elapsed: std::time::Duration,
     firewall_bypassed: &crate::commands::install::FirewallBypassRecord,
-) {
+) -> Result<(), LpmError> {
     if json_output {
         let packages: Vec<_> = fixes
             .iter()
@@ -1571,11 +1571,13 @@ fn emit_audit_fix_report(
             report["security"] = security;
         }
         crate::commands::install::attach_lockfile_libc_report(&mut report);
-        let _ = std::io::Write::write_fmt(
+        let rendered = serde_json::to_string_pretty(&report).map_err(LpmError::Json)?;
+        crate::output::write_stdout_line_ignoring_broken_pipe(
             &mut std::io::stdout().lock(),
-            format_args!("{}\n", serde_json::to_string_pretty(&report).unwrap()),
-        );
-        return;
+            &rendered,
+        )
+        .map_err(LpmError::Io)?;
+        return Ok(());
     }
 
     if fixes.is_empty() {
@@ -1602,7 +1604,7 @@ fn emit_audit_fix_report(
                 ));
             }
         }
-        return;
+        return Ok(());
     }
 
     let verb = if dry_run { "Would fix" } else { "Fixed" };
@@ -1630,6 +1632,7 @@ fn emit_audit_fix_report(
             install_ui::packages_word(skipped.len()),
         ));
     }
+    Ok(())
 }
 
 fn audit_fix_remove_optional_file(path: &Path) -> Result<(), LpmError> {

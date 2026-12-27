@@ -3380,9 +3380,12 @@ fn render_result(
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
         serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| {
-            crate::output::json_output_error(error, "failed to serialize remove output")
+            crate::output::stdout_json_error(error, "failed to serialize remove output")
         })?;
-        stdout.write_all(b"\n").map_err(LpmError::Io)?;
+        stdout
+            .write_all(b"\n")
+            .and_then(|()| stdout.flush())
+            .map_err(crate::output::stdout_io_error)?;
         return Ok(());
     }
     if let Some(reconciled) = dependency_skills {
@@ -3400,9 +3403,7 @@ fn render_result(
             install_ui::yellow(package)
         ));
         if let Ok(pkg) = lpm_workspace::read_package_json(&project_dir.join("package.json"))
-            && let Some(matched_dep) = manifest_lookup_keys(package).into_iter().find(|key| {
-                pkg.dependencies.contains_key(key) || pkg.dev_dependencies.contains_key(key)
-            })
+            && let Some(matched_dep) = removable_dependency_hint_key(&pkg, package)
         {
             install_ui::detail_line(crate::install_ui::terminal_line!(
                 "  To remove a dependency from package.json, run {}.",
@@ -3458,6 +3459,17 @@ fn render_result(
         install_ui::green(&duration)
     ));
     Ok(())
+}
+
+fn removable_dependency_hint_key(
+    pkg: &lpm_workspace::PackageJson,
+    package: &str,
+) -> Option<String> {
+    manifest_lookup_keys(package).into_iter().find(|key| {
+        pkg.dependencies.contains_key(key)
+            || pkg.dev_dependencies.contains_key(key)
+            || pkg.optional_dependencies.contains_key(key)
+    })
 }
 
 #[cfg(test)]
@@ -4395,5 +4407,33 @@ mod tests {
         }
 
         assert_eq!(std::fs::read(&destination).unwrap(), b"external edit\n");
+    }
+
+    #[test]
+    fn remove_uninstall_hint_matches_optional_deps_but_excludes_peer_deps() {
+        let pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "app",
+                "dependencies": { "react": "^18.0.0" },
+                "devDependencies": { "vitest": "^2.0.0" },
+                "optionalDependencies": { "fsevents": "^2.3.0" },
+                "peerDependencies": { "typescript": "^5.0.0" }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            removable_dependency_hint_key(&pkg, "react").as_deref(),
+            Some("react")
+        );
+        assert_eq!(
+            removable_dependency_hint_key(&pkg, "vitest").as_deref(),
+            Some("vitest")
+        );
+        assert_eq!(
+            removable_dependency_hint_key(&pkg, "fsevents").as_deref(),
+            Some("fsevents")
+        );
+        assert_eq!(removable_dependency_hint_key(&pkg, "typescript"), None);
     }
 }

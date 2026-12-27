@@ -127,12 +127,29 @@ pub(super) fn run_async_main() -> Result<()> {
             let runtime = runtime_builder
                 .build()
                 .expect("failed to create tokio runtime");
-            let result = runtime.block_on(async_main(cli, pending_update_check));
-            crate::oidc::warn_spent_by_the_firewall_if_unreported();
-            finish_session_refreshes_at_exit();
-            keep_state_ignored_at_exit();
-            shut_down(runtime);
-            result
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(async_main(cli, pending_update_check))
+            }));
+            match outcome {
+                Ok(result) => {
+                    crate::oidc::warn_spent_by_the_firewall_if_unreported();
+                    finish_session_refreshes_at_exit();
+                    keep_state_ignored_at_exit();
+                    shut_down(runtime);
+                    result
+                }
+                Err(payload) if crate::cli::is_stdout_broken_pipe_payload(payload.as_ref()) => {
+                    // Run cleanup while the Tokio runtime is still live so in-flight
+                    // login refreshes can finish before the runtime shuts down.
+                    crate::cli::cleanup_after_broken_pipe();
+                    shut_down(runtime);
+                    Ok(())
+                }
+                Err(payload) => {
+                    shut_down(runtime);
+                    std::panic::resume_unwind(payload);
+                }
+            }
         })
         .expect("failed to spawn async main thread")
         .join()

@@ -37,13 +37,12 @@ pub async fn run_signatures(
             .await;
 
     if json_output {
-        let _ = std::io::Write::write_fmt(
+        let rendered = serde_json::to_string_pretty(&report.to_json()).map_err(LpmError::Json)?;
+        crate::output::write_stdout_line_ignoring_broken_pipe(
             &mut std::io::stdout().lock(),
-            format_args!(
-                "{}\n",
-                serde_json::to_string_pretty(&report.to_json()).unwrap()
-            ),
-        );
+            &rendered,
+        )
+        .map_err(LpmError::Io)?;
     } else {
         print_registry_signature_report(&report);
     }

@@ -14,5 +14,6 @@ pub(crate) use args::{
 };
 pub(crate) use dispatch::run;
 pub(crate) use format::{
-    cleanup_after_broken_pipe, print_json_clap_error, render_lpm_error, render_slim_clap_error,
+    cleanup_after_broken_pipe, is_stdout_broken_pipe_message, is_stdout_broken_pipe_panic,
+    is_stdout_broken_pipe_payload, print_json_clap_error, render_lpm_error, render_slim_clap_error,
 };

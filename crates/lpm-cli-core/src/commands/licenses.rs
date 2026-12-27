@@ -430,11 +430,21 @@ fn write_json(
 
 fn emit_json(inventory: &LicenseInventory, summary: &PolicySummary) -> Result<(), LpmError> {
     let stdout = std::io::stdout();
-    write_json(
+    match write_json(
         BufWriter::with_capacity(64 * 1024, stdout.lock()),
         inventory,
         summary,
-    )
+    ) {
+        Ok(()) => Ok(()),
+        Err(LpmError::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            if summary.failed {
+                Ok(())
+            } else {
+                Err(LpmError::StdoutBrokenPipe)
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn emit_human(inventory: &LicenseInventory, summary: &PolicySummary) {

@@ -1,3 +1,16 @@
+/// Writes a human-mode audit diagnostic line to stderr without panicking on a
+/// closed stderr stream so fail-policy exit checks always run.
+macro_rules! audit_eprintln {
+    () => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock());
+    }};
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 pub mod cache;
 pub mod discovery;
 pub mod inventory;
@@ -361,7 +374,7 @@ pub async fn run(
                 &behavioral_results,
                 &ignore_eval,
                 require_behavioral_coverage,
-            );
+            )?;
         } else {
             if let Some(match_set) = query_match_set.as_ref() {
                 install_ui::warn_untrusted(&format!(
@@ -403,7 +416,7 @@ pub async fn run(
             &behavioral_results,
             &ignore_eval,
             require_behavioral_coverage,
-        );
+        )?;
     } else {
         // Human-readable output — three-tier separation
         print_discovery_summary(&discovery);
@@ -431,10 +444,10 @@ pub async fn run(
         if !lpm_packages.is_empty() {
             let confusion_warnings = check_dependency_confusion(&lpm_packages);
             if !confusion_warnings.is_empty() {
-                eprintln!();
-                eprintln!("  {}", install_ui::section("Dependency confusion warnings"));
+                audit_eprintln!();
+                audit_eprintln!("  {}", install_ui::section("Dependency confusion warnings"));
                 for w in &confusion_warnings {
-                    eprintln!(
+                    audit_eprintln!(
                         "  {} {} shares name with npm package {}",
                         "!".yellow(),
                         install_ui::yellow(&w.lpm_package),

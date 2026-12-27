@@ -137,14 +137,61 @@ pub fn info_line(msg: install_ui::TerminalLine) {
 
 /// Print a label: value pair with the label dimmed.
 pub fn field(label: &'static str, value: &str) {
+    use std::io::Write as _;
     let label = format!("{label}:");
     let value = lpm_common::sanitize_terminal_inline(value);
-    eprintln!("    {} {value}", format!("{label:<24}").dimmed());
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "    {} {value}",
+        format!("{label:<24}").dimmed()
+    );
 }
 
 /// Format a JSON stdout answer with syntax color only for interactive terminals.
 pub fn format_json_answer(value: &Value) -> Result<String, serde_json::Error> {
     format_json_answer_for_stdout(value, std::io::stdout().is_terminal())
+}
+
+/// Maps a process-stdout I/O error: a closed downstream pipe (`BrokenPipe`)
+/// becomes [`lpm_common::LpmError::StdoutBrokenPipe`], while other I/O errors
+/// (such as `ENOSPC` or `EIO`) propagate unchanged.
+pub fn stdout_io_error(error: std::io::Error) -> lpm_common::LpmError {
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        lpm_common::LpmError::StdoutBrokenPipe
+    } else {
+        lpm_common::LpmError::Io(error)
+    }
+}
+
+/// Maps a process-stdout `serde_json` write error, converting a closed
+/// downstream pipe into [`lpm_common::LpmError::StdoutBrokenPipe`] while
+/// preserving other I/O errors and serialization failures.
+pub fn stdout_json_error(error: serde_json::Error, context: &str) -> lpm_common::LpmError {
+    if error.is_io() {
+        let error = std::io::Error::from(error);
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            return lpm_common::LpmError::StdoutBrokenPipe;
+        }
+        lpm_common::LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("{context}: {error}"),
+        ))
+    } else {
+        lpm_common::LpmError::Json(serde::ser::Error::custom(format!("{context}: {error}")))
+    }
+}
+
+/// Writes `line` followed by a newline to `writer` and flushes it, ignoring
+/// only `BrokenPipe` and propagating real I/O errors such as `ENOSPC` or `EIO`.
+pub fn write_stdout_line_ignoring_broken_pipe(
+    writer: &mut impl std::io::Write,
+    line: &str,
+) -> std::io::Result<()> {
+    match writeln!(writer, "{line}").and_then(|()| writer.flush()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// The error for JSON output that couldn't be written, naming `context`: the
@@ -349,6 +396,46 @@ mod tests {
                 .contains("failed to serialize SBOM: key must be a string"),
             "{error}"
         );
+    }
+
+    struct DiskFull;
+
+    impl std::io::Write for DiskFull {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stdout_json_error_maps_broken_pipe_to_stdout_broken_pipe_and_preserves_other_io_errors() {
+        let broken = serde_json::to_writer(ClosedPipe, &serde_json::json!({ "ok": true }))
+            .expect_err("closed pipe refuses write");
+        assert!(matches!(
+            stdout_json_error(broken, "failed to serialize remove output"),
+            lpm_common::LpmError::StdoutBrokenPipe
+        ));
+
+        let full = serde_json::to_writer(DiskFull, &serde_json::json!({ "ok": true }))
+            .expect_err("full disk refuses write");
+        let err = stdout_json_error(full, "failed to serialize remove output");
+        let lpm_common::LpmError::Io(io) = err else {
+            panic!("expected Io error for non-BrokenPipe write failure, got {err:?}");
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn write_stdout_line_ignores_broken_pipe_but_propagates_disk_full() {
+        write_stdout_line_ignoring_broken_pipe(&mut ClosedPipe, "{\"ok\":true}")
+            .expect("broken pipe should be ignored");
+
+        let err = write_stdout_line_ignoring_broken_pipe(&mut DiskFull, "{\"ok\":true}")
+            .expect_err("non-broken-pipe IO error must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
     }
 
     #[test]

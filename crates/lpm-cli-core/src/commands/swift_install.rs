@@ -656,9 +656,10 @@ impl Drop for CancelOnDrop {
                 self.cancel.cancel_and_wait()
             };
             if !finished {
+                use std::io::Write as _;
                 let message = "Timed out waiting for cancelled Swift/Xcode background worker to exit; project may contain partial Swift scaffolding until it finishes";
                 tracing::warn!("{message}");
-                eprintln!("warning: {message}");
+                let _ = writeln!(std::io::stderr().lock(), "warning: {message}");
             }
         }
     }

@@ -200,8 +200,13 @@ impl EffectiveConfig {
                 count: self.entries.len(),
                 entries: &self.entries,
             },
-        )?;
-        writeln!(output)?;
+        )
+        .map_err(|error| {
+            crate::output::stdout_json_error(error, "failed to serialize config list JSON")
+        })?;
+        writeln!(output)
+            .and_then(|()| output.flush())
+            .map_err(crate::output::stdout_io_error)?;
         Ok(())
     }
 

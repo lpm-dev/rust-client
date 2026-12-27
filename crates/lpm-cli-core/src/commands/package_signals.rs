@@ -40,9 +40,14 @@ pub(crate) fn run(ecosystem: Ecosystem, swift_manifest: Option<&Path>) -> Result
             lpm_version: crate::build_version::version(),
             signals: &signals,
         },
-    )?;
-    stdout.write_all(b"\n")?;
-    stdout.flush()?;
+    )
+    .map_err(|error| {
+        crate::output::stdout_json_error(error, "failed to serialize package signals")
+    })?;
+    stdout
+        .write_all(b"\n")
+        .and_then(|()| stdout.flush())
+        .map_err(crate::output::stdout_io_error)?;
     Ok(())
 }
 

@@ -2300,10 +2300,13 @@ async fn run_locked(
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
         serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| {
-            crate::output::json_output_error(error, "failed to serialize add output")
+            crate::output::stdout_json_error(error, "failed to serialize add output")
         })?;
         use std::io::Write as _;
-        stdout.write_all(b"\n").map_err(LpmError::Io)?;
+        stdout
+            .write_all(b"\n")
+            .and_then(|()| stdout.flush())
+            .map_err(crate::output::stdout_io_error)?;
     } else if !json_output {
         if let Some(reconciled) = &dependency_skills {
             crate::dependency_skills::print_report(reconciled);

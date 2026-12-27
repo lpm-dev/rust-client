@@ -352,17 +352,31 @@ pub fn dashboard_owns_terminal() -> bool {
 }
 
 macro_rules! terminal_eprintln {
+    () => {
+        if !dashboard_owns_terminal() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock());
+        }
+    };
     ($($arg:tt)*) => {
         if !dashboard_owns_terminal() {
-            eprintln!($($arg)*);
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), $($arg)*);
         }
     };
 }
 
 macro_rules! terminal_println {
+    () => {
+        if !dashboard_owns_terminal() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stdout().lock());
+        }
+    };
     ($($arg:tt)*) => {
         if !dashboard_owns_terminal() {
-            println!($($arg)*);
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stdout().lock(), $($arg)*);
         }
     };
 }

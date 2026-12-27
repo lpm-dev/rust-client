@@ -14,7 +14,7 @@ pub(in crate::commands::audit) fn print_json_report(
     behavioral: &super::super::behavior::BehavioralSummary,
     ignore_eval: &AuditIgnoreEvaluation,
     require_behavioral_coverage: bool,
-) {
+) -> Result<(), lpm_common::LpmError> {
     let (counts, _) = summarize_findings(results, osv_vulns);
 
     let mut json = serde_json::json!({
@@ -109,8 +109,7 @@ pub(in crate::commands::audit) fn print_json_report(
     if !ignore_eval.policy_failures.is_empty() {
         json["ignore_policy_failures"] = serde_json::json!(ignore_eval.policy_failures);
     }
-    let _ = std::io::Write::write_fmt(
-        &mut std::io::stdout().lock(),
-        format_args!("{}\n", serde_json::to_string_pretty(&json).unwrap()),
-    );
+    let rendered = serde_json::to_string_pretty(&json).map_err(lpm_common::LpmError::Json)?;
+    crate::output::write_stdout_line_ignoring_broken_pipe(&mut std::io::stdout().lock(), &rendered)
+        .map_err(lpm_common::LpmError::Io)
 }

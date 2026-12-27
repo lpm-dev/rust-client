@@ -4507,27 +4507,14 @@ async fn run_with_options_under_store_lock(
             .iter()
             .map(String::as_str)
             .collect();
-        let filtered_imports: Vec<crate::intelligence::SourceImport>;
-        let imports_for_phantom_check = if extra_declared_set.is_empty() {
-            scanned_imports.as_slice()
-        } else {
-            filtered_imports = scanned_imports
-                .iter()
-                .filter(|import| {
-                    let file_path: &Path = import.file.as_ref();
-                    let rel_file = file_path.strip_prefix(project_dir).unwrap_or(file_path);
-                    !(import
-                        .package_name
-                        .as_deref()
-                        .is_some_and(|name| extra_declared_set.contains(name))
-                        && strict_deps::is_test_source_path(rel_file))
-                })
-                .cloned()
-                .collect();
-            filtered_imports.as_slice()
-        };
+        let imports_for_phantom_check = strict_deps::filter_imports_for_check(
+            project_dir,
+            &pkg,
+            &extra_declared_set,
+            &scanned_imports,
+        );
         let phantom_result = crate::intelligence::detect_phantom_deps_from_imports(
-            imports_for_phantom_check,
+            &imports_for_phantom_check,
             &declared_deps,
             &installed_names,
         );
@@ -4579,7 +4566,7 @@ async fn run_with_options_under_store_lock(
                         crate::install_ui::terminal_line!(
                             "      {}",
                             install_ui::dim(
-                                "Declared in source package.json but omitted from deploy output; move to dependencies if needed at runtime"
+                                "Declared in source package.json but omitted from deploy output by the selected dependency mode (e.g. --prod, --dev, or --no-optional)"
                             )
                         )
                     );
@@ -4601,7 +4588,7 @@ async fn run_with_options_under_store_lock(
         // Import verification (only in strict mode)
         if strict_deps == "strict" {
             let verification = crate::intelligence::verify_imports_from_imports(
-                &scanned_imports,
+                &imports_for_phantom_check,
                 &installed_names,
                 &deps,
             );

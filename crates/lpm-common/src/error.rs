@@ -1036,6 +1036,10 @@ pub enum LpmError {
     #[diagnostic(code(lpm::exit_code))]
     ExitCode(i32),
 
+    #[error("stdout pipe closed")]
+    #[diagnostic(code(lpm::stdout_broken_pipe))]
+    StdoutBrokenPipe,
+
     #[error("IO error: {0}")]
     #[diagnostic(code(lpm::io))]
     Io(#[from] std::io::Error),
@@ -1996,6 +2000,7 @@ impl LpmError {
             LpmError::ProjectFile(_) => "project_file",
             LpmError::ProjectLayout(_) => "project_layout",
             LpmError::ExitCode(_) => "exit_code",
+            LpmError::StdoutBrokenPipe => "stdout_broken_pipe",
             LpmError::Io(_) => "io",
             LpmError::Json(_) => "json",
             LpmError::Task(_) => "task",

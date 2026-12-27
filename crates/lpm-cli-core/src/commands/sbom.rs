@@ -1697,11 +1697,17 @@ fn emit_sbom(
         write_sbom_json(BufWriter::with_capacity(64 * 1024, file), document, format)?;
     } else {
         let stdout = std::io::stdout();
-        write_sbom_json(
+        match write_sbom_json(
             BufWriter::with_capacity(64 * 1024, stdout.lock()),
             document,
             format,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(LpmError::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                return Err(LpmError::StdoutBrokenPipe);
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }

@@ -150,8 +150,23 @@ pub fn run_cli(trim_allocator: fn()) -> miette::Result<()> {
     cli::run()
 }
 
-/// Runs process-exit cleanup after the main thread unwound a stdout/stderr
+/// Runs process-exit cleanup after the main thread unwound a stdout
 /// broken-pipe panic so active broker sessions and refreshes settle cleanly.
 pub fn cleanup_after_broken_pipe() {
     cli::cleanup_after_broken_pipe();
+}
+
+/// Returns true when a panic message originated from a stdout broken-pipe write.
+pub fn is_stdout_broken_pipe_message(payload: &str) -> bool {
+    cli::is_stdout_broken_pipe_message(payload)
+}
+
+/// Returns true when a caught panic payload originated from a stdout broken-pipe write.
+pub fn is_stdout_broken_pipe_payload(payload: &(dyn std::any::Any + Send)) -> bool {
+    cli::is_stdout_broken_pipe_payload(payload)
+}
+
+/// Returns true when a panic hook event originated from a stdout broken-pipe write.
+pub fn is_stdout_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
+    cli::is_stdout_broken_pipe_panic(info)
 }

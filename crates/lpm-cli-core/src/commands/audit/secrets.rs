@@ -49,31 +49,30 @@ pub async fn run_secrets(
             })
             .collect();
 
-        let _ = std::io::Write::write_fmt(
+        let rendered = serde_json::to_string_pretty(&serde_json::json!({
+            "success": true,
+            "packagesScanned": total_packages,
+            "packagesWithSecrets": packages_with_secrets.len(),
+            "findings": findings,
+        }))
+        .map_err(LpmError::Json)?;
+        crate::output::write_stdout_line_ignoring_broken_pipe(
             &mut std::io::stdout().lock(),
-            format_args!(
-                "{}\n",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "success": true,
-                    "packagesScanned": total_packages,
-                    "packagesWithSecrets": packages_with_secrets.len(),
-                    "findings": findings,
-                }))
-                .unwrap()
-            ),
-        );
+            &rendered,
+        )
+        .map_err(LpmError::Io)?;
         if should_fail_secrets(fail_policy, !packages_with_secrets.is_empty()) {
             return Err(LpmError::ExitCode(1));
         }
         return Ok(());
     }
 
-    eprintln!();
-    eprintln!(
+    audit_eprintln!();
+    audit_eprintln!(
         "  Scanned {} package(s) for hardcoded secrets",
         total_packages
     );
-    eprintln!();
+    audit_eprintln!();
 
     if packages_with_secrets.is_empty() {
         install_ui::done("no hardcoded secrets found");
@@ -85,7 +84,7 @@ pub async fn run_secrets(
         let high = result.high_count();
         let total = result.matches.len();
 
-        eprintln!(
+        audit_eprintln!(
             "  {} {}  {} finding(s) ({} critical, {} high)",
             "!".yellow(),
             install_ui::yellow(&lpm_common::sanitize_terminal_inline(pkg_name)),
@@ -100,7 +99,7 @@ pub async fn run_secrets(
             } else {
                 String::new()
             };
-            eprintln!(
+            audit_eprintln!(
                 "    {}{}  {}",
                 match m.severity.as_str() {
                     "critical" => "·".red().to_string(),
@@ -111,14 +110,14 @@ pub async fn run_secrets(
                 lpm_common::sanitize_terminal_inline(&m.description)
             );
         }
-        eprintln!();
+        audit_eprintln!();
     }
 
-    eprintln!(
+    audit_eprintln!(
         "  {} package(s) contain potential hardcoded secrets",
         packages_with_secrets.len().to_string().red()
     );
-    eprintln!();
+    audit_eprintln!();
 
     if should_fail_secrets(fail_policy, true) {
         return Err(LpmError::ExitCode(1));

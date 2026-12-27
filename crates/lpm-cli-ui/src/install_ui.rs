@@ -531,7 +531,10 @@ fn settle_active_spinner(id: Option<u64>, kind: LineKind, message: &str) -> bool
     let _ = spinner.thread.join();
     let line = format_line(kind, message);
     let masked = lpm_common::secret_mask::mask_active_str(&line);
-    eprintln!("\r\x1b[2K{masked}");
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr().lock(),
+        format_args!("\r\x1b[2K{masked}\n"),
+    );
     true
 }
 

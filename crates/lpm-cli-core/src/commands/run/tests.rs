@@ -200,6 +200,23 @@ fn missing_external_shortcut_suggests_real_commands_and_skips_common_scripts() {
     );
     assert_eq!(super::nearest_cli_subcommand("start"), None);
     assert_eq!(super::nearest_cli_subcommand("build"), None);
+    assert_eq!(
+        super::nearest_cli_subcommand("definitely-not-a-subcommand"),
+        None
+    );
+
+    let dist = |a: &str, b: &str| {
+        let a_chars: Vec<char> = a.chars().collect();
+        let b_chars: Vec<char> = b.chars().collect();
+        super::damerau_levenshtein_chars(&a_chars, &b_chars)
+    };
+    assert_eq!(dist("", "abc"), 3);
+    assert_eq!(dist("abc", ""), 3);
+    assert_eq!(dist("ab", "ba"), 1);
+    assert_eq!(dist("tset", "test"), 1);
+    assert_eq!(dist("isntall", "install"), 1);
+    assert_eq!(dist("audti", "audit"), 1);
+    assert_eq!(dist("install", "uninstall"), 2);
 }
 
 // --- output truncation ---
